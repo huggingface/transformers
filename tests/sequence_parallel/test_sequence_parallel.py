@@ -31,6 +31,7 @@ from transformers.testing_utils import is_sequence_parallel_test
 from transformers.utils import is_torch_greater_or_equal
 
 from ..distributed_testing_utils import run_distributed
+from ..models.qwen3_moe.test_modeling_qwen3_moe import Qwen3MoeModelTester
 from ..test_sequence_parallel_mixin import _test_sp_backward_impl, _test_sp_forward_impl
 
 
@@ -209,7 +210,7 @@ class TestModelSequenceParallel(unittest.TestCase):
 
 @is_sequence_parallel_test
 class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
-    """Sequence parallelism composed with TP, FSDP, and HSDP reproduces the unsharded run."""
+    """Sequence parallelism composed with TP, FSDP, HSDP, and EP reproduces the unsharded run."""
 
     def setUp(self):
         if torch._C._get_accelerator().type == "mps":
@@ -218,11 +219,15 @@ class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
             self.skipTest("Sequence parallelism requires torch>=2.9")
 
     def _run_parallel_test(self, test_impl, case, parallel_kwargs):
-        config = _config(num_key_value_heads=4)
         distributed_config = DistributedConfig(**parallel_kwargs)
+        if distributed_config.ep_size > 1:
+            tester = Qwen3MoeModelTester(self, num_attention_heads=4, num_key_value_heads=4)
+            config, model_class = tester.get_config(), tester.causal_lm_class
+        else:
+            config, model_class = _config(num_key_value_heads=4), LlamaForCausalLM
         world_size = distributed_config.dp_size * distributed_config.tp_size * distributed_config.pp_size
         run_distributed(world_size=world_size, backend="gloo")(test_impl)(
-            config, LlamaForCausalLM, 1e-5, 1e-5, case, distributed_config=distributed_config
+            config, model_class, 1e-5, 1e-5, case, distributed_config=distributed_config
         )
 
     @parameterized.expand(
@@ -234,6 +239,22 @@ class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
             ("tp_sp_padded", "padded", {"tp_size": 2, "sp_size": 2}),
             ("fsdp_tp_sp", "packed", {"fsdp_size": 2, "tp_size": 2, "sp_size": 2}),
             ("hsdp_tp_sp", "packed", {"dp_replicate_size": 2, "tp_size": 2, "sp_size": 2}),
+            ("ep_sp_unpacked", "unpacked", {"sp_size": 2, "ep_size": 2}),
+            ("ep_sp_packed", "packed", {"sp_size": 2, "ep_size": 2}),
+            ("ep_sp_padded", "padded", {"sp_size": 2, "ep_size": 2}),
+            ("fsdp_ep_sp", "packed", {"sp_size": 2, "fsdp_size": 2, "ep_size": 4}),
+            ("efsdp_ep_sp", "packed", {"sp_size": 2, "fsdp_size": 2, "ep_size": 2}),
+            ("tp_ep_sp", "packed", {"sp_size": 2, "tp_size": 2, "ep_size": 4}),
+            ("tp_ep_sp_auto", "packed", {"sp_size": 2, "tp_size": 2, "ep_size": 2}),
+            ("hsdp_ep_sp", "packed", {"sp_size": 2, "dp_replicate_size": 2, "ep_size": 2}),
+            ("hsdp_efsdp_ep_sp", "packed", {"sp_size": 2, "dp_replicate_size": 2, "fsdp_size": 2, "ep_size": 2}),
+            ("fsdp_tp_ep_sp", "packed", {"sp_size": 2, "fsdp_size": 2, "tp_size": 2, "ep_size": 4}),
+            ("hsdp_tp_ep_sp", "packed", {"sp_size": 2, "dp_replicate_size": 2, "tp_size": 2, "ep_size": 4}),
+            (
+                "all_reduce_ep_sp",
+                "packed",
+                {"sp_size": 2, "tp_size": 2, "ep_size": 2, "ep_implementation": "all_reduce"},
+            ),
         ]
     )
     def test_forward(self, _, case, parallel_kwargs):
@@ -248,6 +269,22 @@ class TestSequenceParallelWithOtherParallelism(unittest.TestCase):
             ("tp_sp_padded", "padded", {"tp_size": 2, "sp_size": 2}),
             ("fsdp_tp_sp", "packed", {"fsdp_size": 2, "tp_size": 2, "sp_size": 2}),
             ("hsdp_tp_sp", "packed", {"dp_replicate_size": 2, "tp_size": 2, "sp_size": 2}),
+            ("ep_sp_unpacked", "unpacked", {"sp_size": 2, "ep_size": 2}),
+            ("ep_sp_packed", "packed", {"sp_size": 2, "ep_size": 2}),
+            ("ep_sp_padded", "padded", {"sp_size": 2, "ep_size": 2}),
+            ("fsdp_ep_sp", "packed", {"sp_size": 2, "fsdp_size": 2, "ep_size": 4}),
+            ("efsdp_ep_sp", "packed", {"sp_size": 2, "fsdp_size": 2, "ep_size": 2}),
+            ("tp_ep_sp", "packed", {"sp_size": 2, "tp_size": 2, "ep_size": 4}),
+            ("tp_ep_sp_auto", "packed", {"sp_size": 2, "tp_size": 2, "ep_size": 2}),
+            ("hsdp_ep_sp", "packed", {"sp_size": 2, "dp_replicate_size": 2, "ep_size": 2}),
+            ("hsdp_efsdp_ep_sp", "packed", {"sp_size": 2, "dp_replicate_size": 2, "fsdp_size": 2, "ep_size": 2}),
+            ("fsdp_tp_ep_sp", "packed", {"sp_size": 2, "fsdp_size": 2, "tp_size": 2, "ep_size": 4}),
+            ("hsdp_tp_ep_sp", "packed", {"sp_size": 2, "dp_replicate_size": 2, "tp_size": 2, "ep_size": 4}),
+            (
+                "all_reduce_ep_sp",
+                "packed",
+                {"sp_size": 2, "tp_size": 2, "ep_size": 2, "ep_implementation": "all_reduce"},
+            ),
         ]
     )
     def test_backward(self, _, case, parallel_kwargs):
