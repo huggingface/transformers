@@ -2265,6 +2265,9 @@ def get_layer_types_and_kwargs(config: PreTrainedConfig) -> tuple[list[str], lis
             layer_kwargs["sliding_window"] = layer_config.sliding_window
         elif layer_type == "chunked_attention":
             layer_kwargs["sliding_window"] = layer_config.attention_chunk_size
+        # In this case, we need to pass the config as well to properly __init__ the layer classes
+        elif layer_type == "shared_compressed_attention":
+            layer_kwargs["config"] = layer_config
         # We may need more than 1 conv/recurrent state
         if layer_type in ("conv", "linear_attention", "hybrid", "hybrid_sliding"):
             layer_kwargs["number_of_states"] = getattr(layer_config, "number_of_conv_states", 1)
