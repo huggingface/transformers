@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from math import prod
+from typing import Any
 
 import torch
 
@@ -62,7 +63,7 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         conv_kernel_size = text_config.linear_conv_kernel_dim
 
         conv_dim = 2 * num_k_heads * k_head_dim + num_v_heads * v_head_dim
-        self.conv_state_shape = (conv_dim, conv_kernel_size)
+        self.conv_state_shape = (conv_kernel_size - 1, conv_dim)
         self.recurrent_state_shape = (num_v_heads, k_head_dim, v_head_dim)
 
         bytes_per_page = cache_dtype.itemsize * (prod(self.conv_state_shape) + prod(self.recurrent_state_shape))
@@ -84,7 +85,7 @@ class LinearAttentionCacheAllocator(CacheAllocator):
 
         # Reshape the cache. The views span the entire tensor, including the two leading trash sectors
         total_bytes = non_trash_bytes + 2 * bytes_per_sector
-        cache_shape = (total_bytes // self.bytes_per_page, self.bytes_per_page)
+        cache_shape = (total_bytes // self.bytes_per_page, self.bytes_per_page // self.cache_dtype.itemsize)
 
         # Cast, truncate, reshape
         cache_tensor = cache_tensor.view(self.cache_dtype)
@@ -94,13 +95,14 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         self._after_cache_tensor_init(non_trash_bytes, bytes_per_sector, cache_tensor, pool)
 
         # Compute the strided views for the conv and recurrent states
+        stride = self.pages_per_block  # the stride between pages for the same layer is pages_per_block
         numel_conv = prod(self.conv_state_shape)
         self._conv_state_views: dict[int, torch.Tensor] = {
-            layer_idx: self.cache_tensor[i:, :numel_conv].reshape(-1, *self.conv_state_shape)
+            layer_idx: self.cache_tensor[i :: stride, :numel_conv].unflatten(-1, self.conv_state_shape)
             for i, layer_idx in enumerate(self.layer_indices)
         }
         self._recurrent_state_views: dict[int, torch.Tensor] = {
-            layer_idx: self.cache_tensor[i:, numel_conv:].reshape(-1, *self.recurrent_state_shape)
+            layer_idx: self.cache_tensor[i :: stride, numel_conv:].unflatten(-1, self.recurrent_state_shape)
             for i, layer_idx in enumerate(self.layer_indices)
         }
 
@@ -111,10 +113,9 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         return 1 - len(self.block_table.get(request_id, []))
 
     def allocate_cache_to_request(self, request_id: str, past_length: int, query_length: int) -> None:
-        """Allocates enough cache to the request to store the new tokens."""
-        if request_id in self.block_table:
-            raise RuntimeError(f"Request {request_id} already has a block for linear attention.")
-        self.block_table[request_id] = self.pool.get_free_blocks(self.index, 1)
+        """Allocates the single block of the request, if it does not have one yet."""
+        if request_id not in self.block_table:
+            self.block_table[request_id] = self.pool.get_free_blocks(self.index, 1)
 
     # ______________________________________________ INPUT PREPARATION _______________________________________________ #
 
@@ -137,7 +138,7 @@ class LinearAttentionCacheAllocator(CacheAllocator):
     def fill_block_table(
         self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
     ) -> None:
-        raise NotImplementedError("Linear attention does not support block table.")
+        """Called for every allocator when the block table is used, but linear attention layers do not read it."""
 
     # ________________________________________________ RUNTIME UPDATE ________________________________________________ #
 
@@ -151,10 +152,10 @@ class LinearAttentionCacheAllocator(CacheAllocator):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Linear attention does not support update.")
 
-    def get_conv_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
+    def get_conv_state(self, layer_idx: int, state_idx: int) -> torch.Tensor:
         if state_idx != 0:
             raise ValueError(f"State index {state_idx} is not supported for CB.")
-        return self.conv_state[layer_idx]
+        return self._conv_state_views[layer_idx]
 
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Linear attention does not support block table.")

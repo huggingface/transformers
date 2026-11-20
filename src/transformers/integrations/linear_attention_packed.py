@@ -22,18 +22,20 @@ def packed_causal_conv1d_update(
     conv_state: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
-    max_seqlen_q: int,
+    max_length_q: int,
     cu_seq_lens_q: torch.Tensor,
     read_index: torch.Tensor,
     has_previous_state: torch.Tensor | None = None,
     activation: str | None = None,
     **kwargs,
 ) -> torch.Tensor:
-    if max_seqlen_q == 1:
+    if max_length_q == 1:
         print("BORDEL MAIS DECODING IS NOT IN YET!!!")
-    return conv1d_and_update_varlen(
-        hidden_states, conv_state, weight, bias, cu_seq_lens_q, read_index, has_previous_state, activation
+    # The model passes the packed sequences as a batch of one ([1, conv_dim, num_tokens]) so we unwrap then rewrap it
+    out = conv1d_and_update_varlen(
+        hidden_states[0], conv_state, weight, bias, cu_seq_lens_q, read_index, has_previous_state, activation
     )
+    return out[None]
 
 
 def conv1d_and_update_varlen(
@@ -96,7 +98,7 @@ def conv1d_and_update_varlen(
         relative_pos = positions - current_idx
         rows = torch.where(
             relative_pos >= 0,
-            num_state_tokens + relative_pos,
+            num_state_tokens + token_idx - current_idx,
             (seq_idx + 1) * state_len + relative_pos,
         )
         out += all_states[rows].float() * weight[:, i].float()

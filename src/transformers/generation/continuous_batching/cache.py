@@ -564,12 +564,12 @@ class PagedAttentionCache:
 
         return key_states, value_states
 
-    def get_conv_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
+    def get_conv_state(self, layer_idx: int, state_idx: int) -> torch.Tensor:
         """Returns the conv state for the given layer and state index."""
         allocator = self.layer_to_allocator[layer_idx]
         if not isinstance(allocator, LinearAttentionCacheAllocator):
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
-        return allocator.get_conv_state(layer_idx, state_idx, kwargs)
+        return allocator.get_conv_state(layer_idx, state_idx)
 
     # ______________________________________________ DEPRECATED METHODS ______________________________________________ #
 
