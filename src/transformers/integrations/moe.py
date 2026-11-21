@@ -161,7 +161,6 @@ def batched_mm_experts_forward(
 ) -> torch.Tensor:
     num_top_k = top_k_index.size(-1)
     num_tokens = hidden_states.size(0)
-    hidden_dim = hidden_states.size(-1)
 
     # S is the number of selected tokens-experts pairs (S = num_tokens * num_top_k)
     # Replicate each token num_top_k times to align with the flattened (S,) routing tensors.
@@ -218,7 +217,7 @@ def batched_mm_experts_forward(
         sample_weights = sample_weights.masked_fill(sentinel_mask, 0.0)
 
     final_hidden_states = _weighted_sum(
-        proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
+        proj_out.view(num_tokens, num_top_k, -1), sample_weights.view(num_tokens, num_top_k)
     )
 
     return final_hidden_states.to(hidden_states.dtype)
@@ -493,7 +492,6 @@ def grouped_mm_experts_forward(
     device = hidden_states.device
     num_top_k = top_k_index.size(-1)
     num_tokens = hidden_states.size(0)
-    hidden_dim = hidden_states.size(-1)
 
     # S is the number of selected tokens-experts pairs (S = num_tokens * num_top_k)
     sample_weights = top_k_weights.reshape(-1)  # (S,)
@@ -586,7 +584,7 @@ def grouped_mm_experts_forward(
     proj_out = _unsort(proj_out, perm)  # (S, hidden_dim)
 
     final_hidden_states = _weighted_sum(
-        proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
+        proj_out.view(num_tokens, num_top_k, -1), sample_weights.view(num_tokens, num_top_k)
     )
 
     return final_hidden_states.to(hidden_states.dtype)
