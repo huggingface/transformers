@@ -435,8 +435,6 @@ class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTok
             self.config.acoustic_quantizer_config, self.config.semantic_quantizer_config
         )
 
-        self.post_init()
-
     @can_return_tuple
     @auto_docstring
     def encode(
