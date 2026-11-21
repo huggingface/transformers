@@ -304,7 +304,7 @@ def _build_checkpoint_conversion_mapping():
         ],
         "qwen3_tts_tokenizer_decoder": [
             WeightRenaming(source_patterns=r"block\.0\.", target_patterns="activation."),
-            WeightRenaming(source_patterns=r"block\.1\.", target_patterns="convtr."),
+            WeightRenaming(source_patterns=r"block\.1\.conv\.", target_patterns="convtr.convtr."),
             WeightRenaming(source_patterns=r"block\.2\.", target_patterns="residual_units.0."),
             WeightRenaming(source_patterns=r"block\.3\.", target_patterns="residual_units.1."),
             WeightRenaming(source_patterns=r"block\.4\.", target_patterns="residual_units.2."),
@@ -321,7 +321,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"pre_transformer\.layers\.", target_patterns="stem.transformer.layers."),
             WeightRenaming(source_patterns=r"pre_transformer\.norm\.", target_patterns="stem.transformer.norm."),
             WeightRenaming(
-                source_patterns=r"upsample\.(\d+)\.0\.", target_patterns=r"stem.upsample_layers.\1.convtr."
+                source_patterns=r"upsample\.(\d+)\.0\.conv\.",
+                target_patterns=r"stem.upsample_layers.\1.convtr.convtr.",
             ),
             WeightRenaming(
                 source_patterns=r"upsample\.(\d+)\.1\.", target_patterns=r"stem.upsample_layers.\1.convnext."

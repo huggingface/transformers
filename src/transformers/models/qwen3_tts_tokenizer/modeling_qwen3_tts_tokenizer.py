@@ -21,6 +21,7 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -88,17 +89,48 @@ class Qwen3TTSTokenizerCausalConvNet(nn.Module):
         return self.conv(hidden_state).contiguous()
 
 
-class Qwen3TTSTokenizerCausalTransConvNet(nn.Module):
-    def __init__(self, in_channels, out_channels, kernel_size, stride):
-        super().__init__()
-        self.conv = nn.ConvTranspose1d(in_channels, out_channels, kernel_size, stride=stride)
-        self.right_pad = int(kernel_size - stride)
+class Qwen3TTSTokenizerCausalConvTranspose1d(nn.Module):
+    """ConvTranspose1d with built-in causal padding and optional streaming support through a cache."""
 
-    def forward(self, hidden_state):
-        hidden_state = self.conv(hidden_state)
-        if self.right_pad > 0:
-            hidden_state = hidden_state[..., : hidden_state.shape[-1] - self.right_pad]
-        return hidden_state.contiguous()
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        cache_key: str,
+        stride: int = 1,
+    ):
+        super().__init__()
+        self.convtr = nn.ConvTranspose1d(in_channels, out_channels, kernel_size, stride)
+
+        self.stride = stride
+        self.cache_key = cache_key
+        self.in_channels = in_channels
+        self.padding_total = kernel_size - stride
+        self.causal_padding = kernel_size - 1
+        self.left_pad = self.causal_padding
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        padding_cache: Optional["Qwen3TTSTokenizerConv1dPaddingCache"] = None,
+    ) -> torch.Tensor:
+        time_dim = hidden_states.shape[-1]
+
+        if padding_cache is not None:
+            hidden_states = padding_cache.update(hidden_states, self.cache_key, self)
+        hidden_states = self.convtr(hidden_states)
+
+        # Remove extra padding at the right side
+        if self.padding_total > 0:
+            hidden_states = hidden_states[..., : -self.padding_total]
+
+        if padding_cache is not None:
+            # For first chunk return full output, for subsequent chunks return only new output
+            expected_new_output = time_dim * self.stride
+            if hidden_states.shape[2] >= expected_new_output:
+                hidden_states = hidden_states[:, :, -expected_new_output:]
+        return hidden_states
 
 
 class Qwen3TTSTokenizerConvNeXtBlock(nn.Module):
@@ -1165,7 +1197,9 @@ class Qwen3TTSTokenizerDecoderUpsampleLayer(nn.Module):
     def __init__(self, config: Qwen3TTSTokenizerDecoderConfig, stage_idx: int):
         super().__init__()
         factor = config.upsampling_ratios[stage_idx]
-        self.convtr = Qwen3TTSTokenizerCausalTransConvNet(config.latent_dim, config.latent_dim, factor, factor)
+        self.convtr = Qwen3TTSTokenizerCausalConvTranspose1d(
+            config.latent_dim, config.latent_dim, factor, cache_key=f"decoder_upsample_{stage_idx}", stride=factor
+        )
         self.convnext = Qwen3TTSTokenizerConvNeXtBlock(config.latent_dim)
 
     def forward(self, hidden_states):
@@ -1206,7 +1240,9 @@ class Qwen3TTSTokenizerDecoderLayer(nn.Module):
         out_dim = config.decoder_dim // 2 ** (layer_idx + 1)
         upsample_rate = config.upsample_rates[layer_idx]
         self.activation = Qwen3TTSTokenizerSnakeBeta(in_dim)
-        self.convtr = Qwen3TTSTokenizerCausalTransConvNet(in_dim, out_dim, 2 * upsample_rate, upsample_rate)
+        self.convtr = Qwen3TTSTokenizerCausalConvTranspose1d(
+            in_dim, out_dim, 2 * upsample_rate, cache_key=f"decoder_layer_{layer_idx}", stride=upsample_rate
+        )
         self.residual_units = nn.ModuleList(
             [Qwen3TTSTokenizerDecoderResidualUnit(out_dim, dilation) for dilation in (1, 3, 9)]
         )

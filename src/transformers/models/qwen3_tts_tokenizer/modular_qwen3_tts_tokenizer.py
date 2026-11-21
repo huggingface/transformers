@@ -46,7 +46,10 @@ from ..qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeCode2WavTransformerModel,
     Qwen3OmniMoeConvNeXtBlock,
 )
-from ..vibevoice_acoustic_tokenizer.modeling_vibevoice_acoustic_tokenizer import VibeVoiceAcousticTokenizerModel
+from ..vibevoice_acoustic_tokenizer.modeling_vibevoice_acoustic_tokenizer import (
+    VibeVoiceAcousticTokenizerCausalConvTranspose1d,
+    VibeVoiceAcousticTokenizerModel,
+)
 
 
 logger = logging.get_logger(__name__)
@@ -224,17 +227,8 @@ class Qwen3TTSTokenizerCausalConvNet(Qwen3OmniMoeCausalConvNet):
     pass
 
 
-class Qwen3TTSTokenizerCausalTransConvNet(nn.Module):
-    def __init__(self, in_channels, out_channels, kernel_size, stride):
-        super().__init__()
-        self.conv = nn.ConvTranspose1d(in_channels, out_channels, kernel_size, stride=stride)
-        self.right_pad = int(kernel_size - stride)
-
-    def forward(self, hidden_state):
-        hidden_state = self.conv(hidden_state)
-        if self.right_pad > 0:
-            hidden_state = hidden_state[..., : hidden_state.shape[-1] - self.right_pad]
-        return hidden_state.contiguous()
+class Qwen3TTSTokenizerCausalConvTranspose1d(VibeVoiceAcousticTokenizerCausalConvTranspose1d):
+    pass
 
 
 class Qwen3TTSTokenizerConvNeXtBlock(Qwen3OmniMoeConvNeXtBlock):
@@ -335,7 +329,9 @@ class Qwen3TTSTokenizerDecoderUpsampleLayer(nn.Module):
     def __init__(self, config: Qwen3TTSTokenizerDecoderConfig, stage_idx: int):
         super().__init__()
         factor = config.upsampling_ratios[stage_idx]
-        self.convtr = Qwen3TTSTokenizerCausalTransConvNet(config.latent_dim, config.latent_dim, factor, factor)
+        self.convtr = Qwen3TTSTokenizerCausalConvTranspose1d(
+            config.latent_dim, config.latent_dim, factor, cache_key=f"decoder_upsample_{stage_idx}", stride=factor
+        )
         self.convnext = Qwen3TTSTokenizerConvNeXtBlock(config.latent_dim)
 
     def forward(self, hidden_states):
@@ -376,7 +372,9 @@ class Qwen3TTSTokenizerDecoderLayer(nn.Module):
         out_dim = config.decoder_dim // 2 ** (layer_idx + 1)
         upsample_rate = config.upsample_rates[layer_idx]
         self.activation = Qwen3TTSTokenizerSnakeBeta(in_dim)
-        self.convtr = Qwen3TTSTokenizerCausalTransConvNet(in_dim, out_dim, 2 * upsample_rate, upsample_rate)
+        self.convtr = Qwen3TTSTokenizerCausalConvTranspose1d(
+            in_dim, out_dim, 2 * upsample_rate, cache_key=f"decoder_layer_{layer_idx}", stride=upsample_rate
+        )
         self.residual_units = nn.ModuleList(
             [Qwen3TTSTokenizerDecoderResidualUnit(out_dim, dilation) for dilation in (1, 3, 9)]
         )
