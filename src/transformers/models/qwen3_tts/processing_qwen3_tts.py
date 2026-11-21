@@ -284,7 +284,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
 
             if output_labels:
                 sampling_rate = audio_kwargs.get("sampling_rate", self.feature_extractor.sampling_rate)
-                if sampling_rate != self.audio_tokenizer.config.input_sampling_rate:
+                if sampling_rate != self.audio_tokenizer.config.encoder_config.sampling_rate:
                     raise ValueError(
                         "The audio tokenizer and speaker feature extractor must use the same sampling rate."
                     )
@@ -445,7 +445,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
         if len(audio) != len(saving_path):
             raise ValueError("The number of audio and saving paths must be the same")
 
-        sampling_rate = self.audio_tokenizer.config.output_sampling_rate
+        sampling_rate = self.audio_tokenizer.config.encoder_config.sampling_rate
         for audio_value, p in zip(audio, saving_path):
             if isinstance(audio_value, torch.Tensor):
                 audio_value = audio_value.cpu().float().numpy()

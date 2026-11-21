@@ -200,12 +200,9 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
         Configuration of the decoder (pre-transformer, upsampling and waveform synthesis).
     quantizer_config (`dict` or `Qwen3TTSTokenizerQuantizerConfig`, *optional*):
         Configuration of the split residual vector quantizer (semantic codebooks first, then acoustic ones).
-    output_sampling_rate (`int`, *optional*, defaults to 24000):
-        Sampling rate, in hertz (Hz), of the decoder's output audio waveform.
     """
 
     model_type = "qwen3_tts_tokenizer_12hz"
-    attribute_map = {"output_sample_rate": "output_sampling_rate"}
     sub_configs_defaults = {
         "encoder_config": Qwen3TTSTokenizerEncoderConfig,
         "decoder_config": Qwen3TTSTokenizerDecoderConfig,
@@ -215,11 +212,6 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
     encoder_config: dict | PreTrainedConfig | None = None
     decoder_config: dict | PreTrainedConfig | None = None
     quantizer_config: dict | PreTrainedConfig | None = None
-    output_sampling_rate: int = 24000
-
-    @property
-    def input_sampling_rate(self) -> int:
-        return self.encoder_config.sampling_rate
 
 
 class Qwen3TTSTokenizerCausalConvNet(Qwen3OmniMoeCausalConvNet):

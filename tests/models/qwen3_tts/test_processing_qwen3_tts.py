@@ -814,7 +814,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         actual = speech_pipeline(conversation, generate_kwargs={"subtalker_top_k": 1})
         np.testing.assert_array_equal(np.asarray(actual["audio"]).squeeze(), expected_audio)
-        self.assertEqual(actual["sampling_rate"], processor.audio_tokenizer.config.output_sampling_rate)
+        self.assertEqual(actual["sampling_rate"], processor.audio_tokenizer.config.encoder_config.sampling_rate)
 
     def test_decode_batch_and_save_audio(self):
         if not is_soundfile_available():
@@ -928,7 +928,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # All variants reference the same codec, so exercise its round-trip only once.
         if checkpoint != "shahvandit/qwen3-tts-base-hf":
             return
-        sampling_rate = processor.audio_tokenizer.config.input_sampling_rate
+        sampling_rate = processor.audio_tokenizer.config.encoder_config.sampling_rate
         input_values = torch.sin(torch.arange(sampling_rate) * (2 * torch.pi * 440 / sampling_rate))[None, None]
         with torch.no_grad():
             codes = processor.audio_tokenizer.encode(input_values).audio_codes[0]

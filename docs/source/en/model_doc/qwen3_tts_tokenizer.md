@@ -87,7 +87,7 @@ with torch.no_grad():
 
 # save audio
 output_fp = "qwen3_tts_tokenizer_reconstructed.wav"
-wavfile.write(output_fp, model.config.output_sampling_rate, audio_values[0].float().cpu().numpy())
+wavfile.write(output_fp, model.config.encoder_config.sampling_rate, audio_values[0].float().cpu().numpy())
 print(f"Reconstructed audio saved to: {output_fp}")
 ```
 
