@@ -27,7 +27,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...integrations import use_kernel_forward_from_hub
+from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
@@ -41,213 +41,77 @@ from ...utils.output_capturing import capture_outputs
 from .configuration_granite_switch import GraniteSwitchConfig
 
 
-def _add_switched_lora(
-    hidden_states: torch.Tensor,
+@use_experts_implementation(has_gate=False)
+class GraniteSwitchAdapterExperts(nn.Module):
+    r"""
+    The embedded adapters of one projection, as a bank of top-1 experts routed by control token.
+
+    `up_proj` holds each adapter's `lora_A` and `down_proj` its `lora_B`, which the checkpoint stores pre-scaled by
+    `alpha / rank`, so there is no runtime scaling and no activation in between. Adapters whose rank is below the
+    bank's are zero-padded on disk, so the padded rows contribute nothing.
+
+    Args:
+        config ([`GraniteSwitchConfig`]):
+            The model configuration.
+        in_features (`int`):
+            Input dimension of the projection the adapters sit beside.
+        out_features (`int`):
+            Output dimension of that projection.
+        rank (`int`, *optional*):
+            Rank every adapter is padded to. Defaults to `config.max_lora_rank`.
+    """
+
+    def __init__(self, config: GraniteSwitchConfig, in_features: int, out_features: int, rank: int | None = None):
+        super().__init__()
+        rank = config.max_lora_rank if rank is None else rank
+        self.num_experts = config.num_adapters
+        self.up_proj = nn.Parameter(torch.empty(config.num_adapters, rank, in_features))
+        self.down_proj = nn.Parameter(torch.empty(config.num_adapters, out_features, rank))
+        self.act_fn = nn.Identity()
+
+    def forward(
+        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ) -> torch.Tensor:
+        final_hidden_states = hidden_states.new_zeros(hidden_states.shape[0], self.down_proj.shape[1])
+        with torch.no_grad():
+            # A token on the base model carries weight 0, so it selects no adapter here.
+            expert_mask = nn.functional.one_hot(top_k_index, num_classes=self.num_experts)
+            expert_mask = expert_mask * (top_k_weights != 0).unsqueeze(-1)
+            expert_mask = expert_mask.permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+        for expert_idx in expert_hit:
+            expert_idx = expert_idx[0]
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_state = nn.functional.linear(hidden_states[token_idx], self.up_proj[expert_idx])
+            current_state = nn.functional.linear(current_state, self.down_proj[expert_idx])
+            current_state = current_state * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, current_state.to(final_hidden_states.dtype))
+
+        return final_hidden_states
+
+
+def apply_adapters(
     output: torch.Tensor,
-    adapter_indices: torch.Tensor,
-    lora_A: torch.Tensor,
-    lora_B: torch.Tensor,
+    hidden_states: torch.Tensor,
+    adapters: nn.Module | None,
+    adapter_routing: tuple[torch.Tensor, torch.Tensor] | None,
 ) -> torch.Tensor:
     """
-    Add each token's LoRA contribution into `output`, in place, on flattened `[num_tokens, dim]`
-    inputs. One matmul pair runs per adapter actually present in the batch rather than one per
-    token, which is what keeps a mixed batch to a handful of dense matmuls.
-
-    `lora_B` is pre-scaled by `alpha / rank` when the checkpoint is built, so there is no runtime
-    scaling here, and no `alpha` to carry on the module.
+    Add each token's adapter delta to a base projection's `output`, where `hidden_states` is the projection's input.
+    Returns `output` unchanged when the projection carries no adapters or the call is not routed.
     """
-    for adapter_idx in adapter_indices[adapter_indices > 0].unique():
-        token_indices = torch.where(adapter_indices == adapter_idx)[0]
-        # Adapter `i` lives at stacked slice `i - 1`; slot 0 of `adapter_indices` is the base model.
-        lora_a = lora_A[adapter_idx - 1, 0]
-        lora_b = lora_B[adapter_idx - 1, 0]
-        hidden_states_adapter = hidden_states[token_indices]
-        lora_output = torch.matmul(torch.matmul(hidden_states_adapter, lora_a.t()), lora_b.t())
-        output[token_indices] += lora_output
-    return output
-
-
-class GraniteSwitchLoRALinear(nn.Module):
-    r"""
-    A linear layer that carries every embedded LoRA adapter and picks one per token.
-
-    The adapter weights are stacked into two parameters indexed by adapter, so a single module
-    serves the whole adapter population and the per-token `adapter_indices` chooses which
-    slice each token is routed through. Index `0` means "base model, no LoRA"; adapter `i` reads
-    stacked slice `i - 1`. Adapters whose rank is below `max_lora_rank` are zero-padded on disk, so
-    the padded columns contribute nothing.
-
-    Args:
-        in_features (`int`):
-            Input dimension.
-        out_features (`int`):
-            Output dimension.
-        num_adapters (`int`):
-            Number of embedded LoRA adapters.
-        max_lora_rank (`int`):
-            Rank every stacked adapter is padded to. This is the on-disk padding contract, not the
-            largest rank actually in use.
-        bias (`bool`, *optional*, defaults to `True`):
-            Whether the base linear layer carries a bias.
-    """
-
-    def __init__(
-        self,
-        in_features: int,
-        out_features: int,
-        num_adapters: int,
-        max_lora_rank: int,
-        bias: bool = True,
-    ):
-        super().__init__()
-        self.in_features = in_features
-        self.out_features = out_features
-        self.num_adapters = num_adapters
-        self.max_lora_rank = max_lora_rank
-
-        self.base_layer = nn.Linear(in_features, out_features, bias=bias)
-
-        # The singleton second dimension is part of the on-disk layout, shared with the vLLM
-        # backend's stacked LoRA tensors, and is what keeps one checkpoint loadable by both.
-        self.lora_A = nn.Parameter(torch.empty(num_adapters, 1, max_lora_rank, in_features))
-        self.lora_B = nn.Parameter(torch.empty(num_adapters, 1, out_features, max_lora_rank))
-
-    @property
-    def weight(self):
-        return self.base_layer.weight
-
-    @property
-    def bias(self):
-        return self.base_layer.bias
-
-    def forward(self, x: torch.Tensor, adapter_indices: torch.Tensor | None = None) -> torch.Tensor:
-        output = self.base_layer(x)
-
-        # Nothing to add when every token is on the base model, which is the whole sequence for an
-        # unadapted request and the prefix of an adapted one before its first control token.
-        if adapter_indices is None or not torch.any(adapter_indices > 0):
-            return output
-
-        is_batched = x.dim() == 3
-        if is_batched:
-            batch_size, seq_len, _ = x.shape
-            x_flat = x.reshape(-1, self.in_features)
-            adapter_indices_flat = adapter_indices.reshape(-1)
-            output_flat = output.view(-1, self.out_features)
-        else:
-            x_flat = x
-            adapter_indices_flat = adapter_indices
-            output_flat = output
-
-        output_flat = _add_switched_lora(x_flat, output_flat, adapter_indices_flat, self.lora_A, self.lora_B)
-
-        if is_batched:
-            return output_flat.view(batch_size, seq_len, self.out_features)
-        return output_flat
-
-
-class GraniteSwitchLoRASlices(nn.Module):
-    """
-    The per-slice LoRA tensors of [`GraniteSwitchMergedLoRALinear`], named `0`, `1`, ... like an
-    `nn.ParameterList`. Read by calling it: accelerate hooks the module that owns a parameter, so with
-    offloading the tensors are only on the execution device during this module's own call.
-    """
-
-    def __init__(self, parameters: list[nn.Parameter]):
-        super().__init__()
-        for index, parameter in enumerate(parameters):
-            self.register_parameter(str(index), parameter)
-
-    def forward(self) -> tuple[torch.Tensor, ...]:
-        return tuple(self.parameters())
-
-
-class GraniteSwitchMergedLoRALinear(nn.Module):
-    r"""
-    The fused-projection counterpart of [`GraniteSwitchLoRALinear`], used for QKV and gate/up.
-
-    The base projection is a single fused `nn.Linear`, but LoRA stays per slice: fusing the adapter
-    weights too would force every slice to share one rank. The slices are held in `ParameterList`s
-    so the parameter names are `lora_A_slices.0`, `lora_A_slices.1`, ... — the same names the vLLM
-    backend writes, which is what makes one checkpoint serve both.
-
-    Args:
-        in_features (`int`):
-            Input dimension, shared by all slices.
-        output_slices (`tuple[int, ...]`):
-            Output dimension of each fused slice, e.g. `(q_size, kv_size, kv_size)` for QKV or
-            `(intermediate_size, intermediate_size)` for gate/up.
-        num_adapters (`int`):
-            Number of embedded LoRA adapters.
-        max_lora_rank (`int`):
-            Rank every stacked adapter is padded to.
-        bias (`bool`, *optional*, defaults to `False`):
-            Whether the fused base linear layer carries a bias.
-    """
-
-    def __init__(
-        self,
-        in_features: int,
-        output_slices: tuple[int, ...],
-        num_adapters: int,
-        max_lora_rank: int,
-        bias: bool = False,
-    ):
-        super().__init__()
-        self.in_features = in_features
-        self.output_slices = output_slices
-        self.total_out_features = sum(output_slices)
-        self.num_slices = len(output_slices)
-        self.num_adapters = num_adapters
-        self.max_lora_rank = max_lora_rank
-
-        self.base_layer = nn.Linear(in_features, self.total_out_features, bias=bias)
-
-        self.lora_A_slices = GraniteSwitchLoRASlices(
-            [nn.Parameter(torch.empty(num_adapters, 1, max_lora_rank, in_features)) for _ in output_slices]
-        )
-        self.lora_B_slices = GraniteSwitchLoRASlices(
-            [nn.Parameter(torch.empty(num_adapters, 1, output_size, max_lora_rank)) for output_size in output_slices]
-        )
-
-    def forward(self, x: torch.Tensor, adapter_indices: torch.Tensor | None = None) -> torch.Tensor:
-        output = self.base_layer(x)
-
-        if adapter_indices is None or not torch.any(adapter_indices > 0):
-            return output
-
-        is_batched = x.dim() == 3
-        if is_batched:
-            batch_size, seq_len, _ = x.shape
-            x_flat = x.reshape(-1, self.in_features)
-            adapter_indices_flat = adapter_indices.reshape(-1)
-            output_flat = output.view(-1, self.total_out_features)
-        else:
-            x_flat = x
-            adapter_indices_flat = adapter_indices
-            output_flat = output
-
-        offset = 0
-        for output_size, lora_A, lora_B in zip(self.output_slices, self.lora_A_slices(), self.lora_B_slices()):
-            # The slice is a view, so writing through it updates the fused output in place.
-            _add_switched_lora(
-                x_flat, output_flat[:, offset : offset + output_size], adapter_indices_flat, lora_A, lora_B
-            )
-            offset += output_size
-
-        if is_batched:
-            return output_flat.view(batch_size, seq_len, self.total_out_features)
-        return output_flat
+    if adapters is None or adapter_routing is None:
+        return output
+    delta = adapters(hidden_states.reshape(-1, hidden_states.shape[-1]), *adapter_routing)
+    return output + delta.view_as(output)
 
 
 class GraniteSwitchMLP(nn.Module):
     """
-    The dense MLP, with switched LoRA on whichever of its two projections
-    `lora_target_modules` names. The fused `input_linear` takes the merged variant because gate and
-    up are one matmul; `output_linear` is a plain projection and takes the single variant.
-
-    `forward` takes `adapter_indices` explicitly rather than reading it off the submodules, so the
-    per-token routing travels with the activations and the module stays stateless.
+    The dense MLP, with an adapter bank beside whichever of its two projections `lora_target_modules` names. The
+    base `input_linear` stays fused, and gate and up each get a bank of their own: the adapters are trained per
+    slice, so fusing them too would force the two to share one rank.
     """
 
     def __init__(self, config: GraniteSwitchConfig):
@@ -259,41 +123,28 @@ class GraniteSwitchMLP(nn.Module):
         self.input_linear = nn.Linear(self.input_size, self.hidden_size * 2, bias=False)
         self.output_linear = nn.Linear(self.hidden_size, self.input_size, bias=False)
 
-        # CODEPATH: both branches fire on an adapter-bearing checkpoint whose base has a dense
-        # shared MLP; a `num_adapters == 0` skin has an empty `lora_target_modules` and keeps the
-        # plain projections the parent built.
-        self.has_input_lora = "shared_input_linear" in config.lora_target_modules
-        if self.has_input_lora:
-            self.input_linear = GraniteSwitchMergedLoRALinear(
-                self.input_size,
-                output_slices=(self.hidden_size, self.hidden_size),
-                num_adapters=config.num_adapters,
-                max_lora_rank=config.max_lora_rank,
-                bias=False,
-            )
-
-        self.has_output_lora = "shared_output_linear" in config.lora_target_modules
-        if self.has_output_lora:
-            self.output_linear = GraniteSwitchLoRALinear(
-                self.hidden_size,
-                self.input_size,
-                config.num_adapters,
-                config.max_lora_rank,
-                bias=False,
-            )
-
-    def forward(self, hidden_states: torch.Tensor, adapter_indices: torch.Tensor | None = None) -> torch.Tensor:
-        if self.has_input_lora:
-            hidden_states = self.input_linear(hidden_states, adapter_indices)
+        # CODEPATH: both banks are built on an adapter-bearing checkpoint; a `num_adapters == 0` skin has an empty
+        # `lora_target_modules` and keeps only the plain projections the parent built.
+        if "shared_input_linear" in config.lora_target_modules:
+            self.gate_adapters = GraniteSwitchAdapterExperts(config, self.input_size, self.hidden_size)
+            self.up_adapters = GraniteSwitchAdapterExperts(config, self.input_size, self.hidden_size)
         else:
-            hidden_states = self.input_linear(hidden_states)
-        chunked_hidden_states = hidden_states.chunk(2, dim=-1)
-        hidden_states = self.activation(chunked_hidden_states[0]) * chunked_hidden_states[1]
-        if self.has_output_lora:
-            hidden_states = self.output_linear(hidden_states, adapter_indices)
+            self.gate_adapters = None
+            self.up_adapters = None
+
+        if "shared_output_linear" in config.lora_target_modules:
+            self.output_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, self.input_size)
         else:
-            hidden_states = self.output_linear(hidden_states)
-        return hidden_states
+            self.output_adapters = None
+
+    def forward(
+        self, hidden_states: torch.Tensor, adapter_routing: tuple[torch.Tensor, torch.Tensor] | None = None
+    ) -> torch.Tensor:
+        gate, up = self.input_linear(hidden_states).chunk(2, dim=-1)
+        gate = apply_adapters(gate, hidden_states, self.gate_adapters, adapter_routing)
+        up = apply_adapters(up, hidden_states, self.up_adapters, adapter_routing)
+        hidden_states = self.activation(gate) * up
+        return apply_adapters(self.output_linear(hidden_states), hidden_states, self.output_adapters, adapter_routing)
 
 
 def rotate_half(x):
@@ -397,11 +248,9 @@ def apply_rotary_pos_emb_q_only(
 
 class GraniteSwitchAttention(nn.Module):
     """
-    Granite attention whose projections carry the embedded LoRA adapters, selected per token.
+    Granite attention with an adapter bank beside each projection, selected per token.
 
-    Q, K and V come out of one fused `qkv_proj` so the on-disk layout matches the vLLM backend's;
-    the adapter weights stay per slice inside [`GraniteSwitchMergedLoRALinear`]. `forward` is the
-    ordinary single-stream path, and `forward_dual_stream` is the Shadow Residual adapter stream,
+    `forward` is the ordinary single-stream path, and `forward_dual_stream` is the Shadow Residual adapter stream,
     which computes only Q and attends against the base stream's K/V.
     """
 
@@ -417,49 +266,43 @@ class GraniteSwitchAttention(nn.Module):
         self.scaling = config.attention_multiplier
         self.is_causal = True
 
-        self.q_size = config.num_attention_heads * self.head_dim
-        self.kv_size = config.num_key_value_heads * self.head_dim
+        q_size = config.num_attention_heads * self.head_dim
+        kv_size = config.num_key_value_heads * self.head_dim
+        self.q_proj = nn.Linear(self.hidden_size, q_size, bias=config.attention_bias)
+        self.k_proj = nn.Linear(self.hidden_size, kv_size, bias=config.attention_bias)
+        self.v_proj = nn.Linear(self.hidden_size, kv_size, bias=config.attention_bias)
+        self.o_proj = nn.Linear(q_size, self.hidden_size, bias=config.attention_bias)
 
-        # CODEPATH: the LoRA branches fire on any adapter-bearing checkpoint; the plain-`nn.Linear`
-        # branches are for a `num_adapters == 0` skin, whose `lora_target_modules` is empty.
-        self.has_qkv_lora = "qkv_proj" in config.lora_target_modules
-        if self.has_qkv_lora:
-            self.qkv_proj = GraniteSwitchMergedLoRALinear(
-                self.hidden_size,
-                output_slices=(self.q_size, self.kv_size, self.kv_size),
-                num_adapters=config.num_adapters,
-                max_lora_rank=config.max_lora_rank,
-                bias=config.attention_bias,
-            )
+        # CODEPATH: the banks are built on any adapter-bearing checkpoint; a `num_adapters == 0` skin has an empty
+        # `lora_target_modules` and keeps only the plain projections.
+        if "qkv_proj" in config.lora_target_modules:
+            self.q_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, q_size)
+            self.k_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, kv_size)
+            self.v_adapters = GraniteSwitchAdapterExperts(config, self.hidden_size, kv_size)
         else:
-            self.qkv_proj = nn.Linear(self.hidden_size, self.q_size + 2 * self.kv_size, bias=config.attention_bias)
+            self.q_adapters = None
+            self.k_adapters = None
+            self.v_adapters = None
 
-        self.has_o_lora = "o_proj" in config.lora_target_modules
-        if self.has_o_lora:
-            self.o_proj = GraniteSwitchLoRALinear(
-                self.q_size,
-                self.hidden_size,
-                config.num_adapters,
-                config.max_lora_rank,
-                bias=config.attention_bias,
-            )
+        if "o_proj" in config.lora_target_modules:
+            self.o_adapters = GraniteSwitchAdapterExperts(config, q_size, self.hidden_size)
         else:
-            self.o_proj = nn.Linear(self.q_size, self.hidden_size, bias=config.attention_bias)
+            self.o_adapters = None
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        adapter_indices: torch.Tensor | None = None,
+        adapter_routing: tuple[torch.Tensor, torch.Tensor] | None = None,
         cache: Cache | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_kv: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, ...]:
         r"""
-        adapter_indices (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Per-token adapter selection from `route_control_tokens`. `0` routes a token through the base model.
+        adapter_routing (`tuple[torch.Tensor, torch.Tensor]`, *optional*):
+            Per-token adapter selection built in [`GraniteSwitchModel.forward`]. `None` runs the base model.
         return_kv (`bool`, *optional*, defaults to `False`):
             Whether to also return the post-cache `(key_states, value_states)`, so a Shadow
             Residual adapter stream can attend against the base stream's keys and values.
@@ -467,11 +310,9 @@ class GraniteSwitchAttention(nn.Module):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        if self.has_qkv_lora:
-            qkv = self.qkv_proj(hidden_states, adapter_indices)
-        else:
-            qkv = self.qkv_proj(hidden_states)
-        query_states, key_states, value_states = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        query_states = apply_adapters(self.q_proj(hidden_states), hidden_states, self.q_adapters, adapter_routing)
+        key_states = apply_adapters(self.k_proj(hidden_states), hidden_states, self.k_adapters, adapter_routing)
+        value_states = apply_adapters(self.v_proj(hidden_states), hidden_states, self.v_adapters, adapter_routing)
         query_states = query_states.view(hidden_shape).transpose(1, 2)
         key_states = key_states.view(hidden_shape).transpose(1, 2)
         value_states = value_states.view(hidden_shape).transpose(1, 2)
@@ -499,10 +340,7 @@ class GraniteSwitchAttention(nn.Module):
         )
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        if self.has_o_lora:
-            attn_output = self.o_proj(attn_output, adapter_indices)
-        else:
-            attn_output = self.o_proj(attn_output)
+        attn_output = apply_adapters(self.o_proj(attn_output), attn_output, self.o_adapters, adapter_routing)
 
         if return_kv:
             return attn_output, attn_weights, (key_states, value_states)
@@ -513,7 +351,7 @@ class GraniteSwitchAttention(nn.Module):
         hidden_states: torch.Tensor,
         base_kv: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
-        adapter_indices: torch.Tensor | None = None,
+        adapter_routing: tuple[torch.Tensor, torch.Tensor] | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
@@ -530,11 +368,8 @@ class GraniteSwitchAttention(nn.Module):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        if self.has_qkv_lora:
-            qkv = self.qkv_proj(hidden_states, adapter_indices)
-        else:
-            qkv = self.qkv_proj(hidden_states)
-        query_states = qkv[..., : self.q_size].view(hidden_shape).transpose(1, 2)
+        query_states = apply_adapters(self.q_proj(hidden_states), hidden_states, self.q_adapters, adapter_routing)
+        query_states = query_states.view(hidden_shape).transpose(1, 2)
 
         # Q only: the base stream already applied RoPE to the keys this stream is about to read.
         # CODEPATH: `None` on a base that opts out of RoPE with `position_embedding_type=None`.
@@ -559,9 +394,7 @@ class GraniteSwitchAttention(nn.Module):
         )
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        if self.has_o_lora:
-            return self.o_proj(attn_output, adapter_indices)
-        return self.o_proj(attn_output)
+        return apply_adapters(self.o_proj(attn_output), attn_output, self.o_adapters, adapter_routing)
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -661,19 +494,19 @@ class GraniteSwitchDecoderLayer(GradientCheckpointingLayer):
         attention_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        adapter_indices: torch.Tensor | None = None,
+        adapter_routing: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         r"""
-        adapter_indices (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Per-token adapter selection from `route_control_tokens`. `0` routes a token through the base model.
+        adapter_routing (`tuple[torch.Tensor, torch.Tensor]`, *optional*):
+            Per-token adapter selection built in [`GraniteSwitchModel.forward`]. `None` runs the base model.
         """
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            adapter_indices=adapter_indices,
+            adapter_routing=adapter_routing,
             cache=cache,
             position_embeddings=position_embeddings,
             **kwargs,
@@ -682,7 +515,7 @@ class GraniteSwitchDecoderLayer(GradientCheckpointingLayer):
 
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.shared_mlp(hidden_states, adapter_indices)
+        hidden_states = self.shared_mlp(hidden_states, adapter_routing)
         return residual + hidden_states * self.residual_multiplier
 
 
@@ -693,8 +526,8 @@ class GraniteSwitchShadowResidualDecoderLayer(GradientCheckpointingLayer):
 
     It holds exactly the parameters of [`GraniteSwitchDecoderLayer`] plus one `cross_stream`
     injection site, and the two layers are checkpoint-compatible everywhere else. Every module is
-    shared between the two streams -- the base stream simply calls them with `adapter_indices=None`,
-    which makes each switched LoRA linear fall back to its base weight -- and K/V always come from
+    shared between the two streams -- the base stream simply calls them with `adapter_routing=None`,
+    which skips every adapter bank -- and K/V always come from
     the base stream, so the cache stays base-clean.
     """
 
@@ -708,15 +541,10 @@ class GraniteSwitchShadowResidualDecoderLayer(GradientCheckpointingLayer):
         self.input_layernorm = GraniteSwitchRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = GraniteSwitchRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        # The one place the base stream feeds the adapter stream. Its base weight is zeroed in
-        # `GraniteSwitchPreTrainedModel._init_weights`, so the site contributes only the selected
-        # adapter's LoRA delta and a freshly built layer injects exactly nothing.
-        self.cross_stream = GraniteSwitchLoRALinear(
-            config.hidden_size,
-            config.hidden_size,
-            config.num_adapters,
-            config.cross_stream_rank,
-            bias=False,
+        # The one place the base stream feeds the adapter stream. It has no base projection, only the selected
+        # adapter's delta, and `down_proj` is zero-initialized, so a freshly built layer injects exactly nothing.
+        self.cross_stream = GraniteSwitchAdapterExperts(
+            config, config.hidden_size, config.hidden_size, rank=config.cross_stream_rank
         )
 
     @auto_docstring
@@ -728,7 +556,7 @@ class GraniteSwitchShadowResidualDecoderLayer(GradientCheckpointingLayer):
         attention_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        adapter_indices: torch.Tensor | None = None,
+        adapter_routing: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         r"""
@@ -739,8 +567,8 @@ class GraniteSwitchShadowResidualDecoderLayer(GradientCheckpointingLayer):
         base_hidden_states (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`):
             The frozen base stream. Positional, like `hidden_states`, so that gradients reach it
             under gradient checkpointing.
-        adapter_indices (`torch.Tensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Per-token adapter selection from `route_control_tokens`. `0` routes a token through the base model.
+        adapter_routing (`tuple[torch.Tensor, torch.Tensor]`, *optional*):
+            Per-token adapter selection built in [`GraniteSwitchModel.forward`]. `None` runs the base model.
         """
         residual, base_residual = hidden_states, base_hidden_states
         normed = self.input_layernorm(hidden_states)
@@ -751,7 +579,7 @@ class GraniteSwitchShadowResidualDecoderLayer(GradientCheckpointingLayer):
         base_attn_output, _, base_kv = self.self_attn(
             hidden_states=base_normed,
             attention_mask=attention_mask,
-            adapter_indices=None,
+            adapter_routing=None,
             cache=cache,
             position_embeddings=position_embeddings,
             return_kv=True,
@@ -762,7 +590,7 @@ class GraniteSwitchShadowResidualDecoderLayer(GradientCheckpointingLayer):
             hidden_states=normed,
             base_kv=base_kv,
             attention_mask=attention_mask,
-            adapter_indices=adapter_indices,
+            adapter_routing=adapter_routing,
             position_embeddings=position_embeddings,
             **kwargs,
         )
@@ -775,12 +603,12 @@ class GraniteSwitchShadowResidualDecoderLayer(GradientCheckpointingLayer):
         base_normed = self.post_attention_layernorm(base_hidden_states)
 
         base_mlp_output = self.shared_mlp(base_normed, None)
-        mlp_output = self.shared_mlp(normed, adapter_indices)
+        mlp_output = self.shared_mlp(normed, adapter_routing)
 
         hidden_states = residual + mlp_output * self.residual_multiplier
         base_hidden_states = base_residual + base_mlp_output * self.residual_multiplier
 
-        hidden_states = hidden_states + self.cross_stream(base_hidden_states, adapter_indices)
+        hidden_states = apply_adapters(hidden_states, base_hidden_states, self.cross_stream, adapter_routing)
         return hidden_states, base_hidden_states
 
 
@@ -798,8 +626,8 @@ class GraniteSwitchPreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
-    # The switched LoRA linears narrow their work to the adapters a batch actually selects, which
-    # is a data-dependent shape, so the model cannot be captured as a single static graph.
+    # Generation hands routing the whole sequence so far as `switch_input_ids`, which grows by one
+    # token a step, so a compiled forward would recompile on every step.
     _can_compile_fullgraph = False
     _supports_attention_backend = True
     # Both decoder layers are listed because they are siblings, not parent and child: a recorder on
@@ -809,30 +637,23 @@ class GraniteSwitchPreTrainedModel(PreTrainedModel):
         "hidden_states": [GraniteSwitchDecoderLayer, GraniteSwitchShadowResidualDecoderLayer],
         "attentions": GraniteSwitchAttention,
     }
-    # The published checkpoints carry the constructed tables of the reference implementation's router,
-    # which routing here derives from the config instead.
-    _keys_to_ignore_on_load_unexpected = [r"switch\.(codebook|control_to_substitute_lut)"]
+    # The published checkpoints carry the constructed tables of the reference implementation's router, which
+    # routing here derives from the config instead, and a `cross_stream` base weight that is all zeros.
+    _keys_to_ignore_on_load_unexpected = [
+        r"switch\.(codebook|control_to_substitute_lut)",
+        r"cross_stream\.base_layer\.weight",
+    ]
 
     @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
-        if isinstance(module, GraniteSwitchLoRALinear):
-            init.kaiming_uniform_(module.lora_A, a=5**0.5)
-            init.zeros_(module.lora_B)
-        elif isinstance(module, GraniteSwitchMergedLoRALinear):
-            for lora_A in module.lora_A_slices.parameters():
-                init.kaiming_uniform_(lora_A, a=5**0.5)
-            for lora_B in module.lora_B_slices.parameters():
-                init.zeros_(lora_B)
+        if isinstance(module, GraniteSwitchAdapterExperts):
+            # A zero `down_proj` is what makes a fresh adapter the identity.
+            init.kaiming_uniform_(module.up_proj, a=5**0.5)
+            init.zeros_(module.down_proj)
         elif isinstance(module, GraniteSwitchModel) and module.control_token_ids is not None:
             init.copy_(module.control_token_ids, torch.tensor(self.config.adapter_token_ids))
             init.copy_(module.substitute_token_ids, torch.tensor(self.config.adapter_substitute_token_ids))
-        elif isinstance(module, GraniteSwitchShadowResidualDecoderLayer):
-            # Children are initialized before their parent, so this overwrites the plain
-            # `nn.Linear` init that the `cross_stream` base weight just received -- which is the
-            # point, since a non-zero base weight would give the site a non-LoRA contribution. On a
-            # checkpoint load the restored tensor is already flagged initialized and this no-ops.
-            init.zeros_(module.cross_stream.base_layer.weight)
 
 
 def route_control_tokens(
@@ -954,7 +775,7 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
         # Routing also returns `input_ids` with every control token rewritten to its substitute id,
         # so the decoder embeds once and needs no token-exchange awareness of its own.
         # CODEPATH: `None` means base for every token, which is what an unroutable call gets.
-        adapter_indices = None
+        adapter_routing = None
         if self.control_token_ids is not None and routing_input_ids is not None:
             # Under `device_map` offloading the model's own buffers stay where the root module was
             # placed, which need not be where the ids arrive.
@@ -963,6 +784,12 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
                 routing_input_ids, self.control_token_ids.to(device), self.substitute_token_ids.to(device)
             )
             adapter_indices = adapter_indices[:, -seq_length:]
+            # Each adapter is an expert, and a token takes the one its control token picked. A token on the base
+            # model takes expert 0 at weight 0, so it adds nothing.
+            adapter_routing = (
+                (adapter_indices - 1).clamp(min=0).reshape(-1, 1),
+                (adapter_indices > 0).to(self.dtype).reshape(-1, 1),
+            )
             if input_ids is not None:
                 input_ids = exchanged_input_ids[:, -seq_length:]
 
@@ -986,7 +813,7 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
                     attention_mask=causal_mask,
                     cache=cache,
                     position_embeddings=position_embeddings,
-                    adapter_indices=adapter_indices,
+                    adapter_routing=adapter_routing,
                     **kwargs,
                 )
             else:
@@ -996,7 +823,7 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
                     attention_mask=causal_mask,
                     cache=cache,
                     position_embeddings=position_embeddings,
-                    adapter_indices=adapter_indices,
+                    adapter_routing=adapter_routing,
                     **kwargs,
                 )
 

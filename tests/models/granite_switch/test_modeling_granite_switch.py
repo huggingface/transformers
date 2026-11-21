@@ -56,10 +56,11 @@ class GraniteSwitchModelTester(CausalLMModelTester):
             self.adapter_token_ids = ADAPTER_TOKEN_IDS[:num_adapters]
             self.adapter_substitute_token_ids = ADAPTER_SUBSTITUTE_TOKEN_IDS[:num_adapters]
             self.adapter_names = [f"adapter_{index}" for index in range(num_adapters)]
-            self.max_lora_rank = 4
-            self.adapter_ranks = [4] * num_adapters
+            # `grouped_mm` needs 16-byte strides, so in 16-bit a rank must be a multiple of 8.
+            self.max_lora_rank = 8
+            self.adapter_ranks = [8] * num_adapters
         if dual_stream:
-            self.cross_stream_rank = 4
+            self.cross_stream_rank = 8
 
     def get_config(self):
         # The tester's `num_hidden_layers` is the decoder layer count the common tests check, but the
@@ -78,10 +79,26 @@ class GraniteSwitchModelTester(CausalLMModelTester):
 @require_torch
 class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = GraniteSwitchModelTester
-    # `lora_B` is zero-initialized, which is what makes a fresh adapter the identity. The chain rule
-    # then puts a zero on every `lora_A` gradient, so an untrained model legitimately has LoRA
-    # parameters with no gradient.
+    # Each adapter bank's `down_proj` (the LoRA B) is zero-initialized, which is what makes a fresh
+    # adapter the identity. The chain rule then puts a zero on every `up_proj` gradient, so an
+    # untrained model legitimately has adapter parameters with no gradient.
     test_all_params_have_gradient = False
+
+    @unittest.skip(
+        "The adapter banks are picked by control tokens, not by a learned router, so there are no router logits"
+    )
+    def test_moe_models_record_router_logits(self):
+        pass
+
+    @unittest.skip("The model has no tensor- or expert-parallel plan, so neither shards the adapter banks")
+    def test_moe_parallel_plans_shard_experts(self):
+        pass
+
+    def test_reverse_loading_mapping(self):
+        # The mapping covers both layouts, and only a Shadow Residual checkpoint has `cross_stream`,
+        # so the check needs a model that carries every key it names.
+        self.model_tester = GraniteSwitchModelTester(self, dual_stream=True)
+        super().test_reverse_loading_mapping()
 
     def _route(self, input_ids):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
@@ -190,13 +207,13 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         torch.testing.assert_close(from_ids.last_hidden_state, from_embeds.last_hidden_state, rtol=0, atol=0)
 
     def test_adapters_start_as_the_identity(self):
-        """`lora_B` is zero-initialized, so a freshly built model is still the base model."""
+        """Each bank's `down_proj` is zero-initialized, so a freshly built model is still the base model."""
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         model = GraniteSwitchModel(config)
-        lora_parameters = {name: parameter for name, parameter in model.named_parameters() if "lora_" in name}
-        self.assertTrue(lora_parameters)
-        for name, parameter in lora_parameters.items():
-            if "lora_B" in name:
+        adapter_parameters = {name: parameter for name, parameter in model.named_parameters() if "_adapters." in name}
+        self.assertTrue(adapter_parameters)
+        for name, parameter in adapter_parameters.items():
+            if name.endswith("down_proj"):
                 self.assertTrue(torch.all(parameter == 0.0), f"{name} should be zero-initialized")
             else:
                 self.assertTrue(torch.any(parameter != 0.0), f"{name} should not be zero-initialized")
@@ -208,7 +225,7 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         model = GraniteSwitchModel(config).to(torch_device).eval()
         self.assertIsNone(model.control_token_ids)
         self.assertEqual(len(model.layers), config.num_hidden_layers)
-        self.assertFalse(any("lora_" in name for name, _ in model.named_parameters()))
+        self.assertFalse(any("_adapters." in name for name, _ in model.named_parameters()))
         with torch.no_grad():
             model(**inputs)
 
@@ -218,7 +235,7 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         config, inputs = tester.prepare_config_and_inputs_for_common()
         dual_stream_model = GraniteSwitchForCausalLM(config).to(torch_device).eval()
         for layer in dual_stream_model.model.layers:
-            self.assertTrue(torch.all(layer.cross_stream.base_layer.weight == 0.0))
+            self.assertTrue(torch.all(layer.cross_stream.down_proj == 0.0))
 
         single_stream_config = config.to_dict()
         single_stream_config["dual_stream"] = False

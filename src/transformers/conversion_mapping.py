@@ -29,6 +29,7 @@ from .core_model_loading import (
     PermuteForRope,
     PrefixChange,
     Split,
+    Squeeze,
     Transpose,
     WeightConverter,
     WeightRenaming,
@@ -863,6 +864,66 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"block_sparse_moe\.router\.layer\.weight",
                 target_patterns="block_sparse_moe.router.weight",
             ),
+        ],
+        # The checkpoints store each projection as a LoRA linear: a `base_layer` and the adapters' `lora_A`/`lora_B`,
+        # stacked as `(num_adapters, 1, ...)`. Here the base is a plain linear and the adapters an experts bank beside it.
+        "granite_switch": [
+            WeightRenaming(r"self_attn\.o_proj\.base_layer\.weight", "self_attn.o_proj.weight"),
+            WeightRenaming(r"shared_mlp\.input_linear\.base_layer\.weight", "shared_mlp.input_linear.weight"),
+            WeightRenaming(r"shared_mlp\.output_linear\.base_layer\.weight", "shared_mlp.output_linear.weight"),
+            WeightConverter(
+                "self_attn.qkv_proj.base_layer.weight",
+                ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Split(dim=0)],
+            ),
+            WeightConverter(
+                "self_attn.qkv_proj.lora_A_slices.0", "self_attn.q_adapters.up_proj", operations=[Squeeze(dim=1)]
+            ),
+            WeightConverter(
+                "self_attn.qkv_proj.lora_A_slices.1", "self_attn.k_adapters.up_proj", operations=[Squeeze(dim=1)]
+            ),
+            WeightConverter(
+                "self_attn.qkv_proj.lora_A_slices.2", "self_attn.v_adapters.up_proj", operations=[Squeeze(dim=1)]
+            ),
+            WeightConverter(
+                "shared_mlp.input_linear.lora_A_slices.0",
+                "shared_mlp.gate_adapters.up_proj",
+                operations=[Squeeze(dim=1)],
+            ),
+            WeightConverter(
+                "shared_mlp.input_linear.lora_A_slices.1",
+                "shared_mlp.up_adapters.up_proj",
+                operations=[Squeeze(dim=1)],
+            ),
+            WeightConverter(
+                "self_attn.qkv_proj.lora_B_slices.0", "self_attn.q_adapters.down_proj", operations=[Squeeze(dim=1)]
+            ),
+            WeightConverter(
+                "self_attn.qkv_proj.lora_B_slices.1", "self_attn.k_adapters.down_proj", operations=[Squeeze(dim=1)]
+            ),
+            WeightConverter(
+                "self_attn.qkv_proj.lora_B_slices.2", "self_attn.v_adapters.down_proj", operations=[Squeeze(dim=1)]
+            ),
+            WeightConverter(
+                "shared_mlp.input_linear.lora_B_slices.0",
+                "shared_mlp.gate_adapters.down_proj",
+                operations=[Squeeze(dim=1)],
+            ),
+            WeightConverter(
+                "shared_mlp.input_linear.lora_B_slices.1",
+                "shared_mlp.up_adapters.down_proj",
+                operations=[Squeeze(dim=1)],
+            ),
+            WeightConverter("self_attn.o_proj.lora_A", "self_attn.o_adapters.up_proj", operations=[Squeeze(dim=1)]),
+            WeightConverter("self_attn.o_proj.lora_B", "self_attn.o_adapters.down_proj", operations=[Squeeze(dim=1)]),
+            WeightConverter(
+                "shared_mlp.output_linear.lora_A", "shared_mlp.output_adapters.up_proj", operations=[Squeeze(dim=1)]
+            ),
+            WeightConverter(
+                "shared_mlp.output_linear.lora_B", "shared_mlp.output_adapters.down_proj", operations=[Squeeze(dim=1)]
+            ),
+            WeightConverter("cross_stream.lora_A", "cross_stream.up_proj", operations=[Squeeze(dim=1)]),
+            WeightConverter("cross_stream.lora_B", "cross_stream.down_proj", operations=[Squeeze(dim=1)]),
         ],
         "GraniteSpeechModel": [
             WeightRenaming(source_patterns=r"^language_model.model", target_patterns="language_model"),
