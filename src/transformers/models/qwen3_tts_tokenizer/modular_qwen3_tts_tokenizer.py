@@ -41,7 +41,7 @@ from ..qwen3_omni_moe.modeling_qwen3_omni_moe import (
     Qwen3OmniMoeCausalConvNet,
     Qwen3OmniMoeCode2Wav,
     Qwen3OmniMoeCode2WavAttention,
-    Qwen3OmniMoeCode2WavDecoderBlock,
+    Qwen3OmniMoeCode2WavDecoderResidualUnit,
     Qwen3OmniMoeCode2WavTransformerLayer,
     Qwen3OmniMoeCode2WavTransformerModel,
     Qwen3OmniMoeConvNeXtBlock,
@@ -281,14 +281,11 @@ class Qwen3TTSTokenizerPreTrainedModel(MimiPreTrainedModel):
     _can_compile_fullgraph = False
 
 
-class Qwen3TTSTokenizerDecoderBlock(Qwen3OmniMoeCode2WavDecoderBlock):
-    config: Qwen3TTSTokenizerDecoderConfig
-
-    def __init__(self, config: Qwen3TTSTokenizerDecoderConfig, layer_idx):
-        super().__init__(config, layer_idx)
-
-
 class Qwen3TTSTokenizerSnakeBeta(Qwen2_5OmniSnakeBeta):
+    pass
+
+
+class Qwen3TTSTokenizerDecoderResidualUnit(Qwen3OmniMoeCode2WavDecoderResidualUnit):
     pass
 
 
@@ -346,35 +343,79 @@ class Qwen3TTSTokenizerDecoderUpsampleLayer(nn.Module):
         return self.convnext(hidden_states)
 
 
+class Qwen3TTSTokenizerDecoderStem(nn.Module):
+    """Maps the quantized latents to the waveform decoder's width: projection, transformer, and upsampling stages."""
+
+    def __init__(self, config: Qwen3TTSTokenizerDecoderConfig):
+        super().__init__()
+        self.conv = Qwen3TTSTokenizerCausalConvNet(config.codebook_dim, config.latent_dim, kernel_size=3)
+        self.input_proj = nn.Linear(config.latent_dim, config.hidden_size)
+        self.transformer = Qwen3TTSTokenizerDecoderTransformerModel(config)
+        self.output_proj = nn.Linear(config.hidden_size, config.latent_dim)
+        self.upsample_layers = nn.ModuleList(
+            [Qwen3TTSTokenizerDecoderUpsampleLayer(config, idx) for idx in range(len(config.upsampling_ratios))]
+        )
+        self.out_conv = Qwen3TTSTokenizerCausalConvNet(config.latent_dim, config.decoder_dim, kernel_size=7)
+
+    def forward(self, hidden_states):
+        hidden_states = self.conv(hidden_states).transpose(1, 2)
+        hidden_states = self.input_proj(hidden_states)
+        hidden_states = self.transformer(inputs_embeds=hidden_states).last_hidden_state
+        hidden_states = self.output_proj(hidden_states).transpose(1, 2)
+        for layer in self.upsample_layers:
+            hidden_states = layer(hidden_states)
+        return self.out_conv(hidden_states)
+
+
+class Qwen3TTSTokenizerDecoderLayer(nn.Module):
+    """Waveform decoder layer: activation, upsampling transposed convolution and dilated residual units."""
+
+    def __init__(self, config: Qwen3TTSTokenizerDecoderConfig, layer_idx: int):
+        super().__init__()
+        in_dim = config.decoder_dim // 2**layer_idx
+        out_dim = config.decoder_dim // 2 ** (layer_idx + 1)
+        upsample_rate = config.upsample_rates[layer_idx]
+        self.activation = Qwen3TTSTokenizerSnakeBeta(in_dim)
+        self.convtr = Qwen3TTSTokenizerCausalTransConvNet(in_dim, out_dim, 2 * upsample_rate, upsample_rate)
+        self.residual_units = nn.ModuleList(
+            [Qwen3TTSTokenizerDecoderResidualUnit(out_dim, dilation) for dilation in (1, 3, 9)]
+        )
+
+    def forward(self, hidden_states):
+        hidden_states = self.convtr(self.activation(hidden_states))
+        for unit in self.residual_units:
+            hidden_states = unit(hidden_states)
+        return hidden_states
+
+
+class Qwen3TTSTokenizerDecoderHead(nn.Module):
+    """Final activation and convolution to a mono waveform, clamped to [-1, 1]."""
+
+    def __init__(self, config: Qwen3TTSTokenizerDecoderConfig):
+        super().__init__()
+        output_dim = config.decoder_dim // 2 ** len(config.upsample_rates)
+        self.activation = Qwen3TTSTokenizerSnakeBeta(output_dim)
+        self.conv = Qwen3TTSTokenizerCausalConvNet(output_dim, 1, kernel_size=7)
+
+    def forward(self, hidden_states):
+        return self.conv(self.activation(hidden_states)).clamp(min=-1, max=1)
+
+
 @auto_docstring
 class Qwen3TTSTokenizerDecoderModel(Qwen3OmniMoeCode2Wav):
     config: Qwen3TTSTokenizerDecoderConfig
     config_class = Qwen3TTSTokenizerDecoderConfig
     base_model_prefix = "decoder"
-    _no_split_modules = ["Qwen3TTSTokenizerCode2WavTransformerLayer", "Qwen3TTSTokenizerDecoderBlock"]
+    _no_split_modules = ["Qwen3TTSTokenizerCode2WavTransformerLayer", "Qwen3TTSTokenizerDecoderLayer"]
 
     def __init__(self, config: Qwen3TTSTokenizerDecoderConfig):
         Qwen3TTSTokenizerPreTrainedModel.__init__(self, config)
         self.total_upsample = math.prod(config.upsample_rates) * math.prod(config.upsampling_ratios)
-        self.pre_transformer = Qwen3TTSTokenizerDecoderTransformerModel(config)
-        self.input_proj = nn.Linear(config.latent_dim, config.hidden_size)
-        self.output_proj = nn.Linear(config.hidden_size, config.latent_dim)
-
-        self.pre_conv = Qwen3TTSTokenizerCausalConvNet(config.codebook_dim, config.latent_dim, kernel_size=3)
-
-        self.upsample = nn.ModuleList(
-            [Qwen3TTSTokenizerDecoderUpsampleLayer(config, idx) for idx in range(len(config.upsampling_ratios))]
+        self.stem = Qwen3TTSTokenizerDecoderStem(config)
+        self.conv_layers = nn.ModuleList(
+            [Qwen3TTSTokenizerDecoderLayer(config, idx) for idx in range(len(config.upsample_rates))]
         )
-
-        decoder = [Qwen3TTSTokenizerCausalConvNet(config.latent_dim, config.decoder_dim, 7)]
-        for i in range(len(config.upsample_rates)):
-            decoder.append(Qwen3TTSTokenizerDecoderBlock(config, i))
-        output_dim = config.decoder_dim // 2 ** len(config.upsample_rates)
-        decoder += [
-            Qwen3TTSTokenizerSnakeBeta(output_dim),
-            Qwen3TTSTokenizerCausalConvNet(output_dim, 1, 7),
-        ]
-        self.decoder = nn.ModuleList(decoder)
+        self.head = Qwen3TTSTokenizerDecoderHead(config)
         self.post_init()
 
     @auto_docstring
@@ -383,17 +424,10 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3OmniMoeCode2Wav):
         quantized_representation (`torch.FloatTensor` of shape `(batch_size, codebook_dim, sequence_length)`):
             Quantized continuous representation to decode into waveform values.
         """
-        hidden = self.pre_conv(quantized_representation).transpose(1, 2)
-        hidden = self.input_proj(hidden)
-        hidden = self.pre_transformer(inputs_embeds=hidden).last_hidden_state
-        hidden = self.output_proj(hidden)
-        hidden = hidden.permute(0, 2, 1)
-        for layer in self.upsample:
-            hidden = layer(hidden)
-        wav = hidden
-        for block in self.decoder:
-            wav = block(wav)
-        return wav.clamp(min=-1, max=1)
+        hidden_states = self.stem(quantized_representation)
+        for layer in self.conv_layers:
+            hidden_states = layer(hidden_states)
+        return self.head(hidden_states)
 
 
 @auto_docstring(

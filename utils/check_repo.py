@@ -148,7 +148,6 @@ PRIVATE_MODELS = [
     "VoxtralRealtimeTextModel",
     "VoxtralRealtimeTextForCausalLM",
     "VoxtralRealtimeTextPreTrainedModel",
-    "Qwen3TTSTokenizerDecoderBlock",
     "Qwen3TTSTokenizerDecoderTransformerModel",
 ]
 

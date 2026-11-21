@@ -301,16 +301,31 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(source_patterns=r"\.vq\.layers\.", target_patterns=".layers."),
             WeightRenaming(source_patterns=r"\._codebook\.", target_patterns=".codebook."),
             WeightRenaming(source_patterns=r"\.embedding_sum", target_patterns=".embed_sum"),
-            WeightRenaming(
-                source_patterns=r"decoder\.pre_transformer\.input_proj\.", target_patterns="decoder.input_proj."
-            ),
-            WeightRenaming(
-                source_patterns=r"decoder\.pre_transformer\.output_proj\.", target_patterns="decoder.output_proj."
-            ),
         ],
         "qwen3_tts_tokenizer_decoder": [
-            WeightRenaming(source_patterns=r"upsample\.(\d+)\.0\.", target_patterns=r"upsample.\1.convtr."),
-            WeightRenaming(source_patterns=r"upsample\.(\d+)\.1\.", target_patterns=r"upsample.\1.convnext."),
+            WeightRenaming(source_patterns=r"block\.0\.", target_patterns="activation."),
+            WeightRenaming(source_patterns=r"block\.1\.", target_patterns="convtr."),
+            WeightRenaming(source_patterns=r"block\.2\.", target_patterns="residual_units.0."),
+            WeightRenaming(source_patterns=r"block\.3\.", target_patterns="residual_units.1."),
+            WeightRenaming(source_patterns=r"block\.4\.", target_patterns="residual_units.2."),
+            WeightRenaming(source_patterns=r"decoder\.0\.", target_patterns="stem.out_conv."),
+            WeightRenaming(source_patterns=r"decoder\.1\.", target_patterns="conv_layers.0."),
+            WeightRenaming(source_patterns=r"decoder\.2\.", target_patterns="conv_layers.1."),
+            WeightRenaming(source_patterns=r"decoder\.3\.", target_patterns="conv_layers.2."),
+            WeightRenaming(source_patterns=r"decoder\.4\.", target_patterns="conv_layers.3."),
+            WeightRenaming(source_patterns=r"decoder\.5\.", target_patterns="head.activation."),
+            WeightRenaming(source_patterns=r"decoder\.6\.", target_patterns="head.conv."),
+            WeightRenaming(source_patterns=r"pre_conv\.", target_patterns="stem.conv."),
+            WeightRenaming(source_patterns=r"pre_transformer\.input_proj\.", target_patterns="stem.input_proj."),
+            WeightRenaming(source_patterns=r"pre_transformer\.output_proj\.", target_patterns="stem.output_proj."),
+            WeightRenaming(source_patterns=r"pre_transformer\.layers\.", target_patterns="stem.transformer.layers."),
+            WeightRenaming(source_patterns=r"pre_transformer\.norm\.", target_patterns="stem.transformer.norm."),
+            WeightRenaming(
+                source_patterns=r"upsample\.(\d+)\.0\.", target_patterns=r"stem.upsample_layers.\1.convtr."
+            ),
+            WeightRenaming(
+                source_patterns=r"upsample\.(\d+)\.1\.", target_patterns=r"stem.upsample_layers.\1.convnext."
+            ),
         ],
         "qwen3_tts_tokenizer_encoder": [
             WeightRenaming(source_patterns=r"encoder\.layers\.", target_patterns="encoder_seanet.layers."),
