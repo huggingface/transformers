@@ -273,10 +273,6 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
     def input_sampling_rate(self) -> int:
         return self.encoder_config.sampling_rate
 
-    @classmethod
-    def from_json_file(cls, json_file):
-        return cls.from_dict(cls._dict_from_json_file(json_file))
-
 
 __all__ = [
     "Qwen3TTSTokenizerConfig",
