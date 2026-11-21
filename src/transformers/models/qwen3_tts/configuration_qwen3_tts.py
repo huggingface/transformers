@@ -234,8 +234,6 @@ class Qwen3TTSConfig(PreTrainedConfig):
     audio_config (`Union[AutoConfig, dict]`, *optional*):
         Configuration of the audio tokenizer used by the processor to encode and decode audio codes.
         Defaults to [`Qwen3TTSTokenizerConfig`].
-    tts_model_size (`str`, *optional*):
-        Size of the TTS model.
     im_start_token_id (`int`, *optional*, defaults to 151644):
         The beginning-of-image token ID (used as special marker in input).
     im_end_token_id (`int`, *optional*, defaults to 151645):
@@ -260,7 +258,6 @@ class Qwen3TTSConfig(PreTrainedConfig):
     audio_config: dict | PreTrainedConfig | None = None
     talker_config: dict | PreTrainedConfig | None = None
     speaker_encoder_config: dict | PreTrainedConfig | None = None
-    tts_model_size: str | None = None
     im_start_token_id: int | None = 151644
     im_end_token_id: int | None = 151645
     tts_pad_token_id: int | None = 151671

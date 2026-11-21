@@ -1318,7 +1318,6 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
             # CODEPATH: base checkpoints only; the others never resample a reference clip
             config.speaker_encoder_config.sample_rate if config.speaker_encoder_config is not None else 24000
         )
-        self.tts_model_size = getattr(config, "tts_model_size", "base")
 
         # Initialize weights and apply final processing
         self.post_init()
