@@ -396,6 +396,50 @@ class Transpose(ConversionOps):
         return Transpose(dim0=self.dim1, dim1=self.dim0, check_dims=self.check_dims)
 
 
+class Squeeze(ConversionOps):
+    """Drop the size-1 dimension `dim` of a tensor."""
+
+    def __init__(self, dim: int = 0):
+        self.dim = dim
+
+    @torch.no_grad
+    def convert(
+        self, input_dict: dict[str, torch.Tensor], source_patterns: list[str], target_patterns: list[str], **kwargs
+    ) -> dict[str, torch.Tensor]:
+        if len(input_dict) != 1 or len(target_patterns) != 1:
+            raise ValueError("Undefined Operation encountered!")
+        tensors = next(iter(input_dict.values()))
+        tensor = tensors[0] if isinstance(tensors, list) else tensors
+        if tensor.size(self.dim) != 1:
+            raise ValueError(f"Cannot squeeze dim {self.dim} of a tensor of shape {tuple(tensor.shape)}")
+        return {target_patterns[0]: tensor.squeeze(self.dim)}
+
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return Unsqueeze(self.dim)
+
+
+class Unsqueeze(ConversionOps):
+    """Insert a size-1 dimension at `dim` of a tensor."""
+
+    def __init__(self, dim: int = 0):
+        self.dim = dim
+
+    @torch.no_grad
+    def convert(
+        self, input_dict: dict[str, torch.Tensor], source_patterns: list[str], target_patterns: list[str], **kwargs
+    ) -> dict[str, torch.Tensor]:
+        if len(input_dict) != 1 or len(target_patterns) != 1:
+            raise ValueError("Undefined Operation encountered!")
+        tensors = next(iter(input_dict.values()))
+        tensor = tensors[0] if isinstance(tensors, list) else tensors
+        return {target_patterns[0]: tensor.unsqueeze(self.dim)}
+
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return Squeeze(self.dim)
+
+
 class Conv3dToLinear(ConversionOps):
     """Conv3d weights → flattened Linear layout."""
 
