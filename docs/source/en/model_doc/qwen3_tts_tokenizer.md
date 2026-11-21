@@ -175,8 +175,9 @@ print("Audio values shape:", output.audio_values.shape)
 
 ## Qwen3TTSTokenizerConfig
 
-Configure non-default quantizers through `acoustic_quantizer_config` and `semantic_quantizer_config`.
-Quantizer settings are not inferred from legacy fields inside `encoder_config` or `decoder_config`.
+Configure non-default quantizers through `quantizer_config`: `num_quantizers` counts all codebooks and the first
+`num_semantic_quantizers` of them are semantic. Quantizer settings are not inferred from legacy fields inside
+`encoder_config` or `decoder_config`.
 
 [[autodoc]] Qwen3TTSTokenizerConfig
 
@@ -190,13 +191,9 @@ The encoder frame rate is derived as `sampling_rate / frame_size`, rather than s
 
 [[autodoc]] Qwen3TTSTokenizerDecoderConfig
 
-## Qwen3TTSTokenizerAcousticQuantizerConfig
+## Qwen3TTSTokenizerQuantizerConfig
 
-[[autodoc]] Qwen3TTSTokenizerAcousticQuantizerConfig
-
-## Qwen3TTSTokenizerSemanticQuantizerConfig
-
-[[autodoc]] Qwen3TTSTokenizerSemanticQuantizerConfig
+[[autodoc]] Qwen3TTSTokenizerQuantizerConfig
 
 ## Qwen3TTSTokenizerModel
 
