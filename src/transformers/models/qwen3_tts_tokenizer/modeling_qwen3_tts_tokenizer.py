@@ -1269,7 +1269,6 @@ class Qwen3TTSTokenizerDecoderHead(nn.Module):
 
 @auto_docstring
 class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
-    input_modalities = ("audio",)
     config: Qwen3TTSTokenizerDecoderConfig
     config_class = Qwen3TTSTokenizerDecoderConfig
     base_model_prefix = "decoder"
@@ -1295,18 +1294,6 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
         for layer in self.conv_layers:
             hidden_states = layer(hidden_states)
         return self.head(hidden_states)
-
-    def chunked_decode(self, codes, chunk_size=300, left_context_size=25):
-        wavs = []
-        start_index = 0
-        while start_index < codes.shape[-1]:
-            end_index = min(start_index + chunk_size, codes.shape[-1])
-            context_size = left_context_size if start_index - left_context_size > 0 else start_index
-            codes_chunk = codes[..., start_index - context_size : end_index]
-            wav_chunk = self(codes_chunk)
-            wavs.append(wav_chunk[..., context_size * self.total_upsample :])
-            start_index = end_index
-        return torch.cat(wavs, dim=-1)
 
 
 class Qwen3TTSTokenizerConv1dPaddingCache:
@@ -1796,11 +1783,17 @@ class Qwen3TTSTokenizerModel(Qwen3TTSTokenizerPreTrainedModel, PreTrainedAudioTo
 
         if audio_codes is not None:
             latents = self.quantizer.decode(audio_codes.transpose(1, 2))
-        audio_values = self.decoder.chunked_decode(
-            latents,
-            chunk_size=self.decoder.config.decoder_chunk_size,
-            left_context_size=self.decoder.config.decoder_left_context_size,
-        ).squeeze(1)
+        chunk_size = self.decoder.config.decoder_chunk_size
+        left_context_size = self.decoder.config.decoder_left_context_size
+        wavs = []
+        start_index = 0
+        while start_index < latents.shape[-1]:
+            end_index = min(start_index + chunk_size, latents.shape[-1])
+            context_size = left_context_size if start_index - left_context_size > 0 else start_index
+            wav_chunk = self.decoder(latents[..., start_index - context_size : end_index])
+            wavs.append(wav_chunk[..., context_size * self.decoder.total_upsample :])
+            start_index = end_index
+        audio_values = torch.cat(wavs, dim=-1).squeeze(1)
 
         return Qwen3TTSTokenizerDecoderOutput(audio_values=audio_values)
 
