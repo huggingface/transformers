@@ -125,8 +125,6 @@ class Qwen3TTSTalkerCodePredictorConfig(PreTrainedConfig):
         Number of code groups (codebooks).
     """
 
-    keys_to_ignore_at_inference = ["past_key_values"]
-
     vocab_size: int | None = 2048
     hidden_size: int | None = 1024
     intermediate_size: int | None = 3072
@@ -200,7 +198,6 @@ class Qwen3TTSTalkerConfig(PreTrainedConfig):
     """
 
     base_config_key = "talker_config"
-    keys_to_ignore_at_inference = ["past_key_values"]
     sub_configs = {"code_predictor_config": Qwen3TTSTalkerCodePredictorConfig}
     # The talker applies mRoPE on top of a standard rotary embedding, so `mrope_section` rides along
     # in `rope_parameters` without being part of the `default` rope schema. Same handling as Qwen2-VL.
@@ -605,7 +602,7 @@ class Qwen3TTSTalkerCodePredictorModelForConditionalGeneration(Qwen3TTSPreTraine
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -630,7 +627,7 @@ class Qwen3TTSTalkerCodePredictorModelForConditionalGeneration(Qwen3TTSPreTraine
             input_ids=None,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
@@ -674,7 +671,7 @@ class Qwen3TTSTalkerCodePredictorModelForConditionalGeneration(Qwen3TTSPreTraine
         return Qwen3TTSTalkerCodePredictorOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             generation_steps=next_generation_step,
@@ -907,7 +904,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -952,7 +949,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
                 raise ValueError(
                     "Teacher forcing requires `input_ids` and either `speaker_embeddings` or `input_features`."
                 )
-            if inputs_embeds is not None or past_key_values is not None:
+            if inputs_embeds is not None or cache is not None:
                 raise ValueError("Teacher forcing cannot be combined with `inputs_embeds` or a generation cache.")
             inputs_embeds, attention_mask, audio_positions, eos_positions = self._prepare_teacher_forcing_inputs(
                 input_ids, attention_mask, audio_codes, audio_attention_mask, speaker_embeddings
@@ -971,7 +968,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
             input_ids=None,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
@@ -1045,7 +1042,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         return Qwen3TTSTalkerOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             talker_loss=talker_loss,

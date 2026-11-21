@@ -77,7 +77,7 @@ class Qwen3TTSCodePredictorTrainingTest(unittest.TestCase):
                     for index in range(2):
                         output = model(
                             input_ids=codes[:, index : index + 1],
-                            past_key_values=output.past_key_values,
+                            cache=output.cache,
                             generation_steps=output.generation_steps,
                             use_cache=True,
                         )
@@ -473,15 +473,17 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
         predictor_layer = model.code_predictor.model.layers[0]
         self.assertTrue(talker_layer.gradient_checkpointing)
         self.assertTrue(predictor_layer.gradient_checkpointing)
+        # Checkpointing wraps the layer's class-level `forward`, so the backward recompute bypasses an instance patch
+        # on the layer itself; count calls to a submodule inside the checkpointed region instead.
         with (
-            patch.object(talker_layer, "forward", wraps=talker_layer.forward) as talker_forward,
-            patch.object(predictor_layer, "forward", wraps=predictor_layer.forward) as predictor_forward,
+            patch.object(talker_layer.mlp, "forward", wraps=talker_layer.mlp.forward) as talker_forward,
+            patch.object(predictor_layer.mlp, "forward", wraps=predictor_layer.mlp.forward) as predictor_forward,
         ):
             actual = model(**inputs, labels=inputs["audio_codes"])
             actual.loss.backward()
         self.assertGreater(talker_forward.call_count, 1)
         self.assertGreater(predictor_forward.call_count, 1)
-        self.assertIsNone(actual.past_key_values)
+        self.assertIsNone(actual.cache)
         torch.testing.assert_close(actual.loss, reference.loss)
         for name, parameter in model.named_parameters():
             if name in gradients:
@@ -866,7 +868,7 @@ class Qwen3TTSForwardTest(unittest.TestCase):
             prefill = model(input_ids=input_ids, attention_mask=mask, use_cache=True)
             model(input_ids=next_ids, attention_mask=torch.ones_like(next_ids), use_cache=False)
             cached = model(
-                input_ids=next_ids, attention_mask=full_mask, past_key_values=prefill.past_key_values, use_cache=True
+                input_ids=next_ids, attention_mask=full_mask, cache=prefill.cache, use_cache=True
             )
             full = model(input_ids=torch.cat([input_ids, next_ids], dim=1), attention_mask=full_mask, use_cache=False)
         torch.testing.assert_close(cached.logits[:, -1], full.logits[:, -1], atol=1e-6, rtol=1e-5)
@@ -1016,6 +1018,10 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, unittest.TestC
 
     def test_config(self):
         self.config_tester.run_common_tests()
+
+    @unittest.skip("New model: `cache` only, no `past_key_values` BC")
+    def test_bc_cache_name_forward(self):
+        pass
 
     def test_talker_config_accepts_checkpoint_metadata(self):
         config = Qwen3TTSConfig(
