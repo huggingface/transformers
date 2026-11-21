@@ -21,14 +21,14 @@ from torch import nn
 
 from ...activations import ACT2FN
 from ...cache_utils import Cache
-from ...configuration_utils import PreTrainedConfig
+from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...generation import GenerationMixin
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_rope_utils import RopeParameters
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.import_utils import is_torchdynamo_compiling
-from ..auto import CONFIG_MAPPING, AutoConfig
+from ..auto import AutoConfig
 from ..qwen2_5_omni.configuration_qwen2_5_omni import Qwen2_5OmniDiTConfig
 from ..qwen2_5_omni.modeling_qwen2_5_omni import (
     ECAPA_TimeDelayNet,
@@ -125,6 +125,8 @@ class Qwen3TTSTalkerCodePredictorConfig(PreTrainedConfig):
         Number of code groups (codebooks).
     """
 
+    default_theta = 500000.0
+
     vocab_size: int | None = 2048
     hidden_size: int | None = 1024
     intermediate_size: int | None = 3072
@@ -151,8 +153,6 @@ class Qwen3TTSTalkerCodePredictorConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         self.sliding_window = self.sliding_window if self.use_sliding_window else None
         self.num_key_value_heads = self.num_key_value_heads or self.num_attention_heads
-        if self.rope_parameters is None:
-            self.rope_parameters = {"rope_type": "default", "rope_theta": 500000.0}
         if self.layer_types is None:
             self.layer_types = [
                 "sliding_attention"
@@ -198,7 +198,8 @@ class Qwen3TTSTalkerConfig(PreTrainedConfig):
     """
 
     base_config_key = "talker_config"
-    sub_configs = {"code_predictor_config": Qwen3TTSTalkerCodePredictorConfig}
+    sub_configs_defaults = {"code_predictor_config": Qwen3TTSTalkerCodePredictorConfig}
+    default_theta = 500000.0
     # The talker applies mRoPE on top of a standard rotary embedding, so `mrope_section` rides along
     # in `rope_parameters` without being part of the `default` rope schema. Same handling as Qwen2-VL.
     ignore_keys_at_rope_validation = {"mrope_section"}
@@ -239,16 +240,9 @@ class Qwen3TTSTalkerConfig(PreTrainedConfig):
     pad_token_id: int | None = None
 
     def __post_init__(self, **kwargs):
-        if self.code_predictor_config is None:
-            self.code_predictor_config = Qwen3TTSTalkerCodePredictorConfig()
-            logger.info("code_predictor_config is None. Initializing code_predictor model with default values")
-        elif isinstance(self.code_predictor_config, dict):
-            self.code_predictor_config = Qwen3TTSTalkerCodePredictorConfig(**self.code_predictor_config)
-
         self.sliding_window = self.sliding_window if self.use_sliding_window else None
         self.num_key_value_heads = self.num_key_value_heads or self.num_attention_heads
-        if self.rope_parameters is None:
-            self.rope_parameters = {"rope_type": "default", "rope_theta": 500000.0}
+        self.rope_parameters = self.rope_parameters if self.rope_parameters is not None else {}
         half_dim = (getattr(self, "head_dim", None) or self.hidden_size // self.num_attention_heads) // 2
         self.rope_parameters.setdefault(
             "mrope_section", [half_dim // 3, half_dim // 3, half_dim - 2 * (half_dim // 3)]
@@ -289,10 +283,11 @@ class Qwen3TTSConfig(PreTrainedConfig):
     """
 
     model_type = "qwen3_tts"
-    sub_configs = {
-        "audio_config": AutoConfig,
+    sub_configs_defaults = {
+        "audio_config": SubConfigSpec(config_class=AutoConfig, model_type="qwen3_tts_tokenizer_12hz"),
         "talker_config": Qwen3TTSTalkerConfig,
-        "speaker_encoder_config": Qwen3TTSSpeakerEncoderConfig,
+        # Only voice-cloning ("base") checkpoints ship a speaker encoder.
+        "speaker_encoder_config": SubConfigSpec(config_class=Qwen3TTSSpeakerEncoderConfig, optional=True),
     }
 
     audio_config: dict | PreTrainedConfig | None = None
@@ -304,26 +299,6 @@ class Qwen3TTSConfig(PreTrainedConfig):
     tts_bos_token_id: int | None = 151672
     tts_eos_token_id: int | None = 151673
     code_predictor_loss_weight: float = 0.3
-
-    def __post_init__(self, **kwargs):
-        # Original checkpoints identify the codec with a string rather than a nested configuration.
-        kwargs.pop("tokenizer_type", None)
-        if isinstance(self.audio_config, dict):
-            model_type = self.audio_config.get("model_type", "qwen3_tts_tokenizer_12hz")
-            self.audio_config = CONFIG_MAPPING[model_type].from_dict(self.audio_config)
-        elif self.audio_config is None:
-            self.audio_config = CONFIG_MAPPING["qwen3_tts_tokenizer_12hz"]()
-
-        if self.talker_config is None:
-            self.talker_config = Qwen3TTSTalkerConfig()
-            logger.info("talker_config is None. Initializing talker model with default values")
-        elif isinstance(self.talker_config, dict):
-            self.talker_config = Qwen3TTSTalkerConfig(**self.talker_config)
-
-        # A speaker encoder is only present for voice-cloning ("base") checkpoints; leave it None otherwise.
-        if isinstance(self.speaker_encoder_config, dict):
-            self.speaker_encoder_config = Qwen3TTSSpeakerEncoderConfig(**self.speaker_encoder_config)
-        super().__post_init__(**kwargs)
 
     def get_text_config(self, *args, **kwargs):
         """Defaulting to the talker config: it is the decoder that generates codec tokens and owns the cache."""
