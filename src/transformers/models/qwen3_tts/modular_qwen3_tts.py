@@ -397,10 +397,6 @@ class Qwen3TTSDecoderLayer(Qwen3DecoderLayer):
         self.attention_type = config.layer_types[layer_idx]
 
 
-# Components (TimeDelayNetBlock, SqueezeExcitationRes2NetBlock,
-# AttentiveStatisticsPooling) imported from qwen2_5_omni.
-
-
 class Qwen3TTSSpeakerEncoder(ECAPA_TimeDelayNet):
     """ECAPA-TDNN speaker encoder (inherited from qwen2_5_omni)."""
 
