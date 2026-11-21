@@ -185,7 +185,6 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 feature_extractor.save_pretrained(source)
                 config = Qwen3TTSModelTester(self).get_config(with_speaker_encoder=True)
                 config.audio_config = codec.config
-                config.im_start_token_id, config.im_end_token_id = 1, 2
                 config.talker_config.text_vocab_size = len(tokenizer)
                 config.talker_config.vocab_size = 3072
                 config.talker_config.codec_eos_token_id = 2150
@@ -195,6 +194,8 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 reference = Qwen3TTSForConditionalGeneration(config).eval()
                 original_config = config.to_dict()
                 original_config.pop("audio_config")
+                for name in ("pad", "bos", "eos"):
+                    original_config[f"tts_{name}_token_id"] = original_config.pop(f"audio_{name}_token_id")
                 talker = original_config["talker_config"]
                 rope = talker.pop("rope_parameters")
                 talker["rope_theta"] = rope.pop("rope_theta")

@@ -199,11 +199,9 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
         audio_config=audio_config,
         talker_config=talker_filtered,
         speaker_encoder_config=speaker_encoder_dict,
-        im_start_token_id=original_config.get("im_start_token_id", 151644),
-        im_end_token_id=original_config.get("im_end_token_id", 151645),
-        tts_pad_token_id=original_config.get("tts_pad_token_id", 151671),
-        tts_bos_token_id=original_config.get("tts_bos_token_id", 151672),
-        tts_eos_token_id=original_config.get("tts_eos_token_id", 151673),
+        audio_pad_token_id=original_config.get("tts_pad_token_id", 151671),
+        audio_bos_token_id=original_config.get("tts_bos_token_id", 151672),
+        audio_eos_token_id=original_config.get("tts_eos_token_id", 151673),
     )
 
     return config

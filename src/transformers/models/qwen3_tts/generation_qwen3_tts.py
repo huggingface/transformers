@@ -131,7 +131,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         is_first_iteration=False,
         past_hidden=None,
         trailing_text_hidden=None,
-        tts_pad_embed=None,
+        audio_pad_embed=None,
         generation_step=None,
         subtalker_dosample=None,
         subtalker_top_p=None,
@@ -180,7 +180,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             if generation_step < trailing_text_hidden.shape[1]:
                 codec_embeds = codec_embeds + trailing_text_hidden[:, generation_step : generation_step + 1]
             else:
-                codec_embeds = codec_embeds + tts_pad_embed
+                codec_embeds = codec_embeds + audio_pad_embed
             model_inputs["input_ids"] = None
             model_inputs["inputs_embeds"] = codec_embeds
         return model_inputs
@@ -218,13 +218,13 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         text_id: torch.Tensor,
         ref_id: torch.Tensor,
         ref_code: torch.Tensor,
-        tts_pad_embed: torch.Tensor,
-        tts_eos_embed: torch.Tensor,
+        audio_pad_embed: torch.Tensor,
+        audio_eos_embed: torch.Tensor,
         non_streaming_mode: bool,
     ):
         # text embed (ref id + text id + eos) 1 T1 D
         text_embed = self.text_projection(self.get_text_embeddings()(torch.cat([ref_id, text_id], dim=-1)))
-        text_embed = torch.cat([text_embed, tts_eos_embed], dim=1)
+        text_embed = torch.cat([text_embed, audio_eos_embed], dim=1)
         # codec embed (codec bos + codec) 1 T2 D
         codec_embed = []
         for i in range(self.config.talker_config.num_code_groups):
@@ -257,14 +257,14 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                     dtype=text_id.dtype,
                 )
             )
-            icl_input_embed = torch.cat([icl_input_embed, codec_embed + tts_pad_embed], dim=1)
-            return icl_input_embed, tts_pad_embed
+            icl_input_embed = torch.cat([icl_input_embed, codec_embed + audio_pad_embed], dim=1)
+            return icl_input_embed, audio_pad_embed
         else:
             if text_lens > codec_lens:
                 return text_embed[:, :codec_lens] + codec_embed, text_embed[:, codec_lens:]
             else:
-                text_embed = torch.cat([text_embed] + [tts_pad_embed] * (codec_lens - text_lens), dim=1)
-                return text_embed + codec_embed, tts_pad_embed
+                text_embed = torch.cat([text_embed] + [audio_pad_embed] * (codec_lens - text_lens), dim=1)
+                return text_embed + codec_embed, audio_pad_embed
 
     @torch.no_grad()
     def generate(
@@ -388,10 +388,10 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 dialect = self.config.talker_config.spk_is_dialect[speaker.lower()]
                 language_id = self.config.talker_config.codec_language_id[dialect]
 
-            tts_bos_embed, tts_eos_embed, tts_pad_embed = self.text_projection(
+            audio_bos_embed, audio_eos_embed, audio_pad_embed = self.text_projection(
                 self.get_text_embeddings()(
                     torch.tensor(
-                        [[self.config.tts_bos_token_id, self.config.tts_eos_token_id, self.config.tts_pad_token_id]],
+                        [[self.config.audio_bos_token_id, self.config.audio_eos_token_id, self.config.audio_pad_token_id]],
                         device=self.device,
                         dtype=input_id.dtype,
                     )
@@ -437,10 +437,10 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             # <|im_start|>assistant\n
             _talker_input_embed_role = self.text_projection(self.get_text_embeddings()(input_id[:, :3]))
 
-            # tts_pad * N + tts_bos
+            # audio_pad * N + audio_bos
             _talker_input_embed = (
                 torch.cat(
-                    (tts_pad_embed.expand(-1, codec_input_emebdding.shape[1] - 2, -1), tts_bos_embed),
+                    (audio_pad_embed.expand(-1, codec_input_emebdding.shape[1] - 2, -1), audio_bos_embed),
                     dim=1,
                 )
                 + codec_input_emebdding[:, :-1]
@@ -457,8 +457,8 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                     text_id=input_id[:, 3:-5],
                     ref_id=ref_ids[index][:, 3:-2],
                     ref_code=voice_clone_prompt["ref_code"][index].to(self.device),
-                    tts_pad_embed=tts_pad_embed,
-                    tts_eos_embed=tts_eos_embed,
+                    audio_pad_embed=audio_pad_embed,
+                    audio_eos_embed=audio_eos_embed,
                     non_streaming_mode=non_streaming_mode,
                 )
                 talker_input_embed = torch.cat([talker_input_embed, icl_input_embed], dim=1)
@@ -480,7 +480,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                             torch.cat(
                                 (
                                     self.text_projection(self.get_text_embeddings()(input_id[:, 3:-5])),
-                                    tts_eos_embed,
+                                    audio_eos_embed,
                                 ),
                                 dim=1,
                             )
@@ -491,7 +491,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                                     dtype=input_id.dtype,
                                 )
                             ),
-                            tts_pad_embed
+                            audio_pad_embed
                             + self.get_input_embeddings()(
                                 torch.tensor(
                                     [[self.config.talker_config.codec_bos_id]],
@@ -502,12 +502,12 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                         ],
                         dim=1,
                     )
-                    trailing_text_hidden = tts_pad_embed
+                    trailing_text_hidden = audio_pad_embed
                 else:
                     trailing_text_hidden = torch.cat(
                         (
                             self.text_projection(self.get_text_embeddings()(input_id[:, 4:-5])),
-                            tts_eos_embed,
+                            audio_eos_embed,
                         ),
                         dim=1,
                     )
@@ -530,7 +530,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         num_pads = max_len - original_lengths
         talker_attention_mask = (indices >= num_pads.unsqueeze(1)).long().to(talker_input_embeds.device)
         # padding trailing text hiddens
-        pad_embedding_vector = tts_pad_embed.squeeze()
+        pad_embedding_vector = audio_pad_embed.squeeze()
         sequences_to_pad = [t.squeeze(0) for t in trailing_text_hiddens]
         trailing_text_original_lengths = [s.shape[0] for s in sequences_to_pad]
         padded_hiddens = torch.nn.utils.rnn.pad_sequence(sequences_to_pad, batch_first=True, padding_value=0.0)
@@ -548,7 +548,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             inputs_embeds=talker_input_embeds,
             attention_mask=talker_attention_mask,
             trailing_text_hidden=trailing_text_hiddens,
-            tts_pad_embed=tts_pad_embed,
+            audio_pad_embed=audio_pad_embed,
             codec_frames=codec_frames,
             **kwargs,
         )

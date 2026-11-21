@@ -767,7 +767,7 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
                         next_sequence_length=1,
                         past_hidden=past_hidden,
                         trailing_text_hidden=trailing_text,
-                        tts_pad_embed=pad_embed,
+                        audio_pad_embed=pad_embed,
                         generation_step=step,
                         subtalker_dosample=False,
                         attention_mask=torch.ones(2, 1, device=torch_device, dtype=torch.long),
@@ -959,9 +959,9 @@ class Qwen3TTSModelTester:
             }
             if with_speaker_encoder
             else None,
-            tts_pad_token_id=0,
-            tts_bos_token_id=1,
-            tts_eos_token_id=2,
+            audio_pad_token_id=0,
+            audio_bos_token_id=1,
+            audio_eos_token_id=2,
         )
 
     def prepare_config_and_inputs(self):

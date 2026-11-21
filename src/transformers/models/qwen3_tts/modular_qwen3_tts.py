@@ -268,16 +268,12 @@ class Qwen3TTSConfig(PreTrainedConfig):
     audio_config (`Union[AutoConfig, dict]`, *optional*):
         Configuration of the audio tokenizer used by the processor to encode and decode audio codes.
         Defaults to [`Qwen3TTSTokenizerConfig`].
-    im_start_token_id (`int`, *optional*, defaults to 151644):
-        The beginning-of-image token ID (used as special marker in input).
-    im_end_token_id (`int`, *optional*, defaults to 151645):
-        The end-of-image token ID (used as special marker in input).
-    tts_pad_token_id (`int`, *optional*, defaults to 151671):
-        The padding token ID for TTS generation.
-    tts_bos_token_id (`int`, *optional*, defaults to 151672):
-        The beginning-of-sequence token ID for TTS generation.
-    tts_eos_token_id (`int`, *optional*, defaults to 151673):
-        The end-of-sequence token ID for TTS generation.
+    audio_pad_token_id (`int`, *optional*, defaults to 151671):
+        Text token that pads the text stream while the talker keeps generating audio frames.
+    audio_bos_token_id (`int`, *optional*, defaults to 151672):
+        Text token marking the start of the audio segment.
+    audio_eos_token_id (`int`, *optional*, defaults to 151673):
+        Text token marking the end of the text to be spoken.
     code_predictor_loss_weight (`float`, *optional*, defaults to 0.3):
         Weight of the residual-codebook loss in the combined training objective.
     """
@@ -293,11 +289,9 @@ class Qwen3TTSConfig(PreTrainedConfig):
     audio_config: dict | PreTrainedConfig | None = None
     talker_config: dict | PreTrainedConfig | None = None
     speaker_encoder_config: dict | PreTrainedConfig | None = None
-    im_start_token_id: int | None = 151644
-    im_end_token_id: int | None = 151645
-    tts_pad_token_id: int | None = 151671
-    tts_bos_token_id: int | None = 151672
-    tts_eos_token_id: int | None = 151673
+    audio_pad_token_id: int | None = 151671
+    audio_bos_token_id: int | None = 151672
+    audio_eos_token_id: int | None = 151673
     code_predictor_loss_weight: float = 0.3
 
     def get_text_config(self, *args, **kwargs):
@@ -799,7 +793,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         special_text = self.text_projection(
             self.get_text_embeddings()(
                 input_ids.new_tensor(
-                    [[self.config.tts_pad_token_id, self.config.tts_bos_token_id, self.config.tts_eos_token_id]]
+                    [[self.config.audio_pad_token_id, self.config.audio_bos_token_id, self.config.audio_eos_token_id]]
                 )
             )
         )

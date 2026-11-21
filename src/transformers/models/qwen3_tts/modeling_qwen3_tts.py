@@ -1414,7 +1414,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         special_text = self.text_projection(
             self.get_text_embeddings()(
                 input_ids.new_tensor(
-                    [[self.config.tts_pad_token_id, self.config.tts_bos_token_id, self.config.tts_eos_token_id]]
+                    [[self.config.audio_pad_token_id, self.config.audio_bos_token_id, self.config.audio_eos_token_id]]
                 )
             )
         )
