@@ -308,6 +308,10 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"decoder\.pre_transformer\.output_proj\.", target_patterns="decoder.output_proj."
             ),
         ],
+        "qwen3_tts_tokenizer_decoder": [
+            WeightRenaming(source_patterns=r"upsample\.(\d+)\.0\.", target_patterns=r"upsample.\1.convtr."),
+            WeightRenaming(source_patterns=r"upsample\.(\d+)\.1\.", target_patterns=r"upsample.\1.convnext."),
+        ],
         "qwen3_tts_tokenizer_encoder": [
             WeightRenaming(source_patterns=r"encoder\.layers\.", target_patterns="encoder_seanet.layers."),
         ],

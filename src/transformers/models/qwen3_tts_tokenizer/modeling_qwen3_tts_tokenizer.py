@@ -1186,6 +1186,20 @@ class Qwen3TTSTokenizerDecoderTransformerModel(Qwen3TTSTokenizerPreTrainedModel)
         )
 
 
+class Qwen3TTSTokenizerDecoderUpsampleLayer(nn.Module):
+    """Upsampling stage of the decoder: a causal transposed convolution followed by a ConvNeXt block."""
+
+    def __init__(self, config: Qwen3TTSTokenizerDecoderConfig, stage_idx: int):
+        super().__init__()
+        factor = config.upsampling_ratios[stage_idx]
+        self.convtr = Qwen3TTSTokenizerCausalTransConvNet(config.latent_dim, config.latent_dim, factor, factor)
+        self.convnext = Qwen3TTSTokenizerConvNeXtBlock(config.latent_dim)
+
+    def forward(self, hidden_states):
+        hidden_states = self.convtr(hidden_states)
+        return self.convnext(hidden_states)
+
+
 @auto_docstring
 class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
     input_modalities = ("audio",)
@@ -1203,17 +1217,9 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
 
         self.pre_conv = Qwen3TTSTokenizerCausalConvNet(config.codebook_dim, config.latent_dim, kernel_size=3)
 
-        upsample = []
-        for factor in config.upsampling_ratios:
-            upsample.append(
-                nn.ModuleList(
-                    [
-                        Qwen3TTSTokenizerCausalTransConvNet(config.latent_dim, config.latent_dim, factor, factor),
-                        Qwen3TTSTokenizerConvNeXtBlock(config.latent_dim),
-                    ]
-                )
-            )
-        self.upsample = nn.ModuleList(upsample)
+        self.upsample = nn.ModuleList(
+            [Qwen3TTSTokenizerDecoderUpsampleLayer(config, idx) for idx in range(len(config.upsampling_ratios))]
+        )
 
         decoder = [Qwen3TTSTokenizerCausalConvNet(config.latent_dim, config.decoder_dim, 7)]
         for i in range(len(config.upsample_rates)):
@@ -1237,9 +1243,8 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
         hidden = self.pre_transformer(inputs_embeds=hidden).last_hidden_state
         hidden = self.output_proj(hidden)
         hidden = hidden.permute(0, 2, 1)
-        for blocks in self.upsample:
-            for block in blocks:
-                hidden = block(hidden)
+        for layer in self.upsample:
+            hidden = layer(hidden)
         wav = hidden
         for block in self.decoder:
             wav = block(wav)
