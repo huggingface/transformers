@@ -84,17 +84,11 @@ def _build_tiny_audio_tokenizer(num_quantizers=4):
             "upsample_rates": [2, 2],
             "upsampling_ratios": [2, 2],
         },
-        acoustic_quantizer_config={
+        quantizer_config={
             "codebook_size": 8,
             "codebook_dim": 8,
-            "num_quantizers": num_quantizers - 1,
-            "vector_quantization_hidden_dimension": 8,
-            "hidden_size": 16,
-        },
-        semantic_quantizer_config={
-            "codebook_size": 8,
-            "codebook_dim": 8,
-            "num_quantizers": 1,
+            "num_quantizers": num_quantizers,
+            "num_semantic_quantizers": 1,
             "vector_quantization_hidden_dimension": 8,
             "hidden_size": 16,
         },
@@ -787,8 +781,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             feature_size=config.speaker_encoder_config.mel_dim, n_fft=64, hop_length=16, win_length=64
         )
         codec_config = _build_tiny_audio_tokenizer(num_quantizers=2).config
-        codec_config.acoustic_quantizer_config.codebook_size = 2048
-        codec_config.semantic_quantizer_config.codebook_size = 2048
+        codec_config.quantizer_config.codebook_size = 2048
         processor.audio_tokenizer = Qwen3TTSTokenizerModel(codec_config).eval()
         with torch.no_grad():
             for module in processor.audio_tokenizer.quantizer.modules():
@@ -941,10 +934,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             codes = processor.audio_tokenizer.encode(input_values).audio_codes[0]
             audio = processor.decode(codes)
         audio_tokenizer_config = processor.audio_tokenizer.config
-        num_codebooks = (
-            audio_tokenizer_config.acoustic_quantizer_config.num_quantizers
-            + audio_tokenizer_config.semantic_quantizer_config.num_quantizers
-        )
+        num_codebooks = audio_tokenizer_config.quantizer_config.num_quantizers
         self.assertEqual(codes.shape[-1], num_codebooks)
         self.assertEqual(audio.ndim, 1)
         self.assertGreaterEqual(audio.numel(), sampling_rate)

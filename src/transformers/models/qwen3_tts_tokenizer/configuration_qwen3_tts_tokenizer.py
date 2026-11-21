@@ -26,47 +26,38 @@ from huggingface_hub.dataclasses import strict
 from ...configuration_utils import PreTrainedConfig
 from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
-from ...utils.type_validators import interval, positive_int_field
+from ...utils.type_validators import positive_int_field
 
 
 @auto_docstring(checkpoint="Qwen/Qwen3-TTS-Tokenizer-12Hz")
 @strict
-class Qwen3TTSTokenizerSemanticQuantizerConfig(PreTrainedConfig):
+class Qwen3TTSTokenizerQuantizerConfig(PreTrainedConfig):
     r"""
-    num_quantizers (`int`, *optional*, defaults to 1):
-        Number of semantic codebooks. Must be at least one.
+    num_quantizers (`int`, *optional*, defaults to 16):
+        Total number of codebooks, semantic and acoustic.
+    num_semantic_quantizers (`int`, *optional*, defaults to 1):
+        Number of semantic codebooks, applied before the acoustic ones.
     vector_quantization_hidden_dimension (`int`, *optional*, defaults to 256):
-        Dimension used within the semantic vector quantizers.
+        Dimension used within the vector quantizers.
     """
 
-    model_type = "qwen3_tts_tokenizer_semantic_quantizer"
-    base_config_key = "semantic_quantizer_config"
+    model_type = "qwen3_tts_tokenizer_quantizer"
+    base_config_key = "quantizer_config"
 
     codebook_size: int = 2048
     codebook_dim: int = 256
-    num_quantizers: int = positive_int_field(default=1)
+    num_quantizers: int = positive_int_field(default=16)
+    num_semantic_quantizers: int = positive_int_field(default=1)
     vector_quantization_hidden_dimension: int = 256
     hidden_size: int = 512
 
-
-@auto_docstring(checkpoint="Qwen/Qwen3-TTS-Tokenizer-12Hz")
-@strict
-class Qwen3TTSTokenizerAcousticQuantizerConfig(PreTrainedConfig):
-    r"""
-    num_quantizers (`int`, *optional*, defaults to 15):
-        Number of acoustic codebooks, excluding the semantic codebooks. Can be zero.
-    vector_quantization_hidden_dimension (`int`, *optional*, defaults to 256):
-        Dimension used within the acoustic vector quantizers.
-    """
-
-    model_type = "qwen3_tts_tokenizer_acoustic_quantizer"
-    base_config_key = "acoustic_quantizer_config"
-
-    codebook_size: int = 2048
-    codebook_dim: int = 256
-    num_quantizers: int = interval(min=0)(default=15)
-    vector_quantization_hidden_dimension: int = 256
-    hidden_size: int = 512
+    def validate_architecture(self):
+        """Part of `@strict`-powered validation. Validates the architecture of the config."""
+        if self.num_semantic_quantizers > self.num_quantizers:
+            raise ValueError(
+                f"`num_semantic_quantizers` ({self.num_semantic_quantizers}) cannot exceed `num_quantizers` "
+                f"({self.num_quantizers})."
+            )
 
 
 @auto_docstring(checkpoint="Qwen/Qwen3-TTS-Tokenizer-12Hz")
@@ -246,10 +237,8 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
         Configuration of the encoder (SEANet encoder, encoder transformer and downsampling).
     decoder_config (`dict` or `Qwen3TTSTokenizerDecoderConfig`, *optional*):
         Configuration of the decoder (pre-transformer, upsampling and waveform synthesis).
-    acoustic_quantizer_config (`dict` or `Qwen3TTSTokenizerAcousticQuantizerConfig`, *optional*):
-        Configuration for the acoustic residual vector quantizer.
-    semantic_quantizer_config (`dict` or `Qwen3TTSTokenizerSemanticQuantizerConfig`, *optional*):
-        Configuration for the semantic residual vector quantizer, applied before the acoustic one.
+    quantizer_config (`dict` or `Qwen3TTSTokenizerQuantizerConfig`, *optional*):
+        Configuration of the split residual vector quantizer (semantic codebooks first, then acoustic ones).
     output_sampling_rate (`int`, *optional*, defaults to 24000):
         Sampling rate, in hertz (Hz), of the decoder's output audio waveform.
     """
@@ -259,14 +248,12 @@ class Qwen3TTSTokenizerConfig(PreTrainedConfig):
     sub_configs_defaults = {
         "encoder_config": Qwen3TTSTokenizerEncoderConfig,
         "decoder_config": Qwen3TTSTokenizerDecoderConfig,
-        "acoustic_quantizer_config": Qwen3TTSTokenizerAcousticQuantizerConfig,
-        "semantic_quantizer_config": Qwen3TTSTokenizerSemanticQuantizerConfig,
+        "quantizer_config": Qwen3TTSTokenizerQuantizerConfig,
     }
 
     encoder_config: dict | PreTrainedConfig | None = None
     decoder_config: dict | PreTrainedConfig | None = None
-    acoustic_quantizer_config: dict | PreTrainedConfig | None = None
-    semantic_quantizer_config: dict | PreTrainedConfig | None = None
+    quantizer_config: dict | PreTrainedConfig | None = None
     output_sampling_rate: int = 24000
 
     @property
@@ -278,6 +265,5 @@ __all__ = [
     "Qwen3TTSTokenizerConfig",
     "Qwen3TTSTokenizerEncoderConfig",
     "Qwen3TTSTokenizerDecoderConfig",
-    "Qwen3TTSTokenizerAcousticQuantizerConfig",
-    "Qwen3TTSTokenizerSemanticQuantizerConfig",
+    "Qwen3TTSTokenizerQuantizerConfig",
 ]

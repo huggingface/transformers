@@ -19,14 +19,13 @@ import unittest
 from pathlib import Path
 
 import torch
-from huggingface_hub.errors import StrictDataclassFieldValidationError
+from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
 
 from transformers import (
     AutoModel,
-    Qwen3TTSTokenizerAcousticQuantizerConfig,
     Qwen3TTSTokenizerConfig,
     Qwen3TTSTokenizerModel,
-    Qwen3TTSTokenizerSemanticQuantizerConfig,
+    Qwen3TTSTokenizerQuantizerConfig,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -86,19 +85,13 @@ class Qwen3TTSTokenizerModelTester:
                 "upsample_rates": [2, 12],
                 "upsampling_ratios": [2, 12],
             },
-            "acoustic_quantizer_config": {
+            "quantizer_config": {
                 "codebook_size": 8,
                 "codebook_dim": 8,
                 "vector_quantization_hidden_dimension": 8,
                 "hidden_size": 16,
-                "num_quantizers": num_quantizers - 1,
-            },
-            "semantic_quantizer_config": {
-                "codebook_size": 8,
-                "codebook_dim": 8,
-                "vector_quantization_hidden_dimension": 8,
-                "hidden_size": 16,
-                "num_quantizers": 1,
+                "num_quantizers": num_quantizers,
+                "num_semantic_quantizers": 1,
             },
         }
 
@@ -126,14 +119,6 @@ class Qwen3TTSTokenizerModelTester:
         self.parent.assertEqual(result.audio_values.shape, inputs_dict["padding_mask"].shape)
 
 
-if is_torch_available():
-    import torch
-
-    from transformers.models.qwen3_tts_tokenizer.modeling_qwen3_tts_tokenizer import (
-        Qwen3TTSTokenizerSplitResidualVectorQuantizer,
-    )
-
-
 @require_torch
 class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
     all_model_classes = (Qwen3TTSTokenizerModel,) if is_torch_available() else ()
@@ -158,18 +143,15 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
     def test_config(self):
         self.config_tester.run_common_tests()
 
-    def test_quantizer_configs_reject_invalid_codebook_counts(self):
-        invalid_configs = (
-            (Qwen3TTSTokenizerAcousticQuantizerConfig, -1),
-            (Qwen3TTSTokenizerSemanticQuantizerConfig, -1),
-            (Qwen3TTSTokenizerSemanticQuantizerConfig, 0),
+    def test_quantizer_config_rejects_invalid_codebook_counts(self):
+        invalid_counts = (
+            ({"num_quantizers": 0}, StrictDataclassFieldValidationError),
+            ({"num_semantic_quantizers": 0}, StrictDataclassFieldValidationError),
+            ({"num_quantizers": 2, "num_semantic_quantizers": 3}, StrictDataclassClassValidationError),
         )
-        for config_class, num_quantizers in invalid_configs:
-            with (
-                self.subTest(config_class=config_class.__name__, num_quantizers=num_quantizers),
-                self.assertRaises(StrictDataclassFieldValidationError),
-            ):
-                config_class(num_quantizers=num_quantizers)
+        for kwargs, error in invalid_counts:
+            with self.subTest(**kwargs), self.assertRaises(error):
+                Qwen3TTSTokenizerQuantizerConfig(**kwargs)
 
     def test_model_forward(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
@@ -233,50 +215,11 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
                 torch.testing.assert_close(actual, expected)
                 torch.testing.assert_close(projected_output, expected)
 
-    def test_independent_semantic_quantizer_encode_decode(self):
-        acoustic_config = Qwen3TTSTokenizerAcousticQuantizerConfig(
-            num_quantizers=1, codebook_size=5, codebook_dim=2, vector_quantization_hidden_dimension=2, hidden_size=2
-        )
-        semantic_config = Qwen3TTSTokenizerSemanticQuantizerConfig(
-            num_quantizers=2, codebook_size=3, codebook_dim=1, vector_quantization_hidden_dimension=1, hidden_size=2
-        )
-        quantizer = Qwen3TTSTokenizerSplitResidualVectorQuantizer(acoustic_config, semantic_config).eval()
-        semantic = quantizer.semantic_residual_vector_quantizer
-        with torch.no_grad():
-            semantic.input_proj.weight.copy_(torch.tensor([[[1.0], [0.0]]]))
-            semantic.output_proj.weight.copy_(torch.tensor([[[1.0]], [[2.0]]]))
-            for layer in semantic.layers:
-                layer.codebook.embed_sum.copy_(torch.tensor([[0.0], [2.0], [4.0]]))
-            quantizer.acoustic_residual_vector_quantizer.layers[0].codebook.embed_sum.copy_(
-                torch.tensor([[0.0, 0.0], [1.0, 1.0], [3.0, 1.0], [5.0, 3.0], [7.0, 5.0]])
-            )
-            embeddings = torch.tensor([[[3.25, 7.25], [1.0, 5.0]]])
-            codes = quantizer.encode(embeddings)
-            expected_codes = torch.tensor([[[2, 2]], [[0, 2]], [[2, 4]]])
-            torch.testing.assert_close(codes, expected_codes)
-            torch.testing.assert_close(
-                quantizer.decode(codes.transpose(0, 1)), torch.tensor([[[7.0, 15.0], [9.0, 21.0]]])
-            )
-            semantic_codes = quantizer.encode(embeddings, num_quantizers=2)
-            torch.testing.assert_close(semantic_codes, expected_codes[:2])
-            torch.testing.assert_close(
-                quantizer.decode(semantic_codes.transpose(0, 1)), torch.tensor([[[4.0, 8.0], [8.0, 16.0]]])
-            )
-        for invalid_count in (1, 4):
-            with self.subTest(num_quantizers=invalid_count), self.assertRaises(ValueError):
-                quantizer.encode(embeddings, num_quantizers=invalid_count)
-
     def test_semantic_quantizer_save_load_preserves_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             config, inputs = self.model_tester.prepare_config_and_inputs()
             config_dict = config.to_dict()
-            config_dict["semantic_quantizer_config"] = {
-                "num_quantizers": 2,
-                "codebook_size": 5,
-                "codebook_dim": 4,
-                "vector_quantization_hidden_dimension": 4,
-                "hidden_size": 16,
-            }
+            config_dict["quantizer_config"]["num_semantic_quantizers"] = 2
             model = Qwen3TTSTokenizerModel(Qwen3TTSTokenizerConfig.from_dict(config_dict))
             model = model.to(torch_device).eval()
             with torch.no_grad():
@@ -287,8 +230,7 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
             model.save_pretrained(directory)
             with open(Path(directory) / "config.json", encoding="utf-8") as config_file:
                 saved_config = json.load(config_file)
-            self.assertNotIn("quantizer_config", saved_config)
-            self.assertEqual(saved_config["semantic_quantizer_config"]["num_quantizers"], 2)
+            self.assertEqual(saved_config["quantizer_config"]["num_semantic_quantizers"], 2)
             restored, loading_info = AutoModel.from_pretrained(directory, output_loading_info=True)
             self.assertFalse(loading_info["missing_keys"])
             self.assertFalse(loading_info["unexpected_keys"])
