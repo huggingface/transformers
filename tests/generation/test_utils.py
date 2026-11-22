@@ -4780,6 +4780,29 @@ class GenerationIntegrationTests(unittest.TestCase):
         # With no EOS to stop at, PLD proposes all num_output_tokens continuation tokens (10 + 4)
         self.assertTrue(output_prompt_lookup.shape[-1] == 14)
 
+    def test_prompt_lookup_decoding_with_static_cache_near_max_length(self):
+        # Prompt lookup must not propose candidates past `max_length - 1` tokens: the static cache is sized for
+        # `max_length - 1` tokens, so feeding them to the model overflowed it (`index_copy_` out of bounds)
+        config = LlamaConfig(
+            vocab_size=99,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+        model = LlamaForCausalLM(config).to(torch_device).eval()
+        # Repeated n-grams, so that prompt lookup always finds a continuation to propose
+        chunk = torch.arange(3, 15, device=torch_device).unsqueeze(0)
+        input_ids = torch.cat([chunk, chunk, chunk[:, :5]], dim=-1)
+        generation_kwargs = {"max_new_tokens": 20, "do_sample": False, "pad_token_id": 0, "eos_token_id": None}
+
+        output_greedy = model.generate(input_ids, cache_implementation="static", **generation_kwargs)
+        output_prompt_lookup = model.generate(
+            input_ids, prompt_lookup_num_tokens=4, cache_implementation="static", **generation_kwargs
+        )
+        self.assertTrue(torch.equal(output_greedy, output_prompt_lookup))
+
     # TODO (ydshieh): Find a better way to handle flakyness, or find a working seed number.
     @unittest.skip(reason="The seed 42 is no longer working after we switch to torch 2.13.")
     def test_speculative_decoding_equals_regular_decoding(self):

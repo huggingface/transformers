@@ -1095,8 +1095,10 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
             # longest valid candidates?
             for idx in match_indices:
                 start_idx = idx + ngram_size
-                end_idx = start_idx + self.num_output_tokens
-                end_idx = min(end_idx, input_length, self.max_length)
+                # Keep the candidates within `max_length - 1` tokens in total, as the target model generates one extra
+                # token. Longer drafts would be fed to the model and overflow a static cache.
+                num_candidates = min(self.num_output_tokens, self.max_length - input_length - 1)
+                end_idx = min(start_idx + num_candidates, input_length)
 
                 if start_idx < end_idx:
                     chosen_ids = input_ids[0, start_idx:end_idx]

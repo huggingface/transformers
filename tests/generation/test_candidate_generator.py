@@ -15,6 +15,7 @@ from transformers import (
 from transformers.generation.candidate_generator import (
     AssistantToTargetTranslator,
     AssistantVocabTranslatorCache,
+    PromptLookupCandidateGenerator,
     UniversalSpeculativeDecodingGenerator,
 )
 from transformers.testing_utils import require_torch, torch_device
@@ -114,6 +115,20 @@ class MockTokenizer:
         tokens = text.split()
         input_ids = [self._vocab.get(token, 0) for token in tokens]
         return {"input_ids": input_ids}
+
+
+@require_torch
+class TestPromptLookupCandidateGenerator(unittest.TestCase):
+    def test_candidates_stay_within_max_length(self):
+        # The target model generates one extra token after the candidates, so the candidates must keep the
+        # sequence within `max_length - 1` tokens: a static cache only has room for that many.
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 1, 2]])
+        for max_length in range(input_ids.shape[-1] + 2, input_ids.shape[-1] + 12):
+            generator = PromptLookupCandidateGenerator(num_output_tokens=10, max_length=max_length)
+            candidate_ids, _ = generator.get_candidates(input_ids)
+            self.assertLessEqual(candidate_ids.shape[-1], max_length - 1)
+            # With room left, the lookup still proposes the tokens that followed the match
+            self.assertEqual(candidate_ids[0, input_ids.shape[-1]].item(), 3)
 
 
 @require_torch
