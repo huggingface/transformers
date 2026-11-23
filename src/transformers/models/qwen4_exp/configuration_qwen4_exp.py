@@ -169,8 +169,12 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
         # Without PLE, only the GatedDeltaNet state is needed.
         self.number_of_conv_states = 3 if self.ple_layer_ids else 1
 
+        interval_pattern = kwargs.pop("full_attention_interval", 4) if self.layer_types is None else 4
+        self._set_layer_types(interval_pattern)
+        super().__post_init__(**kwargs)
+
+    def _set_layer_types(self, interval_pattern: int) -> None:
         if self.layer_types is None:
-            interval_pattern = kwargs.pop("full_attention_interval", 4)
             self.layer_types = [
                 "linear_attention" if (i + 1) % interval_pattern else "indexed_attention"
                 for i in range(self.num_hidden_layers)
@@ -181,18 +185,9 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
                 "indexed_attention" if layer == "full_attention" else layer for layer in self.layer_types
             ]
 
-        super().__post_init__(**kwargs)
-
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates Qwen4-Exp architecture invariants."""
-        unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
-        if unsupported_layer_types:
-            raise ValueError(f"Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.")
-        output_gate_type = self.output_gate_type or self.hidden_act
-        if output_gate_type not in {"sigmoid", "silu"}:
-            raise ValueError(f"Unsupported Qwen4-Exp output gate activation: {output_gate_type}.")
-        if self.hc_count <= 1:
-            raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {self.hc_count}.")
+        self._validate_layer_types_and_residual_config()
         if self.num_experts <= 0:
             raise ValueError(f"num_experts must be > 0, got {self.num_experts}.")
         if not 0 < self.num_experts_per_tok <= self.num_experts:
@@ -202,32 +197,7 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
             )
         if self.moe_intermediate_size <= 0 or self.shared_expert_intermediate_size <= 0:
             raise ValueError("moe_intermediate_size and shared_expert_intermediate_size must be > 0.")
-        qsa_fields = (
-            "indexer_n_heads",
-            "indexer_kv_heads",
-            "indexer_head_dim",
-            "indexer_budget",
-            "indexer_compress_ratio",
-        )
-        qsa_values = {name: getattr(self, name) for name in qsa_fields}
-        if any(value is not None for value in qsa_values.values()):
-            missing = [name for name, value in qsa_values.items() if value is None]
-            if missing:
-                raise ValueError(f"QSA config is missing required fields: {missing}.")
-            if any(value <= 0 for value in qsa_values.values()):
-                raise ValueError(f"QSA config values must be positive: {qsa_values}.")
-            if self.indexer_kv_heads != 1:
-                raise ValueError("Qwen4-Exp QSA requires indexer_kv_heads=1.")
-            if self.indexer_budget % self.indexer_compress_ratio != 0:
-                raise ValueError("indexer_budget must be divisible by indexer_compress_ratio.")
-            partial_rotary_factor = (self.rope_parameters or {}).get("partial_rotary_factor", 1.0)
-            rotary_dim = int(self.head_dim * partial_rotary_factor)
-            if rotary_dim > self.indexer_head_dim:
-                raise ValueError(
-                    f"Qwen4-Exp attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, "
-                    f"indexer_head_dim={self.indexer_head_dim}."
-                )
-
+        self._validate_qsa_config()
         if self.ple_layer_ids:
             ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
             if ngram_heads <= 0 or self.ple_embed_dim <= 0 or self.ple_embed_dim % ngram_heads != 0:
@@ -253,6 +223,43 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
                 )
             if self.eos_token_id is None or isinstance(self.eos_token_id, list) and not self.eos_token_id:
                 raise ValueError("eos_token_id must be set when Qwen4-Exp PLE layers are enabled.")
+
+    def _validate_layer_types_and_residual_config(self) -> None:
+        unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
+        if unsupported_layer_types:
+            raise ValueError(f"Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.")
+        output_gate_type = self.output_gate_type or self.hidden_act
+        if output_gate_type not in {"sigmoid", "silu"}:
+            raise ValueError(f"Unsupported Qwen4-Exp output gate activation: {output_gate_type}.")
+        if self.hc_count <= 1:
+            raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {self.hc_count}.")
+
+    def _validate_qsa_config(self) -> None:
+        qsa_fields = (
+            "indexer_n_heads",
+            "indexer_kv_heads",
+            "indexer_head_dim",
+            "indexer_budget",
+            "indexer_compress_ratio",
+        )
+        qsa_values = {name: getattr(self, name) for name in qsa_fields}
+        if any(value is not None for value in qsa_values.values()):
+            missing = [name for name, value in qsa_values.items() if value is None]
+            if missing:
+                raise ValueError(f"QSA config is missing required fields: {missing}.")
+            if any(value <= 0 for value in qsa_values.values()):
+                raise ValueError(f"QSA config values must be positive: {qsa_values}.")
+            if self.indexer_kv_heads != 1:
+                raise ValueError("Qwen4-Exp QSA requires indexer_kv_heads=1.")
+            if self.indexer_budget % self.indexer_compress_ratio != 0:
+                raise ValueError("indexer_budget must be divisible by indexer_compress_ratio.")
+            partial_rotary_factor = (self.rope_parameters or {}).get("partial_rotary_factor", 1.0)
+            rotary_dim = int(self.head_dim * partial_rotary_factor)
+            if rotary_dim > self.indexer_head_dim:
+                raise ValueError(
+                    f"Qwen4-Exp attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, "
+                    f"indexer_head_dim={self.indexer_head_dim}."
+                )
 
 
 @auto_docstring(checkpoint="Qwen/Qwen4-Exp")

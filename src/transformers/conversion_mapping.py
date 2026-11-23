@@ -115,6 +115,8 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "glm5_next_text": "glm5_next",
     "hy_v4_vl_text": "hy_v4",
     "qwen3_5_moe_text": "qwen3_5_text",
+    "qwen4_moe_text": "qwen4_exp_text",
+    "qwen4_text": "qwen3_5_text",
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
     # class-based mappings

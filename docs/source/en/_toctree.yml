@@ -923,6 +923,10 @@
         title: Qwen3MoE
       - local: model_doc/qwen3_next
         title: Qwen3Next
+      - local: model_doc/qwen4
+        title: Qwen4
+      - local: model_doc/qwen4_moe
+        title: Qwen4 MoE
       - local: model_doc/qwen4_exp
         title: Qwen4-Exp
       - local: model_doc/rag

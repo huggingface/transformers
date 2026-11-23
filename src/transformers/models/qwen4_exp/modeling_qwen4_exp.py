@@ -1300,6 +1300,19 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         if self.ple is not None:
             hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask)
 
+        return self._forward_attention_and_mlp(
+            hidden_states, position_embeddings, attention_mask, conv_mask, cache, **kwargs
+        )
+
+    def _forward_attention_and_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None,
+        conv_mask: torch.Tensor | None,
+        cache: Cache | None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
         hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states, cache=cache, attention_mask=conv_mask, **kwargs)
@@ -1426,6 +1439,44 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
+        position_ids, causal_mask_mapping = self._prepare_position_ids_and_masks(
+            inputs_embeds, position_ids, attention_mask, cache
+        )
+        conv_mask = causal_mask_mapping.get("linear_attention")
+        # CODEPATH: @ArthurZucker fix flagging for no reason here
+        if self.config.ple_layer_ids and conv_mask is not None:
+            eos_token_id = self.config.eos_token_id
+            eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
+            ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_token_id)
+
+        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
+        hidden_states = self._decode(
+            inputs_embeds, position_embeddings, causal_mask_mapping, cache, ple_input_ids=ple_input_ids, **kwargs
+        )
+        return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
+
+    def reverse_embedding(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        """
+        Recreate `input_ids` from `inputs_embeds` by reverting the embedding matrix. This is needed when the user only provides
+        `inputs_embeds` and ple is active.
+        """
+        # If only inputs_embeds are provided, reverse main embedding to find the input_ids - this allows to `generate`
+        # from `inputs_embeds` only as other models (otherwise it would need the value from both embeddings)
+        with torch.no_grad():
+            input_ids = (
+                (inputs_embeds[:, :, None, :] == self.embed_tokens.weight[None, None, :, :]).all(dim=3).nonzero()[:, 2]
+            )
+            try:
+                input_ids = input_ids.view(inputs_embeds.shape[:2])
+            except RuntimeError:
+                raise RuntimeError(
+                    "It seems like you tried to call `forward` from `inputs_embeds` without providing `input_ids`, and that "
+                    "the `inputs_embeds` you provided do not exactly match the embedding weights. Since Gemma4 needs to reverse "
+                    "the embedding to compute another embedding, make sure you provide exact `inputs_embeds`"
+                )
+        return input_ids
+
+    def _prepare_position_ids_and_masks(self, inputs_embeds, position_ids, attention_mask, cache):
         # position_ids are the full position_ids here, as the indexer needs full position_embeddings
         if position_ids is None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
@@ -1467,16 +1518,11 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
 
-        conv_mask = causal_mask_mapping.get("linear_attention")
-        # CODEPATH: @ArthurZucker fix flagging for no reason here
-        if self.config.ple_layer_ids and conv_mask is not None:
-            eos_token_id = self.config.eos_token_id
-            eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
-            ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_token_id)
+        return position_ids, causal_mask_mapping
 
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        hidden_states = hidden_states.repeat(1, 1, self.config.hc_count)
+    def _decode(self, inputs_embeds, position_embeddings, causal_mask_mapping, cache, **kwargs):
+        conv_mask = causal_mask_mapping.get("linear_attention")
+        hidden_states = inputs_embeds.repeat(1, 1, self.config.hc_count)
 
         for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
@@ -1485,37 +1531,10 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 attention_mask=causal_mask_mapping["indexed_attention"],
                 conv_mask=conv_mask,
                 cache=cache,
-                ple_input_ids=ple_input_ids,
                 **kwargs,
             )
 
-        hidden_states = self.hyper_connection_mixer(hidden_states)
-
-        return MoeModelOutputWithPast(
-            last_hidden_state=hidden_states,
-            cache=cache,
-        )
-
-    def reverse_embedding(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
-        """
-        Recreate `input_ids` from `inputs_embeds` by reverting the embedding matrix. This is needed when the user only provides
-        `inputs_embeds` and ple is active.
-        """
-        # If only inputs_embeds are provided, reverse main embedding to find the input_ids - this allows to `generate`
-        # from `inputs_embeds` only as other models (otherwise it would need the value from both embeddings)
-        with torch.no_grad():
-            input_ids = (
-                (inputs_embeds[:, :, None, :] == self.embed_tokens.weight[None, None, :, :]).all(dim=3).nonzero()[:, 2]
-            )
-            try:
-                input_ids = input_ids.view(inputs_embeds.shape[:2])
-            except RuntimeError:
-                raise RuntimeError(
-                    "It seems like you tried to call `forward` from `inputs_embeds` without providing `input_ids`, and that "
-                    "the `inputs_embeds` you provided do not exactly match the embedding weights. Since Gemma4 needs to reverse "
-                    "the embedding to compute another embedding, make sure you provide exact `inputs_embeds`"
-                )
-        return input_ids
+        return self.hyper_connection_mixer(hidden_states)
 
 
 def load_balancing_loss_func(
