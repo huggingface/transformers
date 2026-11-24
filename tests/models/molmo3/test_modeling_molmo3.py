@@ -723,7 +723,8 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids = self._generate(messages, max_new_tokens=64)
         self.assertEqual(output.grounding[0].mask_anchors, [276])
 
-        answer = self.processor.answer_message(generated_ids[0], output.grounding[0])
+        prompt_ids = output.sequences[0, : -generated_ids.shape[1]]
+        answer = self.processor.parse_response(generated_ids[0], prefix=prompt_ids, grounding=output.grounding[0])
         self.assertEqual(answer["grounding"], {"point_ids": [], "mask_anchors": [276]})
         messages += [answer, {"role": "user", "content": "Now point to its nose."}]
         output, generated_ids = self._generate(messages, max_new_tokens=64)

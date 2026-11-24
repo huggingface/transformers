@@ -87,7 +87,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def image(height=100, width=150):
         return Image.fromarray(np.random.randint(255, size=(height, width, 3), dtype=np.uint8))
 
-    def test_answer_message_round_trip(self):
+    def test_parse_response_round_trip(self):
         """An answer's points and masks, passed back through the chat template, become `input_point_ids`."""
         processor = self.get_processor()
         image = self.image()
@@ -98,7 +98,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         generated_ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
         grounding = {"point_ids": [(1, 0, 3), (5, 2, 7)], "mask_anchors": [4], "mask_scores": [], "no_point": None}
 
-        message = processor.answer_message(generated_ids, grounding)
+        message = processor.parse_response(generated_ids, prefix="", grounding=grounding)
+        self.assertEqual(message["role"], "assistant")
         self.assertEqual(message["content"], answer)
         self.assertEqual(message["grounding"], {"point_ids": [[1, 0, 3], [5, 2, 7]], "mask_anchors": [4]})
 
@@ -125,6 +126,24 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
         self.assertEqual(inputs["input_mask_anchors"].tolist(), [[4]])
 
+    def test_parse_response_batch_cut_off(self):
+        """Each answer of a batch gets its own grounding; an answer cut off inside a tag drops that tag and its ids."""
+        processor = self.get_processor()
+        point = f"{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
+        complete = f'<points coords="{point}1{POINT_PATCH}">a</points>'
+        cut_off = f'Here: <points coords="{point}1{POINT_PATCH}">a</points> <points coords="{point}1'
+        responses = [complete + "<|im_end|>", cut_off]
+        groundings = [
+            {"point_ids": [(1, 0, 3)], "mask_anchors": []},
+            {"point_ids": [(2, 1, 4), (3, 2, 5)], "mask_anchors": []},
+        ]
+        messages = processor.parse_response(responses, prefix="", grounding=groundings)
+
+        self.assertEqual(messages[0]["content"], complete)
+        self.assertEqual(messages[0]["grounding"], {"point_ids": [[1, 0, 3]], "mask_anchors": []})
+        self.assertEqual(messages[1]["content"], f'Here: <points coords="{point}1{POINT_PATCH}">a</points>')
+        self.assertEqual(messages[1]["grounding"], {"point_ids": [[2, 1, 4]], "mask_anchors": []})
+
     def test_corresponding_and_center_patches(self):
         """Corresponding and center patches take their ids from the grounding like the other points."""
         processor = self.get_processor()
@@ -134,7 +153,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         generated_ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
         grounding = {"point_ids": [(2, 1, 0), (6, 3, 15)], "mask_anchors": [], "mask_scores": [], "no_point": None}
-        message = processor.answer_message(generated_ids, grounding)
+        message = processor.parse_response(generated_ids, prefix="", grounding=grounding)
 
         inputs = processor(
             text=processor.image_token + message["content"],

@@ -1248,7 +1248,7 @@ class Molmo3GroundingHead(nn.Module):
                 raise ValueError(
                     f"The prompt has {len(point_positions)} points and {len(mask_positions)} masks, but "
                     f"`input_point_ids` has {len(points)} and `input_mask_anchors` {len(anchors)}. Pass each earlier "
-                    "answer with its `grounding` (see `Molmo3Processor.answer_message`) and points as `points` "
+                    "answer with its `grounding` (see `Molmo3Processor.parse_response`) and points as `points` "
                     "content blocks, or the `point_ids` and `mask_anchors` of its grounding to the model."
                 )
             if len(anchors):

@@ -88,13 +88,13 @@ print(groundings[0]["label"], groundings[0]["points"])  # spoon. tensor([[366.8,
 
 ### Multi-turn chat
 
-To continue a chat, pass each answer back as [`~Molmo3Processor.answer_message`] builds it. The model's points and
-masks are tokens whose positions are not part of the text, so the message also holds them as `grounding`, which
-[`~ProcessorMixin.apply_chat_template`] passes back to the model:
+To continue a chat, parse each answer into a message with [`~Molmo3Processor.parse_response`], which takes the prompt
+as `prefix`. The model's points and masks are tokens whose positions are not part of the text, so with the `grounding`
+of the answer the message also holds them, which [`~ProcessorMixin.apply_chat_template`] passes back to the model:
 
 ```python
 messages += [
-    processor.answer_message(generated_ids, output.grounding[0]),
+    processor.parse_response(generated_ids, prefix=inputs["input_ids"][0], grounding=output.grounding[0]),
     {"role": "user", "content": "Now point to the cup."},
 ]
 inputs = processor.apply_chat_template(
@@ -156,7 +156,7 @@ inputs = processor.apply_chat_template(
 [[autodoc]] Molmo3Processor
     - __call__
     - post_process_grounding
-    - answer_message
+    - parse_response
 
     - rle_to_mask
 

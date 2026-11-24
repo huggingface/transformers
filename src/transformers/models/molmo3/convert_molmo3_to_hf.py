@@ -104,6 +104,14 @@ CHAT_TEMPLATE = r"""{#- Count the images of the conversation: with more than one
 {%- endif -%}
 """
 
+# Parses a generated answer back into an assistant message (`processor.parse_response`). Its grounding tags stay in
+# the content: the chat template writes them back as they were generated.
+RESPONSE_TEMPLATE = {
+    "defaults": {"role": "assistant"},
+    "start_anchor": "<|im_start|>assistant\n",
+    "fields": {"content": {"close": ["<|im_end|>", "<|endoftext|>"], "content": "text"}},
+}
+
 
 def convert_config(original: dict) -> Molmo3Config:
     """The Transformers config of the `config.json` of a standalone checkpoint."""
@@ -149,6 +157,7 @@ def convert(input_dir: str, output_dir: str, save_weights: bool = True):
 
     # Batched generation pads on the left
     tokenizer = AutoTokenizer.from_pretrained(input_dir, config=config, padding_side="left")
+    tokenizer.response_template = RESPONSE_TEMPLATE
     processor = Molmo3Processor(
         image_processor=Molmo3ImageProcessor(max_crops=processor_config.get("max_crops", 8)),
         video_processor=Molmo3VideoProcessor(

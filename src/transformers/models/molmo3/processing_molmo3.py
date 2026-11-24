@@ -20,6 +20,7 @@
 
 import math
 import re
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -89,6 +90,16 @@ def _grounding_field(grounding, name: str, default=None):
     return grounding.get(name, default) if isinstance(grounding, dict) else getattr(grounding, name, default)
 
 
+def _drop_cut_off_tag(text: str) -> str:
+    """The text of an answer that was cut off, without the grounding tag it was cut off in (a tag that never closed)."""
+    cut = len(text)
+    for kind in ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints"):
+        at = text.rfind(f'<{kind} coords="')
+        if at >= 0 and f"</{kind}>" not in text[at:] and '"/>' not in text[at:]:
+            cut = min(cut, at)
+    return text[:cut]
+
+
 def _has_coordinates(grounding) -> bool:
     """Whether a grounding is a `points` content block, given by coordinates instead of ids."""
     return isinstance(grounding, dict) and "coordinates" in grounding
@@ -119,7 +130,6 @@ class Molmo3Processor(ProcessorMixin):
     def __init__(
         self, image_processor=None, video_processor=None, tokenizer=None, chat_template=None, **kwargs
     ) -> None:
-        """The image and video token layout is fixed by the image and video processors."""
         self.image_token = getattr(tokenizer, "image_token", "<|image|>")
         self.video_token = getattr(tokenizer, "video_token", "<|video|>")
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
@@ -152,7 +162,7 @@ class Molmo3Processor(ProcessorMixin):
         grounding (`list[list[dict]]`, *optional*):
             For each text (or for a single text, directly), what its points and masks point at, in order: the
             `grounding` of an earlier answer, as
-            [`~Molmo3Processor.answer_message`] stores it in the message (`{"point_ids", "mask_anchors"}`), or the
+            [`~Molmo3Processor.parse_response`] stores it in the message (`{"point_ids", "mask_anchors"}`), or the
             content of a `points` block (`{"coordinates": [{"mm_ix", "x", "y"}, ...]}`, in pixels of the original
             image; `x_norm` and `y_norm` for fractions of its size, and `time` instead of `mm_ix` for a video).
             [`~ProcessorMixin.apply_chat_template`] collects them from the chat. They become `input_point_ids` and
@@ -489,25 +499,74 @@ class Molmo3Processor(ProcessorMixin):
                 elements.append(element)
         return elements
 
-    def answer_message(self, generated_ids, grounding=None) -> dict:
+    def parse_response(
+        self,
+        response,
+        schema: dict | None = None,
+        *,
+        prefix=None,
+        tools: list[dict | Callable] | None = None,
+        grounding=None,
+    ):
         """
-        The assistant message of a generated answer, to continue the chat with. With the `grounding` of the answer,
-        the message also holds the ids of its points and masks (`{"point_ids", "mask_anchors"}`, as plain lists that
-        can be saved as JSON), which [`~ProcessorMixin.apply_chat_template`] passes back to the model. A tag the
-        answer was cut off in is dropped.
+        Parses generated answers into assistant messages to continue the chat with, as
+        [`~ProcessorMixin.parse_response`] does. A grounding tag an answer was cut off in is dropped. With the
+        `grounding` of an answer, its message also holds the ids of its points and masks (`{"point_ids",
+        "mask_anchors"}`, as plain lists that can be saved as JSON), which [`~ProcessorMixin.apply_chat_template`]
+        passes back to the model.
+
+        Args:
+            response (`str`, token ids, 1D/2D tensor, or a list of these):
+                The generated answer (without its prompt), as text or token ids, or a batch of them.
+            schema (`dict`, *optional*):
+                A response template. Defaults to the `response_template` of the tokenizer.
+            prefix (`str`, token ids, 1D/2D tensor, or a list of these):
+                The prompt the answer was generated from, or one per answer of a batch.
+            tools (`list[Union[Dict, Callable]]`, *optional*):
+                The tools available to the model, as [`~ProcessorMixin.apply_chat_template`] accepts them.
+            grounding ([`Molmo3GroundingOutput`] or `list[Molmo3GroundingOutput]`, *optional*):
+                The grounding of the answer, or of each answer of a batch, from
+                `generate(..., return_dict_in_generate=True).grounding`.
+
+        Returns:
+            `dict` or `list[dict]`: The message of the answer, or of each answer of a batch.
         """
-        text = self._answer_text(generated_ids)
-        message = {"role": "assistant", "content": text}
-        # Each point of the text ends with a location token and each mask is a mask token
-        num_points, num_masks = text.count(POINT_LOC), text.count(SEG_MASK)
-        if grounding is not None and (num_points or num_masks):
-            point_ids = _grounding_field(grounding, "point_ids", [])[:num_points]
-            mask_anchors = _grounding_field(grounding, "mask_anchors", [])[:num_masks]
-            message["grounding"] = {
-                "point_ids": [[int(v) for v in p[:3]] for p in point_ids],
-                "mask_anchors": [int(a) for a in mask_anchors],
-            }
-        return message
+        parsed = super().parse_response(response, schema, prefix=prefix, tools=tools)
+        batched = isinstance(parsed, list)
+        messages, responses = (parsed, list(response)) if batched else ([parsed], [response])
+        groundings = grounding if batched else [grounding]
+        if groundings is None:
+            groundings = [None] * len(messages)
+        if len(groundings) != len(messages):
+            raise ValueError(f"Got {len(groundings)} groundings for {len(messages)} answers.")
+        for message, answer, entry in zip(messages, responses, groundings):
+            text = message.get("content")
+            if not isinstance(text, str):
+                continue
+            if self._is_cut_off(answer):
+                text = message["content"] = _drop_cut_off_tag(text).rstrip()
+            # Each point of the text ends with a location token and each mask is a mask token
+            num_points, num_masks = text.count(POINT_LOC), text.count(SEG_MASK)
+            if entry is not None and (num_points or num_masks):
+                point_ids = _grounding_field(entry, "point_ids", [])[:num_points]
+                mask_anchors = _grounding_field(entry, "mask_anchors", [])[:num_masks]
+                message["grounding"] = {
+                    "point_ids": [[int(v) for v in p[:3]] for p in point_ids],
+                    "mask_anchors": [int(a) for a in mask_anchors],
+                }
+        return parsed
+
+    def _stop_token_ids(self) -> set[int]:
+        """The tokens a complete answer ends with: the end of its turn, then padding in a batch."""
+        tokenizer = self.tokenizer
+        return {tokenizer.eos_token_id, tokenizer.pad_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")}
+
+    def _is_cut_off(self, answer) -> bool:
+        """Whether a generated answer (text or token ids) stopped before the end of its turn."""
+        if isinstance(answer, str):
+            answer = self.tokenizer(answer, add_special_tokens=False)["input_ids"]
+        ids = [int(t) for t in answer]
+        return not ids or ids[-1] not in self._stop_token_ids()
 
     def _pixels_to_ids(self, where: float, x: float, y: float, metadata: list[dict], is_video: bool):
         """Pixel coordinates -> `(image token, ViT patch, location)` ids, the inverse of `_point_to_pixels`."""
@@ -535,23 +594,12 @@ class Molmo3Processor(ProcessorMixin):
         """Generated ids as text, without the stop tokens. An answer that does not end in one was cut off, and a
         trailing tag that never closed is dropped."""
         ids = [int(t) for t in generated_ids]
-        stop = {
-            self.tokenizer.eos_token_id,
-            self.tokenizer.pad_token_id,
-            self.tokenizer.convert_tokens_to_ids("<|im_end|>"),
-        }
-        truncated = not ids or ids[-1] not in stop
+        truncated = self._is_cut_off(ids)
+        stop = self._stop_token_ids()
         while ids and ids[-1] in stop:
             ids.pop()
         text = self.tokenizer.decode(ids, skip_special_tokens=False)
-        if not truncated:
-            return text
-        cut = len(text)
-        for kind in ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints"):
-            at = text.rfind(f'<{kind} coords="')
-            if at >= 0 and f"</{kind}>" not in text[at:] and '"/>' not in text[at:]:
-                cut = min(cut, at)
-        return text[:cut]
+        return _drop_cut_off_tag(text) if truncated else text
 
     def _element(self, kind, coords, label, point_ids, masks, anchors, metadata, mask_threshold) -> dict | None:
         """One tag as an element of `post_process_grounding`, or `None` when it decodes to nothing."""
