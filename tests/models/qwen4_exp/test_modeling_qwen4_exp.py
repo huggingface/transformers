@@ -40,13 +40,19 @@ if is_torch_available():
         Qwen4ExpForCausalLM,
         Qwen4ExpForConditionalGeneration,
         Qwen4ExpModel,
-        Qwen4ExpTextConfig,
         Qwen4ExpTextModel,
         StaticCache,
     )
     from transformers.distributed.fsdp import ALL_FSDP_STYLES
     from transformers.integrations import FP8Embedding
     from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
+
+
+def _get_ple_config(model_tester):
+    config = model_tester.get_config()
+    if not hasattr(config.get_text_config(), "ple_layer_ids"):
+        raise unittest.SkipTest("This model has no PLE layers.")
+    return config
 
 
 class Qwen4ExpTextModelTester(CausalLMModelTester):
@@ -154,7 +160,8 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
     def test_eager_attention_with_left_padding(self):
         """Regression for #49888: overlapping float masks must not cause NaNs for left-padding queries."""
         config = self.model_tester.get_config()
-        model = Qwen4ExpTextModel._from_config(config, attn_implementation="eager").to(torch_device).eval()
+        model_class = self.model_tester.base_model_class
+        model = model_class._from_config(config, attn_implementation="eager").to(torch_device).eval()
         input_ids = torch.tensor([[config.pad_token_id, config.pad_token_id, 5, 6, 7]], device=torch_device)
         attention_mask = torch.tensor([[0, 0, 1, 1, 1]], device=torch_device)
 
@@ -195,18 +202,19 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
         pass
 
     def test_ple_layers_must_use_linear_attention(self):
+        _get_ple_config(self.model_tester)
         with self.assertRaisesRegex(
             StrictDataclassClassValidationError, "PLE is only supported on linear_attention layers"
         ):
-            _ = Qwen4ExpTextConfig(
+            self.model_tester.config_class(
                 ple_layer_ids=[2],
                 layer_types=["linear_attention", "indexed_attention"],
             )
 
     def test_finegrained_fp8_embedding_conversion(self):
-        config = self.model_tester.get_config()
+        config = _get_ple_config(self.model_tester)
         with torch.device("meta"):
-            model = Qwen4ExpForCausalLM(config)
+            model = self.model_tester.causal_lm_class(config)
 
         quantization_config = FineGrainedFP8Config(
             modules_to_convert=["ple.ple_embedding.ngram_embedding"], modules_to_not_convert=[]
@@ -217,9 +225,9 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
 
     def test_ple_padding_and_static_cache_match_unpadded_sequence(self):
         torch.manual_seed(0)
-        config = self.model_tester.get_config()
+        config = _get_ple_config(self.model_tester)
         config._attn_implementation = "sdpa"
-        model = Qwen4ExpForCausalLM(config).to(torch_device).eval()
+        model = self.model_tester.causal_lm_class(config).to(torch_device).eval()
         with torch.no_grad():
             model.model.layers[0].ple.norm_conv.weight.fill_(1)
             model.model.layers[0].ple.conv1d.weight.normal_(mean=0.0, std=0.2)
@@ -251,10 +259,10 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
         torch.manual_seed(0)
         config = self.model_tester.get_config()
         config._attn_implementation = "eager"
-        model = Qwen4ExpTextModel(config).to(torch_device).eval()
+        model = self.model_tester.base_model_class(config).to(torch_device).eval()
         with torch.no_grad():
             for layer in model.layers:
-                if layer.ple is not None:
+                if getattr(layer, "ple", None) is not None:
                     layer.ple.conv1d.weight.normal_(mean=0.0, std=0.02)
 
         input_ids = torch.tensor(
@@ -296,9 +304,9 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
             torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
     def test_ple_sharded_checkpoint_loads_and_forwards(self):
-        config = self.model_tester.get_config()
+        config = _get_ple_config(self.model_tester)
         config.split_ngram_parts = 12
-        model = Qwen4ExpForCausalLM(config)
+        model = self.model_tester.causal_lm_class(config)
         state_dict = model.state_dict()
         checkpoint_state_dict = {key: tensor.detach().clone() for key, tensor in state_dict.items()}
         embedding_key = next(key for key in state_dict if key.endswith("ngram_embedding.weight"))
@@ -310,7 +318,7 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdirname:
             config.save_pretrained(tmpdirname)
             save_file(checkpoint_state_dict, os.path.join(tmpdirname, "model.safetensors"))
-            loaded_model, loading_info = Qwen4ExpForCausalLM.from_pretrained(
+            loaded_model, loading_info = self.model_tester.causal_lm_class.from_pretrained(
                 tmpdirname,
                 output_loading_info=True,
             )
@@ -327,8 +335,8 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
         torch.testing.assert_close(actual, expected)
 
     def test_generate_with_ple_and_inputs_embeds(self):
-        config = self.model_tester.get_config()
-        model = Qwen4ExpForCausalLM(config).to(torch_device).eval()
+        config = _get_ple_config(self.model_tester)
+        model = self.model_tester.causal_lm_class(config).to(torch_device).eval()
         model.generation_config.eos_token_id = None
         input_ids = torch.tensor([[5, 6, 7]], device=torch_device)
         inputs_embeds = model.get_input_embeddings()(input_ids)
@@ -346,6 +354,7 @@ class Qwen4ExpVisionText2TextModelTester(VLMModelTester):
     base_model_class = Qwen4ExpModel
     config_class = Qwen4ExpConfig
 
+    causal_lm_class = Qwen4ExpForCausalLM
     conditional_generation_class = Qwen4ExpForConditionalGeneration
 
     small_config_overrides = {
@@ -543,13 +552,13 @@ class Qwen4ExpVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
 
     def test_fsdp_plan_has_no_unused_rules(self):
         with torch.device("meta"):
-            model = Qwen4ExpForConditionalGeneration(self.model_tester.get_config())
+            model = self.model_tester.conditional_generation_class(self.model_tester.get_config())
         with self.assertNoLogs("transformers.distributed.mixin", level="WARNING"):
             model._validate_parallel_plan(model.fsdp_plan, ALL_FSDP_STYLES, "fsdp_plan")
 
     def test_generate_with_ple_and_inputs_embeds(self):
-        config = self.model_tester.get_config()
-        model = Qwen4ExpForConditionalGeneration(config).to(torch_device).eval()
+        config = _get_ple_config(self.model_tester)
+        model = self.model_tester.conditional_generation_class(config).to(torch_device).eval()
         model.generation_config.eos_token_id = None
         input_ids = torch.tensor([[7, 8, 9, 10]], device=torch_device)
         inputs_embeds = model.get_input_embeddings()(input_ids)
@@ -576,7 +585,7 @@ class Qwen4ExpVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
 
     def test_composite_checkpoint_loads_as_causal_lm(self):
         config = self.model_tester.get_config()
-        composite_model = Qwen4ExpForConditionalGeneration(config).eval()
+        composite_model = self.model_tester.conditional_generation_class(config).eval()
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             composite_model.save_pretrained(tmpdirname)
@@ -585,7 +594,7 @@ class Qwen4ExpVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
                 output_loading_info=True,
             )
 
-        self.assertIsInstance(causal_model, Qwen4ExpForCausalLM)
+        self.assertIsInstance(causal_model, self.model_tester.causal_lm_class)
         self.assertFalse(loading_info["missing_keys"])
         self.assertFalse(loading_info["unexpected_keys"])
         input_ids = torch.tensor([[7, 8, 9, 10]])
@@ -596,11 +605,11 @@ class Qwen4ExpVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
 
     def test_base_model_checkpoint_loads_as_conditional_generation(self):
         config = self.model_tester.get_config()
-        base_model = Qwen4ExpModel(config).eval()
+        base_model = self.model_tester.base_model_class(config).eval()
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             base_model.save_pretrained(tmpdirname)
-            conditional_model, loading_info = Qwen4ExpForConditionalGeneration.from_pretrained(
+            conditional_model, loading_info = self.model_tester.conditional_generation_class.from_pretrained(
                 tmpdirname,
                 output_loading_info=True,
             )

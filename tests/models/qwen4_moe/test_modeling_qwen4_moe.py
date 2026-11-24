@@ -15,13 +15,12 @@
 
 import json
 import tempfile
-import unittest
 from pathlib import Path
 
 from transformers import is_torch_available
-from transformers.testing_utils import require_torch, torch_device
+from transformers.testing_utils import torch_device
 
-from ..qwen4_exp.test_modeling_qwen4_exp import Qwen4ExpVisionText2TextModelTester
+from ..qwen4_exp import test_modeling_qwen4_exp as qwen4_exp_tests
 
 
 if is_torch_available():
@@ -31,23 +30,43 @@ if is_torch_available():
         AutoModelForCausalLM,
         AutoModelForImageTextToText,
         Qwen4ExpForConditionalGeneration,
+        Qwen4MoeConfig,
         Qwen4MoeForCausalLM,
         Qwen4MoeForConditionalGeneration,
         Qwen4MoeModel,
+        Qwen4MoeTextConfig,
         Qwen4MoeTextModel,
+        Qwen4MoeVisionModel,
     )
 
 
-@require_torch
-class Qwen4MoeModelTest(unittest.TestCase):
-    all_model_classes = (
-        (Qwen4MoeModel, Qwen4MoeTextModel, Qwen4MoeForCausalLM, Qwen4MoeForConditionalGeneration)
-        if is_torch_available()
-        else ()
-    )
+class Qwen4MoeTextModelTester(qwen4_exp_tests.Qwen4ExpTextModelTester):
+    if is_torch_available():
+        all_model_classes = (Qwen4MoeTextModel, Qwen4MoeForCausalLM)
+        base_model_class = Qwen4MoeTextModel
+        causal_lm_class = Qwen4MoeForCausalLM
+        config_class = Qwen4MoeTextConfig
+
+
+class Qwen4MoeModelTester(qwen4_exp_tests.Qwen4ExpVisionText2TextModelTester):
+    if is_torch_available():
+        all_model_classes = (Qwen4MoeModel, Qwen4MoeForConditionalGeneration)
+        base_model_class = Qwen4MoeModel
+        causal_lm_class = Qwen4MoeForCausalLM
+        conditional_generation_class = Qwen4MoeForConditionalGeneration
+        config_class = Qwen4MoeConfig
+
+
+class Qwen4MoeTextModelTest(qwen4_exp_tests.Qwen4ExpTextModelTest):
+    model_tester_class = Qwen4MoeTextModelTester
+
+
+class Qwen4MoeModelTest(qwen4_exp_tests.Qwen4ExpVisionText2TextModelTest):
+    model_tester_class = Qwen4MoeModelTester
 
     def test_exp_checkpoint_loads_with_moe_names(self):
-        config, inputs = Qwen4ExpVisionText2TextModelTester(self).prepare_config_and_inputs_for_common()
+        exp_tester = qwen4_exp_tests.Qwen4ExpVisionText2TextModelTester(self)
+        config, inputs = exp_tester.prepare_config_and_inputs_for_common()
         exp_model = Qwen4ExpForConditionalGeneration(config).to(torch_device).eval()
         with tempfile.TemporaryDirectory() as directory:
             exp_model.save_pretrained(directory)
@@ -63,6 +82,7 @@ class Qwen4MoeModelTest(unittest.TestCase):
 
         self.assertIsInstance(model, Qwen4MoeForConditionalGeneration)
         self.assertIsInstance(model.model, Qwen4MoeModel)
+        self.assertIsInstance(model.model.visual, Qwen4MoeVisionModel)
         self.assertIsInstance(text_model, Qwen4MoeForCausalLM)
         self.assertIsInstance(text_model.model, Qwen4MoeTextModel)
         for loading_info in (info, text_info):
