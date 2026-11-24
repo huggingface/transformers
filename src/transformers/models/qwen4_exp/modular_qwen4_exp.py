@@ -193,7 +193,14 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates Qwen4-Exp architecture invariants."""
-        self._validate_layer_types_and_residual_config()
+        unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
+        if unsupported_layer_types:
+            raise ValueError(f"Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.")
+        output_gate_type = self.output_gate_type or self.hidden_act
+        if output_gate_type not in {"sigmoid", "silu"}:
+            raise ValueError(f"Unsupported Qwen4-Exp output gate activation: {output_gate_type}.")
+        if self.hc_count <= 1:
+            raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {self.hc_count}.")
         if self.num_experts <= 0:
             raise ValueError(f"num_experts must be > 0, got {self.num_experts}.")
         if not 0 < self.num_experts_per_tok <= self.num_experts:
@@ -203,44 +210,6 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
             )
         if self.moe_intermediate_size <= 0 or self.shared_expert_intermediate_size <= 0:
             raise ValueError("moe_intermediate_size and shared_expert_intermediate_size must be > 0.")
-        self._validate_qsa_config()
-        if self.ple_layer_ids:
-            ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
-            if ngram_heads <= 0 or self.ple_embed_dim <= 0 or self.ple_embed_dim % ngram_heads != 0:
-                raise ValueError(
-                    "ple_embed_dim and the total number of n-gram heads must be positive, and ple_embed_dim must be "
-                    f"divisible by the number of heads: {self.ple_embed_dim} % {ngram_heads} != 0."
-                )
-            invalid_ple_layers = [
-                layer_id for layer_id in self.ple_layer_ids if layer_id < 1 or layer_id > self.num_hidden_layers
-            ]
-            if invalid_ple_layers:
-                raise ValueError(
-                    f"ple_layer_ids must contain one-indexed ids in [1, {self.num_hidden_layers}], "
-                    f"got {invalid_ple_layers}."
-                )
-            non_linear_ple_layers = [
-                layer_id for layer_id in self.ple_layer_ids if self.layer_types[layer_id - 1] != "linear_attention"
-            ]
-            if non_linear_ple_layers:
-                raise ValueError(
-                    "Qwen4-Exp PLE is only supported on linear_attention layers, "
-                    f"got PLE on layers {non_linear_ple_layers}."
-                )
-            if self.eos_token_id is None or isinstance(self.eos_token_id, list) and not self.eos_token_id:
-                raise ValueError("eos_token_id must be set when Qwen4-Exp PLE layers are enabled.")
-
-    def _validate_layer_types_and_residual_config(self) -> None:
-        unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
-        if unsupported_layer_types:
-            raise ValueError(f"Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.")
-        output_gate_type = self.output_gate_type or self.hidden_act
-        if output_gate_type not in {"sigmoid", "silu"}:
-            raise ValueError(f"Unsupported Qwen4-Exp output gate activation: {output_gate_type}.")
-        if self.hc_count <= 1:
-            raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {self.hc_count}.")
-
-    def _validate_qsa_config(self) -> None:
         qsa_fields = (
             "indexer_n_heads",
             "indexer_kv_heads",
@@ -266,6 +235,32 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
                     f"Qwen4-Exp attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, "
                     f"indexer_head_dim={self.indexer_head_dim}."
                 )
+
+        if self.ple_layer_ids:
+            ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+            if ngram_heads <= 0 or self.ple_embed_dim <= 0 or self.ple_embed_dim % ngram_heads != 0:
+                raise ValueError(
+                    "ple_embed_dim and the total number of n-gram heads must be positive, and ple_embed_dim must be "
+                    f"divisible by the number of heads: {self.ple_embed_dim} % {ngram_heads} != 0."
+                )
+            invalid_ple_layers = [
+                layer_id for layer_id in self.ple_layer_ids if layer_id < 1 or layer_id > self.num_hidden_layers
+            ]
+            if invalid_ple_layers:
+                raise ValueError(
+                    f"ple_layer_ids must contain one-indexed ids in [1, {self.num_hidden_layers}], "
+                    f"got {invalid_ple_layers}."
+                )
+            non_linear_ple_layers = [
+                layer_id for layer_id in self.ple_layer_ids if self.layer_types[layer_id - 1] != "linear_attention"
+            ]
+            if non_linear_ple_layers:
+                raise ValueError(
+                    "Qwen4-Exp PLE is only supported on linear_attention layers, "
+                    f"got PLE on layers {non_linear_ple_layers}."
+                )
+            if self.eos_token_id is None or isinstance(self.eos_token_id, list) and not self.eos_token_id:
+                raise ValueError("eos_token_id must be set when Qwen4-Exp PLE layers are enabled.")
 
 
 @auto_docstring(checkpoint="Qwen/Qwen4-Exp")
@@ -820,19 +815,6 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         if self.ple is not None:
             hidden_states = hidden_states + self.ple(hidden_states, ple_input_ids, cache, conv_mask=conv_mask)
 
-        return self._forward_attention_and_mlp(
-            hidden_states, position_embeddings, attention_mask, conv_mask, cache, **kwargs
-        )
-
-    def _forward_attention_and_mlp(
-        self,
-        hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_mask: torch.Tensor | None,
-        conv_mask: torch.Tensor | None,
-        cache: Cache | None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> torch.Tensor:
         hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states, cache=cache, attention_mask=conv_mask, **kwargs)
@@ -975,22 +957,6 @@ class Qwen4ExpTextModel(Qwen3_5MoeTextModel):
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
-        position_ids, causal_mask_mapping = self._prepare_position_ids_and_masks(
-            inputs_embeds, position_ids, attention_mask, cache
-        )
-        conv_mask = causal_mask_mapping.get("linear_attention")
-        # CODEPATH: @ArthurZucker fix flagging for no reason here
-        if self.config.ple_layer_ids and conv_mask is not None:
-            eos_token_id = self.config.eos_token_id
-            eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
-            ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_token_id)
-
-        hidden_states = self._decode(
-            inputs_embeds, position_ids, causal_mask_mapping, cache, ple_input_ids=ple_input_ids, **kwargs
-        )
-        return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
-
-    def _prepare_position_ids_and_masks(self, inputs_embeds, position_ids, attention_mask, cache):
         # position_ids are the full position_ids here, as the indexer needs full position_embeddings
         if position_ids is None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
@@ -1032,12 +998,16 @@ class Qwen4ExpTextModel(Qwen3_5MoeTextModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
 
-        return position_ids, causal_mask_mapping
-
-    def _decode(self, inputs_embeds, position_ids, causal_mask_mapping, cache, **kwargs):
         conv_mask = causal_mask_mapping.get("linear_attention")
-        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
-        hidden_states = inputs_embeds.repeat(1, 1, self.config.hc_count)
+        # CODEPATH: @ArthurZucker fix flagging for no reason here
+        if self.config.ple_layer_ids and conv_mask is not None:
+            eos_token_id = self.config.eos_token_id
+            eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
+            ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_token_id)
+
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        hidden_states = hidden_states.repeat(1, 1, self.config.hc_count)
 
         for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
@@ -1046,10 +1016,16 @@ class Qwen4ExpTextModel(Qwen3_5MoeTextModel):
                 attention_mask=causal_mask_mapping["indexed_attention"],
                 conv_mask=conv_mask,
                 cache=cache,
+                ple_input_ids=ple_input_ids,
                 **kwargs,
             )
 
-        return self.hyper_connection_mixer(hidden_states)
+        hidden_states = self.hyper_connection_mixer(hidden_states)
+
+        return MoeModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            cache=cache,
+        )
 
 
 class Qwen4ExpForCausalLM(Qwen3_5MoeForCausalLM):
