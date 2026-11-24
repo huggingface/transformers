@@ -32,11 +32,18 @@ from ..qwen4_exp.modeling_qwen4_exp import (
 class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
     model_type = "qwen4_moe_text"
 
+    indexer_n_heads: int = 4
+    indexer_kv_heads: int = 1
+    indexer_head_dim: int = 256
+    indexer_budget: int = 2048
+    indexer_compress_ratio: int = 4
+
 
 @auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4MoeVisionConfig(Qwen4ExpVisionConfig):
     model_type = "qwen4_moe_vision"
+    out_hidden_size: int = 2048
 
 
 @auto_docstring(checkpoint="Qwen/Qwen4")

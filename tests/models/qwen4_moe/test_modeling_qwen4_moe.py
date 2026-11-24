@@ -54,6 +54,8 @@ class Qwen4MoeModelTest(unittest.TestCase):
             config_file = Path(directory) / "config.json"
             config_dict = json.loads(config_file.read_text())
             config_dict.update(model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"])
+            config_dict["text_config"]["model_type"] = "qwen4_moe_text"
+            config_dict["vision_config"]["model_type"] = "qwen4_moe_vision"
             config_file.write_text(json.dumps(config_dict))
 
             model, info = AutoModelForImageTextToText.from_pretrained(directory, output_loading_info=True)

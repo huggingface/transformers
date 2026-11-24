@@ -154,11 +154,12 @@ class Qwen4MoeTextConfig(PreTrainedConfig):
     make_ngram_vocab_size_divisible_by: int = 128
     seed: int = 1234
     split_ngram_parts: int = 512
-    indexer_n_heads: int | None = None
-    indexer_kv_heads: int | None = None
-    indexer_head_dim: int | None = None
-    indexer_budget: int | None = None
-    indexer_compress_ratio: int | None = None
+
+    indexer_n_heads: int = 4
+    indexer_kv_heads: int = 1
+    indexer_head_dim: int = 256
+    indexer_budget: int = 2048
+    indexer_compress_ratio: int = 4
     norm_topk_prob: bool = True
     output_gate_type: str | None = None
 
@@ -287,7 +288,7 @@ class Qwen4MoeVisionConfig(PreTrainedConfig):
     patch_size: int | list[int] | tuple[int, int] = 16
     spatial_merge_size: int = 2
     temporal_patch_size: int | list[int] | tuple[int, int] = 2
-    out_hidden_size: int = 3584
+    out_hidden_size: int = 2048
     num_position_embeddings: int = 2304
     initializer_range: float = 0.02
     rope_parameters: dict | None = None

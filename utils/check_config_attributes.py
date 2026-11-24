@@ -89,6 +89,7 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     "OpenAIPrivacyFilterConfig": ["classifier_dropout", "router_aux_loss_coef"],
     "Qwen4ExpTextConfig": ["split_ngram_parts"],  # Used by Concatenate during checkpoint conversion
+    "Qwen4MoeTextConfig": ["split_ngram_parts"],  # Used by Concatenate during checkpoint conversion
     "NougatConfig": ["decoder", "encoder"],
     "PI0Config": ["vlm_projection_dim"],
     "EuroBertConfig": ["is_causal"],  # not used directly, allows causal-bidirectional switch
