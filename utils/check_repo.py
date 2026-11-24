@@ -222,11 +222,6 @@ IGNORE_NON_TESTED = [
     "CsmBackboneModel",
     "PeAudioVideoModel",  # FIXME @eustlib, model isn't covered as backbone
     "OmniASRAudioModel",  # Building part of bigger (tested) model. Tested implicitly through OmniASRForConditionalGeneration.
-    "Qwen3TTSCodePredictorModel",  # Building part of bigger (tested) model.
-    "Qwen3TTSCodePredictorForConditionalGeneration",  # Building part of bigger (tested) model.
-    "Qwen3TTSForConditionalGeneration",  # Not a regular model. Tested through integration tests.
-    "Qwen3TTSTokenizerEncoderModel",  # Tested through Qwen3TTSTokenizerModel
-    "Qwen3TTSTokenizerDecoderModel",  # Tested through Qwen3TTSTokenizerModel
 ]
 
 # Update this list with test files that don't have a tester with a `all_model_classes` variable and which don't
