@@ -74,17 +74,19 @@ inputs = processor.apply_chat_template(
     messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
 ).to(model.device)
 output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
-generated_ids = output.sequences[0, inputs["input_ids"].shape[1] :]
+generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
 
-print(processor.decode(generated_ids, skip_special_tokens=True))  # <points coords="1">spoon.</points>
-groundings = processor.post_process_grounding(generated_ids, output.grounding[0], images=[image])
-print(groundings[0]["label"], groundings[0]["points"])  # spoon. tensor([[366.8, 281.5]])
+print(processor.decode(generated_ids[0], skip_special_tokens=True))  # <points coords="1">spoon.</points>
+# The (height, width) of the images of each prompt
+groundings = processor.post_process_grounding(generated_ids, output.grounding, image_sizes=[[image.size[::-1]]])
+print(groundings[0][0]["label"], groundings[0][0]["points"])  # spoon. tensor([[366.8, 281.5]])
 ```
 
-[`~Molmo3Processor.post_process_grounding`] returns one dict per grounding tag of the answer, with its `type` and
-`label`: `points` (with the `image_index` and `(x, y)` pixel coordinates of each point), `points_3d` (adds a
-`depth` in meters), `points_normal`, `video_points` and `video_tracks` (with `timestamps`), or `segmentation`
-(boolean `masks` the size of their image).
+[`~Molmo3Processor.post_process_grounding`] returns, for each sequence, one dict per grounding tag of its answer, with
+its `type` and `label`: `points` (with the `image_index` and `(x, y)` pixel coordinates of each point), `points_3d`
+(adds a `depth` in meters), `points_normal`, `video_points` and `video_tracks` (with `timestamps`), or `segmentation`
+(boolean `masks` the size of their image). For a video, pass the `video_metadata` of each prompt instead of
+`image_sizes`.
 
 ### Multi-turn chat
 
@@ -94,7 +96,7 @@ of the answer the message also holds them, which [`~ProcessorMixin.apply_chat_te
 
 ```python
 messages += [
-    processor.parse_response(generated_ids, prefix=inputs["input_ids"][0], grounding=output.grounding[0]),
+    processor.parse_response(generated_ids[0], prefix=inputs["input_ids"][0], grounding=output.grounding[0]),
     {"role": "user", "content": "Now point to the cup."},
 ]
 inputs = processor.apply_chat_template(
@@ -104,7 +106,7 @@ inputs = processor.apply_chat_template(
 
 The `grounding` of a message is plain lists of ids, so a chat can be saved as JSON and continued later, with the same
 images and processor settings. A prompt formatted with `tokenize=False` loses it: pass the `grounding` of each answer
-to the processor instead (`processor(text=prompt, images=..., grounding=[...])`).
+to the processor instead, one list per text (`processor(text=[prompt], images=..., grounding=[[answer["grounding"]]])`).
 
 The processor gives the model the ids of the points and masks of the prompt, in order, as `input_point_ids` and
 `input_mask_anchors`; they are the `point_ids` and `mask_anchors` of the groundings `generate` returns, so they can
@@ -158,8 +160,6 @@ inputs = processor.apply_chat_template(
     - post_process_grounding
     - parse_response
 
-    - rle_to_mask
-
 ## Molmo3ImageProcessor
 
 [[autodoc]] Molmo3ImageProcessor
@@ -171,6 +171,7 @@ inputs = processor.apply_chat_template(
 
 [[autodoc]] Molmo3VideoProcessor
     - __call__
+    - get_video_layout
 
 ## Molmo3Model
 

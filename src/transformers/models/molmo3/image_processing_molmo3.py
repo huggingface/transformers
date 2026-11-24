@@ -27,7 +27,14 @@ from torch.nn import functional as F
 from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
 from ...image_transforms import group_images_by_shape, reorder_images
-from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, ImageInput, PILImageResampling, SizeDict
+from ...image_utils import (
+    IMAGENET_STANDARD_MEAN,
+    IMAGENET_STANDARD_STD,
+    ImageInput,
+    PILImageResampling,
+    SizeDict,
+    make_nested_list_of_images,
+)
 from ...processing_utils import ImagesKwargs, Unpack
 from ...utils import TensorType, auto_docstring
 
@@ -365,7 +372,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
 
     def _preprocess(
         self,
-        images: list["torch.Tensor"],
+        images: list[list["torch.Tensor"]],
         do_resize: bool,
         size: SizeDict,
         resample: PILImageResampling,
@@ -387,6 +394,9 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
         crop_size = size.height
         image_pooling_h, image_pooling_w = pooling_size
+        # The position of each image within its sample
+        positions = [position for sample in images for position in range(len(sample))]
+        images = [image for sample in images for image in sample]
 
         # Group images by shape and process each unique shape as a single batch (the tiling and all
         # patch/pooling indices are shape-dependent only), then restore the original order.
@@ -436,10 +446,13 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             "patch_size": patch_size,
             "pooling_size": pooling_size,
         }
-        patch_position_ids = [
-            self.get_image_layout(image.shape[-2], image.shape[-1], images_kwargs)["patch_position_ids"]
-            for image in images
-        ]
+        patch_position_ids = []
+        for image, position in zip(images, positions):
+            image_position_ids = self.get_image_layout(image.shape[-2], image.shape[-1], images_kwargs)
+            image_position_ids = image_position_ids["patch_position_ids"]
+            # Each image of a sample takes two time steps: one for its global crop and one for its high-resolution crops
+            image_position_ids[..., 0] += 2 * position
+            patch_position_ids.append(image_position_ids)
 
         data = {
             "pixel_values": torch.cat(all_crops, dim=0),
@@ -485,6 +498,11 @@ class Molmo3ImageProcessor(TorchvisionBackend):
 
         return [resized_h, resized_w, num_patch_rows_high, num_patch_cols_high], tiling_h * tiling_w + 1
 
+    def _prepare_images_structure(self, images: ImageInput, expected_ndims: int = 3) -> ImageInput:
+        """Images nested per sample: the time positions of the patches continue across the images of a sample."""
+        images = self.fetch_images(images)
+        return make_nested_list_of_images(images, expected_ndims=expected_ndims)
+
     # TODO: cleanup
     def get_image_layout(self, height: int, width: int, images_kwargs: dict | None = None) -> dict:
         """
@@ -499,6 +517,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
               the patch grid for the global crop, time 1 and the position in the resized image for the high-resolution
               patches, and zeros for the patches in the overlap margins.
             - `num_global_tokens`: number of low-resolution tokens.
+            - `pooling_size`: `(pool_h, pool_w)` ViT patches pooled by each image token.
         """
         images_kwargs = images_kwargs or {}
         max_crops = images_kwargs.get("max_crops", self.max_crops)
@@ -549,6 +568,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             "token_pooling": token_pooling,
             "patch_position_ids": patch_position_ids,
             "num_global_tokens": len(global_pooling),
+            "pooling_size": (pooling_h, pooling_w),
         }
 
 

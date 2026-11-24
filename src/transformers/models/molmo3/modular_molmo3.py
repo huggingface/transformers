@@ -16,6 +16,7 @@ import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import accumulate
 
 import numpy as np
 import torch
@@ -30,12 +31,20 @@ from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerateDecoderOnlyOutput, GenerationMixin
 from ...image_processing_utils import BatchFeature
 from ...image_transforms import group_images_by_shape, reorder_images
-from ...image_utils import ImageInput, PILImageResampling, SizeDict, get_image_size, make_flat_list_of_images
+from ...image_utils import (
+    ImageInput,
+    PILImageResampling,
+    SizeDict,
+    get_image_size,
+    is_pil_image,
+    make_flat_list_of_images,
+    make_nested_list_of_images,
+)
 from ...masking_utils import create_causal_mask, create_masks_for_generate
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, BaseModelOutputWithPooling
 from ...modeling_rope_utils import dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
-from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
+from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
 from ...utils import TensorType, TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
@@ -66,7 +75,6 @@ from ..molmo2.modeling_molmo2 import (
     Molmo2VisionMLP,
     Molmo2VisionModel,
 )
-from ..molmo2.processing_molmo2 import Molmo2Processor
 from ..molmo2.video_processing_molmo2 import Molmo2VideoProcessor
 
 # The generated attention applies the rotary embedding with Olmo2's function, which casts back from float32
@@ -1689,9 +1697,14 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
         "image_patch_position_ids",
     ]
 
+    def _prepare_images_structure(self, images: ImageInput, expected_ndims: int = 3) -> ImageInput:
+        """Images nested per sample: the time positions of the patches continue across the images of a sample."""
+        images = self.fetch_images(images)
+        return make_nested_list_of_images(images, expected_ndims=expected_ndims)
+
     def _preprocess(
         self,
-        images: list["torch.Tensor"],
+        images: list[list["torch.Tensor"]],
         do_resize: bool,
         size: SizeDict,
         resample: PILImageResampling,
@@ -1713,6 +1726,9 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
         crop_size = size.height
         image_pooling_h, image_pooling_w = pooling_size
+        # The position of each image within its sample
+        positions = [position for sample in images for position in range(len(sample))]
+        images = [image for sample in images for image in sample]
 
         # Group images by shape and process each unique shape as a single batch (the tiling and all
         # patch/pooling indices are shape-dependent only), then restore the original order.
@@ -1762,10 +1778,13 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             "patch_size": patch_size,
             "pooling_size": pooling_size,
         }
-        patch_position_ids = [
-            self.get_image_layout(image.shape[-2], image.shape[-1], images_kwargs)["patch_position_ids"]
-            for image in images
-        ]
+        patch_position_ids = []
+        for image, position in zip(images, positions):
+            image_position_ids = self.get_image_layout(image.shape[-2], image.shape[-1], images_kwargs)
+            image_position_ids = image_position_ids["patch_position_ids"]
+            # Each image of a sample takes two time steps: one for its global crop and one for its high-resolution crops
+            image_position_ids[..., 0] += 2 * position
+            patch_position_ids.append(image_position_ids)
 
         data = {
             "pixel_values": torch.cat(all_crops, dim=0),
@@ -1790,6 +1809,7 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
               the patch grid for the global crop, time 1 and the position in the resized image for the high-resolution
               patches, and zeros for the patches in the overlap margins.
             - `num_global_tokens`: number of low-resolution tokens.
+            - `pooling_size`: `(pool_h, pool_w)` ViT patches pooled by each image token.
         """
         images_kwargs = images_kwargs or {}
         max_crops = images_kwargs.get("max_crops", self.max_crops)
@@ -1840,6 +1860,7 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             "token_pooling": token_pooling,
             "patch_position_ids": patch_position_ids,
             "num_global_tokens": len(global_pooling),
+            "pooling_size": (pooling_h, pooling_w),
         }
 
 
@@ -1925,6 +1946,27 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
         }
         return BatchFeature(data, tensor_type=return_tensors)
 
+    def get_video_layout(self, num_frames: int, videos_kwargs: dict | None = None) -> dict:
+        """
+        How the frames of a video are tiled, which does not depend on their pixels.
+
+        Returns a dict with:
+            - `mapping`: `(rows, cols)` index of the ViT patch of each patch of a frame.
+            - `token_pooling`: `(num_tokens, pool_h * pool_w)` ViT patches pooled by each video token, frame by frame,
+              `-1` for padding.
+        """
+        videos_kwargs = videos_kwargs or {}
+        size = videos_kwargs.get("size", self.size)
+        patch_size = videos_kwargs.get("patch_size", self.patch_size)
+        pooling_h, pooling_w = videos_kwargs.get("pooling_size", self.pooling_size)
+        crop_patches = size["height"] // patch_size
+        mapping = torch.arange(crop_patches * crop_patches).reshape(crop_patches, crop_patches)
+        pooling, _, _ = arange_for_pooling(mapping, pooling_h, pooling_w)
+        token_pooling = torch.cat(
+            [torch.where(pooling >= 0, pooling + frame * mapping.numel(), -1) for frame in range(num_frames)]
+        )
+        return {"mapping": mapping, "token_pooling": token_pooling}
+
 
 # TODO: everything below here looks like a mess. cleanup
 POINT_PATCH = "<|POINT_PATCH|>"
@@ -1934,7 +1976,9 @@ SEG_MASK = "<|SEG_MASK|>"
 CENTER_PATCH = "<|CENTER_PATCH|>"
 CORRESPONDING_PATCH = "<|CORRESPONDING_PATCH|>"
 
-# The tags whose groundings are decoded, each with its own label and closing-tag rules
+# Every grounding tag the model writes. Boxes, center-point tracks and `dopoints` are not decoded.
+GROUNDING_TAGS = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
+# The tags that are matched, each with its own label and closing-tag rules
 TAG_RES = [
     re.compile(x, re.DOTALL)
     for x in (
@@ -1945,47 +1989,65 @@ TAG_RES = [
         r'<(pointsn) coords="([^"]+)"(?:/>|>(?:([^<]*)</pointsn>)?)',
     )
 ]
-ID_LAST_RE = re.compile(re.escape(POINT_LOC) + r" ?([0-9]+)")
-DISTANCE_RE = re.compile(r"^\s*(?:1\s+(\d+(?:\.\d+)?)|0(?![\d.]))")
+# The id the model writes after the location of a point
+POINT_ID_RE = re.compile(re.escape(POINT_LOC) + r" ?([0-9]+)")
+# The value after a point of a `points3d` tag: `1 <depth>`, or `0` without a depth
+DEPTH_RE = re.compile(r"^\s*(?:1\s+(\d+(?:\.\d+)?)|0(?![\d.]))")
+# The value after a point of a `pointsn` tag: `<flag> <nx> <ny> <nz>`, or `0` when the normal is unattainable
 NORMAL_RE = re.compile(r"^\s*(?:(0)(?!\S)|([12])\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?))")
-
-
-def _grounding_field(grounding, name: str, default=None):
-    """Groundings are [`Molmo3GroundingOutput`] objects (from `generate`) or dicts with the same keys."""
-    return grounding.get(name, default) if isinstance(grounding, dict) else getattr(grounding, name, default)
+POINT_TYPES = {"points": "points", "trace": "trace", "points3d": "points_3d", "pointsn": "points_normal"}
 
 
 def _drop_cut_off_tag(text: str) -> str:
     """The text of an answer that was cut off, without the grounding tag it was cut off in (a tag that never closed)."""
     cut = len(text)
-    for kind in ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints"):
+    for kind in GROUNDING_TAGS:
         at = text.rfind(f'<{kind} coords="')
         if at >= 0 and f"</{kind}>" not in text[at:] and '"/>' not in text[at:]:
             cut = min(cut, at)
     return text[:cut]
 
 
-def _has_coordinates(grounding) -> bool:
-    """Whether a grounding is a `points` content block, given by coordinates instead of ids."""
-    return isinstance(grounding, dict) and "coordinates" in grounding
+def _point_values(coords: str) -> list[str]:
+    """The text after each point of a `points3d` or `pointsn` tag, without the id of the point."""
+    point = f"{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
+    corresponding = f"{CORRESPONDING_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
+    values = coords.split(corresponding if corresponding in coords else point)[1:]
+    return [re.sub(r"^\s*\d+", "", value) for value in values]
 
 
-def _flatten(images) -> list:
-    """The images of nested lists (one per chat, as `apply_chat_template` passes them), in order."""
-    if images is None:
-        return []
-    if isinstance(images, (list, tuple)):
-        return [image for item in images for image in _flatten(item)]
-    return [images]
+def _layout_index(token: int, layouts: list[dict]) -> int | None:
+    """The image (or video) whose tokens hold a token of the prompt, or `None` for a token outside them."""
+    for index, layout in enumerate(layouts):
+        if layout["token_offset"] <= token < layout["token_offset"] + len(layout["token_pooling"]):
+            return index
+    return None
 
 
-# TODO: this seems to override way too many things. maybe inherit from OmniModalProcessorMixin?
+def _image_size(image) -> tuple[int, int]:
+    return image.size[::-1] if is_pil_image(image) else get_image_size(image)
+
+
 @auto_docstring
-class Molmo3Processor(Molmo2Processor):
-    return_mm_token_type_ids = False
+class Molmo3Processor(ProcessorMixin):
+    videos_kwargs = {"return_metadata": True}
 
-    def __init__(self, image_processor=None, video_processor=None, tokenizer=None, chat_template=None, **kwargs):
-        """The image and video token layout is fixed by the image and video processors."""
+    def __init__(
+        self,
+        image_processor=None,
+        video_processor=None,
+        tokenizer=None,
+        chat_template: str | None = None,
+        # TODO: do we need this?
+        patch_location: int = 4,
+        **kwargs,
+    ):
+        r"""
+        patch_location (`int`, *optional*, defaults to 4):
+            Each ViT patch is split into a `patch_location x patch_location` grid of locations to point at, as in
+            [`Molmo3Config`].
+        """
+        self.patch_location = patch_location
         self.image_token = getattr(tokenizer, "image_token", "<|image|>")
         self.video_token = getattr(tokenizer, "video_token", "<|video|>")
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
@@ -2003,12 +2065,11 @@ class Molmo3Processor(Molmo2Processor):
                 "<im_low>",
             ]
         )
-        ProcessorMixin.__init__(self, image_processor, video_processor, tokenizer, chat_template=chat_template)
+        super().__init__(image_processor, video_processor, tokenizer, chat_template=chat_template)
 
     @property
     def model_input_names(self):
-        # TODO: cleanup
-        return ProcessorMixin.model_input_names.fget(self) + ["input_point_ids", "input_mask_anchors"]
+        return super().model_input_names + ["input_point_ids", "input_mask_anchors"]
 
     @auto_docstring
     def __call__(
@@ -2021,85 +2082,126 @@ class Molmo3Processor(Molmo2Processor):
     ) -> BatchFeature:
         r"""
         grounding (`list[list[dict]]`, *optional*):
-            For each text (or for a single text, directly), what its points and masks point at, in order: the
-            `grounding` of an earlier answer, as
-            [`~Molmo3Processor.parse_response`] stores it in the message (`{"point_ids", "mask_anchors"}`), or the
-            content of a `points` block (`{"coordinates": [{"mm_ix", "x", "y"}, ...]}`, in pixels of the original
-            image; `x_norm` and `y_norm` for fractions of its size, and `time` instead of `mm_ix` for a video).
-            [`~ProcessorMixin.apply_chat_template`] collects them from the chat. They become `input_point_ids` and
-            `input_mask_anchors`, in order.
+            For each text, what its points and masks point at, in order. Each entry is the `grounding` of an earlier
+            answer, as [`~Molmo3Processor.parse_response`] stores it in the message (`{"point_ids",
+            "mask_anchors"}`), or the content of a `points` block (`{"coordinates": [{"mm_ix", "x", "y"}, ...]}`, in
+            pixels of the original image; `x_norm` and `y_norm` for fractions of its size, and `time` instead of
+            `mm_ix` for a video). [`~ProcessorMixin.apply_chat_template`] collects them from the chat. They become
+            `input_point_ids` and `input_mask_anchors`, padded with -1.
         """
-        texts = None if text is None else [text] if isinstance(text, str) else list(text)
-        if texts is not None:
-            # One list of groundings per text, as `apply_chat_template` passes them, or the groundings of a single text
-            per_text = isinstance(grounding, (list, tuple)) and all(isinstance(g, (list, tuple)) for g in grounding)
-            groundings = grounding if per_text and grounding else [grounding] if isinstance(text, str) else grounding
-            groundings = groundings or [None] * len(texts)
-            if len(groundings) != len(texts):
-                raise ValueError(f"Got {len(groundings)} groundings for {len(texts)} texts.")
-            groundings = [self._grounding_entries(entries) for entries in groundings]
-            # Points given by their coordinates need the layout of the images or video they are on
-            needs_layout = any(_has_coordinates(entry) for entries in groundings for entry in entries)
-            return_metadata = kwargs.get("return_metadata", False)
-            if needs_layout and images is not None:
-                images = self.image_processor.fetch_images(images)
-            if needs_layout and videos is not None:
-                kwargs = {**kwargs, "return_metadata": True}
+        if text is None:
+            if grounding is not None:
+                raise ValueError("`grounding` needs the `text` whose points and masks it gives.")
+            return super().__call__(images=images, text=text, videos=videos, **kwargs)
+        if isinstance(text, str):
+            text = [text]
+        if grounding is None:
+            grounding = [[] for _ in text]
+        if len(grounding) != len(text):
+            raise ValueError(f"Got {len(grounding)} groundings for {len(text)} texts.")
 
-        outputs = ProcessorMixin.__call__(self, images=images, text=texts, videos=videos, **kwargs)
-        return_tensors = kwargs.get("return_tensors", kwargs.get("text_kwargs", {}).get("return_tensors"))
+        # Points given by their coordinates need the size of their image, or the timestamps of their video
+        needs_layout = any("coordinates" in entry for entries in grounding for entry in entries)
+        return_metadata = kwargs.get("return_metadata", False)
+        if needs_layout:
+            images, text, videos, _ = self.prepare_inputs_layout(images=images, text=text, videos=videos)
+            kwargs = {**kwargs, "return_metadata": True}
+        outputs = super().__call__(images=images, text=text, videos=videos, **kwargs)
 
-        if "image_patch_position_ids" in outputs and texts is not None:
-            # The time position of the patches continues across the images of a sample: each image takes two steps,
-            # one for its global crop and one for its high-resolution crops
-            patch_position_ids = torch.as_tensor(outputs["image_patch_position_ids"]).clone()
-            num_crops = torch.as_tensor(outputs["image_num_crops"]).tolist()
-            image_index = crop_offset = 0
-            for sample in texts:
-                for position in range(sample.count(self.image_token)):
-                    crops = slice(crop_offset, crop_offset + num_crops[image_index])
-                    patch_position_ids[crops, :, 0] += 2 * position
-                    crop_offset += num_crops[image_index]
-                    image_index += 1
-            outputs["image_patch_position_ids"] = patch_position_ids
+        merged_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
+        if needs_layout:
+            layouts = self._sample_layouts(text, images, outputs.get("video_metadata"), merged_kwargs)
+            if not return_metadata:
+                outputs.pop("video_metadata", None)
+        else:
+            layouts = [[] for _ in text]
+        ids = [self._grounding_ids(entries, sample_layouts) for entries, sample_layouts in zip(grounding, layouts)]
 
-        if texts is not None:
-            sample_images, sample_videos = [[] for _ in texts], [None for _ in texts]
-            if needs_layout:
-                flat_images = iter(_flatten(images))
-                video_metadata = iter(outputs.get("video_metadata") or [])
-                for b, sample in enumerate(texts):
-                    sample_images[b] = [next(flat_images) for _ in range(sample.count(self.image_token))]
-                    if self.video_token in sample:
-                        sample_videos[b] = next(video_metadata)
-                if not return_metadata:
-                    outputs.pop("video_metadata", None)
-            # The layout of each sample's own images or video, not of the `video_metadata` of all of them
-            layout_kwargs = {k: v for k, v in kwargs.items() if k != "video_metadata"}
-            ids = [
-                self._grounding_ids(entries, sample_images[b], sample_videos[b], **layout_kwargs)
-                for b, entries in enumerate(groundings)
-            ]
-            if any(points or anchors for points, anchors in ids):
-                input_ids = torch.as_tensor(outputs["input_ids"])
-                image_tokens = (input_ids == self.tokenizer.convert_tokens_to_ids("<im_patch>")) | (
-                    input_ids == self.tokenizer.convert_tokens_to_ids("<im_low>")
-                )
-                for (points, anchors), num_tokens in zip(ids, image_tokens.sum(-1).tolist()):
-                    if any(token >= num_tokens for token in [p[0] for p in points] + anchors):
-                        raise ValueError("A grounding refers to an image token the text does not have.")
-            # Padded with -1, and empty when no text has points or masks
-            input_point_ids = torch.full((len(ids), max((len(p) for p, _ in ids), default=0), 3), -1)
-            input_mask_anchors = torch.full((len(ids), max((len(a) for _, a in ids), default=0)), -1)
-            for b, (points, anchors) in enumerate(ids):
-                if points:
-                    input_point_ids[b, : len(points)] = torch.tensor(points)
-                if anchors:
-                    input_mask_anchors[b, : len(anchors)] = torch.tensor(anchors)
-            outputs["input_point_ids"] = input_point_ids
-            outputs["input_mask_anchors"] = input_mask_anchors
+        image_token_ids = set(self.tokenizer.convert_tokens_to_ids(["<im_patch>", "<im_low>"]))
+        for (point_ids, mask_anchors), input_ids in zip(ids, outputs["input_ids"]):
+            if not point_ids and not mask_anchors:
+                continue
+            input_ids = input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids
+            num_image_tokens = sum(token in image_token_ids for token in input_ids)
+            if any(token >= num_image_tokens for token in [p[0] for p in point_ids] + mask_anchors):
+                raise ValueError("A grounding refers to an image token the text does not have.")
 
-        return BatchFeature(data=dict(outputs), tensor_type=return_tensors)
+        input_point_ids = np.full((len(ids), max((len(p) for p, _ in ids), default=0), 3), -1, dtype=np.int64)
+        input_mask_anchors = np.full((len(ids), max((len(a) for _, a in ids), default=0)), -1, dtype=np.int64)
+        for b, (point_ids, mask_anchors) in enumerate(ids):
+            input_point_ids[b, : len(point_ids)] = np.asarray(point_ids, dtype=np.int64).reshape(-1, 3)
+            input_mask_anchors[b, : len(mask_anchors)] = mask_anchors
+        grounding_inputs = {"input_point_ids": input_point_ids, "input_mask_anchors": input_mask_anchors}
+        return_tensors = merged_kwargs["text_kwargs"].get("return_tensors")
+        outputs.update(BatchFeature(grounding_inputs, tensor_type=return_tensors))
+        return outputs
+
+    def prepare_inputs_layout(self, images=None, text=None, videos=None, audio=None, **kwargs):
+        images, text, videos, audio = super().prepare_inputs_layout(
+            images=images, text=text, videos=videos, audio=audio, **kwargs
+        )
+        # The image processor continues the time positions of the patches across the images of a sample
+        is_nested = isinstance(images, (list, tuple)) and all(isinstance(sample, (list, tuple)) for sample in images)
+        if images is not None and text is not None and not is_nested:
+            images = make_flat_list_of_images(images)
+            num_images = [sample.count(self.image_token) for sample in text]
+            if sum(num_images) == len(images):
+                offsets = [0, *accumulate(num_images)]
+                images = [images[start:end] for start, end in zip(offsets, offsets[1:])]
+        return images, text, videos, audio
+
+    def validate_inputs(self, images=None, text=None, videos=None, audio=None, **kwargs):
+        super().validate_inputs(images=images, text=text, videos=videos, audio=audio, **kwargs)
+        if videos is not None and text is not None:
+            for sample in text:
+                if sample.count(self.video_token) > 1:
+                    raise ValueError("At most one video is supported per sample.")
+
+    def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
+        resized_h, resized_w, height, width = image_inputs["image_grids"][image_idx].tolist()
+        low_res_tokens = "<low_res_im_start>" + "<im_low>" * (resized_h * resized_w) + "<im_end>"
+        high_res_tokens = "<im_start>" + ("<im_patch>" * width + "<im_col>") * height + "<im_end>"
+        return low_res_tokens + high_res_tokens
+
+    def replace_video_token(self, video_inputs: dict, video_idx: int, **kwargs) -> str:
+        num_frames, num_patch_rows, num_patch_cols = video_inputs["video_grids"][video_idx].tolist()
+        metadata = video_inputs["video_metadata"][video_idx]
+        frames_indices = metadata.frames_indices if metadata.frames_indices is not None else range(num_frames)
+        fps = metadata.fps
+        if fps is None:
+            fps = self.video_processor.max_fps
+            logger.warning_once(
+                "Molmo3 inserts frame timestamps into video prompts, but the input video's `fps` was not provided or "
+                f"could not be inferred. Defaulting to `fps={fps}`. Please provide `video_metadata` for more accurate "
+                "timestamps."
+            )
+        frame_tokens = "<im_patch>" * (num_patch_rows * num_patch_cols)
+        frames = " ".join(f"{frame_idx / fps:.1f} " + frame_tokens for frame_idx in frames_indices)
+        return "<frame_start>" + frames + "<frame_end>"
+
+    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+        """
+        Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
+
+        Args:
+            image_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (height, width) per each image.
+
+        Returns:
+            `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
+            input modalities, along with other useful data.
+        """
+        vision_data = {}
+        if image_sizes is not None:
+            images_kwargs = self._merge_kwargs(**kwargs)["images_kwargs"]
+            num_image_tokens, num_image_patches = [], []
+            for image_size in image_sizes:
+                image_grid, num_crops = self.image_processor.get_image_grid_and_crops(*image_size, images_kwargs)
+                image_string = self.replace_image_token({"image_grids": torch.tensor([image_grid])}, image_idx=0)
+                num_image_tokens.append(len(self.tokenizer.tokenize(image_string)))
+                num_image_patches.append(num_crops)
+            vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
+        return MultiModalData(**vision_data)
 
     def _multimodal_inputs_from_conversations(self, conversations, *args, **kwargs):
         """Also collects, for each chat, the `grounding` of its assistant messages and its `points` content blocks, in
@@ -2121,146 +2223,36 @@ class Molmo3Processor(Molmo2Processor):
             additional_inputs = {**additional_inputs, "grounding": groundings}
         return batch_images, batch_videos, batch_audios, additional_inputs
 
-    @staticmethod
-    def _grounding_entries(entries) -> list:
-        """The groundings of one text as a list: none, a single one, or a list of them."""
-        if entries is None:
-            return []
-        if isinstance(entries, dict) or hasattr(entries, "point_ids"):
-            return [entries]
-        return list(entries)
-
-    def _grounding_ids(self, entries: list, images: list, video_metadata, **kwargs) -> tuple[list, list]:
-        """The point ids and mask anchors of the groundings of one text, in order."""
-        point_ids, mask_anchors, metadata = [], [], None
-        for entry in entries:
-            if _has_coordinates(entry):
-                if metadata is None:
-                    metadata = self._mm_metadata(images or None, video_metadata, **kwargs)
-                point_ids.extend(self._coordinates_to_ids(entry["coordinates"], metadata))
-            else:
-                point_ids.extend(tuple(int(v) for v in p[:3]) for p in _grounding_field(entry, "point_ids", []))
-                mask_anchors.extend(int(a) for a in _grounding_field(entry, "mask_anchors", []))
-        return point_ids, mask_anchors
-
-    def _coordinates_to_ids(self, coordinates: list[dict], metadata: list[dict]) -> list[tuple[int, int, int]]:
-        """The ids of the points of a `points` content block, in the order the model reads them."""
-        if not metadata:
-            raise ValueError("Points were given for a text without images or videos.")
-        is_video = "timestamps" in metadata[0]
-        point_ids = []
-        for coordinate in coordinates:
-            index = 0 if is_video else int(coordinate.get("mm_ix", 0))
-            if not 0 <= index < len(metadata):
-                raise ValueError(f"A point refers to image {index}, but there are {len(metadata)}.")
-            width, height = metadata[index]["size"]
-            if "x" in coordinate and "y" in coordinate:
-                x, y = float(coordinate["x"]), float(coordinate["y"])
-            elif "x_norm" in coordinate and "y_norm" in coordinate:
-                x, y = float(coordinate["x_norm"]) * width, float(coordinate["y_norm"]) * height
-            else:
-                raise ValueError(f"A point needs x and y, or x_norm and y_norm; got {sorted(coordinate)}.")
-            where = float(coordinate.get("time", 0.0)) if is_video else index
-            point_ids.append(self._pixels_to_ids(where, x, y, metadata, is_video))
-        # The points of a tag are listed in the order of their image tokens
-        return sorted(point_ids)
-
-    def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
-        image_grid = image_inputs["image_grids"][image_idx]
-        if not isinstance(image_grid, list):
-            image_grid = image_grid.tolist()
-        resized_h, resized_w, height, width = image_grid
-        low_res_tokens = "<low_res_im_start>" + "<im_low>" * (resized_h * resized_w) + "<im_end>"
-        high_res_tokens = "<im_start>" + ("<im_patch>" * width + "<im_col>") * height + "<im_end>"
-        return low_res_tokens + high_res_tokens
-
-    def get_video_string(self, video_grid, timestamps) -> str:
-        num_frames, num_patch_rows, num_patch_cols = video_grid.tolist()
-        frame_tokens = "<im_patch>" * (num_patch_rows * num_patch_cols)
-        frames = "".join(
-            f"{' ' if frame_idx else ''}{frame_time:.1f} " + frame_tokens
-            for frame_idx, frame_time in enumerate(timestamps)
-        )
-        return "<frame_start>" + frames + "<frame_end>"
-
-    # TODO: cleanup, method is not standard
-    def _mm_metadata(self, images=None, video_metadata=None, **kwargs) -> list[dict]:
-        """The layout of each image (or of the video) of a chat, to map grounding ids to pixels and back. `kwargs` are
-        the processor kwargs the chat was processed with, which decide the image layout."""
-        merged_kwargs = self._merge_kwargs(**kwargs)
-        if video_metadata is not None:
-            if isinstance(video_metadata, dict):
-                video_metadata = VideoMetadata(**video_metadata)
-            videos_kwargs = merged_kwargs["videos_kwargs"]
-            size = videos_kwargs.get("size", self.video_processor.size)
-            patch_size = videos_kwargs.get("patch_size", self.video_processor.patch_size)
-            pooling_size = videos_kwargs.get("pooling_size", self.video_processor.pooling_size)
-            crop_patches = size["height"] // patch_size
-            pooling, _, _ = arange_for_pooling(
-                torch.arange(crop_patches**2).reshape(crop_patches, crop_patches), *pooling_size
-            )
-            timestamps = np.asarray(video_metadata.timestamps)
-            token_pooling = torch.cat([pooling + i * crop_patches**2 for i in range(len(timestamps))])
-            return [
-                {
-                    "size": (video_metadata.width, video_metadata.height),
-                    "timestamps": timestamps,
-                    "token_pooling": token_pooling.numpy(),
-                    "grid": crop_patches,
-                }
-            ]
-        metadata = []
-        images = self.image_processor.fetch_images(images) if images else []
-        for image in make_flat_list_of_images(images) if images else []:
-            if hasattr(image, "size") and not hasattr(image, "shape"):  # PIL image
-                width, height = image.size
-            else:
-                height, width = get_image_size(np.asarray(image))
-            layout = self.image_processor.get_image_layout(height, width, merged_kwargs["images_kwargs"])
-            mapping = layout["mapping"].numpy()
-            inverse = {int(v): divmod(i, mapping.shape[1]) for i, v in enumerate(mapping.reshape(-1))}
-            metadata.append(
-                {
-                    "size": (width, height),
-                    "mapping": mapping,
-                    "inverse": inverse,
-                    "token_pooling": layout["token_pooling"].numpy(),
-                    "num_global_tokens": layout["num_global_tokens"],
-                }
-            )
-        return metadata
-
     def post_process_grounding(
         self,
         generated_ids,
         grounding,
-        # TODO: we shouldn't have to pass images or load them again here. sizes should be enough
-        images: ImageInput | None = None,
-        video_metadata: VideoMetadata | dict | None = None,
+        image_sizes: list[list[tuple[int, int]]] | None = None,
+        video_metadata: list[VideoMetadata | dict] | None = None,
         mask_threshold: float = 0.5,
         **kwargs: Unpack[ProcessingKwargs],
-    ) -> list[dict]:
+    ) -> list[list[dict]]:
         """
-        Decodes the points and masks of one generated sequence (without its prompt) into pixel coordinates and masks.
+        Decodes the points and masks of generated sequences (without their prompt) into pixel coordinates and masks.
 
         Args:
-            generated_ids (`torch.Tensor` or `list[int]`):
-                The generated token ids of one sequence, without the prompt.
-            grounding ([`Molmo3GroundingOutput`]):
-                The grounding of the sequence, from `generate(..., return_dict_in_generate=True).grounding`.
-            images (`ImageInput`, *optional*):
-                The images of the prompt (or their URLs or paths), in order; their sizes give the pixel coordinates.
-            video_metadata (`VideoMetadata` or `dict`, *optional*):
-                The metadata of the video of the prompt (frame `width`, `height`, and `timestamps` or `fps` and
-                `frames_indices`), e.g. from the processor with `return_metadata=True`.
+            generated_ids (`torch.Tensor` or `list[list[int]]`):
+                The generated token ids of each sequence, without the prompt.
+            grounding (`list[Molmo3GroundingOutput]`):
+                The grounding of each sequence, from `generate(..., return_dict_in_generate=True).grounding`.
+            image_sizes (`list[list[tuple[int, int]]]`, *optional*):
+                For each sequence, the `(height, width)` of each image of its prompt, in order.
+            video_metadata (`list[VideoMetadata]` or `list[dict]`, *optional*):
+                For each sequence, the metadata of the video of its prompt (frame `width`, `height`, and `timestamps`
+                or `fps` and `frames_indices`), e.g. from the processor with `return_metadata=True`.
             mask_threshold (`float`, *optional*, defaults to 0.5):
                 Probability above which a pixel belongs to a mask.
             kwargs (`ProcessingKwargs`, *optional*):
-                The processor kwargs the prompt was processed with (e.g. `max_crops`), which decide the image layout.
+                The processor kwargs the prompts were processed with (e.g. `max_crops`), which decide the image layout.
 
         Returns:
-            `list[dict]`: One dict per grounding tag of the answer, in text order, with its `type`, its `label` (the
-            text the tag encloses, if any) and:
+            `list[list[dict]]`: For each sequence, one dict per grounding tag of its answer, in text order, with its
+            `type`, its `label` (the text the tag encloses, if any) and:
 
             - `"points"`, `"trace"`, `"points_3d"` and `"points_normal"`: `image_index` (`torch.LongTensor` of shape
               `(num_points,)`), the image of each point, and `points` (`torch.FloatTensor` of shape `(num_points, 2)`),
@@ -2272,35 +2264,19 @@ class Molmo3Processor(Molmo2Processor):
             - `"segmentation"`: `image_index` (`(num_masks,)`) and `masks`, one boolean `(height, width)` tensor per
               mask, the size of its image.
         """
-        if not images and video_metadata is None:
-            raise ValueError("`post_process_grounding` needs the `images` or the `video_metadata` of the prompt.")
-        text = self._answer_text(generated_ids)
-        point_ids = [tuple(int(v) for v in p[:3]) for p in _grounding_field(grounding, "point_ids", [])]
-        masks = list(_grounding_field(grounding, "mask_scores", []))
-        anchors = [int(a) for a in _grounding_field(grounding, "mask_anchors", [])]
-        metadata = self._mm_metadata(images, video_metadata, **kwargs)
-        matches = sorted((m for regex in TAG_RES for m in regex.finditer(text)), key=lambda m: m.start())
-        elements, position = [], 0
-        for tag in matches:
-            if tag.start() < position:
-                continue
-            before, coords = text[: tag.start()], tag.group(2)
-            point_offset, mask_offset = before.count(POINT_LOC), before.count(SEG_MASK)
-            num_masks = coords.count(SEG_MASK)
-            element = self._element(
-                tag.group(1),
-                coords,
-                tag.group(3) or None,
-                point_ids[point_offset : point_offset + coords.count(POINT_LOC)],
-                masks[mask_offset : mask_offset + num_masks],
-                anchors[mask_offset : mask_offset + num_masks],
-                metadata,
-                mask_threshold,
+        if image_sizes is None and video_metadata is None:
+            raise ValueError(
+                "`post_process_grounding` needs the `image_sizes` or the `video_metadata` of the prompts."
             )
-            if element is not None:
-                position = tag.end()
-                elements.append(element)
-        return elements
+        merged_kwargs = self._merge_kwargs(**kwargs)
+        image_sizes = image_sizes if image_sizes is not None else [None] * len(grounding)
+        video_metadata = video_metadata if video_metadata is not None else [None] * len(grounding)
+        if not len(generated_ids) == len(grounding) == len(image_sizes) == len(video_metadata):
+            raise ValueError("Pass one `grounding` and one `image_sizes` or `video_metadata` per generated sequence.")
+        return [
+            self._decode_answer(ids, entry, self._get_layouts(sizes, metadata, merged_kwargs), mask_threshold)
+            for ids, entry, sizes, metadata in zip(generated_ids, grounding, image_sizes, video_metadata)
+        ]
 
     def parse_response(
         self,
@@ -2351,205 +2327,247 @@ class Molmo3Processor(Molmo2Processor):
             # Each point of the text ends with a location token and each mask is a mask token
             num_points, num_masks = text.count(POINT_LOC), text.count(SEG_MASK)
             if entry is not None and (num_points or num_masks):
-                point_ids = _grounding_field(entry, "point_ids", [])[:num_points]
-                mask_anchors = _grounding_field(entry, "mask_anchors", [])[:num_masks]
                 message["grounding"] = {
-                    "point_ids": [[int(v) for v in p[:3]] for p in point_ids],
-                    "mask_anchors": [int(a) for a in mask_anchors],
+                    "point_ids": [[int(v) for v in p[:3]] for p in entry.point_ids[:num_points]],
+                    "mask_anchors": [int(a) for a in entry.mask_anchors[:num_masks]],
                 }
         return parsed
 
-    def _stop_token_ids(self) -> set[int]:
+    @property
+    def _stop_tokens(self) -> list[str]:
         """The tokens a complete answer ends with: the end of its turn, then padding in a batch."""
-        tokenizer = self.tokenizer
-        return {tokenizer.eos_token_id, tokenizer.pad_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")}
+        tokens = (self.tokenizer.eos_token, self.tokenizer.pad_token, "<|im_end|>")
+        return [token for token in tokens if token is not None]
 
     def _is_cut_off(self, answer) -> bool:
         """Whether a generated answer (text or token ids) stopped before the end of its turn."""
         if isinstance(answer, str):
-            answer = self.tokenizer(answer, add_special_tokens=False)["input_ids"]
+            return not answer.endswith(tuple(self._stop_tokens))
         ids = [int(t) for t in answer]
-        return not ids or ids[-1] not in self._stop_token_ids()
-
-    def _pixels_to_ids(self, where: float, x: float, y: float, metadata: list[dict], is_video: bool):
-        """Pixel coordinates -> `(image token, ViT patch, location)` ids, the inverse of `_point_to_pixels`."""
-        if is_video:
-            meta = metadata[0]
-            frame = int(np.argmin(np.abs(meta["timestamps"] - where)))
-            grid = meta["grid"]
-            mapping = np.arange(grid * grid).reshape(grid, grid) + frame * grid * grid
-            offset = 0
-        else:
-            meta = metadata[int(where)]
-            mapping = meta["mapping"]
-            offset = sum(len(m["token_pooling"]) for m in metadata[: int(where)])
-        width, height = meta["size"]
-        num_rows, num_cols = mapping.shape
-        px, py = num_cols * (x / width), num_rows * (y / height)
-        ix, iy = min(math.floor(px), num_cols - 1), min(math.floor(py), num_rows - 1)
-        vit_patch = mapping[iy, ix]
-        token, subpatch = np.argwhere(meta["token_pooling"] == vit_patch)[0]
-        n = self.image_processor_patch_location
-        location = min(math.floor((py - iy) * n), n - 1) + min(math.floor((px - ix) * n), n - 1) * n
-        return int(token) + offset, int(subpatch), int(location)
-
-    # Each ViT patch is split into a `patch_location x patch_location` grid of locations
-    image_processor_patch_location = 4
+        return not ids or ids[-1] not in self.tokenizer.convert_tokens_to_ids(self._stop_tokens)
 
     def _answer_text(self, generated_ids) -> str:
         """Generated ids as text, without the stop tokens. An answer that does not end in one was cut off, and a
         trailing tag that never closed is dropped."""
         ids = [int(t) for t in generated_ids]
         truncated = self._is_cut_off(ids)
-        stop = self._stop_token_ids()
-        while ids and ids[-1] in stop:
+        stop_ids = self.tokenizer.convert_tokens_to_ids(self._stop_tokens)
+        while ids and ids[-1] in stop_ids:
             ids.pop()
         text = self.tokenizer.decode(ids, skip_special_tokens=False)
         return _drop_cut_off_tag(text) if truncated else text
 
-    def _element(self, kind, coords, label, point_ids, masks, anchors, metadata, mask_threshold) -> dict | None:
-        """One tag as an element of `post_process_grounding`, or `None` when it decodes to nothing."""
-        is_video = "timestamps" in metadata[0]
-        if kind in ("bboxes", "box3d") or (kind == "tracks" and CENTER_PATCH in coords):
-            return None
-        if kind == "seg":
-            if is_video or not masks:
-                return None
-            return {
-                "type": "segmentation",
-                "label": label,
-                "image_index": torch.tensor([self._image_of_token(anchor, metadata) for anchor in anchors]),
-                "masks": [
-                    torch.from_numpy(self._decode_mask(scores, anchor, metadata, mask_threshold))
-                    for scores, anchor in zip(masks, anchors)
-                ],
-            }
+    def _get_layouts(self, image_sizes=None, video_metadata=None, merged_kwargs=None) -> list[dict]:
+        """The layout of each image of a prompt, or of its video: which ViT patches each image token pools and where
+        each ViT patch is. `merged_kwargs` are the processor kwargs the prompt was processed with."""
+        merged_kwargs = merged_kwargs or self._merge_kwargs()
+        if video_metadata is not None:
+            if isinstance(video_metadata, dict):
+                video_metadata = VideoMetadata(**video_metadata)
+            timestamps = torch.tensor(video_metadata.timestamps, dtype=torch.float32)
+            layout = self.video_processor.get_video_layout(len(timestamps), merged_kwargs["videos_kwargs"])
+            size = {"height": video_metadata.height, "width": video_metadata.width}
+            return [{**layout, **size, "timestamps": timestamps, "token_offset": 0}]
+        layouts, token_offset = [], 0
+        for height, width in image_sizes or []:
+            layout = self.image_processor.get_image_layout(height, width, merged_kwargs["images_kwargs"])
+            layouts.append({**layout, "height": height, "width": width, "token_offset": token_offset})
+            token_offset += len(layout["token_pooling"])
+        return layouts
 
-        targets = point_ids if kind in ("points3d", "pointsn") else point_ids[: len(ID_LAST_RE.findall(coords))]
-        points, kept = [], []
-        for i, point_id in enumerate(targets):
-            point = self._point_to_pixels(point_id, metadata)
-            if point is not None:
-                points.append(point)
-                kept.append(i)
+    def _sample_layouts(self, text: list[str], images, video_metadata, merged_kwargs) -> list[list[dict]]:
+        """The layouts of the images or the video of each sample, with images nested per sample."""
+        sample_images = make_nested_list_of_images(images) if images is not None else [[] for _ in text]
+        video_metadata = iter(video_metadata or [])
+        layouts = []
+        for sample, images in zip(text, sample_images):
+            sample_video = next(video_metadata) if self.video_token in sample else None
+            image_sizes = [_image_size(image) for image in images]
+            layouts.append(self._get_layouts(image_sizes, sample_video, merged_kwargs))
+        return layouts
+
+    def _grounding_ids(self, entries: list[dict], layouts: list[dict]) -> tuple[list, list]:
+        """The point ids and mask anchors of the groundings of one text, in order."""
+        point_ids, mask_anchors = [], []
+        for entry in entries:
+            if "coordinates" in entry:
+                point_ids.extend(self._coordinates_to_point_ids(entry["coordinates"], layouts))
+            else:
+                point_ids.extend(tuple(int(v) for v in p[:3]) for p in entry.get("point_ids", []))
+                mask_anchors.extend(int(a) for a in entry.get("mask_anchors", []))
+        return point_ids, mask_anchors
+
+    def _coordinates_to_point_ids(self, coordinates: list[dict], layouts: list[dict]) -> list[tuple[int, int, int]]:
+        """The ids of the points of a `points` content block, in the order the model reads them."""
+        if not layouts:
+            raise ValueError("Points were given for a text without images or videos.")
+        is_video = "timestamps" in layouts[0]
+        point_ids = []
+        for coordinate in coordinates:
+            index = 0 if is_video else int(coordinate.get("mm_ix", 0))
+            if not 0 <= index < len(layouts):
+                raise ValueError(f"A point refers to image {index}, but there are {len(layouts)}.")
+            layout = layouts[index]
+            if "x" in coordinate and "y" in coordinate:
+                x, y = float(coordinate["x"]), float(coordinate["y"])
+            elif "x_norm" in coordinate and "y_norm" in coordinate:
+                x, y = float(coordinate["x_norm"]) * layout["width"], float(coordinate["y_norm"]) * layout["height"]
+            else:
+                raise ValueError(f"A point needs x and y, or x_norm and y_norm; got {sorted(coordinate)}.")
+            time = float(coordinate.get("time", 0.0)) if is_video else None
+            point_ids.append(self._pixels_to_point_id(layout, x, y, time))
+        # The points of a tag are listed in the order of their image tokens
+        return sorted(point_ids)
+
+    def _pixels_to_point_id(self, layout: dict, x: float, y: float, time: float | None = None):
+        """Pixel coordinates -> `(image token, ViT patch, location)` ids, the inverse of `_point_id_to_pixels`."""
+        mapping = layout["mapping"]
+        if time is not None:
+            # The ViT patches of the frame nearest to the time
+            frame = int((layout["timestamps"] - time).abs().argmin())
+            mapping = mapping + frame * mapping.numel()
+        num_rows, num_cols = mapping.shape
+        px, py = num_cols * x / layout["width"], num_rows * y / layout["height"]
+        col, row = min(math.floor(px), num_cols - 1), min(math.floor(py), num_rows - 1)
+        token, subpatch = (layout["token_pooling"] == mapping[row, col]).nonzero()[0].tolist()
+        n = self.patch_location
+        location = min(math.floor((py - row) * n), n - 1) + min(math.floor((px - col) * n), n - 1) * n
+        return layout["token_offset"] + token, subpatch, location
+
+    def _point_id_to_pixels(self, point_id, layouts: list[dict]) -> dict | None:
+        """`(image token, ViT patch, location)` ids -> the image (or the time in the video) and the pixel coordinates
+        of the point, or `None` for a token that cannot be pointed at (a low-resolution token or padding)."""
+        token, subpatch, location = point_id
+        index = _layout_index(token, layouts)
+        if index is None:
+            return None
+        layout = layouts[index]
+        pooling, mapping = layout["token_pooling"], layout["mapping"]
+        if subpatch >= pooling.shape[1]:
+            return None
+        vit_patch = int(pooling[token - layout["token_offset"], subpatch])
+        if vit_patch < 0:
+            return None
+        if "timestamps" in layout:
+            frame, vit_patch = divmod(vit_patch, mapping.numel())
+            point = {"time": float(layout["timestamps"][frame])}
+        else:
+            point = {"image": index}
+        position = (mapping == vit_patch).nonzero()
+        if len(position) == 0:
+            return None
+        (row, col), (num_rows, num_cols) = position[0].tolist(), mapping.shape
+        n = self.patch_location
+        dx, dy = (location // n + 0.5) / n, (location % n + 0.5) / n
+        return {**point, "x": (col + dx) / num_cols * layout["width"], "y": (row + dy) / num_rows * layout["height"]}
+
+    def _decode_answer(self, generated_ids, grounding, layouts: list[dict], mask_threshold: float) -> list[dict]:
+        """The grounding tags of one answer as elements of `post_process_grounding`."""
+        text = self._answer_text(generated_ids)
+        point_ids = [tuple(int(v) for v in p[:3]) for p in grounding.point_ids]
+        mask_anchors = [int(a) for a in grounding.mask_anchors]
+        tags = sorted((m for regex in TAG_RES for m in regex.finditer(text)), key=lambda m: m.start())
+        elements, position = [], 0
+        for tag in tags:
+            if tag.start() < position:
+                continue
+            kind, coords, label = tag.group(1), tag.group(2), tag.group(3) or None
+            # The points and masks of the text before the tag come first in the grounding
+            before = text[: tag.start()]
+            points = slice(before.count(POINT_LOC), before.count(POINT_LOC) + coords.count(POINT_LOC))
+            masks = slice(before.count(SEG_MASK), before.count(SEG_MASK) + coords.count(SEG_MASK))
+            if kind == "seg":
+                element = self._decode_masks(
+                    label, grounding.mask_scores[masks], mask_anchors[masks], layouts, mask_threshold
+                )
+            elif kind in POINT_TYPES or (kind == "tracks" and CENTER_PATCH not in coords):
+                element = self._decode_points(kind, coords, label, point_ids[points], layouts)
+            else:
+                element = None
+            if element is not None:
+                position = tag.end()
+                elements.append(element)
+        return elements
+
+    def _decode_points(self, kind: str, coords: str, label, point_ids: list, layouts: list[dict]) -> dict | None:
+        """The points of a `points`, `trace`, `points3d`, `pointsn` or `tracks` tag."""
+        if kind not in ("points3d", "pointsn"):
+            # Only the points followed by their id
+            point_ids = point_ids[: len(POINT_ID_RE.findall(coords))]
+        decoded = [(i, self._point_id_to_pixels(point_id, layouts)) for i, point_id in enumerate(point_ids)]
+        kept = [i for i, point in decoded if point is not None]
+        points = [point for _, point in decoded if point is not None]
         if not points:
             return None
-        xy = torch.tensor([[p["x"], p["y"]] for p in points], dtype=torch.float32)
+        xy = torch.tensor([[point["x"], point["y"]] for point in points], dtype=torch.float32)
 
-        if kind == "tracks" or (is_video and kind not in ("points3d", "pointsn")):
+        if kind == "tracks" or ("timestamps" in layouts[0] and kind in ("points", "trace")):
             element = {
                 "type": "video_tracks" if kind == "tracks" else "video_points",
                 "label": label,
-                "timestamps": torch.tensor([p["time"] for p in points], dtype=torch.float32),
+                "timestamps": torch.tensor([point["time"] for point in points], dtype=torch.float32),
                 "points": xy,
             }
             if kind == "tracks":
-                object_ids = [int(x) for x in ID_LAST_RE.findall(coords)]
+                object_ids = [int(x) for x in POINT_ID_RE.findall(coords)]
                 element["object_ids"] = torch.tensor([object_ids[i] for i in kept])
             return element
 
-        types = {"points": "points", "trace": "trace", "points3d": "points_3d", "pointsn": "points_normal"}
         element = {
-            "type": types[kind],
+            "type": POINT_TYPES[kind],
             "label": label,
-            "image_index": torch.tensor([p.get("image", 0) for p in points]),
+            "image_index": torch.tensor([point.get("image", 0) for point in points]),
             "points": xy,
         }
-        if kind in ("points3d", "pointsn"):
-            block = f"{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
-            corresponding = f"{CORRESPONDING_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
-            groups = coords.split(corresponding if corresponding in coords else block)[1:]
-            groups = [re.sub(r"^\s*\d+", "", g) for g in groups]
+        values = _point_values(coords) if kind in ("points3d", "pointsn") else []
+        values = [values[i] if i < len(values) else "" for i in kept]
         if kind == "points3d":
-            depths = []
-            for group in groups:
-                match = DISTANCE_RE.match(group)
-                depths.append(float(match.group(1)) if match and match.group(1) is not None else float("nan"))
+            depths = [DEPTH_RE.match(value) for value in values]
             element["depth"] = torch.tensor(
-                [depths[i] if i < len(depths) else float("nan") for i in kept], dtype=torch.float32
+                [float(m.group(1)) if m and m.group(1) is not None else float("nan") for m in depths],
+                dtype=torch.float32,
             )
         if kind == "pointsn":
-            normals, flags = [], []
-            for group in groups:
-                match = NORMAL_RE.match(group)
-                unattainable = match is not None and match.group(1) == "0"
-                flags.append(int(match.group(2)) if match is not None and not unattainable else 1)
-                normals.append(
-                    (float("nan"),) * 3
-                    if match is None or unattainable
-                    else tuple(float(match.group(j)) for j in (3, 4, 5))
-                )
+            normals = [NORMAL_RE.match(value) for value in values]
+            # `0` marks an unattainable normal; a missing one is flagged like an unattainable one
+            attainable = [m is not None and m.group(1) != "0" for m in normals]
             element["normals"] = torch.tensor(
-                [normals[i] if i < len(normals) else (float("nan"),) * 3 for i in kept], dtype=torch.float32
+                [
+                    [float(m.group(j)) for j in (3, 4, 5)] if ok else [float("nan")] * 3
+                    for m, ok in zip(normals, attainable)
+                ],
+                dtype=torch.float32,
             )
-            element["flags"] = torch.tensor([flags[i] if i < len(flags) else 1 for i in kept])
+            element["flags"] = torch.tensor([int(m.group(2)) if ok else 1 for m, ok in zip(normals, attainable)])
         return element
 
-    @staticmethod
-    def _image_of_token(token: int, metadata: list[dict]) -> int:
-        offset = 0
-        for image_index, meta in enumerate(metadata):
-            offset += len(meta["token_pooling"])
-            if token < offset:
-                return image_index
-        return len(metadata) - 1
+    def _decode_masks(self, label, mask_scores: list, mask_anchors: list[int], layouts: list[dict], threshold: float):
+        """The masks of a `seg` tag, each the size of its image. Masks are only decoded for images."""
+        if not mask_scores or "timestamps" in layouts[0]:
+            return None
+        image_index, masks = [], []
+        for scores, anchor in zip(mask_scores, mask_anchors):
+            index = _layout_index(anchor, layouts)
+            if index is not None:
+                image_index.append(index)
+                masks.append(self._decode_mask(scores, layouts[index], threshold))
+        if not masks:
+            return None
+        return {"type": "segmentation", "label": label, "image_index": torch.tensor(image_index), "masks": masks}
 
-    def _point_to_pixels(self, point_id, metadata: list[dict]) -> dict | None:
-        token, subpatch, location = point_id
-        n = self.image_processor_patch_location
-        dx, dy = (location // n + 0.5) / n, (location % n + 0.5) / n
-        if "timestamps" in metadata[0]:
-            meta = metadata[0]
-            if not 0 <= token < len(meta["token_pooling"]):
-                return None
-            grid = meta["grid"]
-            vit_patch = int(meta["token_pooling"][token, subpatch])
-            frame, (y, x) = vit_patch // (grid * grid), divmod(vit_patch % (grid * grid), grid)
-            width, height = meta["size"]
-            return {
-                "time": float(meta["timestamps"][frame]),
-                "x": (x + dx) / grid * width,
-                "y": (y + dy) / grid * height,
-            }
-        offset = 0
-        for image_index, meta in enumerate(metadata):
-            num_tokens = len(meta["token_pooling"])
-            if token < offset + num_tokens:
-                break
-            offset += num_tokens
-        else:
-            return None
-        pooling = meta["token_pooling"]
-        if subpatch >= pooling.shape[1]:
-            return None
-        row_col = meta["inverse"].get(int(pooling[token - offset, subpatch]))
-        if row_col is None:
-            # A low-resolution token or a padding slot, which cannot be pointed at
-            return None
-        (y, x), (num_rows, num_cols), (width, height) = row_col, meta["mapping"].shape, meta["size"]
-        return {"image": image_index, "x": (x + dx) / num_cols * width, "y": (y + dy) / num_rows * height}
-
-    def _decode_mask(self, scores, anchor: int, metadata: list[dict], threshold: float) -> np.ndarray | None:
+    def _decode_mask(self, scores, layout: dict, threshold: float) -> torch.Tensor:
         """`(num_tokens, pooling_size, num_locations)` mask probabilities -> a boolean mask the size of its image."""
-        if "timestamps" in metadata[0]:
-            # Masks are only decoded for images
-            return None
-        offset = 0
-        for image_index, meta in enumerate(metadata):
-            if anchor < offset + len(meta["token_pooling"]) or image_index == len(metadata) - 1:
-                break
-            offset += len(meta["token_pooling"])
-        num_rows, num_cols = meta["mapping"].shape
-        pool_h, pool_w = self.image_processor.pooling_size
-        n = self.image_processor_patch_location
+        num_rows, num_cols = layout["mapping"].shape
+        pool_h, pool_w = layout["pooling_size"]
+        n = self.patch_location
         grid_h, grid_w = -(-num_rows // pool_h), -(-num_cols // pool_w)
-        start = offset + meta["num_global_tokens"]
+        start = layout["token_offset"] + layout["num_global_tokens"]
         score = torch.as_tensor(scores[start : start + grid_h * grid_w, : pool_h * pool_w]).float()
         score = score.reshape(grid_h, grid_w, pool_h, pool_w, n, n).permute(0, 2, 4, 1, 3, 5)
         score = score.reshape(grid_h * pool_h * n, grid_w * pool_w * n)[: num_rows * n, : num_cols * n]
-        width, height = meta["size"]
-        score = F.interpolate(score[None, None], size=(height, width), mode="bilinear", align_corners=False)[0, 0]
-        return (score > threshold).numpy()
+        size = (layout["height"], layout["width"])
+        score = F.interpolate(score[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
+        return score > threshold
 
 
 __all__ = [

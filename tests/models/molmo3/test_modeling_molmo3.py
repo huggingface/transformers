@@ -590,7 +590,9 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         )
         self.assertEqual(output.grounding[0].point_ids, [(578, 0, 1)])
 
-        (element,) = self.processor.post_process_grounding(generated_ids[0], output.grounding[0], images=[image])
+        (element,) = self.processor.post_process_grounding(
+            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
+        )[0]
         self.assertEqual((element["type"], element["label"]), ("points", "spoon."))
         self.assertEqual(element["image_index"].tolist(), [0])
         self.assert_points(element, [[366.8, 281.5]])
@@ -618,7 +620,9 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             self.processor.decode(generated_ids[0], skip_special_tokens=True),
             'Counting the <points coords="12">patches on the suit</points> shows a total of 2.',
         )
-        (element,) = self.processor.post_process_grounding(generated_ids[0], output.grounding[0], images=[image])
+        (element,) = self.processor.post_process_grounding(
+            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
+        )[0]
         self.assertEqual((element["type"], element["label"]), ("points", "patches on the suit"))
         self.assert_points(element, [[304.7, 354.8], [171.1, 382.6]])
 
@@ -645,7 +649,9 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         )
         self.assertEqual(output.grounding[0].mask_anchors, [276])
 
-        (element,) = self.processor.post_process_grounding(generated_ids[0], output.grounding[0], images=[image])
+        (element,) = self.processor.post_process_grounding(
+            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
+        )[0]
         self.assertEqual((element["type"], element["label"]), ("segmentation", "cat"))
         self.assertEqual(element["image_index"].tolist(), [0])
         (mask,) = element["masks"]
@@ -674,7 +680,9 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_ids, [(319, 1, 5), (350, 0, 1), (1024, 0, 4)])
 
-        element = self.processor.post_process_grounding(generated_ids[0], output.grounding[0], images=images)[0]
+        element = self.processor.post_process_grounding(
+            generated_ids, output.grounding, image_sizes=[[image.size[::-1] for image in images]]
+        )[0][0]
         self.assertEqual(element["image_index"].tolist(), [0, 0, 1])
         self.assert_points(element, [[170.4, 115.3], [315.0, 137.5], [291.8, 227.2]])
 
@@ -706,7 +714,9 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_ids, [(308, 3, 4), (320, 2, 6), (665, 2, 5)])
 
-        (element,) = self.processor.post_process_grounding(generated_ids[0], output.grounding[0], images=[image])
+        (element,) = self.processor.post_process_grounding(
+            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
+        )[0]
         self.assertEqual(element["type"], "points_3d")
         self.assert_points(element, [[460.5, 101.6], [204.5, 129.4], [204.5, 460.5]])
         # The digits of the depths are generated, and vary between runs on the same GPU
@@ -735,7 +745,9 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_ids, [(439, 3, 3)])
 
-        (element,) = self.processor.post_process_grounding(generated_ids[0], output.grounding[0], images=[image])
+        (element,) = self.processor.post_process_grounding(
+            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
+        )[0]
         self.assertEqual(element["label"], "its nose")
         self.assert_points(element, [[265.9, 243.1]])
 
@@ -764,8 +776,8 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_ids, [(37, 7, 7), (50, 7, 3)])
 
-        (element,) = self.processor.post_process_grounding(
-            generated_ids[0], output.grounding[0], video_metadata=video_metadata
+        ((element,),) = self.processor.post_process_grounding(
+            generated_ids, output.grounding, video_metadata=[video_metadata]
         )
         self.assertEqual((element["type"], element["label"]), ("video_points", "towers"))
         self.assertEqual(element["timestamps"].tolist(), [0.0, 0.0])

@@ -165,6 +165,7 @@ def convert(input_dir: str, output_dir: str, save_weights: bool = True):
         ),
         tokenizer=tokenizer,
         chat_template=CHAT_TEMPLATE,
+        patch_location=config.patch_location,
     )
     generation_config = GenerationConfig.from_pretrained(input_dir)
 
