@@ -251,8 +251,10 @@ SPECIAL_CASES_TO_ALLOW = {
         "num_diffusion_samples",
         "max_atomic_number",
     ],
-    # The processor owns codec weights; audio_config is consumed by convert_qwen3_tts_to_hf.py.
-    "Qwen3TTSConfig": ["audio_config"],
+    # The processor owns codec weights; audio_config is consumed by convert_qwen3_tts_to_hf.py. The other two are
+    # read in generation_qwen3_tts.py (speaker dialect and think-token prefill), which this check does not scan --
+    # it only looks at files named modeling_*.
+    "Qwen3TTSConfig": ["audio_config", "codec_think_id", "spk_is_dialect"],
     "Qwen3TTSTokenizerConfig": [
         # Consumed by the encoder_config projection in configuration_qwen3_tts_tokenizer.py;
         # this checker scans only modeling files, which see the unprefixed component settings.
@@ -282,12 +284,6 @@ SPECIAL_CASES_TO_ALLOW = {
         "encoder_upsampling_ratios",
         "encoder_use_causal_conv",
         "encoder_use_conv_shortcut",
-    ],
-    "Qwen3TTSTalkerConfig": [
-        # Read in generation_qwen3_tts.py (speaker dialect and think-token prefill), which this check does not scan --
-        # it only looks at files named modeling_*.
-        "codec_think_id",
-        "spk_is_dialect",
     ],
     "AXK2Config": ["layer_types"],  # needed for correct cache
     # ESMFold2's sub-configs are reached as `config.<sub_config>.<attribute>`, but this check only

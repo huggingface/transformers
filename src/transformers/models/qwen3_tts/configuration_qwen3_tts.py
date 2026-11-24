@@ -73,7 +73,7 @@ class Qwen3TTSSpeakerEncoderConfig(PreTrainedConfig):
 
 @auto_docstring
 @strict
-class Qwen3TTSTalkerCodePredictorConfig(PreTrainedConfig):
+class Qwen3TTSCodePredictorConfig(PreTrainedConfig):
     r"""
     num_code_groups (`int`, *optional*, defaults to 32):
         Number of code groups (codebooks).
@@ -117,16 +117,26 @@ class Qwen3TTSTalkerCodePredictorConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-@auto_docstring
+@auto_docstring(checkpoint="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
 @strict
-class Qwen3TTSTalkerConfig(PreTrainedConfig):
+class Qwen3TTSConfig(PreTrainedConfig):
     r"""
-    code_predictor_config (`Union[Qwen3TTSTalkerCodePredictorConfig, dict]`, *optional*):
-        Configuration for the code predictor sub-model.
+    text_config (`Union[AutoConfig, dict]`, *optional*):
+        Configuration of the language model that generates the first codebook of each audio frame. Defaults to
+        [`Qwen3Config`].
+    code_predictor_config (`Union[Qwen3TTSCodePredictorConfig, dict]`, *optional*):
+        Configuration of the code predictor that generates the remaining codebooks of each audio frame.
+    speaker_encoder_config (`Union[Qwen3TTSSpeakerEncoderConfig, dict]`, *optional*):
+        Configuration for the speaker encoder sub-model (extracts speaker embeddings).
+    audio_config (`Union[AutoConfig, dict]`, *optional*):
+        Configuration of the audio tokenizer used by the processor to encode and decode audio codes.
+        Defaults to [`Qwen3TTSTokenizerConfig`].
     num_code_groups (`int`, *optional*, defaults to 32):
-        Number of code groups (codebooks).
+        Number of codebooks per audio frame: the first from the language model, the rest from the code predictor.
+    text_vocab_size (`int`, *optional*, defaults to 152064):
+        Vocabulary size of the text tokenizer.
     text_hidden_size (`int`, *optional*, defaults to 2048):
-        The dimension of the text embedding in the talker.
+        Dimension of the text embeddings before they are projected to the language model's hidden size.
     codec_eos_token_id (`int`, *optional*, defaults to 2150):
         The end-of-sequence token ID for codec tokens.
     codec_think_id (`int`, *optional*, defaults to 4202):
@@ -147,38 +157,44 @@ class Qwen3TTSTalkerConfig(PreTrainedConfig):
         Mapping from speaker names to dialect names, or `False` for speakers without a dialect variant.
     codec_language_id (`dict[str, int]`, *optional*):
         Mapping from language names to codec generation IDs.
-    text_vocab_size (`int`, *optional*, defaults to 152064):
-        Vocabulary size of the text tokenizer.
+    audio_pad_token_id (`int`, *optional*, defaults to 151671):
+        Text token that pads the text stream while the language model keeps generating audio frames.
+    audio_bos_token_id (`int`, *optional*, defaults to 151672):
+        Text token marking the start of the audio segment.
+    audio_eos_token_id (`int`, *optional*, defaults to 151673):
+        Text token marking the end of the text to be spoken.
+    code_predictor_loss_weight (`float`, *optional*, defaults to 0.3):
+        Weight of the residual-codebook loss in the combined training objective.
     """
 
-    base_config_key = "talker_config"
-    sub_configs_defaults = {"code_predictor_config": Qwen3TTSTalkerCodePredictorConfig}
-    default_theta = 500000.0
-    # The talker applies mRoPE on top of a standard rotary embedding, so `mrope_section` rides along
-    # in `rope_parameters` without being part of the `default` rope schema. Same handling as Qwen2-VL.
-    ignore_keys_at_rope_validation = {"mrope_section"}
+    model_type = "qwen3_tts"
+    sub_configs_defaults = {
+        "text_config": SubConfigSpec(
+            config_class=AutoConfig,
+            model_type="qwen3",
+            init_kwargs={
+                "vocab_size": 3072,
+                "hidden_size": 1024,
+                "intermediate_size": 2048,
+                "num_hidden_layers": 20,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "rope_theta": 500000.0,
+            },
+        ),
+        "code_predictor_config": Qwen3TTSCodePredictorConfig,
+        "audio_config": SubConfigSpec(config_class=AutoConfig, model_type="qwen3_tts_tokenizer_12hz"),
+        # Only voice-cloning ("base") checkpoints ship a speaker encoder.
+        "speaker_encoder_config": SubConfigSpec(config_class=Qwen3TTSSpeakerEncoderConfig, optional=True),
+    }
 
+    text_config: dict | PreTrainedConfig | None = None
     code_predictor_config: dict | PreTrainedConfig | None = None
-    vocab_size: int | None = 3072
-    hidden_size: int | None = 1024
-    intermediate_size: int | None = 2048
-    num_hidden_layers: int | None = 20
-    num_attention_heads: int | None = 16
-    num_key_value_heads: int | None = 2
-    hidden_act: str | None = "silu"
-    max_position_embeddings: int | None = 32768
-    initializer_range: float | None = 0.02
-    rms_norm_eps: float | None = 1e-6
-    use_cache: bool | None = True
-    tie_word_embeddings: bool | None = False
-    rope_parameters: RopeParameters | dict | None = None
-    attention_bias: bool | None = False
-    use_sliding_window: bool | None = False
-    sliding_window: int | None = 4096
-    max_window_layers: int | None = 28
-    layer_types: list[str] | None = None
-    attention_dropout: float | int | None = 0.0
+    audio_config: dict | PreTrainedConfig | None = None
+    speaker_encoder_config: dict | PreTrainedConfig | None = None
     num_code_groups: int | None = 32
+    text_vocab_size: int | None = 152064
     text_hidden_size: int | None = 2048
     codec_eos_token_id: int | None = 2150
     codec_think_id: int | None = 4202
@@ -190,77 +206,18 @@ class Qwen3TTSTalkerConfig(PreTrainedConfig):
     spk_id: dict[str, int] | None = None
     spk_is_dialect: dict[str, bool | str] | None = None
     codec_language_id: dict[str, int] | None = None
-    text_vocab_size: int | None = 152064
-    pad_token_id: int | None = None
-
-    def __post_init__(self, **kwargs):
-        self.sliding_window = self.sliding_window if self.use_sliding_window else None
-        self.num_key_value_heads = self.num_key_value_heads or self.num_attention_heads
-        self.rope_parameters = self.rope_parameters if self.rope_parameters is not None else {}
-        half_dim = (getattr(self, "head_dim", None) or self.hidden_size // self.num_attention_heads) // 2
-        self.rope_parameters.setdefault(
-            "mrope_section", [half_dim // 3, half_dim // 3, half_dim - 2 * (half_dim // 3)]
-        )
-        if self.layer_types is None:
-            self.layer_types = [
-                "sliding_attention"
-                if self.sliding_window is not None and i >= self.max_window_layers
-                else "full_attention"
-                for i in range(self.num_hidden_layers)
-            ]
-        super().__post_init__(**kwargs)
-
-
-@auto_docstring(checkpoint="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
-@strict
-class Qwen3TTSConfig(PreTrainedConfig):
-    r"""
-    talker_config (`Union[Qwen3TTSTalkerConfig, dict]`, *optional*):
-        Configuration for the talker sub-model (text-to-acoustic backbone).
-    speaker_encoder_config (`Union[Qwen3TTSSpeakerEncoderConfig, dict]`, *optional*):
-        Configuration for the speaker encoder sub-model (extracts speaker embeddings).
-    audio_config (`Union[AutoConfig, dict]`, *optional*):
-        Configuration of the audio tokenizer used by the processor to encode and decode audio codes.
-        Defaults to [`Qwen3TTSTokenizerConfig`].
-    audio_pad_token_id (`int`, *optional*, defaults to 151671):
-        Text token that pads the text stream while the talker keeps generating audio frames.
-    audio_bos_token_id (`int`, *optional*, defaults to 151672):
-        Text token marking the start of the audio segment.
-    audio_eos_token_id (`int`, *optional*, defaults to 151673):
-        Text token marking the end of the text to be spoken.
-    code_predictor_loss_weight (`float`, *optional*, defaults to 0.3):
-        Weight of the residual-codebook loss in the combined training objective.
-    """
-
-    model_type = "qwen3_tts"
-    sub_configs_defaults = {
-        "audio_config": SubConfigSpec(config_class=AutoConfig, model_type="qwen3_tts_tokenizer_12hz"),
-        "talker_config": Qwen3TTSTalkerConfig,
-        # Only voice-cloning ("base") checkpoints ship a speaker encoder.
-        "speaker_encoder_config": SubConfigSpec(config_class=Qwen3TTSSpeakerEncoderConfig, optional=True),
-    }
-
-    audio_config: dict | PreTrainedConfig | None = None
-    talker_config: dict | PreTrainedConfig | None = None
-    speaker_encoder_config: dict | PreTrainedConfig | None = None
     audio_pad_token_id: int | None = 151671
     audio_bos_token_id: int | None = 151672
     audio_eos_token_id: int | None = 151673
     code_predictor_loss_weight: float = 0.3
 
-    def get_text_config(self, *args, **kwargs):
-        """Defaulting to the talker config: it is the decoder that generates codec tokens and owns the cache."""
-        # `super().__init__` runs the config validators before `talker_config` is assigned, so this has to
-        # stay callable on a partially constructed config.
-        talker_config = getattr(self, "talker_config", None)
-        if talker_config is None:
-            return super().get_text_config(*args, **kwargs)
-        return talker_config
+    def validate_architecture(self):
+        """Part of `@strict`-powered validation. Validates the architecture of the config."""
+        if self.code_predictor_config.num_code_groups != self.num_code_groups:
+            raise ValueError(
+                f"`code_predictor_config.num_code_groups` ({self.code_predictor_config.num_code_groups}) must match "
+                f"`num_code_groups` ({self.num_code_groups})."
+            )
 
 
-__all__ = [
-    "Qwen3TTSConfig",
-    "Qwen3TTSTalkerConfig",
-    "Qwen3TTSSpeakerEncoderConfig",
-    "Qwen3TTSTalkerCodePredictorConfig",
-]
+__all__ = ["Qwen3TTSConfig", "Qwen3TTSSpeakerEncoderConfig", "Qwen3TTSCodePredictorConfig"]

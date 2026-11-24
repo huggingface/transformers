@@ -233,7 +233,7 @@ model_id = "shahvandit/qwen3-tts-base-hf"
 processor = AutoProcessor.from_pretrained(model_id)
 model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
 model.train()
-# Freeze reference-speaker conditioning while training the talker and code predictor.
+# Freeze reference-speaker conditioning while training the language model and code predictor.
 model.model.speaker_encoder.requires_grad_(False)
 model.model.speaker_encoder.eval()
 
@@ -265,7 +265,7 @@ Use FP32 or BF16 for training because the released checkpoint's residual predict
 
 ### Torch compile
 
-Generation is driven by two autoregressive transformers — the talker (`model.model`) and the code
+Generation is driven by two autoregressive transformers — the language model (`model.model.language_model`) and the code
 predictor (`model.code_predictor.model`). Both can be compiled with `torch.compile`;
 `generate` is then called as usual and uses the compiled graphs. Initial calls include compilation
 overhead, and later calls may trigger recompilation. Benchmark after warmup on your target hardware;
@@ -281,7 +281,7 @@ processor = AutoProcessor.from_pretrained(model_id)
 model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
 
 # compile the two decoder sub-models the generation loop drives
-model.model = torch.compile(model.model)
+model.model.language_model = torch.compile(model.model.language_model)
 model.code_predictor.model = torch.compile(model.code_predictor.model)
 
 conversation = [
@@ -303,14 +303,9 @@ processor.save_audio(audio, "output.wav")
 
 [[autodoc]] Qwen3TTSSpeakerEncoderConfig
 
+## Qwen3TTSCodePredictorConfig
 
-## Qwen3TTSTalkerConfig
-
-[[autodoc]] Qwen3TTSTalkerConfig
-
-## Qwen3TTSTalkerCodePredictorConfig
-
-[[autodoc]] Qwen3TTSTalkerCodePredictorConfig
+[[autodoc]] Qwen3TTSCodePredictorConfig
 
 
 ## Qwen3TTSProcessor

@@ -108,8 +108,9 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
     talker_dict = original_config.get("talker_config", {})
     code_predictor_dict = talker_dict.pop("code_predictor_config", {})
 
-    # Clean up keys not in our config
-    keys_to_keep_talker = {
+    # The original talker config mixes the language model's architecture with codec/speaker metadata. The
+    # architecture becomes a standard Qwen3 `text_config`; the metadata moves to the top-level `Qwen3TTSConfig`.
+    keys_to_keep_text = {
         "vocab_size",
         "hidden_size",
         "intermediate_size",
@@ -129,6 +130,8 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
         "max_window_layers",
         "layer_types",
         "attention_dropout",
+    }
+    keys_to_keep_top_level = {
         "num_code_groups",
         "text_hidden_size",
         "codec_eos_token_id",
@@ -143,35 +146,15 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
         "codec_language_id",
         "text_vocab_size",
     }
-    keys_to_keep_code_predictor = {
-        "vocab_size",
-        "hidden_size",
-        "intermediate_size",
-        "num_hidden_layers",
-        "num_attention_heads",
-        "num_key_value_heads",
-        "head_dim",
-        "hidden_act",
-        "max_position_embeddings",
-        "initializer_range",
-        "rms_norm_eps",
-        "use_cache",
-        "tie_word_embeddings",
-        "attention_bias",
-        "use_sliding_window",
-        "sliding_window",
-        "max_window_layers",
-        "attention_dropout",
-        "num_code_groups",
-        "layer_types",
-    }
+    keys_to_keep_code_predictor = keys_to_keep_text | {"num_code_groups"}
 
-    talker_filtered = {k: v for k, v in talker_dict.items() if k in keys_to_keep_talker}
+    text_filtered = {k: v for k, v in talker_dict.items() if k in keys_to_keep_text}
+    top_level = {k: v for k, v in talker_dict.items() if k in keys_to_keep_top_level}
     code_predictor_filtered = {k: v for k, v in code_predictor_dict.items() if k in keys_to_keep_code_predictor}
 
     # Canonical RoPE parameters take precedence; legacy scaling and theta are independent inputs.
     for source, filtered in (
-        (talker_dict, talker_filtered),
+        (talker_dict, text_filtered),
         (code_predictor_dict, code_predictor_filtered),
     ):
         rope_params = source.get("rope_parameters")
@@ -184,25 +167,22 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
             if rope_params:
                 filtered["rope_parameters"] = rope_params
 
-    # The original applies mRoPE with an interleaved section layout. The talker feeds identical position
-    # ids to all three sections, so both layouts assign every frequency the same position and are
-    # numerically equivalent; the modeling code therefore uses Qwen2-VL's standard (non-interleaved)
-    # `apply_multimodal_rotary_pos_emb` and the flag is dropped rather than carried as a dead config field.
-    if "rope_parameters" in talker_filtered:
-        talker_filtered["rope_parameters"].pop("interleaved", None)
-
-    # Pass code_predictor as a dict inside talker_dict, since configs unpack with **
-    talker_filtered["code_predictor_config"] = code_predictor_filtered
-
-    speaker_encoder_dict = original_config.get("speaker_encoder_config")
+    # The original talker applies mRoPE, but feeds identical position ids to all three sections, so every
+    # frequency sees the same position as in standard 1D RoPE. The language model is therefore a plain Qwen3
+    # model and the mRoPE-only fields are dropped.
+    if "rope_parameters" in text_filtered:
+        for key in ("mrope_section", "interleaved", "mrope_interleaved"):
+            text_filtered["rope_parameters"].pop(key, None)
 
     config = Qwen3TTSConfig(
         audio_config=audio_config,
-        talker_config=talker_filtered,
-        speaker_encoder_config=speaker_encoder_dict,
+        text_config={"model_type": "qwen3", **text_filtered},
+        code_predictor_config=code_predictor_filtered,
+        speaker_encoder_config=original_config.get("speaker_encoder_config"),
         audio_pad_token_id=original_config.get("tts_pad_token_id", 151671),
         audio_bos_token_id=original_config.get("tts_bos_token_id", 151672),
         audio_eos_token_id=original_config.get("tts_eos_token_id", 151673),
+        **top_level,
     )
 
     return config

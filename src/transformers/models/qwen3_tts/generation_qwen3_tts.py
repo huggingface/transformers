@@ -60,13 +60,13 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             top_p=1.0,
             temperature=0.9,
             repetition_penalty=1.05,
-            eos_token_id=self.config.talker_config.codec_eos_token_id,
+            eos_token_id=self.config.codec_eos_token_id,
             suppress_tokens=[
                 token_id
                 for token_id in range(
-                    self.config.talker_config.vocab_size - 1024, self.config.talker_config.vocab_size
+                    self.config.text_config.vocab_size - 1024, self.config.text_config.vocab_size
                 )
-                if token_id != self.config.talker_config.codec_eos_token_id
+                if token_id != self.config.codec_eos_token_id
             ],
             return_dict_in_generate=True,
         )
@@ -132,7 +132,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             primary_embed = self.get_input_embeddings()(primary_codes)
             predictor_result = self.code_predictor.generate(
                 inputs_embeds=torch.cat((past_hidden, primary_embed), dim=1),
-                max_new_tokens=self.config.talker_config.num_code_groups - 1,
+                max_new_tokens=self.config.num_code_groups - 1,
                 do_sample=subtalker_dosample,
                 top_p=subtalker_top_p,
                 top_k=subtalker_top_k,
@@ -201,7 +201,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         text_embed = torch.cat([text_embed, audio_eos_embed], dim=1)
         # codec embed (codec bos + codec) 1 T2 D
         codec_embed = []
-        for i in range(self.config.talker_config.num_code_groups):
+        for i in range(self.config.num_code_groups):
             if i == 0:
                 codec_embed.append(self.get_input_embeddings()(ref_code[:, :1]))
             else:
@@ -211,7 +211,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             [
                 self.get_input_embeddings()(
                     torch.tensor(
-                        [[self.config.talker_config.codec_bos_id]],
+                        [[self.config.codec_bos_id]],
                         device=self.device,
                         dtype=text_id.dtype,
                     )
@@ -226,7 +226,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         if non_streaming_mode:
             icl_input_embed = text_embed + self.get_input_embeddings()(
                 torch.tensor(
-                    [[self.config.talker_config.codec_pad_id] * text_lens],
+                    [[self.config.codec_pad_id] * text_lens],
                     device=self.device,
                     dtype=text_id.dtype,
                 )
@@ -329,10 +329,10 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 if speaker == "" or speaker is None:  # Instruct create speaker
                     speaker_embed = None
                 else:
-                    if speaker.lower() not in self.config.talker_config.spk_id:
+                    if speaker.lower() not in self.config.spk_id:
                         raise NotImplementedError(f"Speaker {speaker} not implemented")
                     else:
-                        spk_id = self.config.talker_config.spk_id[speaker.lower()]
+                        spk_id = self.config.spk_id[speaker.lower()]
                         speaker_embed = self.get_input_embeddings()(
                             torch.tensor(spk_id, device=self.device, dtype=input_id.dtype)
                         )
@@ -348,19 +348,19 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             if language.lower() == "auto":
                 language_id = None
             else:
-                if language.lower() not in self.config.talker_config.codec_language_id:
+                if language.lower() not in self.config.codec_language_id:
                     raise NotImplementedError(f"Language {language} not implemented")
                 else:
-                    language_id = self.config.talker_config.codec_language_id[language.lower()]
+                    language_id = self.config.codec_language_id[language.lower()]
 
             if (
                 language.lower() in ["chinese", "auto"]
                 and speaker != ""
                 and speaker is not None
-                and self.config.talker_config.spk_is_dialect[speaker.lower()] is not False
+                and self.config.spk_is_dialect[speaker.lower()] is not False
             ):
-                dialect = self.config.talker_config.spk_is_dialect[speaker.lower()]
-                language_id = self.config.talker_config.codec_language_id[dialect]
+                dialect = self.config.spk_is_dialect[speaker.lower()]
+                language_id = self.config.codec_language_id[dialect]
 
             audio_bos_embed, audio_eos_embed, audio_pad_embed = self.model.embed_text(
                 torch.tensor(
@@ -374,18 +374,18 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             if language_id is None:
                 codec_prefill_list = [
                     [
-                        self.config.talker_config.codec_nothink_id,
-                        self.config.talker_config.codec_think_bos_id,
-                        self.config.talker_config.codec_think_eos_id,
+                        self.config.codec_nothink_id,
+                        self.config.codec_think_bos_id,
+                        self.config.codec_think_eos_id,
                     ]
                 ]
             else:
                 codec_prefill_list = [
                     [
-                        self.config.talker_config.codec_think_id,
-                        self.config.talker_config.codec_think_bos_id,
+                        self.config.codec_think_id,
+                        self.config.codec_think_bos_id,
                         language_id,
-                        self.config.talker_config.codec_think_eos_id,
+                        self.config.codec_think_eos_id,
                     ]
                 ]
 
@@ -394,7 +394,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             )
             codec_input_emebdding_1 = self.get_input_embeddings()(
                 torch.tensor(
-                    [[self.config.talker_config.codec_pad_id, self.config.talker_config.codec_bos_id]],
+                    [[self.config.codec_pad_id, self.config.codec_bos_id]],
                     device=self.device,
                     dtype=input_id.dtype,
                 )
@@ -458,7 +458,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                             )
                             + self.get_input_embeddings()(
                                 torch.tensor(
-                                    [[self.config.talker_config.codec_pad_id] * (input_id[:, 3:-5].shape[1] + 1)],
+                                    [[self.config.codec_pad_id] * (input_id[:, 3:-5].shape[1] + 1)],
                                     device=self.device,
                                     dtype=input_id.dtype,
                                 )
@@ -466,7 +466,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                             audio_pad_embed
                             + self.get_input_embeddings()(
                                 torch.tensor(
-                                    [[self.config.talker_config.codec_bos_id]],
+                                    [[self.config.codec_bos_id]],
                                     device=self.device,
                                     dtype=input_id.dtype,
                                 )
@@ -533,7 +533,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         if not codec_frames:
             return Qwen3TTSGenerateOutput(
                 sequences=[
-                    torch.empty((0, self.config.talker_config.num_code_groups), dtype=torch.long, device=self.device)
+                    torch.empty((0, self.config.num_code_groups), dtype=torch.long, device=self.device)
                     for _ in range(batch_size)
                 ],
                 **output_kwargs,
@@ -541,7 +541,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         talker_codes = torch.stack(codec_frames, dim=1)
 
         first_codebook = talker_codes[:, :, 0]
-        is_stop_token = first_codebook == self.config.talker_config.codec_eos_token_id
+        is_stop_token = first_codebook == self.config.codec_eos_token_id
         stop_indices = torch.argmax(is_stop_token.int(), dim=1)
         has_stop_token = is_stop_token.any(dim=1)
         effective_lengths = torch.where(has_stop_token, stop_indices, talker_codes.shape[1])

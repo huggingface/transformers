@@ -222,11 +222,8 @@ IGNORE_NON_TESTED = [
     "CsmBackboneModel",
     "PeAudioVideoModel",  # FIXME @eustlib, model isn't covered as backbone
     "OmniASRAudioModel",  # Building part of bigger (tested) model. Tested implicitly through OmniASRForConditionalGeneration.
-    "Qwen3TTSBasePreTrainedModel",  # Building part of bigger (tested) model. Tested implicitly through Qwen3TTSForConditionalGeneration.
-    "Qwen3TTSTalkerModel",  # Building part of bigger (tested) model. Tested implicitly through Qwen3TTSForConditionalGeneration.
-    "Qwen3TTSTalkerTextPreTrainedModel",  # Building part of bigger (tested) model.
-    "Qwen3TTSTalkerCodePredictorModel",  # Building part of bigger (tested) model.
-    "Qwen3TTSTalkerCodePredictorModelForConditionalGeneration",  # Building part of bigger (tested) model.
+    "Qwen3TTSCodePredictorModel",  # Building part of bigger (tested) model.
+    "Qwen3TTSCodePredictorForConditionalGeneration",  # Building part of bigger (tested) model.
     "Qwen3TTSForConditionalGeneration",  # Not a regular model. Tested through integration tests.
     "Qwen3TTSTokenizerEncoderModel",  # Tested through Qwen3TTSTokenizerModel
     "Qwen3TTSTokenizerDecoderModel",  # Tested through Qwen3TTSTokenizerModel
@@ -467,9 +464,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "Qwen3OmniMoeTalkerModel",  # Building part of a bigger model
         "Qwen3OmniMoeThinkerTextModel",  # Building part of a bigger model
         "Qwen3TTSForConditionalGeneration",  # Building part of a bigger model (no auto class for TTS)
-        "Qwen3TTSTalkerModel",  # Building part of a bigger model
-        "Qwen3TTSTalkerCodePredictorModel",  # Building part of a bigger model
-        "Qwen3TTSTalkerCodePredictorModelForConditionalGeneration",  # Building part of a bigger model
+        "Qwen3TTSCodePredictorModel",  # Building part of a bigger model
+        "Qwen3TTSCodePredictorForConditionalGeneration",  # Building part of a bigger model
         "HunYuanVLTextModel",  # Building part of bigger (tested) model.
         "Ernie4_5_VLMoeTextModel",  # Building part of a bigger model
         "PeAudioFrameLevelModel",
@@ -1204,9 +1200,8 @@ UNDOCUMENTED_OBJECTS = [
     "Ernie4_5_VL_MoeVisionTransformerPretrainedModel",  # BC Alias
     # FIXME(SunMarc)
     "GemmaQuantizationConfig",  # No docs, going for release
-    "Qwen3TTSTalkerCodePredictorModel",  # Internal building block of Qwen3TTS.
-    "Qwen3TTSTalkerCodePredictorModelForConditionalGeneration",  # Internal building block of Qwen3TTS.
-    "Qwen3TTSTalkerModel",  # Internal building block of Qwen3TTS.
+    "Qwen3TTSCodePredictorModel",  # Internal building block of Qwen3TTS.
+    "Qwen3TTSCodePredictorForConditionalGeneration",  # Internal building block of Qwen3TTS.
 ]
 
 # This list should be empty. Objects in it should get their own doc page.

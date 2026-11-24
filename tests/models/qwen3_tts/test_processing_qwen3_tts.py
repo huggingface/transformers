@@ -352,7 +352,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def test_cached_training_batch_forward_backward(self):
         processor = self.get_processor()
         config = Qwen3TTSModelTester(self).get_config()
-        config.talker_config.text_vocab_size = len(processor.tokenizer)
+        config.text_vocab_size = len(processor.tokenizer)
         model = Qwen3TTSForConditionalGeneration(config).train()
         inputs = processor(
             text=["Hi.", "This is a longer training example."],
@@ -375,7 +375,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         set_seed(42)
         processor = self.get_processor()
         config = Qwen3TTSModelTester(self).get_config()
-        config.talker_config.text_vocab_size = len(processor.tokenizer)
+        config.text_vocab_size = len(processor.tokenizer)
         model = Qwen3TTSForConditionalGeneration(config)
         texts = ["Hi.", "A longer sentence.", "Hello.", "This example has the longest audio sequence."]
         examples = [
@@ -729,7 +729,7 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         set_seed(42)
         processor = self.get_processor()
         config = Qwen3TTSModelTester(self).get_config(with_speaker_encoder=True)
-        config.talker_config.text_vocab_size = len(processor.tokenizer)
+        config.text_vocab_size = len(processor.tokenizer)
         processor.feature_extractor = Qwen3TTSFeatureExtractor(
             feature_size=config.speaker_encoder_config.mel_dim, n_fft=64, hop_length=16, win_length=64
         )
@@ -773,10 +773,10 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         set_seed(42)
         processor = self.get_processor()
         config = Qwen3TTSModelTester(self).get_config(with_speaker_encoder=True)
-        config.talker_config.text_vocab_size = len(processor.tokenizer)
-        config.talker_config.vocab_size = 2048
-        config.talker_config.code_predictor_config.vocab_size = 2048
-        config.talker_config.codec_eos_token_id = 2047
+        config.text_vocab_size = len(processor.tokenizer)
+        config.text_config.vocab_size = 2048
+        config.code_predictor_config.vocab_size = 2048
+        config.codec_eos_token_id = 2047
         processor.feature_extractor = Qwen3TTSFeatureExtractor(
             feature_size=config.speaker_encoder_config.mel_dim, n_fft=64, hop_length=16, win_length=64
         )

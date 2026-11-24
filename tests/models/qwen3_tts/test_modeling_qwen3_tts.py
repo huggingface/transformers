@@ -19,14 +19,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from huggingface_hub.errors import StrictDataclassClassValidationError
 from parameterized import parameterized
 
 from transformers import (
     GenerationConfig,
+    Qwen3TTSCodePredictorForConditionalGeneration,
     Qwen3TTSConfig,
     Qwen3TTSForConditionalGeneration,
     Qwen3TTSModel,
-    Qwen3TTSTalkerCodePredictorModelForConditionalGeneration,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -49,11 +50,11 @@ if is_torch_available():
 @require_torch
 class Qwen3TTSCodePredictorTrainingTest(unittest.TestCase):
     def get_model(self, predictor_hidden_size=32):
-        config = Qwen3TTSModelTester(self).get_config().talker_config
-        config.num_code_groups = 4
-        config.code_predictor_config.num_code_groups = 4
-        config.code_predictor_config.hidden_size = predictor_hidden_size
-        return Qwen3TTSTalkerCodePredictorModelForConditionalGeneration(config.code_predictor_config, config).to(
+        config = Qwen3TTSModelTester(self).get_config()
+        predictor_config = config.code_predictor_config
+        predictor_config.num_code_groups = 4
+        predictor_config.hidden_size = predictor_hidden_size
+        return Qwen3TTSCodePredictorForConditionalGeneration(predictor_config, config.text_config.hidden_size).to(
             torch_device
         )
 
@@ -115,9 +116,9 @@ class Qwen3TTSCodePredictorTrainingTest(unittest.TestCase):
 class Qwen3TTSTeacherForcingTest(unittest.TestCase):
     def get_model(self, num_code_groups=2, predictor_hidden_size=32, with_speaker_encoder=False):
         config = Qwen3TTSModelTester(self).get_config(with_speaker_encoder=with_speaker_encoder)
-        config.talker_config.num_code_groups = num_code_groups
-        config.talker_config.code_predictor_config.num_code_groups = num_code_groups
-        config.talker_config.code_predictor_config.hidden_size = predictor_hidden_size
+        config.num_code_groups = num_code_groups
+        config.code_predictor_config.num_code_groups = num_code_groups
+        config.code_predictor_config.hidden_size = predictor_hidden_size
         return Qwen3TTSForConditionalGeneration(config).to(torch_device).eval()
 
     def prepare_inputs(self, num_code_groups=2):
@@ -241,7 +242,7 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
                         self.assertIsNone(parameter.grad, name)
 
     def reference_sequence(self, model, text_ids, codes, speaker):
-        config = model.config.talker_config
+        config = model.config
 
         def text_embedding(ids):
             return model.model.embed_text(ids)
@@ -312,10 +313,10 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
         model = self.get_model()
         for name, value, message in (
             ("audio_codes", torch.zeros(2, 3, 3, dtype=torch.long, device=torch_device), "num_code_groups"),
-            ("speaker_embeddings", torch.zeros(2, 16, device=torch_device), "talker_hidden_size"),
+            ("speaker_embeddings", torch.zeros(2, 16, device=torch_device), "text_config.hidden_size"),
             ("audio_attention_mask", torch.zeros(2, 3, device=torch_device), "at least one audio frame"),
             ("attention_mask", torch.zeros(2, 11, device=torch_device), "role prefix"),
-            ("audio_codes", torch.full((2, 3, 2), 64, device=torch_device), "talker vocabulary"),
+            ("audio_codes", torch.full((2, 3, 2), 64, device=torch_device), "language model vocabulary"),
         ):
             with self.subTest(input=name, message=message):
                 inputs = self.prepare_inputs()
@@ -391,7 +392,7 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
                 torch.testing.assert_close(output.talker_loss, expected_primary)
                 torch.testing.assert_close(output.code_predictor_loss, expected_residual)
                 torch.testing.assert_close(output.loss, expected_primary + 0.3 * expected_residual)
-                self.assertEqual(len(output.hidden_states), model.config.talker_config.num_hidden_layers + 1)
+                self.assertEqual(len(output.hidden_states), model.config.text_config.num_hidden_layers + 1)
 
     def test_future_frame_does_not_leak_into_predictions(self):
         model = self.get_model(4)
@@ -538,11 +539,11 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
     def get_model(self, with_speaker_encoder=False):
         set_seed(42)
         config = Qwen3TTSModelTester(self).get_config(with_speaker_encoder=with_speaker_encoder)
-        config.talker_config.vocab_size = 2048
-        config.talker_config.code_predictor_config.vocab_size = 2048
-        config.talker_config.num_code_groups = 4
-        config.talker_config.code_predictor_config.num_code_groups = 4
-        config.talker_config.codec_eos_token_id = 2047
+        config.text_config.vocab_size = 2048
+        config.code_predictor_config.vocab_size = 2048
+        config.num_code_groups = 4
+        config.code_predictor_config.num_code_groups = 4
+        config.codec_eos_token_id = 2047
         return Qwen3TTSForConditionalGeneration(config).to(torch_device).eval()
 
     @parameterized.expand(
@@ -567,9 +568,9 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
             if mode == "icl":
                 prompts["ref_ids"] = [torch.arange(8, device=torch_device)[None] for _ in range(2)]
         elif mode == "custom_voice":
-            model.config.talker_config.spk_id = {"speaker_a": 10, "speaker_b": 11}
-            model.config.talker_config.spk_is_dialect = {"speaker_a": False, "speaker_b": "dialect"}
-            model.config.talker_config.codec_language_id = {"english": 12, "dialect": 13}
+            model.config.spk_id = {"speaker_a": 10, "speaker_b": 11}
+            model.config.spk_is_dialect = {"speaker_a": False, "speaker_b": "dialect"}
+            model.config.codec_language_id = {"english": 12, "dialect": 13}
             prompts["speakers"] = ["speaker_a", "speaker_b"]
             prompts["languages"] = ["English", "Auto"]
         else:
@@ -774,7 +775,7 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
                 ):
                     output = model(**prepared, output_hidden_states=True)
                 self.assertEqual(output.logits.shape, (2, 1, 2048))
-                self.assertEqual(len(output.hidden_states), model.config.talker_config.num_hidden_layers + 1)
+                self.assertEqual(len(output.hidden_states), model.config.text_config.num_hidden_layers + 1)
                 self.assertTrue(all(isinstance(hidden, torch.Tensor) for hidden in output.hidden_states))
 
     def test_generation_codec_collection_is_independent_of_hidden_states(self):
@@ -792,7 +793,7 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
         self.assertEqual(with_hidden.sequences[0].shape, (3, 4))
         self.assertIsNone(without_hidden.hidden_states)
         for step in with_hidden.hidden_states:
-            self.assertEqual(len(step), model.config.talker_config.num_hidden_layers + 1)
+            self.assertEqual(len(step), model.config.text_config.num_hidden_layers + 1)
             self.assertTrue(all(isinstance(hidden, torch.Tensor) for hidden in step))
         empty = model.generate(**{**inputs, "max_new_tokens": 1})
         self.assertEqual(empty.sequences[0].shape, (0, 4))
@@ -841,12 +842,8 @@ class Qwen3TTSForwardTest(unittest.TestCase):
         positions = torch.tensor([[0, 2, 5, 9]], device=torch_device)
         with torch.no_grad():
             reference = model.model(input_ids=input_ids, attention_mask=mask, position_ids=positions, use_cache=False)
-            for position_ids in (positions, positions[None].expand(3, -1, -1)):
-                with self.subTest(ndim=position_ids.ndim):
-                    output = model(
-                        input_ids=input_ids, attention_mask=mask, position_ids=position_ids, use_cache=False
-                    )
-                    torch.testing.assert_close(output.logits, model.lm_head(reference.last_hidden_state))
+            output = model(input_ids=input_ids, attention_mask=mask, position_ids=positions, use_cache=False)
+        torch.testing.assert_close(output.logits, model.lm_head(reference.last_hidden_state))
 
     def test_cached_positions_match_full_sequence_after_another_forward(self):
         model = self.get_model()
@@ -891,52 +888,43 @@ class Qwen3TTSModelTester:
         batch_size=2,
         seq_length=10,
         is_training=True,
-        talker_config=None,
     ):
         self.parent = parent
         self.batch_size = batch_size
         self.seq_length = seq_length
         self.is_training = is_training
 
-        # Tiny talker config
-        self.talker_config = talker_config or {
+        # Tiny Qwen3 language model, generating the first codebook.
+        self.text_config = {
+            "model_type": "qwen3",
             "vocab_size": 64,
             "hidden_size": 32,
             "intermediate_size": 64,
             "num_hidden_layers": 2,
             "num_attention_heads": 2,
             "num_key_value_heads": 2,
-            "text_vocab_size": 64,
+            "head_dim": 16,
             "max_position_embeddings": 512,
-            "text_hidden_size": 32,
-            "num_code_groups": 2,
-            "codec_eos_token_id": 3,
-            "codec_think_id": 4,
-            "codec_nothink_id": 5,
-            "codec_think_bos_id": 6,
-            "codec_think_eos_id": 7,
-            "codec_pad_id": 8,
-            "codec_bos_id": 9,
-            # the talker always applies mRoPE, so the tiny config declares its sections too; they sum to
-            # `head_dim // 2`, as `apply_multimodal_rotary_pos_emb` doubles them
-            "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0, "mrope_section": [4, 2, 2]},
-            "code_predictor_config": {
-                "vocab_size": 64,
-                "hidden_size": 32,
-                "intermediate_size": 64,
-                "num_hidden_layers": 2,
-                "num_attention_heads": 2,
-                "num_key_value_heads": 2,
-                "num_code_groups": 2,
-            },
+            "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0},
         }
-        self.hidden_size = self.talker_config["hidden_size"]
-        self.num_hidden_layers = self.talker_config["num_hidden_layers"]
-        self.num_attention_heads = self.talker_config["num_attention_heads"]
+        self.code_predictor_config = {
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "num_code_groups": 2,
+        }
+        self.text_vocab_size = 64
+        self.hidden_size = self.text_config["hidden_size"]
+        self.num_hidden_layers = self.text_config["num_hidden_layers"]
+        self.num_attention_heads = self.text_config["num_attention_heads"]
 
     def get_config(self, with_speaker_encoder=False):
         return Qwen3TTSConfig(
-            talker_config=self.talker_config,
+            text_config=self.text_config,
+            code_predictor_config=self.code_predictor_config,
             speaker_encoder_config={
                 "mel_dim": 8,
                 "enc_dim": 32,
@@ -949,13 +937,23 @@ class Qwen3TTSModelTester:
             }
             if with_speaker_encoder
             else None,
+            num_code_groups=2,
+            text_vocab_size=self.text_vocab_size,
+            text_hidden_size=32,
+            codec_eos_token_id=3,
+            codec_think_id=4,
+            codec_nothink_id=5,
+            codec_think_bos_id=6,
+            codec_think_eos_id=7,
+            codec_pad_id=8,
+            codec_bos_id=9,
             audio_pad_token_id=0,
             audio_bos_token_id=1,
             audio_eos_token_id=2,
         )
 
     def prepare_config_and_inputs(self):
-        input_ids = ids_tensor([self.batch_size, self.seq_length], self.talker_config["text_vocab_size"])
+        input_ids = ids_tensor([self.batch_size, self.seq_length], self.text_vocab_size)
         attention_mask = torch.ones([self.batch_size, self.seq_length], dtype=torch.long, device=torch_device)
         config = self.get_config()
         return config, input_ids, attention_mask
@@ -988,16 +986,18 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, unittest.TestC
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
         inputs_dict = copy.deepcopy(inputs_dict)
         if return_labels and model_class is Qwen3TTSForConditionalGeneration:
-            config = self.model_tester.get_config().talker_config
+            config = self.model_tester.get_config()
             batch_size = inputs_dict["input_ids"].shape[0]
             inputs_dict["audio_codes"] = (
                 torch.arange(batch_size * 3 * config.num_code_groups, device=torch_device)
                 .reshape(batch_size, 3, config.num_code_groups)
-                .remainder(config.vocab_size)
+                .remainder(config.text_config.vocab_size)
             )
             inputs_dict["audio_attention_mask"] = torch.ones(batch_size, 3, dtype=torch.long, device=torch_device)
             inputs_dict["audio_attention_mask"][-1, 1:] = 0
-            inputs_dict["speaker_embeddings"] = torch.zeros(batch_size, config.hidden_size, device=torch_device)
+            inputs_dict["speaker_embeddings"] = torch.zeros(
+                batch_size, config.text_config.hidden_size, device=torch_device
+            )
             inputs_dict["labels"] = inputs_dict["audio_codes"].masked_fill(
                 ~inputs_dict["audio_attention_mask"].bool()[..., None], -100
             )
@@ -1010,27 +1010,22 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, unittest.TestC
     def test_bc_cache_name_forward(self):
         pass
 
-    def test_talker_config_accepts_checkpoint_metadata(self):
+    def test_config_accepts_checkpoint_metadata(self):
         config = Qwen3TTSConfig(
-            talker_config={
-                "attention_dropout": 0,
-                "spk_id": {},
-                "spk_is_dialect": {},
-                "codec_language_id": {},
-            }
+            text_config={"attention_dropout": 0},
+            spk_id={},
+            spk_is_dialect={},
+            codec_language_id={},
         )
 
-        self.assertEqual(config.talker_config.attention_dropout, 0)
-        self.assertEqual(config.talker_config.spk_id, {})
-        self.assertEqual(config.talker_config.spk_is_dialect, {})
-        self.assertEqual(config.talker_config.codec_language_id, {})
+        self.assertEqual(config.text_config.attention_dropout, 0)
+        self.assertEqual(config.spk_id, {})
+        self.assertEqual(config.spk_is_dialect, {})
+        self.assertEqual(config.codec_language_id, {})
 
-    @unittest.skip(
-        reason="`attn_implementation` set on Qwen3TTSConfig is not propagated to `talker_config`, so the "
-        "sub-config reports None instead of the requested value"
-    )
-    def test_config_attn_implementation_setter(self):
-        pass
+    def test_config_rejects_mismatched_codebook_counts(self):
+        with self.assertRaisesRegex(StrictDataclassClassValidationError, "num_code_groups"):
+            Qwen3TTSConfig(num_code_groups=4, code_predictor_config={"num_code_groups": 2})
 
     @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
     @unittest.skip(reason="The conditional-generation wrapper returns logits, not base-model last_hidden_state.")
@@ -1087,7 +1082,7 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
         path = Path(__file__).parent.parent.parent / "fixtures/qwen3_tts/expected_results_single.json"
         with open(path, encoding="utf-8") as file:
             input_ids = torch.tensor(json.load(file)["input_ids"], device=torch_device).expand(2, -1)
-        config = model.config.talker_config
+        config = model.config
         codes = ids_tensor([2, 3, config.num_code_groups], config.code_predictor_config.vocab_size)
         audio_mask = torch.tensor([[1, 1, 1], [1, 0, 0]], device=torch_device)
         labels = codes.masked_fill(~audio_mask.bool()[..., None], -100)
@@ -1097,7 +1092,7 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
                 attention_mask=torch.ones_like(input_ids),
                 audio_codes=codes,
                 audio_attention_mask=audio_mask,
-                speaker_embeddings=torch.randn(2, config.hidden_size, device=torch_device),
+                speaker_embeddings=torch.randn(2, config.text_config.hidden_size, device=torch_device),
                 labels=labels,
             )
         self.assertTrue(torch.isfinite(output.loss))

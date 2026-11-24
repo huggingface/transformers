@@ -40,6 +40,38 @@ if is_torch_available():
     from .test_processing_qwen3_tts import _build_tiny_audio_tokenizer
 
 
+# Fields the original checkpoints keep inside `talker_config` and the converter lifts to the top-level config.
+_TALKER_METADATA_KEYS = (
+    "num_code_groups",
+    "text_vocab_size",
+    "text_hidden_size",
+    "codec_eos_token_id",
+    "codec_think_id",
+    "codec_nothink_id",
+    "codec_think_bos_id",
+    "codec_think_eos_id",
+    "codec_pad_id",
+    "codec_bos_id",
+    "spk_id",
+    "spk_is_dialect",
+    "codec_language_id",
+)
+
+
+def _to_original_schema(config_dict):
+    """Rebuild the original config layout: one `talker_config` holding the language model, metadata and predictor."""
+    original = copy.deepcopy(config_dict)
+    talker = original.pop("text_config")
+    talker.pop("model_type", None)
+    for key in _TALKER_METADATA_KEYS:
+        talker[key] = original.pop(key)
+    talker["code_predictor_config"] = original.pop("code_predictor_config")
+    original["talker_config"] = talker
+    for name in ("pad", "bos", "eos"):
+        original[f"tts_{name}_token_id"] = original.pop(f"audio_{name}_token_id")
+    return original
+
+
 @require_torch
 class Qwen3TTSConversionTest(unittest.TestCase):
     def _convert_config(self, directory, original, audio_config):
@@ -54,7 +86,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
         audio_config = _build_tiny_audio_tokenizer().config
         for case in ("theta_only", "legacy_scaling", "canonical_precedence"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
-                original = copy.deepcopy(base)
+                original = _to_original_schema(base)
                 talker = original["talker_config"]
                 predictor = talker["code_predictor_config"]
                 for component in (talker, predictor):
@@ -77,14 +109,15 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                     dimension = frequencies.numel() * 2
                     expected = 1.0 / theta ** (torch.arange(0, dimension, 2).float() / dimension)
                     torch.testing.assert_close(frequencies, expected)
-                self.assertNotIn("interleaved", config.talker_config.rope_parameters)
+                self.assertNotIn("interleaved", config.text_config.rope_parameters)
+                self.assertNotIn("mrope_section", config.text_config.rope_parameters)
 
     def test_attention_layout_and_window_boundary_control_masks(self):
         base = Qwen3TTSModelTester(self).get_config().to_dict()
         audio_config = _build_tiny_audio_tokenizer().config
         for explicit_layout in (False, True):
             with self.subTest(explicit_layout=explicit_layout), tempfile.TemporaryDirectory() as directory:
-                original = copy.deepcopy(base)
+                original = _to_original_schema(base)
                 talker = original["talker_config"]
                 # Explicit order deliberately differs from the max_window_layers-derived order.
                 expected_types = (
@@ -123,7 +156,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
         original = {}
         for name, tensor in model.state_dict().items():
             if name == "code_predictor.lm_head.weight":
-                heads = tensor.chunk(model.config.talker_config.num_code_groups - 1)
+                heads = tensor.chunk(model.config.num_code_groups - 1)
                 # Reverse insertion order so conversion must recover the head indices, not file order.
                 for index in reversed(range(len(heads))):
                     original[f"talker.code_predictor.lm_head.{index}.weight"] = heads[index].contiguous()
@@ -195,21 +228,20 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 feature_extractor.save_pretrained(source)
                 config = Qwen3TTSModelTester(self).get_config(with_speaker_encoder=True)
                 config.audio_config = codec.config
-                config.talker_config.text_vocab_size = len(tokenizer)
-                config.talker_config.vocab_size = 3072
-                config.talker_config.codec_eos_token_id = 2150
-                config.talker_config.num_code_groups = 4
-                config.talker_config.code_predictor_config.num_code_groups = 4
-                config.talker_config.code_predictor_config.vocab_size = 2048
+                config.text_vocab_size = len(tokenizer)
+                config.text_config.vocab_size = 3072
+                config.codec_eos_token_id = 2150
+                config.num_code_groups = 4
+                config.code_predictor_config.num_code_groups = 4
+                config.code_predictor_config.vocab_size = 2048
                 reference = Qwen3TTSForConditionalGeneration(config).eval()
-                original_config = config.to_dict()
+                original_config = _to_original_schema(config.to_dict())
                 original_config.pop("audio_config")
-                for name in ("pad", "bos", "eos"):
-                    original_config[f"tts_{name}_token_id"] = original_config.pop(f"audio_{name}_token_id")
                 talker = original_config["talker_config"]
                 rope = talker.pop("rope_parameters")
                 talker["rope_theta"] = rope.pop("rope_theta")
-                talker["rope_scaling"] = {**rope, "interleaved": True}
+                # The original talker declares mRoPE sections (summing to head_dim // 2) and the interleaved flag.
+                talker["rope_scaling"] = {**rope, "mrope_section": [4, 2, 2], "interleaved": True}
                 predictor = talker["code_predictor_config"]
                 predictor["rope_theta"] = predictor.pop("rope_parameters")["rope_theta"]
                 (source / "config.json").write_text(json.dumps(original_config), encoding="utf-8")
