@@ -854,9 +854,7 @@ class Qwen3TTSForwardTest(unittest.TestCase):
         with torch.no_grad():
             prefill = model(input_ids=input_ids, attention_mask=mask, use_cache=True)
             model(input_ids=next_ids, attention_mask=torch.ones_like(next_ids), use_cache=False)
-            cached = model(
-                input_ids=next_ids, attention_mask=full_mask, cache=prefill.cache, use_cache=True
-            )
+            cached = model(input_ids=next_ids, attention_mask=full_mask, cache=prefill.cache, use_cache=True)
             full = model(input_ids=torch.cat([input_ids, next_ids], dim=1), attention_mask=full_mask, use_cache=False)
         torch.testing.assert_close(cached.logits[:, -1], full.logits[:, -1], atol=1e-6, rtol=1e-5)
 

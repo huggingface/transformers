@@ -173,7 +173,9 @@ class Qwen3TTSConversionTest(unittest.TestCase):
             elif name.startswith("model.language_model."):
                 name = name.replace("model.language_model.", "talker.model.", 1)
             elif name.startswith("model."):
-                name = name.replace("model.", "talker.", 1).replace("talker.text_embedding.", "talker.model.text_embedding.")
+                name = name.replace("model.", "talker.", 1).replace(
+                    "talker.text_embedding.", "talker.model.text_embedding."
+                )
             elif name.startswith("lm_head."):
                 name = "talker.codec_head." + name.removeprefix("lm_head.")
             else:

@@ -63,9 +63,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             eos_token_id=self.config.codec_eos_token_id,
             suppress_tokens=[
                 token_id
-                for token_id in range(
-                    self.config.text_config.vocab_size - 1024, self.config.text_config.vocab_size
-                )
+                for token_id in range(self.config.text_config.vocab_size - 1024, self.config.text_config.vocab_size)
                 if token_id != self.config.codec_eos_token_id
             ],
             return_dict_in_generate=True,
@@ -439,8 +437,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 talker_input_embed = torch.cat(
                     [
                         talker_input_embed,
-                        self.model.embed_text(input_id[:, 3:4])
-                        + codec_input_emebdding[:, -1:],
+                        self.model.embed_text(input_id[:, 3:4]) + codec_input_emebdding[:, -1:],
                     ],
                     dim=1,
                 )

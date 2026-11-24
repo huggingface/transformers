@@ -626,11 +626,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         self.generate_config = None
 
         # Model metadata
-        self.supported_speakers = (
-            list(config.spk_id.keys())
-            if config.spk_id is not None
-            else []
-        )
+        self.supported_speakers = list(config.spk_id.keys()) if config.spk_id is not None else []
         self.supported_languages = ["auto"]
         if config.codec_language_id is not None:
             for language_id in config.codec_language_id.keys():
