@@ -111,8 +111,8 @@ class Qwen3TTSProcessor(ProcessorMixin):
         audio=None,
         audio_codes: "torch.Tensor | list[torch.Tensor] | None" = None,
         speaker_embeddings: "torch.Tensor | list[torch.Tensor] | None" = None,
-        output_labels: bool = False,
-        _chat_template: bool = False,
+        output_labels: bool | None = None,
+        _chat_template: bool | None = None,
         **kwargs: Unpack[Qwen3TTSProcessorKwargs],
     ) -> BatchFeature:
         """
@@ -130,7 +130,7 @@ class Qwen3TTSProcessor(ProcessorMixin):
             speaker_embeddings (`torch.Tensor` or `list[torch.Tensor]`, *optional*):
                 Precomputed speaker embeddings of shape `(hidden_size,)` for one example, or
                 `(batch_size, hidden_size)` for a batch. Cached training inputs require PyTorch tensor outputs.
-            output_labels (`bool`, *optional*, defaults to `False`):
+            output_labels (`bool`, *optional*):
                 Whether to return unshifted audio-code labels for cached training inputs. Padded audio frames are
                 masked with `-100`. Text and audio are padded independently, with their respective attention masks.
             **kwargs:
