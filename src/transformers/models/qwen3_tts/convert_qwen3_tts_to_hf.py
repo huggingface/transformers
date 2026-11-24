@@ -166,6 +166,10 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
                 rope_params["rope_theta"] = source["rope_theta"]
             if rope_params:
                 filtered["rope_parameters"] = rope_params
+        # Legacy `rope_scaling` names the type `type`; the canonical key is `rope_type`.
+        if "type" in filtered.get("rope_parameters", {}):
+            legacy_type = filtered["rope_parameters"].pop("type")
+            filtered["rope_parameters"].setdefault("rope_type", legacy_type)
 
     # The original talker applies mRoPE, but feeds identical position ids to all three sections, so every
     # frequency sees the same position as in standard 1D RoPE. The language model is therefore a plain Qwen3
@@ -277,7 +281,9 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     else:
         dtype = torch.float32
     logger.info(f"Creating model with dtype {dtype}")
-    model = Qwen3TTSForConditionalGeneration(config).to(dtype)
+    # Build directly in the target dtype: an fp32 model next to the loaded state dict does not fit in 16 GB of RAM
+    # for the 1.7B checkpoints.
+    model = Qwen3TTSForConditionalGeneration._from_config(config, dtype=dtype)
     logger.info(f"Number of parameters in model state dict: {len(model.state_dict())}")
 
     logger.info("Loading weights into model")
