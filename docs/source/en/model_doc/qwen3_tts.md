@@ -36,6 +36,11 @@ The processor loads the codec alongside the text tokenizer and the feature extra
 [`~Qwen3TTSProcessor.decode`] works without setting it up yourself. Codec weights remain separate from the
 TTS model weights; loading the TTS model does not instantiate a second codec.
 
+[`Qwen3TTSForConditionalGeneration`] is a [`Qwen3TTSModel`] base model plus two heads. The base model holds the
+language model (a [`Qwen3Model`] built from `config.text_config`), the text embedding and its projection, and, for the
+Base checkpoints, the speaker encoder. `lm_head` predicts the first codebook of each audio frame from the language
+model's hidden state, and `code_predictor` then predicts the remaining `num_code_groups - 1` codebooks.
+
 This model was contributed by [Vandit Shah](https://huggingface.co/shahvandit).
 
 ## Usage Tips
