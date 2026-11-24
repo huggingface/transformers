@@ -180,12 +180,8 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
         # Without PLE, only the GatedDeltaNet state is needed.
         self.number_of_conv_states = 3 if self.ple_layer_ids else 1
 
-        interval_pattern = kwargs.pop("full_attention_interval", 4) if self.layer_types is None else 4
-        self._set_layer_types(interval_pattern)
-        PreTrainedConfig.__post_init__(self, **kwargs)
-
-    def _set_layer_types(self, interval_pattern: int) -> None:
         if self.layer_types is None:
+            interval_pattern = kwargs.pop("full_attention_interval", 4)
             self.layer_types = [
                 "linear_attention" if (i + 1) % interval_pattern else "indexed_attention"
                 for i in range(self.num_hidden_layers)
@@ -195,6 +191,8 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
             self.layer_types = [
                 "indexed_attention" if layer == "full_attention" else layer for layer in self.layer_types
             ]
+
+        PreTrainedConfig.__post_init__(self, **kwargs)
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates Qwen4-Exp architecture invariants."""

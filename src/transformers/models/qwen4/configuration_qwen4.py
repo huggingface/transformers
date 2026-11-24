@@ -118,11 +118,11 @@ class Qwen4TextConfig(PreTrainedConfig):
     intermediate_size: int = 12288
 
     def __post_init__(self, **kwargs):
-        self._set_layer_types(kwargs.pop("full_attention_interval", 4))
-        super().__post_init__(**kwargs)
+        if self.layer_types is not None:
+            kwargs.pop("full_attention_interval", None)
 
-    def _set_layer_types(self, interval_pattern: int) -> None:
         if self.layer_types is None:
+            interval_pattern = kwargs.pop("full_attention_interval", 4)
             self.layer_types = [
                 "linear_attention" if (i + 1) % interval_pattern else "indexed_attention"
                 for i in range(self.num_hidden_layers)
@@ -132,6 +132,8 @@ class Qwen4TextConfig(PreTrainedConfig):
             self.layer_types = [
                 "indexed_attention" if layer == "full_attention" else layer for layer in self.layer_types
             ]
+
+        super().__post_init__(**kwargs)
 
     def validate_architecture(self) -> None:
         """Part of `@strict`-powered validation. Validates Qwen4-Exp architecture invariants."""

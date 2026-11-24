@@ -18,7 +18,6 @@ from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
-from ...configuration_utils import PreTrainedConfig
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast
 from ...modeling_utils import PreTrainedModel
@@ -113,8 +112,12 @@ class Qwen4TextConfig(Qwen4ExpTextConfig):
     split_ngram_parts = AttributeError()
 
     def __post_init__(self, **kwargs):
-        self._set_layer_types(kwargs.pop("full_attention_interval", 4))
-        PreTrainedConfig.__post_init__(self, **kwargs)
+        if self.layer_types is not None:
+            kwargs.pop("full_attention_interval", None)
+        super().__post_init__(**kwargs)
+        del self.ple_layer_ids
+        del self.ple_embed_dim
+        del self.number_of_conv_states
 
     def validate_architecture(self) -> None:
         self._validate_layer_types_and_residual_config()
