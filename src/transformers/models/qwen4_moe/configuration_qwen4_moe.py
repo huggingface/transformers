@@ -25,7 +25,7 @@ from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
 
-@auto_docstring
+@auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4MoeTextConfig(PreTrainedConfig):
     r"""
@@ -263,7 +263,7 @@ class Qwen4MoeTextConfig(PreTrainedConfig):
                 )
 
 
-@auto_docstring
+@auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4MoeVisionConfig(PreTrainedConfig):
     r"""
@@ -294,7 +294,7 @@ class Qwen4MoeVisionConfig(PreTrainedConfig):
     base_model_fsdp_plan = None
 
 
-@auto_docstring
+@auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4MoeConfig(PreTrainedConfig):
     r"""

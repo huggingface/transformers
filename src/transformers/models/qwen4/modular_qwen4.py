@@ -39,7 +39,7 @@ from ..qwen4_exp.modeling_qwen4_exp import (
 )
 
 
-@auto_docstring
+@auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4TextConfig(Qwen4ExpTextConfig):
     r"""
@@ -123,14 +123,14 @@ class Qwen4TextConfig(Qwen4ExpTextConfig):
             raise ValueError(f"intermediate_size must be > 0, got {self.intermediate_size}.")
 
 
-@auto_docstring
+@auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4VisionConfig(Qwen4ExpVisionConfig):
     model_type = "qwen4_vision"
     out_hidden_size: int = 2048
 
 
-@auto_docstring
+@auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4Config(Qwen4ExpConfig):
     model_type = "qwen4"
@@ -245,7 +245,19 @@ class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
     config: Qwen4TextConfig
 
     def forward(self, **super_kwargs):
-        """Compute causal language modeling logits for text inputs."""
+        r"""
+        Example:
+
+        ```python
+        >>> from transformers import AutoTokenizer, Qwen4ForCausalLM
+
+        >>> checkpoint = "Qwen/Qwen4"
+        >>> tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+        >>> model = Qwen4ForCausalLM.from_pretrained(checkpoint, device_map="auto")
+        >>> inputs = tokenizer("Hello", return_tensors="pt").to(model.device)
+        >>> logits = model(**inputs).logits
+        ```
+        """
         return super().forward(**super_kwargs)
 
 
@@ -254,7 +266,25 @@ class Qwen4ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     config: Qwen4Config
 
     def forward(self, **super_kwargs):
-        """Compute language modeling logits for text inputs with optional images or videos."""
+        r"""
+        Example:
+
+        ```python
+        >>> from PIL import Image
+        >>> from transformers import AutoProcessor, Qwen4ForConditionalGeneration
+
+        >>> checkpoint = "Qwen/Qwen4"
+        >>> processor = AutoProcessor.from_pretrained(checkpoint)
+        >>> model = Qwen4ForConditionalGeneration.from_pretrained(checkpoint, device_map="auto")
+        >>> image = Image.new("RGB", (224, 224), "red")
+        >>> content = [{"type": "image", "image": image}, {"type": "text", "text": "What color is the image?"}]
+        >>> inputs = processor.apply_chat_template(
+        ...     [{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
+        ...     return_dict=True, return_tensors="pt",
+        ... ).to(model.device)
+        >>> logits = model(**inputs).logits
+        ```
+        """
         return super().forward(**super_kwargs)
 
 

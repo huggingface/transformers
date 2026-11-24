@@ -1846,7 +1846,19 @@ class Qwen4ForCausalLM(Qwen4PreTrainedModel, GenerationMixin):
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> CausalLMOutputWithPast:
-        """Compute causal language modeling logits for text inputs."""
+        r"""
+        Example:
+
+        ```python
+        >>> from transformers import AutoTokenizer, Qwen4ForCausalLM
+
+        >>> checkpoint = "Qwen/Qwen4"
+        >>> tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+        >>> model = Qwen4ForCausalLM.from_pretrained(checkpoint, device_map="auto")
+        >>> inputs = tokenizer("Hello", return_tensors="pt").to(model.device)
+        >>> logits = model(**inputs).logits
+        ```
+        """
         outputs: BaseModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -1936,7 +1948,25 @@ class Qwen4ForConditionalGeneration(Qwen4PreTrainedModel, GenerationMixin):
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalCausalLMOutputWithPast:
-        """Compute language modeling logits for text inputs with optional images or videos."""
+        r"""
+        Example:
+
+        ```python
+        >>> from PIL import Image
+        >>> from transformers import AutoProcessor, Qwen4ForConditionalGeneration
+
+        >>> checkpoint = "Qwen/Qwen4"
+        >>> processor = AutoProcessor.from_pretrained(checkpoint)
+        >>> model = Qwen4ForConditionalGeneration.from_pretrained(checkpoint, device_map="auto")
+        >>> image = Image.new("RGB", (224, 224), "red")
+        >>> content = [{"type": "image", "image": image}, {"type": "text", "text": "What color is the image?"}]
+        >>> inputs = processor.apply_chat_template(
+        ...     [{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
+        ...     return_dict=True, return_tensors="pt",
+        ... ).to(model.device)
+        >>> logits = model(**inputs).logits
+        ```
+        """
 
         outputs = self.model(
             input_ids=input_ids,

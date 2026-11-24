@@ -2343,7 +2343,19 @@ class Qwen4MoeForCausalLM(Qwen4MoePreTrainedModel, GenerationMixin):
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
-        """Compute causal language modeling logits for text inputs."""
+        r"""
+        Example:
+
+        ```python
+        >>> from transformers import AutoTokenizer, Qwen4MoeForCausalLM
+
+        >>> checkpoint = "Qwen/Qwen4"
+        >>> tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+        >>> model = Qwen4MoeForCausalLM.from_pretrained(checkpoint, device_map="auto")
+        >>> inputs = tokenizer("Hello", return_tensors="pt").to(model.device)
+        >>> logits = model(**inputs).logits
+        ```
+        """
 
         output_router_logits = (
             output_router_logits if output_router_logits is not None else self.config.output_router_logits
@@ -2467,7 +2479,25 @@ class Qwen4MoeForConditionalGeneration(Qwen4MoePreTrainedModel, GenerationMixin)
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen4MoeCausalLMOutputWithPast:
-        """Compute language modeling logits for text inputs with optional images or videos."""
+        r"""
+        Example:
+
+        ```python
+        >>> from PIL import Image
+        >>> from transformers import AutoProcessor, Qwen4MoeForConditionalGeneration
+
+        >>> checkpoint = "Qwen/Qwen4"
+        >>> processor = AutoProcessor.from_pretrained(checkpoint)
+        >>> model = Qwen4MoeForConditionalGeneration.from_pretrained(checkpoint, device_map="auto")
+        >>> image = Image.new("RGB", (224, 224), "red")
+        >>> content = [{"type": "image", "image": image}, {"type": "text", "text": "What color is the image?"}]
+        >>> inputs = processor.apply_chat_template(
+        ...     [{"role": "user", "content": content}], tokenize=True, add_generation_prompt=True,
+        ...     return_dict=True, return_tensors="pt",
+        ... ).to(model.device)
+        >>> logits = model(**inputs).logits
+        ```
+        """
 
         output_router_logits = (
             output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
