@@ -228,7 +228,6 @@ class Qwen4TextDecoderLayer(Qwen4ExpTextDecoderLayer):
 
 
 class Qwen4PreTrainedModel(Qwen4ExpPreTrainedModel):
-    config: Qwen4Config
     _no_placement_params = AttributeError()
 
     def _init_weights(self, module):
@@ -244,7 +243,6 @@ class Qwen4PreTrainedModel(Qwen4ExpPreTrainedModel):
 
 
 class Qwen4TextModel(Qwen4ExpTextModel):
-    config: Qwen4TextConfig
     _can_record_outputs = {"attentions": Qwen4TextAttention, "hidden_states": Qwen4TextDecoderLayer}
 
     def reverse_embedding(self, inputs_embeds):
@@ -326,7 +324,7 @@ class Qwen4TextModel(Qwen4ExpTextModel):
 
 
 class Qwen4VisionModel(Qwen4ExpVisionModel):
-    config: Qwen4VisionConfig
+    pass
 
 
 class Qwen4Model(Qwen3_5Model):
@@ -335,8 +333,6 @@ class Qwen4Model(Qwen3_5Model):
 
 
 class Qwen4ForCausalLM(Qwen3_5ForCausalLM):
-    config: Qwen4TextConfig
-
     def forward(self, **super_kwargs):
         r"""
         Example:
