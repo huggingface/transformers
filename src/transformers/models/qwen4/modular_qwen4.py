@@ -18,6 +18,7 @@ from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
+from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_outputs import BaseModelOutputWithPast
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
@@ -84,7 +85,7 @@ class Qwen4TextConfig(Qwen4ExpTextConfig):
         "layers.*.mlp_hyper_connection.input_mix_weight_down": "rowwise_split_input",
         "hyper_connection_mixer.input_mix_weight_down": "rowwise_split_input",
     }
-    base_model_ep_plan = None
+    base_model_ep_plan = AttributeError()
 
     intermediate_size: int = 12288
     indexer_n_heads: int = 16
@@ -111,16 +112,47 @@ class Qwen4TextConfig(Qwen4ExpTextConfig):
     split_ngram_parts = AttributeError()
 
     def __post_init__(self, **kwargs):
-        if self.layer_types is not None:
-            kwargs.pop("full_attention_interval", None)
         super().__post_init__(**kwargs)
         del self.ple_layer_ids
         del self.ple_embed_dim
         del self.number_of_conv_states
 
     def validate_architecture(self) -> None:
-        self._validate_layer_types_and_residual_config()
-        self._validate_qsa_config()
+        """Validate Qwen4 text architecture invariants."""
+        unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
+        if unsupported_layer_types:
+            raise ValueError(f"Unsupported Qwen4 layer types: {unsupported_layer_types}.")
+        output_gate_type = self.output_gate_type or self.hidden_act
+        if output_gate_type not in {"sigmoid", "silu"}:
+            raise ValueError(f"Unsupported Qwen4 output gate activation: {output_gate_type}.")
+        if self.hc_count <= 1:
+            raise ValueError(f"Qwen4 requires hc_count > 1, got {self.hc_count}.")
+
+        qsa_fields = (
+            "indexer_n_heads",
+            "indexer_kv_heads",
+            "indexer_head_dim",
+            "indexer_budget",
+            "indexer_compress_ratio",
+        )
+        qsa_values = {name: getattr(self, name) for name in qsa_fields}
+        if any(value is not None for value in qsa_values.values()):
+            missing = [name for name, value in qsa_values.items() if value is None]
+            if missing:
+                raise ValueError(f"QSA config is missing required fields: {missing}.")
+            if any(value <= 0 for value in qsa_values.values()):
+                raise ValueError(f"QSA config values must be positive: {qsa_values}.")
+            if self.indexer_kv_heads != 1:
+                raise ValueError("Qwen4 QSA requires indexer_kv_heads=1.")
+            if self.indexer_budget % self.indexer_compress_ratio != 0:
+                raise ValueError("indexer_budget must be divisible by indexer_compress_ratio.")
+            partial_rotary_factor = (self.rope_parameters or {}).get("partial_rotary_factor", 1.0)
+            rotary_dim = int(self.head_dim * partial_rotary_factor)
+            if rotary_dim > self.indexer_head_dim:
+                raise ValueError(
+                    f"Qwen4 attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, "
+                    f"indexer_head_dim={self.indexer_head_dim}."
+                )
         if self.intermediate_size <= 0:
             raise ValueError(f"intermediate_size must be > 0, got {self.intermediate_size}.")
 
@@ -174,9 +206,25 @@ class Qwen4TextDecoderLayer(Qwen4ExpTextDecoderLayer):
         cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        return self._forward_attention_and_mlp(
-            hidden_states, position_embeddings, attention_mask, conv_mask, cache, **kwargs
-        )
+        hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
+        if self.layer_type == "linear_attention":
+            hidden_states = self.linear_attn(hidden_states, cache=cache, attention_mask=conv_mask, **kwargs)
+        else:
+            hidden_states, _ = self.self_attn(
+                hidden_states,
+                position_embeddings,
+                attention_mask=attention_mask,
+                cache=cache,
+                **kwargs,
+            )
+
+        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+        hidden_states = hyper_input + injection.flatten(-2)
+
+        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+        return hyper_input + injection.flatten(-2)
 
 
 class Qwen4PreTrainedModel(Qwen4ExpPreTrainedModel):
@@ -221,10 +269,59 @@ class Qwen4TextModel(Qwen4ExpTextModel):
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
-        position_ids, causal_mask_mapping = self._prepare_position_ids_and_masks(
-            inputs_embeds, position_ids, attention_mask, cache
-        )
-        hidden_states = self._decode(inputs_embeds, position_ids, causal_mask_mapping, cache, **kwargs)
+        if position_ids is None:
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
+        elif position_ids.ndim == 2:
+            position_ids = position_ids[None, ...].expand(4, position_ids.shape[0], -1)
+
+        if position_ids.shape[0] == 4:
+            text_position_ids = position_ids[0]
+            position_ids = position_ids[1:]
+        elif position_ids.shape[0] == 1:
+            text_position_ids = position_ids[0]
+            position_ids = position_ids.expand(3, -1, -1)
+        else:
+            text_position_ids = None
+
+        # All indexers share the full 3D positions. Keeping them in the first indexed layer lets cache
+        # operations such as cropping and beam reordering update the position history.
+        if cache is not None and "indexed_attention" in self.config.layer_types:
+            indexer_cache = cache.layers[self.config.layer_types.index("indexed_attention")]
+            if indexer_cache.indexer_position_ids is not None:
+                position_ids = torch.cat([indexer_cache.indexer_position_ids, position_ids], dim=-1)
+            indexer_cache.indexer_position_ids = position_ids
+
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": text_position_ids,
+                # Build the causal mask once so every indexed layer can overlay its sparse mask.
+                "allow_is_causal_skip": False,
+            }
+            causal_mask_mapping = {
+                "indexed_attention": create_causal_mask(**mask_kwargs),
+                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+            }
+
+        conv_mask = causal_mask_mapping.get("linear_attention")
+        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
+        hidden_states = inputs_embeds.repeat(1, 1, self.config.hc_count)
+        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+            hidden_states = decoder_layer(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=causal_mask_mapping["indexed_attention"],
+                conv_mask=conv_mask,
+                cache=cache,
+                **kwargs,
+            )
+
+        hidden_states = self.hyper_connection_mixer(hidden_states)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
 

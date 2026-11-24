@@ -72,7 +72,6 @@ class Qwen4TextConfig(PreTrainedConfig):
         "hyper_connection_mixer.input_mix_weight_down": "rowwise_split_input",
     }
     base_model_pp_plan = None
-    base_model_ep_plan = None
 
     vocab_size: int = 248320
     hidden_size: int = 2048
@@ -118,9 +117,6 @@ class Qwen4TextConfig(PreTrainedConfig):
     intermediate_size: int = 12288
 
     def __post_init__(self, **kwargs):
-        if self.layer_types is not None:
-            kwargs.pop("full_attention_interval", None)
-
         if self.layer_types is None:
             interval_pattern = kwargs.pop("full_attention_interval", 4)
             self.layer_types = [
@@ -136,23 +132,16 @@ class Qwen4TextConfig(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
     def validate_architecture(self) -> None:
-        """Part of `@strict`-powered validation. Validates Qwen4-Exp architecture invariants."""
-        self._validate_layer_types_and_residual_config()
-        self._validate_qsa_config()
-        if self.intermediate_size <= 0:
-            raise ValueError(f"intermediate_size must be > 0, got {self.intermediate_size}.")
-
-    def _validate_layer_types_and_residual_config(self) -> None:
+        """Validate Qwen4 text architecture invariants."""
         unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
         if unsupported_layer_types:
-            raise ValueError(f"Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.")
+            raise ValueError(f"Unsupported Qwen4 layer types: {unsupported_layer_types}.")
         output_gate_type = self.output_gate_type or self.hidden_act
         if output_gate_type not in {"sigmoid", "silu"}:
-            raise ValueError(f"Unsupported Qwen4-Exp output gate activation: {output_gate_type}.")
+            raise ValueError(f"Unsupported Qwen4 output gate activation: {output_gate_type}.")
         if self.hc_count <= 1:
-            raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {self.hc_count}.")
+            raise ValueError(f"Qwen4 requires hc_count > 1, got {self.hc_count}.")
 
-    def _validate_qsa_config(self) -> None:
         qsa_fields = (
             "indexer_n_heads",
             "indexer_kv_heads",
@@ -168,16 +157,18 @@ class Qwen4TextConfig(PreTrainedConfig):
             if any(value <= 0 for value in qsa_values.values()):
                 raise ValueError(f"QSA config values must be positive: {qsa_values}.")
             if self.indexer_kv_heads != 1:
-                raise ValueError("Qwen4-Exp QSA requires indexer_kv_heads=1.")
+                raise ValueError("Qwen4 QSA requires indexer_kv_heads=1.")
             if self.indexer_budget % self.indexer_compress_ratio != 0:
                 raise ValueError("indexer_budget must be divisible by indexer_compress_ratio.")
             partial_rotary_factor = (self.rope_parameters or {}).get("partial_rotary_factor", 1.0)
             rotary_dim = int(self.head_dim * partial_rotary_factor)
             if rotary_dim > self.indexer_head_dim:
                 raise ValueError(
-                    f"Qwen4-Exp attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, "
+                    f"Qwen4 attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, "
                     f"indexer_head_dim={self.indexer_head_dim}."
                 )
+        if self.intermediate_size <= 0:
+            raise ValueError(f"intermediate_size must be > 0, got {self.intermediate_size}.")
 
 
 @auto_docstring(checkpoint="Qwen/Qwen4")

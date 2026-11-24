@@ -895,19 +895,6 @@ class Qwen4TextDecoderLayer(GradientCheckpointingLayer):
         cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        return self._forward_attention_and_mlp(
-            hidden_states, position_embeddings, attention_mask, conv_mask, cache, **kwargs
-        )
-
-    def _forward_attention_and_mlp(
-        self,
-        hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_mask: torch.Tensor | None,
-        conv_mask: torch.Tensor | None,
-        cache: Cache | None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> torch.Tensor:
         hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
         if self.layer_type == "linear_attention":
             hidden_states = self.linear_attn(hidden_states, cache=cache, attention_mask=conv_mask, **kwargs)
@@ -925,10 +912,8 @@ class Qwen4TextDecoderLayer(GradientCheckpointingLayer):
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         hidden_states = self.mlp(hidden_states)
-
         injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
-        return hidden_states
+        return hyper_input + injection.flatten(-2)
 
 
 @auto_docstring
@@ -1061,14 +1046,6 @@ class Qwen4TextModel(Qwen4PreTrainedModel):
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
 
-        position_ids, causal_mask_mapping = self._prepare_position_ids_and_masks(
-            inputs_embeds, position_ids, attention_mask, cache
-        )
-        hidden_states = self._decode(inputs_embeds, position_ids, causal_mask_mapping, cache, **kwargs)
-        return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
-
-    def _prepare_position_ids_and_masks(self, inputs_embeds, position_ids, attention_mask, cache):
-        # position_ids are the full position_ids here, as the indexer needs full position_embeddings
         if position_ids is None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
@@ -1085,8 +1062,8 @@ class Qwen4TextModel(Qwen4PreTrainedModel):
         else:
             text_position_ids = None
 
-        # All indexers share the full 3D positions. Store them on the first indexed layer so cache operations
-        # such as reset, crop and beam reordering also update the position history.
+        # All indexers share the full 3D positions. Keeping them in the first indexed layer lets cache
+        # operations such as cropping and beam reordering update the position history.
         if cache is not None and "indexed_attention" in self.config.layer_types:
             indexer_cache = cache.layers[self.config.layer_types.index("indexed_attention")]
             if indexer_cache.indexer_position_ids is not None:
@@ -1100,8 +1077,7 @@ class Qwen4TextModel(Qwen4PreTrainedModel):
                 "attention_mask": attention_mask,
                 "cache": cache,
                 "position_ids": text_position_ids,
-                # Due to the indexer, we always want to create a mask to then simply overlay the indexer mask in each layer - otherwise
-                # we may have to recreate it in each layer if it gets skipped
+                # Build the causal mask once so every indexed layer can overlay its sparse mask.
                 "allow_is_causal_skip": False,
             }
             causal_mask_mapping = {
@@ -1109,14 +1085,10 @@ class Qwen4TextModel(Qwen4PreTrainedModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
 
-        return position_ids, causal_mask_mapping
-
-    def _decode(self, inputs_embeds, position_ids, causal_mask_mapping, cache, **kwargs):
         conv_mask = causal_mask_mapping.get("linear_attention")
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         hidden_states = inputs_embeds.repeat(1, 1, self.config.hc_count)
-
-        for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
@@ -1126,7 +1098,8 @@ class Qwen4TextModel(Qwen4PreTrainedModel):
                 **kwargs,
             )
 
-        return self.hyper_connection_mixer(hidden_states)
+        hidden_states = self.hyper_connection_mixer(hidden_states)
+        return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
 
 class Qwen4VisionRotaryEmbedding(nn.Module):

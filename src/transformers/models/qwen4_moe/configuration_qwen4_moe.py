@@ -79,9 +79,6 @@ class Qwen4MoeTextConfig(PreTrainedConfig):
 
     model_type = "qwen4_moe_text"
     base_model_tp_plan = {
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_expert.gate_proj": "colwise",
         "layers.*.mlp.shared_expert.up_proj": "colwise",
         "layers.*.mlp.shared_expert.down_proj": "rowwise",
@@ -187,7 +184,14 @@ class Qwen4MoeTextConfig(PreTrainedConfig):
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates Qwen4-Exp architecture invariants."""
-        self._validate_layer_types_and_residual_config()
+        unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
+        if unsupported_layer_types:
+            raise ValueError(f"Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.")
+        output_gate_type = self.output_gate_type or self.hidden_act
+        if output_gate_type not in {"sigmoid", "silu"}:
+            raise ValueError(f"Unsupported Qwen4-Exp output gate activation: {output_gate_type}.")
+        if self.hc_count <= 1:
+            raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {self.hc_count}.")
         if self.num_experts <= 0:
             raise ValueError(f"num_experts must be > 0, got {self.num_experts}.")
         if not 0 < self.num_experts_per_tok <= self.num_experts:
@@ -197,44 +201,6 @@ class Qwen4MoeTextConfig(PreTrainedConfig):
             )
         if self.moe_intermediate_size <= 0 or self.shared_expert_intermediate_size <= 0:
             raise ValueError("moe_intermediate_size and shared_expert_intermediate_size must be > 0.")
-        self._validate_qsa_config()
-        if self.ple_layer_ids:
-            ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
-            if ngram_heads <= 0 or self.ple_embed_dim <= 0 or self.ple_embed_dim % ngram_heads != 0:
-                raise ValueError(
-                    "ple_embed_dim and the total number of n-gram heads must be positive, and ple_embed_dim must be "
-                    f"divisible by the number of heads: {self.ple_embed_dim} % {ngram_heads} != 0."
-                )
-            invalid_ple_layers = [
-                layer_id for layer_id in self.ple_layer_ids if layer_id < 1 or layer_id > self.num_hidden_layers
-            ]
-            if invalid_ple_layers:
-                raise ValueError(
-                    f"ple_layer_ids must contain one-indexed ids in [1, {self.num_hidden_layers}], "
-                    f"got {invalid_ple_layers}."
-                )
-            non_linear_ple_layers = [
-                layer_id for layer_id in self.ple_layer_ids if self.layer_types[layer_id - 1] != "linear_attention"
-            ]
-            if non_linear_ple_layers:
-                raise ValueError(
-                    "Qwen4-Exp PLE is only supported on linear_attention layers, "
-                    f"got PLE on layers {non_linear_ple_layers}."
-                )
-            if self.eos_token_id is None or isinstance(self.eos_token_id, list) and not self.eos_token_id:
-                raise ValueError("eos_token_id must be set when Qwen4-Exp PLE layers are enabled.")
-
-    def _validate_layer_types_and_residual_config(self) -> None:
-        unsupported_layer_types = sorted(set(self.layer_types) - {"linear_attention", "indexed_attention"})
-        if unsupported_layer_types:
-            raise ValueError(f"Unsupported Qwen4-Exp layer types: {unsupported_layer_types}.")
-        output_gate_type = self.output_gate_type or self.hidden_act
-        if output_gate_type not in {"sigmoid", "silu"}:
-            raise ValueError(f"Unsupported Qwen4-Exp output gate activation: {output_gate_type}.")
-        if self.hc_count <= 1:
-            raise ValueError(f"Qwen4-Exp requires hc_count > 1, got {self.hc_count}.")
-
-    def _validate_qsa_config(self) -> None:
         qsa_fields = (
             "indexer_n_heads",
             "indexer_kv_heads",
@@ -260,6 +226,32 @@ class Qwen4MoeTextConfig(PreTrainedConfig):
                     f"Qwen4-Exp attention RoPE dimensions must fit the QSA index head: rotary_dim={rotary_dim}, "
                     f"indexer_head_dim={self.indexer_head_dim}."
                 )
+
+        if self.ple_layer_ids:
+            ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
+            if ngram_heads <= 0 or self.ple_embed_dim <= 0 or self.ple_embed_dim % ngram_heads != 0:
+                raise ValueError(
+                    "ple_embed_dim and the total number of n-gram heads must be positive, and ple_embed_dim must be "
+                    f"divisible by the number of heads: {self.ple_embed_dim} % {ngram_heads} != 0."
+                )
+            invalid_ple_layers = [
+                layer_id for layer_id in self.ple_layer_ids if layer_id < 1 or layer_id > self.num_hidden_layers
+            ]
+            if invalid_ple_layers:
+                raise ValueError(
+                    f"ple_layer_ids must contain one-indexed ids in [1, {self.num_hidden_layers}], "
+                    f"got {invalid_ple_layers}."
+                )
+            non_linear_ple_layers = [
+                layer_id for layer_id in self.ple_layer_ids if self.layer_types[layer_id - 1] != "linear_attention"
+            ]
+            if non_linear_ple_layers:
+                raise ValueError(
+                    "Qwen4-Exp PLE is only supported on linear_attention layers, "
+                    f"got PLE on layers {non_linear_ple_layers}."
+                )
+            if self.eos_token_id is None or isinstance(self.eos_token_id, list) and not self.eos_token_id:
+                raise ValueError("eos_token_id must be set when Qwen4-Exp PLE layers are enabled.")
 
 
 @auto_docstring(checkpoint="Qwen/Qwen4")
