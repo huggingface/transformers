@@ -1126,6 +1126,7 @@ class Molmo3GroundingHead(nn.Module):
             positions[b, : len(row_positions)] = row_positions
         return positions
 
+    # TODO: This needs refactor
     def build_cache(
         self,
         input_ids: torch.Tensor,

@@ -37,14 +37,14 @@ if is_torch_available():
 
     from transformers.models.molmo3.convert_molmo3_to_hf import CHAT_TEMPLATE
     from transformers.models.molmo3.modeling_molmo3 import Molmo3GroundingOutput
-    from transformers.models.molmo3.processing_molmo3 import (
-        CENTER_PATCH,
-        CORRESPONDING_PATCH,
-        POINT_LOC,
-        POINT_PATCH,
-        POINT_SUBPATCH,
-        SEG_MASK,
-    )
+
+# The tokens the model writes in the `coords` of a grounding tag
+POINT_PATCH = "<|POINT_PATCH|>"
+POINT_SUBPATCH = "<|POINT_SUBPATCH|>"
+POINT_LOC = "<|POINT_LOC|>"
+SEG_MASK = "<|SEG_MASK|>"
+CENTER_PATCH = "<|CENTER_PATCH|>"
+CORRESPONDING_PATCH = "<|CORRESPONDING_PATCH|>"
 
 
 @require_vision

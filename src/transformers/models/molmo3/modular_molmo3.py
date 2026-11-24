@@ -897,6 +897,7 @@ class Molmo3GroundingHead(nn.Module):
             positions[b, : len(row_positions)] = row_positions
         return positions
 
+    # TODO: This needs refactor
     def build_cache(
         self,
         input_ids: torch.Tensor,
@@ -1967,54 +1968,6 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
         return {"mapping": mapping, "token_pooling": token_pooling}
 
 
-# TODO: everything below here looks like a mess. cleanup
-POINT_PATCH = "<|POINT_PATCH|>"
-POINT_SUBPATCH = "<|POINT_SUBPATCH|>"
-POINT_LOC = "<|POINT_LOC|>"
-SEG_MASK = "<|SEG_MASK|>"
-CENTER_PATCH = "<|CENTER_PATCH|>"
-CORRESPONDING_PATCH = "<|CORRESPONDING_PATCH|>"
-
-# Every grounding tag the model writes. Boxes, center-point tracks and `dopoints` are not decoded.
-GROUNDING_TAGS = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
-# The tags that are matched, each with its own label and closing-tag rules
-TAG_RES = [
-    re.compile(x, re.DOTALL)
-    for x in (
-        r'<(tracks|bboxes|box3d) coords="([^"]+)">(.*?)</(?:tracks|bboxes|seg|point|box3d)>',
-        r'<(points|trace) coords="([^"]+)"(?:/>|>(?:([^<]*)</(?:points?|trace)>)?)',
-        r'<(seg) coords="([^"]+)"(?:/>|>(?:([^<]*)</seg>)?)',
-        r'<(points3d) coords="([^"]+)"(?:/>|>(?:([^<]*)</points3d>)?)',
-        r'<(pointsn) coords="([^"]+)"(?:/>|>(?:([^<]*)</pointsn>)?)',
-    )
-]
-# The id the model writes after the location of a point
-POINT_ID_RE = re.compile(re.escape(POINT_LOC) + r" ?([0-9]+)")
-# The value after a point of a `points3d` tag: `1 <depth>`, or `0` without a depth
-DEPTH_RE = re.compile(r"^\s*(?:1\s+(\d+(?:\.\d+)?)|0(?![\d.]))")
-# The value after a point of a `pointsn` tag: `<flag> <nx> <ny> <nz>`, or `0` when the normal is unattainable
-NORMAL_RE = re.compile(r"^\s*(?:(0)(?!\S)|([12])\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?))")
-POINT_TYPES = {"points": "points", "trace": "trace", "points3d": "points_3d", "pointsn": "points_normal"}
-
-
-def _drop_cut_off_tag(text: str) -> str:
-    """The text of an answer that was cut off, without the grounding tag it was cut off in (a tag that never closed)."""
-    cut = len(text)
-    for kind in GROUNDING_TAGS:
-        at = text.rfind(f'<{kind} coords="')
-        if at >= 0 and f"</{kind}>" not in text[at:] and '"/>' not in text[at:]:
-            cut = min(cut, at)
-    return text[:cut]
-
-
-def _point_values(coords: str) -> list[str]:
-    """The text after each point of a `points3d` or `pointsn` tag, without the id of the point."""
-    point = f"{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
-    corresponding = f"{CORRESPONDING_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
-    values = coords.split(corresponding if corresponding in coords else point)[1:]
-    return [re.sub(r"^\s*\d+", "", value) for value in values]
-
-
 def _layout_index(token: int, layouts: list[dict]) -> int | None:
     """The image (or video) whose tokens hold a token of the prompt, or `None` for a token outside them."""
     for index, layout in enumerate(layouts):
@@ -2063,6 +2016,62 @@ class Molmo3Processor(ProcessorMixin):
                 "<frame_end>",
                 "<im_low>",
             ]
+        )
+        # The tokens the model writes in the `coords` of a grounding tag. A point is a patch token, a subpatch token
+        # and a location token, followed by the id of the point. The patch token is a center patch for the center
+        # points of tracks and a corresponding patch for points that correspond to points of another image.
+        self.point_patch_token = "<|POINT_PATCH|>"
+        self.point_subpatch_token = "<|POINT_SUBPATCH|>"
+        self.point_location_token = "<|POINT_LOC|>"
+        self.center_patch_token = "<|CENTER_PATCH|>"
+        self.corresponding_patch_token = "<|CORRESPONDING_PATCH|>"
+        # A segmentation mask
+        self.segmentation_mask_token = "<|SEG_MASK|>"
+        # Every grounding tag the model writes. Boxes, center-point tracks and `dopoints` are not decoded.
+        self.grounding_tags = (
+            "points3d",
+            "pointsn",
+            "points",
+            "trace",
+            "tracks",
+            "bboxes",
+            "seg",
+            "box3d",
+            "dopoints",
+        )
+        # The `type` that `post_process_grounding` gives the points of each point tag
+        self.point_tag_types = {
+            "points": "points",
+            "trace": "trace",
+            "points3d": "points_3d",
+            "pointsn": "points_normal",
+        }
+        # Patterns to parse the grounding tags of generated answers. Each tag pattern captures the tag name, its
+        # `coords` and its label (the text the tag encloses, if any).
+        self.grounding_tag_patterns = [
+            re.compile(pattern, re.DOTALL)
+            for pattern in (
+                # Boxes and tracks, always with a closing tag
+                r'<(tracks|bboxes|box3d) coords="([^"]+)">(.*?)</(?:tracks|bboxes|seg|point|box3d)>',
+                # 2D points and traces, self-closing or with a closing tag
+                r'<(points|trace) coords="([^"]+)"(?:/>|>(?:([^<]*)</(?:points?|trace)>)?)',
+                # Segmentation masks
+                r'<(seg) coords="([^"]+)"(?:/>|>(?:([^<]*)</seg>)?)',
+                # Points with depth
+                r'<(points3d) coords="([^"]+)"(?:/>|>(?:([^<]*)</points3d>)?)',
+                # Points with surface normals
+                r'<(pointsn) coords="([^"]+)"(?:/>|>(?:([^<]*)</pointsn>)?)',
+            )
+        ]
+        # The id the model writes after the location of a point
+        self.point_id_pattern = re.compile(re.escape(self.point_location_token) + r" ?([0-9]+)")
+        # The id at the start of the text after a point
+        self.leading_point_id_pattern = re.compile(r"^\s*\d+")
+        # The value after a point of a `points3d` tag: `1 <depth>`, or `0` without a depth
+        self.point_depth_pattern = re.compile(r"^\s*(?:1\s+(\d+(?:\.\d+)?)|0(?![\d.]))")
+        # The value after a point of a `pointsn` tag: `<flag> <nx> <ny> <nz>`, or `0` when the normal is unattainable
+        self.point_normal_pattern = re.compile(
+            r"^\s*(?:(0)(?!\S)|([12])\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?))"
         )
         super().__init__(image_processor, video_processor, tokenizer, chat_template=chat_template)
 
@@ -2323,9 +2332,9 @@ class Molmo3Processor(ProcessorMixin):
             if not isinstance(text, str):
                 continue
             if self._is_cut_off(answer):
-                text = message["content"] = _drop_cut_off_tag(text).rstrip()
+                text = message["content"] = self._drop_cut_off_tag(text).rstrip()
             # Each point of the text ends with a location token and each mask is a mask token
-            num_points, num_masks = text.count(POINT_LOC), text.count(SEG_MASK)
+            num_points, num_masks = text.count(self.point_location_token), text.count(self.segmentation_mask_token)
             if entry is not None and (num_points or num_masks):
                 message["grounding"] = {
                     "point_ids": [[int(v) for v in p[:3]] for p in entry.point_ids[:num_points]],
@@ -2346,6 +2355,23 @@ class Molmo3Processor(ProcessorMixin):
         ids = [int(t) for t in answer]
         return not ids or ids[-1] not in self.tokenizer.convert_tokens_to_ids(self._stop_tokens)
 
+    def _drop_cut_off_tag(self, text: str) -> str:
+        """The text of an answer that was cut off, without the grounding tag it was cut off in (a tag that never
+        closed)."""
+        cut = len(text)
+        for kind in self.grounding_tags:
+            at = text.rfind(f'<{kind} coords="')
+            if at >= 0 and f"</{kind}>" not in text[at:] and '"/>' not in text[at:]:
+                cut = min(cut, at)
+        return text[:cut]
+
+    def _point_values(self, coords: str) -> list[str]:
+        """The text after each point of a `points3d` or `pointsn` tag, without the id of the point."""
+        point = f"{self.point_patch_token}{self.point_subpatch_token}{self.point_location_token}"
+        corresponding = f"{self.corresponding_patch_token}{self.point_subpatch_token}{self.point_location_token}"
+        values = coords.split(corresponding if corresponding in coords else point)[1:]
+        return [self.leading_point_id_pattern.sub("", value) for value in values]
+
     def _answer_text(self, generated_ids) -> str:
         """Generated ids as text, without the stop tokens. An answer that does not end in one was cut off, and a
         trailing tag that never closed is dropped."""
@@ -2355,7 +2381,7 @@ class Molmo3Processor(ProcessorMixin):
         while ids and ids[-1] in stop_ids:
             ids.pop()
         text = self.tokenizer.decode(ids, skip_special_tokens=False)
-        return _drop_cut_off_tag(text) if truncated else text
+        return self._drop_cut_off_tag(text) if truncated else text
 
     def _get_layouts(self, image_sizes, video_metadata, merged_kwargs) -> list[dict]:
         """The layout of each image of a prompt, or of its video: which ViT patches each image token pools and where
@@ -2464,7 +2490,9 @@ class Molmo3Processor(ProcessorMixin):
         text = self._answer_text(generated_ids)
         point_ids = [tuple(int(v) for v in p[:3]) for p in grounding.point_ids]
         mask_anchors = [int(a) for a in grounding.mask_anchors]
-        tags = sorted((m for regex in TAG_RES for m in regex.finditer(text)), key=lambda m: m.start())
+        tags = sorted(
+            (m for regex in self.grounding_tag_patterns for m in regex.finditer(text)), key=lambda m: m.start()
+        )
         elements, position = [], 0
         for tag in tags:
             if tag.start() < position:
@@ -2472,13 +2500,17 @@ class Molmo3Processor(ProcessorMixin):
             kind, coords, label = tag.group(1), tag.group(2), tag.group(3) or None
             # The points and masks of the text before the tag come first in the grounding
             before = text[: tag.start()]
-            points = slice(before.count(POINT_LOC), before.count(POINT_LOC) + coords.count(POINT_LOC))
-            masks = slice(before.count(SEG_MASK), before.count(SEG_MASK) + coords.count(SEG_MASK))
+            points_before, masks_before = (
+                before.count(self.point_location_token),
+                before.count(self.segmentation_mask_token),
+            )
+            points = slice(points_before, points_before + coords.count(self.point_location_token))
+            masks = slice(masks_before, masks_before + coords.count(self.segmentation_mask_token))
             if kind == "seg":
                 element = self._decode_masks(
                     label, grounding.mask_scores[masks], mask_anchors[masks], layouts, mask_threshold
                 )
-            elif kind in POINT_TYPES or (kind == "tracks" and CENTER_PATCH not in coords):
+            elif kind in self.point_tag_types or (kind == "tracks" and self.center_patch_token not in coords):
                 element = self._decode_points(kind, coords, label, point_ids[points], layouts)
             else:
                 element = None
@@ -2491,7 +2523,7 @@ class Molmo3Processor(ProcessorMixin):
         """The points of a `points`, `trace`, `points3d`, `pointsn` or `tracks` tag."""
         if kind not in ("points3d", "pointsn"):
             # Only the points followed by their id
-            point_ids = point_ids[: len(POINT_ID_RE.findall(coords))]
+            point_ids = point_ids[: len(self.point_id_pattern.findall(coords))]
         decoded = [(i, self._point_id_to_pixels(point_id, layouts)) for i, point_id in enumerate(point_ids)]
         kept = [i for i, point in decoded if point is not None]
         points = [point for _, point in decoded if point is not None]
@@ -2507,26 +2539,26 @@ class Molmo3Processor(ProcessorMixin):
                 "points": xy,
             }
             if kind == "tracks":
-                object_ids = [int(x) for x in POINT_ID_RE.findall(coords)]
+                object_ids = [int(x) for x in self.point_id_pattern.findall(coords)]
                 element["object_ids"] = torch.tensor([object_ids[i] for i in kept])
             return element
 
         element = {
-            "type": POINT_TYPES[kind],
+            "type": self.point_tag_types[kind],
             "label": label,
             "image_index": torch.tensor([point.get("image", 0) for point in points]),
             "points": xy,
         }
-        values = _point_values(coords) if kind in ("points3d", "pointsn") else []
+        values = self._point_values(coords) if kind in ("points3d", "pointsn") else []
         values = [values[i] if i < len(values) else "" for i in kept]
         if kind == "points3d":
-            depths = [DEPTH_RE.match(value) for value in values]
+            depths = [self.point_depth_pattern.match(value) for value in values]
             element["depth"] = torch.tensor(
                 [float(m.group(1)) if m and m.group(1) is not None else float("nan") for m in depths],
                 dtype=torch.float32,
             )
         if kind == "pointsn":
-            normals = [NORMAL_RE.match(value) for value in values]
+            normals = [self.point_normal_pattern.match(value) for value in values]
             # `0` marks an unattainable normal; a missing one is flagged like an unattainable one
             attainable = [m is not None and m.group(1) != "0" for m in normals]
             element["normals"] = torch.tensor(
