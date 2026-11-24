@@ -133,6 +133,9 @@ class Qwen3TTSProcessor(ProcessorMixin):
             output_labels (`bool`, *optional*):
                 Whether to return unshifted audio-code labels for cached training inputs. Padded audio frames are
                 masked with `-100`. Text and audio are padded independently, with their respective attention masks.
+            _chat_template (`bool`, *optional*):
+                Internal flag set by [`~Qwen3TTSProcessor.apply_chat_template`]: the prompt is already rendered and
+                the audio already loaded, so the inputs are routed through the chat-template path.
             **kwargs:
                 Additional keyword arguments passed to the tokenizer or feature extractor.
 
