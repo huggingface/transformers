@@ -762,9 +762,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         }
         messages = [{"role": "user", "content": [{"type": "video"}, {"type": "text", "text": "Point to the towers."}]}]
         prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True)
-        inputs = self.processor(text=prompt, videos=[frames], video_metadata=[video_metadata], return_tensors="pt").to(
-            torch_device
-        )
+        inputs = self.processor(
+            text=prompt, videos=[frames], video_metadata=[video_metadata], return_metadata=True, return_tensors="pt"
+        ).to(torch_device)
+        video_metadata = inputs.pop("video_metadata")
         output = self.model.generate(
             **inputs, max_new_tokens=128, do_sample=False, return_dict_in_generate=True, output_logits=True
         )
@@ -777,7 +778,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(output.grounding[0].point_ids, [(37, 7, 7), (50, 7, 3)])
 
         ((element,),) = self.processor.post_process_grounding(
-            generated_ids, output.grounding, video_metadata=[video_metadata]
+            generated_ids, output.grounding, video_metadata=video_metadata
         )
         self.assertEqual((element["type"], element["label"]), ("video_points", "towers"))
         self.assertEqual(element["timestamps"].tolist(), [0.0, 0.0])

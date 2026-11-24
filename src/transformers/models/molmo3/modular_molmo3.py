@@ -18,7 +18,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import accumulate
 
-import numpy as np
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
@@ -2126,11 +2125,11 @@ class Molmo3Processor(ProcessorMixin):
             if any(token >= num_image_tokens for token in [p[0] for p in point_ids] + mask_anchors):
                 raise ValueError("A grounding refers to an image token the text does not have.")
 
-        input_point_ids = np.full((len(ids), max((len(p) for p, _ in ids), default=0), 3), -1, dtype=np.int64)
-        input_mask_anchors = np.full((len(ids), max((len(a) for _, a in ids), default=0)), -1, dtype=np.int64)
+        input_point_ids = torch.full((len(ids), max((len(p) for p, _ in ids), default=0), 3), -1, dtype=torch.long)
+        input_mask_anchors = torch.full((len(ids), max((len(a) for _, a in ids), default=0)), -1, dtype=torch.long)
         for b, (point_ids, mask_anchors) in enumerate(ids):
-            input_point_ids[b, : len(point_ids)] = np.asarray(point_ids, dtype=np.int64).reshape(-1, 3)
-            input_mask_anchors[b, : len(mask_anchors)] = mask_anchors
+            input_point_ids[b, : len(point_ids)] = torch.tensor(point_ids, dtype=torch.long).reshape(-1, 3)
+            input_mask_anchors[b, : len(mask_anchors)] = torch.tensor(mask_anchors, dtype=torch.long)
         grounding_inputs = {"input_point_ids": input_point_ids, "input_mask_anchors": input_mask_anchors}
         return_tensors = merged_kwargs["text_kwargs"].get("return_tensors")
         outputs.update(BatchFeature(grounding_inputs, tensor_type=return_tensors))
@@ -2209,6 +2208,7 @@ class Molmo3Processor(ProcessorMixin):
         batch_images, batch_videos, batch_audios, additional_inputs = super()._multimodal_inputs_from_conversations(
             conversations, *args, **kwargs
         )
+
         groundings = []
         for conversation in conversations:
             entries = []
@@ -2242,9 +2242,9 @@ class Molmo3Processor(ProcessorMixin):
                 The grounding of each sequence, from `generate(..., return_dict_in_generate=True).grounding`.
             image_sizes (`list[list[tuple[int, int]]]`, *optional*):
                 For each sequence, the `(height, width)` of each image of its prompt, in order.
-            video_metadata (`list[VideoMetadata]` or `list[dict]`, *optional*):
-                For each sequence, the metadata of the video of its prompt (frame `width`, `height`, and `timestamps`
-                or `fps` and `frames_indices`), e.g. from the processor with `return_metadata=True`.
+            video_metadata (`list[VideoMetadata]`, *optional*):
+                For each sequence, the metadata of the video of its prompt, as returned by the processor with
+                `return_metadata=True`.
             mask_threshold (`float`, *optional*, defaults to 0.5):
                 Probability above which a pixel belongs to a mask.
             kwargs (`ProcessingKwargs`, *optional*):
@@ -2357,17 +2357,15 @@ class Molmo3Processor(ProcessorMixin):
         text = self.tokenizer.decode(ids, skip_special_tokens=False)
         return _drop_cut_off_tag(text) if truncated else text
 
-    def _get_layouts(self, image_sizes=None, video_metadata=None, merged_kwargs=None) -> list[dict]:
+    def _get_layouts(self, image_sizes, video_metadata, merged_kwargs) -> list[dict]:
         """The layout of each image of a prompt, or of its video: which ViT patches each image token pools and where
         each ViT patch is. `merged_kwargs` are the processor kwargs the prompt was processed with."""
-        merged_kwargs = merged_kwargs or self._merge_kwargs()
         if video_metadata is not None:
-            if isinstance(video_metadata, dict):
-                video_metadata = VideoMetadata(**video_metadata)
             timestamps = torch.tensor(video_metadata.timestamps, dtype=torch.float32)
             layout = self.video_processor.get_video_layout(len(timestamps), merged_kwargs["videos_kwargs"])
             size = {"height": video_metadata.height, "width": video_metadata.width}
             return [{**layout, **size, "timestamps": timestamps, "token_offset": 0}]
+
         layouts, token_offset = [], 0
         for height, width in image_sizes or []:
             layout = self.image_processor.get_image_layout(height, width, merged_kwargs["images_kwargs"])

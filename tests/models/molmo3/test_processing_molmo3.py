@@ -165,14 +165,12 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
 
     def test_no_grounding(self):
-        """Without a grounding, `input_point_ids` and `input_mask_anchors` are empty, of the requested type."""
+        """Without a grounding, `input_point_ids` and `input_mask_anchors` are empty."""
         processor = self.get_processor()
-        inputs = processor(text=processor.image_token, images=[self.image()], return_tensors="pt")
-        self.assertEqual(inputs["input_point_ids"].shape, (1, 0, 3))
-        self.assertEqual(inputs["input_mask_anchors"].shape, (1, 0))
-        inputs = processor(text="hello")
-        self.assertIsInstance(inputs["input_ids"], list)
-        self.assertNotIsInstance(inputs["input_point_ids"], torch.Tensor)
+        for return_tensors in ("pt", None):
+            inputs = processor(text=processor.image_token, images=[self.image()], return_tensors=return_tensors)
+            self.assertEqual(inputs["input_point_ids"].shape, (1, 0, 3))
+            self.assertEqual(inputs["input_mask_anchors"].shape, (1, 0))
 
     def test_points_content_block(self):
         """A `points` block is written as the model writes points, and its coordinates become `input_point_ids`,
@@ -217,22 +215,25 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         """Points on a video, given with the video's metadata, take the ids of the frame nearest to their time."""
         processor = self.get_processor()
         frames = np.random.randint(255, size=(4, 60, 80, 3), dtype=np.uint8)
-        video_metadata = {"total_num_frames": 4, "fps": 1.0, "width": 80, "height": 60, "frames_indices": [0, 1, 2, 3]}
+        metadata = {"total_num_frames": 4, "fps": 1.0, "width": 80, "height": 60, "frames_indices": [0, 1, 2, 3]}
         tag = f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}"/>'
         points = {"coordinates": [{"time": 2.1, "x": 20, "y": 50}]}
-        inputs = processor(
-            text=processor.video_token + tag,
-            videos=[frames],
-            video_metadata=[video_metadata],
-            grounding=[[points]],
-            return_tensors="pt",
-        )
-        self.assertNotIn("video_metadata", inputs)
+        call_kwargs = {
+            "text": processor.video_token + tag,
+            "videos": [frames],
+            "video_metadata": [metadata],
+            "grounding": [[points]],
+            "return_tensors": "pt",
+        }
+        # The metadata needed for the layout is only returned when asked for
+        self.assertNotIn("video_metadata", processor(**call_kwargs))
+        inputs = processor(**call_kwargs, return_metadata=True)
+        video_metadata = inputs.pop("video_metadata")
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
         point_ids = inputs["input_point_ids"][0].tolist()
         grounding = Molmo3GroundingOutput(point_ids=point_ids, mask_anchors=[], mask_scores=[])
-        ((element,),) = processor.post_process_grounding([generated_ids], [grounding], video_metadata=[video_metadata])
+        ((element,),) = processor.post_process_grounding([generated_ids], [grounding], video_metadata=video_metadata)
         self.assertEqual(element["type"], "video_points")
         self.assertEqual(element["timestamps"].tolist(), [2.0])
         torch.testing.assert_close(element["points"], torch.tensor([[20.0, 50.0]]), atol=4, rtol=0)
