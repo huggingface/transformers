@@ -24,9 +24,6 @@ from ...modeling_outputs import BaseModelOutputWithPast
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
-from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
 from ..qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration, Qwen3_5Model
 from ..qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
 from ..qwen4_exp.modeling_qwen4_exp import (
@@ -171,7 +168,6 @@ class Qwen4TextDecoderLayer(Qwen4ExpTextDecoderLayer):
         self.attn_hyper_connection = Qwen4TextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4TextGatedResidual(config)
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -186,7 +182,6 @@ class Qwen4TextDecoderLayer(Qwen4ExpTextDecoderLayer):
         )
 
 
-@auto_docstring
 class Qwen4PreTrainedModel(Qwen4ExpPreTrainedModel):
     config: Qwen4Config
     _no_placement_params = AttributeError()
@@ -203,7 +198,6 @@ class Qwen4PreTrainedModel(Qwen4ExpPreTrainedModel):
             init.zeros_(module.weight)
 
 
-@auto_docstring
 class Qwen4TextModel(Qwen4ExpTextModel):
     config: Qwen4TextConfig
     _can_record_outputs = {"attentions": Qwen4TextAttention, "hidden_states": Qwen4TextDecoderLayer}
@@ -211,10 +205,6 @@ class Qwen4TextModel(Qwen4ExpTextModel):
     def reverse_embedding(self, inputs_embeds):
         raise AttributeError("Qwen4 does not reverse token embeddings.")
 
-    @merge_with_config_defaults
-    @capture_outputs
-    @auto_docstring
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
