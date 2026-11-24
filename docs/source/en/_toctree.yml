@@ -1519,6 +1519,8 @@
         title: MM Grounding DINO
       - local: model_doc/molmo2
         title: Molmo2
+      - local: model_doc/molmo3
+        title: Molmo3
       - local: model_doc/musicflamingo
         title: MusicFlamingo
       - local: model_doc/neomme

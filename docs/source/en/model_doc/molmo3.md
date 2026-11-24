@@ -1,0 +1,199 @@
+<!--Copyright 2026 The HuggingFace Team. All rights reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
+the License. You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on
+an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the
+specific language governing permissions and limitations under the License.
+
+⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be
+rendered properly in your Markdown viewer.
+
+-->
+*This model was contributed to Hugging Face Transformers on 2026-11-23.*
+
+<div style="float: right;">
+    <div class="flex flex-wrap space-x-1">
+<img alt="SDPA" src="https://img.shields.io/badge/SDPA-DE3412?style=flat&logo=pytorch&logoColor=white">    </div>
+</div>
+
+# Molmo3
+
+Molmo3 is a family of open vision-language models by AllenAI for images, multiple images and videos. It builds on
+[Molmo2](./molmo2): a SigLIP2 vision transformer, an attention-pooling adapter and a Qwen3-style decoder, with
+bidirectional attention between the tokens of each image. Molmo3 adds a grounding head: points, depths, tracks and
+segmentation masks are not written as numbers in the text, but picked by the head while generating. After each
+grounding token (`<|POINT_PATCH|>`, `<|POINT_SUBPATCH|>`, `<|POINT_LOC|>`, `<|SEG_MASK|>`), the head selects an image
+token, a ViT patch within it and a location within the patch (or predicts a mask around the selected token), and
+feeds the selection back into the embedding of the next token.
+
+## Usage example
+
+### Image-text-to-text generation
+
+```python
+import torch
+
+from transformers import AutoProcessor, Molmo3ForConditionalGeneration
+
+model_id = "allenai/Molmo3-4B"
+processor = AutoProcessor.from_pretrained(model_id)
+model = Molmo3ForConditionalGeneration.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto")
+
+messages = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "image", "url": "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3/skimage/data/astronaut.png"},
+            {"type": "text", "text": "Describe this image."},
+        ],
+    }
+]
+inputs = processor.apply_chat_template(
+    messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+).to(model.device)
+generated_ids = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+print(processor.decode(generated_ids[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True))
+```
+
+### Pointing and segmentation
+
+Generate with `return_dict_in_generate=True` to get the selections of the grounding head (`output.grounding`, one
+[`Molmo3GroundingOutput`] per sequence), and turn them into pixel coordinates and masks with
+[`~Molmo3Processor.post_process_grounding`]:
+
+```python
+from transformers.image_utils import load_image
+
+image = load_image("https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3/skimage/data/coffee.png")
+messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "Point to the spoon."}]}]
+inputs = processor.apply_chat_template(
+    messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+).to(model.device)
+output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
+generated_ids = output.sequences[0, inputs["input_ids"].shape[1] :]
+
+print(processor.decode(generated_ids, skip_special_tokens=True))  # <points coords="1">spoon.</points>
+groundings = processor.post_process_grounding(generated_ids, output.grounding[0], images=[image])
+print(groundings[0]["label"], groundings[0]["points"])  # spoon. tensor([[366.8, 281.5]])
+```
+
+[`~Molmo3Processor.post_process_grounding`] returns one dict per grounding tag of the answer, with its `type` and
+`label`: `points` (with the `image_index` and `(x, y)` pixel coordinates of each point), `points_3d` (adds a
+`depth` in meters), `points_normal`, `video_points` and `video_tracks` (with `timestamps`), or `segmentation`
+(boolean `masks` the size of their image).
+
+### Multi-turn chat
+
+To continue a chat, pass each answer back as [`~Molmo3Processor.answer_message`] builds it. The model's points and
+masks are tokens whose positions are not part of the text, so the message also holds them as `grounding`, which
+[`~ProcessorMixin.apply_chat_template`] passes back to the model:
+
+```python
+messages += [
+    processor.answer_message(generated_ids, output.grounding[0]),
+    {"role": "user", "content": "Now point to the cup."},
+]
+inputs = processor.apply_chat_template(
+    messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+).to(model.device)
+```
+
+The `grounding` of a message is plain lists of ids, so a chat can be saved as JSON and continued later, with the same
+images and processor settings. A prompt formatted with `tokenize=False` loses it: pass the `grounding` of each answer
+to the processor instead (`processor(text=prompt, images=..., grounding=[...])`).
+
+### Points in the prompt
+
+Give points in a `points` content block, in pixels of the image (`x`, `y`) or as fractions of its size (`x_norm`,
+`y_norm`), with the index of their image (`mm_ix`), or the `time` of their frame for a video. The chat template writes
+them as the model writes points, and the processor computes what they point at:
+
+```python
+points = {"type": "points", "coordinates": [{"mm_ix": 0, "x": 205, "y": 128}, {"mm_ix": 0, "x": 460, "y": 102}]}
+messages = [
+    {
+        "role": "user",
+        "content": [{"type": "image", "image": image}, {"type": "text", "text": "How far are these points from the camera? "}, points],
+    }
+]
+inputs = processor.apply_chat_template(
+    messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+).to(model.device)
+```
+
+### Notes
+
+- With images or videos, the grounding head keeps a state per batch row across the decoding steps, so beam search,
+  `num_return_sequences > 1`, assisted decoding and decoding without cache are not supported.
+- Flash Attention is not supported: the tokens of each image attend to each other bidirectionally.
+
+## Molmo3Config
+
+[[autodoc]] Molmo3Config
+
+## Molmo3VisionConfig
+
+[[autodoc]] Molmo3VisionConfig
+
+## Molmo3AdapterConfig
+
+[[autodoc]] Molmo3AdapterConfig
+
+## Molmo3TextConfig
+
+[[autodoc]] Molmo3TextConfig
+
+## Molmo3Processor
+
+[[autodoc]] Molmo3Processor
+    - __call__
+    - post_process_grounding
+    - answer_message
+
+    - rle_to_mask
+
+## Molmo3ImageProcessor
+
+[[autodoc]] Molmo3ImageProcessor
+    - __call__
+    - preprocess
+    - get_image_layout
+
+## Molmo3VideoProcessor
+
+[[autodoc]] Molmo3VideoProcessor
+    - __call__
+
+## Molmo3Model
+
+[[autodoc]] Molmo3Model
+    - forward
+
+## Molmo3TextModel
+
+[[autodoc]] Molmo3TextModel
+    - forward
+
+## Molmo3Adapter
+
+[[autodoc]] Molmo3Adapter
+    - forward
+
+## Molmo3VisionModel
+
+[[autodoc]] Molmo3VisionModel
+    - forward
+
+## Molmo3ForConditionalGeneration
+
+[[autodoc]] Molmo3ForConditionalGeneration
+    - forward
+    - generate
+
+## Molmo3GroundingOutput
+
+[[autodoc]] models.molmo3.modeling_molmo3.Molmo3GroundingOutput

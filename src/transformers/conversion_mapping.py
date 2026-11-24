@@ -1055,6 +1055,73 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Concatenate(dim=0)],
             ),
         ],
+        "molmo3": [
+            WeightRenaming(source_patterns=r"(?<![a-z_])transformer\.ln_f\.", target_patterns="language_model.norm."),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])transformer\.blocks\.", target_patterns="language_model.layers."
+            ),
+            WeightRenaming(source_patterns=r"(?<![a-z_])transformer\.wte\.", target_patterns="language_model.wte."),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])vit\.(?!transformer\.resblocks\.)", target_patterns="vision_tower."
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])vit\.transformer\.resblocks\.", target_patterns="vision_tower.layers."
+            ),
+            WeightRenaming(source_patterns=r"\.attention\.wq\.", target_patterns=".self_attn.q_proj."),
+            WeightRenaming(source_patterns=r"\.attention\.wk\.", target_patterns=".self_attn.k_proj."),
+            WeightRenaming(source_patterns=r"\.attention\.wv\.", target_patterns=".self_attn.v_proj."),
+            WeightRenaming(source_patterns=r"\.attention\.wo\.", target_patterns=".self_attn.o_proj."),
+            WeightRenaming(source_patterns=r"\.feed_forward\.w1\.", target_patterns=".mlp.fc1."),
+            WeightRenaming(source_patterns=r"\.feed_forward\.w2\.", target_patterns=".mlp.fc2."),
+            WeightRenaming(source_patterns=r"\.attention_norm\.", target_patterns=".layer_norm1."),
+            WeightRenaming(source_patterns=r"\.ffn_norm\.", target_patterns=".layer_norm2."),
+            WeightRenaming(source_patterns=r"(?<![a-z_])connector\.", target_patterns="multi_modal_projector."),
+            WeightRenaming(source_patterns=r"image_pooling_2d\.wq\.", target_patterns="image_pooling_2d.q_proj."),
+            WeightRenaming(source_patterns=r"image_pooling_2d\.wk\.", target_patterns="image_pooling_2d.k_proj."),
+            WeightRenaming(source_patterns=r"image_pooling_2d\.wv\.", target_patterns="image_pooling_2d.v_proj."),
+            WeightRenaming(source_patterns=r"image_projector\.w1\.", target_patterns="image_projector.gate_proj."),
+            WeightRenaming(source_patterns=r"image_projector\.w2\.", target_patterns="image_projector.down_proj."),
+            WeightRenaming(source_patterns=r"image_projector\.w3\.", target_patterns="image_projector.up_proj."),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])subpatch_pos_embed\.", target_patterns="patch_position_embedding."
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])build_subpatch_embeddings\.",
+                target_patterns="grounding_head.subpatch_embedding.",
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])build_location_embeddings\.",
+                target_patterns="grounding_head.location_embedding.",
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])(x_norm|subpatch_hidden|subpatch_conv|mask_affinity|patch_k|subpatch_loc_k|patch_q|subpatch_q|loc_q|mask_q)\.",
+                target_patterns=r"grounding_head.\1.",
+            ),
+        ],
+        # Scoped to the text model: its `self_attn.{q,k,v,o}_proj` targets also exist in the vision tower.
+        "Molmo3TextModel": [
+            WeightRenaming(source_patterns=r"\.attn_norm\.", target_patterns=".input_layernorm."),
+            WeightRenaming(source_patterns=r"\.ff_norm\.", target_patterns=".post_attention_layernorm."),
+            WeightRenaming(source_patterns=r"\.q_norm\.", target_patterns=".self_attn.q_norm."),
+            WeightRenaming(source_patterns=r"\.k_norm\.", target_patterns=".self_attn.k_norm."),
+            WeightConverter(
+                source_patterns="att_proj.weight",
+                target_patterns=["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Split(dim=0)],
+            ),
+            WeightRenaming(source_patterns=r"\.attn_out\.", target_patterns=".self_attn.o_proj."),
+            WeightRenaming(source_patterns=r"\.ff_out\.", target_patterns=".mlp.down_proj."),
+            WeightConverter(
+                source_patterns="ff_proj.weight",
+                target_patterns=["mlp.up_proj.weight", "mlp.gate_proj.weight"],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns=["wte.embedding", "wte.new_embedding"],
+                target_patterns="embed_tokens.weight",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
         "Emu3Model": [
             WeightRenaming(source_patterns=r"^text_model.model", target_patterns="text_model"),
         ],

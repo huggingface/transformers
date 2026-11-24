@@ -1,0 +1,271 @@
+# Copyright 2026 the HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import json
+import os
+import tempfile
+import unittest
+
+import numpy as np
+from PIL import Image
+
+from transformers import AutoTokenizer, Molmo3ImageProcessor, Molmo3Processor, Molmo3VideoProcessor
+from transformers.testing_utils import require_torch, require_torchvision, require_vision
+from transformers.utils import is_torch_available
+
+from ...test_processing_common import ProcessorTesterMixin
+from ..molmo2 import test_processing_molmo2
+
+
+# TODO: the public checkpoint once released. Until then the prerelease checkpoint, whose `transformers-molmo3` branch
+# holds the processor of `convert_molmo3_to_hf.py --no_weights`
+MOLMO3_CHECKPOINT = "mm-hf/molmo3-hf-prelease-v11"
+MOLMO3_REVISION = "transformers-molmo3"
+
+
+if is_torch_available():
+    import torch
+
+    from transformers.models.molmo3.convert_molmo3_to_hf import CHAT_TEMPLATE
+    from transformers.models.molmo3.processing_molmo3 import (
+        CENTER_PATCH,
+        CORRESPONDING_PATCH,
+        POINT_LOC,
+        POINT_PATCH,
+        POINT_SUBPATCH,
+        SEG_MASK,
+    )
+
+
+@require_vision
+@require_torch
+@require_torchvision
+class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
+    processor_class = Molmo3Processor
+    model_id = MOLMO3_CHECKPOINT
+
+    # As in Molmo2, `pixel_values` concatenates the crops of all images and videos are sampled at most at `max_fps`
+    _test_apply_chat_template = test_processing_molmo2.Molmo2ProcessorTest._test_apply_chat_template
+    test_apply_chat_template_video_frame_sampling = (
+        test_processing_molmo2.Molmo2ProcessorTest.test_apply_chat_template_video_frame_sampling
+    )
+
+    @classmethod
+    def _setup_tokenizer(cls):
+        return AutoTokenizer.from_pretrained(cls.model_id, revision=MOLMO3_REVISION)
+
+    @classmethod
+    def _setup_image_processor(cls):
+        return Molmo3ImageProcessor(size={"height": 56, "width": 56}, max_crops=2, overlap_margins=[1, 1])
+
+    @classmethod
+    def _setup_video_processor(cls):
+        return Molmo3VideoProcessor(size={"height": 56, "width": 56}, num_frames=4)
+
+    @classmethod
+    def _setup_from_pretrained(cls, model_id, **kwargs):
+        return super()._setup_from_pretrained(model_id, revision=MOLMO3_REVISION, **kwargs)
+
+    @staticmethod
+    def prepare_processor_dict():
+        # Molmo3 has no system role; the common tests start their chats with one, which is dropped here
+        drop_system = "{%- if messages[0]['role'] == 'system' -%}{%- set messages = messages[1:] -%}{%- endif -%}"
+        return {"chat_template": drop_system + CHAT_TEMPLATE}
+
+    @staticmethod
+    def image(height=100, width=150):
+        return Image.fromarray(np.random.randint(255, size=(height, width, 3), dtype=np.uint8))
+
+    def test_answer_message_round_trip(self):
+        """An answer's points and masks, passed back through the chat template, become `input_point_ids`."""
+        processor = self.get_processor()
+        image = self.image()
+        answer = (
+            f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}2'
+            f'{POINT_PATCH}">cats</points> <seg coords="{POINT_PATCH}{SEG_MASK}">dog</seg>'
+        )
+        generated_ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
+        grounding = {"point_ids": [(1, 0, 3), (5, 2, 7)], "mask_anchors": [4], "mask_scores": [], "no_point": None}
+
+        message = processor.answer_message(generated_ids, grounding)
+        self.assertEqual(message["content"], answer)
+        self.assertEqual(message["grounding"], {"point_ids": [[1, 0, 3], [5, 2, 7]], "mask_anchors": [4]})
+
+        messages = [
+            {"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "Find them."}]},
+            message,
+            {"role": "user", "content": "And now?"},
+        ]
+        prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+        self.assertIn(answer, prompt)
+
+        inputs = processor.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+        )
+        self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7], [4, -1, -1]]])
+        self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
+
+        # The grounding of a message is plain data, so a chat can be saved as JSON and continued
+        saved = json.loads(json.dumps(messages[1:]))
+        inputs = processor.apply_chat_template(
+            [messages[0]] + saved, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+        )
+        self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7], [4, -1, -1]]])
+
+    def test_grounding_tokens_without_ids(self):
+        """Points and masks in the text without their groundings are rejected."""
+        processor = self.get_processor()
+        text = f'{processor.image_token}<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1">a</points>'
+        with self.assertRaisesRegex(ValueError, "1 points and 0 masks, but its groundings have 0 and 0"):
+            processor(text=text, images=[self.image()])
+
+    def test_corresponding_and_center_patches(self):
+        """Corresponding and center patches take their ids from the grounding like the other points."""
+        processor = self.get_processor()
+        answer = (
+            f'<points3d coords="{CORRESPONDING_PATCH}{POINT_SUBPATCH}{POINT_LOC}1 0{CORRESPONDING_PATCH}">a</points3d>'
+            f' <tracks coords="{CENTER_PATCH}{POINT_SUBPATCH}{POINT_LOC}1 0.5{CENTER_PATCH}">b</tracks>'
+        )
+        generated_ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
+        grounding = {"point_ids": [(2, 1, 0), (6, 3, 15)], "mask_anchors": [], "mask_scores": [], "no_point": None}
+        message = processor.answer_message(generated_ids, grounding)
+
+        inputs = processor(
+            text=processor.image_token + message["content"],
+            images=[self.image()],
+            grounding=message["grounding"],
+            return_tensors="pt",
+        )
+        self.assertEqual(inputs["input_point_ids"].tolist(), [[[2, 1, 0], [6, 3, 15]]])
+        self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
+
+    def test_points_content_block(self):
+        """A `points` block is written as the model writes points, and its coordinates become `input_point_ids`."""
+        processor = self.get_processor()
+        image = self.image(height=120, width=90)
+        points = {
+            "type": "points",
+            "coordinates": [{"mm_ix": 0, "x": 80, "y": 10}, {"mm_ix": 0, "x_norm": 0.1, "y_norm": 0.9}],
+            "label": "here",
+        }
+        messages = [
+            {
+                "role": "user",
+                "content": [{"type": "image", "image": image}, {"type": "text", "text": "What is at "}, points],
+            }
+        ]
+        block = f"{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
+        prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+        self.assertIn(f'What is at <points coords="{block}1{block}2{POINT_PATCH}">here</points>', prompt)
+        del points["label"]
+        prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+        self.assertIn(f'What is at <points coords="{block}1{block}2{POINT_PATCH}"/>', prompt)
+
+        inputs = processor.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+        )
+        metadata = processor._mm_metadata(images=[image])
+        expected = sorted(
+            [
+                processor._pixels_to_ids(0, 80, 10, metadata, is_video=False),
+                processor._pixels_to_ids(0, 9, 108, metadata, is_video=False),
+            ]
+        )
+        self.assertEqual(inputs["input_point_ids"].tolist(), [[list(ids) for ids in expected]])
+        # Each point maps back to within its location
+        for ids in expected:
+            point = processor._point_to_pixels(ids, metadata)
+            self.assertTrue(any(abs(point["x"] - x) < 4 and abs(point["y"] - y) < 4 for x, y in [(80, 10), (9, 108)]))
+
+    def test_points_content_block_video(self):
+        """Points on a video, given with the video's metadata, take the ids of the frame nearest to their time."""
+        processor = self.get_processor()
+        frames = np.random.randint(255, size=(4, 60, 80, 3), dtype=np.uint8)
+        video_metadata = {"total_num_frames": 4, "fps": 1.0, "width": 80, "height": 60, "frames_indices": [0, 1, 2, 3]}
+        text = processor.video_token + f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}"/>'
+        points = {"coordinates": [{"time": 2.1, "x": 20, "y": 50}]}
+        inputs = processor(
+            text=text, videos=[frames], video_metadata=[video_metadata], grounding=[points], return_tensors="pt"
+        )
+        self.assertNotIn("video_metadata", inputs)
+
+        metadata = processor._mm_metadata(video_metadata=inputs.get("video_metadata") or video_metadata)
+        expected = processor._pixels_to_ids(2.1, 20, 50, metadata, is_video=True)
+        self.assertEqual(inputs["input_point_ids"].tolist(), [[list(expected)]])
+        point = processor._point_to_pixels(expected, metadata)
+        self.assertEqual(point["time"], 2.0)
+
+    def test_post_process_grounding(self):
+        """Points and masks of an answer decode to pixel coordinates and masks of the size of their image."""
+        processor = self.get_processor()
+        image = self.image(height=120, width=90)
+        metadata = processor._mm_metadata(images=[image])
+        point_ids = processor._pixels_to_ids(0, 30, 70, metadata, is_video=False)
+        answer = (
+            f'Here <points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}">a dot</points> and '
+            f'<seg coords="{POINT_PATCH}{SEG_MASK}{POINT_PATCH}">a blob</seg>.<|im_end|>'
+        )
+        generated_ids = processor.tokenizer.encode(answer, add_special_tokens=False)
+        num_tokens, pooling = metadata[0]["token_pooling"].shape
+        grounding = {
+            "point_ids": [point_ids],
+            "mask_anchors": [point_ids[0]],
+            "mask_scores": [torch.ones(num_tokens, pooling, 16)],
+            "no_point": 0.0,
+        }
+        points, segmentation = processor.post_process_grounding(generated_ids, grounding, images=[image])
+
+        self.assertEqual((points["type"], points["label"]), ("points", "a dot"))
+        self.assertEqual(points["image_index"].tolist(), [0])
+        torch.testing.assert_close(points["points"], torch.tensor([[30.0, 70.0]]), atol=4, rtol=0)
+
+        self.assertEqual((segmentation["type"], segmentation["label"]), ("segmentation", "a blob"))
+        self.assertEqual(segmentation["image_index"].tolist(), [0])
+        (mask,) = segmentation["masks"]
+        self.assertEqual((mask.shape, mask.dtype), ((120, 90), torch.bool))
+        self.assertTrue(mask.all())
+
+    def test_image_patch_position_ids_per_sample(self):
+        """The time position of the image patches continues across the images of a sample, not of the batch."""
+        processor = self.get_processor()
+        image = self.image()
+        single = processor(text=processor.image_token, images=[image], return_tensors="pt")
+        inputs = processor(
+            text=[processor.image_token * 2, processor.image_token],
+            images=[image, image, image],
+            padding=True,
+            return_tensors="pt",
+        )
+        positions = single["image_patch_position_ids"]
+        num_crops = positions.shape[0]
+        shifted = positions.clone()
+        shifted[..., 0] += 2
+        torch.testing.assert_close(inputs["image_patch_position_ids"][:num_crops], positions)
+        torch.testing.assert_close(inputs["image_patch_position_ids"][num_crops : 2 * num_crops], shifted)
+        torch.testing.assert_close(inputs["image_patch_position_ids"][2 * num_crops :], positions)
+
+    def test_post_process_grounding_image_inputs(self):
+        """`post_process_grounding` maps points with the layout the prompt was processed with, from any image input."""
+        processor = self.get_processor()
+        image = self.image(height=120, width=90)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "image.png")
+            image.save(path)
+            from_path = processor._mm_metadata(images=[path], max_crops=1)
+
+        from_image = processor._mm_metadata(images=[image], max_crops=1)
+        layout = processor.image_processor.get_image_layout(120, 90, {"max_crops": 1})
+        for metadata in (from_path, from_image):
+            self.assertEqual(metadata[0]["size"], (90, 120))
+            np.testing.assert_array_equal(metadata[0]["mapping"], layout["mapping"].numpy())
