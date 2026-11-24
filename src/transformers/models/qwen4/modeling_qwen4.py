@@ -881,7 +881,7 @@ class Qwen4TextDecoderLayer(GradientCheckpointingLayer):
             self.linear_attn = Qwen4TextGatedDeltaNet(config, layer_idx)
         else:
             self.self_attn = Qwen4TextAttention(config, layer_idx)
-        self.mlp = Qwen4TextMLP(config, config.intermediate_size)
+        self.mlp = Qwen4TextMLP(config)
         self.attn_hyper_connection = Qwen4TextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4TextGatedResidual(config)
 
@@ -1064,8 +1064,7 @@ class Qwen4TextModel(Qwen4PreTrainedModel):
         position_ids, causal_mask_mapping = self._prepare_position_ids_and_masks(
             inputs_embeds, position_ids, attention_mask, cache
         )
-        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
-        hidden_states = self._decode(inputs_embeds, position_embeddings, causal_mask_mapping, cache, **kwargs)
+        hidden_states = self._decode(inputs_embeds, position_ids, causal_mask_mapping, cache, **kwargs)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     def _prepare_position_ids_and_masks(self, inputs_embeds, position_ids, attention_mask, cache):
@@ -1112,8 +1111,9 @@ class Qwen4TextModel(Qwen4PreTrainedModel):
 
         return position_ids, causal_mask_mapping
 
-    def _decode(self, inputs_embeds, position_embeddings, causal_mask_mapping, cache, **kwargs):
+    def _decode(self, inputs_embeds, position_ids, causal_mask_mapping, cache, **kwargs):
         conv_mask = causal_mask_mapping.get("linear_attention")
+        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         hidden_states = inputs_embeds.repeat(1, 1, self.config.hc_count)
 
         for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):

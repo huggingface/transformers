@@ -1280,9 +1280,12 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         else:
             self.self_attn = Qwen4ExpTextAttention(config, layer_idx)
         self.mlp = Qwen4ExpTextSparseMoeBlock(config)
-        # CODEPATH: @ArthurZucker fix flagging for no reason here
-        ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
-        self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
+        self.ple = (
+            # CODEPATH: Checkpoints with PLE use a separate n-gram embedding for each listed decoder layer.
+            Qwen4ExpTextPLELayer(config, layer_idx, config.ple_layer_ids.index(layer_idx + 1))
+            if layer_idx + 1 in config.ple_layer_ids
+            else None
+        )
         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
 
@@ -1449,9 +1452,8 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
             ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_token_id)
 
-        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         hidden_states = self._decode(
-            inputs_embeds, position_embeddings, causal_mask_mapping, cache, ple_input_ids=ple_input_ids, **kwargs
+            inputs_embeds, position_ids, causal_mask_mapping, cache, ple_input_ids=ple_input_ids, **kwargs
         )
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
@@ -1520,8 +1522,9 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
 
         return position_ids, causal_mask_mapping
 
-    def _decode(self, inputs_embeds, position_embeddings, causal_mask_mapping, cache, **kwargs):
+    def _decode(self, inputs_embeds, position_ids, causal_mask_mapping, cache, **kwargs):
         conv_mask = causal_mask_mapping.get("linear_attention")
+        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         hidden_states = inputs_embeds.repeat(1, 1, self.config.hc_count)
 
         for layer_idx, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):

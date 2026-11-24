@@ -18,7 +18,6 @@ from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
-from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
@@ -161,15 +160,9 @@ class Qwen4TextRMSNorm(Qwen4ExpTextRMSNorm):
 
 class Qwen4TextDecoderLayer(Qwen4ExpTextDecoderLayer):
     def __init__(self, config: Qwen4TextConfig, layer_idx: int):
-        GradientCheckpointingLayer.__init__(self)
-        self.layer_type = config.layer_types[layer_idx]
-        if self.layer_type == "linear_attention":
-            self.linear_attn = Qwen4TextGatedDeltaNet(config, layer_idx)
-        else:
-            self.self_attn = Qwen4TextAttention(config, layer_idx)
-        self.mlp = Qwen4TextMLP(config, config.intermediate_size)
-        self.attn_hyper_connection = Qwen4TextGatedResidual(config)
-        self.mlp_hyper_connection = Qwen4TextGatedResidual(config)
+        super().__init__(config, layer_idx)
+        del self.ple
+        self.mlp = Qwen4TextMLP(config)
 
     def forward(
         self,
@@ -230,8 +223,7 @@ class Qwen4TextModel(Qwen4ExpTextModel):
         position_ids, causal_mask_mapping = self._prepare_position_ids_and_masks(
             inputs_embeds, position_ids, attention_mask, cache
         )
-        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
-        hidden_states = self._decode(inputs_embeds, position_embeddings, causal_mask_mapping, cache, **kwargs)
+        hidden_states = self._decode(inputs_embeds, position_ids, causal_mask_mapping, cache, **kwargs)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
 
