@@ -404,6 +404,41 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                 cache = out.cache
         self.assertEqual(len(state.point_ids[0]), int(state.patch_resolved[0]))
 
+    def test_prompt_points_and_masks(self):
+        """The points and masks of the prompt take their ids from `input_point_ids` and `input_mask_anchors`, in
+        order, and a prompt without them is rejected."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Molmo3ForConditionalGeneration(config).to(torch_device).eval()
+        num_image_tokens = self.model_tester.num_image_tokens
+        inputs = {
+            "input_ids": inputs_dict["input_ids"][:1],
+            "attention_mask": inputs_dict["attention_mask"][:1],
+            "pixel_values": inputs_dict["pixel_values"][:1],
+            "image_token_pooling": inputs_dict["image_token_pooling"][:num_image_tokens],
+            "image_grids": inputs_dict["image_grids"][:1],
+            "image_num_crops": inputs_dict["image_num_crops"][:1],
+            "image_patch_position_ids": inputs_dict["image_patch_position_ids"][:1],
+        }
+        # A mask, then a point, then the end of the points
+        grounding = [config.point_patch_id, config.seg_mask_id]
+        grounding += [config.point_patch_id, config.point_subpatch_id, config.point_loc_id, config.point_patch_id]
+        grounding = torch.tensor([grounding], device=torch_device)
+        inputs["input_ids"] = torch.cat([inputs["input_ids"], grounding], -1)
+        inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(grounding)], -1)
+        point_ids = torch.tensor([[[1, 0, 2]]], device=torch_device)
+        with torch.no_grad():
+            logits = model(
+                **inputs, input_point_ids=point_ids, input_mask_anchors=torch.tensor([[3]], device=torch_device)
+            ).logits
+            other = model(
+                **inputs, input_point_ids=point_ids, input_mask_anchors=torch.tensor([[4]], device=torch_device)
+            ).logits
+            # The anchor of the mask is added to the mask token, after the image token it follows
+            torch.testing.assert_close(logits[0, :-5], other[0, :-5])
+            self.assertFalse(torch.allclose(logits[0, -5], other[0, -5]))
+            with self.assertRaisesRegex(ValueError, "1 points and 1 masks"):
+                model(**inputs, input_point_ids=point_ids)
+
 
 # TODO: use url_to_local_path
 IMAGE_URL = "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3/skimage/data/{}"

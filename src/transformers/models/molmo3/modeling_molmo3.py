@@ -1211,46 +1211,52 @@ class Molmo3GroundingHead(nn.Module):
         inputs_embeds: torch.Tensor,
         input_ids: torch.Tensor,
         input_point_ids: torch.Tensor | None,
+        input_mask_anchors: torch.Tensor | None,
         token_pooling: torch.Tensor,
         image_features: torch.Tensor,
         pooled_patch_features: torch.Tensor,
     ) -> torch.Tensor:
-        """Prefill version of `add_grounding_feedback`, for the grounding tokens of the prompt.
+        """Prefill version of `add_grounding_feedback`, for the points and masks of the prompt.
 
-        `input_point_ids` has one `(image token, ViT patch, location)` row per patch token followed by a ViT patch
-        token, or `(image token, -1, -1)` for one followed by a mask token, in prompt order.
+        A point is an image token followed by a ViT patch and a location, and takes the next row of `input_point_ids`
+        (`(image token, ViT patch, location)`); a mask is an image token followed by a mask token, and takes the next
+        image token of `input_mask_anchors`. Both are padded with -1.
         """
         config = self.config
         patch_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
         is_patch = torch.isin(input_ids, torch.tensor(patch_token_ids, device=input_ids.device))
         next_ids = F.pad(input_ids[:, 1:], [0, 1], value=-1)
-        # Not the end-of-points marker
-        real_patch = is_patch & ((next_ids == config.point_subpatch_id) | (next_ids == config.seg_mask_id))
+        # An image token followed by neither ends a list of points
+        point_patches = is_patch & (next_ids == config.point_subpatch_id)
+        mask_patches = is_patch & (next_ids == config.seg_mask_id)
         token_counts = (token_pooling >= 0).any(-1).sum(-1)
         offsets = F.pad(token_counts.cumsum(0)[:-1], [1, 0])
         inputs_embeds = inputs_embeds.clone()
         for b in range(input_ids.shape[0]):
-            ids = input_point_ids[b] if input_point_ids is not None else input_ids.new_zeros(0, 3)
-            ids = ids[ids[:, 0] >= 0]
-            patch_positions = real_patch[b].nonzero()[:, 0]
+            points = input_point_ids[b] if input_point_ids is not None else input_ids.new_zeros(0, 3)
+            points = points[points[:, 0] >= 0]
+            anchors = input_mask_anchors[b] if input_mask_anchors is not None else input_ids.new_zeros(0)
+            anchors = anchors[anchors >= 0]
+            point_positions = point_patches[b].nonzero()[:, 0]
+            mask_positions = mask_patches[b].nonzero()[:, 0]
             subpatch_positions = (input_ids[b] == config.point_subpatch_id).nonzero()[:, 0]
             location_positions = (input_ids[b] == config.point_loc_id).nonzero()[:, 0]
-            is_point = ids[:, 1] >= 0
             if not (
-                len(ids) == len(patch_positions)
-                and int(is_point.sum()) == len(subpatch_positions) == len(location_positions)
+                len(points) == len(point_positions) == len(subpatch_positions) == len(location_positions)
+                and len(anchors) == len(mask_positions)
             ):
                 raise ValueError(
-                    f"The prompt has {len(patch_positions)} points and masks but {len(ids)} input point ids; pass "
-                    "each earlier answer with its `grounding` (see `Molmo3Processor.answer_message`) and points as "
-                    "`points` content blocks, so the processor builds `input_point_ids`."
+                    f"The prompt has {len(point_positions)} points and {len(mask_positions)} masks, but "
+                    f"`input_point_ids` has {len(points)} and `input_mask_anchors` {len(anchors)}. Pass each earlier "
+                    "answer with its `grounding` (see `Molmo3Processor.answer_message`) and points as `points` "
+                    "content blocks, or the `point_ids` and `mask_anchors` of its grounding to the model."
                 )
-            if not len(ids):
+            if len(anchors):
+                inputs_embeds[b, mask_positions + 1] += image_features[offsets[b] + anchors].to(inputs_embeds.dtype)
+            if not len(points):
                 continue
-            inputs_embeds[b, patch_positions + 1] += image_features[offsets[b] + ids[:, 0]].to(inputs_embeds.dtype)
-            if not len(subpatch_positions):
-                continue
-            patch, subpatch, location = ids[is_point].unbind(-1)
+            patch, subpatch, location = points.unbind(-1)
+            inputs_embeds[b, point_positions + 1] += image_features[offsets[b] + patch].to(inputs_embeds.dtype)
             features = self.subpatch_hidden(pooled_patch_features[b, patch, subpatch])
             inputs_embeds[b, subpatch_positions + 1] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
             inputs_embeds[b, location_positions + 1] += self.location_embedding(location).to(inputs_embeds.dtype)
@@ -1424,6 +1430,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
         video_grids: torch.Tensor | None = None,
         video_patch_position_ids: torch.Tensor | None = None,
         input_point_ids: torch.Tensor | None = None,
+        input_mask_anchors: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         cache: Cache | None = None,
@@ -1439,8 +1446,11 @@ class Molmo3Model(Molmo3PreTrainedModel):
         video_patch_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the videos.
         input_point_ids (`torch.Tensor` of shape `(batch_size, num_points, 3)`, *optional*):
-            For the grounding tokens of the prompt: one `(image token, ViT patch, location)` row per point, or
-            `(image token, -1, -1)` per segmentation mask, in prompt order, padded with -1.
+            The `(image token, ViT patch, location)` of each point of the prompt, in order, padded with -1: the
+            `point_ids` of the groundings of earlier answers, or of points given in the prompt.
+        input_mask_anchors (`torch.Tensor` of shape `(batch_size, num_masks)`, *optional*):
+            The image token of each segmentation mask of the prompt, in order, padded with -1: the `mask_anchors` of
+            the groundings of earlier answers.
         grounding_state (`Molmo3GroundingState`, *optional*):
             The pointing and segmentation state of a generation, created by [`~Molmo3ForConditionalGeneration.generate`].
         """
@@ -1500,7 +1510,13 @@ class Molmo3Model(Molmo3PreTrainedModel):
             ):
                 # Override special grounding tokens with image and patch features
                 inputs_embeds = self.grounding_head.add_input_point_feedback(
-                    inputs_embeds, input_ids, input_point_ids, token_pooling, image_features, pooled_patch_features
+                    inputs_embeds,
+                    input_ids,
+                    input_point_ids,
+                    input_mask_anchors,
+                    token_pooling,
+                    image_features,
+                    pooled_patch_features,
                 )
         elif grounding_state is not None and grounding_state.cache is not None:
             inputs_embeds = self.grounding_head.add_grounding_feedback(inputs_embeds, grounding_state)
@@ -1672,6 +1688,7 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
         video_grids: torch.Tensor | None = None,
         video_patch_position_ids: torch.Tensor | None = None,
         input_point_ids: torch.Tensor | None = None,
+        input_mask_anchors: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         cache: Cache | None = None,
@@ -1689,8 +1706,11 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
         video_patch_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the videos.
         input_point_ids (`torch.Tensor` of shape `(batch_size, num_points, 3)`, *optional*):
-            For the grounding tokens of the prompt: one `(image token, ViT patch, location)` row per point, or
-            `(image token, -1, -1)` per segmentation mask, in prompt order, padded with -1.
+            The `(image token, ViT patch, location)` of each point of the prompt, in order, padded with -1: the
+            `point_ids` of the groundings of earlier answers, or of points given in the prompt.
+        input_mask_anchors (`torch.Tensor` of shape `(batch_size, num_masks)`, *optional*):
+            The image token of each segmentation mask of the prompt, in order, padded with -1: the `mask_anchors` of
+            the groundings of earlier answers.
         grounding_state (`Molmo3GroundingState`, *optional*):
             The pointing and segmentation state of a generation, created by [`~Molmo3ForConditionalGeneration.generate`].
             When given, the logits of the last position are constrained to what the grounding head allows next.
@@ -1726,6 +1746,7 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
             video_grids=video_grids,
             video_patch_position_ids=video_patch_position_ids,
             input_point_ids=input_point_ids,
+            input_mask_anchors=input_mask_anchors,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
@@ -1773,7 +1794,12 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
         )
         if not is_first_iteration and use_cache:
             # Only read at prefill
-            for key in ("image_patch_position_ids", "video_patch_position_ids", "input_point_ids"):
+            for key in (
+                "image_patch_position_ids",
+                "video_patch_position_ids",
+                "input_point_ids",
+                "input_mask_anchors",
+            ):
                 model_inputs.pop(key, None)
         return model_inputs
 

@@ -106,6 +106,10 @@ The `grounding` of a message is plain lists of ids, so a chat can be saved as JS
 images and processor settings. A prompt formatted with `tokenize=False` loses it: pass the `grounding` of each answer
 to the processor instead (`processor(text=prompt, images=..., grounding=[...])`).
 
+The processor gives the model the ids of the points and masks of the prompt, in order, as `input_point_ids` and
+`input_mask_anchors`; they are the `point_ids` and `mask_anchors` of the groundings `generate` returns, so they can
+also be passed to the model directly.
+
 ### Points in the prompt
 
 Give points in a `points` content block, in pixels of the image (`x`, `y`) or as fractions of its size (`x_norm`,

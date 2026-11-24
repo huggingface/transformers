@@ -82,12 +82,6 @@ TAG_RES = [
 ID_LAST_RE = re.compile(re.escape(POINT_LOC) + r" ?([0-9]+)")
 DISTANCE_RE = re.compile(r"^\s*(?:1\s+(\d+(?:\.\d+)?)|0(?![\d.]))")
 NORMAL_RE = re.compile(r"^\s*(?:(0)(?!\S)|([12])\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?))")
-# A point (an image token followed by a ViT patch) or a mask (an image token followed by a mask) of the text, each of
-# which takes a row of `input_point_ids`. An image token followed by neither ends a list of points.
-GROUNDING_BLOCK_RE = re.compile(
-    f"(?:{re.escape(POINT_PATCH)}|{re.escape(CENTER_PATCH)}|{re.escape(CORRESPONDING_PATCH)})"
-    f"({re.escape(POINT_SUBPATCH)}|{re.escape(SEG_MASK)})"
-)
 
 
 def _grounding_field(grounding, name: str, default=None):
@@ -120,7 +114,7 @@ class Molmo3Processor(ProcessorMixin):
     @property
     def model_input_names(self):
         # TODO: cleanup
-        return ProcessorMixin.model_input_names.fget(self) + ["input_point_ids"]
+        return ProcessorMixin.model_input_names.fget(self) + ["input_point_ids", "input_mask_anchors"]
 
     def __init__(
         self, image_processor=None, video_processor=None, tokenizer=None, chat_template=None, **kwargs
@@ -161,7 +155,8 @@ class Molmo3Processor(ProcessorMixin):
             [`~Molmo3Processor.answer_message`] stores it in the message (`{"point_ids", "mask_anchors"}`), or the
             content of a `points` block (`{"coordinates": [{"mm_ix", "x", "y"}, ...]}`, in pixels of the original
             image; `x_norm` and `y_norm` for fractions of its size, and `time` instead of `mm_ix` for a video).
-            [`~ProcessorMixin.apply_chat_template`] collects them from the chat. They become `input_point_ids`.
+            [`~ProcessorMixin.apply_chat_template`] collects them from the chat. They become `input_point_ids` and
+            `input_mask_anchors`, in order.
         """
         texts = None if text is None else [text] if isinstance(text, str) else list(text)
         if texts is not None:
@@ -210,24 +205,28 @@ class Molmo3Processor(ProcessorMixin):
                     outputs.pop("video_metadata", None)
             # The layout of each sample's own images or video, not of the `video_metadata` of all of them
             layout_kwargs = {k: v for k, v in kwargs.items() if k != "video_metadata"}
-            point_rows = [
-                self._input_point_rows(sample, entries, sample_images[b], sample_videos[b], **layout_kwargs)
-                for b, (sample, entries) in enumerate(zip(texts, groundings))
+            ids = [
+                self._grounding_ids(entries, sample_images[b], sample_videos[b], **layout_kwargs)
+                for b, entries in enumerate(groundings)
             ]
-            if any(point_rows):
+            if any(points or anchors for points, anchors in ids):
                 input_ids = torch.as_tensor(outputs["input_ids"])
                 image_tokens = (input_ids == self.tokenizer.convert_tokens_to_ids("<im_patch>")) | (
                     input_ids == self.tokenizer.convert_tokens_to_ids("<im_low>")
                 )
-                for rows, num_tokens in zip(point_rows, image_tokens.sum(-1).tolist()):
-                    if rows and max(row[0] for row in rows) >= num_tokens:
+                for (points, anchors), num_tokens in zip(ids, image_tokens.sum(-1).tolist()):
+                    if any(token >= num_tokens for token in [p[0] for p in points] + anchors):
                         raise ValueError("A grounding refers to an image token the text does not have.")
-            # Padded with -1, and empty when no text has grounding tokens
-            input_point_ids = torch.full((len(point_rows), max((len(rows) for rows in point_rows), default=0), 3), -1)
-            for b, rows in enumerate(point_rows):
-                if rows:
-                    input_point_ids[b, : len(rows)] = torch.tensor(rows)
+            # Padded with -1, and empty when no text has points or masks
+            input_point_ids = torch.full((len(ids), max((len(p) for p, _ in ids), default=0), 3), -1)
+            input_mask_anchors = torch.full((len(ids), max((len(a) for _, a in ids), default=0)), -1)
+            for b, (points, anchors) in enumerate(ids):
+                if points:
+                    input_point_ids[b, : len(points)] = torch.tensor(points)
+                if anchors:
+                    input_mask_anchors[b, : len(anchors)] = torch.tensor(anchors)
             outputs["input_point_ids"] = input_point_ids
+            outputs["input_mask_anchors"] = input_mask_anchors
 
         return BatchFeature(data=dict(outputs), tensor_type=return_tensors)
 
@@ -309,7 +308,7 @@ class Molmo3Processor(ProcessorMixin):
 
     def _multimodal_inputs_from_conversations(self, conversations, *args, **kwargs):
         """Also collects, for each chat, the `grounding` of its assistant messages and its `points` content blocks, in
-        order, which `__call__` turns into `input_point_ids`."""
+        order, which `__call__` turns into `input_point_ids` and `input_mask_anchors`."""
         batch_images, batch_videos, batch_audios, additional_inputs = super()._multimodal_inputs_from_conversations(
             conversations, *args, **kwargs
         )
@@ -336,9 +335,8 @@ class Molmo3Processor(ProcessorMixin):
             return [entries]
         return list(entries)
 
-    def _input_point_rows(self, text: str, entries: list, images: list, video_metadata, **kwargs) -> list:
-        """The `input_point_ids` rows of one text: the ids of its groundings, matched to its points and masks in
-        order."""
+    def _grounding_ids(self, entries: list, images: list, video_metadata, **kwargs) -> tuple[list, list]:
+        """The point ids and mask anchors of the groundings of one text, in order."""
         point_ids, mask_anchors, metadata = [], [], None
         for entry in entries:
             if _has_coordinates(entry):
@@ -348,16 +346,7 @@ class Molmo3Processor(ProcessorMixin):
             else:
                 point_ids.extend(tuple(int(v) for v in p[:3]) for p in _grounding_field(entry, "point_ids", []))
                 mask_anchors.extend(int(a) for a in _grounding_field(entry, "mask_anchors", []))
-        blocks = GROUNDING_BLOCK_RE.findall(text)
-        num_points = blocks.count(POINT_SUBPATCH)
-        if num_points != len(point_ids) or len(blocks) - num_points != len(mask_anchors):
-            raise ValueError(
-                f"The text has {num_points} points and {len(blocks) - num_points} masks, but its groundings have "
-                f"{len(point_ids)} and {len(mask_anchors)}. Pass each earlier answer with its `grounding`, as "
-                "`answer_message` builds it, and give points as `points` content blocks."
-            )
-        point_ids, mask_anchors = iter(point_ids), iter(mask_anchors)
-        return [next(point_ids) if block == POINT_SUBPATCH else (next(mask_anchors), -1, -1) for block in blocks]
+        return point_ids, mask_anchors
 
     def _coordinates_to_ids(self, coordinates: list[dict], metadata: list[dict]) -> list[tuple[int, int, int]]:
         """The ids of the points of a `points` content block, in the order the model reads them."""
@@ -381,6 +370,7 @@ class Molmo3Processor(ProcessorMixin):
         # The points of a tag are listed in the order of their image tokens
         return sorted(point_ids)
 
+    # TODO: cleanup, method is not standard
     def _mm_metadata(self, images=None, video_metadata=None, **kwargs) -> list[dict]:
         """The layout of each image (or of the video) of a chat, to map grounding ids to pixels and back. `kwargs` are
         the processor kwargs the chat was processed with, which decide the image layout."""
@@ -431,6 +421,7 @@ class Molmo3Processor(ProcessorMixin):
         self,
         generated_ids,
         grounding,
+        # TODO: we shouldn't have to pass images or load them again here. sizes should be enough
         images: ImageInput | None = None,
         video_metadata: VideoMetadata | dict | None = None,
         mask_threshold: float = 0.5,
@@ -507,11 +498,11 @@ class Molmo3Processor(ProcessorMixin):
         """
         text = self._answer_text(generated_ids)
         message = {"role": "assistant", "content": text}
-        blocks = GROUNDING_BLOCK_RE.findall(text)
-        if grounding is not None and blocks:
-            num_points = blocks.count(POINT_SUBPATCH)
+        # Each point of the text ends with a location token and each mask is a mask token
+        num_points, num_masks = text.count(POINT_LOC), text.count(SEG_MASK)
+        if grounding is not None and (num_points or num_masks):
             point_ids = _grounding_field(grounding, "point_ids", [])[:num_points]
-            mask_anchors = _grounding_field(grounding, "mask_anchors", [])[: len(blocks) - num_points]
+            mask_anchors = _grounding_field(grounding, "mask_anchors", [])[:num_masks]
             message["grounding"] = {
                 "point_ids": [[int(v) for v in p[:3]] for p in point_ids],
                 "mask_anchors": [int(a) for a in mask_anchors],

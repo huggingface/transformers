@@ -113,7 +113,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7], [4, -1, -1]]])
+        self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
+        self.assertEqual(inputs["input_mask_anchors"].tolist(), [[4]])
         self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
 
         # The grounding of a message is plain data, so a chat can be saved as JSON and continued
@@ -121,14 +122,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor.apply_chat_template(
             [messages[0]] + saved, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7], [4, -1, -1]]])
-
-    def test_grounding_tokens_without_ids(self):
-        """Points and masks in the text without their groundings are rejected."""
-        processor = self.get_processor()
-        text = f'{processor.image_token}<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1">a</points>'
-        with self.assertRaisesRegex(ValueError, "1 points and 0 masks, but its groundings have 0 and 0"):
-            processor(text=text, images=[self.image()])
+        self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
+        self.assertEqual(inputs["input_mask_anchors"].tolist(), [[4]])
 
     def test_corresponding_and_center_patches(self):
         """Corresponding and center patches take their ids from the grounding like the other points."""
@@ -148,6 +143,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_tensors="pt",
         )
         self.assertEqual(inputs["input_point_ids"].tolist(), [[[2, 1, 0], [6, 3, 15]]])
+        self.assertEqual(inputs["input_mask_anchors"].shape, (1, 0))
         self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
 
     def test_points_content_block(self):
