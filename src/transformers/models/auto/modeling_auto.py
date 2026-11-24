@@ -515,7 +515,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("qwen3_moe", "Qwen3MoeModel"),
         ("qwen3_next", "Qwen3NextModel"),
         ("qwen3_omni_moe_thinker", "Qwen3OmniMoeThinkerModel"),
-        ("qwen3_tts", "Qwen3TTSForConditionalGeneration"),
+        ("qwen3_tts", "Qwen3TTSModel"),
         ("qwen3_tts_tokenizer_12hz", "Qwen3TTSTokenizerModel"),
         ("qwen3_tts_tokenizer_decoder", "Qwen3TTSTokenizerDecoderModel"),
         ("qwen3_tts_tokenizer_encoder", "Qwen3TTSTokenizerEncoderModel"),

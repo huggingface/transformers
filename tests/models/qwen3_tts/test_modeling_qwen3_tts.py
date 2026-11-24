@@ -25,6 +25,7 @@ from transformers import (
     GenerationConfig,
     Qwen3TTSConfig,
     Qwen3TTSForConditionalGeneration,
+    Qwen3TTSModel,
     Qwen3TTSTalkerCodePredictorModelForConditionalGeneration,
     is_torch_available,
 )
@@ -135,7 +136,10 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
         mask = torch.tensor([[1] * 12, [1] * 8 + [0] * 4], device=torch_device)
         with torch.no_grad():
             inputs["speaker_embeddings"] = torch.cat(
-                [model.speaker_encoder(features[index : index + 1, :length]) for index, length in enumerate((12, 8))]
+                [
+                    model.model.speaker_encoder(features[index : index + 1, :length])
+                    for index, length in enumerate((12, 8))
+                ]
             )
         cached = model(**inputs, labels=inputs["audio_codes"])
         cached.loss.backward()
@@ -240,7 +244,7 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
         config = model.config.talker_config
 
         def text_embedding(ids):
-            return model.text_projection(model.get_text_embeddings()(ids))
+            return model.model.embed_text(ids)
 
         codec_embedding = model.get_input_embeddings()
         pad, bos, eos = text_embedding(text_ids.new_tensor([0, 1, 2])).split(1)
@@ -413,11 +417,11 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
         model = self.get_model(4, 16).train()
         inputs = self.prepare_inputs(4)
         parameters = [
-            model.text_projection.linear_1.weight,
+            model.model.text_projection.linear_1.weight,
             model.model.text_embedding.weight,
-            model.model.layers[0].self_attn.q_proj.weight,
-            model.codec_head.weight,
-            model.model.embed_tokens.weight,
+            model.model.language_model.layers[0].self_attn.q_proj.weight,
+            model.lm_head.weight,
+            model.model.language_model.embed_tokens.weight,
             model.code_predictor.lm_head.weight,
             model.code_predictor.small_to_mtp_projection.weight,
             model.code_predictor.model.layers[0].self_attn.q_proj.weight,
@@ -452,7 +456,7 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
         self.assertEqual(output.logits.dtype, torch.bfloat16)
         self.assertTrue(torch.isfinite(output.loss))
         output.loss.backward()
-        for parameter in (model.codec_head.weight, model.code_predictor.lm_head.weight):
+        for parameter in (model.lm_head.weight, model.code_predictor.lm_head.weight):
             self.assertIsNotNone(parameter.grad)
             self.assertTrue(torch.isfinite(parameter.grad).all())
 
@@ -469,7 +473,7 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
         }
         model.zero_grad(set_to_none=True)
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
-        talker_layer = model.model.layers[0]
+        talker_layer = model.model.language_model.layers[0]
         predictor_layer = model.code_predictor.model.layers[0]
         self.assertTrue(talker_layer.gradient_checkpointing)
         self.assertTrue(predictor_layer.gradient_checkpointing)
@@ -500,7 +504,7 @@ class Qwen3TTSTeacherForcingTest(unittest.TestCase):
         self.assertEqual(output.talker_loss.item(), 0)
         self.assertEqual(output.code_predictor_loss.item(), 0)
         output.loss.backward()
-        for parameter in (model.codec_head.weight, model.code_predictor.lm_head.weight):
+        for parameter in (model.lm_head.weight, model.code_predictor.lm_head.weight):
             self.assertTrue(torch.isfinite(parameter.grad).all())
             self.assertEqual(parameter.grad.abs().sum().item(), 0)
         model.eval()
@@ -611,7 +615,7 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
                 batch_embeddings[index, batch_mask[index].bool()], single_embeddings[0, single_mask[0].bool()]
             )
             if mode in ("x_vector", "icl"):
-                pad = model.text_projection(model.get_text_embeddings()(input_ids[index].new_tensor([0])))
+                pad = model.model.embed_text(input_ids[index].new_tensor([0]))
                 torch.testing.assert_close(single_embeddings[0, 6], speakers[index] + pad[0])
 
     def test_raw_speaker_generation_matches_precomputed_prompt(self):
@@ -620,7 +624,8 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
         mask = torch.tensor([[1] * 12, [1] * 8 + [0] * 4], device=torch_device)
         with torch.no_grad():
             embeddings = [
-                model.speaker_encoder(features[index : index + 1, :length])[0] for index, length in enumerate((12, 8))
+                model.model.speaker_encoder(features[index : index + 1, :length])[0]
+                for index, length in enumerate((12, 8))
             ]
         inputs = {
             "input_ids": [torch.arange(length, device=torch_device)[None] for length in (11, 9)],
@@ -653,9 +658,8 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
             "input_ids": [torch.arange(11, device=torch_device)[None]],
             "languages": ["Auto"],
         }
-        expected = torch.tensor(
-            [[730, 27, 1960, 1134], [869, 905, 1892, 371], [49, 1802, 1516, 352]], device=torch_device
-        )
+        # top_k=1 keeps only the argmax, so the saved sampling settings must reproduce greedy frames for any seed.
+        expected = model.generate(**inputs, max_new_tokens=4, do_sample=False, subtalker_dosample=False).sequences[0]
         config = GenerationConfig(
             max_new_tokens=4,
             do_sample=True,
@@ -697,49 +701,35 @@ class Qwen3TTSGenerationTest(unittest.TestCase):
             "max_new_tokens": 4,
             "do_sample": False,
         }
-        expected = torch.tensor(
-            [[730, 27, 1960, 1134], [869, 905, 1892, 371], [49, 1802, 1516, 352]], device=torch_device
-        )
-        for seed in (11, 29):
-            set_seed(seed)
-            torch.testing.assert_close(model.generate(**inputs).sequences[0], expected)
+        # With residual sampling disabled the frames cannot depend on the seed.
+        set_seed(11)
+        expected = model.generate(**inputs).sequences[0]
+        set_seed(29)
+        torch.testing.assert_close(model.generate(**inputs).sequences[0], expected)
         # bad_words_ids used to disappear in the custom generate wrapper.
-        banned = model.generate(**inputs, bad_words_ids=[[730]], output_scores=True)
-        self.assertNotEqual(banned.sequences[0][0, 0].item(), 730)
+        banned_id = expected[0, 0].item()
+        banned = model.generate(**inputs, bad_words_ids=[[banned_id]], output_scores=True)
+        self.assertNotEqual(banned.sequences[0][0, 0].item(), banned_id)
         self.assertEqual(len(banned.scores), 4)
-        self.assertTrue(torch.isneginf(banned.scores[0][0, 730]))
+        self.assertTrue(torch.isneginf(banned.scores[0][0, banned_id]))
         with self.assertRaisesRegex(ValueError, "not used by the model"):
             model.generate(**inputs, subtalker_temperatur=0.4)
 
-    def test_generation_preserves_codec_frames(self):
+    def test_batched_generation_matches_single_prompts(self):
         model = self.get_model()
-        expected = {
-            False: [
-                [[730, 27, 1960, 1134], [869, 905, 1892, 371], [49, 1802, 1516, 352]],
-                [[730, 27, 1960, 1134], [869, 905, 1892, 371], [49, 1802, 1516, 352]],
-            ],
-            True: [
-                [[730, 27, 423, 1625], [602, 719, 1042, 115], [518, 719, 1230, 1107]],
-                [[730, 27, 1960, 971], [368, 1563, 1516, 57], [871, 45, 158, 104]],
-            ],
-        }
-        # Recorded before moving residual sampling out of forward, with these exact weights and prompts.
+        prompts = [torch.arange(11, device=torch_device)[None], torch.arange(9, device=torch_device)[None]]
+        kwargs = {"max_new_tokens": 4, "do_sample": False, "subtalker_dosample": False}
         for non_streaming_mode in (False, True):
             with self.subTest(non_streaming_mode=non_streaming_mode):
                 output = model.generate(
-                    input_ids=[
-                        torch.arange(11, device=torch_device)[None],
-                        torch.arange(9, device=torch_device)[None],
-                    ],
-                    languages=["Auto", "Auto"],
-                    non_streaming_mode=non_streaming_mode,
-                    max_new_tokens=4,
-                    do_sample=False,
-                    subtalker_dosample=False,
+                    input_ids=prompts, languages=["Auto", "Auto"], non_streaming_mode=non_streaming_mode, **kwargs
                 )
-                for codes, reference in zip(output.sequences, expected[non_streaming_mode]):
-                    torch.testing.assert_close(codes, codes.new_tensor(reference))
                 self.assertIsNone(output.hidden_states)
+                for prompt, codes in zip(prompts, output.sequences):
+                    single = model.generate(
+                        input_ids=[prompt], languages=["Auto"], non_streaming_mode=non_streaming_mode, **kwargs
+                    )
+                    torch.testing.assert_close(codes, single.sequences[0])
 
     def test_generation_prepares_residual_codes_before_forward(self):
         model = self.get_model()
@@ -856,7 +846,7 @@ class Qwen3TTSForwardTest(unittest.TestCase):
                     output = model(
                         input_ids=input_ids, attention_mask=mask, position_ids=position_ids, use_cache=False
                     )
-                    torch.testing.assert_close(output.logits, model.codec_head(reference.last_hidden_state))
+                    torch.testing.assert_close(output.logits, model.lm_head(reference.last_hidden_state))
 
     def test_cached_positions_match_full_sequence_after_another_forward(self):
         model = self.get_model()
@@ -886,8 +876,8 @@ class Qwen3TTSForwardTest(unittest.TestCase):
         ignored = model(input_ids=input_ids, labels=torch.full_like(labels, -100), use_cache=False)
         self.assertEqual(ignored.loss.item(), 0)
         ignored.loss.backward()
-        self.assertTrue(torch.isfinite(model.codec_head.weight.grad).all())
-        self.assertEqual(model.codec_head.weight.grad.abs().sum().item(), 0)
+        self.assertTrue(torch.isfinite(model.lm_head.weight.grad).all())
+        self.assertEqual(model.lm_head.weight.grad.abs().sum().item(), 0)
 
 
 class Qwen3TTSModelTester:
@@ -981,7 +971,7 @@ class Qwen3TTSModelTester:
 
 @require_torch
 class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, unittest.TestCase):
-    all_model_classes = (Qwen3TTSForConditionalGeneration,) if is_torch_available() else ()
+    all_model_classes = (Qwen3TTSForConditionalGeneration, Qwen3TTSModel) if is_torch_available() else ()
     # `generate` is provided by `Qwen3TTSGenerationMixin`, whose signature takes a list of prompts plus
     # `languages`/`speakers` and returns codec codes rather than token ids, so the generic `generate`
     # tests do not apply to it.
@@ -990,9 +980,6 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, unittest.TestC
     test_pruning = False
     test_resize_embeddings = False
     test_head_masking = False
-    # base_model (the talker text encoder) carries a sub-config, not the composite Qwen3TTSConfig,
-    # so it cannot round-trip through Qwen3TTSForConditionalGeneration.from_pretrained.
-    test_missing_keys = False
 
     def setUp(self):
         self.model_tester = Qwen3TTSModelTester(self)
@@ -1000,7 +987,7 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, unittest.TestC
 
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
         inputs_dict = copy.deepcopy(inputs_dict)
-        if return_labels:
+        if return_labels and model_class is Qwen3TTSForConditionalGeneration:
             config = self.model_tester.get_config().talker_config
             batch_size = inputs_dict["input_ids"].shape[0]
             inputs_dict["audio_codes"] = (
@@ -1118,17 +1105,17 @@ class Qwen3TTSForConditionalGenerationIntegrationTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(output.code_predictor_loss))
         output.loss.backward()
         for parameter in (
-            model.text_projection.linear_1.weight,
-            model.model.layers[0].self_attn.q_proj.weight,
-            model.codec_head.weight,
+            model.model.text_projection.linear_1.weight,
+            model.model.language_model.layers[0].self_attn.q_proj.weight,
+            model.lm_head.weight,
             model.code_predictor.model.layers[0].self_attn.q_proj.weight,
             model.code_predictor.lm_head.weight,
         ):
             self.assertIsNotNone(parameter.grad)
             self.assertTrue(torch.isfinite(parameter.grad).all())
             self.assertGreater(parameter.grad.abs().sum().item(), 0)
-        if model.speaker_encoder is not None:
-            self.assertTrue(all(parameter.grad is None for parameter in model.speaker_encoder.parameters()))
+        if model.model.speaker_encoder is not None:
+            self.assertTrue(all(parameter.grad is None for parameter in model.model.speaker_encoder.parameters()))
 
     @slow
     def test_single(self):

@@ -95,32 +95,6 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             **model_kwargs,
         )
 
-    @torch.no_grad()
-    def _extract_speaker_embeddings(self, input_features, feature_attention_mask=None):
-        """Encode each unpadded reference independently: pooling must never see padded mel frames."""
-        if self.speaker_encoder is None:
-            raise ValueError("`input_features` requires a checkpoint with a speaker encoder.")
-        if input_features.ndim != 3 or input_features.shape[-1] != self.config.speaker_encoder_config.mel_dim:
-            raise ValueError("`input_features` must have shape (batch_size, feature_length, mel_dim).")
-        if feature_attention_mask is None:
-            feature_attention_mask = torch.ones(
-                input_features.shape[:2], dtype=torch.bool, device=input_features.device
-            )
-        elif feature_attention_mask.shape != input_features.shape[:2]:
-            raise ValueError("`feature_attention_mask` must match the first two dimensions of `input_features`.")
-        if not feature_attention_mask.bool().any(dim=-1).all():
-            raise ValueError("Each reference must contain at least one valid mel frame.")
-        encoder_weight = next(self.speaker_encoder.parameters())
-        input_features = input_features.to(device=encoder_weight.device, dtype=encoder_weight.dtype)
-        feature_attention_mask = feature_attention_mask.to(device=encoder_weight.device, dtype=torch.bool)
-        return torch.cat(
-            [
-                self.speaker_encoder(features[mask].unsqueeze(0))
-                for features, mask in zip(input_features, feature_attention_mask)
-            ],
-            dim=0,
-        )
-
     def prepare_inputs_for_generation(
         self,
         input_ids,
@@ -203,7 +177,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
 
             feature_extractor = Qwen3TTSFeatureExtractor()
         features = feature_extractor(audio, return_tensors="pt", sampling_rate=sr)
-        return self._extract_speaker_embeddings(features["input_features"])[0]
+        return self.model.get_speaker_embeddings(features["input_features"])[0]
 
     @torch.inference_mode()
     def generate_speaker_prompt(self, voice_clone_prompt: list[dict]):
@@ -223,7 +197,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         non_streaming_mode: bool,
     ):
         # text embed (ref id + text id + eos) 1 T1 D
-        text_embed = self.text_projection(self.get_text_embeddings()(torch.cat([ref_id, text_id], dim=-1)))
+        text_embed = self.model.embed_text(torch.cat([ref_id, text_id], dim=-1))
         text_embed = torch.cat([text_embed, audio_eos_embed], dim=1)
         # codec embed (codec bos + codec) 1 T2 D
         codec_embed = []
@@ -319,7 +293,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 raise ValueError("`input_features` cannot be combined with `voice_clone_prompt` or named `speakers`.")
             if input_features.shape[0] != len(input_ids):
                 raise ValueError("`input_features` and `input_ids` must have the same batch size.")
-            speaker_embeddings = self._extract_speaker_embeddings(input_features, feature_attention_mask)
+            speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)
             voice_clone_prompt = {
                 "ref_spk_embedding": list(speaker_embeddings),
                 "x_vector_only_mode": [True] * len(input_ids),
@@ -344,7 +318,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         if instruct_ids is not None:
             for index, instruct_id in enumerate(instruct_ids):
                 if instruct_id is not None:
-                    talker_input_embeds[index].append(self.text_projection(self.get_text_embeddings()(instruct_id)))
+                    talker_input_embeds[index].append(self.model.embed_text(instruct_id))
 
         # tts text prompt generate
         trailing_text_hiddens = []
@@ -388,13 +362,11 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 dialect = self.config.talker_config.spk_is_dialect[speaker.lower()]
                 language_id = self.config.talker_config.codec_language_id[dialect]
 
-            audio_bos_embed, audio_eos_embed, audio_pad_embed = self.text_projection(
-                self.get_text_embeddings()(
-                    torch.tensor(
-                        [[self.config.audio_bos_token_id, self.config.audio_eos_token_id, self.config.audio_pad_token_id]],
-                        device=self.device,
-                        dtype=input_id.dtype,
-                    )
+            audio_bos_embed, audio_eos_embed, audio_pad_embed = self.model.embed_text(
+                torch.tensor(
+                    [[self.config.audio_bos_token_id, self.config.audio_eos_token_id, self.config.audio_pad_token_id]],
+                    device=self.device,
+                    dtype=input_id.dtype,
                 )
             ).chunk(3, dim=1)  # 3 * [1 1 d]
 
@@ -435,7 +407,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 )
 
             # <|im_start|>assistant\n
-            _talker_input_embed_role = self.text_projection(self.get_text_embeddings()(input_id[:, :3]))
+            _talker_input_embed_role = self.model.embed_text(input_id[:, :3])
 
             # audio_pad * N + audio_bos
             _talker_input_embed = (
@@ -467,7 +439,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 talker_input_embed = torch.cat(
                     [
                         talker_input_embed,
-                        self.text_projection(self.get_text_embeddings()(input_id[:, 3:4]))
+                        self.model.embed_text(input_id[:, 3:4])
                         + codec_input_emebdding[:, -1:],
                     ],
                     dim=1,
@@ -479,7 +451,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                             talker_input_embed,
                             torch.cat(
                                 (
-                                    self.text_projection(self.get_text_embeddings()(input_id[:, 3:-5])),
+                                    self.model.embed_text(input_id[:, 3:-5]),
                                     audio_eos_embed,
                                 ),
                                 dim=1,
@@ -506,7 +478,7 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
                 else:
                     trailing_text_hidden = torch.cat(
                         (
-                            self.text_projection(self.get_text_embeddings()(input_id[:, 4:-5])),
+                            self.model.embed_text(input_id[:, 4:-5]),
                             audio_eos_embed,
                         ),
                         dim=1,

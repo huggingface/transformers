@@ -71,7 +71,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 config = self._convert_config(directory, original, audio_config)
                 model = Qwen3TTSForConditionalGeneration(config).eval()
                 theta = 23456.0 if case == "canonical_precedence" else 12345.0
-                for backbone in (model.model, model.code_predictor.model):
+                for backbone in (model.model.language_model, model.code_predictor.model):
                     self.assertEqual(backbone.config.rope_parameters["rope_theta"], theta)
                     frequencies = backbone.rotary_emb.inv_freq
                     dimension = frequencies.numel() * 2
@@ -100,7 +100,7 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 config = self._convert_config(directory, original, audio_config)
                 model = Qwen3TTSForConditionalGeneration(config).eval()
                 model.set_attn_implementation("eager")
-                for backbone in (model.model, model.code_predictor.model):
+                for backbone in (model.model.language_model, model.code_predictor.model):
                     self.assertEqual(backbone.config.max_window_layers, 1)
                     self.assertEqual(backbone.config.layer_types, expected_types)
                     with torch.no_grad():
@@ -128,12 +128,22 @@ class Qwen3TTSConversionTest(unittest.TestCase):
                 for index in reversed(range(len(heads))):
                     original[f"talker.code_predictor.lm_head.{index}.weight"] = heads[index].contiguous()
                 continue
+            # Invert the converter's renames: original checkpoints keep everything but the speaker encoder under
+            # `talker.` and name the talker's codec embedding `codec_embedding`.
             name = name.replace("text_projection.linear_1", "text_projection.linear_fc1").replace(
                 "text_projection.linear_2", "text_projection.linear_fc2"
             )
-            if name.startswith("model.embed_tokens"):
-                name = name.replace("model.embed_tokens", "model.codec_embedding", 1)
-            if not name.startswith("speaker_encoder."):
+            if name.startswith("model.speaker_encoder."):
+                name = name.removeprefix("model.")
+            elif name.startswith("model.language_model.embed_tokens."):
+                name = name.replace("model.language_model.embed_tokens.", "talker.model.codec_embedding.", 1)
+            elif name.startswith("model.language_model."):
+                name = name.replace("model.language_model.", "talker.model.", 1)
+            elif name.startswith("model."):
+                name = name.replace("model.", "talker.", 1).replace("talker.text_embedding.", "talker.model.text_embedding.")
+            elif name.startswith("lm_head."):
+                name = "talker.codec_head." + name.removeprefix("lm_head.")
+            else:
                 name = "talker." + name
             original[name] = tensor.contiguous()
         if not sharded:

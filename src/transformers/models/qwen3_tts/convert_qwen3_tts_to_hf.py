@@ -41,6 +41,7 @@ import argparse
 import gc
 import json
 import logging
+import re
 from pathlib import Path
 
 import torch
@@ -254,22 +255,29 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     original_state_dict = load_original_checkpoint(Path(checkpoint_path))
     logger.info(f"Number of parameters in original state dict: {len(original_state_dict)}")
 
-    # Three renames are needed to match the modular reuse of existing components:
-    #   * The talker text projection reuses Voxtral's `MultiModalProjector` (`linear_1` / `linear_2`),
-    #     while the checkpoint names them `linear_fc1` / `linear_fc2`.
-    #   * The talker model reuses `Qwen2_5OmniTalkerModel`, whose input embedding is named `embed_tokens`,
-    #     while the checkpoint names it `codec_embedding`. Only the talker's own embedding is renamed; the
-    #     code predictor keeps its `codec_embedding` (a `ModuleList`).
-    #   * The talker is merged into `Qwen3TTSForConditionalGeneration`, so its `talker.` prefix is dropped
-    #     (the `speaker_encoder.*` weights are already top-level and unaffected).
+    # Original key prefix -> converted key prefix, first match wins. `Qwen3TTSForConditionalGeneration` holds the
+    # base `model` (language model, text embedding/projection, speaker encoder), the first-codebook `lm_head`, and
+    # the residual-codebook `code_predictor`.
+    #   * The talker's codec embedding is the language model's input embedding, `embed_tokens`; the code
+    #     predictor keeps its own `codec_embedding` (a `ModuleList`).
+    #   * The text projection reuses Voxtral's `MultiModalProjector` (`linear_1` / `linear_2` instead of
+    #     `linear_fc1` / `linear_fc2`).
+    key_renames = [
+        (r"^talker\.model\.codec_embedding\.", "model.language_model.embed_tokens."),
+        (r"^talker\.model\.text_embedding\.", "model.text_embedding."),
+        (r"^talker\.model\.", "model.language_model."),
+        (r"^talker\.text_projection\.linear_fc(\d)\.", r"model.text_projection.linear_\1."),
+        (r"^talker\.codec_head\.", "lm_head."),
+        (r"^talker\.code_predictor\.", "code_predictor."),
+        (r"^speaker_encoder\.", "model.speaker_encoder."),
+    ]
     converted_state_dict = {}
     for key, value in original_state_dict.items():
-        new_key = (
-            key.replace("text_projection.linear_fc1", "text_projection.linear_1")
-            .replace("text_projection.linear_fc2", "text_projection.linear_2")
-            .replace("talker.model.codec_embedding", "talker.model.embed_tokens")
-        )
-        new_key = new_key.removeprefix("talker.")
+        new_key = key
+        for pattern, replacement in key_renames:
+            new_key, count = re.subn(pattern, replacement, key)
+            if count:
+                break
         converted_state_dict[new_key] = value
 
     # The code predictor projects every codec group with a single fused `nn.Linear` of shape

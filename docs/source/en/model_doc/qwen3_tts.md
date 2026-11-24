@@ -234,8 +234,8 @@ processor = AutoProcessor.from_pretrained(model_id)
 model = AutoModelForTextToWaveform.from_pretrained(model_id, device_map="auto")
 model.train()
 # Freeze reference-speaker conditioning while training the talker and code predictor.
-model.speaker_encoder.requires_grad_(False)
-model.speaker_encoder.eval()
+model.model.speaker_encoder.requires_grad_(False)
+model.model.speaker_encoder.eval()
 
 dataset = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
 dataset = dataset.cast_column("audio", Audio(sampling_rate=processor.feature_extractor.sampling_rate))
@@ -320,6 +320,13 @@ processor.save_audio(audio, "output.wav")
     - apply_chat_template
     - decode
     - save_audio
+
+## Qwen3TTSModel
+
+[[autodoc]] Qwen3TTSModel
+    - forward
+    - embed_text
+    - get_speaker_embeddings
 
 ## Qwen3TTSForConditionalGeneration
 

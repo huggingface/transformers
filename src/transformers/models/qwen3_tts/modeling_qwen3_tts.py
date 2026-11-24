@@ -918,8 +918,7 @@ class Qwen3TTSTalkerModel(Qwen3TTSPreTrainedModel):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
-        # The codec embedding is the talker's input embedding (named `embed_tokens` so the inherited
-        # 3D-mRoPE forward and `get_input_embeddings` work unchanged); `text_embedding` is an extra branch.
+        # The codec embedding is the talker's input embedding, named `embed_tokens` so the inherited forward applies.
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             [Qwen3TTSTalkerDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
@@ -929,7 +928,6 @@ class Qwen3TTSTalkerModel(Qwen3TTSPreTrainedModel):
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
         self.rotary_emb = Qwen3TTSTalkerRotaryEmbedding(config)
         self.gradient_checkpointing = False
-        self.text_embedding = nn.Embedding(config.text_vocab_size, config.text_hidden_size)
         # Initialize weights and apply final processing
         self.post_init()
 
@@ -1023,9 +1021,6 @@ class Qwen3TTSTalkerModel(Qwen3TTSPreTrainedModel):
 
     def get_input_embeddings(self):
         return self.embed_tokens
-
-    def get_text_embeddings(self):
-        return self.text_embedding
 
     def set_input_embeddings(self, value):
         self.embed_tokens = value
@@ -1276,6 +1271,89 @@ class Qwen3TTSTalkerCodePredictorModelForConditionalGeneration(Qwen3TTSPreTraine
 
 
 @auto_docstring
+class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
+    def __init__(self, config: Qwen3TTSConfig):
+        super().__init__(config)
+        talker_config = config.talker_config
+        self.language_model = Qwen3TTSTalkerModel(talker_config)
+        self.text_embedding = nn.Embedding(talker_config.text_vocab_size, talker_config.text_hidden_size)
+        self.text_projection = Qwen3TTSTalkerResizeMLP(talker_config)
+        # CODEPATH: base checkpoints only; CustomVoice and VoiceDesign ship no speaker encoder
+        if config.speaker_encoder_config is not None:
+            self.speaker_encoder = Qwen3TTSSpeakerEncoder(config.speaker_encoder_config)
+        else:
+            self.speaker_encoder = None
+
+        # Initialize weights and apply final processing
+        self.post_init()
+
+    def embed_text(self, input_ids: torch.LongTensor) -> torch.Tensor:
+        """Embed text-vocabulary IDs and project them to the language model's hidden size."""
+        return self.text_projection(self.text_embedding(input_ids))
+
+    @torch.no_grad()
+    def get_speaker_embeddings(
+        self, input_features: torch.Tensor, feature_attention_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Encode each unpadded reference independently: pooling must never see padded mel frames."""
+        if self.speaker_encoder is None:
+            raise ValueError("`input_features` requires a checkpoint with a speaker encoder.")
+        if input_features.ndim != 3 or input_features.shape[-1] != self.config.speaker_encoder_config.mel_dim:
+            raise ValueError("`input_features` must have shape (batch_size, feature_length, mel_dim).")
+        if feature_attention_mask is None:
+            feature_attention_mask = torch.ones(
+                input_features.shape[:2], dtype=torch.bool, device=input_features.device
+            )
+        elif feature_attention_mask.shape != input_features.shape[:2]:
+            raise ValueError("`feature_attention_mask` must match the first two dimensions of `input_features`.")
+        if not feature_attention_mask.bool().any(dim=-1).all():
+            raise ValueError("Each reference must contain at least one valid mel frame.")
+        encoder_weight = next(self.speaker_encoder.parameters())
+        input_features = input_features.to(device=encoder_weight.device, dtype=encoder_weight.dtype)
+        feature_attention_mask = feature_attention_mask.to(device=encoder_weight.device, dtype=torch.bool)
+        return torch.cat(
+            [
+                self.speaker_encoder(features[mask].unsqueeze(0))
+                for features, mask in zip(input_features, feature_attention_mask)
+            ],
+            dim=0,
+        )
+
+    @can_return_tuple
+    @auto_docstring
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> BaseModelOutputWithPast:
+        r"""
+        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            First-codebook codec IDs. Text enters through `inputs_embeds` (see [`~Qwen3TTSModel.embed_text`]).
+        """
+        if inputs_embeds is None:
+            inputs_embeds = self.get_input_embeddings()(input_ids)
+
+        if position_ids is None and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
+            position_ids = attention_mask.long().cumsum(-1) - 1
+            position_ids.masked_fill_(attention_mask == 0, 1)
+            position_ids = position_ids[:, -inputs_embeds.shape[1] :]
+
+        return self.language_model(
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+
+@auto_docstring
 class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerationMixin):
     """Main Qwen3-TTS model for text-to-acoustic generation."""
 
@@ -1285,25 +1363,14 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
 
     def __init__(self, config: Qwen3TTSConfig):
         super().__init__(config)
-        self.config = config
         talker_config = config.talker_config
-
-        # Talker: text encoder + codec head + code predictor
-        self.model = Qwen3TTSTalkerModel(talker_config)
-        self.vocab_size = talker_config.vocab_size
-        self.text_projection = Qwen3TTSTalkerResizeMLP(talker_config)
-        self.codec_head = nn.Linear(talker_config.hidden_size, talker_config.vocab_size, bias=False)
+        self.model = Qwen3TTSModel(config)
+        self.lm_head = nn.Linear(talker_config.hidden_size, talker_config.vocab_size, bias=False)
         self.code_predictor = Qwen3TTSTalkerCodePredictorModelForConditionalGeneration(
             config=talker_config.code_predictor_config,
             talker_config=talker_config,
         )
-
-        # CODEPATH: base checkpoints only; CustomVoice and VoiceDesign ship no speaker encoder
-        if config.speaker_encoder_config is not None:
-            self.speaker_encoder = Qwen3TTSSpeakerEncoder(config.speaker_encoder_config)
-        else:
-            self.speaker_encoder = None
-
+        self.vocab_size = talker_config.vocab_size
         self.generate_config = None
 
         # Model metadata
@@ -1342,27 +1409,6 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
     def get_supported_languages(self):
         """Get list of supported languages."""
         return self.supported_languages
-
-    def get_input_embeddings(self):
-        return self.model.get_input_embeddings()
-
-    def get_text_embeddings(self):
-        return self.model.get_text_embeddings()
-
-    def set_input_embeddings(self, value):
-        self.model.set_input_embeddings(value)
-
-    def get_output_embeddings(self):
-        return self.codec_head
-
-    def set_output_embeddings(self, new_embeddings):
-        self.codec_head = new_embeddings
-
-    def set_decoder(self, decoder):
-        self.model = decoder
-
-    def get_decoder(self):
-        return self.model
 
     def _prepare_teacher_forcing_inputs(
         self,
@@ -1407,15 +1453,13 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         )
         text_order = (~attention_mask).int().argsort(dim=1, stable=True)
         input_ids = input_ids.gather(1, text_order)
-        text_embeds = self.text_projection(self.get_text_embeddings()(input_ids))
+        text_embeds = self.model.embed_text(input_ids)
         text_mask = torch.arange(text_length - 8, device=input_ids.device)[None, :] < (text_lengths - 8)[:, None]
         text_embeds = text_embeds[:, 3:-5]
 
-        special_text = self.text_projection(
-            self.get_text_embeddings()(
-                input_ids.new_tensor(
-                    [[self.config.audio_pad_token_id, self.config.audio_bos_token_id, self.config.audio_eos_token_id]]
-                )
+        special_text = self.model.embed_text(
+            input_ids.new_tensor(
+                [[self.config.audio_pad_token_id, self.config.audio_bos_token_id, self.config.audio_eos_token_id]]
             )
         )
         text_pad, text_bos, text_eos = special_text.chunk(3, dim=1)
@@ -1459,7 +1503,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
 
         inputs_embeds = torch.cat(
             [
-                self.text_projection(self.get_text_embeddings()(input_ids[:, :3])),
+                self.model.embed_text(input_ids[:, :3]),
                 prefix,
                 text_embeds + codec_pad,
                 (text_eos + codec_pad).expand(batch_size, -1, -1),
@@ -1531,7 +1575,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
                 raise ValueError("Pass either `input_features` or `speaker_embeddings`, not both.")
             if not teacher_forcing:
                 raise ValueError("`input_features` in forward requires `audio_codes` for teacher forcing.")
-            speaker_embeddings = self._extract_speaker_embeddings(input_features, feature_attention_mask)
+            speaker_embeddings = self.model.get_speaker_embeddings(input_features, feature_attention_mask)
         elif feature_attention_mask is not None:
             raise ValueError("`feature_attention_mask` requires `input_features`.")
         if teacher_forcing:
@@ -1545,17 +1589,9 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
                 input_ids, attention_mask, audio_codes, audio_attention_mask, speaker_embeddings
             )
             use_cache = False if use_cache is None else use_cache
-        else:
-            if inputs_embeds is None:
-                inputs_embeds = self.get_input_embeddings()(input_ids)
-
-        if position_ids is None and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
-            position_ids = attention_mask.long().cumsum(-1) - 1
-            position_ids.masked_fill_(attention_mask == 0, 1)
-            position_ids = position_ids[:, -inputs_embeds.shape[1] :]
 
         outputs: BaseModelOutputWithPast = self.model(
-            input_ids=None,
+            input_ids=None if teacher_forcing else input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
@@ -1565,7 +1601,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         )
 
         hidden_states = outputs.last_hidden_state
-        logits = self.codec_head(hidden_states)
+        logits = self.lm_head(hidden_states)
 
         loss = talker_loss = code_predictor_loss = None
         if teacher_forcing and labels is not None:
@@ -1649,5 +1685,6 @@ __all__ = [
     "Qwen3TTSTalkerTextPreTrainedModel",
     "Qwen3TTSTalkerCodePredictorModel",
     "Qwen3TTSTalkerCodePredictorModelForConditionalGeneration",
+    "Qwen3TTSModel",
     "Qwen3TTSForConditionalGeneration",
 ]

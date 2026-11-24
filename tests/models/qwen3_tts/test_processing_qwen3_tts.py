@@ -364,8 +364,8 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertTrue(torch.isfinite(output.loss))
         output.loss.backward()
         for parameter in (
-            model.text_projection.linear_1.weight,
-            model.codec_head.weight,
+            model.model.text_projection.linear_1.weight,
+            model.lm_head.weight,
             model.code_predictor.lm_head.weight,
         ):
             self.assertTrue(torch.isfinite(parameter.grad).all())
@@ -425,8 +425,8 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 model, processor, examples, collate = self.prepare_trainer_inputs()
                 examples = examples[: 2 * accumulation_steps]
                 parameters = [
-                    model.text_projection.linear_1.weight,
-                    model.codec_head.weight,
+                    model.model.text_projection.linear_1.weight,
+                    model.lm_head.weight,
                     model.code_predictor.lm_head.weight,
                 ]
                 before = [parameter.detach().clone() for parameter in parameters]
@@ -762,8 +762,8 @@ class Qwen3TTSProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertTrue(torch.isfinite(output.loss))
         output.loss.backward()
         for parameter in (
-            model.text_projection.linear_1.weight,
-            model.codec_head.weight,
+            model.model.text_projection.linear_1.weight,
+            model.lm_head.weight,
             model.code_predictor.lm_head.weight,
         ):
             self.assertTrue(torch.isfinite(parameter.grad).all())
