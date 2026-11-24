@@ -161,6 +161,7 @@ class Qwen4TextRMSNorm(Qwen4ExpTextRMSNorm):
 class Qwen4TextDecoderLayer(Qwen4ExpTextDecoderLayer):
     def __init__(self, config: Qwen4TextConfig, layer_idx: int):
         super().__init__(config, layer_idx)
+        del ple_layer_index  # noqa: F821
         del self.ple
         self.mlp = Qwen4TextMLP(config)
 

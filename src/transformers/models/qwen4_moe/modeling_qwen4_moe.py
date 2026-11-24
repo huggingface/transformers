@@ -1316,12 +1316,9 @@ class Qwen4MoeTextDecoderLayer(GradientCheckpointingLayer):
         else:
             self.self_attn = Qwen4MoeTextAttention(config, layer_idx)
         self.mlp = Qwen4MoeTextSparseMoeBlock(config)
-        self.ple = (
-            # CODEPATH: Checkpoints with PLE use a separate n-gram embedding for each listed decoder layer.
-            Qwen4MoeTextPLELayer(config, layer_idx, config.ple_layer_ids.index(layer_idx + 1))
-            if layer_idx + 1 in config.ple_layer_ids
-            else None
-        )
+        # CODEPATH: @ArthurZucker fix flagging for no reason here
+        ple_layer_index = config.ple_layer_ids.index(layer_idx + 1) if layer_idx + 1 in config.ple_layer_ids else None
+        self.ple = Qwen4MoeTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
         self.attn_hyper_connection = Qwen4MoeTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4MoeTextGatedResidual(config)
 
