@@ -54,11 +54,8 @@ class Qwen3TTSSpeakerEncoderConfig(PreTrainedConfig):
             The sample rate of the audio.
     """
 
-    # Set an explicit `model_type` so the converter does not derive a mangled value from the class name; this follows
-    # the qwen2_5_omni convention where every sub-config carries a descriptive (unregistered) `model_type`.
     model_type = "qwen3_tts_speaker_encoder"
 
-    # ECAPA-TDNN fields kept from the DiT config, re-declared with the Qwen3-TTS speaker encoder defaults.
     mel_dim: int = 128
     enc_dim: int = 1024
     enc_channels: list[int] | tuple[int, ...] = (512, 512, 512, 512, 1536)

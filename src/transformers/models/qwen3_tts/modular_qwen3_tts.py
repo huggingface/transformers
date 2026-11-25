@@ -77,12 +77,9 @@ class Qwen3TTSSpeakerEncoderConfig(Qwen2_5OmniDiTConfig):
             The sample rate of the audio.
     """
 
-    # Set an explicit `model_type` so the converter does not derive a mangled value from the class name; this follows
-    # the qwen2_5_omni convention where every sub-config carries a descriptive (unregistered) `model_type`.
     model_type = "qwen3_tts_speaker_encoder"
     base_config_key = "speaker_encoder_config"
 
-    # ECAPA-TDNN fields kept from the DiT config, re-declared with the Qwen3-TTS speaker encoder defaults.
     mel_dim: int = 128
     enc_dim: int = 1024
     enc_channels: list[int] | tuple[int, ...] = (512, 512, 512, 512, 1536)
@@ -93,7 +90,6 @@ class Qwen3TTSSpeakerEncoderConfig(Qwen2_5OmniDiTConfig):
     enc_se_channels: int = 128
     sample_rate: int = 24000
 
-    # DiT-only fields removed: the speaker encoder only instantiates the ECAPA-TDNN submodule.
     hidden_size = AttributeError()
     num_hidden_layers = AttributeError()
     num_attention_heads = AttributeError()
@@ -264,14 +260,10 @@ class Qwen3TTSRotaryEmbedding(Qwen3OmniMoeRotaryEmbedding):
 
 
 class Qwen3TTSCodePredictorAttention(Qwen3Attention):
-    """Code Predictor attention — inherited from Qwen3Attention (1D RoPE)."""
-
     pass
 
 
 class Qwen3TTSDecoderLayer(Qwen3DecoderLayer):
-    """Code Predictor decoder layer. Reuses [`Qwen3DecoderLayer`]'s forward with the code-predictor attention."""
-
     def __init__(self, config: Qwen3TTSCodePredictorConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -283,8 +275,6 @@ class Qwen3TTSDecoderLayer(Qwen3DecoderLayer):
 
 
 class Qwen3TTSSpeakerEncoder(ECAPA_TimeDelayNet):
-    """ECAPA-TDNN speaker encoder (inherited from qwen2_5_omni)."""
-
     def __init__(self, config: Qwen3TTSSpeakerEncoderConfig):
         super().__init__(config)
 
@@ -336,11 +326,7 @@ class Qwen3TTSPreTrainedModel(Qwen3PreTrainedModel):
 
 
 class Qwen3TTSCodePredictorModel(Qwen3Model):
-    """Code predictor model: sequential multi-codebook refinement.
-
-    Reuses [`Qwen3Model`]'s decoder `forward`; only the input embedding differs (a per-codebook `codec_embedding`
-    `ModuleList` instead of a single `embed_tokens`).
-    """
+    """Code predictor backbone, with one `codec_embedding` per residual codebook instead of `embed_tokens`."""
 
     config: Qwen3TTSCodePredictorConfig
     _can_record_outputs = {
@@ -431,7 +417,7 @@ class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, Gen
     ) -> CausalLMOutputWithPast:
         r"""
         generation_steps (`int`, *optional*):
-            Residual codebook index for cached decoding. When omitted, `inputs_embeds` contains the talker
+            Residual codebook index for cached decoding. When omitted, `inputs_embeds` contains the language-model
             conditioning state followed by ground-truth codebook embeddings, and each position uses its matching head.
         labels (`torch.LongTensor` of shape `(batch_size, num_residual_codebooks)`, *optional*):
             Residual codebook targets aligned with the returned logits. Values of `-100` are ignored.
@@ -601,7 +587,6 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
         self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(config.code_predictor_config)
         self.vocab_size = text_config.vocab_size
-        self.generate_config = None
 
         # Model metadata
         self.supported_speakers = list(config.spk_id.keys()) if config.spk_id is not None else []
@@ -611,22 +596,8 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
                 if "dialect" not in language_id:
                     self.supported_languages.append(language_id)
 
-        self.speaker_encoder_sample_rate = (
-            # CODEPATH: base checkpoints only; the others never resample a reference clip
-            config.speaker_encoder_config.sample_rate if config.speaker_encoder_config is not None else 24000
-        )
-
         # Initialize weights and apply final processing
         self.post_init()
-
-    def load_generate_config(self, generate_config):
-        """Load the generation configuration."""
-        if isinstance(generate_config, str):
-            import json
-
-            with open(generate_config, encoding="utf-8") as f:
-                generate_config = json.load(f)
-        self.generate_config = generate_config
 
     def get_supported_speakers(self):
         """Get list of supported speakers."""

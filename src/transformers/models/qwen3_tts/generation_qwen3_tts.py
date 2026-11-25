@@ -166,25 +166,6 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         model_kwargs["generation_step"] = 0 if generation_step is None else generation_step + 1
         return model_kwargs
 
-    @torch.inference_mode()
-    def extract_speaker_embedding(self, audio, sr, feature_extractor=None):
-        if sr != 24000:
-            raise ValueError(f"Only 24kHz audio is supported, got {sr}Hz")
-        if feature_extractor is None:
-            from .feature_extraction_qwen3_tts import Qwen3TTSFeatureExtractor
-
-            feature_extractor = Qwen3TTSFeatureExtractor()
-        features = feature_extractor(audio, return_tensors="pt", sampling_rate=sr)
-        return self.model.get_speaker_embeddings(features["input_features"])[0]
-
-    @torch.inference_mode()
-    def generate_speaker_prompt(self, voice_clone_prompt: list[dict]):
-        voice_clone_spk_embeds = []
-        for index in range(len(voice_clone_prompt["ref_spk_embedding"])):
-            ref_spk_embedding = voice_clone_prompt["ref_spk_embedding"][index].to(self.device).to(self.dtype)
-            voice_clone_spk_embeds.append(ref_spk_embedding)
-        return voice_clone_spk_embeds
-
     def generate_icl_prompt(
         self,
         text_id: torch.Tensor,
@@ -310,7 +291,9 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         voice_clone_spk_embeds = None
         # voice clone speaker prompt generate
         if voice_clone_prompt is not None:
-            voice_clone_spk_embeds = self.generate_speaker_prompt(voice_clone_prompt)
+            voice_clone_spk_embeds = [
+                embedding.to(device=self.device, dtype=self.dtype) for embedding in voice_clone_prompt["ref_spk_embedding"]
+            ]
 
         # instruct text prompt generate
         if instruct_ids is not None:

@@ -201,7 +201,7 @@ def eager_attention_forward(
 
 @use_kernelized_func(apply_rotary_pos_emb)
 class Qwen3TTSCodePredictorAttention(nn.Module):
-    """Code Predictor attention — inherited from Qwen3Attention (1D RoPE)."""
+    """Multi-headed attention from 'Attention Is All You Need' paper"""
 
     def __init__(self, config: Qwen3TTSConfig, layer_idx: int):
         super().__init__()
@@ -274,8 +274,6 @@ class Qwen3TTSCodePredictorAttention(nn.Module):
 
 
 class Qwen3TTSDecoderLayer(GradientCheckpointingLayer):
-    """Code Predictor decoder layer. Reuses [`Qwen3DecoderLayer`]'s forward with the code-predictor attention."""
-
     def __init__(self, config: Qwen3TTSCodePredictorConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -537,7 +535,10 @@ class SqueezeExcitationRes2NetBlock(nn.Module):
 
 
 class Qwen3TTSSpeakerEncoder(torch.nn.Module):
-    """ECAPA-TDNN speaker encoder (inherited from qwen2_5_omni)."""
+    """An implementation of the speaker embedding model in a paper.
+    "ECAPA-TDNN: Emphasized Channel Attention, Propagation and Aggregation in
+    TDNN Based Speaker Verification" (https://huggingface.co/papers/2005.07143).
+    """
 
     def __init__(self, config: Qwen3TTSSpeakerEncoderConfig):
         super().__init__()
@@ -679,11 +680,7 @@ class Qwen3TTSPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Qwen3TTSCodePredictorModel(Qwen3TTSPreTrainedModel):
-    """Code predictor model: sequential multi-codebook refinement.
-
-    Reuses [`Qwen3Model`]'s decoder `forward`; only the input embedding differs (a per-codebook `codec_embedding`
-    `ModuleList` instead of a single `embed_tokens`).
-    """
+    """Code predictor backbone, with one `codec_embedding` per residual codebook instead of `embed_tokens`."""
 
     config: Qwen3TTSCodePredictorConfig
     _can_record_outputs = {
@@ -837,7 +834,7 @@ class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, Gen
     ) -> CausalLMOutputWithPast:
         r"""
         generation_steps (`int`, *optional*):
-            Residual codebook index for cached decoding. When omitted, `inputs_embeds` contains the talker
+            Residual codebook index for cached decoding. When omitted, `inputs_embeds` contains the language-model
             conditioning state followed by ground-truth codebook embeddings, and each position uses its matching head.
         labels (`torch.LongTensor` of shape `(batch_size, num_residual_codebooks)`, *optional*):
             Residual codebook targets aligned with the returned logits. Values of `-100` are ignored.
@@ -1007,7 +1004,6 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
         self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(config.code_predictor_config)
         self.vocab_size = text_config.vocab_size
-        self.generate_config = None
 
         # Model metadata
         self.supported_speakers = list(config.spk_id.keys()) if config.spk_id is not None else []
@@ -1017,22 +1013,8 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
                 if "dialect" not in language_id:
                     self.supported_languages.append(language_id)
 
-        self.speaker_encoder_sample_rate = (
-            # CODEPATH: base checkpoints only; the others never resample a reference clip
-            config.speaker_encoder_config.sample_rate if config.speaker_encoder_config is not None else 24000
-        )
-
         # Initialize weights and apply final processing
         self.post_init()
-
-    def load_generate_config(self, generate_config):
-        """Load the generation configuration."""
-        if isinstance(generate_config, str):
-            import json
-
-            with open(generate_config, encoding="utf-8") as f:
-                generate_config = json.load(f)
-        self.generate_config = generate_config
 
     def get_supported_speakers(self):
         """Get list of supported speakers."""
