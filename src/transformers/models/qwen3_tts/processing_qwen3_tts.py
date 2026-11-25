@@ -18,7 +18,8 @@ from pathlib import Path
 from ...audio_utils import AudioInput, make_list_of_audio
 from ...feature_extraction_utils import BatchFeature
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
-from ...utils import auto_docstring, is_soundfile_available, is_torch_available, logging, requires_backends
+from ...utils import auto_docstring, is_soundfile_available, is_torch_available, logging
+from ...utils.import_utils import requires
 from ...utils.chat_template_utils import _get_template_variables
 
 
@@ -64,9 +65,8 @@ logger = logging.get_logger(__name__)
 class Qwen3TTSProcessorKwargs(ProcessingKwargs, total=False):
     """Kwargs for Qwen3TTS processor."""
 
-    _defaults = {}
 
-
+@requires(backends=("torch",))
 @auto_docstring
 class Qwen3TTSProcessor(ProcessorMixin):
     r"""
@@ -151,7 +151,6 @@ class Qwen3TTSProcessor(ProcessorMixin):
         if output_labels and not cached_inputs:
             raise ValueError("`output_labels=True` requires cached training inputs.")
         if cached_inputs:
-            requires_backends(self, ["torch"])
             if text is None or audio_codes is None or speaker_embeddings is None:
                 raise ValueError("Cached training inputs require `text`, `audio_codes`, and `speaker_embeddings`.")
             if audio is not None:
@@ -233,7 +232,6 @@ class Qwen3TTSProcessor(ProcessorMixin):
         return f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
 
     def _process_chat_inputs(self, text, audio=None, output_labels=False, **kwargs):
-        requires_backends(self, ["torch"])
         output_kwargs = self._merge_kwargs(
             Qwen3TTSProcessorKwargs, tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs
         )

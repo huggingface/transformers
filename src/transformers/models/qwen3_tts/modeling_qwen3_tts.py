@@ -664,7 +664,7 @@ class Qwen3TTSPreTrainedModel(PreTrainedModel):
     config: Qwen3TTSConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["Qwen3DecoderLayer", "Qwen3TTSDecoderLayer"]
+    _no_split_modules = ["Qwen3TTSDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -673,7 +673,6 @@ class Qwen3TTSPreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     # The language model and code predictor record their own outputs; the composite models only pass them on.
     _can_record_outputs = {}
-    config_class = Qwen3TTSConfig
     _supports_cache_class = True
     _supports_static_cache = False
 
@@ -686,7 +685,7 @@ class Qwen3TTSCodePredictorModel(Qwen3TTSPreTrainedModel):
     `ModuleList` instead of a single `embed_tokens`).
     """
 
-    config_class = Qwen3TTSCodePredictorConfig
+    config: Qwen3TTSCodePredictorConfig
     base_model_prefix = "talker.code_predictor.model"
     _can_record_outputs = {
         "hidden_states": Qwen3TTSDecoderLayer,
@@ -792,7 +791,7 @@ class Qwen3TTSCodePredictorModel(Qwen3TTSPreTrainedModel):
 class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin):
     """Wrapper for CodePredictorModel with generation capabilities."""
 
-    config_class = Qwen3TTSCodePredictorConfig
+    config: Qwen3TTSCodePredictorConfig
     base_model_prefix = "talker.code_predictor"
 
     def __init__(self, config: Qwen3TTSCodePredictorConfig, input_hidden_size: int):
@@ -1008,7 +1007,6 @@ class Qwen3TTSModel(Qwen3TTSPreTrainedModel):
 class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerationMixin):
     """Main Qwen3-TTS model for text-to-acoustic generation."""
 
-    config_class = Qwen3TTSConfig
     main_input_name = "input_ids"
     accepts_loss_kwargs = False
 

@@ -393,7 +393,6 @@ class Qwen3TTSTokenizerDecoderHead(nn.Module):
 @auto_docstring
 class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
     config: Qwen3TTSTokenizerDecoderConfig
-    config_class = Qwen3TTSTokenizerDecoderConfig
     base_model_prefix = "decoder"
     _no_split_modules = ["Qwen3TTSTokenizerCode2WavTransformerLayer", "Qwen3TTSTokenizerDecoderLayer"]
 
@@ -430,7 +429,7 @@ class Qwen3TTSTokenizerEncoderModel(MimiEncoderModel):
 
 @auto_docstring
 class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTokenizerBase):
-    config_class = Qwen3TTSTokenizerConfig
+    config: Qwen3TTSTokenizerConfig
     main_input_name = "input_values"
     # The original checkpoint also stores the encoder's own copy of the quantizer, identical to `quantizer`.
     _keys_to_ignore_on_load_unexpected = [r"^encoder\.quantizer\."]
