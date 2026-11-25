@@ -988,50 +988,88 @@ class Molmo3GroundingHead(nn.Module):
         image_features: torch.Tensor,
         pooled_patch_features: torch.Tensor,
     ) -> torch.Tensor:
-        """Prefill version of `add_grounding_feedback`, for the points and masks of the prompt.
+        """Version of `add_grounding_feedback` for the points and masks already in the input sequence (the prompt at
+        prefill, or the full sequence in a forward pass without cache), read from `input_point_ids` and
+        `input_mask_anchors` instead of the grounding state.
 
-        A point is an image token followed by a ViT patch and a location, and takes the next row of `input_point_ids`
-        (`(image token, ViT patch, location)`); a mask is an image token followed by a mask token, and takes the next
-        image token of `input_mask_anchors`. Both are padded with -1.
+        A point is an image token followed by a ViT patch and a location, and takes the next row of `input_point_ids`;
+        a mask is an image token followed by a mask token, and takes the next entry of `input_mask_anchors`.
+
+        Args:
+            inputs_embeds (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`):
+                Input embeddings, with the image features already scattered into the image tokens.
+            input_ids (`torch.Tensor` of shape `(batch_size, sequence_length)`):
+                Indices of the input sequence tokens.
+            input_point_ids (`torch.Tensor` of shape `(batch_size, num_points, 3)`, *optional*):
+                One `(token_index, subpatch_index, location)` triple per point of the prompt, padded with -1:
+
+                - token_index is the index of the image token among all image tokens of the sample, across all its
+                  images or video frames, low-resolution tokens included.
+                - subpatch_index is the slot of the ViT patch in the pooling window of token_index (a column of
+                  `token_pooling`), not the index of the ViT patch itself.
+                - location is the cell of the point in the `patch_location x patch_location` grid the ViT patch is
+                  split into, `location_x * patch_location + location_y`.
+            input_mask_anchors (`torch.Tensor` of shape `(batch_size, num_anchors)`, *optional*):
+                One mask anchor per segmentation mask of the prompt, in prompt order, padded with -1. A mask anchor
+                is the image token the mask is anchored on, with the same indexing as the token_index of
+                `input_point_ids`. That token's image features are added to the embedding after the mask token.
+            token_pooling (`torch.Tensor` of shape `(batch_size, num_tokens, pooling_size)`):
+                Flat ViT patch index of each slot of each image token, `-1` for padding.
+            image_features (`torch.Tensor` of shape `(num_image_tokens, hidden_size)`):
+                Adapter output of every image token of the batch.
+            pooled_patch_features (`torch.Tensor` of shape `(batch_size, num_tokens, pooling_size, vision_feature_size)`):
+                Features of the ViT patches pooled by each image token.
+
+        Returns:
+            `torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`: The input embeddings with the point
+            and mask feedback added.
         """
         config = self.config
         select_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
         selects_token = torch.isin(input_ids, torch.tensor(select_token_ids, device=input_ids.device))
         next_ids = F.pad(input_ids[:, 1:], [0, 1], value=-1)
+
         # An image token followed by neither ends a list of points
         is_point = selects_token & (next_ids == config.point_subpatch_id)
         is_mask = selects_token & (next_ids == config.seg_mask_id)
         token_counts = (token_pooling >= 0).any(-1).sum(-1)
         offsets = F.pad(token_counts.cumsum(0)[:-1], [1, 0])
         inputs_embeds = inputs_embeds.clone()
-        for b in range(input_ids.shape[0]):
-            points = input_point_ids[b] if input_point_ids is not None else input_ids.new_zeros(0, 3)
-            points = points[points[:, 0] >= 0]
-            anchors = input_mask_anchors[b] if input_mask_anchors is not None else input_ids.new_zeros(0)
-            anchors = anchors[anchors >= 0]
-            point_positions = is_point[b].nonzero()[:, 0]
-            mask_positions = is_mask[b].nonzero()[:, 0]
-            subpatch_positions = (input_ids[b] == config.point_subpatch_id).nonzero()[:, 0]
-            location_positions = (input_ids[b] == config.point_loc_id).nonzero()[:, 0]
+
+        for idx in range(input_ids.shape[0]):
+            point_ids = input_point_ids[idx] if input_point_ids is not None else input_ids.new_zeros(0, 3)
+            point_ids = point_ids[point_ids[:, 0] >= 0]
+            mask_anchors = input_mask_anchors[idx] if input_mask_anchors is not None else input_ids.new_zeros(0)
+            mask_anchors = mask_anchors[mask_anchors >= 0]
+            point_positions = is_point[idx].nonzero()[:, 0]
+            mask_positions = is_mask[idx].nonzero()[:, 0]
+            subpatch_positions = (input_ids[idx] == config.point_subpatch_id).nonzero()[:, 0]
+            location_positions = (input_ids[idx] == config.point_loc_id).nonzero()[:, 0]
+
             if not (
-                len(points) == len(point_positions) == len(subpatch_positions) == len(location_positions)
-                and len(anchors) == len(mask_positions)
+                len(point_ids) == len(point_positions) == len(subpatch_positions) == len(location_positions)
+                and len(mask_anchors) == len(mask_positions)
             ):
                 raise ValueError(
                     f"The prompt has {len(point_positions)} points and {len(mask_positions)} masks, but "
-                    f"`input_point_ids` has {len(points)} and `input_mask_anchors` {len(anchors)}. Pass each earlier "
-                    "answer with its `grounding` (see `Molmo3Processor.parse_response`) and points as `points` "
+                    f"`input_point_ids` has {len(point_ids)} and `input_mask_anchors` {len(mask_anchors)}. Pass each "
+                    "earlier answer with its `grounding` (see `Molmo3Processor.parse_response`) and points as `points` "
                     "content blocks, or the `point_ids` and `mask_anchors` of its grounding to the model."
                 )
-            if len(anchors):
-                inputs_embeds[b, mask_positions + 1] += image_features[offsets[b] + anchors].to(inputs_embeds.dtype)
-            if not len(points):
+            if len(mask_anchors):
+                inputs_embeds[idx, mask_positions + 1] += image_features[offsets[idx] + mask_anchors].to(
+                    inputs_embeds.dtype
+                )
+            if not len(point_ids):
                 continue
-            token, subpatch, location = points.unbind(-1)
-            inputs_embeds[b, point_positions + 1] += image_features[offsets[b] + token].to(inputs_embeds.dtype)
-            features = self.subpatch_hidden(pooled_patch_features[b, token, subpatch])
-            inputs_embeds[b, subpatch_positions + 1] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
-            inputs_embeds[b, location_positions + 1] += self.location_embedding(location).to(inputs_embeds.dtype)
+
+            token_index, subpatch_index, location = point_ids.unbind(-1)
+            inputs_embeds[idx, point_positions + 1] += image_features[offsets[idx] + token_index].to(
+                inputs_embeds.dtype
+            )
+            features = self.subpatch_hidden(pooled_patch_features[idx, token_index, subpatch_index])
+            inputs_embeds[idx, subpatch_positions + 1] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
+            inputs_embeds[idx, location_positions + 1] += self.location_embedding(location).to(inputs_embeds.dtype)
         return inputs_embeds
 
     def token_logits(self, hidden_states: torch.Tensor, b: int, state: Molmo3GroundingState) -> torch.Tensor:
