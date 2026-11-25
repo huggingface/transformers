@@ -501,8 +501,8 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             return_tensors="pt",
             processor_kwargs={**(processor_kwargs or {}), "return_metadata": True},
         ).to(torch_device)
-        # The image sizes are not a model input, and stay with the inputs for `post_process_grounding`
-        image_sizes = inputs.pop("image_sizes", None)
+        # The image layouts are not a model input, and stay with the inputs for `post_process_grounding`
+        image_layouts = inputs.pop("image_layouts", None)
         output = self.model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
@@ -510,19 +510,13 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             return_dict_in_generate=True,
             output_logits=True,
         )
-        inputs["image_sizes"] = image_sizes
+        inputs["image_layouts"] = image_layouts
         generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
         return output, generated_ids, inputs
 
     def post_process_grounding(self, generated_ids, output, inputs):
         return self.processor.post_process_grounding(
-            generated_ids,
-            output.grounding,
-            image_sizes=inputs["image_sizes"],
-            image_grids=inputs["image_grids"],
-            image_num_crops=inputs["image_num_crops"],
-            image_token_pooling=inputs["image_token_pooling"],
-            image_patch_position_ids=inputs["image_patch_position_ids"],
+            generated_ids, output.grounding, image_layouts=inputs["image_layouts"]
         )
 
     # TODO: inline
@@ -772,7 +766,8 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         inputs = self.processor(
             text=prompt, videos=[frames], video_metadata=[video_metadata], return_metadata=True, return_tensors="pt"
         ).to(torch_device)
-        video_metadata = inputs.pop("video_metadata")
+        inputs.pop("video_metadata")
+        video_layouts = inputs.pop("video_layouts")
         output = self.model.generate(
             **inputs, max_new_tokens=128, do_sample=False, return_dict_in_generate=True, output_logits=True
         )
@@ -785,12 +780,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(output.grounding[0].point_ids, [(37, 7, 7), (50, 7, 3)])
 
         ((element,),) = self.processor.post_process_grounding(
-            generated_ids,
-            output.grounding,
-            video_metadata=video_metadata,
-            video_grids=inputs["video_grids"],
-            video_token_pooling=inputs["video_token_pooling"],
-            video_patch_position_ids=inputs["video_patch_position_ids"],
+            generated_ids, output.grounding, video_layouts=video_layouts
         )
         self.assertEqual((element["type"], element["label"]), ("video_points", "towers"))
         self.assertEqual(element["timestamps"].tolist(), [0.0, 0.0])

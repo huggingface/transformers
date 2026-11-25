@@ -78,29 +78,21 @@ inputs = processor.apply_chat_template(
     return_tensors="pt",
     processor_kwargs={"return_metadata": True},
 ).to(model.device)
-# The (height, width) of the images of each prompt, which is not a model input
-image_sizes = inputs.pop("image_sizes")
+
+image_layouts = inputs.pop("image_layouts")
 output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
 generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
 
 print(processor.decode(generated_ids[0], skip_special_tokens=True))  # <points coords="1">spoon.</points>
-groundings = processor.post_process_grounding(
-    generated_ids,
-    output.grounding,
-    image_sizes=image_sizes,
-    image_grids=inputs["image_grids"],
-    image_num_crops=inputs["image_num_crops"],
-    image_token_pooling=inputs["image_token_pooling"],
-    image_patch_position_ids=inputs["image_patch_position_ids"],
-)
+groundings = processor.post_process_grounding(generated_ids, output.grounding, image_layouts=image_layouts)
 print(groundings[0][0]["label"], groundings[0][0]["points"])  # spoon. tensor([[366.8, 281.5]])
 ```
 
 [`~Molmo3Processor.post_process_grounding`] returns, for each sequence, one dict per grounding tag of its answer, with
 its `type` and `label`: `points` (with the `image_index` and `(x, y)` pixel coordinates of each point), `points_3d`
 (adds a `depth` in meters), `points_normal`, `video_points` and `video_tracks` (with `timestamps`), or `segmentation`
-(boolean `masks` the size of their image). For a video, pass the `video_metadata`, `video_grids`,
-`video_token_pooling` and `video_patch_position_ids` returned by the processor instead of the `image_*` outputs.
+(boolean `masks` the size of their image). For a video, pass the `video_layouts` returned by the processor instead
+of the `image_layouts`.
 
 ### Multi-turn chat
 

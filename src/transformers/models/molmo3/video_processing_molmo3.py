@@ -28,7 +28,7 @@ from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILIma
 from ...processing_utils import Unpack, VideosKwargs
 from ...utils import TensorType, auto_docstring, logging
 from ...video_processing_utils import BaseVideoProcessor
-from ...video_utils import VideoMetadata
+from ...video_utils import VideoInput, VideoMetadata
 
 
 logger = logging.get_logger(__name__)
@@ -259,8 +259,9 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         all_crops: list[torch.Tensor] = []
         all_pooled: list[torch.Tensor] = []
         all_grids: list[torch.Tensor] = []
-        # Difference to Molmo2 which doesn't have all_positions
+        # Difference to Molmo2 which doesn't have all_positions and layouts
         all_video_patch_position_ids: list[torch.Tensor] = []
+        layouts: list[dict] = []
         patch_offset = 0
 
         for video in videos:
@@ -278,11 +279,13 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
                 image_pooling_w=image_pooling_w,
             )
             num_frames, patches_per_frame = patches.shape[:2]
-            frame_offsets = (
-                patch_offset + torch.arange(num_frames, device=pooling_indices.device) * patches_per_frame
-            ).view(-1, 1, 1)
-            pooled_indices = torch.where(pooling_indices >= 0, pooling_indices + frame_offsets, pooling_indices)
-            all_pooled.append(pooled_indices.reshape(-1, pooling_indices.shape[-1]))
+            frame_offsets = (torch.arange(num_frames, device=pooling_indices.device) * patches_per_frame).view(
+                -1, 1, 1
+            )
+            # The patches pooled by each token, among the patches of the video
+            token_patch_indices = torch.where(pooling_indices >= 0, pooling_indices + frame_offsets, -1)
+            token_patch_indices = token_patch_indices.reshape(-1, pooling_indices.shape[-1])
+            all_pooled.append(torch.where(token_patch_indices >= 0, token_patch_indices + patch_offset, -1))
             all_crops.append(patches)
             patch_offset += num_frames * patches_per_frame
 
@@ -296,8 +299,20 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
                 torch.arange(crop_patches, device=patches.device),
                 indexing="ij",
             )
-            all_video_patch_position_ids.append(
-                torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3)
+            video_patch_position_ids = torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3)
+            all_video_patch_position_ids.append(video_patch_position_ids)
+            # All the patches of a video are on the patch grid of its frames. Its timestamps are set in `preprocess`.
+            layouts.append(
+                {
+                    "height": video.shape[-2],
+                    "width": video.shape[-1],
+                    "token_patch_indices": token_patch_indices.cpu(),
+                    "patch_positions": video_patch_position_ids.reshape(-1, 3).cpu(),
+                    "grid_size": (crop_patches, crop_patches),
+                    "num_low_res_tokens": 0,
+                    "token_offset": 0,
+                    "timestamps": None,
+                }
             )
 
         data = {
@@ -305,8 +320,25 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
             "video_token_pooling": torch.cat(all_pooled, dim=0),
             "video_grids": torch.stack(all_grids, dim=0),
             "video_patch_position_ids": torch.cat(all_video_patch_position_ids, dim=0),
+            # The layout of each video, to map between pixel coordinates and point ids (see
+            # `Molmo3Processor.post_process_grounding`)
+            "video_layouts": layouts,
         }
-        return BatchFeature(data, tensor_type=return_tensors)
+        return BatchFeature(data, tensor_type=return_tensors, skip_tensor_conversion=["video_layouts"])
+
+    @auto_docstring
+    def preprocess(self, videos: VideoInput, **kwargs: Unpack[Molmo3VideoProcessorKwargs]) -> BatchFeature:
+        # The timestamps of the frames of the videos are only known from their metadata
+        return_metadata = kwargs.get("return_metadata", self.return_metadata)
+        outputs = super().preprocess(videos, **{**kwargs, "return_metadata": True})
+        for layout, metadata, grid in zip(outputs["video_layouts"], outputs["video_metadata"], outputs["video_grids"]):
+            # The timestamps of the frames in the prompt, as `Molmo3Processor.replace_video_token` writes them
+            fps = metadata.fps if metadata.fps is not None else self.max_fps
+            frames_indices = metadata.frames_indices if metadata.frames_indices is not None else range(int(grid[0]))
+            layout["timestamps"] = torch.tensor(list(frames_indices), dtype=torch.float32) / fps
+        if not return_metadata:
+            outputs.pop("video_metadata")
+        return outputs
 
 
 __all__ = ["Molmo3VideoProcessor"]

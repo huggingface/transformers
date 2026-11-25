@@ -435,9 +435,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
         crop_size = size.height
         image_pooling_h, image_pooling_w = pooling_size
-        # The (height, width) of each image of each sample before resizing, to map between pixel coordinates and
-        # point ids. Kept as a list so it stays on CPU and is never moved to the processing device.
-        image_sizes = [[list(image.shape[-2:]) for image in sample] for sample in images]
+        num_images = [len(sample) for sample in images]
         # The position of each image within its sample
         positions = [position for sample in images for position in range(len(sample))]
         images = [image for sample in images for image in sample]
@@ -482,25 +480,46 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             all_crops.append(crops)
             patch_offset += crops.shape[0] * crops.shape[1]
 
-        # Difference to Molmo2 which doesn't have patch_position_ids
-        patch_position_ids = []
-        for image, position in zip(images, positions):
+        # Difference to Molmo2 which doesn't have patch_position_ids and layouts
+        patch_position_ids, layouts, token_offset = [], [], 0
+        for image, grid, pooled_indices, position in zip(images, grids, pooled, positions):
             image_patch_position_ids = get_image_patch_position_ids(
                 image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
+            )
+            # The patches of the high-resolution crops, outside the overlap margins, are on the patch grid
+            image_patch_positions = image_patch_position_ids.reshape(-1, 3)
+            is_on_grid = image_patch_positions[:, :1] == 1
+            patch_positions = torch.where(is_on_grid, image_patch_positions * torch.tensor([0, 1, 1]), -1)
+            token_offset = 0 if position == 0 else token_offset + len(layouts[-1]["token_patch_indices"])
+            layouts.append(
+                {
+                    "height": image.shape[-2],
+                    "width": image.shape[-1],
+                    "token_patch_indices": pooled_indices.cpu(),
+                    "patch_positions": patch_positions,
+                    "grid_size": tuple((patch_positions[:, 1:].amax(0) + 1).tolist()),
+                    "num_low_res_tokens": int(grid[0] * grid[1]),
+                    "token_offset": token_offset,
+                    "timestamps": None,
+                }
             )
             # Each image of a sample takes two time steps: one for its global crop and one for its high-resolution crops
             image_patch_position_ids[..., 0] += 2 * position
             patch_position_ids.append(image_patch_position_ids)
 
+        layouts = iter(layouts)
         data = {
             "pixel_values": torch.cat(all_crops, dim=0),
             "image_token_pooling": torch.cat(all_pooled, dim=0),
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
             "image_patch_position_ids": torch.cat(patch_position_ids).to(device),
-            "image_sizes": image_sizes,
+            # The layout of each image of each sample, to map between pixel coordinates and point ids (see
+            # `Molmo3Processor.post_process_grounding`). Kept as a list so it stays on CPU and is never moved to the
+            # processing device.
+            "image_layouts": [[next(layouts) for _ in range(count)] for count in num_images],
         }
-        return BatchFeature(data=data, tensor_type=return_tensors, skip_tensor_conversion=["image_sizes"])
+        return BatchFeature(data=data, tensor_type=return_tensors, skip_tensor_conversion=["image_layouts"])
 
     def get_number_of_image_patches(self, height: int, width: int, images_kwargs=None) -> int:
         image_grid, _ = self.get_image_grid_and_crops(height, width, images_kwargs)
