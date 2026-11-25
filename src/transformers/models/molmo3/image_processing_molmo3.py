@@ -195,6 +195,47 @@ def build_resized_image(
     return resized, resized_index_grid
 
 
+def get_image_patch_position_ids(
+    height: int, width: int, max_crops: int, overlap_margins: list[int], crop_size: int, patch_size: int
+) -> torch.Tensor:
+    """
+    The `(time, row, column)` position of each ViT patch of an image, of shape `(num_crops, patches_per_crop, 3)`, in
+    the order of the crops of `_build_overlapping_crops`: time 0 and its patch grid for the patches of the global crop,
+    time 1 and the position in the resized image for the patches of the high-resolution crops, and zeros for the
+    patches in the overlap margins, which no image token pools.
+    """
+    left_margin, right_margin = overlap_margins
+    crop_patches = crop_size // patch_size
+    tiling_h, tiling_w, _, _ = compute_crop_geometry(height, width, max_crops, overlap_margins, crop_size, patch_size)
+
+    def axis_positions(num_crops: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # Along one axis: the position in the resized image of each patch of each crop, and whether it is outside the
+        # overlap margins. The margins are dropped on the sides where a crop overlaps its neighbour.
+        positions = torch.arange(num_crops)[:, None] * (crop_patches - left_margin - right_margin)
+        positions = positions + torch.arange(crop_patches)
+        is_kept = torch.ones(num_crops, crop_patches, dtype=torch.bool)
+        is_kept[1:, :left_margin] = False
+        is_kept[:-1, crop_patches - right_margin :] = False
+        return positions, is_kept
+
+    rows, is_row_kept = axis_positions(tiling_h)
+    cols, is_col_kept = axis_positions(tiling_w)
+    # (tiling_h, tiling_w, crop_patches, crop_patches), as the patches of the high-resolution crops
+    shape = (tiling_h, tiling_w, crop_patches, crop_patches)
+    rows, cols = rows[:, None, :, None].expand(shape), cols[None, :, None, :].expand(shape)
+    is_kept = is_row_kept[:, None, :, None] & is_col_kept[None, :, None, :]
+    high_res_positions = torch.stack([torch.ones_like(rows), rows, cols], dim=-1) * is_kept[..., None]
+
+    global_rows, global_cols = torch.meshgrid(torch.arange(crop_patches), torch.arange(crop_patches), indexing="ij")
+    global_positions = torch.stack([torch.zeros_like(global_rows), global_rows, global_cols], dim=-1)
+    return torch.cat(
+        [
+            global_positions.reshape(1, crop_patches * crop_patches, 3),
+            high_res_positions.reshape(tiling_h * tiling_w, crop_patches * crop_patches, 3),
+        ]
+    )
+
+
 @auto_docstring
 class Molmo3ImageProcessor(TorchvisionBackend):
     valid_kwargs = Molmo3ImageProcessorKwargs
@@ -394,6 +435,9 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
         crop_size = size.height
         image_pooling_h, image_pooling_w = pooling_size
+        # The (height, width) of each image of each sample before resizing, to map between pixel coordinates and
+        # point ids. Kept as a list so it stays on CPU and is never moved to the processing device.
+        image_sizes = [[list(image.shape[-2:]) for image in sample] for sample in images]
         # The position of each image within its sample
         positions = [position for sample in images for position in range(len(sample))]
         images = [image for sample in images for image in sample]
@@ -439,20 +483,14 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             patch_offset += crops.shape[0] * crops.shape[1]
 
         # Difference to Molmo2 which doesn't have patch_position_ids
-        images_kwargs = {
-            "size": size,
-            "max_crops": max_crops,
-            "overlap_margins": overlap_margins,
-            "patch_size": patch_size,
-            "pooling_size": pooling_size,
-        }
         patch_position_ids = []
         for image, position in zip(images, positions):
-            image_position_ids = self.get_image_layout(image.shape[-2], image.shape[-1], images_kwargs)
-            image_position_ids = image_position_ids["patch_position_ids"]
+            image_patch_position_ids = get_image_patch_position_ids(
+                image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
+            )
             # Each image of a sample takes two time steps: one for its global crop and one for its high-resolution crops
-            image_position_ids[..., 0] += 2 * position
-            patch_position_ids.append(image_position_ids)
+            image_patch_position_ids[..., 0] += 2 * position
+            patch_position_ids.append(image_patch_position_ids)
 
         data = {
             "pixel_values": torch.cat(all_crops, dim=0),
@@ -460,8 +498,9 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
             "image_patch_position_ids": torch.cat(patch_position_ids).to(device),
+            "image_sizes": image_sizes,
         }
-        return BatchFeature(data=data, tensor_type=return_tensors)
+        return BatchFeature(data=data, tensor_type=return_tensors, skip_tensor_conversion=["image_sizes"])
 
     def get_number_of_image_patches(self, height: int, width: int, images_kwargs=None) -> int:
         image_grid, _ = self.get_image_grid_and_crops(height, width, images_kwargs)
@@ -502,74 +541,6 @@ class Molmo3ImageProcessor(TorchvisionBackend):
         """Images nested per sample: the time positions of the patches continue across the images of a sample."""
         images = self.fetch_images(images)
         return make_nested_list_of_images(images, expected_ndims=expected_ndims)
-
-    # TODO: cleanup
-    def get_image_layout(self, height: int, width: int, images_kwargs: dict | None = None) -> dict:
-        """
-        How an image of the given size is tiled, which does not depend on its pixels.
-
-        Returns a dict with:
-            - `mapping`: `(rows, cols)` index of the ViT patch (counting the global crop first) of each patch of the
-              resized image the high-resolution crops cover.
-            - `token_pooling`: `(num_tokens, pool_h * pool_w)` ViT patches pooled by each image token, low-resolution
-              tokens first, `-1` for padding.
-            - `patch_position_ids`: `(num_crops, num_patches, 3)` (time, row, column) of each ViT patch: time 0 and
-              the patch grid for the global crop, time 1 and the position in the resized image for the high-resolution
-              patches, and zeros for the patches in the overlap margins.
-            - `num_global_tokens`: number of low-resolution tokens.
-            - `pooling_size`: `(pool_h, pool_w)` ViT patches pooled by each image token.
-        """
-        images_kwargs = images_kwargs or {}
-        max_crops = images_kwargs.get("max_crops", self.max_crops)
-        overlap_margins = images_kwargs.get("overlap_margins", self.overlap_margins)
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        pooling_h, pooling_w = images_kwargs.get("pooling_size", self.pooling_size)
-        size = images_kwargs.get("size", self.size)
-        crop_size = size["height"] if isinstance(size, dict) else size.height
-
-        left_margin, right_margin = overlap_margins
-        crop_patches = crop_size // patch_size
-        patches_per_crop = crop_patches * crop_patches
-        tiling_h, tiling_w, canvas_height, canvas_width = compute_crop_geometry(
-            height, width, max_crops, overlap_margins, crop_size, patch_size
-        )
-
-        # Same patch index grid as `_build_overlapping_crops`
-        patch_index_grid = torch.arange(tiling_h * tiling_w * patches_per_crop).reshape(
-            tiling_h, tiling_w, crop_patches, crop_patches
-        )
-        if left_margin:
-            patch_index_grid[1:, :, :left_margin, :] = -1
-            patch_index_grid[:, 1:, :, :left_margin] = -1
-        if right_margin:
-            patch_index_grid[:-1, :, -right_margin:, :] = -1
-            patch_index_grid[:, :-1, :, -right_margin:] = -1
-        patch_index_grid = patch_index_grid.permute(0, 2, 1, 3).reshape(-1)
-        mapping = patch_index_grid[patch_index_grid >= 0].reshape(
-            canvas_height // patch_size, canvas_width // patch_size
-        )
-        mapping = mapping + patches_per_crop
-
-        global_pooling, _, _ = arange_for_pooling(
-            torch.arange(patches_per_crop).reshape(crop_patches, crop_patches), pooling_h, pooling_w
-        )
-        high_res_pooling, _, _ = arange_for_pooling(mapping, pooling_h, pooling_w)
-        token_pooling = torch.cat([global_pooling, high_res_pooling])
-
-        patch_position_ids = torch.zeros(1 + tiling_h * tiling_w, patches_per_crop, 3, dtype=torch.long)
-        patch_position_ids[0, :, 1] = torch.arange(patches_per_crop) // crop_patches
-        patch_position_ids[0, :, 2] = torch.arange(patches_per_crop) % crop_patches
-        rows, cols = torch.meshgrid(torch.arange(mapping.shape[0]), torch.arange(mapping.shape[1]), indexing="ij")
-        patch_position_ids.view(-1, 3)[mapping.reshape(-1)] = torch.stack(
-            [torch.ones_like(rows), rows, cols], dim=-1
-        ).reshape(-1, 3)
-        return {
-            "mapping": mapping,
-            "token_pooling": token_pooling,
-            "patch_position_ids": patch_position_ids,
-            "num_global_tokens": len(global_pooling),
-            "pooling_size": (pooling_h, pooling_w),
-        }
 
 
 __all__ = ["Molmo3ImageProcessor"]

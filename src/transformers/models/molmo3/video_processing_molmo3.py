@@ -308,26 +308,5 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         }
         return BatchFeature(data, tensor_type=return_tensors)
 
-    def get_video_layout(self, num_frames: int, videos_kwargs: dict | None = None) -> dict:
-        """
-        How the frames of a video are tiled, which does not depend on their pixels.
-
-        Returns a dict with:
-            - `mapping`: `(rows, cols)` index of the ViT patch of each patch of a frame.
-            - `token_pooling`: `(num_tokens, pool_h * pool_w)` ViT patches pooled by each video token, frame by frame,
-              `-1` for padding.
-        """
-        videos_kwargs = videos_kwargs or {}
-        size = videos_kwargs.get("size", self.size)
-        patch_size = videos_kwargs.get("patch_size", self.patch_size)
-        pooling_h, pooling_w = videos_kwargs.get("pooling_size", self.pooling_size)
-        crop_patches = size["height"] // patch_size
-        mapping = torch.arange(crop_patches * crop_patches).reshape(crop_patches, crop_patches)
-        pooling, _, _ = arange_for_pooling(mapping, pooling_h, pooling_w)
-        token_pooling = torch.cat(
-            [torch.where(pooling >= 0, pooling + frame * mapping.numel(), -1) for frame in range(num_frames)]
-        )
-        return {"mapping": mapping, "token_pooling": token_pooling}
-
 
 __all__ = ["Molmo3VideoProcessor"]

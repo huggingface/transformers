@@ -86,6 +86,12 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def image(height=100, width=150):
         return Image.fromarray(np.random.randint(255, size=(height, width, 3), dtype=np.uint8))
 
+    @staticmethod
+    def image_outputs(inputs):
+        """The outputs of the processor that `post_process_grounding` takes for prompts with images."""
+        names = ("image_sizes", "image_grids", "image_num_crops", "image_token_pooling", "image_patch_position_ids")
+        return {name: inputs[name] for name in names}
+
     def test_parse_response_round_trip(self):
         """An answer's points and masks, passed back through the chat template, become `input_point_ids`."""
         processor = self.get_processor()
@@ -197,15 +203,21 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertIn(f'What is at <points coords="{block}1{block}2{POINT_PATCH}"/>', prompt)
 
         inputs = processor.apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            processor_kwargs={"return_metadata": True},
         )
+        self.assertEqual(inputs["image_sizes"], [[[120, 90]]])
         point_ids = inputs["input_point_ids"][0].tolist()
         # The points are listed in the order of their image tokens
         self.assertEqual(point_ids, sorted(point_ids))
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
         grounding = Molmo3GroundingOutput(point_ids=point_ids, mask_anchors=[], mask_scores=[])
-        ((element,),) = processor.post_process_grounding([generated_ids], [grounding], image_sizes=[[(120, 90)]])
+        ((element,),) = processor.post_process_grounding([generated_ids], [grounding], **self.image_outputs(inputs))
         self.assertEqual(element["image_index"].tolist(), [0, 0])
         for x, y in [(80, 10), (9, 108)]:
             distances = (element["points"] - torch.tensor([x, y])).abs().max(-1).values
@@ -228,12 +240,18 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # The metadata needed for the layout is only returned when asked for
         self.assertNotIn("video_metadata", processor(**call_kwargs))
         inputs = processor(**call_kwargs, return_metadata=True)
-        video_metadata = inputs.pop("video_metadata")
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
         point_ids = inputs["input_point_ids"][0].tolist()
         grounding = Molmo3GroundingOutput(point_ids=point_ids, mask_anchors=[], mask_scores=[])
-        ((element,),) = processor.post_process_grounding([generated_ids], [grounding], video_metadata=video_metadata)
+        ((element,),) = processor.post_process_grounding(
+            [generated_ids],
+            [grounding],
+            video_metadata=inputs["video_metadata"],
+            video_grids=inputs["video_grids"],
+            video_token_pooling=inputs["video_token_pooling"],
+            video_patch_position_ids=inputs["video_patch_position_ids"],
+        )
         self.assertEqual(element["type"], "video_points")
         self.assertEqual(element["timestamps"].tolist(), [2.0])
         torch.testing.assert_close(element["points"], torch.tensor([[20.0, 50.0]]), atol=4, rtol=0)
@@ -244,7 +262,10 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         image = self.image(height=120, width=90)
         point = f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}"/>'
         inputs = processor(
-            text=processor.image_token + point, images=[image], grounding=[[{"coordinates": [{"x": 30, "y": 70}]}]]
+            text=processor.image_token + point,
+            images=[image],
+            grounding=[[{"coordinates": [{"x": 30, "y": 70}]}]],
+            return_metadata=True,
         )
         point_ids = [tuple(ids) for ids in inputs["input_point_ids"][0].tolist()]
         answer = (
@@ -252,14 +273,14 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             f'<seg coords="{POINT_PATCH}{SEG_MASK}{POINT_PATCH}">a blob</seg>.<|im_end|>'
         )
         generated_ids = processor.tokenizer.encode(answer, add_special_tokens=False)
-        num_tokens, pooling = processor.image_processor.get_image_layout(120, 90)["token_pooling"].shape
+        num_tokens, pooling = inputs["image_token_pooling"].shape
         grounding = Molmo3GroundingOutput(
             point_ids=point_ids,
             mask_anchors=[point_ids[0][0]],
             mask_scores=[torch.ones(num_tokens, pooling, processor.patch_location**2)],
         )
         ((points, segmentation),) = processor.post_process_grounding(
-            [generated_ids], [grounding], image_sizes=[[(120, 90)]]
+            [generated_ids], [grounding], **self.image_outputs(inputs)
         )
 
         self.assertEqual((points["type"], points["label"]), ("points", "a dot"))
@@ -273,8 +294,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertTrue(mask.all())
 
     def test_post_process_grounding_batched(self):
-        """Each sequence of a batch is decoded with the images of its own prompt, with the processor kwargs of the
-        prompts."""
+        """Each sequence of a batch is decoded with the images of its own prompt, as the processor processed them."""
         processor = self.get_processor()
         point = f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}"/>'
         text = [processor.image_token * 2 + point, processor.image_token + point]
@@ -287,8 +307,10 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             grounding=[[{"coordinates": points}] for points in coordinates],
             max_crops=1,
             padding=True,
+            return_metadata=True,
             return_tensors="pt",
         )
+        self.assertEqual(inputs["image_sizes"], [[list(size) for size in sample] for sample in sizes])
 
         generated_ids = processor.tokenizer(
             [point + "<|im_end|>", point + "<|im_end|>"], add_special_tokens=False, padding=True
@@ -297,7 +319,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             Molmo3GroundingOutput(point_ids=[tuple(ids)], mask_anchors=[], mask_scores=[])
             for ids in inputs["input_point_ids"][:, 0].tolist()
         ]
-        elements = processor.post_process_grounding(generated_ids, groundings, image_sizes=sizes, max_crops=1)
+        elements = processor.post_process_grounding(generated_ids, groundings, **self.image_outputs(inputs))
         for (element,), points in zip(elements, coordinates):
             self.assertEqual(element["image_index"].tolist(), [points[0]["mm_ix"]])
             expected = torch.tensor([[points[0]["x"], points[0]["y"]]], dtype=torch.float32)

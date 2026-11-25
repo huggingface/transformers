@@ -492,10 +492,17 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def image(name):
         return load_image(IMAGE_URL.format(name))
 
-    def _generate(self, messages, max_new_tokens, **kwargs):
+    def _generate(self, messages, max_new_tokens, processor_kwargs=None):
         inputs = self.processor.apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt", **kwargs
+            messages,
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            processor_kwargs={**(processor_kwargs or {}), "return_metadata": True},
         ).to(torch_device)
+        # The image sizes are not a model input, and stay with the inputs for `post_process_grounding`
+        image_sizes = inputs.pop("image_sizes", None)
         output = self.model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
@@ -503,8 +510,20 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             return_dict_in_generate=True,
             output_logits=True,
         )
+        inputs["image_sizes"] = image_sizes
         generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
-        return output, generated_ids
+        return output, generated_ids, inputs
+
+    def post_process_grounding(self, generated_ids, output, inputs):
+        return self.processor.post_process_grounding(
+            generated_ids,
+            output.grounding,
+            image_sizes=inputs["image_sizes"],
+            image_grids=inputs["image_grids"],
+            image_num_crops=inputs["image_num_crops"],
+            image_token_pooling=inputs["image_token_pooling"],
+            image_patch_position_ids=inputs["image_patch_position_ids"],
+        )
 
     # TODO: inline
     def assert_logits(self, output, expected, atol):
@@ -522,7 +541,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 "content": [{"type": "text", "text": "Explain in one sentence why the sky is usually blue."}],
             }
         ]
-        output, generated_ids = self._generate(messages, max_new_tokens=40)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=40)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-10.9375, -10.8125, -12.5625, -13.9375, -15.0625]]}
@@ -552,7 +571,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             }
         ]
         # The 12th token is a near-tie ("likely" / "identified") that flips between runs on the same GPU
-        output, generated_ids = self._generate(messages, max_new_tokens=11)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=11)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-10.75, -7.21875, -11.25, -10.5625, -16.375]]}
@@ -573,7 +592,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 "content": [{"type": "image", "image": image}, {"type": "text", "text": "Point to the spoon."}],
             }
         ]
-        output, generated_ids = self._generate(messages, max_new_tokens=64)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-17.75, -15.0, -15.8125, -14.9375, -17.5]]}
@@ -590,9 +609,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         )
         self.assertEqual(output.grounding[0].point_ids, [(578, 0, 1)])
 
-        (element,) = self.processor.post_process_grounding(
-            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
-        )[0]
+        (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual((element["type"], element["label"]), ("points", "spoon."))
         self.assertEqual(element["image_index"].tolist(), [0])
         self.assert_points(element, [[366.8, 281.5]])
@@ -608,7 +625,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ],
             }
         ]
-        output, generated_ids = self._generate(messages, max_new_tokens=128)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=128)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-15.25, -13.125, -14.0625, -12.0625, -15.6875]]}
@@ -620,9 +637,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             self.processor.decode(generated_ids[0], skip_special_tokens=True),
             'Counting the <points coords="12">patches on the suit</points> shows a total of 2.',
         )
-        (element,) = self.processor.post_process_grounding(
-            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
-        )[0]
+        (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual((element["type"], element["label"]), ("points", "patches on the suit"))
         self.assert_points(element, [[304.7, 354.8], [171.1, 382.6]])
 
@@ -634,7 +649,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 "content": [{"type": "image", "image": image}, {"type": "text", "text": "Cut out the cat."}],
             }
         ]
-        output, generated_ids = self._generate(messages, max_new_tokens=64)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-17.5, -15.375, -16.125, -15.375, -17.875]]}
@@ -649,9 +664,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         )
         self.assertEqual(output.grounding[0].mask_anchors, [276])
 
-        (element,) = self.processor.post_process_grounding(
-            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
-        )[0]
+        (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual((element["type"], element["label"]), ("segmentation", "cat"))
         self.assertEqual(element["image_index"].tolist(), [0])
         (mask,) = element["masks"]
@@ -672,7 +685,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ],
             }
         ]
-        output, generated_ids = self._generate(messages, max_new_tokens=128)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=128)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-11.9375, -9.25, -10.5625, -9.1875, -11.75]]}
@@ -680,9 +693,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_ids, [(319, 1, 5), (350, 0, 1), (1024, 0, 4)])
 
-        element = self.processor.post_process_grounding(
-            generated_ids, output.grounding, image_sizes=[[image.size[::-1] for image in images]]
-        )[0][0]
+        element = self.post_process_grounding(generated_ids, output, inputs)[0][0]
         self.assertEqual(element["image_index"].tolist(), [0, 0, 1])
         self.assert_points(element, [[170.4, 115.3], [315.0, 137.5], [291.8, 227.2]])
 
@@ -706,7 +717,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
         self.assertEqual(inputs["input_point_ids"].tolist(), [[[308, 3, 4], [320, 2, 6], [665, 2, 5]]])
-        output, generated_ids = self._generate(messages, max_new_tokens=64)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-18.125, -15.0625, -16.375, -15.625, -17.75]]}
@@ -714,9 +725,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_ids, [(308, 3, 4), (320, 2, 6), (665, 2, 5)])
 
-        (element,) = self.processor.post_process_grounding(
-            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
-        )[0]
+        (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual(element["type"], "points_3d")
         self.assert_points(element, [[460.5, 101.6], [204.5, 129.4], [204.5, 460.5]])
         # The digits of the depths are generated, and vary between runs on the same GPU
@@ -730,14 +739,14 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 "content": [{"type": "image", "image": image}, {"type": "text", "text": "Cut out the cat."}],
             }
         ]
-        output, generated_ids = self._generate(messages, max_new_tokens=64)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
         self.assertEqual(output.grounding[0].mask_anchors, [276])
 
         prompt_ids = output.sequences[0, : -generated_ids.shape[1]]
         answer = self.processor.parse_response(generated_ids[0], prefix=prompt_ids, grounding=output.grounding[0])
         self.assertEqual(answer["grounding"], {"point_ids": [], "mask_anchors": [276]})
         messages += [answer, {"role": "user", "content": "Now point to its nose."}]
-        output, generated_ids = self._generate(messages, max_new_tokens=64)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-18.0, -15.0625, -15.8125, -15.125, -17.25]]}
@@ -745,9 +754,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_ids, [(439, 3, 3)])
 
-        (element,) = self.processor.post_process_grounding(
-            generated_ids, output.grounding, image_sizes=[[image.size[::-1]]]
-        )[0]
+        (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual(element["label"], "its nose")
         self.assert_points(element, [[265.9, 243.1]])
 
@@ -778,7 +785,12 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(output.grounding[0].point_ids, [(37, 7, 7), (50, 7, 3)])
 
         ((element,),) = self.processor.post_process_grounding(
-            generated_ids, output.grounding, video_metadata=video_metadata
+            generated_ids,
+            output.grounding,
+            video_metadata=video_metadata,
+            video_grids=inputs["video_grids"],
+            video_token_pooling=inputs["video_token_pooling"],
+            video_patch_position_ids=inputs["video_patch_position_ids"],
         )
         self.assertEqual((element["type"], element["label"]), ("video_points", "towers"))
         self.assertEqual(element["timestamps"].tolist(), [0.0, 0.0])
@@ -806,7 +818,9 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 }
             ],
         ]
-        output, generated_ids = self._generate(conversations, max_new_tokens=20, processor_kwargs={"padding": True})
+        output, generated_ids, inputs = self._generate(
+            conversations, max_new_tokens=20, processor_kwargs={"padding": True}
+        )
 
         EXPECTED_LOGITS = Expectations(
             {

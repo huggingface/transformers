@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-23.*
+*This model was contributed to Hugging Face Transformers on 2026-11-25.*
 
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
@@ -71,22 +71,36 @@ from transformers.image_utils import load_image
 image = load_image("https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3/skimage/data/coffee.png")
 messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "Point to the spoon."}]}]
 inputs = processor.apply_chat_template(
-    messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+    messages,
+    add_generation_prompt=True,
+    tokenize=True,
+    return_dict=True,
+    return_tensors="pt",
+    processor_kwargs={"return_metadata": True},
 ).to(model.device)
+# The (height, width) of the images of each prompt, which is not a model input
+image_sizes = inputs.pop("image_sizes")
 output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
 generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
 
 print(processor.decode(generated_ids[0], skip_special_tokens=True))  # <points coords="1">spoon.</points>
-# The (height, width) of the images of each prompt
-groundings = processor.post_process_grounding(generated_ids, output.grounding, image_sizes=[[image.size[::-1]]])
+groundings = processor.post_process_grounding(
+    generated_ids,
+    output.grounding,
+    image_sizes=image_sizes,
+    image_grids=inputs["image_grids"],
+    image_num_crops=inputs["image_num_crops"],
+    image_token_pooling=inputs["image_token_pooling"],
+    image_patch_position_ids=inputs["image_patch_position_ids"],
+)
 print(groundings[0][0]["label"], groundings[0][0]["points"])  # spoon. tensor([[366.8, 281.5]])
 ```
 
 [`~Molmo3Processor.post_process_grounding`] returns, for each sequence, one dict per grounding tag of its answer, with
 its `type` and `label`: `points` (with the `image_index` and `(x, y)` pixel coordinates of each point), `points_3d`
 (adds a `depth` in meters), `points_normal`, `video_points` and `video_tracks` (with `timestamps`), or `segmentation`
-(boolean `masks` the size of their image). For a video, pass the `video_metadata` of each prompt instead of
-`image_sizes`.
+(boolean `masks` the size of their image). For a video, pass the `video_metadata`, `video_grids`,
+`video_token_pooling` and `video_patch_position_ids` returned by the processor instead of the `image_*` outputs.
 
 ### Multi-turn chat
 
@@ -165,13 +179,11 @@ inputs = processor.apply_chat_template(
 [[autodoc]] Molmo3ImageProcessor
     - __call__
     - preprocess
-    - get_image_layout
 
 ## Molmo3VideoProcessor
 
 [[autodoc]] Molmo3VideoProcessor
     - __call__
-    - get_video_layout
 
 ## Molmo3Model
 

@@ -34,8 +34,6 @@ from ...image_utils import (
     ImageInput,
     PILImageResampling,
     SizeDict,
-    get_image_size,
-    is_pil_image,
     make_flat_list_of_images,
     make_nested_list_of_images,
 )
@@ -57,7 +55,7 @@ from ..molmo2.configuration_molmo2 import (
     Molmo2TextConfig,
     Molmo2VisionConfig,
 )
-from ..molmo2.image_processing_molmo2 import Molmo2ImageProcessor, arange_for_pooling, compute_crop_geometry
+from ..molmo2.image_processing_molmo2 import Molmo2ImageProcessor, compute_crop_geometry
 from ..molmo2.modeling_molmo2 import (
     Molmo2Adapter,
     Molmo2Attention,
@@ -1687,6 +1685,47 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         )
 
 
+def get_image_patch_position_ids(
+    height: int, width: int, max_crops: int, overlap_margins: list[int], crop_size: int, patch_size: int
+) -> torch.Tensor:
+    """
+    The `(time, row, column)` position of each ViT patch of an image, of shape `(num_crops, patches_per_crop, 3)`, in
+    the order of the crops of `_build_overlapping_crops`: time 0 and its patch grid for the patches of the global crop,
+    time 1 and the position in the resized image for the patches of the high-resolution crops, and zeros for the
+    patches in the overlap margins, which no image token pools.
+    """
+    left_margin, right_margin = overlap_margins
+    crop_patches = crop_size // patch_size
+    tiling_h, tiling_w, _, _ = compute_crop_geometry(height, width, max_crops, overlap_margins, crop_size, patch_size)
+
+    def axis_positions(num_crops: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # Along one axis: the position in the resized image of each patch of each crop, and whether it is outside the
+        # overlap margins. The margins are dropped on the sides where a crop overlaps its neighbour.
+        positions = torch.arange(num_crops)[:, None] * (crop_patches - left_margin - right_margin)
+        positions = positions + torch.arange(crop_patches)
+        is_kept = torch.ones(num_crops, crop_patches, dtype=torch.bool)
+        is_kept[1:, :left_margin] = False
+        is_kept[:-1, crop_patches - right_margin :] = False
+        return positions, is_kept
+
+    rows, is_row_kept = axis_positions(tiling_h)
+    cols, is_col_kept = axis_positions(tiling_w)
+    # (tiling_h, tiling_w, crop_patches, crop_patches), as the patches of the high-resolution crops
+    shape = (tiling_h, tiling_w, crop_patches, crop_patches)
+    rows, cols = rows[:, None, :, None].expand(shape), cols[None, :, None, :].expand(shape)
+    is_kept = is_row_kept[:, None, :, None] & is_col_kept[None, :, None, :]
+    high_res_positions = torch.stack([torch.ones_like(rows), rows, cols], dim=-1) * is_kept[..., None]
+
+    global_rows, global_cols = torch.meshgrid(torch.arange(crop_patches), torch.arange(crop_patches), indexing="ij")
+    global_positions = torch.stack([torch.zeros_like(global_rows), global_rows, global_cols], dim=-1)
+    return torch.cat(
+        [
+            global_positions.reshape(1, crop_patches * crop_patches, 3),
+            high_res_positions.reshape(tiling_h * tiling_w, crop_patches * crop_patches, 3),
+        ]
+    )
+
+
 @auto_docstring
 class Molmo3ImageProcessor(Molmo2ImageProcessor):
     model_input_names = [
@@ -1726,6 +1765,9 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
         crop_size = size.height
         image_pooling_h, image_pooling_w = pooling_size
+        # The (height, width) of each image of each sample before resizing, to map between pixel coordinates and
+        # point ids. Kept as a list so it stays on CPU and is never moved to the processing device.
+        image_sizes = [[list(image.shape[-2:]) for image in sample] for sample in images]
         # The position of each image within its sample
         positions = [position for sample in images for position in range(len(sample))]
         images = [image for sample in images for image in sample]
@@ -1771,20 +1813,14 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             patch_offset += crops.shape[0] * crops.shape[1]
 
         # Difference to Molmo2 which doesn't have patch_position_ids
-        images_kwargs = {
-            "size": size,
-            "max_crops": max_crops,
-            "overlap_margins": overlap_margins,
-            "patch_size": patch_size,
-            "pooling_size": pooling_size,
-        }
         patch_position_ids = []
         for image, position in zip(images, positions):
-            image_position_ids = self.get_image_layout(image.shape[-2], image.shape[-1], images_kwargs)
-            image_position_ids = image_position_ids["patch_position_ids"]
+            image_patch_position_ids = get_image_patch_position_ids(
+                image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
+            )
             # Each image of a sample takes two time steps: one for its global crop and one for its high-resolution crops
-            image_position_ids[..., 0] += 2 * position
-            patch_position_ids.append(image_position_ids)
+            image_patch_position_ids[..., 0] += 2 * position
+            patch_position_ids.append(image_patch_position_ids)
 
         data = {
             "pixel_values": torch.cat(all_crops, dim=0),
@@ -1792,76 +1828,9 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
             "image_patch_position_ids": torch.cat(patch_position_ids).to(device),
+            "image_sizes": image_sizes,
         }
-        return BatchFeature(data=data, tensor_type=return_tensors)
-
-    # TODO: cleanup
-    def get_image_layout(self, height: int, width: int, images_kwargs: dict | None = None) -> dict:
-        """
-        How an image of the given size is tiled, which does not depend on its pixels.
-
-        Returns a dict with:
-            - `mapping`: `(rows, cols)` index of the ViT patch (counting the global crop first) of each patch of the
-              resized image the high-resolution crops cover.
-            - `token_pooling`: `(num_tokens, pool_h * pool_w)` ViT patches pooled by each image token, low-resolution
-              tokens first, `-1` for padding.
-            - `patch_position_ids`: `(num_crops, num_patches, 3)` (time, row, column) of each ViT patch: time 0 and
-              the patch grid for the global crop, time 1 and the position in the resized image for the high-resolution
-              patches, and zeros for the patches in the overlap margins.
-            - `num_global_tokens`: number of low-resolution tokens.
-            - `pooling_size`: `(pool_h, pool_w)` ViT patches pooled by each image token.
-        """
-        images_kwargs = images_kwargs or {}
-        max_crops = images_kwargs.get("max_crops", self.max_crops)
-        overlap_margins = images_kwargs.get("overlap_margins", self.overlap_margins)
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        pooling_h, pooling_w = images_kwargs.get("pooling_size", self.pooling_size)
-        size = images_kwargs.get("size", self.size)
-        crop_size = size["height"] if isinstance(size, dict) else size.height
-
-        left_margin, right_margin = overlap_margins
-        crop_patches = crop_size // patch_size
-        patches_per_crop = crop_patches * crop_patches
-        tiling_h, tiling_w, canvas_height, canvas_width = compute_crop_geometry(
-            height, width, max_crops, overlap_margins, crop_size, patch_size
-        )
-
-        # Same patch index grid as `_build_overlapping_crops`
-        patch_index_grid = torch.arange(tiling_h * tiling_w * patches_per_crop).reshape(
-            tiling_h, tiling_w, crop_patches, crop_patches
-        )
-        if left_margin:
-            patch_index_grid[1:, :, :left_margin, :] = -1
-            patch_index_grid[:, 1:, :, :left_margin] = -1
-        if right_margin:
-            patch_index_grid[:-1, :, -right_margin:, :] = -1
-            patch_index_grid[:, :-1, :, -right_margin:] = -1
-        patch_index_grid = patch_index_grid.permute(0, 2, 1, 3).reshape(-1)
-        mapping = patch_index_grid[patch_index_grid >= 0].reshape(
-            canvas_height // patch_size, canvas_width // patch_size
-        )
-        mapping = mapping + patches_per_crop
-
-        global_pooling, _, _ = arange_for_pooling(
-            torch.arange(patches_per_crop).reshape(crop_patches, crop_patches), pooling_h, pooling_w
-        )
-        high_res_pooling, _, _ = arange_for_pooling(mapping, pooling_h, pooling_w)
-        token_pooling = torch.cat([global_pooling, high_res_pooling])
-
-        patch_position_ids = torch.zeros(1 + tiling_h * tiling_w, patches_per_crop, 3, dtype=torch.long)
-        patch_position_ids[0, :, 1] = torch.arange(patches_per_crop) // crop_patches
-        patch_position_ids[0, :, 2] = torch.arange(patches_per_crop) % crop_patches
-        rows, cols = torch.meshgrid(torch.arange(mapping.shape[0]), torch.arange(mapping.shape[1]), indexing="ij")
-        patch_position_ids.view(-1, 3)[mapping.reshape(-1)] = torch.stack(
-            [torch.ones_like(rows), rows, cols], dim=-1
-        ).reshape(-1, 3)
-        return {
-            "mapping": mapping,
-            "token_pooling": token_pooling,
-            "patch_position_ids": patch_position_ids,
-            "num_global_tokens": len(global_pooling),
-            "pooling_size": (pooling_h, pooling_w),
-        }
+        return BatchFeature(data=data, tensor_type=return_tensors, skip_tensor_conversion=["image_sizes"])
 
 
 # TODO: check diffs to molmo2
@@ -1946,43 +1915,20 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
         }
         return BatchFeature(data, tensor_type=return_tensors)
 
-    def get_video_layout(self, num_frames: int, videos_kwargs: dict | None = None) -> dict:
-        """
-        How the frames of a video are tiled, which does not depend on their pixels.
-
-        Returns a dict with:
-            - `mapping`: `(rows, cols)` index of the ViT patch of each patch of a frame.
-            - `token_pooling`: `(num_tokens, pool_h * pool_w)` ViT patches pooled by each video token, frame by frame,
-              `-1` for padding.
-        """
-        videos_kwargs = videos_kwargs or {}
-        size = videos_kwargs.get("size", self.size)
-        patch_size = videos_kwargs.get("patch_size", self.patch_size)
-        pooling_h, pooling_w = videos_kwargs.get("pooling_size", self.pooling_size)
-        crop_patches = size["height"] // patch_size
-        mapping = torch.arange(crop_patches * crop_patches).reshape(crop_patches, crop_patches)
-        pooling, _, _ = arange_for_pooling(mapping, pooling_h, pooling_w)
-        token_pooling = torch.cat(
-            [torch.where(pooling >= 0, pooling + frame * mapping.numel(), -1) for frame in range(num_frames)]
-        )
-        return {"mapping": mapping, "token_pooling": token_pooling}
-
 
 def _layout_index(token: int, layouts: list[dict]) -> int | None:
     """The image (or video) whose tokens hold a token of the prompt, or `None` for a token outside them."""
     for index, layout in enumerate(layouts):
-        if layout["token_offset"] <= token < layout["token_offset"] + len(layout["token_pooling"]):
+        if layout["token_offset"] <= token < layout["token_offset"] + len(layout["token_patch_indices"]):
             return index
     return None
-
-
-def _image_size(image) -> tuple[int, int]:
-    return image.size[::-1] if is_pil_image(image) else get_image_size(image)
 
 
 @auto_docstring
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
+    # TODO: write list explicitly
+    skip_tensor_conversion = [*ProcessorMixin.skip_tensor_conversion, "image_sizes"]
 
     def __init__(
         self,
@@ -2097,36 +2043,40 @@ class Molmo3Processor(ProcessorMixin):
             `mm_ix` for a video). [`~ProcessorMixin.apply_chat_template`] collects them from the chat. They become
             `input_point_ids` and `input_mask_anchors`, padded with -1.
         """
-        if text is None:
-            if grounding is not None:
-                raise ValueError("`grounding` needs the `text` whose points and masks it gives.")
-            return super().__call__(images=images, text=text, videos=videos, **kwargs)
+        if text is None and grounding is not None:
+            raise ValueError("`grounding` cannot be set without `text`")
         if isinstance(text, str):
             text = [text]
-        if grounding is None:
-            grounding = [[] for _ in text]
-        if len(grounding) != len(text):
-            raise ValueError(f"Got {len(grounding)} groundings for {len(text)} texts.")
+        if text is not None:
+            if grounding is None:
+                grounding = [[] for _ in text]
+            if len(grounding) != len(text):
+                raise ValueError(f"Got {len(grounding)} groundings for {len(text)} texts.")
 
-        # Points given by their coordinates need the size of their image, or the timestamps of their video
-        needs_layout = any("coordinates" in entry for entries in grounding for entry in entries)
-        return_metadata = kwargs.get("return_metadata", False)
-        if needs_layout:
-            images, text, videos, _ = self.prepare_inputs_layout(images=images, text=text, videos=videos)
-            kwargs = {**kwargs, "return_metadata": True}
-        outputs = super().__call__(images=images, text=text, videos=videos, **kwargs)
+        # Points in image coordinates need the size of their image, or the timestamps of their video
+        return_metadata = kwargs.pop("return_metadata", False)
+        outputs = super().__call__(images=images, text=text, videos=videos, return_metadata=True, **kwargs)
+
+        image_sizes = outputs.get("image_sizes")
+        video_metadata = outputs.get("video_metadata")
+        if not return_metadata:
+            outputs.pop("image_sizes", None)
+            outputs.pop("video_metadata", None)
+
+        if text is None:
+            return outputs
 
         merged_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
-        if needs_layout:
-            layouts = self._sample_layouts(text, images, outputs.get("video_metadata"), merged_kwargs)
-            if not return_metadata:
-                outputs.pop("video_metadata", None)
+        if any("coordinates" in entry for entries in grounding for entry in entries):
+            layouts = self._sample_layouts(text, outputs, image_sizes, video_metadata)
         else:
             layouts = [[] for _ in text]
-        ids = [self._grounding_ids(entries, sample_layouts) for entries, sample_layouts in zip(grounding, layouts)]
+        grounding_ids = [
+            self._grounding_ids(entries, sample_layouts) for entries, sample_layouts in zip(grounding, layouts)
+        ]
 
         image_token_ids = set(self.tokenizer.convert_tokens_to_ids(["<im_patch>", "<im_low>"]))
-        for (point_ids, mask_anchors), input_ids in zip(ids, outputs["input_ids"]):
+        for (point_ids, mask_anchors), input_ids in zip(grounding_ids, outputs["input_ids"]):
             if not point_ids and not mask_anchors:
                 continue
             input_ids = input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids
@@ -2134,9 +2084,13 @@ class Molmo3Processor(ProcessorMixin):
             if any(token >= num_image_tokens for token in [p[0] for p in point_ids] + mask_anchors):
                 raise ValueError("A grounding refers to an image token the text does not have.")
 
-        input_point_ids = torch.full((len(ids), max((len(p) for p, _ in ids), default=0), 3), -1, dtype=torch.long)
-        input_mask_anchors = torch.full((len(ids), max((len(a) for _, a in ids), default=0)), -1, dtype=torch.long)
-        for b, (point_ids, mask_anchors) in enumerate(ids):
+        input_point_ids = torch.full(
+            (len(grounding_ids), max((len(p) for p, _ in grounding_ids), default=0), 3), -1, dtype=torch.long
+        )
+        input_mask_anchors = torch.full(
+            (len(grounding_ids), max((len(a) for _, a in grounding_ids), default=0)), -1, dtype=torch.long
+        )
+        for b, (point_ids, mask_anchors) in enumerate(grounding_ids):
             input_point_ids[b, : len(point_ids)] = torch.tensor(point_ids, dtype=torch.long).reshape(-1, 3)
             input_mask_anchors[b, : len(mask_anchors)] = torch.tensor(mask_anchors, dtype=torch.long)
         grounding_inputs = {"input_point_ids": input_point_ids, "input_mask_anchors": input_mask_anchors}
@@ -2236,28 +2190,47 @@ class Molmo3Processor(ProcessorMixin):
         self,
         generated_ids,
         grounding,
-        image_sizes: list[list[tuple[int, int]]] | None = None,
-        video_metadata: list[VideoMetadata | dict] | None = None,
+        image_sizes: list[list[list[int]]] | None = None,
+        image_grids: torch.Tensor | None = None,
+        image_num_crops: torch.Tensor | None = None,
+        image_token_pooling: torch.Tensor | None = None,
+        image_patch_position_ids: torch.Tensor | None = None,
+        video_metadata: list[VideoMetadata] | None = None,
+        video_grids: torch.Tensor | None = None,
+        video_token_pooling: torch.Tensor | None = None,
+        video_patch_position_ids: torch.Tensor | None = None,
         mask_threshold: float = 0.5,
-        **kwargs: Unpack[ProcessingKwargs],
     ) -> list[list[dict]]:
         """
         Decodes the points and masks of generated sequences (without their prompt) into pixel coordinates and masks.
+        Takes the outputs of the processor for the prompts, called with `return_metadata=True`: the `image_*` ones for
+        prompts with images, or the `video_*` ones for prompts with a video.
 
         Args:
             generated_ids (`torch.Tensor` or `list[list[int]]`):
                 The generated token ids of each sequence, without the prompt.
             grounding (`list[Molmo3GroundingOutput]`):
                 The grounding of each sequence, from `generate(..., return_dict_in_generate=True).grounding`.
-            image_sizes (`list[list[tuple[int, int]]]`, *optional*):
+            image_sizes (`list[list[list[int]]]`, *optional*):
                 For each sequence, the `(height, width)` of each image of its prompt, in order.
+            image_grids (`torch.Tensor` of shape `(num_images, 4)`, *optional*):
+                The low- and high-resolution token grid of each image.
+            image_num_crops (`torch.Tensor` of shape `(num_images,)`, *optional*):
+                The number of crops of each image.
+            image_token_pooling (`torch.Tensor` of shape `(num_image_tokens, pooling_size)`, *optional*):
+                The ViT patches pooled by each image token.
+            image_patch_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
+                The (time, row, column) position of each ViT patch of the images.
             video_metadata (`list[VideoMetadata]`, *optional*):
-                For each sequence, the metadata of the video of its prompt, as returned by the processor with
-                `return_metadata=True`.
+                For each sequence, the metadata of the video of its prompt.
+            video_grids (`torch.Tensor` of shape `(num_videos, 3)`, *optional*):
+                The number of frames and the token grid of each frame of each video.
+            video_token_pooling (`torch.Tensor` of shape `(num_video_tokens, pooling_size)`, *optional*):
+                The ViT patches pooled by each video token.
+            video_patch_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
+                The (frame, row, column) position of each ViT patch of the videos.
             mask_threshold (`float`, *optional*, defaults to 0.5):
                 Probability above which a pixel belongs to a mask.
-            kwargs (`ProcessingKwargs`, *optional*):
-                The processor kwargs the prompts were processed with (e.g. `max_crops`), which decide the image layout.
 
         Returns:
             `list[list[dict]]`: For each sequence, one dict per grounding tag of its answer, in text order, with its
@@ -2273,18 +2246,37 @@ class Molmo3Processor(ProcessorMixin):
             - `"segmentation"`: `image_index` (`(num_masks,)`) and `masks`, one boolean `(height, width)` tensor per
               mask, the size of its image.
         """
-        if image_sizes is None and video_metadata is None:
+        image_inputs = {
+            "image_sizes": image_sizes,
+            "image_grids": image_grids,
+            "image_num_crops": image_num_crops,
+            "image_token_pooling": image_token_pooling,
+            "image_patch_position_ids": image_patch_position_ids,
+        }
+        video_inputs = {
+            "video_metadata": video_metadata,
+            "video_grids": video_grids,
+            "video_token_pooling": video_token_pooling,
+            "video_patch_position_ids": video_patch_position_ids,
+        }
+        if video_metadata is None and image_sizes is None:
             raise ValueError(
                 "`post_process_grounding` needs the `image_sizes` or the `video_metadata` of the prompts."
             )
-        merged_kwargs = self._merge_kwargs(**kwargs)
-        image_sizes = image_sizes if image_sizes is not None else [None] * len(grounding)
-        video_metadata = video_metadata if video_metadata is not None else [None] * len(grounding)
-        if not len(generated_ids) == len(grounding) == len(image_sizes) == len(video_metadata):
-            raise ValueError("Pass one `grounding` and one `image_sizes` or `video_metadata` per generated sequence.")
+        inputs = video_inputs if video_metadata is not None else image_inputs
+        missing = [name for name, value in inputs.items() if value is None]
+        if missing:
+            raise ValueError(f"`post_process_grounding` also needs {missing}, as returned by the processor.")
+        if video_metadata is not None:
+            # One video per prompt
+            layouts = [[layout] for layout in self._video_layouts(**video_inputs)]
+        else:
+            layouts = self._image_layouts(**image_inputs)
+        if not len(generated_ids) == len(grounding) == len(layouts):
+            raise ValueError("Pass one `grounding` and the images or the video of one prompt per generated sequence.")
         return [
-            self._decode_answer(ids, entry, self._get_layouts(sizes, metadata, merged_kwargs), mask_threshold)
-            for ids, entry, sizes, metadata in zip(generated_ids, grounding, image_sizes, video_metadata)
+            self._decode_answer(ids, entry, sample_layouts, mask_threshold)
+            for ids, entry, sample_layouts in zip(generated_ids, grounding, layouts)
         ]
 
     def parse_response(
@@ -2383,32 +2375,114 @@ class Molmo3Processor(ProcessorMixin):
         text = self.tokenizer.decode(ids, skip_special_tokens=False)
         return self._drop_cut_off_tag(text) if truncated else text
 
-    def _get_layouts(self, image_sizes, video_metadata, merged_kwargs) -> list[dict]:
-        """The layout of each image of a prompt, or of its video: which ViT patches each image token pools and where
-        each ViT patch is. `merged_kwargs` are the processor kwargs the prompt was processed with."""
+    def _image_layouts(
+        self, image_sizes, image_grids, image_num_crops, image_token_pooling, image_patch_position_ids
+    ) -> list[list[dict]]:
+        """
+        The layout of each image of each sample, from the outputs of the image processor, with:
+            - `height`, `width`: the size of the image before resizing.
+            - `token_offset`: the index of the first token of the image among the image tokens of its sample.
+            - `token_patch_indices`: `(num_tokens, pooling_size)` index of the ViT patches (among the patches of the
+              crops of the image) each token pools, low-resolution tokens first, `-1` for padding.
+            - `num_low_res_tokens`: the number of low-resolution tokens, which cannot be pointed at.
+            - `patch_positions`: `(num_patches, 3)` (frame, row, column) of each ViT patch in the patch grid of the
+              resized image, `-1` for the patches of the global crop and of the overlap margins, which are not on it.
+            - `grid_size`: the `(rows, columns)` of the patch grid of the resized image.
+        """
+        image_grids = torch.as_tensor(image_grids).cpu()
+        num_tokens = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
+        token_patch_indices = torch.as_tensor(image_token_pooling).cpu().split(num_tokens.tolist())
+        patch_position_ids = torch.as_tensor(image_patch_position_ids).cpu()
+        patch_position_ids = patch_position_ids.split(torch.as_tensor(image_num_crops).tolist())
+        images = iter(zip(image_grids.tolist(), token_patch_indices, patch_position_ids))
+
+        layouts, patch_offset = [], 0
+        for sample_sizes in image_sizes:
+            sample_layouts, token_offset = [], 0
+            for height, width in sample_sizes:
+                grid, image_token_patch_indices, positions = next(images)
+                positions = positions.reshape(-1, 3)
+                # The time of the patches of the high-resolution crops is odd, and even for the global crop and the
+                # overlap margins
+                is_on_grid = positions[:, 0] % 2 == 1
+                patch_positions = torch.where(is_on_grid[:, None], positions, -1)
+                patch_positions[is_on_grid, 0] = 0
+                sample_layouts.append(
+                    {
+                        "height": height,
+                        "width": width,
+                        "token_offset": token_offset,
+                        "token_patch_indices": torch.where(
+                            image_token_patch_indices >= 0, image_token_patch_indices - patch_offset, -1
+                        ),
+                        "num_low_res_tokens": grid[0] * grid[1],
+                        "patch_positions": patch_positions,
+                        "grid_size": tuple((patch_positions[is_on_grid, 1:].amax(0) + 1).tolist()),
+                    }
+                )
+                token_offset += len(image_token_patch_indices)
+                patch_offset += len(positions)
+            layouts.append(sample_layouts)
+        return layouts
+
+    def _video_layouts(self, video_metadata, video_grids, video_token_pooling, video_patch_position_ids) -> list[dict]:
+        """The layout of each video, from the outputs of the video processor, as in `_image_layouts`, with the
+        `timestamps` of its frames. All the patches of a video are on the patch grid of its frames."""
+        video_grids = torch.as_tensor(video_grids).cpu()
+        num_tokens = video_grids[:, 0] * video_grids[:, 1] * video_grids[:, 2]
+        token_patch_indices = torch.as_tensor(video_token_pooling).cpu().split(num_tokens.tolist())
+        patch_positions = torch.as_tensor(video_patch_position_ids).cpu().split(video_grids[:, 0].tolist())
+
+        layouts, patch_offset = [], 0
+        for metadata, video_token_patch_indices, positions in zip(
+            video_metadata, token_patch_indices, patch_positions
+        ):
+            positions = positions.reshape(-1, 3)
+            layouts.append(
+                {
+                    "height": metadata.height,
+                    "width": metadata.width,
+                    "timestamps": torch.tensor(metadata.timestamps, dtype=torch.float32),
+                    "token_offset": 0,
+                    "token_patch_indices": torch.where(
+                        video_token_patch_indices >= 0, video_token_patch_indices - patch_offset, -1
+                    ),
+                    "num_low_res_tokens": 0,
+                    "patch_positions": positions,
+                    "grid_size": tuple((positions[:, 1:].amax(0) + 1).tolist()),
+                }
+            )
+            patch_offset += len(positions)
+        return layouts
+
+    def _sample_layouts(self, text: list[str], inputs, image_sizes, video_metadata) -> list[list[dict]]:
+        """The layouts of the images or the video of each sample, from the outputs of the processor for `text`."""
+        image_layouts = [[] for _ in text]
+        if image_sizes is not None:
+            # The images of each sample, as the text has them
+            all_sizes = [size for sample_sizes in image_sizes for size in sample_sizes]
+            offsets = [0, *accumulate(sample.count(self.image_token) for sample in text)]
+            image_layouts = self._image_layouts(
+                [all_sizes[start:end] for start, end in zip(offsets, offsets[1:])],
+                inputs["image_grids"],
+                inputs["image_num_crops"],
+                inputs["image_token_pooling"],
+                inputs["image_patch_position_ids"],
+            )
+        video_layouts = iter([])
         if video_metadata is not None:
-            timestamps = torch.tensor(video_metadata.timestamps, dtype=torch.float32)
-            layout = self.video_processor.get_video_layout(len(timestamps), merged_kwargs["videos_kwargs"])
-            size = {"height": video_metadata.height, "width": video_metadata.width}
-            return [{**layout, **size, "timestamps": timestamps, "token_offset": 0}]
-
-        layouts, token_offset = [], 0
-        for height, width in image_sizes or []:
-            layout = self.image_processor.get_image_layout(height, width, merged_kwargs["images_kwargs"])
-            layouts.append({**layout, "height": height, "width": width, "token_offset": token_offset})
-            token_offset += len(layout["token_pooling"])
-        return layouts
-
-    def _sample_layouts(self, text: list[str], images, video_metadata, merged_kwargs) -> list[list[dict]]:
-        """The layouts of the images or the video of each sample, with images nested per sample."""
-        sample_images = make_nested_list_of_images(images) if images is not None else [[] for _ in text]
-        video_metadata = iter(video_metadata or [])
-        layouts = []
-        for sample, images in zip(text, sample_images):
-            sample_video = next(video_metadata) if self.video_token in sample else None
-            image_sizes = [_image_size(image) for image in images]
-            layouts.append(self._get_layouts(image_sizes, sample_video, merged_kwargs))
-        return layouts
+            video_layouts = iter(
+                self._video_layouts(
+                    video_metadata,
+                    inputs["video_grids"],
+                    inputs["video_token_pooling"],
+                    inputs["video_patch_position_ids"],
+                )
+            )
+        return [
+            [next(video_layouts)] if self.video_token in sample else sample_image_layouts
+            for sample, sample_image_layouts in zip(text, image_layouts)
+        ]
 
     def _grounding_ids(self, entries: list[dict], layouts: list[dict]) -> tuple[list, list]:
         """The point ids and mask anchors of the groundings of one text, in order."""
@@ -2445,15 +2519,14 @@ class Molmo3Processor(ProcessorMixin):
 
     def _pixels_to_point_id(self, layout: dict, x: float, y: float, time: float | None = None):
         """Pixel coordinates -> `(image token, ViT patch, location)` ids, the inverse of `_point_id_to_pixels`."""
-        mapping = layout["mapping"]
-        if time is not None:
-            # The ViT patches of the frame nearest to the time
-            frame = int((layout["timestamps"] - time).abs().argmin())
-            mapping = mapping + frame * mapping.numel()
-        num_rows, num_cols = mapping.shape
+        # The frame nearest to the time
+        frame = 0 if time is None else int((layout["timestamps"] - time).abs().argmin())
+        num_rows, num_cols = layout["grid_size"]
         px, py = num_cols * x / layout["width"], num_rows * y / layout["height"]
         col, row = min(math.floor(px), num_cols - 1), min(math.floor(py), num_rows - 1)
-        token, subpatch = (layout["token_pooling"] == mapping[row, col]).nonzero()[0].tolist()
+        is_patch = (layout["patch_positions"] == torch.tensor([frame, row, col])).all(-1)
+        patch_index = is_patch.nonzero()[0, 0]
+        token, subpatch = (layout["token_patch_indices"] == patch_index).nonzero()[0].tolist()
         n = self.patch_location
         location = min(math.floor((py - row) * n), n - 1) + min(math.floor((px - col) * n), n - 1) * n
         return layout["token_offset"] + token, subpatch, location
@@ -2466,21 +2539,17 @@ class Molmo3Processor(ProcessorMixin):
         if index is None:
             return None
         layout = layouts[index]
-        pooling, mapping = layout["token_pooling"], layout["mapping"]
-        if subpatch >= pooling.shape[1]:
+        token_patch_indices = layout["token_patch_indices"]
+        if subpatch >= token_patch_indices.shape[1]:
             return None
-        vit_patch = int(pooling[token - layout["token_offset"], subpatch])
-        if vit_patch < 0:
+        patch_index = int(token_patch_indices[token - layout["token_offset"], subpatch])
+        if patch_index < 0:
             return None
-        if "timestamps" in layout:
-            frame, vit_patch = divmod(vit_patch, mapping.numel())
-            point = {"time": float(layout["timestamps"][frame])}
-        else:
-            point = {"image": index}
-        position = (mapping == vit_patch).nonzero()
-        if len(position) == 0:
+        frame, row, col = layout["patch_positions"][patch_index].tolist()
+        if row < 0:
             return None
-        (row, col), (num_rows, num_cols) = position[0].tolist(), mapping.shape
+        point = {"time": float(layout["timestamps"][frame])} if "timestamps" in layout else {"image": index}
+        num_rows, num_cols = layout["grid_size"]
         n = self.patch_location
         dx, dy = (location // n + 0.5) / n, (location % n + 0.5) / n
         return {**point, "x": (col + dx) / num_cols * layout["width"], "y": (row + dy) / num_rows * layout["height"]}
@@ -2587,14 +2656,20 @@ class Molmo3Processor(ProcessorMixin):
 
     def _decode_mask(self, scores, layout: dict, threshold: float) -> torch.Tensor:
         """`(num_tokens, pooling_size, num_locations)` mask probabilities -> a boolean mask the size of its image."""
-        num_rows, num_cols = layout["mapping"].shape
-        pool_h, pool_w = layout["pooling_size"]
         n = self.patch_location
-        grid_h, grid_w = -(-num_rows // pool_h), -(-num_cols // pool_w)
-        start = layout["token_offset"] + layout["num_global_tokens"]
-        score = torch.as_tensor(scores[start : start + grid_h * grid_w, : pool_h * pool_w]).float()
-        score = score.reshape(grid_h, grid_w, pool_h, pool_w, n, n).permute(0, 2, 4, 1, 3, 5)
-        score = score.reshape(grid_h * pool_h * n, grid_w * pool_w * n)[: num_rows * n, : num_cols * n]
+        num_rows, num_cols = layout["grid_size"]
+        # The high-resolution tokens
+        token_patch_indices = layout["token_patch_indices"][layout["num_low_res_tokens"] :]
+        start = layout["token_offset"] + layout["num_low_res_tokens"]
+        scores = torch.as_tensor(scores)[start : start + len(token_patch_indices), : token_patch_indices.shape[1]]
+        scores = scores.float()
+        token_patch_indices = token_patch_indices.to(scores.device)
+        is_patch = token_patch_indices >= 0
+        rows, cols = layout["patch_positions"].to(scores.device)[token_patch_indices[is_patch], 1:].unbind(-1)
+        # The scores of the `n x n` locations of each ViT patch, at its position in the patch grid
+        score = scores.new_zeros(num_rows, n, num_cols, n)
+        score[rows, :, cols, :] = scores[is_patch].reshape(-1, n, n)
+        score = score.reshape(num_rows * n, num_cols * n)
         size = (layout["height"], layout["width"])
         score = F.interpolate(score[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
         return score > threshold
