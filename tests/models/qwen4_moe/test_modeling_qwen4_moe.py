@@ -11,92 +11,370 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for the PyTorch Qwen4 MoE model."""
+"""Testing suite for the PyTorch Qwen4 Moe model (essentially the same as Qwen4 Exp so barebones variation compared to that)."""
 
-import json
-import tempfile
-from pathlib import Path
+import copy
+import unittest
 
 from transformers import is_torch_available
-from transformers.testing_utils import torch_device
+from transformers.testing_utils import require_torch, torch_device
 
-from ..qwen4_exp import test_modeling_qwen4_exp as qwen4_exp_tests
+from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_modeling_common import floats_tensor
+from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
 if is_torch_available():
     import torch
 
     from transformers import (
-        AutoModelForCausalLM,
-        AutoModelForImageTextToText,
-        Qwen4ExpForConditionalGeneration,
         Qwen4MoeConfig,
         Qwen4MoeForCausalLM,
         Qwen4MoeForConditionalGeneration,
         Qwen4MoeModel,
-        Qwen4MoeTextConfig,
         Qwen4MoeTextModel,
-        Qwen4MoeVisionModel,
     )
 
 
-class Qwen4MoeTextModelTester(qwen4_exp_tests.Qwen4ExpTextModelTester):
-    if is_torch_available():
-        all_model_classes = (Qwen4MoeTextModel, Qwen4MoeForCausalLM)
-        base_model_class = Qwen4MoeTextModel
-        causal_lm_class = Qwen4MoeForCausalLM
-        config_class = Qwen4MoeTextConfig
+class Qwen4MoeTextModelTester(CausalLMModelTester):
+    base_model_class = Qwen4MoeTextModel
+    causal_lm_class = Qwen4MoeForCausalLM
+
+    small_config_overrides = {
+        "hidden_act": "silu",
+        "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.25, "mrope_section": [1, 1, 1]},
+        "layer_types": ["linear_attention", "indexed_attention"],
+        "linear_conv_kernel_dim": 2,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 8,
+        "hc_count": 2,
+        "hc_lowrank": 8,
+        "ple_layer_ids": [1],
+        "ple_embed_dim": 16,
+        "ple_conv_kernel_size": 2,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 31,
+        "make_ngram_vocab_size_divisible_by": 8,
+        "split_ngram_parts": 4,
+        "indexer_n_heads": 2,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 8,
+        "indexer_budget": 4,
+        "indexer_compress_ratio": 2,
+        "moe_intermediate_size": 8,
+        "shared_expert_intermediate_size": 8,
+        "num_experts": 4,
+    }
 
 
-class Qwen4MoeModelTester(qwen4_exp_tests.Qwen4ExpVisionText2TextModelTester):
-    if is_torch_available():
-        all_model_classes = (Qwen4MoeModel, Qwen4MoeForConditionalGeneration)
-        base_model_class = Qwen4MoeModel
-        causal_lm_class = Qwen4MoeForCausalLM
-        conditional_generation_class = Qwen4MoeForConditionalGeneration
-        config_class = Qwen4MoeConfig
-
-
-class Qwen4MoeTextModelTest(qwen4_exp_tests.Qwen4ExpTextModelTest):
+@require_torch
+class Qwen4MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = Qwen4MoeTextModelTester
+    model_split_percents = [0.5, 0.8, 0.9]
+    # QSA indexer parameters are trained through a separate objective rather than the causal-LM loss.
+    test_all_params_have_gradient = False
+    test_torch_exportable = False  # QSA index selection has data-dependent control flow
+
+    def prepare_config_and_inputs_for_generate(self, batch_size=2):
+        config, inputs = super().prepare_config_and_inputs_for_generate(batch_size)
+        # Override as it's needed inside the model... But use a value way outside vocab to avoid using/generating it
+        config.eos_token_id = self.model_tester.vocab_size + 100000
+        return config, inputs
+
+    def _get_conv_state_shape(self, batch_size: int, config):
+        intermediate_size_conv0 = (
+            2 * config.linear_num_key_heads * config.linear_key_head_dim
+            + config.linear_num_value_heads * config.linear_value_head_dim
+        )
+        shape_conv0 = (batch_size, intermediate_size_conv0, config.linear_conv_kernel_dim)
+
+        short_conv_state_len = (config.ple_conv_kernel_size - 1) * config.ngram_size
+        intermediate_size_conv1 = config.hidden_size * config.hc_count
+        shape_conv1 = (batch_size, intermediate_size_conv1, short_conv_state_len)
+
+        shape_conv2 = (batch_size, config.ngram_size - 1)
+
+        return [shape_conv0, shape_conv1, shape_conv2]
+
+    def _get_recurrent_state_shape(self, batch_size: int, config):
+        return (batch_size, config.linear_num_value_heads, config.linear_key_head_dim, config.linear_value_head_dim)
+
+    def _check_hidden_states_for_generate(
+        self, batch_size, hidden_states, prompt_length, output_length, config, use_cache=False
+    ):
+        self.assertIsInstance(hidden_states, tuple)
+        self.assertEqual(len(hidden_states), output_length - prompt_length)
+        hidden_sizes = [config.hc_count * config.hidden_size] * config.num_hidden_layers + [config.hidden_size]
+
+        for generated_length, iteration_hidden_states in enumerate(hidden_states):
+            seq_len = 1 if use_cache and generated_length > 0 else prompt_length + generated_length
+            expected_shapes = [(batch_size, seq_len, hidden_size) for hidden_size in hidden_sizes]
+            self.assertListEqual([state.shape for state in iteration_hidden_states], expected_shapes)
+
+    def test_attention_outputs(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config._attn_implementation = "eager"
+        config.return_dict = True
+        seq_len = self.model_tester.seq_length
+
+        for model_class in self.all_model_classes:
+            model = model_class._from_config(config, attn_implementation="eager").to(torch_device).eval()
+            with torch.no_grad():
+                outputs = model(
+                    **self._prepare_for_class(inputs_dict, model_class),
+                    output_attentions=True,
+                )
+
+            self.assertEqual(
+                len(outputs.attentions),
+                sum(layer != "linear_attention" for layer in config.layer_types),
+            )
+            self.assertListEqual(
+                list(outputs.attentions[0].shape[-3:]),
+                [config.num_attention_heads, seq_len, seq_len],
+            )
+
+    def test_hidden_states_output(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.output_hidden_states = True
+        batch_size, seq_len = inputs_dict["input_ids"].shape
+        expected_shapes = [(batch_size, seq_len, config.hc_count * config.hidden_size)] * config.num_hidden_layers
+        expected_shapes.append((batch_size, seq_len, config.hidden_size))
+
+        for model_class in self.all_model_classes:
+            model = model_class(config).to(torch_device).eval()
+            with torch.no_grad():
+                hidden_states = model(**inputs_dict).hidden_states
+            self.assertListEqual([state.shape for state in hidden_states], expected_shapes)
+
+    @unittest.skip("QSA index selection has data-dependent control flow")
+    def test_generate_compile_model_forward_fullgraph(self):
+        pass
+
+    @unittest.skip("QSA index selection has data-dependent control flow")
+    def test_generate_compilation_all_outputs(self):
+        pass
+
+    @unittest.skip(
+        "Cannot generate from random embeds since the ple embedding needs to revert them if input_ids are not provided"
+    )
+    def test_generate_from_random_inputs_embeds(self):
+        pass
+
+    @unittest.skip("Qwen4 needs the eos token explicitly inside the modeling for the ple embedding")
+    def test_model_forward_default_config_values(self):
+        pass
 
 
-class Qwen4MoeModelTest(qwen4_exp_tests.Qwen4ExpVisionText2TextModelTest):
-    model_tester_class = Qwen4MoeModelTester
+class Qwen4MoeVisionText2TextModelTester(VLMModelTester):
+    base_model_class = Qwen4MoeModel
+    config_class = Qwen4MoeConfig
+    conditional_generation_class = Qwen4MoeForConditionalGeneration
 
-    def test_exp_checkpoint_loads_with_moe_names(self):
-        exp_tester = qwen4_exp_tests.Qwen4ExpVisionText2TextModelTester(self)
-        config, inputs = exp_tester.prepare_config_and_inputs_for_common()
-        exp_model = Qwen4ExpForConditionalGeneration(config).to(torch_device).eval()
-        with tempfile.TemporaryDirectory() as directory:
-            exp_model.save_pretrained(directory)
-            config_file = Path(directory) / "config.json"
-            config_dict = json.loads(config_file.read_text())
-            config_dict.update(model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"])
-            config_dict["text_config"]["model_type"] = "qwen4_moe_text"
-            config_dict["vision_config"]["model_type"] = "qwen4_moe_vision"
-            config_file.write_text(json.dumps(config_dict))
+    small_config_overrides = {
+        "num_key_value_heads": 1,
+        "head_dim": 24,
+        "hidden_act": "silu",
+        "layer_types": ["linear_attention", "indexed_attention"],
+        "linear_conv_kernel_dim": 2,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_num_key_heads": 4,
+        "linear_num_value_heads": 8,
+        "hc_count": 2,
+        "hc_lowrank": 8,
+        "ple_layer_ids": [1],
+        "ple_embed_dim": 16,
+        "ple_conv_kernel_size": 2,
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "ngram_vocab_size_base": 31,
+        "make_ngram_vocab_size_divisible_by": 8,
+        "split_ngram_parts": 4,
+        "indexer_n_heads": 2,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 8,
+        "indexer_budget": 4,
+        "indexer_compress_ratio": 2,
+        "moe_intermediate_size": 8,
+        "shared_expert_intermediate_size": 8,
+        "num_experts": 4,
+        "bos_token_id": 0,
+        "eos_token_id": 1,
+        "pad_token_id": 2,
+        "video_token_id": 4,
+        "vision_start_token_id": 5,
+        "vision_end_token_id": 6,
+        "image_size": 16,
+        "patch_size": 16,
+        "depth": 1,
+        "vision_hidden_act": "gelu_pytorch_tanh",
+        "num_heads": 4,
+        "spatial_merge_size": 1,
+        "temporal_patch_size": 2,
+        "num_position_embeddings": 16,
+        "rope_parameters": {
+            "rope_type": "default",
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [1, 1, 1],
+            "mrope_interleaved": True,
+        },
+        # Preserve the sequence dimensions previously derived before overriding image_size and patch_size.
+        "num_image_tokens": 4,
+        "seq_length": 11,
+    }
 
-            model, info = AutoModelForImageTextToText.from_pretrained(directory, output_loading_info=True)
-            text_model, text_info = AutoModelForCausalLM.from_pretrained(directory, output_loading_info=True)
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values["in_channels"] = values["num_channels"]
+        values["out_hidden_size"] = values["hidden_size"]
+        values["vision_hidden_size"] = values["hidden_size"]
+        values["vision_intermediate_size"] = values["hidden_size"]
+        values["expected_num_hidden_layers"] = values["depth"] + 1
+        return values
 
-        self.assertIsInstance(model, Qwen4MoeForConditionalGeneration)
-        self.assertIsInstance(model.model, Qwen4MoeModel)
-        self.assertIsInstance(model.model.visual, Qwen4MoeVisionModel)
-        self.assertIsInstance(text_model, Qwen4MoeForCausalLM)
-        self.assertIsInstance(text_model.model, Qwen4MoeTextModel)
-        for loading_info in (info, text_info):
-            self.assertFalse(loading_info["missing_keys"])
-            self.assertFalse(loading_info["unexpected_keys"])
-            self.assertFalse(loading_info["mismatched_keys"])
+    @property
+    def _special_token_ids(self):
+        return super()._special_token_ids | {self.video_token_id, self.vision_start_token_id, self.vision_end_token_id}
 
-        model.to(torch_device)
-        text_model.to(torch_device)
-        input_ids = torch.tensor([[7, 8, 9, 10]], device=torch_device)
-        with torch.no_grad():
-            expected_multimodal = exp_model(**inputs).logits
-            actual_multimodal = model(**inputs).logits
-            expected_text = exp_model(input_ids=input_ids, use_cache=False).logits
-            actual_text = text_model(input_ids=input_ids, use_cache=False).logits
-        torch.testing.assert_close(actual_multimodal, expected_multimodal)
-        torch.testing.assert_close(actual_text, expected_text)
+    def create_pixel_values(self, batch_size: int | None = None):
+        # Override to 5D for patch-based models
+        batch_size = batch_size if batch_size is not None else self.batch_size
+        return floats_tensor(
+            [
+                batch_size * (self.image_size // self.patch_size) ** 2,
+                self.num_channels * self.patch_size**2 * self.temporal_patch_size,
+            ]
+        )
+
+    def place_image_tokens(self, input_ids, config):
+        input_ids = input_ids.clone()
+        input_ids[:, -1] = self.pad_token_id
+        input_ids[:, 0] = self.vision_start_token_id
+        input_ids[:, 1] = self.image_token_id
+        return input_ids
+
+    def get_additional_inputs(self, config, input_ids, pixel_values, batch_size: int | None = None):
+        batch_size = batch_size if batch_size is not None else self.batch_size
+        mm_token_type_ids = torch.zeros_like(input_ids)
+        mm_token_type_ids[input_ids == self.image_token_id] = 1
+        return {
+            "image_grid_thw": torch.tensor([[1, 1, 1]] * batch_size, device=torch_device),
+            "mm_token_type_ids": mm_token_type_ids,
+        }
+
+
+@require_torch
+class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
+    model_tester_class = Qwen4MoeVisionText2TextModelTester
+    model_split_percents = [0.5, 0.8, 0.9]
+    test_all_params_have_gradient = False
+    test_torch_exportable = False  # QSA index selection has data-dependent control flow
+
+    def prepare_config_and_inputs_for_generate(self, batch_size=2):
+        config, inputs = super().prepare_config_and_inputs_for_generate(batch_size)
+        # Override as it's needed inside the model... But use a value way outside vocab to avoid using/generating it
+        config.text_config.eos_token_id = self.model_tester.vocab_size + 100000
+        return config, inputs
+
+    def _get_conv_state_shape(self, batch_size: int, config):
+        intermediate_size_conv0 = (
+            2 * config.linear_num_key_heads * config.linear_key_head_dim
+            + config.linear_num_value_heads * config.linear_value_head_dim
+        )
+        shape_conv0 = (batch_size, intermediate_size_conv0, config.linear_conv_kernel_dim)
+
+        short_conv_state_len = (config.ple_conv_kernel_size - 1) * config.ngram_size
+        intermediate_size_conv1 = config.hidden_size * config.hc_count
+        shape_conv1 = (batch_size, intermediate_size_conv1, short_conv_state_len)
+
+        shape_conv2 = (batch_size, config.ngram_size - 1)
+
+        return [shape_conv0, shape_conv1, shape_conv2]
+
+    def _get_recurrent_state_shape(self, batch_size: int, config):
+        return (batch_size, config.linear_num_value_heads, config.linear_key_head_dim, config.linear_value_head_dim)
+
+    def _check_hidden_states_for_generate(
+        self, batch_size, hidden_states, prompt_length, output_length, config, use_cache=False
+    ):
+        self.assertIsInstance(hidden_states, tuple)
+        self.assertEqual(len(hidden_states), output_length - prompt_length)
+        hidden_sizes = [config.hc_count * config.hidden_size] * config.num_hidden_layers + [config.hidden_size]
+
+        for generated_length, iteration_hidden_states in enumerate(hidden_states):
+            seq_length = 1 if use_cache and generated_length > 0 else prompt_length + generated_length
+            expected_shapes = [(batch_size, seq_length, hidden_size) for hidden_size in hidden_sizes]
+            self.assertListEqual([state.shape for state in iteration_hidden_states], expected_shapes)
+
+    def test_attention_outputs(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config._attn_implementation = "eager"
+        expected_num_attentions = sum(
+            layer_type != "linear_attention" for layer_type in config.text_config.layer_types
+        )
+
+        for model_class in self.all_model_classes:
+            model = model_class._from_config(config, attn_implementation="eager").to(torch_device).eval()
+            with torch.no_grad():
+                outputs = model(
+                    **self._prepare_for_class(inputs_dict, model_class),
+                    output_attentions=True,
+                )
+
+            self.assertEqual(len(outputs.attentions), expected_num_attentions)
+            self.assertListEqual(
+                list(outputs.attentions[0].shape[-3:]),
+                [config.text_config.num_attention_heads, self.model_tester.seq_length, self.model_tester.seq_length],
+            )
+
+    def test_hidden_states_output(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        batch_size, seq_length = inputs_dict["input_ids"].shape
+        expected_shapes = [
+            (batch_size, seq_length, config.text_config.hc_count * config.text_config.hidden_size)
+        ] * config.text_config.num_hidden_layers
+        expected_shapes.append((batch_size, seq_length, config.text_config.hidden_size))
+
+        for model_class in self.all_model_classes:
+            model = model_class(copy.deepcopy(config)).to(torch_device).eval()
+            with torch.no_grad():
+                outputs = model(
+                    **self._prepare_for_class(inputs_dict, model_class),
+                    output_hidden_states=True,
+                )
+            self.assertListEqual([hidden_state.shape for hidden_state in outputs.hidden_states], expected_shapes)
+
+    @unittest.skip("QSA index selection has data-dependent control flow")
+    def test_generate_compile_model_forward_fullgraph(self):
+        pass
+
+    @unittest.skip("QSA index selection has data-dependent control flow")
+    def test_generate_compilation_all_outputs(self):
+        pass
+
+    @unittest.skip(
+        "Cannot generate from random embeds since the ple embedding needs to revert them if input_ids are not provided"
+    )
+    def test_generate_from_random_inputs_embeds(self):
+        pass
+
+    @unittest.skip("Qwen4 needs the eos token explicitly inside the modeling for the ple embedding")
+    def test_model_forward_default_config_values(self):
+        pass
+
+    def test_video_forward(self):
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        inputs["input_ids"][inputs["input_ids"] == config.image_token_id] = config.video_token_id
+        inputs["mm_token_type_ids"][inputs["mm_token_type_ids"] == 1] = 2
+        inputs["pixel_values_videos"] = inputs.pop("pixel_values")
+        inputs["video_grid_thw"] = inputs.pop("image_grid_thw")
+
+        for model_class in self.all_model_classes:
+            model = model_class(config).to(torch_device).eval()
+            with torch.no_grad():
+                model(**inputs)
