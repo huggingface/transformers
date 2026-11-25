@@ -406,8 +406,11 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
         self.head = Qwen3TTSTokenizerDecoderHead(config)
         self.post_init()
 
+    @can_return_tuple
     @auto_docstring
-    def forward(self, quantized_representation, **kwargs: Unpack[TransformersKwargs]):
+    def forward(
+        self, quantized_representation, **kwargs: Unpack[TransformersKwargs]
+    ) -> tuple | Qwen3TTSTokenizerDecoderOutput:
         r"""
         quantized_representation (`torch.FloatTensor` of shape `(batch_size, codebook_dim, sequence_length)`):
             Quantized continuous representation to decode into waveform values.
@@ -415,7 +418,7 @@ class Qwen3TTSTokenizerDecoderModel(Qwen3TTSTokenizerPreTrainedModel):
         hidden_states = self.stem(quantized_representation)
         for layer in self.conv_layers:
             hidden_states = layer(hidden_states)
-        return self.head(hidden_states)
+        return Qwen3TTSTokenizerDecoderOutput(audio_values=self.head(hidden_states).squeeze(1))
 
 
 @auto_docstring(
@@ -489,10 +492,10 @@ class Qwen3TTSTokenizerModel(VibeVoiceAcousticTokenizerModel, PreTrainedAudioTok
         while start_index < latents.shape[-1]:
             end_index = min(start_index + chunk_size, latents.shape[-1])
             context_size = left_context_size if start_index - left_context_size > 0 else start_index
-            wav_chunk = self.decoder(latents[..., start_index - context_size : end_index])
+            wav_chunk = self.decoder(latents[..., start_index - context_size : end_index]).audio_values
             wavs.append(wav_chunk[..., context_size * self.decoder.total_upsample :])
             start_index = end_index
-        audio_values = torch.cat(wavs, dim=-1).squeeze(1)
+        audio_values = torch.cat(wavs, dim=-1)
 
         return Qwen3TTSTokenizerDecoderOutput(audio_values=audio_values)
 

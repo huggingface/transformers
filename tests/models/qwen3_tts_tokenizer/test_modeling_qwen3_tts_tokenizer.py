@@ -36,7 +36,7 @@ from transformers.testing_utils import (
 from transformers.trainer_utils import set_seed
 
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin
+from ...test_modeling_common import ModelTesterMixin, ids_tensor
 
 
 class Qwen3TTSTokenizerModelTester:
@@ -208,12 +208,27 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
                     expected = component(component_input)
                     actual = restored(component_input)
                     projected_output = projected(component_input)
-                if component is model.encoder:
-                    expected = expected.latents
-                    actual = actual.latents
-                    projected_output = projected_output.latents
+                field = "latents" if component is model.encoder else "audio_values"
+                expected, actual = getattr(expected, field), getattr(actual, field)
+                projected_output = getattr(projected_output, field)
                 torch.testing.assert_close(actual, expected)
                 torch.testing.assert_close(projected_output, expected)
+
+    def test_chunked_decode_matches_unchunked_decoder(self):
+        config = self.model_tester.get_config(
+            decoder_config={"decoder_chunk_size": 4, "decoder_left_context_size": 2}
+        )
+        model = Qwen3TTSTokenizerModel(config).to(torch_device).eval()
+        num_frames = 10
+        quantizer_config = config.quantizer_config
+        audio_codes = ids_tensor([2, num_frames, quantizer_config.num_quantizers], quantizer_config.codebook_size)
+        with torch.no_grad():
+            chunked = model.decode(audio_codes).audio_values
+            unchunked = model.decoder(model.quantizer.decode(audio_codes.transpose(1, 2))).audio_values
+        hop_length = model.decoder.total_upsample
+        self.assertEqual(chunked.shape, (2, num_frames * hop_length))
+        # The decoder is causal: the first chunk sees exactly the frames of the unchunked pass.
+        torch.testing.assert_close(chunked[:, : 4 * hop_length], unchunked[:, : 4 * hop_length])
 
     def test_semantic_quantizer_save_load_preserves_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
