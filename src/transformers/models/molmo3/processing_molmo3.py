@@ -97,9 +97,19 @@ class Molmo3Processor(ProcessorMixin):
                 self.image_low_res_token,
             ]
         )
-        # The tokens of a point in the `coords` of a grounding tag, then its id: patch (selects an image token, a "patch"
-        # in the original Molmo), subpatch (a ViT patch of that token) and location (within that ViT patch). Center and
-        # corresponding patches are patch tokens for the center points of tracks and for corresponding points.
+        # The grounding tokens in the `coords` of a grounding tag. Each sequence starts with a patch token, which selects
+        # an image token (a "patch" in the original Molmo):
+        #
+        # - Point: `<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>`, then the object id as text (and for `points3d` and
+        #   `pointsn` the depth or normal). The subpatch selects a ViT patch of the image token, the location a cell of
+        #   that ViT patch.
+        # - Segmentation mask: `<|POINT_PATCH|><|SEG_MASK|>`, the mask anchored on the selected image token.
+        # - End of a list of points or masks: a patch token alone, which selects no image token.
+        #
+        # In a point, `<|CENTER_PATCH|>` (the center point of a track) or `<|CORRESPONDING_PATCH|>` (a point corresponding
+        # to an earlier one) can take the place of `<|POINT_PATCH|>`. A center patch never ends a list and never directly
+        # follows a center point. For example:
+        # `<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points>`
         # TODO: not set in tokenizer_config.json
         self.point_patch_token = "<|POINT_PATCH|>"
         self.point_subpatch_token = "<|POINT_SUBPATCH|>"

@@ -1070,6 +1070,7 @@ def diffuse_mask(mask: torch.Tensor, weights: torch.Tensor, steps: int) -> torch
 SMALL_VALUE = -1000000
 
 
+# TODO: this class does too much, structure better
 class Molmo3GroundingHead(nn.Module):
     """Points at image tokens, ViT patches and locations within them, and predicts segmentation masks, from the
     hidden states of the grounding tokens; feeds each selection back into the embedding of the next token."""
@@ -1224,8 +1225,22 @@ class Molmo3GroundingHead(nn.Module):
         prefill, or the full sequence in a forward pass without cache), read from `input_point_indices` and
         `input_mask_indices` instead of the grounding state.
 
-        A point is an image token followed by a ViT patch and a location, and takes the next row of `input_point_indices`;
-        a mask is an image token followed by a mask token, and takes the next entry of `input_mask_indices`.
+        A point is a patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`) followed by
+        `<|POINT_SUBPATCH|><|POINT_LOC|>`, and takes the next row of `input_point_indices`. A mask is a patch token
+        followed by `<|SEG_MASK|>`, and takes the next entry of `input_mask_indices`. A patch token followed by neither
+        ends a list of points or masks and gets no feedback.
+
+        As in generation, where the grounding head resolves each choice from the hidden state of its grounding token and
+        feeds it back through the next input token, the feedback of each grounding token is added to the embedding of
+        the token after it:
+
+        ```
+        <|POINT_PATCH|>     <|POINT_SUBPATCH|>          <|POINT_LOC|>            1 (the object id)
+                            + image token features      + subpatch embedding     + location embedding
+
+        <|POINT_PATCH|>     <|SEG_MASK|>
+                            + image token features
+        ```
 
         Args:
             inputs_embeds (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`):
@@ -1261,7 +1276,7 @@ class Molmo3GroundingHead(nn.Module):
         selects_token = torch.isin(input_ids, torch.tensor(select_token_ids, device=input_ids.device))
         next_ids = F.pad(input_ids[:, 1:], [0, 1], value=-1)
 
-        # An image token followed by neither ends a list of points
+        # A patch token followed by neither ends a list of points or masks
         is_point = selects_token & (next_ids == config.point_subpatch_id)
         is_mask = selects_token & (next_ids == config.seg_mask_id)
         # (batch_size,)

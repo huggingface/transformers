@@ -839,6 +839,7 @@ SMALL_VALUE = -1000000
 LARGE_VALUE = 100000
 
 
+# TODO: this class does too much, structure better
 class Molmo3GroundingHead(nn.Module):
     """Points at image tokens, ViT patches and locations within them, and predicts segmentation masks, from the
     hidden states of the grounding tokens; feeds each selection back into the embedding of the next token."""
@@ -993,8 +994,22 @@ class Molmo3GroundingHead(nn.Module):
         prefill, or the full sequence in a forward pass without cache), read from `input_point_indices` and
         `input_mask_indices` instead of the grounding state.
 
-        A point is an image token followed by a ViT patch and a location, and takes the next row of `input_point_indices`;
-        a mask is an image token followed by a mask token, and takes the next entry of `input_mask_indices`.
+        A point is a patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`) followed by
+        `<|POINT_SUBPATCH|><|POINT_LOC|>`, and takes the next row of `input_point_indices`. A mask is a patch token
+        followed by `<|SEG_MASK|>`, and takes the next entry of `input_mask_indices`. A patch token followed by neither
+        ends a list of points or masks and gets no feedback.
+
+        As in generation, where the grounding head resolves each choice from the hidden state of its grounding token and
+        feeds it back through the next input token, the feedback of each grounding token is added to the embedding of
+        the token after it:
+
+        ```
+        <|POINT_PATCH|>     <|POINT_SUBPATCH|>          <|POINT_LOC|>            1 (the object id)
+                            + image token features      + subpatch embedding     + location embedding
+
+        <|POINT_PATCH|>     <|SEG_MASK|>
+                            + image token features
+        ```
 
         Args:
             inputs_embeds (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`):
@@ -1030,7 +1045,7 @@ class Molmo3GroundingHead(nn.Module):
         selects_token = torch.isin(input_ids, torch.tensor(select_token_ids, device=input_ids.device))
         next_ids = F.pad(input_ids[:, 1:], [0, 1], value=-1)
 
-        # An image token followed by neither ends a list of points
+        # A patch token followed by neither ends a list of points or masks
         is_point = selects_token & (next_ids == config.point_subpatch_id)
         is_mask = selects_token & (next_ids == config.seg_mask_id)
         # (batch_size,)
@@ -2082,9 +2097,19 @@ class Molmo3Processor(ProcessorMixin):
                 self.image_low_res_token,
             ]
         )
-        # The tokens of a point in the `coords` of a grounding tag, then its id: patch (selects an image token, a "patch"
-        # in the original Molmo), subpatch (a ViT patch of that token) and location (within that ViT patch). Center and
-        # corresponding patches are patch tokens for the center points of tracks and for corresponding points.
+        # The grounding tokens in the `coords` of a grounding tag. Each sequence starts with a patch token, which selects
+        # an image token (a "patch" in the original Molmo):
+        #
+        # - Point: `<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>`, then the object id as text (and for `points3d` and
+        #   `pointsn` the depth or normal). The subpatch selects a ViT patch of the image token, the location a cell of
+        #   that ViT patch.
+        # - Segmentation mask: `<|POINT_PATCH|><|SEG_MASK|>`, the mask anchored on the selected image token.
+        # - End of a list of points or masks: a patch token alone, which selects no image token.
+        #
+        # In a point, `<|CENTER_PATCH|>` (the center point of a track) or `<|CORRESPONDING_PATCH|>` (a point corresponding
+        # to an earlier one) can take the place of `<|POINT_PATCH|>`. A center patch never ends a list and never directly
+        # follows a center point. For example:
+        # `<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points>`
         # TODO: not set in tokenizer_config.json
         self.point_patch_token = "<|POINT_PATCH|>"
         self.point_subpatch_token = "<|POINT_SUBPATCH|>"
