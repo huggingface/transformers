@@ -168,6 +168,10 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
     def test_model_forward_default_config_values(self):
         pass
 
+    @unittest.skip("Indexer always forces a mask under SDPA")
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
+
 
 class Qwen4MoeVisionText2TextModelTester(VLMModelTester):
     base_model_class = Qwen4MoeModel
@@ -365,6 +369,10 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
 
     @unittest.skip("Qwen4 needs the eos token explicitly inside the modeling for the ple embedding")
     def test_model_forward_default_config_values(self):
+        pass
+
+    @unittest.skip("Indexer always forces a mask under SDPA")
+    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
     def test_video_forward(self):
