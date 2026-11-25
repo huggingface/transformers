@@ -50,8 +50,6 @@ class Qwen3TTSSpeakerEncoderConfig(PreTrainedConfig):
             The scale of the `Res2NetBlock` in the encoder.
         enc_se_channels (`int`, *optional*, defaults to 128):
             The number of channels in the squeeze part of the `SqueezeExcitationBlock`.
-        sample_rate (`int`, *optional*, defaults to 24000):
-            The sample rate of the audio.
     """
 
     model_type = "qwen3_tts_speaker_encoder"
@@ -65,7 +63,6 @@ class Qwen3TTSSpeakerEncoderConfig(PreTrainedConfig):
     enc_res2net_scale: int = 8
     enc_se_channels: int = 128
     base_config_key = "speaker_encoder_config"
-    sample_rate: int = 24000
 
 
 @auto_docstring

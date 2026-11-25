@@ -24,7 +24,6 @@ from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...generation import GenerationMixin
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
-from ...modeling_rope_utils import RopeParameters
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.import_utils import is_torchdynamo_compiling
@@ -73,8 +72,6 @@ class Qwen3TTSSpeakerEncoderConfig(Qwen2_5OmniDiTConfig):
             The scale of the `Res2NetBlock` in the encoder.
         enc_se_channels (`int`, *optional*, defaults to 128):
             The number of channels in the squeeze part of the `SqueezeExcitationBlock`.
-        sample_rate (`int`, *optional*, defaults to 24000):
-            The sample rate of the audio.
     """
 
     model_type = "qwen3_tts_speaker_encoder"
@@ -88,7 +85,6 @@ class Qwen3TTSSpeakerEncoderConfig(Qwen2_5OmniDiTConfig):
     enc_attention_channels: int = 128
     enc_res2net_scale: int = 8
     enc_se_channels: int = 128
-    sample_rate: int = 24000
 
     hidden_size = AttributeError()
     num_hidden_layers = AttributeError()

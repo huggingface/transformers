@@ -178,11 +178,16 @@ def create_config_from_checkpoint(checkpoint_path: Path, audio_config: PreTraine
         for key in ("mrope_section", "interleaved", "mrope_interleaved"):
             text_filtered["rope_parameters"].pop(key, None)
 
+    # The original records the reference audio's sampling rate here; the feature extractor owns it instead.
+    speaker_encoder_dict = original_config.get("speaker_encoder_config")
+    if speaker_encoder_dict is not None:
+        speaker_encoder_dict = {k: v for k, v in speaker_encoder_dict.items() if k != "sample_rate"}
+
     config = Qwen3TTSConfig(
         audio_config=audio_config,
         text_config={"model_type": "qwen3", **text_filtered},
         code_predictor_config=code_predictor_filtered,
-        speaker_encoder_config=original_config.get("speaker_encoder_config"),
+        speaker_encoder_config=speaker_encoder_dict,
         audio_pad_token_id=original_config.get("tts_pad_token_id", 151671),
         audio_bos_token_id=original_config.get("tts_bos_token_id", 151672),
         audio_eos_token_id=original_config.get("tts_eos_token_id", 151673),
