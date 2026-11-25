@@ -45,6 +45,7 @@ def _layout_index(token: int, layouts: list) -> int | None:
     return None
 
 
+# TODO: check if we can't inherit from Molmo2Processor again
 @auto_docstring
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
@@ -67,26 +68,38 @@ class Molmo3Processor(ProcessorMixin):
             [`Molmo3Config`].
         """
         self.patch_location = patch_location
+        # TODO: `image_token` and `video_token` are not set in tokenizer_config.json, so these always use the defaults
         self.image_token = getattr(tokenizer, "image_token", "<|image|>")
         self.video_token = getattr(tokenizer, "video_token", "<|video|>")
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
         self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
         # The tokens images and videos expand to, which `mm_token_type_ids` marks
+        # TODO: not set in tokenizer_config.json
+        self.image_start_token = "<im_start>"
+        self.low_res_image_start_token = "<low_res_im_start>"
+        self.image_end_token = "<im_end>"
+        self.image_patch_token = "<im_patch>"
+        self.image_low_res_token = "<im_low>"
+        self.image_col_token = "<im_col>"
+        self.frame_start_token = "<frame_start>"
+        self.frame_end_token = "<frame_end>"
+        # TODO: check with mm_token_type_ids integration
         self.image_token_ids = tokenizer.convert_tokens_to_ids(
             [
-                "<im_patch>",
-                "<im_col>",
-                "<im_start>",
-                "<low_res_im_start>",
-                "<frame_start>",
-                "<im_end>",
-                "<frame_end>",
-                "<im_low>",
+                self.image_patch_token,
+                self.image_col_token,
+                self.image_start_token,
+                self.low_res_image_start_token,
+                self.frame_start_token,
+                self.image_end_token,
+                self.frame_end_token,
+                self.image_low_res_token,
             ]
         )
         # The tokens the model writes in the `coords` of a grounding tag. A point is a patch token, a subpatch token
         # and a location token, followed by the id of the point. The patch token is a center patch for the center
         # points of tracks and a corresponding patch for points that correspond to points of another image.
+        # TODO: not set in tokenizer_config.json
         self.point_patch_token = "<|POINT_PATCH|>"
         self.point_subpatch_token = "<|POINT_SUBPATCH|>"
         self.point_location_token = "<|POINT_LOC|>"
@@ -213,8 +226,14 @@ class Molmo3Processor(ProcessorMixin):
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         resized_h, resized_w, height, width = image_inputs["image_grids"][image_idx].tolist()
-        low_res_tokens = "<low_res_im_start>" + "<im_low>" * (resized_h * resized_w) + "<im_end>"
-        high_res_tokens = "<im_start>" + ("<im_patch>" * width + "<im_col>") * height + "<im_end>"
+        low_res_tokens = (
+            self.low_res_image_start_token + self.image_low_res_token * (resized_h * resized_w) + self.image_end_token
+        )
+        high_res_tokens = (
+            self.image_start_token
+            + (self.image_patch_token * width + self.image_col_token) * height
+            + self.image_end_token
+        )
         return low_res_tokens + high_res_tokens
 
     def replace_video_token(self, video_inputs: dict, video_idx: int, **kwargs) -> str:
@@ -229,9 +248,9 @@ class Molmo3Processor(ProcessorMixin):
                 f"could not be inferred. Defaulting to `fps={fps}`. Please provide `video_metadata` for more accurate "
                 "timestamps."
             )
-        frame_tokens = "<im_patch>" * (num_patch_rows * num_patch_cols)
+        frame_tokens = self.image_patch_token * (num_patch_rows * num_patch_cols)
         frames = " ".join(f"{frame_idx / fps:.1f} " + frame_tokens for frame_idx in frames_indices)
-        return "<frame_start>" + frames + "<frame_end>"
+        return self.frame_start_token + frames + self.frame_end_token
 
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         """
