@@ -402,7 +402,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                     grounding_state=state,
                 )
                 cache = out.cache
-        self.assertEqual(len(state.point_ids[0]), int(state.patch_resolved[0]))
+        self.assertEqual(len(state.point_ids[0]), int(state.token_resolved[0]))
 
     def test_prompt_points_and_masks(self):
         """The points and masks of the prompt take their ids from `input_point_ids` and `input_mask_anchors`, in

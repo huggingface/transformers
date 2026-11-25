@@ -764,10 +764,10 @@ class Molmo3GroundingCache:
     Image-side tensors of the grounding head, built at prefill and read at every later grounding step.
 
     Args:
-        patch_keys (`torch.Tensor` of shape `(batch_size, num_tokens, point_query_dims[0])`):
+        token_keys (`torch.Tensor` of shape `(batch_size, num_tokens, point_query_dims[0])`):
             Keys of the image tokens of each row.
-        patch_keys_mask (`torch.Tensor` of shape `(batch_size, num_tokens, pooling_size)`):
-            Which (image token, ViT patch) pairs can be pointed at: the valid patches of high-resolution tokens.
+        pointable_mask (`torch.Tensor` of shape `(batch_size, num_tokens, pooling_size)`):
+            Which (image token, subpatch) pairs can be pointed at: the valid ViT patches of high-resolution tokens.
         subpatch_keys (`torch.Tensor` of shape `(batch_size, num_tokens, pooling_size, point_query_dims[1])`):
             Keys of the ViT patches pooled by each image token.
         location_keys (`torch.Tensor` of shape `(batch_size, num_tokens, pooling_size, patch_location**2, point_query_dims[2])`):
@@ -786,8 +786,8 @@ class Molmo3GroundingCache:
             Edge weights of the mask diffusion over the locations of each crop.
     """
 
-    patch_keys: torch.Tensor
-    patch_keys_mask: torch.Tensor
+    token_keys: torch.Tensor
+    pointable_mask: torch.Tensor
     subpatch_keys: torch.Tensor
     location_keys: torch.Tensor
     subpatch_features: torch.Tensor
@@ -809,13 +809,14 @@ class Molmo3GroundingState:
         self.point_ids = self.mask_scores = self.mask_anchors = self.no_point = None
 
     def reset(self, batch_size: int, device: torch.device):
-        self.patch = torch.zeros(batch_size, dtype=torch.long, device=device)
+        # The current point: image token index, slot of the ViT patch in that token, and location within that patch
+        self.token = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.subpatch = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.location = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.rotate_by = torch.zeros(batch_size, dtype=torch.long, device=device)
-        self.patch_resolved = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        self.token_resolved = torch.zeros(batch_size, dtype=torch.bool, device=device)
         self.list_started = [False] * batch_size
-        self.last_patch_token = [None] * batch_size
+        self.last_select_token = [None] * batch_size
         self.prev_token: torch.Tensor | None = None
         self.point_ids = [[] for _ in range(batch_size)]
         self.mask_scores = [[] for _ in range(batch_size)]
@@ -845,7 +846,7 @@ class Molmo3GroundingHead(nn.Module):
         self.config = config
         hidden_size = config.text_config.hidden_size
         vision_feature_size = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
-        patch_dim, subpatch_dim, location_dim = config.point_query_dims
+        token_dim, subpatch_dim, location_dim = config.point_query_dims
         num_locations = config.patch_location**2
         subpatch_hidden_size = config.subpatch_hidden_size
 
@@ -853,14 +854,14 @@ class Molmo3GroundingHead(nn.Module):
         self.subpatch_hidden = nn.Linear(vision_feature_size, subpatch_hidden_size)
         self.subpatch_conv = Molmo3SubpatchConv(vision_feature_size, subpatch_hidden_size, config.subpatch_conv_kernel)
         self.mask_affinity = Molmo3MaskAffinity(vision_feature_size, num_locations)
-        self.patch_k = nn.Linear(hidden_size, patch_dim)
+        self.patch_k = nn.Linear(hidden_size, token_dim)
         self.subpatch_loc_k = Molmo3MergeMLP(
             subpatch_hidden_size, hidden_size, subpatch_hidden_size * 2, subpatch_dim + location_dim * num_locations
         )
-        self.patch_q = nn.Linear(hidden_size, patch_dim)
+        self.patch_q = nn.Linear(hidden_size, token_dim)
         self.subpatch_q = nn.Linear(hidden_size, subpatch_dim)
         self.loc_q = nn.Linear(hidden_size, num_locations)
-        self.mask_q = nn.Linear(hidden_size, patch_dim + subpatch_dim + location_dim)
+        self.mask_q = nn.Linear(hidden_size, token_dim + subpatch_dim + location_dim)
         self.subpatch_embedding = nn.Linear(subpatch_hidden_size, hidden_size)
         self.location_embedding = nn.Embedding(num_locations, hidden_size)
         self.grounding_token_ids = [
@@ -906,7 +907,7 @@ class Molmo3GroundingHead(nn.Module):
     ) -> Molmo3GroundingCache:
         config = self.config
         batch_size, num_tokens, pooling_size = token_pooling.shape
-        patch_dim, subpatch_dim, location_dim = config.point_query_dims
+        token_dim, subpatch_dim, location_dim = config.point_query_dims
         num_locations = config.patch_location**2
         is_high_res = input_ids == config.image_patch_id
         is_image = is_high_res | (input_ids == config.image_low_res_id)
@@ -918,13 +919,13 @@ class Molmo3GroundingHead(nn.Module):
         image_hidden_states = hidden_states.new_zeros(batch_size, num_tokens, hidden_states.shape[-1])
         image_hidden_states[is_token] = hidden_states[is_image]
 
-        patch_keys = self.patch_k(image_hidden_states)
-        cos, sin = pointer_rotary_embedding(token_positions, patch_dim, config.pointer_rope_theta)
-        patch_keys = apply_pointer_rotary_embedding(patch_keys, cos, sin) * is_token[..., None].to(patch_keys.dtype)
+        token_keys = self.patch_k(image_hidden_states)
+        cos, sin = pointer_rotary_embedding(token_positions, token_dim, config.pointer_rope_theta)
+        token_keys = apply_pointer_rotary_embedding(token_keys, cos, sin) * is_token[..., None].to(token_keys.dtype)
         is_high_res_token = torch.zeros_like(is_token)
         is_high_res_token[is_token] = is_high_res[is_image]
         # Only the high-resolution tokens can be pointed at
-        patch_keys_mask = (token_pooling >= 0) & is_high_res_token[..., None]
+        pointable_mask = (token_pooling >= 0) & is_high_res_token[..., None]
 
         # The convolutions run on the ViT raster of each crop, before the gather by pooled token reorders it
         valid = (token_pooling >= 0)[..., None]
@@ -941,8 +942,8 @@ class Molmo3GroundingHead(nn.Module):
 
         token_counts = is_token.sum(-1)
         return Molmo3GroundingCache(
-            patch_keys=patch_keys,
-            patch_keys_mask=patch_keys_mask,
+            token_keys=token_keys,
+            pointable_mask=pointable_mask,
             subpatch_keys=subpatch_keys,
             location_keys=location_keys.reshape(batch_size, num_tokens, pooling_size, num_locations, location_dim),
             subpatch_features=subpatch_features,
@@ -957,18 +958,19 @@ class Molmo3GroundingHead(nn.Module):
         """Adds the selection of the previous step to the embedding of the token that follows it."""
         config, cache, prev_token = self.config, state.cache, state.prev_token
         inputs_embeds = inputs_embeds.clone()
-        is_patch = (
+        # The tokens after which the grounding head selects an image token
+        selects_token = (
             (prev_token == config.point_patch_id)
             | (prev_token == config.center_patch_id)
             | (prev_token == config.corresponding_patch_id)
         )
-        rows = is_patch & state.patch_resolved
+        rows = selects_token & state.token_resolved
         if rows.any():
-            index = (cache.token_offsets + state.patch)[rows]
+            index = (cache.token_offsets + state.token)[rows]
             inputs_embeds[rows, -1] += cache.image_features[index].to(inputs_embeds.dtype)
         rows = prev_token == config.point_subpatch_id
         if rows.any():
-            features = cache.subpatch_features[rows, state.patch[rows], state.subpatch[rows]]
+            features = cache.subpatch_features[rows, state.token[rows], state.subpatch[rows]]
             inputs_embeds[rows, -1] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
         rows = prev_token == config.point_loc_id
         if rows.any():
@@ -992,12 +994,12 @@ class Molmo3GroundingHead(nn.Module):
         image token of `input_mask_anchors`. Both are padded with -1.
         """
         config = self.config
-        patch_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
-        is_patch = torch.isin(input_ids, torch.tensor(patch_token_ids, device=input_ids.device))
+        select_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
+        selects_token = torch.isin(input_ids, torch.tensor(select_token_ids, device=input_ids.device))
         next_ids = F.pad(input_ids[:, 1:], [0, 1], value=-1)
         # An image token followed by neither ends a list of points
-        point_patches = is_patch & (next_ids == config.point_subpatch_id)
-        mask_patches = is_patch & (next_ids == config.seg_mask_id)
+        is_point = selects_token & (next_ids == config.point_subpatch_id)
+        is_mask = selects_token & (next_ids == config.seg_mask_id)
         token_counts = (token_pooling >= 0).any(-1).sum(-1)
         offsets = F.pad(token_counts.cumsum(0)[:-1], [1, 0])
         inputs_embeds = inputs_embeds.clone()
@@ -1006,8 +1008,8 @@ class Molmo3GroundingHead(nn.Module):
             points = points[points[:, 0] >= 0]
             anchors = input_mask_anchors[b] if input_mask_anchors is not None else input_ids.new_zeros(0)
             anchors = anchors[anchors >= 0]
-            point_positions = point_patches[b].nonzero()[:, 0]
-            mask_positions = mask_patches[b].nonzero()[:, 0]
+            point_positions = is_point[b].nonzero()[:, 0]
+            mask_positions = is_mask[b].nonzero()[:, 0]
             subpatch_positions = (input_ids[b] == config.point_subpatch_id).nonzero()[:, 0]
             location_positions = (input_ids[b] == config.point_loc_id).nonzero()[:, 0]
             if not (
@@ -1024,14 +1026,14 @@ class Molmo3GroundingHead(nn.Module):
                 inputs_embeds[b, mask_positions + 1] += image_features[offsets[b] + anchors].to(inputs_embeds.dtype)
             if not len(points):
                 continue
-            patch, subpatch, location = points.unbind(-1)
-            inputs_embeds[b, point_positions + 1] += image_features[offsets[b] + patch].to(inputs_embeds.dtype)
-            features = self.subpatch_hidden(pooled_patch_features[b, patch, subpatch])
+            token, subpatch, location = points.unbind(-1)
+            inputs_embeds[b, point_positions + 1] += image_features[offsets[b] + token].to(inputs_embeds.dtype)
+            features = self.subpatch_hidden(pooled_patch_features[b, token, subpatch])
             inputs_embeds[b, subpatch_positions + 1] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
             inputs_embeds[b, location_positions + 1] += self.location_embedding(location).to(inputs_embeds.dtype)
         return inputs_embeds
 
-    def patch_logits(self, hidden_states: torch.Tensor, b: int, state: Molmo3GroundingState) -> torch.Tensor:
+    def token_logits(self, hidden_states: torch.Tensor, b: int, state: Molmo3GroundingState) -> torch.Tensor:
         """`(num_tokens + 1,)` logits for row `b`, the last one being the end of the list of points."""
         cache = state.cache
         query = self.patch_q(hidden_states)
@@ -1039,12 +1041,12 @@ class Molmo3GroundingHead(nn.Module):
             cache.token_positions[b, state.rotate_by[b]], query.shape[-1], self.config.pointer_rope_theta
         )
         query = apply_pointer_rotary_embedding(query, cos, sin)
-        logits = (cache.patch_keys[b].float() @ query.float()) / math.sqrt(query.shape[-1])
-        logits = torch.where(cache.patch_keys_mask[b].any(-1), logits, SMALL_VALUE)
+        logits = (cache.token_keys[b].float() @ query.float()) / math.sqrt(query.shape[-1])
+        logits = torch.where(cache.pointable_mask[b].any(-1), logits, SMALL_VALUE)
         return F.pad(logits, [0, 1])
 
     def subpatch_logits(self, hidden_states: torch.Tensor, b: int, state: Molmo3GroundingState) -> torch.Tensor:
-        keys = state.cache.subpatch_keys[b, state.patch[b]]
+        keys = state.cache.subpatch_keys[b, state.token[b]]
         return (keys.float() @ self.subpatch_q(hidden_states).float()) / math.sqrt(keys.shape[-1])
 
     def location_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1058,16 +1060,16 @@ class Molmo3GroundingHead(nn.Module):
             self.mask_q(hidden_states).float().split(config.point_query_dims, dim=-1)
         )
         cos, sin = pointer_rotary_embedding(
-            cache.token_positions[b, state.patch[b]], token_query.shape[-1], config.pointer_rope_theta
+            cache.token_positions[b, state.token[b]], token_query.shape[-1], config.pointer_rope_theta
         )
         token_query = apply_pointer_rotary_embedding(token_query, cos, sin)
         scores = (
-            (cache.patch_keys[b].float() @ token_query)[:, None, None] / math.sqrt(token_query.shape[-1])
+            (cache.token_keys[b].float() @ token_query)[:, None, None] / math.sqrt(token_query.shape[-1])
             + (cache.subpatch_keys[b].float() @ subpatch_query)[..., None] / math.sqrt(subpatch_query.shape[-1])
             + (cache.location_keys[b].float() @ location_query) / math.sqrt(location_query.shape[-1])
         )
         scores = self.diffuse(scores, b, cache)
-        return torch.where(cache.patch_keys_mask[b][..., None], torch.sigmoid(scores), -1.0)
+        return torch.where(cache.pointable_mask[b][..., None], torch.sigmoid(scores), -1.0)
 
     def diffuse(self, scores: torch.Tensor, b: int, cache: Molmo3GroundingCache) -> torch.Tensor:
         """Scatters the scores onto the ViT raster of each crop of row `b`, diffuses them, and reads them back."""
@@ -1548,37 +1550,37 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         # The constants of the original model, within the range of the logits' dtype
         small_value = max(SMALL_VALUE, torch.finfo(logits.dtype).min)
         large_value = min(LARGE_VALUE, torch.finfo(logits.dtype).max)
-        patch_tokens = (config.point_patch_id, config.center_patch_id, config.corresponding_patch_id)
+        select_tokens = (config.point_patch_id, config.center_patch_id, config.corresponding_patch_id)
 
         for b, token in enumerate(tokens.tolist()):
             row = logits[b, -1]
-            if token in patch_tokens:
-                state.last_patch_token[b] = token
-                patch_logits = head.patch_logits(hidden_states[b], b, state)
-                end_of_points = len(patch_logits) - 1
+            if token in select_tokens:
+                state.last_select_token[b] = token
+                token_logits = head.token_logits(hidden_states[b], b, state)
+                end_of_points = len(token_logits) - 1
                 if token == config.center_patch_id:
                     # A center point can never end a list
-                    index = int(patch_logits[:-1].argmax())
+                    index = int(token_logits[:-1].argmax())
                 else:
-                    no_point = float(torch.softmax(patch_logits.float(), -1)[-1])
+                    no_point = float(torch.softmax(token_logits.float(), -1)[-1])
                     if state.no_point[b] is None:
                         state.no_point[b] = no_point
                     # Stop only when the image tokens hold less than half of the probability mass, except that a list
                     # already under way stops by plain argmax
                     continuing = token == config.point_patch_id and state.list_started[b]
                     if not continuing and no_point < 0.5:
-                        patch_logits[-1] = SMALL_VALUE
-                    index = int(patch_logits.argmax())
+                        token_logits[-1] = SMALL_VALUE
+                    index = int(token_logits.argmax())
                 if token == config.point_patch_id:
                     state.list_started[b] = index != end_of_points
                 if index == end_of_points:
-                    state.patch[b] = 0
+                    state.token[b] = 0
                     state.rotate_by[b] = 0
-                    state.patch_resolved[b] = False
+                    state.token_resolved[b] = False
                     row[grounding_ids] = small_value
                 else:
-                    state.patch[b] = index
-                    state.patch_resolved[b] = True
+                    state.token[b] = index
+                    state.token_resolved[b] = True
                     if token != config.center_patch_id:
                         # The next image token query rotates to this one
                         state.rotate_by[b] = index
@@ -1587,14 +1589,14 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
                     row[grounding_ids] = allowed
             elif token == config.seg_mask_id:
                 state.mask_scores[b].append(head.mask_scores(hidden_states[b], b, state).cpu())
-                state.mask_anchors[b].append(int(state.patch[b]))
+                state.mask_anchors[b].append(int(state.token[b]))
             elif token == config.point_subpatch_id:
                 state.subpatch[b] = int(head.subpatch_logits(hidden_states[b], b, state).argmax())
                 row[config.point_loc_id] = large_value
             elif token == config.point_loc_id:
                 state.location[b] = int(head.location_logits(hidden_states[b]).argmax())
-                state.point_ids[b].append((int(state.patch[b]), int(state.subpatch[b]), int(state.location[b])))
-                if state.last_patch_token[b] == config.center_patch_id:
+                state.point_ids[b].append((int(state.token[b]), int(state.subpatch[b]), int(state.location[b])))
+                if state.last_select_token[b] == config.center_patch_id:
                     row[config.center_patch_id] = small_value
             else:
                 # These can only follow an image token selection
@@ -2029,9 +2031,9 @@ class Molmo3Processor(ProcessorMixin):
                 self.image_low_res_token,
             ]
         )
-        # The tokens the model writes in the `coords` of a grounding tag. A point is a patch token, a subpatch token
-        # and a location token, followed by the id of the point. The patch token is a center patch for the center
-        # points of tracks and a corresponding patch for points that correspond to points of another image.
+        # The tokens of a point in the `coords` of a grounding tag, then its id: patch (selects an image token, a "patch"
+        # in the original Molmo), subpatch (a ViT patch of that token) and location (within that ViT patch). Center and
+        # corresponding patches are patch tokens for the center points of tracks and for corresponding points.
         # TODO: not set in tokenizer_config.json
         self.point_patch_token = "<|POINT_PATCH|>"
         self.point_subpatch_token = "<|POINT_SUBPATCH|>"
@@ -2462,14 +2464,19 @@ class Molmo3Processor(ProcessorMixin):
         # The frame nearest to the time
         frame = 0 if time is None else int((layout["timestamps"] - time).abs().argmin())
         num_rows, num_cols = layout["grid_size"]
-        px, py = num_cols * x / layout["width"], num_rows * y / layout["height"]
-        col, row = min(math.floor(px), num_cols - 1), min(math.floor(py), num_rows - 1)
+        patch_x = num_cols * x / layout["width"]
+        patch_y = num_rows * y / layout["height"]
+        col = min(math.floor(patch_x), num_cols - 1)
+        row = min(math.floor(patch_y), num_rows - 1)
+        # (num_patches,)
         is_patch = (layout["patch_positions"] == torch.tensor([frame, row, col])).all(-1)
         patch_index = is_patch.nonzero()[0, 0]
+        # `subpatch` is the slot of the ViT patch in the pooling window of the image token, not a ViT patch index
         token, subpatch = (layout["token_patch_indices"] == patch_index).nonzero()[0].tolist()
+        token_index = layout["token_offset"] + token
         n = self.patch_location
-        location = min(math.floor((py - row) * n), n - 1) + min(math.floor((px - col) * n), n - 1) * n
-        return layout["token_offset"] + token, subpatch, location
+        location = min(math.floor((patch_y - row) * n), n - 1) + min(math.floor((patch_x - col) * n), n - 1) * n
+        return token_index, subpatch, location
 
     def _point_id_to_pixels(self, point_id, layouts: list) -> dict | None:
         """`(image token, ViT patch, location)` ids -> the image (or the time in the video) and the pixel coordinates

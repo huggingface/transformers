@@ -83,7 +83,6 @@ class Molmo3Processor(ProcessorMixin):
         self.image_col_token = "<im_col>"
         self.frame_start_token = "<frame_start>"
         self.frame_end_token = "<frame_end>"
-        # TODO: check with mm_token_type_ids integration
         self.image_token_ids = tokenizer.convert_tokens_to_ids(
             [
                 self.image_patch_token,
@@ -96,9 +95,9 @@ class Molmo3Processor(ProcessorMixin):
                 self.image_low_res_token,
             ]
         )
-        # The tokens the model writes in the `coords` of a grounding tag. A point is a patch token, a subpatch token
-        # and a location token, followed by the id of the point. The patch token is a center patch for the center
-        # points of tracks and a corresponding patch for points that correspond to points of another image.
+        # The tokens of a point in the `coords` of a grounding tag, then its id: patch (selects an image token, a "patch"
+        # in the original Molmo), subpatch (a ViT patch of that token) and location (within that ViT patch). Center and
+        # corresponding patches are patch tokens for the center points of tracks and for corresponding points.
         # TODO: not set in tokenizer_config.json
         self.point_patch_token = "<|POINT_PATCH|>"
         self.point_subpatch_token = "<|POINT_SUBPATCH|>"
@@ -529,14 +528,19 @@ class Molmo3Processor(ProcessorMixin):
         # The frame nearest to the time
         frame = 0 if time is None else int((layout["timestamps"] - time).abs().argmin())
         num_rows, num_cols = layout["grid_size"]
-        px, py = num_cols * x / layout["width"], num_rows * y / layout["height"]
-        col, row = min(math.floor(px), num_cols - 1), min(math.floor(py), num_rows - 1)
+        patch_x = num_cols * x / layout["width"]
+        patch_y = num_rows * y / layout["height"]
+        col = min(math.floor(patch_x), num_cols - 1)
+        row = min(math.floor(patch_y), num_rows - 1)
+        # (num_patches,)
         is_patch = (layout["patch_positions"] == torch.tensor([frame, row, col])).all(-1)
         patch_index = is_patch.nonzero()[0, 0]
+        # `subpatch` is the slot of the ViT patch in the pooling window of the image token, not a ViT patch index
         token, subpatch = (layout["token_patch_indices"] == patch_index).nonzero()[0].tolist()
+        token_index = layout["token_offset"] + token
         n = self.patch_location
-        location = min(math.floor((py - row) * n), n - 1) + min(math.floor((px - col) * n), n - 1) * n
-        return layout["token_offset"] + token, subpatch, location
+        location = min(math.floor((patch_y - row) * n), n - 1) + min(math.floor((patch_x - col) * n), n - 1) * n
+        return token_index, subpatch, location
 
     def _point_id_to_pixels(self, point_id, layouts: list) -> dict | None:
         """`(image token, ViT patch, location)` ids -> the image (or the time in the video) and the pixel coordinates
