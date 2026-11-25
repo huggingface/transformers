@@ -115,7 +115,7 @@ class Qwen3TTSSpeakerEncoderConfig(Qwen2_5OmniDiTConfig):
 @strict
 class Qwen3TTSCodePredictorConfig(Qwen3Config):
     r"""
-    num_code_groups (`int`, *optional*, defaults to 32):
+    num_code_groups (`int`, *optional*, defaults to 16):
         Number of codebooks per audio frame; the code predictor generates all but the first.
     input_hidden_size (`int`, *optional*, defaults to 1024):
         Hidden size of the language-model states and codec embeddings the code predictor consumes. Set from
@@ -124,7 +124,7 @@ class Qwen3TTSCodePredictorConfig(Qwen3Config):
 
     model_type = "qwen3_tts_code_predictor"
     base_config_key = "code_predictor_config"
-    default_theta = 500000.0
+    default_theta = 1000000.0
 
     vocab_size: int = 2048
     hidden_size: int = 1024
@@ -132,7 +132,8 @@ class Qwen3TTSCodePredictorConfig(Qwen3Config):
     num_hidden_layers: int = 5
     num_attention_heads: int = 16
     num_key_value_heads: int | None = 8
-    num_code_groups: int = 32
+    max_position_embeddings: int = 65536
+    num_code_groups: int = 16
     input_hidden_size: int = 1024
 
     bos_token_id = AttributeError()
@@ -153,21 +154,21 @@ class Qwen3TTSConfig(PreTrainedConfig):
     audio_config (`Union[AutoConfig, dict]`, *optional*):
         Configuration of the audio tokenizer used by the processor to encode and decode audio codes.
         Defaults to [`Qwen3TTSTokenizerConfig`].
-    num_code_groups (`int`, *optional*, defaults to 32):
+    num_code_groups (`int`, *optional*, defaults to 16):
         Number of codebooks per audio frame: the first from the language model, the rest from the code predictor.
-    text_vocab_size (`int`, *optional*, defaults to 152064):
+    text_vocab_size (`int`, *optional*, defaults to 151936):
         Vocabulary size of the text tokenizer.
     text_hidden_size (`int`, *optional*, defaults to 2048):
         Dimension of the text embeddings before they are projected to the language model's hidden size.
     codec_eos_token_id (`int`, *optional*, defaults to 2150):
         The end-of-sequence token ID for codec tokens.
-    codec_think_id (`int`, *optional*, defaults to 4202):
+    codec_think_id (`int`, *optional*, defaults to 2154):
         Token ID used to signal thinking mode in codec generation.
-    codec_nothink_id (`int`, *optional*, defaults to 4203):
+    codec_nothink_id (`int`, *optional*, defaults to 2155):
         Token ID used to signal non-thinking mode in codec generation.
-    codec_think_bos_id (`int`, *optional*, defaults to 4204):
+    codec_think_bos_id (`int`, *optional*, defaults to 2156):
         Beginning-of-sequence token ID for codec thinking mode.
-    codec_think_eos_id (`int`, *optional*, defaults to 4205):
+    codec_think_eos_id (`int`, *optional*, defaults to 2157):
         End-of-sequence token ID for codec thinking mode.
     codec_pad_id (`int`, *optional*, defaults to 2148):
         The padding token ID for codec tokens.
@@ -197,12 +198,11 @@ class Qwen3TTSConfig(PreTrainedConfig):
             init_kwargs={
                 "vocab_size": 3072,
                 "hidden_size": 1024,
-                "intermediate_size": 2048,
-                "num_hidden_layers": 20,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 28,
                 "num_attention_heads": 16,
-                "num_key_value_heads": 2,
-                "head_dim": 64,
-                "rope_theta": 500000.0,
+                "num_key_value_heads": 8,
+                "rope_theta": 1000000.0,
             },
         ),
         "code_predictor_config": Qwen3TTSCodePredictorConfig,
@@ -215,14 +215,14 @@ class Qwen3TTSConfig(PreTrainedConfig):
     code_predictor_config: dict | PreTrainedConfig | None = None
     audio_config: dict | PreTrainedConfig | None = None
     speaker_encoder_config: dict | PreTrainedConfig | None = None
-    num_code_groups: int | None = 32
-    text_vocab_size: int | None = 152064
+    num_code_groups: int | None = 16
+    text_vocab_size: int | None = 151936
     text_hidden_size: int | None = 2048
     codec_eos_token_id: int | None = 2150
-    codec_think_id: int | None = 4202
-    codec_nothink_id: int | None = 4203
-    codec_think_bos_id: int | None = 4204
-    codec_think_eos_id: int | None = 4205
+    codec_think_id: int | None = 2154
+    codec_nothink_id: int | None = 2155
+    codec_think_bos_id: int | None = 2156
+    codec_think_eos_id: int | None = 2157
     codec_pad_id: int | None = 2148
     codec_bos_id: int | None = 2149
     spk_id: dict[str, int] | None = None
