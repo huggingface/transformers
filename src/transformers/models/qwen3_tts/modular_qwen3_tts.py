@@ -39,8 +39,8 @@ from ..qwen3.modeling_qwen3 import (
     Qwen3Model,
     Qwen3PreTrainedModel,
     Qwen3RMSNorm,
+    Qwen3RotaryEmbedding,
 )
-from ..qwen3_omni_moe.modeling_qwen3_omni_moe import Qwen3OmniMoeRotaryEmbedding
 from ..voxtral.modeling_voxtral import VoxtralMultiModalProjector
 from .generation_qwen3_tts import Qwen3TTSGenerationMixin
 
@@ -255,7 +255,7 @@ class Qwen3TTSMlp(Qwen3MLP):
     pass
 
 
-class Qwen3TTSRotaryEmbedding(Qwen3OmniMoeRotaryEmbedding):
+class Qwen3TTSRotaryEmbedding(Qwen3RotaryEmbedding):
     pass
 
 
