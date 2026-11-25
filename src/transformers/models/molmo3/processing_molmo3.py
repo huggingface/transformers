@@ -25,6 +25,7 @@ from itertools import chain, repeat
 
 import torch
 from torch.nn import functional as F
+from torch.nn.utils.rnn import pad_sequence
 
 from ...image_processing_utils import BatchFeature
 from ...image_utils import ImageInput, make_nested_list_of_images
@@ -67,6 +68,7 @@ class Molmo3Processor(ProcessorMixin):
             Each ViT patch is split into a `patch_location x patch_location` grid of locations to point at, as in
             [`Molmo3Config`].
         """
+        # TODO: rename to patch_location_size or something
         self.patch_location = patch_location
         # TODO: `image_token` and `video_token` are not set in tokenizer_config.json, so these always use the defaults
         self.image_token = getattr(tokenizer, "image_token", "<|image|>")
@@ -243,9 +245,8 @@ class Molmo3Processor(ProcessorMixin):
         if fps is None:
             fps = self.video_processor.max_fps
             logger.warning_once(
-                "Molmo3 inserts frame timestamps into video prompts, but the input video's `fps` was not provided or "
-                f"could not be inferred. Defaulting to `fps={fps}`. Please provide `video_metadata` for more accurate "
-                "timestamps."
+                "The input video's `fps` was not provided or could not be inferred. "
+                f"Defaulting to `fps={fps}`. Please provide `video_metadata` for more accurate timestamps."
             )
         frame_tokens = self.image_patch_token * (num_patch_rows * num_patch_cols)
         frames = " ".join(f"{frame_idx / fps:.1f} " + frame_tokens for frame_idx in frames_indices)
@@ -471,40 +472,62 @@ class Molmo3Processor(ProcessorMixin):
             for sample, sample_image_layouts in zip(text, chain(image_layouts, repeat([])))
         ]
 
-        grounding_ids = [
-            self._grounding_ids(sample_grounding, sample_layouts)
-            for sample_grounding, sample_layouts in zip(grounding, layouts)
-        ]
-
-        input_point_ids = torch.full(
-            (len(grounding_ids), max((len(p) for p, _ in grounding_ids), default=0), 3), -1, dtype=torch.long
-        )
-        input_mask_anchors = torch.full(
-            (len(grounding_ids), max((len(a) for _, a in grounding_ids), default=0)), -1, dtype=torch.long
-        )
-        for batch_idx, (point_ids, mask_anchors) in enumerate(grounding_ids):
-            input_point_ids[batch_idx, : len(point_ids)] = torch.tensor(point_ids, dtype=torch.long).reshape(-1, 3)
-            input_mask_anchors[batch_idx, : len(mask_anchors)] = torch.tensor(mask_anchors, dtype=torch.long)
+        input_point_ids = self._get_input_point_ids(grounding, layouts)
+        input_mask_anchors = self._get_input_mask_anchors(grounding)
         return {"input_point_ids": input_point_ids, "input_mask_anchors": input_mask_anchors}
 
-    def _grounding_ids(self, grounding: list[dict], layouts: list) -> tuple[list, list]:
-        """Returns the point ids and mask anchors of the `grounding` of one sample."""
-        point_ids, mask_anchors = [], []
-        for entry in grounding:
-            if "coordinates" in entry:
-                point_ids.extend(self._coordinates_to_point_ids(entry["coordinates"], layouts))
-            else:
-                # Image token ids of an earlier answer, only valid for the same images and processor settings
-                entry_point_ids = [tuple(int(v) for v in p[:3]) for p in entry.get("point_ids", [])]
-                entry_mask_anchors = [int(a) for a in entry.get("mask_anchors", [])]
-                point_ids.extend(entry_point_ids)
-                mask_anchors.extend(entry_mask_anchors)
-        return point_ids, mask_anchors
+    def _get_input_point_ids(self, grounding: list[list[dict]], layouts: list[list[dict]]) -> "torch.Tensor":
+        """Returns a (batch_size, num_points, 3) tensor where each point is defined as `(token_index, subpatch_index, location)`.
 
-    def _coordinates_to_point_ids(self, coordinates: list[dict], layouts: list) -> list[tuple[int, int, int]]:
+        - token_index is the index of the image token among all image tokens of the sample, across all its images or
+          video frames, low-resolution tokens included.
+        - subpatch_index is the slot of the ViT patch in the pooling window of token_index (a column of the layout's
+          `token_patch_indices`), not the index of the ViT patch itself.
+        - location is the cell of the point in the `patch_location x patch_location` grid the ViT patch is split into,
+          `location_x * patch_location + location_y`.
+
+        The tensor is padded with -1 to num_points to accommodate samples with different numbers of points.
+        """
+        point_ids = []
+        for sample_grounding, sample_layouts in zip(grounding, layouts):
+            sample_point_ids = []
+            for entry in sample_grounding:
+                if (coordinates := entry.get("coordinates")) is not None:
+                    sample_point_ids.extend(self._point_ids_from_coordinates(coordinates, sample_layouts))
+                else:
+                    # Image token ids of an earlier answer, only valid for the same images and processor settings
+                    sample_point_ids.extend(entry["point_ids"])
+            point_ids.append(torch.tensor(sample_point_ids, dtype=torch.long).reshape(-1, 3))
+        return pad_sequence(point_ids, batch_first=True, padding_value=-1)
+
+    def _get_input_mask_anchors(self, grounding: list[list[dict]]) -> "torch.Tensor":
+        """Returns a (batch_size, num_anchors) tensor with one mask anchor per segmentation mask of the earlier answers,
+        in prompt order.
+
+        - A mask anchor is the image token the mask is anchored on, as the index of the image token among all image
+          tokens of the sample, across all its images or video frames, low-resolution tokens included (the same
+          indexing as the token_index of `_get_input_point_ids`). The model adds that token's image features to the
+          embedding after the mask token.
+        - Only earlier answers, given by their `point_ids` and `mask_anchors`, have mask anchors. Points given as
+          coordinates have none.
+
+        The tensor is padded with -1 to num_anchors to accommodate samples with different numbers of masks.
+        """
+        mask_anchors = []
+        for sample_grounding in grounding:
+            sample_mask_anchors = []
+            for entry in sample_grounding:
+                # Only earlier answers have mask anchors, points given as coordinates don't
+                if entry.get("coordinates") is None:
+                    sample_mask_anchors.extend(entry["mask_anchors"])
+            mask_anchors.append(torch.tensor(sample_mask_anchors, dtype=torch.long))
+        return pad_sequence(mask_anchors, batch_first=True, padding_value=-1)
+
+    def _point_ids_from_coordinates(self, coordinates: list[dict], layouts: list[dict]) -> list[tuple[int, int, int]]:
         """The ids of the points of a `points` content block, in the order the model reads them."""
         if not layouts:
             raise ValueError("Points were given for a text without images or videos.")
+
         is_video = layouts[0]["timestamps"] is not None
         point_ids = []
         for coordinate in coordinates:
@@ -519,12 +542,13 @@ class Molmo3Processor(ProcessorMixin):
             else:
                 raise ValueError(f"A point needs x and y, or x_norm and y_norm; got {sorted(coordinate)}.")
             time = float(coordinate.get("time", 0.0)) if is_video else None
-            point_ids.append(self._pixels_to_point_id(layout, x, y, time))
+            point_ids.append(self._point_id_from_pixels(layout, x, y, time))
+
         # The points of a tag are listed in the order of their image tokens
         return sorted(point_ids)
 
-    def _pixels_to_point_id(self, layout, x: float, y: float, time: float | None = None):
-        """Pixel coordinates -> `(image token, ViT patch, location)` ids, the inverse of `_point_id_to_pixels`."""
+    def _point_id_from_pixels(self, layout, x: float, y: float, time: float | None = None) -> tuple[int, int, int]:
+        """Pixel coordinates -> `(image_token_index, subpatch, location)` ids, the inverse of `_point_id_to_pixels`."""
         # The frame nearest to the time
         frame = 0 if time is None else int((layout["timestamps"] - time).abs().argmin())
         num_rows, num_cols = layout["grid_size"]
@@ -532,38 +556,49 @@ class Molmo3Processor(ProcessorMixin):
         patch_y = num_rows * y / layout["height"]
         col = min(math.floor(patch_x), num_cols - 1)
         row = min(math.floor(patch_y), num_rows - 1)
+
         # (num_patches,)
         is_patch = (layout["patch_positions"] == torch.tensor([frame, row, col])).all(-1)
         patch_index = is_patch.nonzero()[0, 0]
+
         # `subpatch` is the slot of the ViT patch in the pooling window of the image token, not a ViT patch index
         token, subpatch = (layout["token_patch_indices"] == patch_index).nonzero()[0].tolist()
         token_index = layout["token_offset"] + token
-        n = self.patch_location
-        location = min(math.floor((patch_y - row) * n), n - 1) + min(math.floor((patch_x - col) * n), n - 1) * n
+        location_size = self.patch_location
+        location_x = min(math.floor((patch_x - col) * location_size), location_size - 1)
+        location_y = min(math.floor((patch_y - row) * location_size), location_size - 1)
+        location = location_y + location_x * location_size
         return token_index, subpatch, location
 
-    def _point_id_to_pixels(self, point_id, layouts: list) -> dict | None:
-        """`(image token, ViT patch, location)` ids -> the image (or the time in the video) and the pixel coordinates
+    def _pixels_from_point_id(self, point_id: list[int, int, int], layouts: list[dict]) -> dict[str, float] | None:
+        """`(image_token_index, subpatch, location)` ids -> the image (or the time in the video) and the pixel coordinates
         of the point, or `None` for a token that cannot be pointed at (a low-resolution token or padding)."""
-        token, subpatch, location = point_id
-        index = _layout_index(token, layouts)
+        token_index, subpatch, location = point_id
+        index = _layout_index(token_index, layouts)
         if index is None:
             return None
+
         layout = layouts[index]
         token_patch_indices = layout["token_patch_indices"]
         if subpatch >= token_patch_indices.shape[1]:
             return None
-        patch_index = int(token_patch_indices[token - layout["token_offset"], subpatch])
+
+        patch_index = int(token_patch_indices[token_index - layout["token_offset"], subpatch])
         if patch_index < 0:
             return None
+
         frame, row, col = layout["patch_positions"][patch_index].tolist()
         if row < 0:
             return None
+
         point = {"time": float(layout["timestamps"][frame])} if layout["timestamps"] is not None else {"image": index}
         num_rows, num_cols = layout["grid_size"]
-        n = self.patch_location
-        dx, dy = (location // n + 0.5) / n, (location % n + 0.5) / n
-        return {**point, "x": (col + dx) / num_cols * layout["width"], "y": (row + dy) / num_rows * layout["height"]}
+        location_size = self.patch_location
+        location_x, location_y = divmod(location, location_size)
+        # The center of the location cell, in patch units
+        patch_x = col + (location_x + 0.5) / location_size
+        patch_y = row + (location_y + 0.5) / location_size
+        return {**point, "x": patch_x / num_cols * layout["width"], "y": patch_y / num_rows * layout["height"]}
 
     def _decode_answer(self, generated_ids, grounding, layouts: list, mask_threshold: float) -> list[dict]:
         """The grounding tags of one answer as elements of `post_process_grounding`."""
@@ -604,7 +639,7 @@ class Molmo3Processor(ProcessorMixin):
         if kind not in ("points3d", "pointsn"):
             # Only the points followed by their id
             point_ids = point_ids[: len(self.point_id_pattern.findall(coords))]
-        decoded = [(i, self._point_id_to_pixels(point_id, layouts)) for i, point_id in enumerate(point_ids)]
+        decoded = [(i, self._pixels_from_point_id(point_id, layouts)) for i, point_id in enumerate(point_ids)]
         kept = [i for i, point in decoded if point is not None]
         points = [point for _, point in decoded if point is not None]
         if not points:
