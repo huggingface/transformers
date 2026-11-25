@@ -424,6 +424,14 @@ def _build_checkpoint_conversion_mapping():
         ],
         "qwen3_tts_tokenizer_12hz": [
             WeightRenaming(
+                source_patterns=r"decoder\.quantizer\.rvq_first\.vq\.layers\.",
+                target_patterns="decoder.quantizer.rvq_first.layers.",
+            ),
+            WeightRenaming(
+                source_patterns=r"decoder\.quantizer\.rvq_rest\.vq\.layers\.",
+                target_patterns="decoder.quantizer.rvq_rest.layers.",
+            ),
+            WeightRenaming(
                 source_patterns=r"decoder\.quantizer\.rvq_first\.",
                 target_patterns="quantizer.semantic_residual_vector_quantizer.",
             ),
@@ -431,7 +439,6 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"decoder\.quantizer\.rvq_rest\.",
                 target_patterns="quantizer.acoustic_residual_vector_quantizer.",
             ),
-            WeightRenaming(source_patterns=r"\.vq\.layers\.", target_patterns=".layers."),
             WeightRenaming(source_patterns=r"\._codebook\.", target_patterns=".codebook."),
             WeightRenaming(source_patterns=r"\.embedding_sum", target_patterns=".embed_sum"),
         ],
