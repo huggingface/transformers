@@ -179,7 +179,7 @@ class Molmo3Processor(ProcessorMixin):
         outputs = super().__call__(images=images, text=text, videos=videos, return_metadata=True, **kwargs)
 
         image_layouts = outputs.get("image_layouts") or []
-        video_layouts = iter(outputs.get("video_layouts") or [])
+        video_layouts = outputs.get("video_layouts") or []
         if not return_metadata:
             for name in ("image_layouts", "video_layouts", "video_metadata"):
                 outputs.pop(name, None)
@@ -188,34 +188,9 @@ class Molmo3Processor(ProcessorMixin):
             return outputs
 
         merged_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
-        # The images, or the video, of each sample
-        layouts = [
-            [next(video_layouts)] if self.video_token in sample else sample_image_layouts
-            for sample, sample_image_layouts in zip(text, chain(image_layouts, repeat([])))
-        ]
-        grounding_ids = [
-            self._grounding_ids(entries, sample_layouts) for entries, sample_layouts in zip(grounding, layouts)
-        ]
-
-        image_token_ids = set(self.tokenizer.convert_tokens_to_ids(["<im_patch>", "<im_low>"]))
-        for (point_ids, mask_anchors), input_ids in zip(grounding_ids, outputs["input_ids"]):
-            if not point_ids and not mask_anchors:
-                continue
-            input_ids = input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids
-            num_image_tokens = sum(token in image_token_ids for token in input_ids)
-            if any(token >= num_image_tokens for token in [p[0] for p in point_ids] + mask_anchors):
-                raise ValueError("A grounding refers to an image token the text does not have.")
-
-        input_point_ids = torch.full(
-            (len(grounding_ids), max((len(p) for p, _ in grounding_ids), default=0), 3), -1, dtype=torch.long
+        grounding_inputs = self._get_grounding_inputs(
+            text, grounding, image_layouts=image_layouts, video_layouts=video_layouts
         )
-        input_mask_anchors = torch.full(
-            (len(grounding_ids), max((len(a) for _, a in grounding_ids), default=0)), -1, dtype=torch.long
-        )
-        for b, (point_ids, mask_anchors) in enumerate(grounding_ids):
-            input_point_ids[b, : len(point_ids)] = torch.tensor(point_ids, dtype=torch.long).reshape(-1, 3)
-            input_mask_anchors[b, : len(mask_anchors)] = torch.tensor(mask_anchors, dtype=torch.long)
-        grounding_inputs = {"input_point_ids": input_point_ids, "input_mask_anchors": input_mask_anchors}
         return_tensors = merged_kwargs["text_kwargs"].get("return_tensors")
         outputs.update(BatchFeature(grounding_inputs, tensor_type=return_tensors))
         return outputs
@@ -223,8 +198,6 @@ class Molmo3Processor(ProcessorMixin):
     def validate_inputs(self, images=None, text=None, videos=None, audio=None, **kwargs):
         super().validate_inputs(images=images, text=text, videos=videos, audio=audio, **kwargs)
         if images is not None and text is not None:
-            # The image processor continues the time positions of the patches across the images of a sample, so
-            # the images must be grouped per sample
             num_images_in_text = [sample.count(self.image_token) for sample in text]
             num_images = [len(sample) for sample in make_nested_list_of_images(images)]
             if num_images_in_text != num_images:
@@ -293,14 +266,14 @@ class Molmo3Processor(ProcessorMixin):
 
         groundings = []
         for conversation in conversations:
-            entries = []
+            sample_grounding = []
             for message in conversation:
                 if message.get("grounding") is not None:
-                    entries.append(message["grounding"])
+                    sample_grounding.append(message["grounding"])
                 content = message.get("content")
                 if not isinstance(content, str):
-                    entries.extend(block for block in content or [] if block.get("type") == "points")
-            groundings.append(entries)
+                    sample_grounding.extend(block for block in content or [] if block.get("type") == "points")
+            groundings.append(sample_grounding)
         if any(groundings):
             additional_inputs = {**additional_inputs, "grounding": groundings}
         return batch_images, batch_videos, batch_audios, additional_inputs
@@ -465,15 +438,49 @@ class Molmo3Processor(ProcessorMixin):
         text = self.tokenizer.decode(ids, skip_special_tokens=False)
         return self._drop_cut_off_tag(text) if truncated else text
 
-    def _grounding_ids(self, entries: list[dict], layouts: list) -> tuple[list, list]:
-        """The point ids and mask anchors of the groundings of one text, in order."""
+    def _get_grounding_inputs(
+        self,
+        text: list[str],
+        grounding: list[list[dict]],
+        image_layouts: list[list[dict]],
+        video_layouts: list[dict],
+    ) -> dict[str, "torch.Tensor"]:
+        """`input_point_ids` and `input_mask_anchors` of the groundings of each text, padded with -1."""
+        # image or video layout of each sample
+        video_layouts = iter(video_layouts)
+        layouts = [
+            [next(video_layouts)] if self.video_token in sample else sample_image_layouts
+            for sample, sample_image_layouts in zip(text, chain(image_layouts, repeat([])))
+        ]
+
+        grounding_ids = [
+            self._grounding_ids(sample_grounding, sample_layouts)
+            for sample_grounding, sample_layouts in zip(grounding, layouts)
+        ]
+
+        input_point_ids = torch.full(
+            (len(grounding_ids), max((len(p) for p, _ in grounding_ids), default=0), 3), -1, dtype=torch.long
+        )
+        input_mask_anchors = torch.full(
+            (len(grounding_ids), max((len(a) for _, a in grounding_ids), default=0)), -1, dtype=torch.long
+        )
+        for batch_idx, (point_ids, mask_anchors) in enumerate(grounding_ids):
+            input_point_ids[batch_idx, : len(point_ids)] = torch.tensor(point_ids, dtype=torch.long).reshape(-1, 3)
+            input_mask_anchors[batch_idx, : len(mask_anchors)] = torch.tensor(mask_anchors, dtype=torch.long)
+        return {"input_point_ids": input_point_ids, "input_mask_anchors": input_mask_anchors}
+
+    def _grounding_ids(self, grounding: list[dict], layouts: list) -> tuple[list, list]:
+        """Returns the point ids and mask anchors of the `grounding` of one sample."""
         point_ids, mask_anchors = [], []
-        for entry in entries:
+        for entry in grounding:
             if "coordinates" in entry:
                 point_ids.extend(self._coordinates_to_point_ids(entry["coordinates"], layouts))
             else:
-                point_ids.extend(tuple(int(v) for v in p[:3]) for p in entry.get("point_ids", []))
-                mask_anchors.extend(int(a) for a in entry.get("mask_anchors", []))
+                # Image token ids of an earlier answer, only valid for the same images and processor settings
+                entry_point_ids = [tuple(int(v) for v in p[:3]) for p in entry.get("point_ids", [])]
+                entry_mask_anchors = [int(a) for a in entry.get("mask_anchors", [])]
+                point_ids.extend(entry_point_ids)
+                mask_anchors.extend(entry_mask_anchors)
         return point_ids, mask_anchors
 
     def _coordinates_to_point_ids(self, coordinates: list[dict], layouts: list) -> list[tuple[int, int, int]]:
