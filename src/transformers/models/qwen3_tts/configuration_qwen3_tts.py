@@ -76,37 +76,63 @@ class Qwen3TTSSpeakerEncoderConfig(PreTrainedConfig):
 class Qwen3TTSCodePredictorConfig(PreTrainedConfig):
     r"""
     num_code_groups (`int`, *optional*, defaults to 32):
-        Number of code groups (codebooks).
+        Number of codebooks per audio frame; the code predictor generates all but the first.
+    input_hidden_size (`int`, *optional*, defaults to 1024):
+        Hidden size of the language-model states and codec embeddings the code predictor consumes. Set from
+        `text_config.hidden_size` by [`Qwen3TTSConfig`].
     """
 
-    default_theta = 500000.0
+    model_type = "qwen3_tts_code_predictor"
 
-    vocab_size: int | None = 2048
-    hidden_size: int | None = 1024
-    intermediate_size: int | None = 3072
-    num_hidden_layers: int | None = 5
-    num_attention_heads: int | None = 16
+    # Default tensor parallel plan for base model `Qwen3TTSCodePredictor`
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.mlp.gate_proj": "colwise",
+        "layers.*.mlp.up_proj": "colwise",
+        "layers.*.mlp.down_proj": "rowwise",
+    }
+    base_model_pp_plan = {
+        "embed_tokens": (["input_ids"], ["inputs_embeds"]),
+        "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
+        "norm": (["hidden_states"], ["hidden_states"]),
+    }
+
+    vocab_size: int = 2048
+    hidden_size: int = 1024
+    intermediate_size: int = 3072
+    num_hidden_layers: int = 5
+    num_attention_heads: int = 16
     num_key_value_heads: int | None = 8
-    head_dim: int | None = 128
-    hidden_act: str | None = "silu"
-    max_position_embeddings: int | None = 32768
-    initializer_range: float | None = 0.02
-    rms_norm_eps: float | None = 1e-6
-    use_cache: bool | None = True
-    tie_word_embeddings: bool | None = False
+    head_dim: int = 128
+    hidden_act: str = "silu"
+    max_position_embeddings: int = 32768
+    initializer_range: float = 0.02
+    rms_norm_eps: float = 1e-6
+    use_cache: bool = True
+    tie_word_embeddings: bool = False
     rope_parameters: RopeParameters | dict | None = None
-    attention_bias: bool | None = False
-    use_sliding_window: bool | None = False
+    attention_bias: bool = False
+    use_sliding_window: bool = False
     sliding_window: int | None = 4096
-    max_window_layers: int | None = 28
+    max_window_layers: int = 28
     layer_types: list[str] | None = None
-    attention_dropout: float | int | None = 0.0
-    num_code_groups: int | None = 32
+    attention_dropout: float | int = 0.0
     pad_token_id: int | None = None
+    base_config_key = "code_predictor_config"
+    default_theta = 500000.0
+    num_code_groups: int = 32
+    input_hidden_size: int = 1024
 
     def __post_init__(self, **kwargs):
         self.sliding_window = self.sliding_window if self.use_sliding_window else None
-        self.num_key_value_heads = self.num_key_value_heads or self.num_attention_heads
+        if self.num_key_value_heads is None:
+            self.num_key_value_heads = self.num_attention_heads
+
         if self.layer_types is None:
             self.layer_types = [
                 "sliding_attention"
@@ -211,12 +237,21 @@ class Qwen3TTSConfig(PreTrainedConfig):
     audio_eos_token_id: int | None = 151673
     code_predictor_loss_weight: float = 0.3
 
+    def __post_init__(self, **kwargs):
+        super().__post_init__(**kwargs)
+        self.code_predictor_config.input_hidden_size = self.text_config.hidden_size
+
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""
         if self.code_predictor_config.num_code_groups != self.num_code_groups:
             raise ValueError(
                 f"`code_predictor_config.num_code_groups` ({self.code_predictor_config.num_code_groups}) must match "
                 f"`num_code_groups` ({self.num_code_groups})."
+            )
+        if self.code_predictor_config.input_hidden_size != self.text_config.hidden_size:
+            raise ValueError(
+                f"`code_predictor_config.input_hidden_size` ({self.code_predictor_config.input_hidden_size}) must "
+                f"match `text_config.hidden_size` ({self.text_config.hidden_size})."
             )
 
 

@@ -54,9 +54,7 @@ class Qwen3TTSCodePredictorTrainingTest(unittest.TestCase):
         predictor_config = config.code_predictor_config
         predictor_config.num_code_groups = 4
         predictor_config.hidden_size = predictor_hidden_size
-        return Qwen3TTSCodePredictorForConditionalGeneration(predictor_config, config.text_config.hidden_size).to(
-            torch_device
-        )
+        return Qwen3TTSCodePredictorForConditionalGeneration(predictor_config).to(torch_device)
 
     def prepare_inputs(self, model):
         codes = ids_tensor([2, 3], model.vocab_size)

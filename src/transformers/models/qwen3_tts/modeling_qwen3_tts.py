@@ -686,17 +686,12 @@ class Qwen3TTSCodePredictorModel(Qwen3TTSPreTrainedModel):
     """
 
     config: Qwen3TTSCodePredictorConfig
-    base_model_prefix = "talker.code_predictor.model"
     _can_record_outputs = {
         "hidden_states": Qwen3TTSDecoderLayer,
         "attentions": Qwen3TTSCodePredictorAttention,
     }
 
-    def __init__(self, config: Qwen3TTSCodePredictorConfig, embedding_dim: int):
-        r"""
-        embedding_dim (`int`):
-            Dimension of each per-codebook input embedding in `codec_embedding`.
-        """
+    def __init__(self, config: Qwen3TTSCodePredictorConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
@@ -708,7 +703,7 @@ class Qwen3TTSCodePredictorModel(Qwen3TTSPreTrainedModel):
         self.gradient_checkpointing = False
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
         self.codec_embedding = nn.ModuleList(
-            [nn.Embedding(config.vocab_size, embedding_dim) for _ in range(config.num_code_groups - 1)]
+            [nn.Embedding(config.vocab_size, config.input_hidden_size) for _ in range(config.num_code_groups - 1)]
         )
 
         # Initialize weights and apply final processing
@@ -792,21 +787,16 @@ class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, Gen
     """Wrapper for CodePredictorModel with generation capabilities."""
 
     config: Qwen3TTSCodePredictorConfig
-    base_model_prefix = "talker.code_predictor"
 
-    def __init__(self, config: Qwen3TTSCodePredictorConfig, input_hidden_size: int):
-        r"""
-        input_hidden_size (`int`):
-            Hidden size of the language-model states and codec embeddings the code predictor consumes.
-        """
+    def __init__(self, config: Qwen3TTSCodePredictorConfig):
         super().__init__(config)
-        self.model = Qwen3TTSCodePredictorModel(config, input_hidden_size)
+        self.model = Qwen3TTSCodePredictorModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, (config.num_code_groups - 1) * config.vocab_size, bias=False)
 
         # CODEPATH: the 1.7B checkpoints carry this projection; on the 0.6B ones the two sizes already match
-        if config.hidden_size != input_hidden_size:
-            self.small_to_mtp_projection = nn.Linear(input_hidden_size, config.hidden_size, bias=True)
+        if config.hidden_size != config.input_hidden_size:
+            self.small_to_mtp_projection = nn.Linear(config.input_hidden_size, config.hidden_size, bias=True)
         else:
             self.small_to_mtp_projection = nn.Identity()
 
@@ -1015,10 +1005,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         text_config = config.text_config
         self.model = Qwen3TTSModel(config)
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
-        self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(
-            config=config.code_predictor_config,
-            input_hidden_size=text_config.hidden_size,
-        )
+        self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(config.code_predictor_config)
         self.vocab_size = text_config.vocab_size
         self.generate_config = None
 

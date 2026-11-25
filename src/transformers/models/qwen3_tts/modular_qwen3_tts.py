@@ -31,6 +31,7 @@ from ...utils.import_utils import is_torchdynamo_compiling
 from ..auto import AutoConfig, AutoModel
 from ..qwen2_5_omni.configuration_qwen2_5_omni import Qwen2_5OmniDiTConfig
 from ..qwen2_5_omni.modeling_qwen2_5_omni import ECAPA_TimeDelayNet
+from ..qwen3.configuration_qwen3 import Qwen3Config
 from ..qwen3.modeling_qwen3 import (
     Qwen3Attention,
     Qwen3DecoderLayer,
@@ -112,48 +113,30 @@ class Qwen3TTSSpeakerEncoderConfig(Qwen2_5OmniDiTConfig):
 
 @auto_docstring
 @strict
-class Qwen3TTSCodePredictorConfig(PreTrainedConfig):
+class Qwen3TTSCodePredictorConfig(Qwen3Config):
     r"""
     num_code_groups (`int`, *optional*, defaults to 32):
-        Number of code groups (codebooks).
+        Number of codebooks per audio frame; the code predictor generates all but the first.
+    input_hidden_size (`int`, *optional*, defaults to 1024):
+        Hidden size of the language-model states and codec embeddings the code predictor consumes. Set from
+        `text_config.hidden_size` by [`Qwen3TTSConfig`].
     """
 
+    model_type = "qwen3_tts_code_predictor"
+    base_config_key = "code_predictor_config"
     default_theta = 500000.0
 
-    vocab_size: int | None = 2048
-    hidden_size: int | None = 1024
-    intermediate_size: int | None = 3072
-    num_hidden_layers: int | None = 5
-    num_attention_heads: int | None = 16
+    vocab_size: int = 2048
+    hidden_size: int = 1024
+    intermediate_size: int = 3072
+    num_hidden_layers: int = 5
+    num_attention_heads: int = 16
     num_key_value_heads: int | None = 8
-    head_dim: int | None = 128
-    hidden_act: str | None = "silu"
-    max_position_embeddings: int | None = 32768
-    initializer_range: float | None = 0.02
-    rms_norm_eps: float | None = 1e-6
-    use_cache: bool | None = True
-    tie_word_embeddings: bool | None = False
-    rope_parameters: RopeParameters | dict | None = None
-    attention_bias: bool | None = False
-    use_sliding_window: bool | None = False
-    sliding_window: int | None = 4096
-    max_window_layers: int | None = 28
-    layer_types: list[str] | None = None
-    attention_dropout: float | int | None = 0.0
-    num_code_groups: int | None = 32
-    pad_token_id: int | None = None
+    num_code_groups: int = 32
+    input_hidden_size: int = 1024
 
-    def __post_init__(self, **kwargs):
-        self.sliding_window = self.sliding_window if self.use_sliding_window else None
-        self.num_key_value_heads = self.num_key_value_heads or self.num_attention_heads
-        if self.layer_types is None:
-            self.layer_types = [
-                "sliding_attention"
-                if self.sliding_window is not None and i >= self.max_window_layers
-                else "full_attention"
-                for i in range(self.num_hidden_layers)
-            ]
-        super().__post_init__(**kwargs)
+    bos_token_id = AttributeError()
+    eos_token_id = AttributeError()
 
 
 @auto_docstring(checkpoint="Qwen/Qwen3-TTS-12Hz-0.6B-Base")
@@ -250,12 +233,21 @@ class Qwen3TTSConfig(PreTrainedConfig):
     audio_eos_token_id: int | None = 151673
     code_predictor_loss_weight: float = 0.3
 
+    def __post_init__(self, **kwargs):
+        super().__post_init__(**kwargs)
+        self.code_predictor_config.input_hidden_size = self.text_config.hidden_size
+
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""
         if self.code_predictor_config.num_code_groups != self.num_code_groups:
             raise ValueError(
                 f"`code_predictor_config.num_code_groups` ({self.code_predictor_config.num_code_groups}) must match "
                 f"`num_code_groups` ({self.num_code_groups})."
+            )
+        if self.code_predictor_config.input_hidden_size != self.text_config.hidden_size:
+            raise ValueError(
+                f"`code_predictor_config.input_hidden_size` ({self.code_predictor_config.input_hidden_size}) must "
+                f"match `text_config.hidden_size` ({self.text_config.hidden_size})."
             )
 
 
@@ -351,17 +343,12 @@ class Qwen3TTSCodePredictorModel(Qwen3Model):
     """
 
     config: Qwen3TTSCodePredictorConfig
-    base_model_prefix = "talker.code_predictor.model"
     _can_record_outputs = {
         "hidden_states": Qwen3TTSDecoderLayer,
         "attentions": Qwen3TTSCodePredictorAttention,
     }
 
-    def __init__(self, config: Qwen3TTSCodePredictorConfig, embedding_dim: int):
-        r"""
-        embedding_dim (`int`):
-            Dimension of each per-codebook input embedding in `codec_embedding`.
-        """
+    def __init__(self, config: Qwen3TTSCodePredictorConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
@@ -376,7 +363,7 @@ class Qwen3TTSCodePredictorModel(Qwen3Model):
         # `inputs_embeds`, so there is no single `embed_tokens`.
         del self.embed_tokens
         self.codec_embedding = nn.ModuleList(
-            [nn.Embedding(config.vocab_size, embedding_dim) for _ in range(config.num_code_groups - 1)]
+            [nn.Embedding(config.vocab_size, config.input_hidden_size) for _ in range(config.num_code_groups - 1)]
         )
 
         # Initialize weights and apply final processing
@@ -394,21 +381,16 @@ class Qwen3TTSCodePredictorForConditionalGeneration(Qwen3TTSPreTrainedModel, Gen
     """Wrapper for CodePredictorModel with generation capabilities."""
 
     config: Qwen3TTSCodePredictorConfig
-    base_model_prefix = "talker.code_predictor"
 
-    def __init__(self, config: Qwen3TTSCodePredictorConfig, input_hidden_size: int):
-        r"""
-        input_hidden_size (`int`):
-            Hidden size of the language-model states and codec embeddings the code predictor consumes.
-        """
+    def __init__(self, config: Qwen3TTSCodePredictorConfig):
         super().__init__(config)
-        self.model = Qwen3TTSCodePredictorModel(config, input_hidden_size)
+        self.model = Qwen3TTSCodePredictorModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, (config.num_code_groups - 1) * config.vocab_size, bias=False)
 
         # CODEPATH: the 1.7B checkpoints carry this projection; on the 0.6B ones the two sizes already match
-        if config.hidden_size != input_hidden_size:
-            self.small_to_mtp_projection = nn.Linear(input_hidden_size, config.hidden_size, bias=True)
+        if config.hidden_size != config.input_hidden_size:
+            self.small_to_mtp_projection = nn.Linear(config.input_hidden_size, config.hidden_size, bias=True)
         else:
             self.small_to_mtp_projection = nn.Identity()
 
@@ -617,10 +599,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, Qwen3TTSGenerati
         text_config = config.text_config
         self.model = Qwen3TTSModel(config)
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
-        self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(
-            config=config.code_predictor_config,
-            input_hidden_size=text_config.hidden_size,
-        )
+        self.code_predictor = Qwen3TTSCodePredictorForConditionalGeneration(config.code_predictor_config)
         self.vocab_size = text_config.vocab_size
         self.generate_config = None
 
