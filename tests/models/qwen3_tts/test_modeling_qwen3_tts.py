@@ -971,9 +971,7 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, unittest.TestC
     # tests do not apply to it.
     all_generative_model_classes = ()
     _is_composite = True
-    test_pruning = False
     test_resize_embeddings = False
-    test_head_masking = False
 
     def setUp(self):
         self.model_tester = Qwen3TTSModelTester(self)
@@ -1022,11 +1020,6 @@ class Qwen3TTSForConditionalGenerationModelTest(ModelTesterMixin, unittest.TestC
     def test_config_rejects_mismatched_codebook_counts(self):
         with self.assertRaisesRegex(StrictDataclassClassValidationError, "num_code_groups"):
             Qwen3TTSConfig(num_code_groups=4, code_predictor_config={"num_code_groups": 2})
-
-    @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
-    @unittest.skip(reason="The conditional-generation wrapper returns logits, not base-model last_hidden_state.")
-    def test_model_rope_scaling_from_config(self, scaling_type):
-        pass
 
 
 def _build_assistant_text(text: str) -> str:

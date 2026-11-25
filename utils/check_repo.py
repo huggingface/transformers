@@ -458,7 +458,6 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "Qwen3OmniMoeTalkerForConditionalGeneration",  # Building part of a bigger model
         "Qwen3OmniMoeTalkerModel",  # Building part of a bigger model
         "Qwen3OmniMoeThinkerTextModel",  # Building part of a bigger model
-        "Qwen3TTSForConditionalGeneration",  # Building part of a bigger model (no auto class for TTS)
         "Qwen3TTSCodePredictorModel",  # Building part of a bigger model
         "Qwen3TTSCodePredictorForConditionalGeneration",  # Building part of a bigger model
         "HunYuanVLTextModel",  # Building part of bigger (tested) model.
