@@ -1979,6 +1979,7 @@ def _layout_index(token: int, layouts: list) -> int | None:
     return None
 
 
+# TODO: check if we can't inherit from Molmo2Processor again
 @auto_docstring
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
