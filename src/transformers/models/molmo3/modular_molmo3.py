@@ -16,7 +16,7 @@ import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import accumulate, chain, repeat
+from itertools import chain, repeat
 
 import torch
 from huggingface_hub.dataclasses import strict
@@ -34,7 +34,6 @@ from ...image_utils import (
     ImageInput,
     PILImageResampling,
     SizeDict,
-    make_flat_list_of_images,
     make_nested_list_of_images,
 )
 from ...masking_utils import create_causal_mask, create_masks_for_generate
@@ -1961,11 +1960,13 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
         # The timestamps of the frames of the videos are only known from their metadata
         return_metadata = kwargs.get("return_metadata", self.return_metadata)
         outputs = super().preprocess(videos, **{**kwargs, "return_metadata": True})
+
         for layout, metadata, grid in zip(outputs["video_layouts"], outputs["video_metadata"], outputs["video_grids"]):
             # The timestamps of the frames in the prompt, as `Molmo3Processor.replace_video_token` writes them
             fps = metadata.fps if metadata.fps is not None else self.max_fps
             frames_indices = metadata.frames_indices if metadata.frames_indices is not None else range(int(grid[0]))
             layout["timestamps"] = torch.tensor(list(frames_indices), dtype=torch.float32) / fps
+
         if not return_metadata:
             outputs.pop("video_metadata")
         return outputs
@@ -2154,22 +2155,17 @@ class Molmo3Processor(ProcessorMixin):
         outputs.update(BatchFeature(grounding_inputs, tensor_type=return_tensors))
         return outputs
 
-    def prepare_inputs_layout(self, images=None, text=None, videos=None, audio=None, **kwargs):
-        images, text, videos, audio = super().prepare_inputs_layout(
-            images=images, text=text, videos=videos, audio=audio, **kwargs
-        )
-        # The image processor continues the time positions of the patches across the images of a sample
-        is_nested = isinstance(images, (list, tuple)) and all(isinstance(sample, (list, tuple)) for sample in images)
-        if images is not None and text is not None and not is_nested:
-            images = make_flat_list_of_images(images)
-            num_images = [sample.count(self.image_token) for sample in text]
-            if sum(num_images) == len(images):
-                offsets = [0, *accumulate(num_images)]
-                images = [images[start:end] for start, end in zip(offsets, offsets[1:])]
-        return images, text, videos, audio
-
     def validate_inputs(self, images=None, text=None, videos=None, audio=None, **kwargs):
         super().validate_inputs(images=images, text=text, videos=videos, audio=audio, **kwargs)
+        if images is not None and text is not None:
+            num_images_in_text = [sample.count(self.image_token) for sample in text]
+            num_images = [len(sample) for sample in make_nested_list_of_images(images)]
+            if num_images_in_text != num_images:
+                raise ValueError(
+                    f"The number of {self.image_token} tokens in each prompt should be the same as the number of "
+                    f"images passed for that prompt. Found {num_images_in_text} {self.image_token} tokens and "
+                    f"{num_images} images per sample. Pass the images as a list of lists, one list per prompt."
+                )
         if videos is not None and text is not None:
             for sample in text:
                 if sample.count(self.video_token) > 1:

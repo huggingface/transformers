@@ -331,11 +331,13 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         # The timestamps of the frames of the videos are only known from their metadata
         return_metadata = kwargs.get("return_metadata", self.return_metadata)
         outputs = super().preprocess(videos, **{**kwargs, "return_metadata": True})
+
         for layout, metadata, grid in zip(outputs["video_layouts"], outputs["video_metadata"], outputs["video_grids"]):
             # The timestamps of the frames in the prompt, as `Molmo3Processor.replace_video_token` writes them
             fps = metadata.fps if metadata.fps is not None else self.max_fps
             frames_indices = metadata.frames_indices if metadata.frames_indices is not None else range(int(grid[0]))
             layout["timestamps"] = torch.tensor(list(frames_indices), dtype=torch.float32) / fps
+
         if not return_metadata:
             outputs.pop("video_metadata")
         return outputs

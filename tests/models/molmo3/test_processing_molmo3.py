@@ -86,6 +86,51 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def image(height=100, width=150):
         return Image.fromarray(np.random.randint(255, size=(height, width, 3), dtype=np.uint8))
 
+    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False):
+        # Overwritten because Molmo3 needs the images nested per sample
+        images = super().prepare_images_inputs(batch_size, nested=nested)
+        if batch_size is not None and not nested:
+            images = [[image] for image in images]
+        return images
+
+    def test_get_num_multimodal_tokens_matches_processor_call(self):
+        """Overwritten because Molmo3 needs the images nested per sample"""
+        processor = self.get_processor()
+        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
+        images = [np.random.randint(255, size=(h, w, 3), dtype=np.uint8) for h, w in image_sizes]
+
+        inputs = processor(
+            text=[f"This is an image {processor.image_token}"] * len(images),
+            images=[[image] for image in images],
+            padding=True,
+            return_mm_token_type_ids=True,
+            return_tensors="pt",
+        )
+        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
+        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
+        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
+
+        # Two images per sample
+        inputs = processor(
+            text=[f"These are two images {processor.image_token}{processor.image_token}"] * len(images),
+            images=[[image, image] for image in images],
+            padding=True,
+            return_mm_token_type_ids=True,
+            return_tensors="pt",
+        )
+        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
+        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(
+            image_sizes=[size for size in image_sizes for _ in range(2)]
+        )["num_image_tokens"]
+        self.assertListEqual(
+            num_image_tokens_from_call, [a + b for a, b in zip(*[iter(num_image_tokens_from_helper)] * 2)]
+        )
+
+    def test_images_must_be_nested_per_sample(self):
+        processor = self.get_processor()
+        with self.assertRaisesRegex(ValueError, "list of lists"):
+            processor(text=[processor.image_token, processor.image_token], images=[self.image(), self.image()])
+
     def test_parse_response_round_trip(self):
         """An answer's points and masks, passed back through the chat template, become `input_point_ids`."""
         processor = self.get_processor()
@@ -293,7 +338,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         text = [processor.image_token * 2 + point, processor.image_token + point]
         sizes = [[(120, 90), (100, 150)], [(80, 60)]]
         coordinates = [[{"mm_ix": 1, "x": 140, "y": 20}], [{"mm_ix": 0, "x": 10, "y": 70}]]
-        images = [self.image(height, width) for sample in sizes for height, width in sample]
+        images = [[self.image(height, width) for height, width in sample] for sample in sizes]
         inputs = processor(
             text=text,
             images=images,
@@ -329,7 +374,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         single = processor(text=processor.image_token, images=[image], return_tensors="pt")
         inputs = processor(
             text=[processor.image_token * 2, processor.image_token],
-            images=[image, image, image],
+            images=[[image, image], [image]],
             padding=True,
             return_tensors="pt",
         )

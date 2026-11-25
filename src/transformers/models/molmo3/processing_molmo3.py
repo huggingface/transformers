@@ -21,13 +21,13 @@
 import math
 import re
 from collections.abc import Callable
-from itertools import accumulate, chain, repeat
+from itertools import chain, repeat
 
 import torch
 from torch.nn import functional as F
 
 from ...image_processing_utils import BatchFeature
-from ...image_utils import ImageInput, make_flat_list_of_images
+from ...image_utils import ImageInput, make_nested_list_of_images
 from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
 from ...utils import auto_docstring, logging
@@ -220,22 +220,19 @@ class Molmo3Processor(ProcessorMixin):
         outputs.update(BatchFeature(grounding_inputs, tensor_type=return_tensors))
         return outputs
 
-    def prepare_inputs_layout(self, images=None, text=None, videos=None, audio=None, **kwargs):
-        images, text, videos, audio = super().prepare_inputs_layout(
-            images=images, text=text, videos=videos, audio=audio, **kwargs
-        )
-        # The image processor continues the time positions of the patches across the images of a sample
-        is_nested = isinstance(images, (list, tuple)) and all(isinstance(sample, (list, tuple)) for sample in images)
-        if images is not None and text is not None and not is_nested:
-            images = make_flat_list_of_images(images)
-            num_images = [sample.count(self.image_token) for sample in text]
-            if sum(num_images) == len(images):
-                offsets = [0, *accumulate(num_images)]
-                images = [images[start:end] for start, end in zip(offsets, offsets[1:])]
-        return images, text, videos, audio
-
     def validate_inputs(self, images=None, text=None, videos=None, audio=None, **kwargs):
         super().validate_inputs(images=images, text=text, videos=videos, audio=audio, **kwargs)
+        if images is not None and text is not None:
+            # The image processor continues the time positions of the patches across the images of a sample, so
+            # the images must be grouped per sample
+            num_images_in_text = [sample.count(self.image_token) for sample in text]
+            num_images = [len(sample) for sample in make_nested_list_of_images(images)]
+            if num_images_in_text != num_images:
+                raise ValueError(
+                    f"The number of {self.image_token} tokens in each prompt should be the same as the number of "
+                    f"images passed for that prompt. Found {num_images_in_text} {self.image_token} tokens and "
+                    f"{num_images} images per sample. Pass the images as a list of lists, one list per prompt."
+                )
         if videos is not None and text is not None:
             for sample in text:
                 if sample.count(self.video_token) > 1:
