@@ -55,11 +55,6 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
             defaults_only=True,
             max_new_tokens=4096 if generation_config.max_length is None and kwargs.get("max_length") is None else None,
             min_new_tokens=2 if not generation_config.min_length and kwargs.get("min_length") is None else None,
-            do_sample=True,
-            top_k=50,
-            top_p=1.0,
-            temperature=0.9,
-            repetition_penalty=1.05,
             eos_token_id=self.config.codec_eos_token_id,
             suppress_tokens=[
                 token_id
