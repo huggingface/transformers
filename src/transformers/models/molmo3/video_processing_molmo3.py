@@ -320,7 +320,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
             "video_token_pooling": torch.cat(all_pooled, dim=0),
             "video_grids": torch.stack(all_grids, dim=0),
             "video_patch_position_ids": torch.cat(all_video_patch_position_ids, dim=0),
-            # The layout of each video, to map between pixel coordinates and point ids (see
+            # The layout of each video, to map between pixel coordinates and point indices (see
             # `Molmo3Processor.post_process_grounding`)
             "video_layouts": layouts,
         }

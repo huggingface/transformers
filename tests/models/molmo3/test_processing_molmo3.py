@@ -132,7 +132,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             processor(text=[processor.image_token, processor.image_token], images=[self.image(), self.image()])
 
     def test_parse_response_round_trip(self):
-        """An answer's points and masks, passed back through the chat template, become `input_point_ids`."""
+        """An answer's points and masks, passed back through the chat template, become `input_point_indices`."""
         processor = self.get_processor()
         image = self.image()
         answer = (
@@ -140,12 +140,12 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             f'{POINT_PATCH}">cats</points> <seg coords="{POINT_PATCH}{SEG_MASK}">dog</seg>'
         )
         generated_ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
-        grounding = Molmo3GroundingOutput(point_ids=[(1, 0, 3), (5, 2, 7)], mask_anchors=[4], mask_scores=[])
+        grounding = Molmo3GroundingOutput(point_indices=[(1, 0, 3), (5, 2, 7)], mask_indices=[4], mask_scores=[])
 
         message = processor.parse_response(generated_ids, prefix="", grounding=grounding)
         self.assertEqual(message["role"], "assistant")
         self.assertEqual(message["content"], answer)
-        self.assertEqual(message["grounding"], {"point_ids": [[1, 0, 3], [5, 2, 7]], "mask_anchors": [4]})
+        self.assertEqual(message["grounding"], {"point_indices": [[1, 0, 3], [5, 2, 7]], "mask_indices": [4]})
 
         messages = [
             {"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "Find them."}]},
@@ -158,8 +158,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
-        self.assertEqual(inputs["input_mask_anchors"].tolist(), [[4]])
+        self.assertEqual(inputs["input_point_indices"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
+        self.assertEqual(inputs["input_mask_indices"].tolist(), [[4]])
         self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
 
         # The grounding of a message is plain data, so a chat can be saved as JSON and continued
@@ -167,36 +167,36 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor.apply_chat_template(
             [messages[0]] + saved, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assertEqual(inputs["input_point_ids"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
-        self.assertEqual(inputs["input_mask_anchors"].tolist(), [[4]])
+        self.assertEqual(inputs["input_point_indices"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
+        self.assertEqual(inputs["input_mask_indices"].tolist(), [[4]])
 
     def test_parse_response_batch_cut_off(self):
-        """Each answer of a batch gets its own grounding; an answer cut off inside a tag drops that tag and its ids."""
+        """Each answer of a batch gets its own grounding; an answer cut off inside a tag drops that tag and its indices."""
         processor = self.get_processor()
         point = f"{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
         complete = f'<points coords="{point}1{POINT_PATCH}">a</points>'
         cut_off = f'Here: <points coords="{point}1{POINT_PATCH}">a</points> <points coords="{point}1'
         responses = [complete + "<|im_end|>", cut_off]
         groundings = [
-            Molmo3GroundingOutput(point_ids=[(1, 0, 3)], mask_anchors=[], mask_scores=[]),
-            Molmo3GroundingOutput(point_ids=[(2, 1, 4), (3, 2, 5)], mask_anchors=[], mask_scores=[]),
+            Molmo3GroundingOutput(point_indices=[(1, 0, 3)], mask_indices=[], mask_scores=[]),
+            Molmo3GroundingOutput(point_indices=[(2, 1, 4), (3, 2, 5)], mask_indices=[], mask_scores=[]),
         ]
         messages = processor.parse_response(responses, prefix="", grounding=groundings)
 
         self.assertEqual(messages[0]["content"], complete)
-        self.assertEqual(messages[0]["grounding"], {"point_ids": [[1, 0, 3]], "mask_anchors": []})
+        self.assertEqual(messages[0]["grounding"], {"point_indices": [[1, 0, 3]], "mask_indices": []})
         self.assertEqual(messages[1]["content"], f'Here: <points coords="{point}1{POINT_PATCH}">a</points>')
-        self.assertEqual(messages[1]["grounding"], {"point_ids": [[2, 1, 4]], "mask_anchors": []})
+        self.assertEqual(messages[1]["grounding"], {"point_indices": [[2, 1, 4]], "mask_indices": []})
 
     def test_corresponding_and_center_patches(self):
-        """Corresponding and center patches take their ids from the grounding like the other points."""
+        """Corresponding and center patches take their indices from the grounding like the other points."""
         processor = self.get_processor()
         answer = (
             f'<points3d coords="{CORRESPONDING_PATCH}{POINT_SUBPATCH}{POINT_LOC}1 0{CORRESPONDING_PATCH}">a</points3d>'
             f' <tracks coords="{CENTER_PATCH}{POINT_SUBPATCH}{POINT_LOC}1 0.5{CENTER_PATCH}">b</tracks>'
         )
         generated_ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
-        grounding = Molmo3GroundingOutput(point_ids=[(2, 1, 0), (6, 3, 15)], mask_anchors=[], mask_scores=[])
+        grounding = Molmo3GroundingOutput(point_indices=[(2, 1, 0), (6, 3, 15)], mask_indices=[], mask_scores=[])
         message = processor.parse_response(generated_ids, prefix="", grounding=grounding)
 
         inputs = processor(
@@ -205,20 +205,27 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             grounding=[[message["grounding"]]],
             return_tensors="pt",
         )
-        self.assertEqual(inputs["input_point_ids"].tolist(), [[[2, 1, 0], [6, 3, 15]]])
-        self.assertEqual(inputs["input_mask_anchors"].shape, (1, 0))
+        self.assertEqual(inputs["input_point_indices"].tolist(), [[[2, 1, 0], [6, 3, 15]]])
+        self.assertEqual(inputs["input_mask_indices"].shape, (1, 0))
         self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
 
     def test_no_grounding(self):
-        """Without a grounding, `input_point_ids` and `input_mask_anchors` are empty."""
+        """Without a grounding, `input_point_indices` and `input_mask_indices` are empty."""
         processor = self.get_processor()
         for return_tensors in ("pt", None):
             inputs = processor(text=processor.image_token, images=[self.image()], return_tensors=return_tensors)
-            self.assertEqual(inputs["input_point_ids"].shape, (1, 0, 3))
-            self.assertEqual(inputs["input_mask_anchors"].shape, (1, 0))
+            self.assertEqual(inputs["input_point_indices"].shape, (1, 0, 3))
+            self.assertEqual(inputs["input_mask_indices"].shape, (1, 0))
+
+    def test_missing_grounding(self):
+        """A prompt with points or masks but without their grounding is rejected."""
+        processor = self.get_processor()
+        answer = f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}">a</points>'
+        with self.assertRaisesRegex(ValueError, "1 points and 0 masks, but its grounding has 0 points"):
+            processor(text=processor.image_token + answer, images=[self.image()])
 
     def test_points_content_block(self):
-        """A `points` block is written as the model writes points, and its coordinates become `input_point_ids`,
+        """A `points` block is written as the model writes points, and its coordinates become `input_point_indices`,
         which decode back to within their location."""
         processor = self.get_processor()
         image = self.image(height=120, width=90)
@@ -251,12 +258,12 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         ((layout,),) = inputs["image_layouts"]
         self.assertEqual((layout["height"], layout["width"]), (120, 90))
-        point_ids = inputs["input_point_ids"][0].tolist()
+        point_indices = inputs["input_point_indices"][0].tolist()
         # The points are listed in the order of their image tokens
-        self.assertEqual(point_ids, sorted(point_ids))
+        self.assertEqual(point_indices, sorted(point_indices))
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
-        grounding = Molmo3GroundingOutput(point_ids=point_ids, mask_anchors=[], mask_scores=[])
+        grounding = Molmo3GroundingOutput(point_indices=point_indices, mask_indices=[], mask_scores=[])
         ((element,),) = processor.post_process_grounding(
             [generated_ids], [grounding], image_layouts=inputs["image_layouts"]
         )
@@ -266,7 +273,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.assertLess(distances.min().item(), 4)
 
     def test_points_content_block_video(self):
-        """Points on a video, given with the video's metadata, take the ids of the frame nearest to their time."""
+        """Points on a video, given with the video's metadata, take the indices of the frame nearest to their time."""
         processor = self.get_processor()
         frames = np.random.randint(255, size=(4, 60, 80, 3), dtype=np.uint8)
         metadata = {"total_num_frames": 4, "fps": 1.0, "width": 80, "height": 60, "frames_indices": [0, 1, 2, 3]}
@@ -285,8 +292,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor(**call_kwargs, return_metadata=True)
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
-        point_ids = inputs["input_point_ids"][0].tolist()
-        grounding = Molmo3GroundingOutput(point_ids=point_ids, mask_anchors=[], mask_scores=[])
+        point_indices = inputs["input_point_indices"][0].tolist()
+        grounding = Molmo3GroundingOutput(point_indices=point_indices, mask_indices=[], mask_scores=[])
         ((element,),) = processor.post_process_grounding(
             [generated_ids], [grounding], video_layouts=inputs["video_layouts"]
         )
@@ -305,7 +312,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             grounding=[[{"coordinates": [{"x": 30, "y": 70}]}]],
             return_metadata=True,
         )
-        point_ids = [tuple(ids) for ids in inputs["input_point_ids"][0].tolist()]
+        point_indices = [tuple(idx) for idx in inputs["input_point_indices"][0].tolist()]
         answer = (
             f'Here <points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}">a dot</points> and '
             f'<seg coords="{POINT_PATCH}{SEG_MASK}{POINT_PATCH}">a blob</seg>.<|im_end|>'
@@ -313,8 +320,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         generated_ids = processor.tokenizer.encode(answer, add_special_tokens=False)
         num_tokens, pooling = inputs["image_token_pooling"].shape
         grounding = Molmo3GroundingOutput(
-            point_ids=point_ids,
-            mask_anchors=[point_ids[0][0]],
+            point_indices=point_indices,
+            mask_indices=[point_indices[0][0]],
             mask_scores=[torch.ones(num_tokens, pooling, processor.patch_location**2)],
         )
         ((points, segmentation),) = processor.post_process_grounding(
@@ -357,8 +364,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             [point + "<|im_end|>", point + "<|im_end|>"], add_special_tokens=False, padding=True
         )["input_ids"]
         groundings = [
-            Molmo3GroundingOutput(point_ids=[tuple(ids)], mask_anchors=[], mask_scores=[])
-            for ids in inputs["input_point_ids"][:, 0].tolist()
+            Molmo3GroundingOutput(point_indices=[tuple(idx)], mask_indices=[], mask_scores=[])
+            for idx in inputs["input_point_indices"][:, 0].tolist()
         ]
         elements = processor.post_process_grounding(generated_ids, groundings, image_layouts=inputs["image_layouts"])
         for (element,), points in zip(elements, coordinates):

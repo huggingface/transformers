@@ -369,8 +369,8 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             out = model.generate(**inputs_dict, max_new_tokens=5, do_sample=False, return_dict_in_generate=True)
         self.assertEqual(len(out.grounding), inputs_dict["input_ids"].shape[0])
         for grounding in out.grounding:
-            self.assertIsInstance(grounding.point_ids, list)
-            self.assertIsInstance(grounding.mask_anchors, list)
+            self.assertIsInstance(grounding.point_indices, list)
+            self.assertIsInstance(grounding.mask_indices, list)
 
     # TODO: check if needed
     def test_grounding_head_points(self):
@@ -402,10 +402,10 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                     grounding_state=state,
                 )
                 cache = out.cache
-        self.assertEqual(len(state.point_ids[0]), int(state.token_resolved[0]))
+        self.assertEqual(len(state.point_indices[0]), int(state.token_resolved[0]))
 
     def test_prompt_points_and_masks(self):
-        """The points and masks of the prompt take their ids from `input_point_ids` and `input_mask_anchors`, in
+        """The points and masks of the prompt take their indices from `input_point_indices` and `input_mask_indices`, in
         order, and a prompt without them is rejected."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = Molmo3ForConditionalGeneration(config).to(torch_device).eval()
@@ -425,19 +425,26 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         grounding = torch.tensor([grounding], device=torch_device)
         inputs["input_ids"] = torch.cat([inputs["input_ids"], grounding], -1)
         inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(grounding)], -1)
-        point_ids = torch.tensor([[[1, 0, 2]]], device=torch_device)
+        point_indices = torch.tensor([[[1, 0, 2]]], device=torch_device)
         with torch.no_grad():
             logits = model(
-                **inputs, input_point_ids=point_ids, input_mask_anchors=torch.tensor([[3]], device=torch_device)
+                **inputs,
+                input_point_indices=point_indices,
+                input_mask_indices=torch.tensor([[3]], device=torch_device),
             ).logits
             other = model(
-                **inputs, input_point_ids=point_ids, input_mask_anchors=torch.tensor([[4]], device=torch_device)
+                **inputs,
+                input_point_indices=point_indices,
+                input_mask_indices=torch.tensor([[4]], device=torch_device),
             ).logits
-            # The anchor of the mask is added to the mask token, after the image token it follows
+            # The image token of the mask index is added to the mask token, after the image token it follows
             torch.testing.assert_close(logits[0, :-5], other[0, :-5])
             self.assertFalse(torch.allclose(logits[0, -5], other[0, -5]))
-            with self.assertRaisesRegex(ValueError, "1 points and 1 masks"):
-                model(**inputs, input_point_ids=point_ids)
+            no_masks = torch.full((1, 0), -1, device=torch_device)
+            with self.assertRaisesRegex(ValueError, r"\[1\] points and \[1\] masks"):
+                model(**inputs, input_point_indices=point_indices, input_mask_indices=no_masks)
+            with self.assertRaisesRegex(ValueError, "both or neither"):
+                model(**inputs, input_point_indices=point_indices)
 
 
 # TODO: use url_to_local_path
@@ -601,7 +608,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(
             self.processor.decode(generated_ids[0], skip_special_tokens=False), EXPECTED_COMPLETION.get_expectation()
         )
-        self.assertEqual(output.grounding[0].point_ids, [(578, 0, 1)])
+        self.assertEqual(output.grounding[0].point_indices, [(578, 0, 1)])
 
         (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual((element["type"], element["label"]), ("points", "spoon."))
@@ -625,7 +632,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-15.25, -13.125, -14.0625, -12.0625, -15.6875]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_ids, [(554, 3, 7), (594, 1, 5)])
+        self.assertEqual(output.grounding[0].point_indices, [(554, 3, 7), (594, 1, 5)])
 
         self.assertEqual(
             self.processor.decode(generated_ids[0], skip_special_tokens=True),
@@ -656,7 +663,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(
             self.processor.decode(generated_ids[0], skip_special_tokens=False), EXPECTED_COMPLETION.get_expectation()
         )
-        self.assertEqual(output.grounding[0].mask_anchors, [276])
+        self.assertEqual(output.grounding[0].mask_indices, [276])
 
         (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual((element["type"], element["label"]), ("segmentation", "cat"))
@@ -685,7 +692,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-11.9375, -9.25, -10.5625, -9.1875, -11.75]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_ids, [(319, 1, 5), (350, 0, 1), (1024, 0, 4)])
+        self.assertEqual(output.grounding[0].point_indices, [(319, 1, 5), (350, 0, 1), (1024, 0, 4)])
 
         element = self.post_process_grounding(generated_ids, output, inputs)[0][0]
         self.assertEqual(element["image_index"].tolist(), [0, 0, 1])
@@ -710,14 +717,14 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         inputs = self.processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assertEqual(inputs["input_point_ids"].tolist(), [[[308, 3, 4], [320, 2, 6], [665, 2, 5]]])
+        self.assertEqual(inputs["input_point_indices"].tolist(), [[[308, 3, 4], [320, 2, 6], [665, 2, 5]]])
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
 
         EXPECTED_LOGITS = Expectations(
             {("cuda", 9): [[-18.125, -15.0625, -16.375, -15.625, -17.75]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_ids, [(308, 3, 4), (320, 2, 6), (665, 2, 5)])
+        self.assertEqual(output.grounding[0].point_indices, [(308, 3, 4), (320, 2, 6), (665, 2, 5)])
 
         (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual(element["type"], "points_3d")
@@ -734,11 +741,11 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             }
         ]
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
-        self.assertEqual(output.grounding[0].mask_anchors, [276])
+        self.assertEqual(output.grounding[0].mask_indices, [276])
 
         prompt_ids = output.sequences[0, : -generated_ids.shape[1]]
         answer = self.processor.parse_response(generated_ids[0], prefix=prompt_ids, grounding=output.grounding[0])
-        self.assertEqual(answer["grounding"], {"point_ids": [], "mask_anchors": [276]})
+        self.assertEqual(answer["grounding"], {"point_indices": [], "mask_indices": [276]})
         messages += [answer, {"role": "user", "content": "Now point to its nose."}]
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
 
@@ -746,7 +753,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-18.0, -15.0625, -15.8125, -15.125, -17.25]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_ids, [(439, 3, 3)])
+        self.assertEqual(output.grounding[0].point_indices, [(439, 3, 3)])
 
         (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual(element["label"], "its nose")
@@ -777,7 +784,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-18.0, -14.5, -15.5, -14.9375, -17.75]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_ids, [(37, 7, 7), (50, 7, 3)])
+        self.assertEqual(output.grounding[0].point_indices, [(37, 7, 7), (50, 7, 3)])
 
         ((element,),) = self.processor.post_process_grounding(
             generated_ids, output.grounding, video_layouts=video_layouts
@@ -836,4 +843,4 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertTrue(caption.startswith(expected[0]), caption)
         pointing = self.processor.decode(generated_ids[1], skip_special_tokens=False).split("<|endoftext|>")[0]
         self.assertEqual(pointing, expected[1])
-        self.assertEqual(output.grounding[1].point_ids, [(578, 0, 1)])
+        self.assertEqual(output.grounding[1].point_indices, [(578, 0, 1)])

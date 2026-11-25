@@ -514,7 +514,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
             "image_patch_position_ids": torch.cat(patch_position_ids).to(device),
-            # The layout of each image of each sample, to map between pixel coordinates and point ids (see
+            # The layout of each image of each sample, to map between pixel coordinates and point indices (see
             # `Molmo3Processor.post_process_grounding`). Kept as a list so it stays on CPU and is never moved to the
             # processing device.
             "image_layouts": [[next(layouts) for _ in range(count)] for count in num_images],

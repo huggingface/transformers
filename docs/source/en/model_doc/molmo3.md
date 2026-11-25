@@ -110,12 +110,12 @@ inputs = processor.apply_chat_template(
 ).to(model.device)
 ```
 
-The `grounding` of a message is plain lists of ids, so a chat can be saved as JSON and continued later, with the same
+The `grounding` of a message is plain lists of image token indices, so a chat can be saved as JSON and continued later, with the same
 images and processor settings. A prompt formatted with `tokenize=False` loses it: pass the `grounding` of each answer
 to the processor instead, one list per text (`processor(text=[prompt], images=..., grounding=[[answer["grounding"]]])`).
 
-The processor gives the model the ids of the points and masks of the prompt, in order, as `input_point_ids` and
-`input_mask_anchors`; they are the `point_ids` and `mask_anchors` of the groundings `generate` returns, so they can
+The processor gives the model the image token indices of the points and masks of the prompt, in order, as `input_point_indices` and
+`input_mask_indices`; they are the `point_indices` and `mask_indices` of the groundings `generate` returns, so they can
 also be passed to the model directly.
 
 ### Points in the prompt
