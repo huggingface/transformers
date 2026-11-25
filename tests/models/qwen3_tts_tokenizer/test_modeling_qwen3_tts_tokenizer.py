@@ -215,9 +215,7 @@ class Qwen3TTSTokenizerModelTest(ModelTesterMixin, unittest.TestCase):
                 torch.testing.assert_close(projected_output, expected)
 
     def test_chunked_decode_matches_unchunked_decoder(self):
-        config = self.model_tester.get_config(
-            decoder_config={"decoder_chunk_size": 4, "decoder_left_context_size": 2}
-        )
+        config = self.model_tester.get_config(decoder_config={"decoder_chunk_size": 4, "decoder_left_context_size": 2})
         model = Qwen3TTSTokenizerModel(config).to(torch_device).eval()
         num_frames = 10
         quantizer_config = config.quantizer_config

@@ -287,7 +287,8 @@ class Qwen3TTSGenerationMixin(GenerationMixin):
         # voice clone speaker prompt generate
         if voice_clone_prompt is not None:
             voice_clone_spk_embeds = [
-                embedding.to(device=self.device, dtype=self.dtype) for embedding in voice_clone_prompt["ref_spk_embedding"]
+                embedding.to(device=self.device, dtype=self.dtype)
+                for embedding in voice_clone_prompt["ref_spk_embedding"]
             ]
 
         # instruct text prompt generate

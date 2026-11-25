@@ -19,8 +19,8 @@ from ...audio_utils import AudioInput, make_list_of_audio
 from ...feature_extraction_utils import BatchFeature
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
 from ...utils import auto_docstring, is_soundfile_available, is_torch_available, logging
-from ...utils.import_utils import requires
 from ...utils.chat_template_utils import _get_template_variables
+from ...utils.import_utils import requires
 
 
 if is_torch_available():
