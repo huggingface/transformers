@@ -481,7 +481,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             patch_offset += crops.shape[0] * crops.shape[1]
 
         # Difference to Molmo2 which doesn't have patch_position_ids and layouts
-        patch_position_ids, layouts, token_offset = [], [], 0
+        patch_position_ids, layouts, pooled_patch_offset = [], [], 0
         for image, grid, pooled_indices, position in zip(images, grids, pooled, positions):
             image_patch_position_ids = get_image_patch_position_ids(
                 image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
@@ -490,7 +490,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             image_patch_positions = image_patch_position_ids.reshape(-1, 3)
             is_on_grid = image_patch_positions[:, :1] == 1
             patch_positions = torch.where(is_on_grid, image_patch_positions * torch.tensor([0, 1, 1]), -1)
-            token_offset = 0 if position == 0 else token_offset + len(layouts[-1]["token_patch_indices"])
+            pooled_patch_offset = 0 if position == 0 else pooled_patch_offset + len(layouts[-1]["token_patch_indices"])
             layouts.append(
                 {
                     "height": image.shape[-2],
@@ -499,7 +499,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
                     "patch_positions": patch_positions,
                     "grid_size": tuple((patch_positions[:, 1:].amax(0) + 1).tolist()),
                     "num_low_res_tokens": int(grid[0] * grid[1]),
-                    "token_offset": token_offset,
+                    "pooled_patch_offset": pooled_patch_offset,
                     "timestamps": None,
                 }
             )

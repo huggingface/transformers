@@ -310,7 +310,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
                     "patch_positions": video_patch_position_ids.reshape(-1, 3).cpu(),
                     "grid_size": (crop_patches, crop_patches),
                     "num_low_res_tokens": 0,
-                    "token_offset": 0,
+                    "pooled_patch_offset": 0,
                     "timestamps": None,
                 }
             )

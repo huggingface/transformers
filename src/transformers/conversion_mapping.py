@@ -1055,6 +1055,7 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Concatenate(dim=0)],
             ),
         ],
+        # TODO: cleanup
         "molmo3": [
             WeightRenaming(source_patterns=r"(?<![a-z_])transformer\.ln_f\.", target_patterns="language_model.norm."),
             WeightRenaming(
@@ -1085,17 +1086,50 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(
                 source_patterns=r"(?<![a-z_])subpatch_pos_embed\.", target_patterns="patch_position_embedding."
             ),
+            # Grounding: the embedding of the selections, on `Molmo3Model`
+            WeightRenaming(source_patterns=r"(?<![a-z_])subpatch_hidden\.", target_patterns="subpatch_proj."),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])build_subpatch_embeddings\.",
-                target_patterns="grounding_head.subpatch_embedding.",
+                source_patterns=r"(?<![a-z_])build_(subpatch|location)_embeddings\.",
+                target_patterns=r"grounding_embedding.\1_embedding.",
+            ),
+            # Grounding: the image side, on `Molmo3Model`
+            WeightRenaming(source_patterns=r"(?<![a-z_])x_norm\.", target_patterns="grounding_norm."),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])(subpatch_conv|mask_affinity)\.",
+                target_patterns=r"grounding_image_encoder.\1.",
             ),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])build_location_embeddings\.",
-                target_patterns="grounding_head.location_embedding.",
+                source_patterns=r"(?<![a-z_])patch_k\.", target_patterns="grounding_image_encoder.pooled_patch_k_proj."
             ),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])(x_norm|subpatch_hidden|subpatch_conv|mask_affinity|patch_k|subpatch_loc_k|patch_q|subpatch_q|loc_q|mask_q)\.",
-                target_patterns=r"grounding_head.\1.",
+                source_patterns=r"(?<![a-z_])subpatch_loc_k\.w_out\.",
+                target_patterns="grounding_image_encoder.subpatch_location_k_mlp.down_proj.",
+            ),
+            WeightConverter(
+                source_patterns="subpatch_loc_k.w_in1.weight",
+                target_patterns=[
+                    "grounding_image_encoder.subpatch_location_k_mlp.subpatch_up_proj.weight",
+                    "grounding_image_encoder.subpatch_location_k_mlp.subpatch_gate_proj.weight",
+                ],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns="subpatch_loc_k.w_in2.weight",
+                target_patterns=[
+                    "grounding_image_encoder.subpatch_location_k_mlp.pooled_patch_up_proj.weight",
+                    "grounding_image_encoder.subpatch_location_k_mlp.pooled_patch_gate_proj.weight",
+                ],
+                operations=[Chunk(dim=0)],
+            ),
+            # Grounding: the queries
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])patch_q\.", target_patterns="grounding_head.pooled_patch_q_proj."
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])(subpatch|mask)_q\.", target_patterns=r"grounding_head.\1_q_proj."
+            ),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])loc_q\.", target_patterns="grounding_head.location_classifier."
             ),
         ],
         # Scoped to the text model: its `self_attn.{q,k,v,o}_proj` targets also exist in the vision tower.

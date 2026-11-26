@@ -41,6 +41,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ...generation.test_utils import assert_similar_generate_outputs
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
@@ -225,6 +226,41 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         pass
 
     @unittest.skip(
+        "With images, `generate` needs `input_ids` along with `inputs_embeds` (the grounding head reads the image "
+        "token positions from them), and this test generates from `inputs_embeds` alone"
+    )
+    def test_generate_from_inputs_embeds_with_static_cache(self):
+        pass
+
+    def test_generate_from_inputs_embeds_0_greedy(self):
+        """Generating from `inputs_embeds` with their `input_ids` matches generating from `input_ids`, grounding
+        included. With images, `inputs_embeds` alone are rejected: the grounding head reads the image token positions
+        from `input_ids`."""
+        config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+        model = Molmo3ForConditionalGeneration(config).to(torch_device).eval()
+        input_ids = inputs_dict.pop("input_ids")
+        generation_kwargs = {
+            "return_dict_in_generate": True,
+            "output_scores": True,
+            "do_sample": False,
+            "max_new_tokens": 5,
+            "min_new_tokens": 5,
+        }
+        outputs_from_ids = model.generate(input_ids=input_ids, **generation_kwargs, **inputs_dict)
+        inputs_embeds = model.get_input_embeddings()(input_ids)
+        outputs_from_embeds = model.generate(
+            input_ids=input_ids, inputs_embeds=inputs_embeds, **generation_kwargs, **inputs_dict
+        )
+        assert_similar_generate_outputs(outputs_from_ids, outputs_from_embeds)
+        # The grounding head constrains the logits of every step (it rules out the grounding tokens that need a
+        # selection first), whichever tokens are generated
+        torch.testing.assert_close(torch.stack(outputs_from_ids.scores), torch.stack(outputs_from_embeds.scores))
+        self.assertEqual(outputs_from_ids.grounding, outputs_from_embeds.grounding)
+
+        with self.assertRaisesRegex(ValueError, "needs `input_ids` along with `inputs_embeds`"):
+            model.generate(inputs_embeds=inputs_embeds, **generation_kwargs, **inputs_dict)
+
+    @unittest.skip(
         "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
         "assisted decoding and decoding without cache are not supported"
     )
@@ -403,7 +439,9 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                     grounding_cache=out.grounding_cache,
                 )
                 cache = out.cache
-        self.assertEqual(len(grounding_state.grounding[0].point_indices), int(grounding_state.token_resolved[0]))
+        self.assertEqual(
+            len(grounding_state.grounding[0].point_indices), int(grounding_state.pooled_patch_resolved[0])
+        )
 
     def test_prompt_points_and_masks(self):
         """The points and masks of the prompt take their indices from `input_point_indices` and `input_mask_indices`, in
