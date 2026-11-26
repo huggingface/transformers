@@ -1094,23 +1094,10 @@ class Molmo3GroundingEmbedding(nn.Module):
     def get_selected_grounding_token_indices(
         self, input_ids: torch.Tensor, input_point_indices: torch.Tensor, input_mask_indices: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The `previous_ids` and `selected_grounding_token_indices` of `forward` for the points and masks already in
-        the input sequence (the prompt at prefill, or the full sequence in a forward pass without cache), read from
-        `input_point_indices` and `input_mask_indices`.
-
-        A point is a patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`) followed by
-        `<|POINT_SUBPATCH|><|POINT_LOC|>`, and takes the next entry of `input_point_indices`. A mask is a patch token
-        followed by `<|SEG_MASK|>`, and takes the next entry of `input_mask_indices`. A patch token followed by neither
-        ends a list of points or masks and selects nothing. Each grounding token's selection is placed on the token
-        after it, where it is fed back, as in generation:
-
-        ```
-        <|POINT_PATCH|>     <|POINT_SUBPATCH|>          <|POINT_LOC|>            1 (the object id)
-                            + pooled patch features     + subpatch embedding     + location embedding
-
-        <|POINT_PATCH|>     <|SEG_MASK|>
-                            + pooled patch features
-        ```
+        """The `previous_ids` and `selected_grounding_token_indices` inputs of `forward` for the grounding tokens in the
+        input sequence (the prompt at prefill, or the full sequence in a forward pass without cache). See `forward` for
+        the grounding token format and how the selections are fed back. Each point takes the next entry of
+        `input_point_indices` and each mask the next entry of `input_mask_indices`, in order.
 
         Args:
             input_ids (`torch.Tensor` of shape `(batch_size, sequence_length)`):
@@ -1131,9 +1118,7 @@ class Molmo3GroundingEmbedding(nn.Module):
                 pooled patch the mask is anchored on, indexed like the pooled_patch_index of `input_point_indices`.
 
         Returns:
-            `tuple(torch.Tensor)`: `previous_ids` of shape `(batch_size, sequence_length)`, `input_ids` shifted right
-            by one, and `selected_grounding_token_indices` of shape `(batch_size, sequence_length, 3)`, the selection
-            of the token before each position.
+            `tuple(torch.Tensor)`: `previous_ids` and `selected_grounding_token_indices`, as documented in `forward`.
         """
         config = self.config
         select_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
@@ -1186,9 +1171,23 @@ class Molmo3GroundingEmbedding(nn.Module):
         subpatch_features: torch.Tensor,
         pooled_patch_offsets: torch.Tensor,
     ) -> torch.Tensor:
-        """Adds the selection of each grounding token to the embedding of the token that follows it: the pooled patch
-        features after a patch token, the subpatch embedding after `<|POINT_SUBPATCH|>` and the location embedding
-        after `<|POINT_LOC|>`. `previous_ids` and `selected_grounding_token_indices` come from the prompt
+        """Adds the selection of each grounding token to the embedding of the token that follows it.
+
+        A point is a patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`) followed by
+        `<|POINT_SUBPATCH|><|POINT_LOC|>`, which select a pooled patch, a subpatch in it and a location in that
+        subpatch. A mask is a patch token followed by `<|SEG_MASK|>`, anchored on the pooled patch it selects. A patch
+        token followed by neither ends a list of points or masks and selects nothing. The token after each grounding
+        token gets the pooled patch features, the subpatch embedding or the location embedding of its selection:
+
+        ```
+        <|POINT_PATCH|>     <|POINT_SUBPATCH|>          <|POINT_LOC|>            1 (the object id)
+                            + pooled patch features     + subpatch embedding     + location embedding
+
+        <|POINT_PATCH|>     <|SEG_MASK|>
+                            + pooled patch features
+        ```
+
+        `previous_ids` and `selected_grounding_token_indices` come from the prompt
         (`get_selected_grounding_token_indices`) or from the grounding state of a decoding step
         (`Molmo3GroundingState.get_selected_grounding_token_indices`).
 
