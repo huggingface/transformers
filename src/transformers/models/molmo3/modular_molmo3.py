@@ -816,19 +816,27 @@ class Molmo3GroundingState:
     against are in [`Molmo3GroundingImageCache`]."""
 
     def __init__(self):
-        self.grounding: list[Molmo3GroundingOutput] | None = None
+        # The current point: image token index, slot of the ViT patch in that token, and location within that patch
+        self.token_index = torch.zeros(0, dtype=torch.long)
+        self.subpatch_index = torch.zeros(0, dtype=torch.long)
+        self.location = torch.zeros(0, dtype=torch.long)
+        self.rotate_by = torch.zeros(0, dtype=torch.long)
+        self.token_resolved = torch.zeros(0, dtype=torch.bool)
+        self.list_started: list[bool] = []
+        self.last_select_token: list[int | None] = []
+        self.prev_token: torch.Tensor | None = None
+        # The points and masks generated so far, one entry per row
+        self.grounding: list[Molmo3GroundingOutput] = []
 
     def reset(self, batch_size: int, device: torch.device):
-        # The current point: image token index, slot of the ViT patch in that token, and location within that patch
-        self.token = torch.zeros(batch_size, dtype=torch.long, device=device)
-        self.subpatch = torch.zeros(batch_size, dtype=torch.long, device=device)
+        self.token_index = torch.zeros(batch_size, dtype=torch.long, device=device)
+        self.subpatch_index = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.location = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.rotate_by = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.token_resolved = torch.zeros(batch_size, dtype=torch.bool, device=device)
         self.list_started = [False] * batch_size
         self.last_select_token = [None] * batch_size
-        self.prev_token: torch.Tensor | None = None
-        # The points and masks generated so far
+        self.prev_token = None
         self.grounding = [Molmo3GroundingOutput([], [], []) for _ in range(batch_size)]
 
 
@@ -969,11 +977,11 @@ class Molmo3GroundingHead(nn.Module):
         )
         rows = selects_token & state.token_resolved
         if rows.any():
-            index = (image_cache.token_offsets + state.token)[rows]
+            index = (image_cache.token_offsets + state.token_index)[rows]
             inputs_embeds[rows, -1] += image_cache.image_features[index].to(inputs_embeds.dtype)
         rows = prev_token == config.point_subpatch_id
         if rows.any():
-            features = image_cache.subpatch_features[rows, state.token[rows], state.subpatch[rows]]
+            features = image_cache.subpatch_features[rows, state.token_index[rows], state.subpatch_index[rows]]
             inputs_embeds[rows, -1] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
         rows = prev_token == config.point_loc_id
         if rows.any():
@@ -1117,7 +1125,7 @@ class Molmo3GroundingHead(nn.Module):
         image_cache: Molmo3GroundingImageCache,
         state: Molmo3GroundingState,
     ) -> torch.Tensor:
-        keys = image_cache.subpatch_keys[b, state.token[b]]
+        keys = image_cache.subpatch_keys[b, state.token_index[b]]
         return (keys.float() @ self.subpatch_q(hidden_states).float()) / math.sqrt(keys.shape[-1])
 
     def location_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1137,7 +1145,7 @@ class Molmo3GroundingHead(nn.Module):
             self.mask_q(hidden_states).float().split(config.point_query_dims, dim=-1)
         )
         cos, sin = pointer_rotary_embedding(
-            image_cache.token_positions[b, state.token[b]], token_query.shape[-1], config.pointer_rope_theta
+            image_cache.token_positions[b, state.token_index[b]], token_query.shape[-1], config.pointer_rope_theta
         )
         token_query = apply_pointer_rotary_embedding(token_query, cos, sin)
         scores = (
@@ -1673,12 +1681,12 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
                 if token == config.point_patch_id:
                     state.list_started[b] = index != end_of_points
                 if index == end_of_points:
-                    state.token[b] = 0
+                    state.token_index[b] = 0
                     state.rotate_by[b] = 0
                     state.token_resolved[b] = False
                     row[grounding_ids] = small_value
                 else:
-                    state.token[b] = index
+                    state.token_index[b] = index
                     state.token_resolved[b] = True
                     if token != config.center_patch_id:
                         # The next image token query rotates to this one
@@ -1688,13 +1696,15 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
                     row[grounding_ids] = allowed
             elif token == config.seg_mask_id:
                 grounding.mask_scores.append(head.mask_scores(hidden_states[b], b, image_cache, state).cpu())
-                grounding.mask_indices.append(int(state.token[b]))
+                grounding.mask_indices.append(int(state.token_index[b]))
             elif token == config.point_subpatch_id:
-                state.subpatch[b] = int(head.subpatch_logits(hidden_states[b], b, image_cache, state).argmax())
+                state.subpatch_index[b] = int(head.subpatch_logits(hidden_states[b], b, image_cache, state).argmax())
                 row[config.point_loc_id] = large_value
             elif token == config.point_loc_id:
                 state.location[b] = int(head.location_logits(hidden_states[b]).argmax())
-                grounding.point_indices.append((int(state.token[b]), int(state.subpatch[b]), int(state.location[b])))
+                grounding.point_indices.append(
+                    (int(state.token_index[b]), int(state.subpatch_index[b]), int(state.location[b]))
+                )
                 if state.last_select_token[b] == config.center_patch_id:
                     row[config.center_patch_id] = small_value
             else:
@@ -1740,8 +1750,8 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         if not isinstance(output, GenerateDecoderOnlyOutput):
             return output
 
-        grounding = grounding_state.grounding if grounding_state is not None else None
-        if grounding is None:
+        grounding = grounding_state.grounding if grounding_state is not None else []
+        if not grounding:
             # Nothing was grounded
             grounding = [Molmo3GroundingOutput([], [], []) for _ in range(output.sequences.shape[0])]
         return Molmo3GenerateOutput(**output, grounding=grounding)
