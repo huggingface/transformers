@@ -1010,13 +1010,41 @@ class Molmo3GroundingCache:
 
 
 class Molmo3GroundingState:
-    """Per-generation pointing and segmentation state, created by [`Molmo3ForConditionalGeneration.generate`], reset
-    at prefill and updated in place by every decoding step: the current selection of each sequence, and the points
-    and masks generated so far, one [`Molmo3GroundingOutput`] per sequence in `grounding`. The image-side tensors it is resolved
-    against are in [`Molmo3GroundingCache`]."""
+    r"""
+    Per-generation pointing and segmentation state, created by [`Molmo3ForConditionalGeneration.generate`], reset at
+    prefill and updated in place by [`Molmo3ForConditionalGeneration.resolve_grounding`] at every decoding step. The
+    image-side tensors it is resolved against are in [`Molmo3GroundingCache`].
+
+    Args:
+        pooled_patch_index (`torch.LongTensor` of shape `(batch_size,)`):
+            Index of the pooled patch selected by the last patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or
+            `<|CORRESPONDING_PATCH|>`) of each sequence.
+        subpatch_index (`torch.LongTensor` of shape `(batch_size,)`):
+            Slot of the subpatch selected at the last `<|POINT_SUBPATCH|>`, in the pooling window of
+            `pooled_patch_index`.
+        location (`torch.LongTensor` of shape `(batch_size,)`):
+            Cell of the location selected at the last `<|POINT_LOC|>`, in the `patch_location x patch_location` grid of
+            the subpatch.
+        rotate_by (`torch.LongTensor` of shape `(batch_size,)`):
+            Pooled patch to whose rotary position the next pooled patch query is rotated: the pooled patch of the
+            previous point of the list (center points excluded), `0` at the start of a list.
+        pooled_patch_resolved (`torch.BoolTensor` of shape `(batch_size,)`):
+            Whether the last patch token selected a pooled patch, rather than ending the list. Only a resolved
+            selection is fed back into the embeddings.
+        list_started (`list[bool]`):
+            Whether each sequence is inside a list of points started by `<|POINT_PATCH|>`. Inside a list, the end of
+            the list is chosen by plain argmax, without the `no_point` threshold.
+        last_select_token (`list[int | None]`):
+            The last patch token of each sequence, `None` before the first one. A center point cannot be directly
+            followed by another `<|CENTER_PATCH|>`.
+        prev_token (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+            The token fed at the previous decoding step, whose selection is added to the embedding of the next token.
+            `None` before the first step.
+        grounding (`list[Molmo3GroundingOutput]`):
+            The points and masks generated so far, one [`Molmo3GroundingOutput`] per sequence.
+    """
 
     def __init__(self):
-        # The current point: pooled patch index, subpatch slot in that pooled patch, and location within the subpatch
         self.pooled_patch_index = torch.zeros(0, dtype=torch.long)
         self.subpatch_index = torch.zeros(0, dtype=torch.long)
         self.location = torch.zeros(0, dtype=torch.long)
@@ -1025,7 +1053,6 @@ class Molmo3GroundingState:
         self.list_started: list[bool] = []
         self.last_select_token: list[int | None] = []
         self.prev_token: torch.Tensor | None = None
-        # The points and masks generated so far, one entry per sequence
         self.grounding: list[Molmo3GroundingOutput] = []
 
     def reset(self, batch_size: int, device: torch.device):
