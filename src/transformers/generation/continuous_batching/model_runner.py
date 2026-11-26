@@ -35,6 +35,7 @@ from .utils import (
     pad_to_pow2,
     pop_peak_memory,
     stream_context,
+    synchronize_device,
 )
 
 
@@ -380,7 +381,7 @@ class ModelRunner:
 
     @torch.no_grad()
     def measure_peak_memory(
-        self, model: nn.Module, num_requests: int, num_q_tokens: int, past_length: int
+        self, model: nn.Module, num_requests: int, num_q_tokens: int, past_length: int, use_padding: bool = False
     ) -> tuple[int, int, int]:
         """Runs one eager varlen step on fake requests (`num_requests` requests of `num_q_tokens` query tokens, each with
         `past_length` tokens already in cache) and measures the memory it allocates. The step is split in two parts at
@@ -424,9 +425,9 @@ class ModelRunner:
                     use_decode_fast_path=False,
                     num_q_tokens=num_requests * num_q_tokens,
                     max_kv_read=num_requests * past_length,
-                    use_padding=False,
+                    use_padding=use_padding,
                 )
-                batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=False)
+                batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=use_padding)
                 if self.supports_logits_to_keep(model):
                     batch_data["logits_to_keep"] = batch_data["logits_indices"]
 
@@ -495,8 +496,8 @@ class ModelRunner:
         query_lengths = sorted({min(q, max_batch_tokens) for q in self._probe_query_tokens})
         read_costs = []
         for num_q_tokens in query_lengths:
-            no_read_decoder_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, 0)
-            read_decoder_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, read_tokens)
+            no_read_decoder_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, 0, use_padding=True)
+            read_decoder_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, read_tokens, use_padding=True)
             read_costs.append(max(0, read_decoder_peak - no_read_decoder_peak) / read_tokens)
         read_cost = read_costs[0]
         if len(read_costs) > 1:
