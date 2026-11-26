@@ -177,19 +177,19 @@ class Molmo3Config(PreTrainedConfig):
     image_col_id (`int`, *optional*, defaults to 151939):
         Token ID ending each row of high-resolution image tokens.
     point_patch_id (`int`, *optional*, defaults to 151950):
-        Token ID after which the grounding head selects an image token to point at (or ends the list of points).
+        Token ID after which the grounding head selects a pooled patch to point at (or ends the list of points).
     point_subpatch_id (`int`, *optional*, defaults to 151951):
-        Token ID after which the grounding head selects a ViT patch of the selected image token.
+        Token ID after which the grounding head selects a subpatch of the selected pooled patch.
     point_loc_id (`int`, *optional*, defaults to 151952):
         Token ID after which the grounding head selects a location within the selected ViT patch.
     seg_mask_id (`int`, *optional*, defaults to 151953):
-        Token ID after which the grounding head predicts a segmentation mask around the selected image token.
+        Token ID after which the grounding head predicts a segmentation mask around the selected pooled patch.
     center_patch_id (`int`, *optional*, defaults to 151954):
         Token ID like `point_patch_id`, for a point that can never end a list of points.
     corresponding_patch_id (`int`, *optional*, defaults to 151955):
         Token ID like `point_patch_id`, for a point corresponding to an earlier one.
     point_query_dims (`list[int]`, *optional*, defaults to `[512, 512, 32]`):
-        Dimensions of the grounding head's queries and keys for the image tokens, the ViT patches and the locations.
+        Dimensions of the grounding head's queries and keys for the pooled patches, the subpatches and the locations.
     patch_location (`int`, *optional*, defaults to 4):
         Each ViT patch is split into a `patch_location x patch_location` grid of locations to point at.
     subpatch_hidden_size (`int`, *optional*, defaults to 512):
@@ -199,7 +199,7 @@ class Molmo3Config(PreTrainedConfig):
     mask_diffusion_steps (`int`, *optional*, defaults to 2):
         Number of diffusion steps that smooth the segmentation mask logits.
     pointer_rope_theta (`float`, *optional*, defaults to 50000.0):
-        Base of the rotary embedding over image token positions of the grounding head.
+        Base of the rotary embedding over the pooled patch positions of the grounding head.
     patch_position_embedding_size (`int`, *optional*, defaults to 512):
         Size of the sinusoidal embedding of each of the (time, row, column) coordinates of a ViT patch.
     """

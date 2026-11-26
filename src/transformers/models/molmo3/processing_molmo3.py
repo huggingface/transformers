@@ -101,10 +101,10 @@ class Molmo3Processor(ProcessorMixin):
         # a pooled patch (an image token, which pools several ViT patches, its subpatches):
         #
         # - Point: `<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>`, then the object id as text (and for `points3d` and
-        #   `pointsn` the depth or normal). The subpatch selects a ViT patch of the image token, the location a cell of
+        #   `pointsn` the depth or normal). The subpatch selects a ViT patch of the pooled patch, the location a cell of
         #   that ViT patch.
-        # - Segmentation mask: `<|POINT_PATCH|><|SEG_MASK|>`, the mask anchored on the selected image token.
-        # - End of a list of points or masks: a patch token alone, which selects no image token.
+        # - Segmentation mask: `<|POINT_PATCH|><|SEG_MASK|>`, the mask anchored on the selected pooled patch.
+        # - End of a list of points or masks: a patch token alone, which selects no pooled patch.
         #
         # In a point, `<|CENTER_PATCH|>` (the center point of a track) or `<|CORRESPONDING_PATCH|>` (a point corresponding
         # to an earlier one) can take the place of `<|POINT_PATCH|>`. A center patch never ends a list and never directly
@@ -323,14 +323,14 @@ class Molmo3Processor(ProcessorMixin):
 
         - `height`, `width`: its size before resizing.
         - `token_patch_indices` (`torch.LongTensor` of shape `(num_pooled_patches, pooling_size)`): the index of the
-          ViT patches (among its own patches) each image token pools, low-resolution tokens first, `-1` for padding.
+          ViT patches (among its own patches) each pooled patch pools, low-resolution tokens first, `-1` for padding.
         - `patch_positions` (`torch.LongTensor` of shape `(num_patches, 3)`): the (frame, row, column) of each ViT patch
           on the patch grid of the resized image, `-1` for the patches of the global crop and of the overlap margins of
           an image, which are not on it.
         - `grid_size`: the `(rows, columns)` of the patch grid.
         - `num_low_res_tokens`: the number of low-resolution tokens of an image, which cannot be pointed at.
-        - `pooled_patch_offset`: the pooled_patch_index of its first image token, among the image tokens of its
-          sample.
+        - `pooled_patch_offset`: the pooled_patch_index of its first pooled patch, among the pooled patches of its
+          sequence.
         - `timestamps` (`torch.FloatTensor` of shape `(num_frames,)`): the timestamp of each frame of a video, in
           seconds, `None` for an image.
 
@@ -504,7 +504,7 @@ class Molmo3Processor(ProcessorMixin):
         `(pooled_patch_index, subpatch_index, location)`.
 
         - pooled_patch_index is the index of the pooled patch (an image token, which pools several ViT patches) among
-          all image tokens of the sample, across all its images or video frames, low-resolution tokens included.
+          all pooled patches of the sequence, across all its images or video frames, low-resolution tokens included.
         - subpatch_index is the slot of the ViT patch in the pooling window of pooled_patch_index (a column of the
           layout's `token_patch_indices`), not the index of the ViT patch itself.
         - location is the cell of the point in the `patch_location x patch_location` grid the ViT patch is split into,
@@ -519,7 +519,7 @@ class Molmo3Processor(ProcessorMixin):
                 if (coordinates := entry.get("coordinates")) is not None:
                     sample_point_indices.extend(self._point_indices_from_coordinates(coordinates, sample_layouts))
                 else:
-                    # Image token indices of an earlier answer, only valid for the same images and processor settings
+                    # Pooled patch indices of an earlier answer, only valid for the same images and processor settings
                     sample_point_indices.extend(entry["point_indices"])
             point_indices.append(torch.tensor(sample_point_indices, dtype=torch.long).reshape(-1, 3))
         return pad_sequence(point_indices, batch_first=True, padding_value=-1)
@@ -569,7 +569,7 @@ class Molmo3Processor(ProcessorMixin):
             time = float(coordinate.get("time", 0.0)) if is_video else None
             point_indices.append(self._point_index_from_pixels(layout, x, y, time))
 
-        # The points of a tag are listed in the order of their image tokens
+        # The points of a tag are listed in the order of their pooled patches
         return sorted(point_indices)
 
     def _point_index_from_pixels(self, layout, x: float, y: float, time: float | None = None) -> tuple[int, int, int]:
@@ -587,7 +587,7 @@ class Molmo3Processor(ProcessorMixin):
         is_patch = (layout["patch_positions"] == torch.tensor([frame, row, col])).all(-1)
         patch_index = is_patch.nonzero()[0, 0]
 
-        # `subpatch` is the slot of the ViT patch in the pooling window of the image token, not a ViT patch index
+        # `subpatch` is the slot of the ViT patch in the pooling window of the pooled patch, not a ViT patch index
         token, subpatch = (layout["token_patch_indices"] == patch_index).nonzero()[0].tolist()
         pooled_patch_index = layout["pooled_patch_offset"] + token
         location_size = self.patch_location
