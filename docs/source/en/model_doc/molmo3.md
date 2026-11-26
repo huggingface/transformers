@@ -114,9 +114,9 @@ The `grounding` of a message is plain lists of image token indices, so a chat ca
 images and processor settings. A prompt formatted with `tokenize=False` loses it: pass the `grounding` of each answer
 to the processor instead, one list per text (`processor(text=[prompt], images=..., grounding=[[answer["grounding"]]])`).
 
-The processor gives the model the image token indices of the points and masks of the prompt, in order, as `input_point_indices` and
-`input_mask_indices`; they are the `point_indices` and `mask_indices` of the groundings `generate` returns, so they can
-also be passed to the model directly.
+The processor gives the model these indices as `grounding_indices`, of shape `(batch_size, sequence_length, 3)`: the
+`(pooled_patch_index, subpatch_index, location)` selected at each grounding token of the prompt, and -1 elsewhere. The
+model adds each selection to the embedding of the token after it.
 
 ### Points in the prompt
 

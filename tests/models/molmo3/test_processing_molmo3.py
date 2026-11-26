@@ -47,6 +47,15 @@ CENTER_PATCH = "<|CENTER_PATCH|>"
 CORRESPONDING_PATCH = "<|CORRESPONDING_PATCH|>"
 
 
+def prompt_selections(processor, inputs, row=0):
+    """The point and mask selections of a prompt, in order, read from its `grounding_indices`."""
+    input_ids, grounding_indices = torch.as_tensor(inputs["input_ids"][row]), inputs["grounding_indices"][row]
+    location_id, mask_id = processor.tokenizer.convert_tokens_to_ids([POINT_LOC, SEG_MASK])
+    points = grounding_indices[input_ids == location_id].tolist()
+    masks = grounding_indices[:-1][input_ids[1:] == mask_id, 0].tolist()
+    return points, masks
+
+
 @require_vision
 @require_torch
 @require_torchvision
@@ -132,7 +141,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             processor(text=[processor.image_token, processor.image_token], images=[self.image(), self.image()])
 
     def test_parse_response_round_trip(self):
-        """An answer's points and masks, passed back through the chat template, become `input_point_indices`."""
+        """An answer's points and masks, passed back through the chat template, become `grounding_indices`."""
         processor = self.get_processor()
         image = self.image()
         answer = (
@@ -158,8 +167,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assertEqual(inputs["input_point_indices"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
-        self.assertEqual(inputs["input_mask_indices"].tolist(), [[4]])
+        self.assertEqual(prompt_selections(processor, inputs), ([[1, 0, 3], [5, 2, 7]], [4]))
         self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
 
         # The grounding of a message is plain data, so a chat can be saved as JSON and continued
@@ -167,8 +175,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor.apply_chat_template(
             [messages[0]] + saved, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assertEqual(inputs["input_point_indices"].tolist(), [[[1, 0, 3], [5, 2, 7]]])
-        self.assertEqual(inputs["input_mask_indices"].tolist(), [[4]])
+        self.assertEqual(prompt_selections(processor, inputs), ([[1, 0, 3], [5, 2, 7]], [4]))
 
     def test_parse_response_batch_cut_off(self):
         """Each answer of a batch gets its own grounding; an answer cut off inside a tag drops that tag and its indices."""
@@ -205,17 +212,16 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             grounding=[[message["grounding"]]],
             return_tensors="pt",
         )
-        self.assertEqual(inputs["input_point_indices"].tolist(), [[[2, 1, 0], [6, 3, 15]]])
-        self.assertEqual(inputs["input_mask_indices"].shape, (1, 0))
+        self.assertEqual(prompt_selections(processor, inputs), ([[2, 1, 0], [6, 3, 15]], []))
         self.assertIn(answer, processor.decode(inputs["input_ids"][0]))
 
     def test_no_grounding(self):
-        """Without a grounding, `input_point_indices` and `input_mask_indices` are empty."""
+        """Without a grounding, `grounding_indices` selects nothing."""
         processor = self.get_processor()
         for return_tensors in ("pt", None):
             inputs = processor(text=processor.image_token, images=[self.image()], return_tensors=return_tensors)
-            self.assertEqual(inputs["input_point_indices"].shape, (1, 0, 3))
-            self.assertEqual(inputs["input_mask_indices"].shape, (1, 0))
+            self.assertEqual(tuple(inputs["grounding_indices"].shape), (1, len(inputs["input_ids"][0]), 3))
+            self.assertTrue((inputs["grounding_indices"] == -1).all())
 
     def test_missing_grounding(self):
         """A prompt with points or masks but without their grounding is rejected."""
@@ -225,7 +231,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             processor(text=processor.image_token + answer, images=[self.image()])
 
     def test_points_content_block(self):
-        """A `points` block is written as the model writes points, and its coordinates become `input_point_indices`,
+        """A `points` block is written as the model writes points, and its coordinates become `grounding_indices`,
         which decode back to within their location."""
         processor = self.get_processor()
         image = self.image(height=120, width=90)
@@ -258,7 +264,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         ((layout,),) = inputs["image_layouts"]
         self.assertEqual((layout["height"], layout["width"]), (120, 90))
-        point_indices = inputs["input_point_indices"][0].tolist()
+        point_indices, _ = prompt_selections(processor, inputs)
         # The points are listed in the order of their image tokens
         self.assertEqual(point_indices, sorted(point_indices))
 
@@ -292,7 +298,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor(**call_kwargs, return_metadata=True)
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
-        point_indices = inputs["input_point_indices"][0].tolist()
+        point_indices, _ = prompt_selections(processor, inputs)
         grounding = Molmo3GroundingOutput(point_indices=point_indices, mask_indices=[], mask_scores=[])
         ((element,),) = processor.post_process_grounding(
             [generated_ids], [grounding], video_layouts=inputs["video_layouts"]
@@ -312,7 +318,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             grounding=[[{"coordinates": [{"x": 30, "y": 70}]}]],
             return_metadata=True,
         )
-        point_indices = [tuple(idx) for idx in inputs["input_point_indices"][0].tolist()]
+        point_indices = [tuple(idx) for idx in prompt_selections(processor, inputs)[0]]
         answer = (
             f'Here <points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}">a dot</points> and '
             f'<seg coords="{POINT_PATCH}{SEG_MASK}{POINT_PATCH}">a blob</seg>.<|im_end|>'
@@ -364,8 +370,10 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             [point + "<|im_end|>", point + "<|im_end|>"], add_special_tokens=False, padding=True
         )["input_ids"]
         groundings = [
-            Molmo3GroundingOutput(point_indices=[tuple(idx)], mask_indices=[], mask_scores=[])
-            for idx in inputs["input_point_indices"][:, 0].tolist()
+            Molmo3GroundingOutput(
+                point_indices=[tuple(prompt_selections(processor, inputs, row)[0][0])], mask_indices=[], mask_scores=[]
+            )
+            for row in range(len(text))
         ]
         elements = processor.post_process_grounding(generated_ids, groundings, image_layouts=inputs["image_layouts"])
         for (element,), points in zip(elements, coordinates):

@@ -168,7 +168,7 @@ class Molmo3Processor(ProcessorMixin):
 
     @property
     def model_input_names(self):
-        return super().model_input_names + ["input_point_indices", "input_mask_indices"]
+        return super().model_input_names + ["grounding_indices"]
 
     @auto_docstring
     def __call__(
@@ -186,7 +186,7 @@ class Molmo3Processor(ProcessorMixin):
             "mask_indices"}`), or the content of a `points` block (`{"coordinates": [{"mm_ix", "x", "y"}, ...]}`, in
             pixels of the original image; `x_norm` and `y_norm` for fractions of its size, and `time` instead of
             `mm_ix` for a video). [`~ProcessorMixin.apply_chat_template`] collects them from the chat. They become
-            `input_point_indices` and `input_mask_indices`, padded with -1.
+            `grounding_indices`: each selection at the position of its grounding token, -1 elsewhere.
         """
         if text is None and grounding is not None:
             raise ValueError("`grounding` cannot be set without `text`")
@@ -212,11 +212,11 @@ class Molmo3Processor(ProcessorMixin):
             return outputs
 
         merged_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
-        grounding_inputs = self._get_grounding_inputs(
-            text, grounding, image_layouts=image_layouts, video_layouts=video_layouts
+        grounding_indices = self._get_grounding_indices(
+            outputs["input_ids"], text, grounding, image_layouts=image_layouts, video_layouts=video_layouts
         )
         return_tensors = merged_kwargs["text_kwargs"].get("return_tensors")
-        outputs.update(BatchFeature(grounding_inputs, tensor_type=return_tensors))
+        outputs.update(BatchFeature({"grounding_indices": grounding_indices}, tensor_type=return_tensors))
         return outputs
 
     def validate_inputs(self, images=None, text=None, videos=None, audio=None, **kwargs):
@@ -288,7 +288,7 @@ class Molmo3Processor(ProcessorMixin):
 
     def _multimodal_inputs_from_conversations(self, conversations, *args, **kwargs):
         """Also collects, for each chat, the `grounding` of its assistant messages and its `points` content blocks, in
-        order, which `__call__` turns into `input_point_indices` and `input_mask_indices`."""
+        order, which `__call__` turns into `grounding_indices`."""
         batch_images, batch_videos, batch_audios, additional_inputs = super()._multimodal_inputs_from_conversations(
             conversations, *args, **kwargs
         )
@@ -468,83 +468,83 @@ class Molmo3Processor(ProcessorMixin):
         text = self.tokenizer.decode(ids, skip_special_tokens=False)
         return self._drop_cut_off_tag(text) if truncated else text
 
-    def _get_grounding_inputs(
+    def _get_grounding_indices(
         self,
+        input_ids,
         text: list[str],
         grounding: list[list[dict]],
         image_layouts: list[list[dict]],
         video_layouts: list[dict],
-    ) -> dict[str, "torch.Tensor"]:
-        """`input_point_indices` and `input_mask_indices` of the groundings of each text, padded with -1."""
+    ) -> "torch.Tensor":
+        """`grounding_indices` of the prompts, of shape `(batch_size, sequence_length, 3)`: what each grounding token
+        selects, -1 elsewhere (see [`Molmo3GroundingEmbedding.forward`]). The n-th point (mask) of the grounding of a
+        prompt goes to the n-th point (mask) of its tokens."""
         # image or video layout of each sample
         video_layouts = iter(video_layouts)
         layouts = [
             [next(video_layouts)] if self.video_token in sample else sample_image_layouts
             for sample, sample_image_layouts in zip(text, chain(image_layouts, repeat([])))
         ]
+        patch_token_ids = torch.tensor(
+            self.tokenizer.convert_tokens_to_ids(
+                [self.point_patch_token, self.center_patch_token, self.corresponding_patch_token]
+            )
+        )
+        subpatch_id, location_id, mask_id = self.tokenizer.convert_tokens_to_ids(
+            [self.point_subpatch_token, self.point_location_token, self.segmentation_mask_token]
+        )
 
-        input_point_indices = self._get_input_point_indices(grounding, layouts)
-        input_mask_indices = self._get_input_mask_indices(grounding)
+        grounding_indices = []
+        for ids, sample_grounding, sample_layouts in zip(input_ids, grounding, layouts):
+            point_indices, mask_indices = self._get_point_and_mask_indices(sample_grounding, sample_layouts)
+            ids = torch.as_tensor(ids)
+            next_ids = F.pad(ids[1:], [0, 1], value=-1)
+            is_patch = torch.isin(ids, patch_token_ids)
+            is_point, is_mask = is_patch & (next_ids == subpatch_id), is_patch & (next_ids == mask_id)
+            is_subpatch, is_location = ids == subpatch_id, ids == location_id
 
-        # TODO: check if we can drop this or move to validate_inputs
-        # The model only adds the point and mask feedback when they are passed, so check here that none are missing
-        for sample, point_indices, mask_indices in zip(text, input_point_indices, input_mask_indices):
-            num_points, num_masks = sample.count(self.point_location_token), sample.count(self.segmentation_mask_token)
-            num_point_indices, num_mask_indices = int((point_indices[:, 0] >= 0).sum()), int((mask_indices >= 0).sum())
-            if num_points != num_point_indices or num_masks != num_mask_indices:
+            num_points, num_masks = int(is_location.sum()), int(is_mask.sum())
+            point_counts = {len(point_indices), num_points, int(is_point.sum()), int(is_subpatch.sum())}
+            if len(point_counts) > 1 or len(mask_indices) != num_masks:
                 raise ValueError(
                     f"The prompt has {num_points} points and {num_masks} masks, but its grounding has "
-                    f"{num_point_indices} points and {num_mask_indices} masks. Pass each earlier answer with its "
+                    f"{len(point_indices)} points and {len(mask_indices)} masks. Pass each earlier answer with its "
                     "`grounding` (see `Molmo3Processor.parse_response`) and points as `points` content blocks."
                 )
-        return {"input_point_indices": input_point_indices, "input_mask_indices": input_mask_indices}
 
-    def _get_input_point_indices(self, grounding: list[list[dict]], layouts: list[list[dict]]) -> "torch.Tensor":
-        """Returns a (batch_size, num_points, 3) tensor where each point is defined as
-        `(pooled_patch_index, subpatch_index, location)`.
+            point_indices = torch.tensor(point_indices, dtype=torch.long).reshape(-1, 3)
+            sample_indices = torch.full((len(ids), 3), -1, dtype=torch.long)
+            sample_indices[is_point, 0] = point_indices[:, 0]
+            sample_indices[is_subpatch, :2] = point_indices[:, :2]
+            sample_indices[is_location] = point_indices
+            sample_indices[is_mask, 0] = torch.tensor(mask_indices, dtype=torch.long)
+            grounding_indices.append(sample_indices)
+        return pad_sequence(grounding_indices, batch_first=True, padding_value=-1)
+
+    def _get_point_and_mask_indices(
+        self, grounding: list[dict], layouts: list[dict]
+    ) -> tuple[list[tuple[int, int, int]], list[int]]:
+        """The `(pooled_patch_index, subpatch_index, location)` of each point and the pooled_patch_index of each mask of
+        the grounding of one prompt, in order.
 
         - pooled_patch_index is the index of the pooled patch (an image token, which pools several ViT patches) among
           all pooled patches of the sequence, across all its images or video frames, low-resolution tokens included.
+          A mask is anchored on one.
         - subpatch_index is the slot of the ViT patch in the pooling window of pooled_patch_index (a column of the
           layout's `token_patch_indices`), not the index of the ViT patch itself.
         - location is the cell of the point in the `patch_location x patch_location` grid the ViT patch is split into,
           `location_x * patch_location + location_y`.
-
-        The tensor is padded with -1 to num_points to accommodate samples with different numbers of points.
         """
-        point_indices = []
-        for sample_grounding, sample_layouts in zip(grounding, layouts):
-            sample_point_indices = []
-            for entry in sample_grounding:
-                if (coordinates := entry.get("coordinates")) is not None:
-                    sample_point_indices.extend(self._point_indices_from_coordinates(coordinates, sample_layouts))
-                else:
-                    # Pooled patch indices of an earlier answer, only valid for the same images and processor settings
-                    sample_point_indices.extend(entry["point_indices"])
-            point_indices.append(torch.tensor(sample_point_indices, dtype=torch.long).reshape(-1, 3))
-        return pad_sequence(point_indices, batch_first=True, padding_value=-1)
-
-    def _get_input_mask_indices(self, grounding: list[list[dict]]) -> "torch.Tensor":
-        """Returns a (batch_size, num_masks) tensor with one pooled_patch_index per segmentation mask of the earlier
-        answers, in prompt order.
-
-        - pooled_patch_index is the pooled patch the mask is anchored on, with the same indexing as the
-          pooled_patch_index of `_get_input_point_indices`. The model adds the image features of that pooled patch to
-          the embedding after the mask token.
-        - Only earlier answers, given by their `point_indices` and `mask_indices`, have masks. Points given as coordinates
-          have none.
-
-        The tensor is padded with -1 to num_masks to accommodate samples with different numbers of masks.
-        """
-        mask_indices = []
-        for sample_grounding in grounding:
-            sample_mask_indices = []
-            for entry in sample_grounding:
-                # Only earlier answers have masks, points given as coordinates don't
-                if entry.get("coordinates") is None:
-                    sample_mask_indices.extend(entry["mask_indices"])
-            mask_indices.append(torch.tensor(sample_mask_indices, dtype=torch.long))
-        return pad_sequence(mask_indices, batch_first=True, padding_value=-1)
+        point_indices, mask_indices = [], []
+        for entry in grounding:
+            if (coordinates := entry.get("coordinates")) is not None:
+                point_indices.extend(self._point_indices_from_coordinates(coordinates, layouts))
+            else:
+                # The indices of an earlier answer, only valid for the same images and processor settings. Only earlier
+                # answers have masks.
+                point_indices.extend(entry["point_indices"])
+                mask_indices.extend(entry["mask_indices"])
+        return point_indices, mask_indices
 
     def _point_indices_from_coordinates(
         self, coordinates: list[dict], layouts: list[dict]

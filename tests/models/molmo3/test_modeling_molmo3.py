@@ -436,7 +436,6 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                     attention_mask=attention_mask,
                     cache=cache,
                     grounding_state=grounding_state,
-                    grounding_cache=out.grounding_cache,
                 )
                 cache = out.cache
         self.assertEqual(
@@ -444,8 +443,8 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         )
 
     def test_prompt_points_and_masks(self):
-        """The points and masks of the prompt take their indices from `input_point_indices` and `input_mask_indices`, in
-        order, and a prompt without them is rejected."""
+        """The selection of each grounding token of the prompt, from `grounding_indices`, is added to the embedding of
+        the token after it."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = Molmo3ForConditionalGeneration(config).to(torch_device).eval()
         num_image_tokens = self.model_tester.num_image_tokens
@@ -464,26 +463,19 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         grounding = torch.tensor([grounding], device=torch_device)
         inputs["input_ids"] = torch.cat([inputs["input_ids"], grounding], -1)
         inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(grounding)], -1)
-        point_indices = torch.tensor([[[1, 0, 2]]], device=torch_device)
+        grounding_indices = torch.full((*inputs["input_ids"].shape, 3), -1, device=torch_device)
+        grounding_indices[0, -6] = torch.tensor([3, -1, -1])
+        grounding_indices[0, -4] = torch.tensor([1, -1, -1])
+        grounding_indices[0, -3] = torch.tensor([1, 0, -1])
+        grounding_indices[0, -2] = torch.tensor([1, 0, 2])
+        other_mask = grounding_indices.clone()
+        other_mask[0, -6, 0] = 4
         with torch.no_grad():
-            logits = model(
-                **inputs,
-                input_point_indices=point_indices,
-                input_mask_indices=torch.tensor([[3]], device=torch_device),
-            ).logits
-            other = model(
-                **inputs,
-                input_point_indices=point_indices,
-                input_mask_indices=torch.tensor([[4]], device=torch_device),
-            ).logits
-            # The image token of the mask index is added to the mask token, after the image token it follows
+            logits = model(**inputs, grounding_indices=grounding_indices).logits
+            other = model(**inputs, grounding_indices=other_mask).logits
+            # The image token selected by the mask's patch token is added to the mask token
             torch.testing.assert_close(logits[0, :-5], other[0, :-5])
             self.assertFalse(torch.allclose(logits[0, -5], other[0, -5]))
-            no_masks = torch.full((1, 0), -1, device=torch_device)
-            with self.assertRaisesRegex(ValueError, r"\[1\] points and \[1\] masks"):
-                model(**inputs, input_point_indices=point_indices, input_mask_indices=no_masks)
-            with self.assertRaisesRegex(ValueError, "both or neither"):
-                model(**inputs, input_point_indices=point_indices)
 
 
 # TODO: use url_to_local_path
@@ -756,7 +748,8 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         inputs = self.processor.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assertEqual(inputs["input_point_indices"].tolist(), [[[308, 3, 4], [320, 2, 6], [665, 2, 5]]])
+        is_location = inputs["input_ids"][0] == self.processor.tokenizer.convert_tokens_to_ids("<|POINT_LOC|>")
+        self.assertEqual(inputs["grounding_indices"][0][is_location].tolist(), [[308, 3, 4], [320, 2, 6], [665, 2, 5]])
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
 
         EXPECTED_LOGITS = Expectations(
