@@ -39,6 +39,7 @@ from .utils import (
     GenerateRunner,
     GenerationState,
     Modality,
+    ModelNotFoundError,
     ModelNotServedError,
     _StreamError,
     api_server_of,
@@ -46,6 +47,7 @@ from .utils import (
     decision_model_class,
     freeze_garbage_collector,
     get_gen_models,
+    hub_error_status_code,
     make_progress_tqdm_class,
     make_request_id,
     model_owner,
@@ -518,7 +520,13 @@ class ModelManager:
             raise ModelNotServedError("The request names no model, and the server wasn't started with one.")
         model_id = canonical_model_id(model)
         if model_id not in self.engines:
-            engine = EngineClient(model_id, self.loader, self.generation_state, timeout=self.model_timeout)
+            try:
+                engine = EngineClient(model_id, self.loader, self.generation_state, timeout=self.model_timeout)
+            except OSError as error:  # reading its config: a model the Hub doesn't have is the request's fault
+                status_code = hub_error_status_code(error)
+                if status_code is None:
+                    raise
+                raise ModelNotFoundError(str(error), status_code) from error
             # `/load_model` runs this in a thread: another request may have added the model meanwhile, keep that one
             self.engines.setdefault(model_id, engine)
         return self.engines[model_id]
