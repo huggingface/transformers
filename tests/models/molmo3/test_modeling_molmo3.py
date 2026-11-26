@@ -255,7 +255,8 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         # The grounding head constrains the logits of every step (it rules out the grounding tokens that need a
         # selection first), whichever tokens are generated
         torch.testing.assert_close(torch.stack(outputs_from_ids.scores), torch.stack(outputs_from_embeds.scores))
-        self.assertEqual(outputs_from_ids.grounding, outputs_from_embeds.grounding)
+        for from_ids, from_embeds in zip(outputs_from_ids.grounding, outputs_from_embeds.grounding, strict=True):
+            torch.testing.assert_close(vars(from_ids), vars(from_embeds), rtol=0, atol=0)
 
         with self.assertRaisesRegex(ValueError, "needs `input_ids` along with `inputs_embeds`"):
             model.generate(inputs_embeds=inputs_embeds, **generation_kwargs, **inputs_dict)
@@ -408,39 +409,57 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             self.assertIsInstance(grounding.point_indices, list)
             self.assertIsInstance(grounding.mask_indices, list)
 
-    # TODO: check if needed
-    def test_grounding_head_points(self):
-        """Feeding the pointing tokens one by one resolves an image token, a ViT patch and a location, and records
-        them as a point."""
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+    def test_grounding_mixed_batch(self):
+        """Decode a center point, a mask and an empty point list side by side."""
+        tester = self.model_tester_class(self, batch_size=3)
+        config, inputs = tester.prepare_config_and_inputs_for_common()
         model = Molmo3ForConditionalGeneration(config).to(torch_device).eval()
-        inputs = {k: v[:1] if k in ("input_ids", "attention_mask") else v for k, v in inputs_dict.items()}
-        num_image_tokens = self.model_tester.num_image_tokens
-        inputs["pixel_values"] = inputs["pixel_values"][:1]
-        inputs["image_token_pooling"] = inputs["image_token_pooling"][:num_image_tokens]
-        inputs["image_grids"] = inputs["image_grids"][:1]
-        inputs["image_num_crops"] = inputs["image_num_crops"][:1]
-        inputs["image_patch_position_ids"] = inputs["image_patch_position_ids"][:1]
-        grounding_state = Molmo3GroundingState()
         with torch.no_grad():
-            out = model(**inputs, use_cache=True, grounding_state=grounding_state)
-            # Only a high-resolution image token can be pointed at
-            inputs_ids = inputs["input_ids"]
-            inputs_ids[:, :num_image_tokens] = config.image_patch_id
-            cache = out.cache
-            attention_mask = inputs["attention_mask"]
-            for token in (config.point_patch_id, config.point_subpatch_id, config.point_loc_id):
-                attention_mask = torch.cat([attention_mask, attention_mask.new_ones(1, 1)], -1)
-                out = model(
-                    input_ids=torch.tensor([[token]], device=torch_device),
-                    attention_mask=attention_mask,
-                    cache=cache,
-                    grounding_state=grounding_state,
-                )
-                cache = out.cache
-        self.assertEqual(
-            len(grounding_state.grounding[0].point_indices), int(grounding_state.pooled_patch_resolved[0])
-        )
+            # Zero queries tie every pointable patch with the end-of-list choice. The first patch wins the tie.
+            patch_query = model.model.grounding.head.pooled_patch_q_proj
+            patch_query.weight.zero_()
+            patch_query.bias.zero_()
+            input_ids = inputs["input_ids"]
+            input_ids[:, : tester.num_image_tokens] = config.image_low_res_id
+            input_ids[0, 3] = input_ids[1, 5] = config.image_patch_id
+            input_ids[:, -1] = input_ids.new_tensor(
+                [config.center_patch_id, config.point_patch_id, config.corresponding_patch_id]
+            )
+
+            state = Molmo3GroundingState()
+            output = model(**inputs, use_cache=True, grounding_state=state)
+            self.assertEqual(state.last_indices.tolist(), [[3, -1, -1], [5, -1, -1], [-1, -1, -1]])
+            self.assertEqual([g.no_point for g in state.grounding], [None, 0.5, 1.0])
+            self.assertEqual(state.rotate_by.tolist(), [0, 5, 0])
+            self.assertEqual(output.logits[:2, -1, config.text_config.eos_token_id].tolist(), [-1e6, -1e6])
+            self.assertEqual(output.logits[2, -1, config.point_patch_id].item(), -1e6)
+
+            # Force a subpatch even on the unresolved third row. It must not feed back an embedding.
+            output = model(
+                input_ids=input_ids.new_tensor(
+                    [[config.point_subpatch_id], [config.seg_mask_id], [config.point_subpatch_id]]
+                ),
+                cache=output.cache,
+                grounding_state=state,
+            )
+            self.assertEqual(state.last_indices[0].tolist(), [3, state.subpatch_index[0].item(), -1])
+            self.assertEqual(state.last_indices[1:].tolist(), [[-1, -1, -1], [-1, -1, -1]])
+            self.assertEqual(output.logits[[0, 2], -1, config.point_loc_id].tolist(), [1e5, 1e5])
+            self.assertEqual([g.mask_indices for g in state.grounding], [[], [5], []])
+            self.assertEqual(len(state.grounding[1].mask_scores), 1)
+
+            output = model(
+                input_ids=input_ids.new_tensor(
+                    [[config.point_loc_id], [config.point_patch_id], [config.text_config.eos_token_id]]
+                ),
+                cache=output.cache,
+                grounding_state=state,
+            )
+            self.assertEqual(state.grounding[0].point_indices, [tuple(state.last_indices[0].tolist())])
+            self.assertEqual(state.grounding[1].point_indices, [])
+            self.assertEqual(state.grounding[2].point_indices, [])
+            self.assertEqual(output.logits[0, -1, config.center_patch_id].item(), -1e6)
+            self.assertEqual(output.logits[2, -1, config.seg_mask_id].item(), -1e6)
 
     def test_prompt_points_and_masks(self):
         """The selection of each grounding token of the prompt, from `grounding_indices`, is added to the embedding of

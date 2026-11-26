@@ -334,8 +334,8 @@ class Molmo3GroundingOutput:
             One `(num_image_tokens, pooling_size, patch_location**2)` tensor of mask probabilities per generated
             segmentation mask (`-1` where nothing can be selected).
         no_point (`float`, *optional*):
-            Probability of the end-of-points choice at the first pooled patch selection that could end a list of
-            points.
+            Softmax probability of ending the list at the first point or corresponding-patch token, before the
+            selection rules are applied. `None` until the sequence has processed such a token.
     """
 
     point_indices: list
@@ -808,7 +808,7 @@ class Molmo3GroundingCache:
 class Molmo3GroundingState:
     r"""
     Per-generation pointing and segmentation state, created by [`Molmo3ForConditionalGeneration.generate`], reset at
-    prefill with the image side of the grounding head, and updated in place by [`Molmo3Grounding.select`] at every
+    prefill with the image side of the grounding head, and updated in place by [`Molmo3Grounding.update_state`] at every
     forward pass.
 
     Args:
@@ -826,11 +826,11 @@ class Molmo3GroundingState:
         pooled_patch_resolved (`torch.BoolTensor` of shape `(batch_size,)`):
             Whether the last patch token selected a pooled patch, rather than ending the list. Only a resolved
             selection is fed back into the embeddings.
-        list_started (`list[bool]`):
+        list_started (`torch.BoolTensor` of shape `(batch_size,)`):
             Whether each sequence is inside a list of points started by `<|POINT_PATCH|>`. Inside a list, the end of
-            the list is chosen by plain argmax, without the `no_point` threshold.
-        last_select_token (`list[int | None]`):
-            The last patch token of each sequence, `None` before the first one. A center point cannot be directly
+            the list is chosen by plain argmax, without the initial 0.5 threshold for ending a list.
+        last_select_token (`torch.LongTensor` of shape `(batch_size,)`):
+            The last patch token of each sequence, `-1` before the first one. A center point cannot be directly
             followed by another `<|CENTER_PATCH|>`.
         last_token (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
             The last token fed to the model. `None` before the first forward pass.
@@ -847,8 +847,8 @@ class Molmo3GroundingState:
         self.subpatch_index = torch.zeros(0, dtype=torch.long)
         self.rotate_by = torch.zeros(0, dtype=torch.long)
         self.pooled_patch_resolved = torch.zeros(0, dtype=torch.bool)
-        self.list_started: list[bool] = []
-        self.last_select_token: list[int | None] = []
+        self.list_started = torch.zeros(0, dtype=torch.bool)
+        self.last_select_token = torch.empty(0, dtype=torch.long)
         self.last_token: torch.Tensor | None = None
         self.last_indices: torch.Tensor | None = None
         self.grounding: list[Molmo3GroundingOutput] = []
@@ -860,8 +860,8 @@ class Molmo3GroundingState:
         self.subpatch_index = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.rotate_by = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.pooled_patch_resolved = torch.zeros(batch_size, dtype=torch.bool, device=device)
-        self.list_started = [False] * batch_size
-        self.last_select_token = [None] * batch_size
+        self.list_started = torch.zeros(batch_size, dtype=torch.bool, device=device)
+        self.last_select_token = torch.full((batch_size,), -1, dtype=torch.long, device=device)
         self.last_token = None
         self.last_indices = None
         self.grounding = [Molmo3GroundingOutput([], [], []) for _ in range(batch_size)]
@@ -1089,8 +1089,8 @@ class Molmo3GroundingHead(nn.Module):
 class Molmo3Grounding(nn.Module):
     """The grounding head: it selects image regions at the grounding tokens, and feeds each selection back into the
     embedding of the next token. `embedding` runs before the language model, `image_encoder` once after the prefill,
-    and `head` with `select` after every forward pass, which scores the queries of `head` against the image side
-    (`Molmo3GroundingCache`)."""
+    and `decode_grounding_step` uses the queries from `head` and the cached image features to resolve the current
+    token and constrain the next token's logits."""
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
@@ -1121,33 +1121,35 @@ class Molmo3Grounding(nn.Module):
         pooled_patch_offsets = F.pad(pooled_patch_counts.cumsum(0)[:-1], [1, 0])
         return token_pooling, self.subpatch_proj(subpatch_features), pooled_patch_offsets
 
+    def is_patch_token(self, tokens: torch.Tensor) -> torch.Tensor:
+        config = self.config
+        return (
+            (tokens == config.point_patch_id)
+            | (tokens == config.center_patch_id)
+            | (tokens == config.corresponding_patch_id)
+        )
+
     def pooled_patch_logits(
-        self,
-        query: torch.Tensor,
-        batch_idx: int,
-        grounding_state: Molmo3GroundingState,
+        self, queries: torch.Tensor, rows: torch.Tensor, state: Molmo3GroundingState
     ) -> torch.Tensor:
-        """`(num_pooled_patches + 1,)` logits for sequence `batch_idx`, the last one being the end of the list of points."""
+        """One logit per pooled patch and a final end-of-list logit for each patch-token row."""
         cos, sin = pointer_rotary_embedding(
-            grounding_state.cache.pooled_patch_positions[batch_idx, grounding_state.rotate_by[batch_idx]],
-            query.shape[-1],
+            state.cache.pooled_patch_positions[rows, state.rotate_by[rows]],
+            queries.shape[-1],
             self.config.pointer_rope_theta,
         )
-        query = apply_pointer_rotary_embedding(query, cos, sin)
-        logits = (grounding_state.cache.pooled_patch_keys[batch_idx].float() @ query.float()) / math.sqrt(
-            query.shape[-1]
-        )
-        logits = torch.where(grounding_state.cache.pointable_mask[batch_idx].any(-1), logits, SMALL_VALUE)
+        queries = apply_pointer_rotary_embedding(queries, cos, sin)
+        keys = state.cache.pooled_patch_keys[rows]
+        logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
+        logits = logits / math.sqrt(keys.shape[-1])
+        logits = torch.where(state.cache.pointable_mask[rows].any(-1), logits, SMALL_VALUE)
         return F.pad(logits, [0, 1])
 
-    def subpatch_logits(
-        self,
-        query: torch.Tensor,
-        batch_idx: int,
-        grounding_state: Molmo3GroundingState,
-    ) -> torch.Tensor:
-        keys = grounding_state.cache.subpatch_keys[batch_idx, grounding_state.pooled_patch_index[batch_idx]]
-        return (keys.float() @ query.float()) / math.sqrt(keys.shape[-1])
+    def subpatch_logits(self, queries: torch.Tensor, rows: torch.Tensor, state: Molmo3GroundingState) -> torch.Tensor:
+        """One logit per subpatch of the selected pooled patch for each subpatch-token row."""
+        keys = state.cache.subpatch_keys[rows, state.pooled_patch_index[rows]]
+        logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
+        return logits / math.sqrt(keys.shape[-1])
 
     def mask_scores(
         self,
@@ -1204,90 +1206,131 @@ class Molmo3Grounding(nn.Module):
         out[keep] = mask[local_index]
         return out
 
+    def compute_grounding_indices(
+        self,
+        tokens: torch.Tensor,
+        grounding_queries: tuple[torch.Tensor, ...],
+        state: Molmo3GroundingState,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the (patch, subpatch, location) choices and the end-of-list probability for each row.
+        The probability is the softmax score of the end-of-list choice before applying selection rules, or -1 for
+        tokens that cannot end a list. Missing indices are -1. A forced subpatch can select a slot with no resolved patch.
+        """
+        config = self.config
+        patch_queries, subpatch_queries, location_logits, _ = grounding_queries
+        indices = tokens.new_full((tokens.shape[0], 3), -1, dtype=torch.long)
+        end_of_list_probs = torch.full(tokens.shape, -1.0, device=tokens.device, dtype=torch.float32)
+
+        patch_rows = self.is_patch_token(tokens).nonzero(as_tuple=True)[0]
+        if patch_rows.numel():
+            patch_tokens = tokens[patch_rows]
+            patch_logits = self.pooled_patch_logits(patch_queries[patch_rows], patch_rows, state)
+            end_of_list_index = patch_logits.shape[-1] - 1
+            patch_end_probs = patch_logits.softmax(-1, dtype=torch.float32)[:, end_of_list_index]
+            is_center = patch_tokens == config.center_patch_id
+            end_of_list_probs[patch_rows] = torch.where(is_center, -1.0, patch_end_probs)
+
+            # A new list can end only if the end token holds at least half the probability mass.
+            continuing = (patch_tokens == config.point_patch_id) & state.list_started[patch_rows]
+            patch_logits[:, end_of_list_index].masked_fill_(~continuing & (patch_end_probs < 0.5), SMALL_VALUE)
+            # A center must choose a patch, even if every patch is masked out.
+            patch_logits[:, end_of_list_index].masked_fill_(is_center, -torch.inf)
+            patch_indices = patch_logits.argmax(-1)
+            indices[patch_rows, 0] = torch.where(patch_indices == end_of_list_index, -1, patch_indices)
+
+        subpatch_rows = (tokens == config.point_subpatch_id).nonzero(as_tuple=True)[0]
+        if subpatch_rows.numel():
+            subpatch_logits = self.subpatch_logits(subpatch_queries[subpatch_rows], subpatch_rows, state)
+            subpatch_indices = subpatch_logits.argmax(-1)
+            patch_indices = state.pooled_patch_index[subpatch_rows]
+            indices[subpatch_rows, 0] = torch.where(state.pooled_patch_resolved[subpatch_rows], patch_indices, -1)
+            indices[subpatch_rows, 1] = subpatch_indices
+
+        is_location = tokens == config.point_loc_id
+        indices[is_location, 0] = state.pooled_patch_index[is_location]
+        indices[is_location, 1] = state.subpatch_index[is_location]
+        indices[is_location, 2] = location_logits[is_location].float().argmax(-1)
+        return indices, end_of_list_probs
+
+    def update_state(
+        self,
+        state: Molmo3GroundingState,
+        tokens: torch.Tensor,
+        indices: torch.Tensor,
+        end_of_list_probs: torch.Tensor,
+        mask_scores: dict[int, torch.Tensor],
+    ) -> None:
+        """Commit this step's selections and append completed points and masks to their sequence outputs."""
+        config = self.config
+        patch, subpatch, location = indices.unbind(-1)
+        is_patch = self.is_patch_token(tokens)
+        is_point_patch = tokens == config.point_patch_id
+        rotates = is_patch & (tokens != config.center_patch_id)
+
+        state.last_select_token = torch.where(is_patch, tokens, state.last_select_token)
+        state.pooled_patch_resolved = torch.where(is_patch, patch >= 0, state.pooled_patch_resolved)
+        state.pooled_patch_index = torch.where(is_patch, patch.clamp(min=0), state.pooled_patch_index)
+        state.rotate_by = torch.where(rotates, state.pooled_patch_index, state.rotate_by)
+        state.list_started = torch.where(is_point_patch, state.pooled_patch_resolved, state.list_started)
+        state.subpatch_index = torch.where(tokens == config.point_subpatch_id, subpatch, state.subpatch_index)
+        state.last_token = tokens
+        # A forced subpatch after end-of-list is remembered above but has no embedding.
+        state.last_indices = indices.masked_fill(patch[:, None] < 0, -1)
+
+        probability_rows = (end_of_list_probs != -1).nonzero(as_tuple=True)[0]
+        for row, probability in zip(probability_rows.tolist(), end_of_list_probs[probability_rows].tolist()):
+            if state.grounding[row].no_point is None:
+                state.grounding[row].no_point = probability
+        point_rows = (location >= 0).nonzero(as_tuple=True)[0]
+        for row, point in zip(point_rows.tolist(), indices[point_rows].tolist()):
+            state.grounding[row].point_indices.append(tuple(point))
+        for row, scores in mask_scores.items():
+            state.grounding[row].mask_indices.append(int(state.pooled_patch_index[row]))
+            state.grounding[row].mask_scores.append(scores)
+
+    def compute_next_token_logits(self, logits: torch.Tensor, state: Molmo3GroundingState) -> torch.Tensor:
+        """Return the (batch_size, vocab_size) logits allowed by the most recently recorded token and selection."""
+        config = self.config
+        last_tokens = state.last_token
+        small_value = max(SMALL_VALUE, torch.finfo(logits.dtype).min)
+        large_value = min(LARGE_VALUE, torch.finfo(logits.dtype).max)
+        is_patch = self.is_patch_token(last_tokens)
+        dependent_ids = [config.seg_mask_id, config.point_subpatch_id, config.point_loc_id]
+        grounding_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id, *dependent_ids]
+
+        # A resolved patch allows only grounding tokens. An end-of-list choice rules them all out.
+        next_logits = logits.clone()
+        next_logits[is_patch & state.pooled_patch_resolved] = small_value
+        ended = is_patch & ~state.pooled_patch_resolved
+        next_logits[:, grounding_ids] = torch.where(ended[:, None], small_value, logits[:, grounding_ids])
+
+        is_subpatch = last_tokens == config.point_subpatch_id
+        is_location = last_tokens == config.point_loc_id
+        next_logits[is_subpatch, config.point_loc_id] = large_value
+        follows_center = state.last_select_token == config.center_patch_id
+        next_logits[is_location & follows_center, config.center_patch_id] = small_value
+
+        is_grounding = is_patch | is_subpatch | is_location | (last_tokens == config.seg_mask_id)
+        ordinary_rows = (~is_grounding).nonzero(as_tuple=True)[0]
+        next_logits[ordinary_rows[:, None], dependent_ids] = small_value
+        return next_logits
+
     @torch.no_grad()
-    def select(
+    def decode_grounding_step(
         self,
         tokens: torch.LongTensor,
         grounding_queries: tuple[torch.Tensor, ...],
         logits: torch.Tensor,
         state: Molmo3GroundingState,
     ) -> torch.Tensor:
-        """Resolves the grounding token each sequence was fed, records its selection in `state`, and constrains the
-        logits of its next token."""
-        config = self.config
-        grounding_ids = [
-            config.point_patch_id,
-            config.point_subpatch_id,
-            config.point_loc_id,
-            config.seg_mask_id,
-            config.center_patch_id,
-            config.corresponding_patch_id,
-        ]
-        pooled_patch_queries, subpatch_queries, location_logits, mask_queries = grounding_queries
-        # The constants of the original model, within the range of the logits' dtype
-        small_value = max(SMALL_VALUE, torch.finfo(logits.dtype).min)
-        large_value = min(LARGE_VALUE, torch.finfo(logits.dtype).max)
-        select_tokens = (config.point_patch_id, config.center_patch_id, config.corresponding_patch_id)
+        """Resolve the current tokens, record their selections, then constrain the next-token logits."""
+        indices, end_of_list_probs = self.compute_grounding_indices(tokens, grounding_queries, state)
+        mask_queries = grounding_queries[-1]
+        mask_rows = (tokens == self.config.seg_mask_id).nonzero(as_tuple=True)[0]
+        mask_scores = {row: self.mask_scores(mask_queries[row], row, state).cpu() for row in mask_rows.tolist()}
 
-        last_indices = []
-        for b, token in enumerate(tokens.tolist()):
-            next_logits, grounding = logits[b, -1], state.grounding[b]
-            selected = [-1, -1, -1]
-            if token in select_tokens:
-                state.last_select_token[b] = token
-                pooled_patch_logits = self.pooled_patch_logits(pooled_patch_queries[b], b, state)
-                end_of_points = len(pooled_patch_logits) - 1
-                if token == config.center_patch_id:
-                    # A center point can never end a list
-                    index = int(pooled_patch_logits[:-1].argmax())
-                else:
-                    no_point = float(torch.softmax(pooled_patch_logits.float(), -1)[-1])
-                    if grounding.no_point is None:
-                        grounding.no_point = no_point
-                    # Stop only when the pooled patches hold less than half of the probability mass, except that a list
-                    # already under way stops by plain argmax
-                    continuing = token == config.point_patch_id and state.list_started[b]
-                    if not continuing and no_point < 0.5:
-                        pooled_patch_logits[-1] = SMALL_VALUE
-                    index = int(pooled_patch_logits.argmax())
-                if token == config.point_patch_id:
-                    state.list_started[b] = index != end_of_points
-                if index == end_of_points:
-                    state.pooled_patch_index[b] = 0
-                    state.rotate_by[b] = 0
-                    state.pooled_patch_resolved[b] = False
-                    next_logits[grounding_ids] = small_value
-                else:
-                    state.pooled_patch_index[b] = index
-                    state.pooled_patch_resolved[b] = True
-                    selected = [index, -1, -1]
-                    if token != config.center_patch_id:
-                        # The next pooled patch query rotates to this one
-                        state.rotate_by[b] = index
-                    allowed = next_logits[grounding_ids].clone()
-                    next_logits.fill_(small_value)
-                    next_logits[grounding_ids] = allowed
-            elif token == config.seg_mask_id:
-                grounding.mask_scores.append(self.mask_scores(mask_queries[b], b, state).cpu())
-                grounding.mask_indices.append(int(state.pooled_patch_index[b]))
-            elif token == config.point_subpatch_id:
-                state.subpatch_index[b] = int(self.subpatch_logits(subpatch_queries[b], b, state).argmax())
-                if state.pooled_patch_resolved[b]:
-                    selected = [int(state.pooled_patch_index[b]), int(state.subpatch_index[b]), -1]
-                next_logits[config.point_loc_id] = large_value
-            elif token == config.point_loc_id:
-                location = int(location_logits[b].float().argmax())
-                point = (int(state.pooled_patch_index[b]), int(state.subpatch_index[b]), location)
-                grounding.point_indices.append(point)
-                selected = list(point)
-                if state.last_select_token[b] == config.center_patch_id:
-                    next_logits[config.center_patch_id] = small_value
-            else:
-                # These can only follow a pooled patch selection
-                next_logits[[config.seg_mask_id, config.point_subpatch_id, config.point_loc_id]] = small_value
-            last_indices.append(selected)
-        state.last_token = tokens
-        state.last_indices = torch.tensor(last_indices, dtype=torch.long, device=tokens.device)
+        self.update_state(state, tokens, indices, end_of_list_probs, mask_scores)
+        logits[:, -1] = self.compute_next_token_logits(logits[:, -1], state)
         return logits
 
 
@@ -1706,7 +1749,9 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         logits = self.lm_head(hidden_states)
 
         if grounding_state is not None and grounding_state.cache is not None and input_ids is not None:
-            logits = self.model.grounding.select(input_ids[:, -1], outputs.grounding_queries, logits, grounding_state)
+            logits = self.model.grounding.decode_grounding_step(
+                input_ids[:, -1], outputs.grounding_queries, logits, grounding_state
+            )
 
         loss = None
         if labels is not None:
