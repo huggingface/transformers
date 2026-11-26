@@ -1463,8 +1463,10 @@ class Molmo3Model(Molmo3PreTrainedModel):
         self.vision_tower = Molmo3VisionModel(config.vision_config)
         self.patch_position_embedding = Molmo3PatchPositionEmbedding(config)
         self.multi_modal_projector = Molmo3Adapter(config.adapter_config)
-        vision_feature_size = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
-        self.subpatch_proj = nn.Linear(vision_feature_size, config.subpatch_hidden_size)
+        self.grounding_subpatch_proj = nn.Linear(
+            config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
+            config.subpatch_hidden_size,
+        )
         self.grounding_embedding = Molmo3GroundingEmbedding(config)
         self.language_model = Molmo3TextModel(config.text_config)
         self.grounding_norm = Molmo3RMSNorm(config.text_config.hidden_size, eps=config.text_config.rms_norm_eps)
@@ -1583,7 +1585,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
             The image-side tensors of the grounding head, as returned by the prefill forward pass. Only read at the
             decoding steps.
         """
-        # Both may be given: the embeddings are used as they are, and `input_ids` locate the image and grounding
+        # Both may be given: inputs_embeds are used as they are, and input_ids locate the image and grounding
         # tokens, which the grounding head needs
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You must specify input_ids, inputs_embeds, or both")
@@ -1649,7 +1651,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
             )
 
             if has_input_grounding or grounding_state is not None:
-                subpatch_features = self.subpatch_proj(gathered_patch_features)
+                subpatch_features = self.grounding_subpatch_proj(gathered_patch_features)
             if has_input_grounding:
                 previous_ids, selected_grounding_token_indices = (
                     self.grounding_embedding.get_selected_grounding_token_indices(

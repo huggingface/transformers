@@ -1087,7 +1087,9 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"(?<![a-z_])subpatch_pos_embed\.", target_patterns="patch_position_embedding."
             ),
             # Grounding: the embedding of the selections, on `Molmo3Model`
-            WeightRenaming(source_patterns=r"(?<![a-z_])subpatch_hidden\.", target_patterns="subpatch_proj."),
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])subpatch_hidden\.", target_patterns="grounding_subpatch_proj."
+            ),
             WeightRenaming(
                 source_patterns=r"(?<![a-z_])build_(subpatch|location)_embeddings\.",
                 target_patterns=r"grounding_embedding.\1_embedding.",
