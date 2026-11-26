@@ -1059,8 +1059,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
 
 class Molmo3GroundingHead(nn.Module):
     """Projects the hidden state of a grounding token to the queries that select a pooled patch, a
-    subpatch (a ViT patch in it) and a location in that subpatch, or a segmentation mask, and scores these against the
-    image side of the grounding head (`Molmo3GroundingCache`)."""
+    subpatch (a ViT patch in it) and a location in that subpatch, or a segmentation mask."""
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
@@ -1081,90 +1080,12 @@ class Molmo3GroundingHead(nn.Module):
             self.mask_q_proj(hidden_states),
         )
 
-    def pooled_patch_logits(
-        self,
-        query: torch.Tensor,
-        b: int,
-        state: Molmo3GroundingState,
-    ) -> torch.Tensor:
-        """`(num_pooled_patches + 1,)` logits for sequence `b`, the last one being the end of the list of points."""
-        cos, sin = pointer_rotary_embedding(
-            state.cache.pooled_patch_positions[b, state.rotate_by[b]],
-            query.shape[-1],
-            self.config.pointer_rope_theta,
-        )
-        query = apply_pointer_rotary_embedding(query, cos, sin)
-        logits = (state.cache.pooled_patch_keys[b].float() @ query.float()) / math.sqrt(query.shape[-1])
-        logits = torch.where(state.cache.pointable_mask[b].any(-1), logits, SMALL_VALUE)
-        return F.pad(logits, [0, 1])
-
-    def subpatch_logits(
-        self,
-        query: torch.Tensor,
-        b: int,
-        state: Molmo3GroundingState,
-    ) -> torch.Tensor:
-        keys = state.cache.subpatch_keys[b, state.pooled_patch_index[b]]
-        return (keys.float() @ query.float()) / math.sqrt(keys.shape[-1])
-
-    def mask_scores(
-        self,
-        query: torch.Tensor,
-        b: int,
-        state: Molmo3GroundingState,
-    ) -> torch.Tensor:
-        """`(num_pooled_patches, pooling_size, num_locations)` mask probabilities for sequence `b`, -1 where nothing can be
-        selected."""
-        config = self.config
-        pooled_patch_query, subpatch_query, location_query = query.float().split(config.point_query_dims, dim=-1)
-        cos, sin = pointer_rotary_embedding(
-            state.cache.pooled_patch_positions[b, state.pooled_patch_index[b]],
-            pooled_patch_query.shape[-1],
-            config.pointer_rope_theta,
-        )
-        pooled_patch_query = apply_pointer_rotary_embedding(pooled_patch_query, cos, sin)
-        scores = (
-            (state.cache.pooled_patch_keys[b].float() @ pooled_patch_query)[:, None, None]
-            / math.sqrt(pooled_patch_query.shape[-1])
-            + (state.cache.subpatch_keys[b].float() @ subpatch_query)[..., None] / math.sqrt(subpatch_query.shape[-1])
-            + (state.cache.location_keys[b].float() @ location_query) / math.sqrt(location_query.shape[-1])
-        )
-        scores = self.diffuse(scores, b, state.cache)
-        return torch.where(state.cache.pointable_mask[b][..., None], torch.sigmoid(scores), -1.0)
-
-    def diffuse(self, scores: torch.Tensor, b: int, cache: Molmo3GroundingCache) -> torch.Tensor:
-        """Scatters the scores onto the ViT raster of each crop of sequence `b`, diffuses them, and reads them back."""
-        num_pooled_patches, pooling_size, num_locations = scores.shape
-        num_crops, _, raster_size, _ = cache.diffusion_weights.shape
-        upscale = math.isqrt(num_locations)
-        grid = raster_size // upscale
-        num_patches = grid * grid
-        pooling = cache.token_pooling[b]
-        keep = pooling >= 0
-        crops = torch.unique(pooling[keep] // num_patches)
-        crop_index = torch.full((num_crops,), -1, dtype=torch.long, device=crops.device)
-        crop_index[crops] = torch.arange(len(crops), device=crops.device)
-        local_index = crop_index[pooling[keep] // num_patches] * num_patches + pooling[keep] % num_patches
-
-        raster = scores.new_zeros(len(crops) * num_patches, num_locations)
-        raster[local_index] = scores[keep]
-        mask = raster.reshape(len(crops), grid, grid, upscale, upscale).permute(0, 1, 3, 2, 4)
-        mask = diffuse_mask(
-            mask.reshape(len(crops), 1, grid * upscale, grid * upscale),
-            cache.diffusion_weights[crops].to(mask.dtype),
-            self.config.mask_diffusion_steps,
-        )
-        mask = mask.reshape(len(crops), grid, upscale, grid, upscale).permute(0, 1, 3, 2, 4)
-        mask = mask.reshape(-1, num_locations)
-        out = scores.clone()
-        out[keep] = mask[local_index]
-        return out
-
 
 class Molmo3Grounding(nn.Module):
     """The grounding head: it selects image regions at the grounding tokens, and feeds each selection back into the
     embedding of the next token. `embedding` runs before the language model, `image_encoder` once after the prefill,
-    and `head` with `select` after every forward pass."""
+    and `head` with `select` after every forward pass, which scores the queries of `head` against the image side
+    (`Molmo3GroundingCache`)."""
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
@@ -1195,6 +1116,89 @@ class Molmo3Grounding(nn.Module):
         pooled_patch_offsets = F.pad(pooled_patch_counts.cumsum(0)[:-1], [1, 0])
         return token_pooling, self.subpatch_proj(subpatch_features), pooled_patch_offsets
 
+    def pooled_patch_logits(
+        self,
+        query: torch.Tensor,
+        batch_idx: int,
+        grounding_state: Molmo3GroundingState,
+    ) -> torch.Tensor:
+        """`(num_pooled_patches + 1,)` logits for sequence `batch_idx`, the last one being the end of the list of points."""
+        cos, sin = pointer_rotary_embedding(
+            grounding_state.cache.pooled_patch_positions[batch_idx, grounding_state.rotate_by[batch_idx]],
+            query.shape[-1],
+            self.config.pointer_rope_theta,
+        )
+        query = apply_pointer_rotary_embedding(query, cos, sin)
+        logits = (grounding_state.cache.pooled_patch_keys[batch_idx].float() @ query.float()) / math.sqrt(
+            query.shape[-1]
+        )
+        logits = torch.where(grounding_state.cache.pointable_mask[batch_idx].any(-1), logits, SMALL_VALUE)
+        return F.pad(logits, [0, 1])
+
+    def subpatch_logits(
+        self,
+        query: torch.Tensor,
+        batch_idx: int,
+        grounding_state: Molmo3GroundingState,
+    ) -> torch.Tensor:
+        keys = grounding_state.cache.subpatch_keys[batch_idx, grounding_state.pooled_patch_index[batch_idx]]
+        return (keys.float() @ query.float()) / math.sqrt(keys.shape[-1])
+
+    def mask_scores(
+        self,
+        query: torch.Tensor,
+        batch_idx: int,
+        grounding_state: Molmo3GroundingState,
+    ) -> torch.Tensor:
+        """`(num_pooled_patches, pooling_size, num_locations)` mask probabilities for sequence `batch_idx`, -1 where nothing can be
+        selected."""
+        config = self.config
+        pooled_patch_query, subpatch_query, location_query = query.float().split(config.point_query_dims, dim=-1)
+        cos, sin = pointer_rotary_embedding(
+            grounding_state.cache.pooled_patch_positions[batch_idx, grounding_state.pooled_patch_index[batch_idx]],
+            pooled_patch_query.shape[-1],
+            config.pointer_rope_theta,
+        )
+        pooled_patch_query = apply_pointer_rotary_embedding(pooled_patch_query, cos, sin)
+        scores = (
+            (grounding_state.cache.pooled_patch_keys[batch_idx].float() @ pooled_patch_query)[:, None, None]
+            / math.sqrt(pooled_patch_query.shape[-1])
+            + (grounding_state.cache.subpatch_keys[batch_idx].float() @ subpatch_query)[..., None]
+            / math.sqrt(subpatch_query.shape[-1])
+            + (grounding_state.cache.location_keys[batch_idx].float() @ location_query)
+            / math.sqrt(location_query.shape[-1])
+        )
+        scores = self.diffuse(scores, batch_idx, grounding_state.cache)
+        return torch.where(grounding_state.cache.pointable_mask[batch_idx][..., None], torch.sigmoid(scores), -1.0)
+
+    def diffuse(self, scores: torch.Tensor, batch_idx: int, grounding_cache: Molmo3GroundingCache) -> torch.Tensor:
+        """Scatters the scores onto the ViT raster of each crop of sequence `batch_idx`, diffuses them, and reads them back."""
+        num_pooled_patches, pooling_size, num_locations = scores.shape
+        num_crops, _, raster_size, _ = grounding_cache.diffusion_weights.shape
+        upscale = math.isqrt(num_locations)
+        grid = raster_size // upscale
+        num_patches = grid * grid
+        pooling = grounding_cache.token_pooling[batch_idx]
+        keep = pooling >= 0
+        crops = torch.unique(pooling[keep] // num_patches)
+        crop_index = torch.full((num_crops,), -1, dtype=torch.long, device=crops.device)
+        crop_index[crops] = torch.arange(len(crops), device=crops.device)
+        local_index = crop_index[pooling[keep] // num_patches] * num_patches + pooling[keep] % num_patches
+
+        raster = scores.new_zeros(len(crops) * num_patches, num_locations)
+        raster[local_index] = scores[keep]
+        mask = raster.reshape(len(crops), grid, grid, upscale, upscale).permute(0, 1, 3, 2, 4)
+        mask = diffuse_mask(
+            mask.reshape(len(crops), 1, grid * upscale, grid * upscale),
+            grounding_cache.diffusion_weights[crops].to(mask.dtype),
+            self.config.mask_diffusion_steps,
+        )
+        mask = mask.reshape(len(crops), grid, upscale, grid, upscale).permute(0, 1, 3, 2, 4)
+        mask = mask.reshape(-1, num_locations)
+        out = scores.clone()
+        out[keep] = mask[local_index]
+        return out
+
     @torch.no_grad()
     def select(
         self,
@@ -1205,7 +1209,7 @@ class Molmo3Grounding(nn.Module):
     ) -> torch.Tensor:
         """Resolves the grounding token each sequence was fed, records its selection in `state`, and constrains the
         logits of its next token."""
-        config, head = self.config, self.head
+        config = self.config
         grounding_ids = [
             config.point_patch_id,
             config.point_subpatch_id,
@@ -1226,7 +1230,7 @@ class Molmo3Grounding(nn.Module):
             selected = [-1, -1, -1]
             if token in select_tokens:
                 state.last_select_token[b] = token
-                pooled_patch_logits = head.pooled_patch_logits(pooled_patch_queries[b], b, state)
+                pooled_patch_logits = self.pooled_patch_logits(pooled_patch_queries[b], b, state)
                 end_of_points = len(pooled_patch_logits) - 1
                 if token == config.center_patch_id:
                     # A center point can never end a list
@@ -1259,10 +1263,10 @@ class Molmo3Grounding(nn.Module):
                     next_logits.fill_(small_value)
                     next_logits[grounding_ids] = allowed
             elif token == config.seg_mask_id:
-                grounding.mask_scores.append(head.mask_scores(mask_queries[b], b, state).cpu())
+                grounding.mask_scores.append(self.mask_scores(mask_queries[b], b, state).cpu())
                 grounding.mask_indices.append(int(state.pooled_patch_index[b]))
             elif token == config.point_subpatch_id:
-                state.subpatch_index[b] = int(head.subpatch_logits(subpatch_queries[b], b, state).argmax())
+                state.subpatch_index[b] = int(self.subpatch_logits(subpatch_queries[b], b, state).argmax())
                 if state.pooled_patch_resolved[b]:
                     selected = [int(state.pooled_patch_index[b]), int(state.subpatch_index[b]), -1]
                 next_logits[config.point_loc_id] = large_value
