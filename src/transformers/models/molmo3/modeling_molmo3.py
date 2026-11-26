@@ -923,12 +923,12 @@ class Molmo3SubpatchConv(nn.Module):
         self.conv = nn.Conv2d(output_size, output_size, kernel_size, padding=kernel_size // 2)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        """`(num_crops, grid * grid, input_size)` -> `(num_crops, grid * grid, output_size)`."""
-        num_crops, num_patches, hidden_size = features.shape
+        """`(num_patch_grids, grid * grid, input_size)` -> `(num_patch_grids, grid * grid, output_size)`."""
+        num_patch_grids, num_patches, hidden_size = features.shape
         grid = math.isqrt(num_patches)
-        x = features.reshape(num_crops, grid, grid, hidden_size).permute(0, 3, 1, 2)
+        x = features.reshape(num_patch_grids, grid, grid, hidden_size).permute(0, 3, 1, 2)
         x = self.conv(F.gelu(self.proj(x)))
-        return x.permute(0, 2, 3, 1).reshape(num_crops, num_patches, -1)
+        return x.permute(0, 2, 3, 1).reshape(num_patch_grids, num_patches, -1)
 
 
 # The 8 neighbours each mask location diffuses with
@@ -945,10 +945,10 @@ class Molmo3MaskAffinity(nn.Module):
         self.conv = nn.Conv2d(input_size, len(MASK_EDGES) * num_locations, 3, padding=1)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        """`(num_crops, grid * grid, input_size)` -> `(num_crops, 8, grid * upscale, grid * upscale)`."""
-        num_crops, num_patches, hidden_size = features.shape
+        """`(num_patch_grids, grid * grid, input_size)` -> `(num_patch_grids, 8, grid * upscale, grid * upscale)`."""
+        num_patch_grids, num_patches, hidden_size = features.shape
         grid = math.isqrt(num_patches)
-        x = features.reshape(num_crops, grid, grid, hidden_size).permute(0, 3, 1, 2)
+        x = features.reshape(num_patch_grids, grid, grid, hidden_size).permute(0, 3, 1, 2)
         return F.pixel_shuffle(self.conv(x), self.upscale)
 
 
@@ -980,8 +980,8 @@ class Molmo3GroundingCache:
             Rotary position of each pooled patch.
         token_pooling (`torch.Tensor` of shape `(batch_size, num_pooled_patches, pooling_size)`):
             Index into the flattened ViT patches of each subpatch, `-1` for padding.
-        diffusion_weights (`torch.Tensor` of shape `(num_crops, 8, grid * patch_location, grid * patch_location)`):
-            Edge weights of the mask diffusion over the locations of each crop.
+        diffusion_weights (`torch.Tensor` of shape `(num_patch_grids, 8, grid * patch_location, grid * patch_location)`):
+            Edge weights between neighboring mask locations, one grid per vision encoder input.
     """
 
     pooled_patch_keys: torch.Tensor
@@ -1207,7 +1207,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
         # Only the high-resolution tokens can be pointed at
         pointable_mask = (token_pooling >= 0) & is_high_res_pooled_patch[..., None]
 
-        # The convolutions run on the ViT raster of each crop, before the gather by pooled patch reorders it
+        # Convolve each 2D grid of ViT patches, then gather the subpatch features for each pooled patch.
         valid = (token_pooling >= 0)[..., None]
         conv_features = self.subpatch_conv(patch_features)
         conv_features = conv_features.reshape(-1, conv_features.shape[-1])[token_pooling.clamp(min=0)]
@@ -1286,21 +1286,6 @@ class Molmo3GroundingHead(nn.Module):
             self.location_classifier(hidden_states),
             self.mask_q_proj(hidden_states),
         )
-
-
-# TODO: looks like it should be a method or module
-def diffuse_mask(mask: torch.Tensor, weights: torch.Tensor, steps: int) -> torch.Tensor:
-    """`mask <- mask + sum_j w_j (mask_j - mask)` over the 8 neighbours, `steps` times."""
-    height, width = mask.shape[-2:]
-    bounded = torch.tanh(weights) / len(MASK_EDGES)
-    for _ in range(steps):
-        padded = F.pad(mask, (1, 1, 1, 1), mode="replicate")
-        delta = torch.zeros_like(mask)
-        for i, (dy, dx) in enumerate(MASK_EDGES):
-            neighbour = padded[..., 1 + dy : 1 + dy + height, 1 + dx : 1 + dx + width]
-            delta = delta + bounded[:, i : i + 1] * (neighbour - mask)
-        mask = mask + delta
-    return mask
 
 
 # Logit of the choices the grounding head rules out, and of the one it forces
@@ -1389,44 +1374,63 @@ class Molmo3Grounding(nn.Module):
             config.pointer_rope_theta,
         )
         pooled_patch_query = apply_pointer_rotary_embedding(pooled_patch_query, cos, sin)
-        scores = (
-            (grounding_state.cache.pooled_patch_keys[batch_idx].float() @ pooled_patch_query)[:, None, None]
-            / math.sqrt(pooled_patch_query.shape[-1])
-            + (grounding_state.cache.subpatch_keys[batch_idx].float() @ subpatch_query)[..., None]
-            / math.sqrt(subpatch_query.shape[-1])
-            + (grounding_state.cache.location_keys[batch_idx].float() @ location_query)
-            / math.sqrt(location_query.shape[-1])
-        )
-        scores = self.diffuse(scores, batch_idx, grounding_state.cache)
-        return torch.where(grounding_state.cache.pointable_mask[batch_idx][..., None], torch.sigmoid(scores), -1.0)
+        pooled_patch_keys = grounding_state.cache.pooled_patch_keys[batch_idx]
+        subpatch_keys = grounding_state.cache.subpatch_keys[batch_idx]
+        location_keys = grounding_state.cache.location_keys[batch_idx]
+        pooled_patch_logits = (pooled_patch_keys.float() @ pooled_patch_query) / math.sqrt(pooled_patch_keys.size(-1))
+        subpatch_logits = (subpatch_keys.float() @ subpatch_query) / math.sqrt(subpatch_keys.size(-1))
+        location_logits = (location_keys.float() @ location_query) / math.sqrt(location_keys.size(-1))
+        mask_logits = pooled_patch_logits[:, None, None] + subpatch_logits[..., None] + location_logits
+        mask_logits = self.diffuse_pooled_mask_logits(mask_logits, batch_idx, grounding_state.cache)
+        return torch.where(grounding_state.cache.pointable_mask[batch_idx][..., None], mask_logits.sigmoid(), -1.0)
 
-    def diffuse(self, scores: torch.Tensor, batch_idx: int, grounding_cache: Molmo3GroundingCache) -> torch.Tensor:
-        """Scatters the scores onto the ViT raster of each crop of sequence `batch_idx`, diffuses them, and reads them back."""
-        num_pooled_patches, pooling_size, num_locations = scores.shape
-        num_crops, _, raster_size, _ = grounding_cache.diffusion_weights.shape
-        upscale = math.isqrt(num_locations)
-        grid = raster_size // upscale
-        num_patches = grid * grid
-        pooling = grounding_cache.token_pooling[batch_idx]
-        keep = pooling >= 0
-        crops = torch.unique(pooling[keep] // num_patches)
-        crop_index = torch.full((num_crops,), -1, dtype=torch.long, device=crops.device)
-        crop_index[crops] = torch.arange(len(crops), device=crops.device)
-        local_index = crop_index[pooling[keep] // num_patches] * num_patches + pooling[keep] % num_patches
+    def diffuse_pooled_mask_logits(
+        self, mask_logits: torch.Tensor, batch_idx: int, grounding_cache: Molmo3GroundingCache
+    ) -> torch.Tensor:
+        """Diffuse one sequence's mask logits on each grid of mask locations, then return them in pooling order."""
+        num_locations = mask_logits.shape[-1]
+        locations_per_side = math.isqrt(num_locations)
+        patches_per_side = grounding_cache.diffusion_weights.shape[-1] // locations_per_side
+        patches_per_grid = patches_per_side**2
 
-        raster = scores.new_zeros(len(crops) * num_patches, num_locations)
-        raster[local_index] = scores[keep]
-        mask = raster.reshape(len(crops), grid, grid, upscale, upscale).permute(0, 1, 3, 2, 4)
-        mask = diffuse_mask(
-            mask.reshape(len(crops), 1, grid * upscale, grid * upscale),
-            grounding_cache.diffusion_weights[crops].to(mask.dtype),
-            self.config.mask_diffusion_steps,
+        token_pooling = grounding_cache.token_pooling[batch_idx]
+        valid_subpatches = token_pooling >= 0
+        patch_indices = token_pooling[valid_subpatches]
+        grid_indices, local_grid_indices = torch.unique(patch_indices // patches_per_grid, return_inverse=True)
+        local_patch_indices = local_grid_indices * patches_per_grid + patch_indices % patches_per_grid
+        num_patch_grids = grid_indices.numel()
+
+        # Pixel shuffle arranges the locations within each ViT patch into a 2D grid of mask locations.
+        patch_logits = mask_logits.new_zeros(num_patch_grids * patches_per_grid, num_locations)
+        patch_logits[local_patch_indices] = mask_logits[valid_subpatches]
+        patch_logits = patch_logits.reshape(num_patch_grids, patches_per_side, patches_per_side, num_locations)
+        mask_grid_logits = F.pixel_shuffle(patch_logits.permute(0, 3, 1, 2), locations_per_side)
+        mask_grid_logits = self.diffuse_mask_logits_on_grid(
+            mask_grid_logits, grounding_cache.diffusion_weights[grid_indices]
         )
-        mask = mask.reshape(len(crops), grid, upscale, grid, upscale).permute(0, 1, 3, 2, 4)
-        mask = mask.reshape(-1, num_locations)
-        out = scores.clone()
-        out[keep] = mask[local_index]
-        return out
+
+        patch_logits = F.pixel_unshuffle(mask_grid_logits, locations_per_side)
+        patch_logits = patch_logits.permute(0, 2, 3, 1).reshape(-1, num_locations)
+        diffused_logits = mask_logits.clone()
+        diffused_logits[valid_subpatches] = patch_logits[local_patch_indices]
+        return diffused_logits
+
+    def diffuse_mask_logits_on_grid(
+        self, mask_grid_logits: torch.Tensor, diffusion_weights: torch.Tensor
+    ) -> torch.Tensor:
+        """Update the logit at each mask location using the weighted differences from its eight neighbors on the same grid."""
+        height, width = mask_grid_logits.shape[-2:]
+        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / len(MASK_EDGES)
+        for _ in range(self.config.mask_diffusion_steps):
+            padded_logits = F.pad(mask_grid_logits, (1, 1, 1, 1), mode="replicate")
+            logit_update = torch.zeros_like(mask_grid_logits)
+            for edge_index, (row_offset, col_offset) in enumerate(MASK_EDGES):
+                row_start, col_start = 1 + row_offset, 1 + col_offset
+                neighbor_logits = padded_logits[..., row_start : row_start + height, col_start : col_start + width]
+                edge_weight = neighbor_weights[:, edge_index : edge_index + 1]
+                logit_update = logit_update + edge_weight * (neighbor_logits - mask_grid_logits)
+            mask_grid_logits = mask_grid_logits + logit_update
+        return mask_grid_logits
 
     def compute_grounding_indices(
         self,
