@@ -989,10 +989,8 @@ class Molmo3GroundingImageEncoder(nn.Module):
         is_image = is_high_res | (input_ids == config.image_low_res_id)
         is_pooled_patch = (token_pooling >= 0).any(-1)
 
-        pooled_patch_positions = self.get_pooled_patch_positions(input_ids)
-        pooled_patch_positions = F.pad(
-            pooled_patch_positions, [0, max(0, num_pooled_patches - pooled_patch_positions.shape[1])]
-        )[:, :num_pooled_patches]
+        pooled_patch_positions = torch.zeros_like(is_pooled_patch, dtype=torch.long)
+        pooled_patch_positions[is_pooled_patch] = self.get_image_token_positions(input_ids)[is_image]
         pooled_patch_hidden_states = hidden_states.new_zeros(batch_size, num_pooled_patches, hidden_states.shape[-1])
         pooled_patch_hidden_states[is_pooled_patch] = hidden_states[is_image]
 
@@ -1034,27 +1032,34 @@ class Molmo3GroundingImageEncoder(nn.Module):
             diffusion_weights=diffusion_weights,
         )
 
-    def get_pooled_patch_positions(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Rotary position of each pooled patch of each sequence: a running count of the high-resolution tokens, continued
-        across images; the low-resolution tokens share the position of the first high-resolution token."""
+    def get_image_token_positions(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Rotary position of each token of `input_ids` (only meaningful for image tokens): a running count of the
+        high-resolution tokens, continued across images. The low-resolution tokens share the position of the first
+        high-resolution token of their image, and an image without high-resolution tokens takes a single position."""
         config = self.config
-        is_high_res = input_ids == config.image_patch_id
-        is_image = is_high_res | (input_ids == config.image_low_res_id)
-        starts = (input_ids == config.low_res_image_start_token_id) | (input_ids == config.frame_start_token_id)
-        positions = torch.zeros(
-            input_ids.shape[0], int(is_image.sum(-1).max()), dtype=torch.long, device=input_ids.device
+        batch_size = input_ids.shape[0]
+        is_high_res = (input_ids == config.image_patch_id).long()
+        is_image = is_high_res.bool() | (input_ids == config.image_low_res_id)
+        is_image_start = (input_ids == config.low_res_image_start_token_id) | (
+            input_ids == config.frame_start_token_id
         )
-        for seq_idx in range(input_ids.shape[0]):
-            owner = (torch.cumsum(starts[seq_idx].long(), 0) - 1)[is_image[seq_idx]]
-            high_res = is_high_res[seq_idx][is_image[seq_idx]].long()
-            sequence_positions, offset = torch.zeros_like(owner), 0
-            for i in torch.unique(owner).tolist():
-                is_owned = owner == i
-                local = (torch.cumsum(high_res[is_owned], 0) - 1).clamp(min=0)
-                sequence_positions[is_owned] = local + offset
-                offset += int(local.max()) + 1
-            positions[seq_idx, : len(sequence_positions)] = sequence_positions
-        return positions
+
+        image_indices = is_image_start.long().cumsum(-1)
+        num_images = int(image_indices.max()) + 1
+        high_res_per_image = image_indices.new_zeros(batch_size, num_images).scatter_add_(
+            1, image_indices, is_high_res
+        )
+        tokens_per_image = image_indices.new_zeros(batch_size, num_images).scatter_add_(
+            1, image_indices, is_image.long()
+        )
+
+        # Each image spans as many positions as it has high-resolution tokens (at least one)
+        image_lengths = torch.where(tokens_per_image > 0, high_res_per_image.clamp(min=1), 0)
+        image_offsets = image_lengths.cumsum(-1) - image_lengths
+        high_res_before_image = high_res_per_image.cumsum(-1) - high_res_per_image
+        positions_in_image = is_high_res.cumsum(-1) - high_res_before_image.gather(1, image_indices) - 1
+        image_token_positions = image_offsets.gather(1, image_indices) + positions_in_image.clamp(min=0)
+        return image_token_positions
 
 
 class Molmo3GroundingHead(nn.Module):
