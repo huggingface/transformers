@@ -1018,6 +1018,7 @@ class Molmo3GroundingEmbedding(nn.Module):
             pooled_patch_offsets (`torch.Tensor` of shape `(batch_size,)`):
                 Index in `image_features` of the first pooled patch of each sequence.
         """
+        # TODO: should we only return the embeddings to add and calculate input_embeds + grounding_embeds outside this module?
         config = self.config
         select_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
         pooled_patch_index, subpatch_index, location = selected_grounding_token_indices.unbind(-1)
@@ -1063,28 +1064,6 @@ class Molmo3GroundingImageEncoder(nn.Module):
         )
         self.mask_affinity = Molmo3MaskAffinity(vision_feature_size, num_locations)
 
-    def get_pooled_patch_positions(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Rotary position of each pooled patch of each sequence: a running count of the high-resolution tokens, continued
-        across images; the low-resolution tokens share the position of the first high-resolution token."""
-        config = self.config
-        is_high_res = input_ids == config.image_patch_id
-        is_image = is_high_res | (input_ids == config.image_low_res_id)
-        starts = (input_ids == config.low_res_image_start_token_id) | (input_ids == config.frame_start_token_id)
-        positions = torch.zeros(
-            input_ids.shape[0], int(is_image.sum(-1).max()), dtype=torch.long, device=input_ids.device
-        )
-        for b in range(input_ids.shape[0]):
-            owner = (torch.cumsum(starts[b].long(), 0) - 1)[is_image[b]]
-            high_res = is_high_res[b][is_image[b]].long()
-            sequence_positions, offset = torch.zeros_like(owner), 0
-            for i in torch.unique(owner).tolist():
-                is_owned = owner == i
-                local = (torch.cumsum(high_res[is_owned], 0) - 1).clamp(min=0)
-                sequence_positions[is_owned] = local + offset
-                offset += int(local.max()) + 1
-            positions[b, : len(sequence_positions)] = sequence_positions
-        return positions
-
     # TODO: This needs refactor
     def forward(
         self,
@@ -1095,7 +1074,6 @@ class Molmo3GroundingImageEncoder(nn.Module):
         token_pooling: torch.Tensor,
         subpatch_features: torch.Tensor,
     ) -> Molmo3GroundingCache:
-        """`hidden_states` are the hidden states of the prompt, normalized by `Molmo3Model.grounding_norm`."""
         config = self.config
         batch_size, num_pooled_patches, pooling_size = token_pooling.shape
         pooled_patch_dim, subpatch_dim, location_dim = config.point_query_dims
@@ -1116,6 +1094,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
         pooled_patch_keys = apply_pointer_rotary_embedding(pooled_patch_keys, cos, sin) * is_pooled_patch[
             ..., None
         ].to(pooled_patch_keys.dtype)
+        
         is_high_res_pooled_patch = torch.zeros_like(is_pooled_patch)
         is_high_res_pooled_patch[is_pooled_patch] = is_high_res[is_image]
         # Only the high-resolution tokens can be pointed at
@@ -1148,6 +1127,28 @@ class Molmo3GroundingImageEncoder(nn.Module):
             token_pooling=token_pooling,
             diffusion_weights=diffusion_weights,
         )
+
+    def get_pooled_patch_positions(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Rotary position of each pooled patch of each sequence: a running count of the high-resolution tokens, continued
+        across images; the low-resolution tokens share the position of the first high-resolution token."""
+        config = self.config
+        is_high_res = input_ids == config.image_patch_id
+        is_image = is_high_res | (input_ids == config.image_low_res_id)
+        starts = (input_ids == config.low_res_image_start_token_id) | (input_ids == config.frame_start_token_id)
+        positions = torch.zeros(
+            input_ids.shape[0], int(is_image.sum(-1).max()), dtype=torch.long, device=input_ids.device
+        )
+        for seq_idx in range(input_ids.shape[0]):
+            owner = (torch.cumsum(starts[seq_idx].long(), 0) - 1)[is_image[seq_idx]]
+            high_res = is_high_res[seq_idx][is_image[seq_idx]].long()
+            sequence_positions, offset = torch.zeros_like(owner), 0
+            for i in torch.unique(owner).tolist():
+                is_owned = owner == i
+                local = (torch.cumsum(high_res[is_owned], 0) - 1).clamp(min=0)
+                sequence_positions[is_owned] = local + offset
+                offset += int(local.max()) + 1
+            positions[seq_idx, : len(sequence_positions)] = sequence_positions
+        return positions
 
 
 class Molmo3GroundingHead(nn.Module):

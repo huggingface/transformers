@@ -1096,8 +1096,7 @@ class Molmo3GroundingEmbedding(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The `previous_ids` and `selected_grounding_token_indices` inputs of `forward` for the grounding tokens in the
         input sequence (the prompt at prefill, or the full sequence in a forward pass without cache). See `forward` for
-        the grounding token format and how the selections are fed back. Each point takes the next entry of
-        `input_point_indices` and each mask the next entry of `input_mask_indices`, in order.
+        the grounding token format and how the selections are fed back.
 
         Args:
             input_ids (`torch.Tensor` of shape `(batch_size, sequence_length)`):
