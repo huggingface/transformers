@@ -252,12 +252,12 @@ class Molmo3Config(Molmo2Config):
 )
 class Molmo3CausalLMOutputWithPast(Molmo2CausalLMOutputWithPast):
     r"""
-    grounding_image_cache (`Molmo3GroundingImageCache`, *optional*):
+    grounding_cache (`Molmo3GroundingImageCache`, *optional*):
         The image-side tensors of the grounding head, built at prefill when a `grounding_state` is passed, or the
-        `grounding_image_cache` that was passed. Pass it to the next decoding steps.
+        `grounding_cache` that was passed. Pass it to the next decoding steps.
     """
 
-    grounding_image_cache: "Molmo3GroundingImageCache | None" = None
+    grounding_cache: "Molmo3GroundingImageCache | None" = None
 
 
 @dataclass
@@ -277,14 +277,14 @@ class Molmo3ModelOutputWithPast(Molmo2ModelOutputWithPast):
         Output of the image encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
     pre_norm_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
         Output of the last decoder layer, before the final normalization; the grounding head reads it.
-    grounding_image_cache (`Molmo3GroundingImageCache`, *optional*):
+    grounding_cache (`Molmo3GroundingImageCache`, *optional*):
         The image-side tensors of the grounding head, built at prefill when a `grounding_state` is passed, or the
-        `grounding_image_cache` that was passed. Pass it to the next decoding steps.
+        `grounding_cache` that was passed. Pass it to the next decoding steps.
     """
 
     # TODO: check how other models handle this
     pre_norm_hidden_state: torch.FloatTensor | None = None
-    grounding_image_cache: "Molmo3GroundingImageCache | None" = None
+    grounding_cache: "Molmo3GroundingImageCache | None" = None
 
 
 @dataclass
@@ -1338,7 +1338,7 @@ class Molmo3Model(Molmo2Model):
         use_cache: bool | None = None,
         mm_encoder_outputs: dict[str, Molmo3ImageFeaturesOutput] | None = None,
         grounding_state: Molmo3GroundingState | None = None,
-        grounding_image_cache: Molmo3GroundingImageCache | None = None,
+        grounding_cache: Molmo3GroundingImageCache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Molmo3ModelOutputWithPast:
         r"""
@@ -1355,7 +1355,7 @@ class Molmo3Model(Molmo2Model):
         grounding_state (`Molmo3GroundingState`, *optional*):
             The pointing and segmentation state of a generation, created by [`~Molmo3ForConditionalGeneration.generate`].
             Reset at prefill and updated in place at every decoding step.
-        grounding_image_cache (`Molmo3GroundingImageCache`, *optional*):
+        grounding_cache (`Molmo3GroundingImageCache`, *optional*):
             The image-side tensors of the grounding head, as returned by the prefill forward pass. Only read at the
             decoding steps.
         """
@@ -1428,10 +1428,8 @@ class Molmo3Model(Molmo2Model):
                     image_features,
                     pooled_patch_features,
                 )
-        elif grounding_state is not None and grounding_image_cache is not None:
-            inputs_embeds = self.grounding_head.add_grounding_feedback(
-                inputs_embeds, grounding_image_cache, grounding_state
-            )
+        elif grounding_state is not None and grounding_cache is not None:
+            inputs_embeds = self.grounding_head.add_grounding_feedback(inputs_embeds, grounding_cache, grounding_state)
 
         # TODO: format as other causal mask calls
         # An already prepared 4D mask (e.g. from `generate`) is returned as is by `create_causal_mask`
@@ -1456,7 +1454,7 @@ class Molmo3Model(Molmo2Model):
         # only called at end of prefill
         if grounding_state is not None and image_features is not None and input_ids is not None:
             grounding_state.reset(inputs_embeds.shape[0], inputs_embeds.device)
-            grounding_image_cache = self.grounding_head.build_cache(
+            grounding_cache = self.grounding_head.build_cache(
                 input_ids,
                 outputs.pre_norm_hidden_state,
                 image_features,
@@ -1472,7 +1470,7 @@ class Molmo3Model(Molmo2Model):
             attentions=outputs.attentions,
             image_outputs=mm_encoder_outputs.get("image"),
             pre_norm_hidden_state=outputs.pre_norm_hidden_state,
-            grounding_image_cache=grounding_image_cache,
+            grounding_cache=grounding_cache,
         )
 
 
@@ -1550,7 +1548,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, Molmo3ImageFeaturesOutput] | None = None,
         grounding_state: Molmo3GroundingState | None = None,
-        grounding_image_cache: Molmo3GroundingImageCache | None = None,
+        grounding_cache: Molmo3GroundingImageCache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Molmo3CausalLMOutputWithPast:
         r"""
@@ -1567,9 +1565,9 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         grounding_state (`Molmo3GroundingState`, *optional*):
             The pointing and segmentation state of a generation, created by [`~Molmo3ForConditionalGeneration.generate`].
             Reset at prefill and updated in place at every decoding step. When given together with a
-            `grounding_image_cache`, the logits of the last position are constrained to what the grounding head allows
+            `grounding_cache`, the logits of the last position are constrained to what the grounding head allows
             next.
-        grounding_image_cache (`Molmo3GroundingImageCache`, *optional*):
+        grounding_cache (`Molmo3GroundingImageCache`, *optional*):
             The image-side tensors of the grounding head, as returned by the prefill forward pass. Only read at the
             decoding steps.
 
@@ -1612,7 +1610,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
             use_cache=use_cache,
             mm_encoder_outputs=mm_encoder_outputs,
             grounding_state=grounding_state,
-            grounding_image_cache=grounding_image_cache,
+            grounding_cache=grounding_cache,
             **kwargs,
         )
 
@@ -1621,10 +1619,10 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
-        if grounding_state is not None and outputs.grounding_image_cache is not None and input_ids is not None:
+        if grounding_state is not None and outputs.grounding_cache is not None and input_ids is not None:
             grounding_hidden_states = self.model.grounding_head.x_norm(outputs.pre_norm_hidden_state[:, -1])
             logits = self.resolve_grounding(
-                input_ids[:, -1], grounding_hidden_states, logits, outputs.grounding_image_cache, grounding_state
+                input_ids[:, -1], grounding_hidden_states, logits, outputs.grounding_cache, grounding_state
             )
             grounding_state.prev_token = input_ids[:, -1]
 
@@ -1639,7 +1637,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             image_outputs=outputs.image_outputs,
-            grounding_image_cache=outputs.grounding_image_cache,
+            grounding_cache=outputs.grounding_cache,
         )
 
     @torch.no_grad()
@@ -1767,8 +1765,8 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
             outputs, model_kwargs, is_encoder_decoder, num_new_tokens
         )
         # Built at prefill, then passed unchanged to every decoding step
-        if outputs.get("grounding_image_cache") is not None:
-            model_kwargs["grounding_image_cache"] = outputs.grounding_image_cache
+        if outputs.get("grounding_cache") is not None:
+            model_kwargs["grounding_cache"] = outputs.grounding_cache
         return model_kwargs
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

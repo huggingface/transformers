@@ -400,7 +400,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                     attention_mask=attention_mask,
                     cache=cache,
                     grounding_state=grounding_state,
-                    grounding_image_cache=out.grounding_image_cache,
+                    grounding_cache=out.grounding_cache,
                 )
                 cache = out.cache
         self.assertEqual(len(grounding_state.grounding[0].point_indices), int(grounding_state.token_resolved[0]))
