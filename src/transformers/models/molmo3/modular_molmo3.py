@@ -40,7 +40,6 @@ from ...image_utils import (
 )
 from ...masking_utils import create_causal_mask, create_masks_for_generate
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, BaseModelOutputWithPooling
-from ...modeling_rope_utils import dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
 from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
@@ -87,6 +86,7 @@ from ..olmo2.modeling_olmo2 import (
     Olmo2RotaryEmbedding,
     apply_rotary_pos_emb,  # noqa: F401
     eager_attention_forward,
+    rotate_half,
 )
 
 
@@ -364,24 +364,31 @@ class Molmo3RMSNorm(Molmo2RMSNorm):
     pass
 
 
+def compute_default_rotary_embeddings(
+    position_ids: torch.Tensor, dim: int, theta: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute the 1D RoPE tables in float32 on the device of the positions, including after model dtype conversions."""
+    exponents = torch.arange(0, dim, 2, dtype=torch.float32, device=position_ids.device) / dim
+    inv_freq = 1.0 / (theta**exponents)
+    freqs = position_ids[..., None].float() * inv_freq
+    emb = torch.cat((freqs, freqs), dim=-1)
+    return emb.cos(), emb.sin()
+
+
+def apply_pointer_rotary_embedding(features: torch.Tensor, position_ids: torch.Tensor, theta: float) -> torch.Tensor:
+    """Rotate a pooled-patch key or query at its 1D pointer position."""
+    cos, sin = compute_default_rotary_embeddings(position_ids, features.shape[-1], theta)
+    features_float = features.float()
+    return (features_float * cos + rotate_half(features_float) * sin).to(features.dtype)
+
+
 class Molmo3RotaryEmbedding(Olmo2RotaryEmbedding):
-    @torch.no_grad()
-    @dynamic_rope_update
     def forward(self, x, position_ids):
         if self.rope_type == "default":
-            # TODO: check if we really have to keep this.
-            # As in the original model, the inverse frequencies are computed on the device of the inputs: the `pow` of
-            # a GPU differs from the one of a CPU in the last bit for some frequencies.
-            base = self.config.rope_parameters["rope_theta"]
-            dim = 2 * self.inv_freq.shape[-1]
-            inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, device=x.device, dtype=torch.float) / dim))
-        else:
-            inv_freq = self.inv_freq.to(device=x.device, dtype=torch.float)
-        freqs = position_ids[..., None].float() * inv_freq
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * self.attention_scaling
-        sin = emb.sin() * self.attention_scaling
-        return cos, sin
+            return compute_default_rotary_embeddings(
+                position_ids, self.inv_freq.shape[0] * 2, self.config.rope_parameters["rope_theta"]
+            )
+        return super().forward(x, position_ids)
 
 
 class Molmo3Attention(Molmo2Attention):
@@ -665,29 +672,6 @@ class Molmo3TextModel(LlamaModel):
         )
 
 
-# TODO: fns below should prob be importet from somewhere
-def pointer_rotary_embedding(position_ids: torch.Tensor, dim: int, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """float32 `(cos, sin)` of the grounding head's rotary embedding at `position_ids`, of shape
-    `position_ids.shape + (dim,)`."""
-    inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, device=position_ids.device, dtype=torch.float) / dim))
-    freqs = position_ids.float()[..., None] * inv_freq
-    emb = torch.cat((freqs, freqs), dim=-1)
-    return emb.cos(), emb.sin()
-
-
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., : x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2 :]
-    return torch.cat((-x2, x1), dim=-1)
-
-
-def apply_pointer_rotary_embedding(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Applies the grounding head's rotary embedding in float32."""
-    x_float = x.float()
-    return (x_float * cos + rotate_half(x_float) * sin).to(x.dtype)
-
-
 # TODO: check if we can import
 class Molmo3GroundingKeyMLP(nn.Module):
     """Gated MLP over the hidden state of each pooled patch and the features of its subpatches."""
@@ -968,7 +952,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
     ) -> Molmo3GroundingCache:
         config = self.config
         batch_size, num_pooled_patches, pooling_size = token_pooling.shape
-        pooled_patch_dim, subpatch_dim, location_dim = config.point_query_dims
+        _, subpatch_dim, location_dim = config.point_query_dims
         num_locations = config.patch_location**2
         is_high_res = input_ids == config.image_patch_id
         is_image = is_high_res | (input_ids == config.image_low_res_id)
@@ -980,10 +964,10 @@ class Molmo3GroundingImageEncoder(nn.Module):
         pooled_patch_hidden_states[is_pooled_patch] = hidden_states[is_image]
 
         pooled_patch_keys = self.pooled_patch_k_proj(pooled_patch_hidden_states)
-        cos, sin = pointer_rotary_embedding(pooled_patch_positions, pooled_patch_dim, config.pointer_rope_theta)
-        pooled_patch_keys = apply_pointer_rotary_embedding(pooled_patch_keys, cos, sin) * is_pooled_patch[
-            ..., None
-        ].to(pooled_patch_keys.dtype)
+        pooled_patch_keys = apply_pointer_rotary_embedding(
+            pooled_patch_keys, pooled_patch_positions, config.pointer_rope_theta
+        )
+        pooled_patch_keys = pooled_patch_keys * is_pooled_patch[..., None].to(pooled_patch_keys.dtype)
 
         is_high_res_pooled_patch = torch.zeros_like(is_pooled_patch)
         is_high_res_pooled_patch[is_pooled_patch] = is_high_res[is_image]
@@ -1118,12 +1102,8 @@ class Molmo3Grounding(nn.Module):
         self, queries: torch.Tensor, rows: torch.Tensor, state: Molmo3GroundingState
     ) -> torch.Tensor:
         """One logit per pooled patch and a final end-of-list logit for each patch-token row."""
-        cos, sin = pointer_rotary_embedding(
-            state.cache.pooled_patch_positions[rows, state.rotate_by[rows]],
-            queries.shape[-1],
-            self.config.pointer_rope_theta,
-        )
-        queries = apply_pointer_rotary_embedding(queries, cos, sin)
+        position_ids = state.cache.pooled_patch_positions[rows, state.rotate_by[rows]]
+        queries = apply_pointer_rotary_embedding(queries, position_ids, self.config.pointer_rope_theta)
         keys = state.cache.pooled_patch_keys[rows]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
         logits = logits / math.sqrt(keys.shape[-1])
@@ -1146,12 +1126,12 @@ class Molmo3Grounding(nn.Module):
         selected."""
         config = self.config
         pooled_patch_query, subpatch_query, location_query = query.float().split(config.point_query_dims, dim=-1)
-        cos, sin = pointer_rotary_embedding(
-            grounding_state.cache.pooled_patch_positions[batch_idx, grounding_state.pooled_patch_index[batch_idx]],
-            pooled_patch_query.shape[-1],
-            config.pointer_rope_theta,
+        position_ids = grounding_state.cache.pooled_patch_positions[
+            batch_idx, grounding_state.pooled_patch_index[batch_idx]
+        ]
+        pooled_patch_query = apply_pointer_rotary_embedding(
+            pooled_patch_query, position_ids, config.pointer_rope_theta
         )
-        pooled_patch_query = apply_pointer_rotary_embedding(pooled_patch_query, cos, sin)
         pooled_patch_keys = grounding_state.cache.pooled_patch_keys[batch_idx]
         subpatch_keys = grounding_state.cache.subpatch_keys[batch_idx]
         location_keys = grounding_state.cache.location_keys[batch_idx]
