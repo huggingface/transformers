@@ -2609,3 +2609,30 @@ class CacheCroppingTests(unittest.TestCase):
         self.assertEqual(kv_length, sliding_window)
         self.assertEqual(returned_keys.shape[-2], kv_length)
         self.assertEqual(returned_keys[0, 0, :, 0].tolist(), [2.0, 3.0, 4.0, 5.0])
+
+    def test_get_recurrent_states_to_keep(self):
+        """Test that `get_recurrent_states_to_keep` returns an `int` across empty, unactivated, default-activated, and configured caches."""
+        empty_cache = DynamicCache()
+        self.assertEqual(empty_cache.get_recurrent_states_to_keep(), 0)
+        self.assertEqual(empty_cache.get_recurrent_states_to_keep(0), 0)
+
+        cache = Cache(
+            layers=[
+                DynamicLayer(),
+                LinearAttentionLayer(),
+                LinearAttentionAndFullAttentionLayer(),
+            ]
+        )
+        self.assertEqual(cache.get_recurrent_states_to_keep(), 0)
+        self.assertEqual(cache.get_recurrent_states_to_keep(1), 0)
+
+        cache.activate_past_recording()
+        self.assertEqual(cache.get_recurrent_states_to_keep(), 0)
+        self.assertEqual(cache.get_recurrent_states_to_keep(1), 0)
+        self.assertEqual(cache.get_recurrent_states_to_keep(2), 0)
+
+        cache.activate_past_recording(recurrent_states_to_keep=4)
+        self.assertEqual(cache.get_recurrent_states_to_keep(), 4)
+        self.assertEqual(cache.get_recurrent_states_to_keep(0), 0)
+        self.assertEqual(cache.get_recurrent_states_to_keep(1), 4)
+        self.assertEqual(cache.get_recurrent_states_to_keep(2), 4)
