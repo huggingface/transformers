@@ -1045,8 +1045,7 @@ class Molmo3GroundingEmbedding(nn.Module):
 
 
 class Molmo3GroundingImageEncoder(nn.Module):
-    """Encodes the image side of the grounding head once, at prefill: the keys of the pooled patches, their subpatches and
-    the locations within these are pointed at by, and the edge weights of the mask diffusion."""
+    """Prepares features and tensors for grounding in decoding steps."""
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
@@ -1094,7 +1093,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
         pooled_patch_keys = apply_pointer_rotary_embedding(pooled_patch_keys, cos, sin) * is_pooled_patch[
             ..., None
         ].to(pooled_patch_keys.dtype)
-        
+
         is_high_res_pooled_patch = torch.zeros_like(is_pooled_patch)
         is_high_res_pooled_patch[is_pooled_patch] = is_high_res[is_image]
         # Only the high-resolution tokens can be pointed at
@@ -1167,8 +1166,7 @@ class Molmo3GroundingHead(nn.Module):
         self.mask_q_proj = nn.Linear(hidden_size, pooled_patch_dim + subpatch_dim + location_dim)
 
     def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The pooled patch query, subpatch query, location logits and mask query of `hidden_states`, the hidden
-        states normalized by `Molmo3Model.grounding_norm`."""
+        """The pooled patch query, subpatch query, location logits and mask query of `hidden_states`."""
         return (
             self.pooled_patch_q_proj(hidden_states),
             self.subpatch_q_proj(hidden_states),
