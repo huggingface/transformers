@@ -385,9 +385,9 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         inputs["image_grids"] = inputs["image_grids"][:1]
         inputs["image_num_crops"] = inputs["image_num_crops"][:1]
         inputs["image_patch_position_ids"] = inputs["image_patch_position_ids"][:1]
-        state = Molmo3GroundingState()
+        grounding_state = Molmo3GroundingState()
         with torch.no_grad():
-            out = model(**inputs, use_cache=True, grounding_state=state)
+            out = model(**inputs, use_cache=True, grounding_state=grounding_state)
             # Only a high-resolution image token can be pointed at
             inputs_ids = inputs["input_ids"]
             inputs_ids[:, :num_image_tokens] = config.image_patch_id
@@ -399,10 +399,11 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                     input_ids=torch.tensor([[token]], device=torch_device),
                     attention_mask=attention_mask,
                     cache=cache,
-                    grounding_state=state,
+                    grounding_state=grounding_state,
+                    grounding_image_cache=out.grounding_image_cache,
                 )
                 cache = out.cache
-        self.assertEqual(len(state.point_indices[0]), int(state.token_resolved[0]))
+        self.assertEqual(len(grounding_state.grounding[0].point_indices), int(grounding_state.token_resolved[0]))
 
     def test_prompt_points_and_masks(self):
         """The points and masks of the prompt take their indices from `input_point_indices` and `input_mask_indices`, in
