@@ -307,6 +307,24 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(element["timestamps"].tolist(), [2.0])
         torch.testing.assert_close(element["points"], torch.tensor([[20.0, 50.0]]), atol=4, rtol=0)
 
+    def test_video_prompt_timestamp_rounding(self):
+        processor = self.get_processor()
+        frames = np.zeros((2, 60, 80, 3), dtype=np.uint8)
+        metadata = {"total_num_frames": 20, "fps": 20.0, "frames_indices": [3, 17]}
+        inputs = processor(
+            text=processor.video_token,
+            videos=[frames],
+            video_metadata=[metadata],
+            do_sample_frames=False,
+            return_metadata=True,
+        )
+        # 3/20 and 17/20 would render as 0.2 and 0.9 if rounded to float32 before formatting.
+        _, rows, cols = inputs["video_grids"][0].tolist()
+        patches = processor.image_patch_token * (rows * cols)
+        expected = f"{processor.frame_start_token}0.1 {patches} 0.8 {patches}{processor.frame_end_token}"
+        self.assertIn(expected, processor.decode(inputs["input_ids"][0]))
+        torch.testing.assert_close(inputs["video_layouts"][0]["timestamps"], torch.tensor([0.15, 0.85]))
+
     def test_post_process_grounding(self):
         """Points and masks of an answer decode to pixel coordinates and masks of the size of their image."""
         processor = self.get_processor()
@@ -343,6 +361,34 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         (mask,) = segmentation["masks"]
         self.assertEqual((mask.shape, mask.dtype), ((120, 90), torch.bool))
         self.assertTrue(mask.all())
+
+    def test_post_process_grounding_point_metadata_alignment(self):
+        processor = self.get_processor()
+        point = POINT_PATCH + POINT_SUBPATCH + POINT_LOC
+        corresponding = CORRESPONDING_PATCH + POINT_SUBPATCH + POINT_LOC
+        answer = (
+            f'<bboxes coords="{point}1">box</bboxes> '
+            f'<points3d coords="{point}1 1 2.5{point}2 1 3.5{corresponding}3 1 4.5{POINT_PATCH}">dots</points3d>'
+        )
+        layout = {
+            "height": 40,
+            "width": 80,
+            "grid_size": (1, 2),
+            "token_patch_indices": torch.tensor([[0], [1]]),
+            "patch_positions": torch.tensor([[0, 0, 0], [0, 0, 1]]),
+            "num_low_res_tokens": 0,
+            "pooled_patch_offset": 0,
+            "timestamps": None,
+        }
+        # The box consumes the first index. The middle depth point is outside the layout.
+        grounding = Molmo3GroundingOutput(
+            point_indices=[(1, 0, 0), (0, 0, 0), (2, 0, 0), (1, 0, 0)], mask_indices=[], mask_scores=[]
+        )
+        ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
+        ((element,),) = processor.post_process_grounding([ids], [grounding], image_layouts=[[layout]])
+        self.assertEqual((element["type"], element["label"]), ("points_3d", "dots"))
+        torch.testing.assert_close(element["points"], torch.tensor([[5.0, 5.0], [45.0, 5.0]]))
+        torch.testing.assert_close(element["depth"], torch.tensor([2.5, 4.5]))
 
     def test_post_process_grounding_batched(self):
         """Each sequence of a batch is decoded with the images of its own prompt, as the processor processed them."""

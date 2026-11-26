@@ -326,16 +326,26 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         }
         return BatchFeature(data, tensor_type=return_tensors, skip_tensor_conversion=["video_layouts"])
 
+    def get_frame_timestamps(self, metadata: VideoMetadata, num_frames: int) -> list[float]:
+        """Sampled frame times in seconds, at full precision for formatting in the prompt."""
+        fps = metadata.fps
+        if fps is None:
+            fps = self.max_fps
+            logger.warning_once(
+                "The input video's `fps` was not provided or could not be inferred. "
+                f"Defaulting to `fps={fps}`. Please provide `video_metadata` for more accurate timestamps."
+            )
+        indices = metadata.frames_indices if metadata.frames_indices is not None else range(num_frames)
+        return [index / fps for index in indices]
+
     @auto_docstring
     def preprocess(self, videos: VideoInput, **kwargs: Unpack[Molmo3VideoProcessorKwargs]) -> BatchFeature:
         return_metadata = kwargs.get("return_metadata", self.return_metadata)
         outputs = super().preprocess(videos, **{**kwargs, "return_metadata": True})
 
-        # Add timestamps to layout data
         for layout, metadata, grid in zip(outputs["video_layouts"], outputs["video_metadata"], outputs["video_grids"]):
-            fps = metadata.fps if metadata.fps is not None else self.max_fps
-            frames_indices = metadata.frames_indices if metadata.frames_indices is not None else range(int(grid[0]))
-            layout["timestamps"] = torch.tensor(list(frames_indices), dtype=torch.float32) / fps
+            timestamps = self.get_frame_timestamps(metadata, int(grid[0]))
+            layout["timestamps"] = torch.tensor(timestamps, dtype=torch.float32)
 
         if not return_metadata:
             outputs.pop("video_metadata")
