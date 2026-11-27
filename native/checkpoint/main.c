@@ -13,6 +13,14 @@ static void print_activation(LlamaActivation x) {
     puts("\"}");
 }
 
+static LlamaStage parse_stage(const char *command) {
+    if (!strcmp(command, "first-norm")) return LLAMA_FIRST_NORM;
+    if (!strcmp(command, "q-proj")) return LLAMA_FIRST_Q_PROJ;
+    if (!strcmp(command, "k-proj")) return LLAMA_FIRST_K_PROJ;
+    if (!strcmp(command, "v-proj")) return LLAMA_FIRST_V_PROJ;
+    fail("unknown forward stage: %s", command);
+}
+
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "inspect") && !strcmp(argv[3], "--tensor")) {
         Tensor t = open_tensor(argv[2], argv[4]);
@@ -22,7 +30,7 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < t.rank; ++i) printf("%s%zu", i ? "," : "", t.shape[i]);
         printf("],\"bytes\":%zu}\n", t.bytes);
         close_tensor(&t);
-    } else if (argc == 5 && (!strcmp(argv[1], "first-norm") || !strcmp(argv[1], "q-proj")) && !strcmp(argv[3], "--ids")) {
+    } else if (argc == 5 && !strcmp(argv[3], "--ids")) {
         if (*(const unsigned char *)&(uint16_t){1} != 1) fail("Llama forward requires little endian CPU");
         const char *start = argv[4];
         size_t count = 1;
@@ -34,11 +42,11 @@ int main(int argc, char **argv) {
             ids[i] = unsigned_value((Json){start, end});
             if (*end) start = end + 1;
         }
-        LlamaStage stage = !strcmp(argv[1], "q-proj") ? LLAMA_FIRST_Q_PROJ : LLAMA_FIRST_NORM;
+        LlamaStage stage = parse_stage(argv[1]);
         LlamaActivation output = llama_forward(argv[2], ids, count, stage);
         print_activation(output);
         free(output.data);
         free(ids);
-    } else fail("usage: lightformer inspect DIR --tensor NAME | {first-norm,q-proj} DIR --ids N,N,...");
+    } else fail("usage: lightformer inspect DIR --tensor NAME | {first-norm,q-proj,k-proj,v-proj} DIR --ids N,N,...");
     return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;
 }

@@ -102,6 +102,32 @@ class CheckpointTest(unittest.TestCase):
         config_path.write_text(json.dumps(config))
         self.cli("q-proj", "--ids", "7", error="weight shape")
 
+    def test_kv_projections(self):
+        path = self.dir / "config.json"
+        config = json.loads(path.read_text())
+        config.update(num_attention_heads=2, head_dim=1, attention_bias=True)
+        for kv_heads in (1, None):
+            if kv_heads is None:
+                config.pop("num_key_value_heads")
+            else:
+                config["num_key_value_heads"] = kv_heads
+            path.write_text(json.dumps(config))
+            width = kv_heads or 2
+            entries = [self.embed, self.norm]
+            for name, gain in (("k", 2.), ("v", -3.)):
+                prefix = f"model.layers.0.self_attn.{name}_proj"
+                entries.append((prefix + ".weight", [width, 2], [gain, 0.] * width))
+                entries.append((prefix + ".bias", [width], list(range(width))))
+            tensor_file(self.single, entries)
+            for name, gain in (("k", 2.), ("v", -3.)):
+                with self.subTest(projection=name, kv_heads=kv_heads):
+                    result = self.cli(name + "-proj", "--ids", "1")
+                    self.assertEqual(result["shape"], [1, width])
+                    values = struct.unpack(f"<{width}f", bytes.fromhex(result["little_endian_hex"]))
+                    expected = gain * ROWS[1][0] * GAIN[0] / math.sqrt((4 + 0.25) / 2 + 0.125)
+                    for i, value in enumerate(values):
+                        self.assertAlmostEqual(value, expected + i, delta=2e-6)
+
     def test_errors(self):
         self.cli("first-norm", "--ids", "1,8", error="ID out of range")
         self.cli("inspect", "--tensor", "unknown", error="missing tensor")

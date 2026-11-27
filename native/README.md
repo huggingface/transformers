@@ -150,3 +150,21 @@ The CLI serializes the resulting rows using the same JSON format as first-norm.
 On the pinned SmolLM2 checkpoint all 1,728 BF16 values matched Transformers
 (maximum absolute error 0). The CPU fixture also checks a rectangular F32 matrix
 with bias and an explicit head dimension.
+
+### First Llama key and value projections on CPU
+
+`k-proj` and `v-proj` use the same normalized input and CPU linear operator as
+`q-proj`. Each command reads its own weights and optional bias. The output width
+is `num_key_value_heads * head_dim`; a missing or null KV head count defaults to
+the number of query heads. Outputs are captured before head reshaping or RoPE.
+
+```sh
+for projection in k-proj v-proj; do
+    native/build/lightformer "$projection" "$weights" --ids 7,1,7 > "/tmp/$projection.json"
+    PYTHONPATH=src python native/tests/check_first_norm.py "$weights" "/tmp/$projection.json" "--$projection"
+done
+```
+
+On the pinned SmolLM2 checkpoint, each result has shape [3, 192] in BF16
+(three KV heads of width 64). Against Transformers the maximum absolute errors
+were 0 for keys and 4.76837158203125e-7 for values, within the projection tolerances.

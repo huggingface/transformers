@@ -8,6 +8,6 @@ typedef struct {
     lf_dtype dtype;
 } LlamaActivation;
 
-typedef enum { LLAMA_FIRST_NORM, LLAMA_FIRST_Q_PROJ } LlamaStage;
+typedef enum { LLAMA_FIRST_NORM, LLAMA_FIRST_Q_PROJ, LLAMA_FIRST_K_PROJ, LLAMA_FIRST_V_PROJ } LlamaStage;
 LlamaActivation llama_forward(const char *dir, const size_t *ids, size_t rows, LlamaStage stage);
 #endif

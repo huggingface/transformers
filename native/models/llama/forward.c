@@ -43,19 +43,23 @@ static LlamaActivation first_norm(Tensor *embed, Tensor *norm, const size_t *ids
     return (LlamaActivation){out, rows, width, fmt.output};
 }
 
-static LlamaActivation q_proj(const char *dir, int causal_lm, LlamaActivation x,
-                              size_t outputs, int has_bias) {
-    Tensor w = open_tensor(dir, causal_lm ? "model.layers.0.self_attn.q_proj.weight"
-                                          : "layers.0.self_attn.q_proj.weight");
+static Tensor projection_tensor(const char *dir, int causal_lm, const char *name, const char *parameter) {
+    char key[80];
+    snprintf(key, sizeof(key), "%slayers.0.self_attn.%s.%s", causal_lm ? "model." : "", name, parameter);
+    return open_tensor(dir, key);
+}
+
+static LlamaActivation attention_projection(const char *dir, int causal_lm, LlamaActivation x,
+                              const char *name, size_t outputs, int has_bias) {
+    Tensor w = projection_tensor(dir, causal_lm, name, "weight");
     if (w.rank != 2 || w.shape[1] != x.width || w.shape[0] != outputs || float_type(w.dtype) != x.dtype)
-        fail("incompatible q_proj weight shape or dtype");
+        fail("incompatible %s weight shape or dtype", name);
     void *weight = read_weights(&w, product(outputs, x.width), x.dtype);
     void *bias = NULL;
     if (has_bias) {
-        Tensor b = open_tensor(dir, causal_lm ? "model.layers.0.self_attn.q_proj.bias"
-                                              : "layers.0.self_attn.q_proj.bias");
+        Tensor b = projection_tensor(dir, causal_lm, name, "bias");
         if (b.rank != 1 || b.shape[0] != outputs || float_type(b.dtype) != x.dtype)
-            fail("incompatible q_proj bias shape or dtype");
+            fail("incompatible %s bias shape or dtype", name);
         bias = read_weights(&b, outputs, x.dtype);
     }
     void *out = allocate(product(x.rows, outputs), x.dtype == LF_FP32 ? 4 : 2);
@@ -85,7 +89,7 @@ LlamaActivation llama_forward(const char *dir, const size_t *ids, size_t rows, L
     Tensor norm = open_tensor(dir, causal_lm ? "model.layers.0.input_layernorm.weight"
                                              : "layers.0.input_layernorm.weight");
     LlamaActivation x = first_norm(&embed, &norm, ids, rows, width, vocab, epsilon);
-    if (stage == LLAMA_FIRST_Q_PROJ) {
+    if (stage != LLAMA_FIRST_NORM) {
         size_t heads = unsigned_value(member(config, "num_attention_heads"));
         if (!heads) fail("invalid num_attention_heads");
         Json dim = member(config, "head_dim");
@@ -93,9 +97,18 @@ LlamaActivation llama_forward(const char *dir, const size_t *ids, size_t rows, L
         if (!head_dim) fail("invalid head_dim");
         Json bias = member(config, "attention_bias");
         if (bias.p && *bias.p != 't' && *bias.p != 'f') fail("invalid attention_bias");
-        LlamaActivation q = q_proj(dir, causal_lm, x, product(heads, head_dim), bias.p && *bias.p == 't');
+        const char *name = "q_proj";
+        size_t projection_heads = heads;
+        if (stage != LLAMA_FIRST_Q_PROJ) {
+            name = stage == LLAMA_FIRST_K_PROJ ? "k_proj" : "v_proj";
+            Json kv = member(config, "num_key_value_heads");
+            if (kv.p && *kv.p != 'n') projection_heads = unsigned_value(kv);
+            if (!projection_heads || heads % projection_heads) fail("invalid num_key_value_heads");
+        }
+        LlamaActivation projected = attention_projection(dir, causal_lm, x, name, product(projection_heads, head_dim),
+                                                        bias.p && *bias.p == 't');
         free(x.data);
-        x = q;
+        x = projected;
     }
     free((void *)config.p);
     return x;
