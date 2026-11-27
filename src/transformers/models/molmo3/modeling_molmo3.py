@@ -1326,8 +1326,9 @@ class Molmo3Grounding(nn.Module):
         )
         subpatch_features = patch_features.reshape(-1, patch_features.shape[-1])[token_pooling.clamp(min=0)]
         subpatch_features = subpatch_features * (token_pooling >= 0)[..., None].to(patch_features.dtype)
+        subpatch_features = self.subpatch_proj(subpatch_features)
         pooled_patch_offsets = F.pad(pooled_patch_counts.cumsum(0)[:-1], [1, 0])
-        return token_pooling, self.subpatch_proj(subpatch_features), pooled_patch_offsets
+        return token_pooling, subpatch_features, pooled_patch_offsets
 
     def is_patch_token(self, tokens: torch.Tensor) -> torch.Tensor:
         config = self.config
