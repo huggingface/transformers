@@ -78,6 +78,30 @@ class CheckpointTest(unittest.TestCase):
         tensor_file(self.single, [(n.removeprefix("model."), s, v) for n, s, v in (self.embed, self.norm)])
         self.check_norm()
 
+    def test_query_projection(self):
+        config_path = self.dir / "config.json"
+        config = json.loads(config_path.read_text())
+        config.update(num_attention_heads=1, head_dim=3, attention_bias=True)
+        config_path.write_text(json.dumps(config))
+        name = "model.layers.0.self_attn.q_proj"
+        matrix = [[2., 3.], [5., -7.], [0., 1.]]
+        bias = [1., 2., -1.]
+        tensor_file(self.single, [self.norm, self.embed, (name+".weight", [3, 2], sum(matrix, [])),
+                                  (name+".bias", [3], bias)])
+        result = self.cli("q-proj", "--ids", "7,1,7")
+        self.assertEqual(result["shape"], [3, 3])
+        self.assertEqual(result["dtype"], "F32")
+        output = struct.unpack("<9f", bytes.fromhex(result["little_endian_hex"]))
+        for r, token in enumerate([7, 1, 7]):
+            x = ROWS[token]
+            rms = math.sqrt(sum(v*v for v in x) / 2 + 0.125)
+            for o, weights in enumerate(matrix):
+                target = sum(a*g*w/rms for a, g, w in zip(x, GAIN, weights)) + bias[o]
+                self.assertAlmostEqual(output[r*3+o], target, delta=2e-6)
+        config["head_dim"] = 4
+        config_path.write_text(json.dumps(config))
+        self.cli("q-proj", "--ids", "7", error="weight shape")
+
     def test_errors(self):
         self.cli("first-norm", "--ids", "1,8", error="ID out of range")
         self.cli("inspect", "--tensor", "unknown", error="missing tensor")

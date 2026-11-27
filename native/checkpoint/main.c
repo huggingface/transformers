@@ -3,7 +3,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-void llama_first_norm(const char *dir, const size_t *ids, size_t rows);
+#include "../models/llama/forward.h"
+
+static void print_activation(LlamaActivation x) {
+    const char *types[] = {"F32", "F16", "BF16"};
+    size_t bytes = product(product(x.rows, x.width), x.dtype == LF_FP32 ? 4 : 2);
+    printf("{\"dtype\":\"%s\",\"shape\":[%zu,%zu],\"little_endian_hex\":\"", types[x.dtype], x.rows, x.width);
+    for (size_t i = 0; i < bytes; ++i) printf("%02x", ((unsigned char *)x.data)[i]);
+    puts("\"}");
+}
 
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "inspect") && !strcmp(argv[3], "--tensor")) {
@@ -14,8 +22,8 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < t.rank; ++i) printf("%s%zu", i ? "," : "", t.shape[i]);
         printf("],\"bytes\":%zu}\n", t.bytes);
         close_tensor(&t);
-    } else if (argc == 5 && !strcmp(argv[1], "first-norm") && !strcmp(argv[3], "--ids")) {
-        if (*(const unsigned char *)&(uint16_t){1} != 1) fail("first-norm requires little endian CPU");
+    } else if (argc == 5 && (!strcmp(argv[1], "first-norm") || !strcmp(argv[1], "q-proj")) && !strcmp(argv[3], "--ids")) {
+        if (*(const unsigned char *)&(uint16_t){1} != 1) fail("Llama forward requires little endian CPU");
         const char *start = argv[4];
         size_t count = 1;
         for (const char *c = start; *c; ++c) count += *c == ',';
@@ -26,8 +34,11 @@ int main(int argc, char **argv) {
             ids[i] = unsigned_value((Json){start, end});
             if (*end) start = end + 1;
         }
-        llama_first_norm(argv[2], ids, count);
+        LlamaStage stage = !strcmp(argv[1], "q-proj") ? LLAMA_FIRST_Q_PROJ : LLAMA_FIRST_NORM;
+        LlamaActivation output = llama_forward(argv[2], ids, count, stage);
+        print_activation(output);
+        free(output.data);
         free(ids);
-    } else fail("usage: lightformer inspect DIR --tensor NAME | first-norm DIR --ids N,N,...");
+    } else fail("usage: lightformer inspect DIR --tensor NAME | {first-norm,q-proj} DIR --ids N,N,...");
     return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;
 }

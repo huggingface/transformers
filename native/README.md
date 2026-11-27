@@ -132,3 +132,21 @@ cmp /tmp/first-norm.json /tmp/first-norm-clean.json
 
 Verified with Debian GCC 12.2 on x86-64. ELF NEEDED entries were libc.so.6 and
 libm.so.6. Both CPU builds produced identical output bytes.
+
+### First Llama query projection on CPU
+
+With the checkpoint above, run the query projection before reshaping heads or applying RoPE:
+
+```sh
+make -C native lightformer
+native/build/lightformer q-proj "$weights" --ids 7,1,7 > /tmp/q-proj.json
+PYTHONPATH=src python native/tests/check_first_norm.py "$weights" /tmp/q-proj.json --q-proj
+```
+
+The Llama forward passes normalized rows in memory to the shared CPU linear operator.
+Its weight layout is [output, input]. Input, weights and optional bias share a dtype
+(F32, F16 or BF16). The operator accumulates in FP32 and rounds at output.
+The CLI serializes the resulting rows using the same JSON format as first-norm.
+On the pinned SmolLM2 checkpoint all 1,728 BF16 values matched Transformers
+(maximum absolute error 0). The CPU fixture also checks a rectangular F32 matrix
+with bias and an explicit head dimension.

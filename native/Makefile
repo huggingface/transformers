@@ -6,7 +6,7 @@ NVCCFLAGS ?= -O2
 HIPFLAGS ?= -O2
 BUILD := build
 INCLUDES := -Iinclude
-HEADERS := include/lightformer.h include/rmsnorm_internal.h include/rmsnorm_values.h
+HEADERS := include/lightformer.h include/rmsnorm_internal.h include/rmsnorm_values.h include/tensor_values.h
 GPU_HEADERS := $(HEADERS) gpu/rmsnorm_kernel.h
 
 .PHONY: cpu cuda rocm test test-cuda test-rocm
@@ -28,6 +28,12 @@ $(BUILD)/hip.o: rocm/rmsnorm.hip $(GPU_HEADERS) | $(BUILD)
 
 $(BUILD)/model_format.o: models/rmsnorm.c include/lightformer.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) -fPIC -c $< -o $@
+
+$(BUILD)/linear.o: cpu/linear.c $(HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) -fPIC -c $< -o $@
+
+$(BUILD)/liblightformer_cpu.a: $(BUILD)/cpu.o $(BUILD)/linear.o $(BUILD)/model_format.o
+	$(AR) rcs $@ $^
 
 $(BUILD)/liblightformer_%.a: $(BUILD)/%.o $(BUILD)/model_format.o
 	$(AR) rcs $@ $^
@@ -56,8 +62,8 @@ test-rocm: $(BUILD)/test_hip
 
 
 # Optional shared libraries for FFI callers, including the reference tests.
-$(BUILD)/liblightformer_cpu.so: cpu/rmsnorm.c $(HEADERS) $(BUILD)/model_format.o | $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) -fPIC -shared $< $(BUILD)/model_format.o -lm -o $@
+$(BUILD)/liblightformer_cpu.so: cpu/rmsnorm.c $(HEADERS) $(BUILD)/linear.o $(BUILD)/model_format.o | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) -fPIC -shared $< $(BUILD)/linear.o $(BUILD)/model_format.o -lm -o $@
 
 $(BUILD)/liblightformer_cuda.so: cuda/rmsnorm.cu $(GPU_HEADERS) $(BUILD)/model_format.o | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $(INCLUDES) -Xcompiler=-fPIC -shared $< $(BUILD)/model_format.o -o $@
@@ -65,8 +71,8 @@ $(BUILD)/liblightformer_cuda.so: cuda/rmsnorm.cu $(GPU_HEADERS) $(BUILD)/model_f
 $(BUILD)/liblightformer_hip.so: rocm/rmsnorm.hip $(GPU_HEADERS) $(BUILD)/model_format.o | $(BUILD)
 	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -fPIC -shared $< $(BUILD)/model_format.o -o $@
 
-CLI_SRC := checkpoint/main.c checkpoint/json.c checkpoint/reader.c models/llama_first_norm.c
+CLI_SRC := checkpoint/main.c checkpoint/json.c checkpoint/reader.c models/llama/forward.c
 .PHONY: lightformer
 lightformer: $(BUILD)/lightformer
-$(BUILD)/lightformer: $(CLI_SRC) checkpoint/reader.h checkpoint/json.h $(BUILD)/liblightformer_cpu.a
+$(BUILD)/lightformer: $(CLI_SRC) models/llama/forward.h checkpoint/reader.h checkpoint/json.h $(BUILD)/liblightformer_cpu.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(BUILD)/liblightformer_cpu.a -lm -o $@

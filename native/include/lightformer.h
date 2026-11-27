@@ -15,6 +15,12 @@ typedef enum {
 
 typedef enum { LF_FP32, LF_FP16, LF_BF16 } lf_dtype;
 
+/* Y = X W^T + bias, contiguous rows, W[output_width, input_width].
+ * All buffers share dtype, output is disjoint, bias may be NULL.
+ * Accumulate in float32 and round once to the output dtype. */
+int lf_linear_cpu(void *out, const void *in, const void *weight, const void *bias,
+                  size_t rows, size_t input_width, size_t output_width, lf_dtype dtype);
+
 typedef struct {
     lf_dtype input, weight, output;
     lf_rmsnorm_scale scale;

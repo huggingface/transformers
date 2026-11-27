@@ -15,10 +15,14 @@ def parameter_dtype(directory, name):
         return weights.get_slice(name).get_dtype()
 
 
-def check(directory, result):
+def check(directory, result, project=False):
     # FP32 parallel reductions may change the final low bits. For the fixed
     # half-precision regression vectors require identical rounded components.
     tolerances = {"F32": (2e-6, 2e-6), "F16": (0, 0), "BF16": (0, 0)}
+    if project:
+        # Different FP32 dot-product reduction orders can round to adjacent
+        # output values. Allow one relative storage epsilon plus a near-zero floor.
+        tolerances = {"F32": (2e-5, 2e-5), "F16": (2e-5, 2**-10), "BF16": (2e-5, 2**-7)}
     types = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
     base = LlamaForCausalLM.from_pretrained(directory, dtype="auto", local_files_only=True).model.eval()
     for name, param in (("model.embed_tokens.weight", base.embed_tokens.weight),
@@ -34,6 +38,11 @@ def check(directory, result):
     with torch.inference_mode():
         expected = norm(base.embed_tokens(torch.tensor([7, 1, 7])))
         middle = norm(base.embed_tokens(torch.tensor([1])))
+        if project:
+            query = base.layers[0].self_attn.q_proj
+            assert types[parameter_dtype(directory, "model.layers.0.self_attn.q_proj.weight")] == query.weight.dtype
+            expected = query(expected)
+            middle = query(middle)
     atol, rtol = tolerances[data["dtype"]]
     torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
     torch.testing.assert_close(actual[1:2], middle, atol=atol, rtol=rtol)
@@ -46,5 +55,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("result", type=Path)
+    parser.add_argument("--q-proj", action="store_true")
     args = parser.parse_args()
-    check(args.checkpoint, args.result)
+    check(args.checkpoint, args.result, args.q_proj)
