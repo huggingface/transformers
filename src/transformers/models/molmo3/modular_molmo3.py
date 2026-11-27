@@ -56,6 +56,7 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ...video_utils import VideoInput, VideoMetadata
+from ..gemma4.modeling_gemma4 import get_block_sequence_ids_for_mask
 from ..llama.modeling_llama import LlamaDecoderLayer, LlamaModel
 from ..molmo2.configuration_molmo2 import (
     Molmo2AdapterConfig,
@@ -69,15 +70,12 @@ from ..molmo2.modeling_molmo2 import (
     Molmo2Attention,
     Molmo2CausalLMOutputWithPast,
     Molmo2ForConditionalGeneration,
-    Molmo2ImageProjectorMLP,
     Molmo2MLP,
     Molmo2Model,
     Molmo2ModelOutputWithPast,
     Molmo2PreTrainedModel,
     Molmo2RMSNorm,
     Molmo2VisionAttention,
-    Molmo2VisionEncoderLayer,
-    Molmo2VisionMLP,
     Molmo2VisionModel,
 )
 from ..molmo2.video_processing_molmo2 import Molmo2VideoProcessor, Molmo2VideoProcessorKwargs
@@ -393,7 +391,7 @@ class Molmo3RotaryEmbedding(Olmo2RotaryEmbedding):
 
 
 class Molmo3Attention(Molmo2Attention):
-    """Molmo2 attention with the per-head (`qwen3`) q/k norm. The rotary embedding is applied in float32 and cast back,
+    """Attention with the per-head (`qwen3`) q/k norm. The rotary embedding is applied in float32 and cast back,
     as in Olmo2 (see `apply_rotary_pos_emb`), since `Molmo3RotaryEmbedding` returns float32 tables."""
 
 
@@ -413,10 +411,6 @@ class Molmo3PreTrainedModel(Molmo2PreTrainedModel):
         super()._init_weights(module)
         if isinstance(module, Molmo3PoolingPositionEmbedding):
             init.zeros_(module.bias)
-
-
-class Molmo3VisionMLP(Molmo2VisionMLP):
-    pass
 
 
 class Molmo3VisionAttention(Molmo2VisionAttention):
@@ -455,10 +449,6 @@ class Molmo3VisionAttention(Molmo2VisionAttention):
         attn_output = attn_output.reshape(*input_shape, -1).to(hidden_states.dtype).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
-
-
-class Molmo3VisionEncoderLayer(Molmo2VisionEncoderLayer):
-    pass
 
 
 @auto_docstring
@@ -515,11 +505,6 @@ class Molmo3PoolingAttention(Molmo2VisionAttention):
         attn_output = torch.einsum("nhqk,nkhd->nqhd", attn_weights, value_states)
         attn_output = attn_output.to(hidden_states.dtype).reshape(*attn_output.shape[:2], -1)
         return attn_output, attn_weights
-
-
-# TODO: check if we can drop from modular, should inherit automatically
-class Molmo3ImageProjectorMLP(Molmo2ImageProjectorMLP):
-    pass
 
 
 @auto_docstring(
@@ -1348,17 +1333,6 @@ class Molmo3Grounding(nn.Module):
         return logits
 
 
-def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.LongTensor:
-    """Contiguous runs of image (1) or video (2) tokens attend to each other bidirectionally, and a video starts a new
-    run even right after an image. Returns the run of each vision token, and -1 for the other tokens."""
-    mm_token_type_ids = mm_token_type_ids.to(device)
-    is_vision = mm_token_type_ids != 0
-    is_video = mm_token_type_ids == 2
-    previous = F.pad(mm_token_type_ids, (1, 0))[..., :-1]
-    is_run_start = is_vision & ((previous == 0) | (is_video & (previous != 2)))
-    return torch.where(is_vision, torch.cumsum(is_run_start, -1), -1)
-
-
 @auto_docstring(
     custom_intro="""
     The Molmo3 model which consists of a vision backbone, a pooling adapter, a language model and a grounding head,
@@ -1634,11 +1608,6 @@ class Molmo3Model(Molmo2Model):
     """
 )
 class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
-    def __init__(self, config: Molmo3Config):
-        super().__init__(config)
-        self.model = Molmo3Model(config)
-        self.post_init()
-
     @auto_docstring
     def get_image_features(
         self,

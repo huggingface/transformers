@@ -46,7 +46,13 @@ from ...modeling_outputs import (
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
+from ...utils import (
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    logging,
+    torch_compilable_check,
+)
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
@@ -341,7 +347,7 @@ def rotate_half(x):
 
 @use_kernelized_func(apply_rotary_pos_emb)
 class Molmo3Attention(nn.Module):
-    """Molmo2 attention with the per-head (`qwen3`) q/k norm. The rotary embedding is applied in float32 and cast back,
+    """Attention with the per-head (`qwen3`) q/k norm. The rotary embedding is applied in float32 and cast back,
     as in Olmo2 (see `apply_rotary_pos_emb`), since `Molmo3RotaryEmbedding` returns float32 tables."""
 
     def __init__(self, config: Molmo3TextConfig, layer_idx: int) -> None:
@@ -516,21 +522,6 @@ class Molmo3PreTrainedModel(PreTrainedModel):
             init.zeros_(module.bias)
 
 
-class Molmo3VisionMLP(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.activation_fn = ACT2FN[config.hidden_act]
-        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
-        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.fc1(hidden_states)
-        hidden_states = self.activation_fn(hidden_states)
-        hidden_states = self.fc2(hidden_states)
-        return hidden_states
-
-
 # Modular automatically inherits RoPE, hence no inheritance for now
 class Molmo3VisionAttention(nn.Module):
     """Attention of the vision encoder, computed in float32 as in the original model."""
@@ -589,6 +580,21 @@ class Molmo3VisionAttention(nn.Module):
         attn_output = attn_output.reshape(*input_shape, -1).to(hidden_states.dtype).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
+
+
+class Molmo3VisionMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.activation_fn = ACT2FN[config.hidden_act]
+        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
+        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.fc1(hidden_states)
+        hidden_states = self.activation_fn(hidden_states)
+        hidden_states = self.fc2(hidden_states)
+        return hidden_states
 
 
 class Molmo3VisionEncoderLayer(GradientCheckpointingLayer):
@@ -1581,15 +1587,16 @@ class Molmo3Grounding(nn.Module):
         return logits
 
 
-def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.LongTensor:
-    """Contiguous runs of image (1) or video (2) tokens attend to each other bidirectionally, and a video starts a new
-    run even right after an image. Returns the run of each vision token, and -1 for the other tokens."""
+def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.Tensor:
     mm_token_type_ids = mm_token_type_ids.to(device)
-    is_vision = mm_token_type_ids != 0
-    is_video = mm_token_type_ids == 2
-    previous = F.pad(mm_token_type_ids, (1, 0))[..., :-1]
-    is_run_start = is_vision & ((previous == 0) | (is_video & (previous != 2)))
-    return torch.where(is_vision, torch.cumsum(is_run_start, -1), -1)
+
+    is_vision = (mm_token_type_ids == 1) | (mm_token_type_ids == 2)
+    is_prev_vision = torch.roll(is_vision, shifts=1, dims=-1)
+    is_prev_vision[..., 0] = False
+    new_vision_starts = is_vision & ~is_prev_vision
+    vision_group_ids = torch.cumsum(new_vision_starts.int(), dim=1) - 1
+    block_sequence_ids = torch.where(is_vision, vision_group_ids, -1)
+    return block_sequence_ids
 
 
 @auto_docstring(
@@ -1879,6 +1886,7 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
 
     def __init__(self, config: Molmo3Config):
         super().__init__(config)
+
         self.model = Molmo3Model(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.vocab_size = config.text_config.vocab_size
