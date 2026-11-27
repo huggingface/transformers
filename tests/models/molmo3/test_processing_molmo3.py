@@ -36,7 +36,7 @@ if is_torch_available():
     import torch
 
     from transformers.models.molmo3.convert_molmo3_to_hf import CHAT_TEMPLATE
-    from transformers.models.molmo3.modeling_molmo3 import Molmo3GroundingOutput
+    from transformers.models.molmo3.modeling_molmo3 import Molmo3GroundingOutput, get_block_sequence_ids_for_mask
 
 # The tokens the model writes in the `coords` of a grounding tag
 POINT_PATCH = "<|POINT_PATCH|>"
@@ -324,6 +324,41 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         expected = f"{processor.frame_start_token}0.1 {patches} 0.8 {patches}{processor.frame_end_token}"
         self.assertIn(expected, processor.decode(inputs["input_ids"][0]))
         torch.testing.assert_close(inputs["video_layouts"][0]["timestamps"], torch.tensor([0.15, 0.85]))
+
+    @require_torch
+    def test_mm_token_type_ids_image_then_video(self):
+        """The tokens of a video, which are also image tokens, have type 2 from `<frame_start>` to `<frame_end>`. The
+        blocks of the attention mask match the original implementation: runs of vision tokens, and a `<frame_start>`
+        starts a new one."""
+        processor = self.get_processor()
+        image = np.zeros((60, 80, 3), dtype=np.uint8)
+        frames = np.zeros((2, 60, 80, 3), dtype=np.uint8)
+        metadata = {"total_num_frames": 20, "fps": 20.0, "frames_indices": [3, 17]}
+        inputs = processor(
+            text=f"Look {processor.image_token}{processor.video_token} here",
+            images=[[image]],
+            videos=[frames],
+            video_metadata=[metadata],
+            do_sample_frames=False,
+            return_tensors="pt",
+        )
+        input_ids, mm_token_type_ids = inputs["input_ids"][0], inputs["mm_token_type_ids"][0]
+        is_vision = torch.isin(input_ids, torch.tensor(processor.image_token_ids))
+        video_start = (input_ids == processor.frame_start_token_id).nonzero().item()
+        video_end = (input_ids == processor.frame_end_token_id).nonzero().item()
+        in_video = torch.zeros_like(is_vision)
+        in_video[video_start : video_end + 1] = True
+        self.assertEqual(mm_token_type_ids.tolist(), torch.where(is_vision, 1 + in_video.long(), 0).tolist())
+        # The image is right before the video
+        self.assertEqual(mm_token_type_ids[video_start - 1].item(), 1)
+
+        is_frame_start = input_ids == processor.frame_start_token_id
+        expected_blocks = torch.where(is_vision, torch.cumsum(~is_vision | is_frame_start, -1), -1)
+        blocks = get_block_sequence_ids_for_mask(mm_token_type_ids[None], device="cpu")[0]
+        # Same partition into blocks, up to their numbering
+        self.assertEqual(
+            (blocks[:, None] == blocks[None]).tolist(), (expected_blocks[:, None] == expected_blocks[None]).tolist()
+        )
 
     def test_post_process_grounding(self):
         """Points and masks of an answer decode to pixel coordinates and masks of the size of their image."""

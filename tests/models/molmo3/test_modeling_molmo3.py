@@ -121,7 +121,10 @@ class Molmo3VisionText2TextModelTester(VLMModelTester):
         image_token_pooling = (pooled + sample_offsets).view(-1, 4)
         rows, cols = torch.meshgrid(torch.arange(grid), torch.arange(grid), indexing="ij")
         positions = torch.stack([torch.zeros_like(rows), rows, cols], dim=-1).reshape(1, grid * grid, 3)
+        mm_token_type_ids = torch.zeros_like(input_ids)
+        mm_token_type_ids[input_ids == self.image_patch_id] = 1
         return {
+            "mm_token_type_ids": mm_token_type_ids,
             "image_token_pooling": image_token_pooling,
             "image_grids": torch.tensor([[4, 4, 4, 4]] * batch_size, device=torch_device),
             "image_num_crops": torch.ones(batch_size, dtype=torch.long, device=torch_device),
@@ -201,6 +204,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
     """
 
     model_tester_class = Molmo3VisionText2TextModelTester
+    additional_model_inputs = ["mm_token_type_ids"]
     # The grounding head only runs during generation
     test_all_params_have_gradient = False
 
@@ -362,6 +366,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             for key in ("pixel_values", "image_token_pooling", "image_grids", "image_num_crops"):
                 inputs_dict.pop(key, None)
             inputs_dict.pop("image_patch_position_ids", None)
+            inputs_dict.pop("mm_token_type_ids", None)
             gen_kwargs = {
                 "return_dict_in_generate": True,
                 "output_scores": True,
@@ -392,10 +397,27 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                 "image_grids": input_dict["image_grids"][:1],
                 "image_num_crops": input_dict["image_num_crops"][:1],
                 "image_patch_position_ids": input_dict["image_patch_position_ids"][:1],
+                "mm_token_type_ids": input_dict["mm_token_type_ids"][:1],
             }
             _ = model(**single)
             with self.assertRaises((ValueError, RuntimeError)):
                 _ = model(**{**single, "image_token_pooling": single["image_token_pooling"][:-1]})
+
+    def test_generate_static_cache_matches_dynamic(self):
+        """With a static cache, `generate` prepares the prefill mask itself, which must keep the image tokens
+        attending to each other bidirectionally."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Molmo3ForConditionalGeneration(config).to(torch_device).eval()
+        generation_kwargs = {
+            "do_sample": False,
+            "max_new_tokens": 5,
+            "min_new_tokens": 5,
+            "return_dict_in_generate": True,
+            "output_scores": True,
+        }
+        dynamic = model.generate(**inputs_dict, **generation_kwargs)
+        static = model.generate(**inputs_dict, cache_implementation="static", **generation_kwargs)
+        torch.testing.assert_close(torch.stack(static.scores), torch.stack(dynamic.scores))
 
     # TODO: check if needed
     def test_generate_returns_grounding(self):
@@ -475,6 +497,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             "image_grids": inputs_dict["image_grids"][:1],
             "image_num_crops": inputs_dict["image_num_crops"][:1],
             "image_patch_position_ids": inputs_dict["image_patch_position_ids"][:1],
+            "mm_token_type_ids": inputs_dict["mm_token_type_ids"][:1],
         }
         # A mask, then a point, then the end of the points
         grounding = [config.point_patch_id, config.seg_mask_id]
@@ -482,6 +505,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         grounding = torch.tensor([grounding], device=torch_device)
         inputs["input_ids"] = torch.cat([inputs["input_ids"], grounding], -1)
         inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(grounding)], -1)
+        inputs["mm_token_type_ids"] = torch.cat([inputs["mm_token_type_ids"], torch.zeros_like(grounding)], -1)
         grounding_indices = torch.full((*inputs["input_ids"].shape, 3), -1, device=torch_device)
         grounding_indices[0, -6] = torch.tensor([3, -1, -1])
         grounding_indices[0, -4] = torch.tensor([1, -1, -1])

@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import chain, repeat
 
+import numpy as np
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
@@ -1318,6 +1319,17 @@ class Molmo3Grounding(nn.Module):
         return logits
 
 
+def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.LongTensor:
+    """Contiguous runs of image (1) or video (2) tokens attend to each other bidirectionally, and a video starts a new
+    run even right after an image. Returns the run of each vision token, and -1 for the other tokens."""
+    mm_token_type_ids = mm_token_type_ids.to(device)
+    is_vision = mm_token_type_ids != 0
+    is_video = mm_token_type_ids == 2
+    previous = F.pad(mm_token_type_ids, (1, 0))[..., :-1]
+    is_run_start = is_vision & ((previous == 0) | (is_video & (previous != 2)))
+    return torch.where(is_vision, torch.cumsum(is_run_start, -1), -1)
+
+
 @auto_docstring(
     custom_intro="""
     The Molmo3 model which consists of a vision backbone, a pooling adapter, a language model and a grounding head,
@@ -1332,17 +1344,6 @@ class Molmo3Model(Molmo2Model):
         self.multi_modal_projector = Molmo3Adapter(config.adapter_config)
         self.language_model = Molmo3TextModel(config.text_config)
         self.grounding = Molmo3Grounding(config)
-        # Tokens that attend bidirectionally within a contiguous run of them
-        self.vision_token_ids = [
-            config.image_patch_id,
-            config.image_low_res_id,
-            config.image_col_id,
-            config.image_start_token_id,
-            config.low_res_image_start_token_id,
-            config.image_end_token_id,
-            config.frame_start_token_id,
-            config.frame_end_token_id,
-        ]
         self.post_init()
 
     @can_return_tuple
@@ -1435,18 +1436,6 @@ class Molmo3Model(Molmo2Model):
         )
         return special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
 
-    def get_block_sequence_ids(
-        self, input_ids: torch.LongTensor | None, inputs_embeds: torch.Tensor
-    ) -> torch.LongTensor:
-        """Contiguous runs of vision tokens attend to each other bidirectionally; a `<frame_start>` starts a new run.
-        Returns the run of each vision token, and -1 for the other tokens."""
-        vision_token_ids = self.vision_token_ids
-        masks = self.get_token_type_masks(input_ids, inputs_embeds, vision_token_ids)
-        is_vision = masks.any(-1)
-        is_frame_start = masks[..., vision_token_ids.index(self.config.frame_start_token_id)]
-        runs = torch.cumsum((~is_vision) | is_frame_start, -1)
-        return torch.where(is_vision, runs, -1)
-
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -1466,6 +1455,7 @@ class Molmo3Model(Molmo2Model):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         cache: Cache | None = None,
+        mm_token_type_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         mm_encoder_outputs: dict[str, Molmo3ImageFeaturesOutput] | None = None,
@@ -1513,10 +1503,16 @@ class Molmo3Model(Molmo2Model):
         image_outputs = mm_encoder_outputs.get("image")
         if image_outputs is None:
             image_outputs = mm_encoder_outputs.get("video")
+        if image_outputs is not None and mm_token_type_ids is None:
+            raise ValueError(
+                "`mm_token_type_ids` is required with images or videos: the tokens of each image attend to each other "
+                "bidirectionally. The processor returns them."
+            )
 
-        # Computed before the image features replace the embeddings of the image tokens
+        block_sequence_ids = None
         is_prefill = cache is None or not cache.is_initialized or image_outputs is not None
-        block_sequence_ids = self.get_block_sequence_ids(input_ids, inputs_embeds) if is_prefill else None
+        if mm_token_type_ids is not None and is_prefill:
+            block_sequence_ids = get_block_sequence_ids_for_mask(mm_token_type_ids, device=inputs_embeds.device)
 
         image_features = token_pooling = subpatch_features = pooled_patch_offsets = None
         if image_outputs is not None:
@@ -1664,6 +1660,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         cache: Cache | None = None,
+        mm_token_type_ids: torch.LongTensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -1720,6 +1717,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
+            mm_token_type_ids=mm_token_type_ids,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             mm_encoder_outputs=mm_encoder_outputs,
@@ -1817,6 +1815,11 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
             # `GenerationMixin` drops `input_ids` when prefilling from `inputs_embeds`, but the grounding head reads the
             # positions of the image tokens from them
             model_inputs["input_ids"] = input_ids[:, -model_inputs["inputs_embeds"].shape[1] :]
+        if is_first_iteration or not use_cache:
+            # The block mask reads them by position, so a prefill chunk needs them from the start of the sequence
+            model_inputs["mm_token_type_ids"] = kwargs.get("mm_token_type_ids")
+        else:
+            model_inputs["mm_token_type_ids"] = None
         if not is_first_iteration and use_cache:
             # Only read at prefill
             for key in (
@@ -1835,16 +1838,23 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         attention_mask: torch.Tensor | None,
         cache: Cache | None,
         position_ids: torch.Tensor | None,
+        mm_token_type_ids: torch.Tensor | None = None,
+        is_first_iteration: bool | None = False,
         **kwargs,
     ) -> dict:
-        # The bidirectional blocks over image tokens are only needed at prefill, which builds its own mask
-        return create_masks_for_generate(
-            config=config.get_text_config(),
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
+        mask_kwargs = {
+            "config": config.get_text_config(),
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "cache": cache,
+            "position_ids": position_ids,
+        }
+        # Only the prompt has image tokens, so the decoding steps are causal
+        if mm_token_type_ids is not None and is_first_iteration:
+            mask_kwargs["block_sequence_ids"] = get_block_sequence_ids_for_mask(
+                mm_token_type_ids, device=inputs_embeds.device
+            )
+        return create_masks_for_generate(**mask_kwargs)
 
 
 def get_image_patch_position_ids(
@@ -1872,7 +1882,7 @@ def get_image_patch_position_ids(
 
     rows, is_row_kept = axis_positions(tiling_h)
     cols, is_col_kept = axis_positions(tiling_w)
-    
+
     # (tiling_h, tiling_w, crop_patches, crop_patches), as the patches of the high-resolution crops
     shape = (tiling_h, tiling_w, crop_patches, crop_patches)
     rows, cols = rows[:, None, :, None].expand(shape), cols[None, :, None, :].expand(shape)
@@ -1981,13 +1991,13 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             image_patch_position_ids = get_image_patch_position_ids(
                 image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
             )
-            
+
             # The patches of the high-resolution crops, outside the overlap margins, are on the patch grid
             image_patch_positions = image_patch_position_ids.reshape(-1, 3)
             is_on_grid = image_patch_positions[:, :1] == 1
             patch_positions = torch.where(is_on_grid, image_patch_positions * torch.tensor([0, 1, 1]), -1)
             pooled_patch_offset = 0 if position == 0 else pooled_patch_offset + len(layouts[-1]["token_patch_indices"])
-            
+
             layouts.append(
                 {
                     "height": image.shape[-2],
@@ -2153,6 +2163,7 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
 @auto_docstring
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
+    return_mm_token_type_ids = True
     # TODO: write list explicitly
     skip_tensor_conversion = [*ProcessorMixin.skip_tensor_conversion, "image_layouts", "video_layouts"]
 
@@ -2218,6 +2229,8 @@ class Molmo3Processor(ProcessorMixin):
                 self.image_low_res_token,
             ]
         )
+        self.frame_start_token_id = tokenizer.convert_tokens_to_ids(self.frame_start_token)
+        self.frame_end_token_id = tokenizer.convert_tokens_to_ids(self.frame_end_token)
         # A point selects a pooled patch, a subpatch and a location. Its object ID follows as text.
         # Center and corresponding points use a different patch token. A patch followed by SEG_MASK
         # anchors a mask, and a lone POINT_PATCH ends the list.
@@ -2254,7 +2267,7 @@ class Molmo3Processor(ProcessorMixin):
 
     @property
     def model_input_names(self):
-        return super().model_input_names + ["grounding_indices"]
+        return super().model_input_names + ["mm_token_type_ids", "grounding_indices"]
 
     @auto_docstring
     def __call__(
@@ -2339,6 +2352,17 @@ class Molmo3Processor(ProcessorMixin):
         frame_tokens = self.image_patch_token * (num_patch_rows * num_patch_cols)
         frames = " ".join(f"{timestamp:.1f} " + frame_tokens for timestamp in timestamps)
         return self.frame_start_token + frames + self.frame_end_token
+
+    def create_mm_token_type_ids(self, input_ids: list) -> list[list[int]]:
+        # Video frames use the image tokens, so a video is told apart by its span from `<frame_start>` to `<frame_end>`
+        mm_token_type_ids = []
+        for ids in input_ids:
+            ids = np.array(ids if isinstance(ids, list) else ids.tolist())
+            is_end = ids == self.frame_end_token_id
+            is_video = np.cumsum(ids == self.frame_start_token_id) > np.cumsum(is_end) - is_end
+            is_vision = np.isin(ids, self.image_token_ids)
+            mm_token_type_ids.append(np.where(is_vision, np.where(is_video, 2, 1), 0).tolist())
+        return mm_token_type_ids
 
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         """

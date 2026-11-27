@@ -23,6 +23,7 @@ import re
 from collections.abc import Callable
 from itertools import chain, repeat
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
@@ -39,6 +40,7 @@ from ...video_utils import VideoInput
 @auto_docstring
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
+    return_mm_token_type_ids = True
     # TODO: write list explicitly
     skip_tensor_conversion = [*ProcessorMixin.skip_tensor_conversion, "image_layouts", "video_layouts"]
 
@@ -104,6 +106,8 @@ class Molmo3Processor(ProcessorMixin):
                 self.image_low_res_token,
             ]
         )
+        self.frame_start_token_id = tokenizer.convert_tokens_to_ids(self.frame_start_token)
+        self.frame_end_token_id = tokenizer.convert_tokens_to_ids(self.frame_end_token)
         # A point selects a pooled patch, a subpatch and a location. Its object ID follows as text.
         # Center and corresponding points use a different patch token. A patch followed by SEG_MASK
         # anchors a mask, and a lone POINT_PATCH ends the list.
@@ -140,7 +144,7 @@ class Molmo3Processor(ProcessorMixin):
 
     @property
     def model_input_names(self):
-        return super().model_input_names + ["grounding_indices"]
+        return super().model_input_names + ["mm_token_type_ids", "grounding_indices"]
 
     @auto_docstring
     def __call__(
@@ -225,6 +229,17 @@ class Molmo3Processor(ProcessorMixin):
         frame_tokens = self.image_patch_token * (num_patch_rows * num_patch_cols)
         frames = " ".join(f"{timestamp:.1f} " + frame_tokens for timestamp in timestamps)
         return self.frame_start_token + frames + self.frame_end_token
+
+    def create_mm_token_type_ids(self, input_ids: list) -> list[list[int]]:
+        # Video frames use the image tokens, so a video is told apart by its span from `<frame_start>` to `<frame_end>`
+        mm_token_type_ids = []
+        for ids in input_ids:
+            ids = np.array(ids if isinstance(ids, list) else ids.tolist())
+            is_end = ids == self.frame_end_token_id
+            is_video = np.cumsum(ids == self.frame_start_token_id) > np.cumsum(is_end) - is_end
+            is_vision = np.isin(ids, self.image_token_ids)
+            mm_token_type_ids.append(np.where(is_vision, np.where(is_video, 2, 1), 0).tolist())
+        return mm_token_type_ids
 
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         """
