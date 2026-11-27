@@ -1030,7 +1030,7 @@ class Molmo3GroundingState:
             followed by another `<|CENTER_PATCH|>`.
         last_token (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
             The last token fed to the model. `None` before the first forward pass.
-        last_indices (`torch.LongTensor` of shape `(batch_size, 3)`, *optional*):
+        last_grounding_indices (`torch.LongTensor` of shape `(batch_size, 3)`, *optional*):
             The `grounding_indices` of `last_token`: what it selected, which is added to the embedding of the next
             token. `None` before the first forward pass.
         grounding (`list[Molmo3GroundingOutput]`):
@@ -1046,7 +1046,7 @@ class Molmo3GroundingState:
         self.list_started = torch.zeros(0, dtype=torch.bool)
         self.last_select_token = torch.empty(0, dtype=torch.long)
         self.last_token: torch.Tensor | None = None
-        self.last_indices: torch.Tensor | None = None
+        self.last_grounding_indices: torch.Tensor | None = None
         self.grounding: list[Molmo3GroundingOutput] = []
 
     def reset(self, cache: Molmo3GroundingCache):
@@ -1059,7 +1059,7 @@ class Molmo3GroundingState:
         self.list_started = torch.zeros(batch_size, dtype=torch.bool, device=device)
         self.last_select_token = torch.full((batch_size,), -1, dtype=torch.long, device=device)
         self.last_token = None
-        self.last_indices = None
+        self.last_grounding_indices = None
         self.grounding = [Molmo3GroundingOutput([], [], []) for _ in range(batch_size)]
 
 
@@ -1077,7 +1077,7 @@ class Molmo3GroundingEmbedding(nn.Module):
         self,
         inputs_embeds: torch.Tensor,
         previous_ids: torch.Tensor,
-        previous_indices: torch.Tensor,
+        previous_grounding_indices: torch.Tensor,
         image_features: torch.Tensor,
         subpatch_features: torch.Tensor,
         pooled_patch_offsets: torch.Tensor,
@@ -1107,7 +1107,7 @@ class Molmo3GroundingEmbedding(nn.Module):
             previous_ids (`torch.Tensor` of shape `(batch_size, sequence_length)`):
                 The token right before each position, -1 where there is none: `input_ids` shifted right by one, or the
                 last token of the previous forward pass at a decoding step.
-            previous_indices (`torch.Tensor` of shape `(batch_size, sequence_length, 3)`):
+            previous_grounding_indices (`torch.Tensor` of shape `(batch_size, sequence_length, 3)`):
                 The `grounding_indices` of the tokens of `previous_ids`.
             image_features (`torch.Tensor` of shape `(num_image_tokens, hidden_size)`):
                 Features of the pooled patches of all sequences, concatenated.
@@ -1119,7 +1119,7 @@ class Molmo3GroundingEmbedding(nn.Module):
         # TODO: should we only return the embeddings to add and calculate input_embeds + grounding_embeds outside this module?
         config = self.config
         select_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
-        pooled_patch_index, subpatch_index, location = previous_indices.unbind(-1)
+        pooled_patch_index, subpatch_index, location = previous_grounding_indices.unbind(-1)
         is_selected = pooled_patch_index >= 0
         inputs_embeds = inputs_embeds.clone()
 
@@ -1431,12 +1431,13 @@ class Molmo3Grounding(nn.Module):
         state: Molmo3GroundingState,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the (patch, subpatch, location) choices and the end-of-list probability for each row.
+
         The probability is the softmax score of the end-of-list choice before applying selection rules, or -1 for
-        tokens that cannot end a list. Missing indices are -1. A forced subpatch can select a slot with no resolved patch.
+        tokens that cannot end a list. Missing indices are -1.
         """
         config = self.config
         patch_queries, subpatch_queries, location_logits, _ = grounding_queries
-        indices = tokens.new_full((tokens.shape[0], 3), -1, dtype=torch.long)
+        grounding_indices = tokens.new_full((tokens.shape[0], 3), -1, dtype=torch.long)
         end_of_list_probs = torch.full(tokens.shape, -1.0, device=tokens.device, dtype=torch.float32)
 
         patch_rows = self.is_patch_token(tokens).nonzero(as_tuple=True)[0]
@@ -1454,33 +1455,35 @@ class Molmo3Grounding(nn.Module):
             # A center must choose a patch, even if every patch is masked out.
             patch_logits[:, end_of_list_index].masked_fill_(is_center, -torch.inf)
             patch_indices = patch_logits.argmax(-1)
-            indices[patch_rows, 0] = torch.where(patch_indices == end_of_list_index, -1, patch_indices)
+            grounding_indices[patch_rows, 0] = torch.where(patch_indices == end_of_list_index, -1, patch_indices)
 
         subpatch_rows = (tokens == config.point_subpatch_id).nonzero(as_tuple=True)[0]
         if subpatch_rows.numel():
             subpatch_logits = self.subpatch_logits(subpatch_queries[subpatch_rows], subpatch_rows, state)
             subpatch_indices = subpatch_logits.argmax(-1)
             patch_indices = state.pooled_patch_index[subpatch_rows]
-            indices[subpatch_rows, 0] = torch.where(state.pooled_patch_resolved[subpatch_rows], patch_indices, -1)
-            indices[subpatch_rows, 1] = subpatch_indices
+            grounding_indices[subpatch_rows, 0] = torch.where(
+                state.pooled_patch_resolved[subpatch_rows], patch_indices, -1
+            )
+            grounding_indices[subpatch_rows, 1] = subpatch_indices
 
         is_location = tokens == config.point_loc_id
-        indices[is_location, 0] = state.pooled_patch_index[is_location]
-        indices[is_location, 1] = state.subpatch_index[is_location]
-        indices[is_location, 2] = location_logits[is_location].float().argmax(-1)
-        return indices, end_of_list_probs
+        grounding_indices[is_location, 0] = state.pooled_patch_index[is_location]
+        grounding_indices[is_location, 1] = state.subpatch_index[is_location]
+        grounding_indices[is_location, 2] = location_logits[is_location].float().argmax(-1)
+        return grounding_indices, end_of_list_probs
 
     def update_state(
         self,
         state: Molmo3GroundingState,
         tokens: torch.Tensor,
-        indices: torch.Tensor,
+        grounding_indices: torch.Tensor,
         end_of_list_probs: torch.Tensor,
         mask_scores: dict[int, torch.Tensor],
     ) -> None:
         """Commit this step's selections and append completed points and masks to their sequence outputs."""
         config = self.config
-        patch, subpatch, location = indices.unbind(-1)
+        patch, subpatch, location = grounding_indices.unbind(-1)
         is_patch = self.is_patch_token(tokens)
         is_point_patch = tokens == config.point_patch_id
         rotates = is_patch & (tokens != config.center_patch_id)
@@ -1493,14 +1496,14 @@ class Molmo3Grounding(nn.Module):
         state.subpatch_index = torch.where(tokens == config.point_subpatch_id, subpatch, state.subpatch_index)
         state.last_token = tokens
         # A forced subpatch after end-of-list is remembered above but has no embedding.
-        state.last_indices = indices.masked_fill(patch[:, None] < 0, -1)
+        state.last_grounding_indices = grounding_indices.masked_fill(patch[:, None] < 0, -1)
 
         probability_rows = (end_of_list_probs != -1).nonzero(as_tuple=True)[0]
         for row, probability in zip(probability_rows.tolist(), end_of_list_probs[probability_rows].tolist()):
             if state.grounding[row].no_point is None:
                 state.grounding[row].no_point = probability
         point_rows = (location >= 0).nonzero(as_tuple=True)[0]
-        for row, point in zip(point_rows.tolist(), indices[point_rows].tolist()):
+        for row, point in zip(point_rows.tolist(), grounding_indices[point_rows].tolist()):
             state.grounding[row].point_indices.append(tuple(point))
         for row, scores in mask_scores.items():
             state.grounding[row].mask_indices.append(int(state.pooled_patch_index[row]))
@@ -1542,12 +1545,12 @@ class Molmo3Grounding(nn.Module):
         state: Molmo3GroundingState,
     ) -> torch.Tensor:
         """Resolve the current tokens, record their selections, then constrain the next-token logits."""
-        indices, end_of_list_probs = self.compute_grounding_indices(tokens, grounding_queries, state)
+        grounding_indices, end_of_list_probs = self.compute_grounding_indices(tokens, grounding_queries, state)
         mask_queries = grounding_queries[-1]
         mask_rows = (tokens == self.config.seg_mask_id).nonzero(as_tuple=True)[0]
         mask_scores = {row: self.mask_scores(mask_queries[row], row, state).cpu() for row in mask_rows.tolist()}
 
-        self.update_state(state, tokens, indices, end_of_list_probs, mask_scores)
+        self.update_state(state, tokens, grounding_indices, end_of_list_probs, mask_scores)
         logits[:, -1] = self.compute_next_token_logits(logits[:, -1], state)
         return logits
 
@@ -1736,13 +1739,13 @@ class Molmo3Model(Molmo3PreTrainedModel):
                 )
 
         # Grounding selections come from `grounding_indices` (prefill) or `grounding_state` (decoding).
-        previous_ids = previous_indices = None
+        previous_ids = previous_grounding_indices = None
         if subpatch_features is not None and grounding_indices is not None:
             previous_ids = F.pad(input_ids[:, :-1], [1, 0], value=-1)
-            previous_indices = F.pad(grounding_indices[:, :-1], [0, 0, 1, 0], value=-1)
+            previous_grounding_indices = F.pad(grounding_indices[:, :-1], [0, 0, 1, 0], value=-1)
         elif image_outputs is None and grounding_state is not None and grounding_state.cache is not None:
             previous_ids = grounding_state.last_token[:, None]
-            previous_indices = grounding_state.last_indices[:, None]
+            previous_grounding_indices = grounding_state.last_grounding_indices[:, None]
             image_features = grounding_state.cache.image_features
             subpatch_features = grounding_state.cache.subpatch_features
             pooled_patch_offsets = grounding_state.cache.pooled_patch_offsets
@@ -1752,7 +1755,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
             inputs_embeds = self.grounding.embedding(
                 inputs_embeds,
                 previous_ids=previous_ids,
-                previous_indices=previous_indices,
+                previous_grounding_indices=previous_grounding_indices,
                 image_features=image_features,
                 subpatch_features=subpatch_features,
                 pooled_patch_offsets=pooled_patch_offsets,

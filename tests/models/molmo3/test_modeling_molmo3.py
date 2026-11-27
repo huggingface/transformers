@@ -450,7 +450,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
 
             state = Molmo3GroundingState()
             output = model(**inputs, use_cache=True, grounding_state=state)
-            self.assertEqual(state.last_indices.tolist(), [[3, -1, -1], [5, -1, -1], [-1, -1, -1]])
+            self.assertEqual(state.last_grounding_indices.tolist(), [[3, -1, -1], [5, -1, -1], [-1, -1, -1]])
             self.assertEqual([g.no_point for g in state.grounding], [None, 0.5, 1.0])
             self.assertEqual(state.rotate_by.tolist(), [0, 5, 0])
             self.assertEqual(output.logits[:2, -1, config.text_config.eos_token_id].tolist(), [-1e6, -1e6])
@@ -464,8 +464,8 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                 cache=output.cache,
                 grounding_state=state,
             )
-            self.assertEqual(state.last_indices[0].tolist(), [3, state.subpatch_index[0].item(), -1])
-            self.assertEqual(state.last_indices[1:].tolist(), [[-1, -1, -1], [-1, -1, -1]])
+            self.assertEqual(state.last_grounding_indices[0].tolist(), [3, state.subpatch_index[0].item(), -1])
+            self.assertEqual(state.last_grounding_indices[1:].tolist(), [[-1, -1, -1], [-1, -1, -1]])
             self.assertEqual(output.logits[[0, 2], -1, config.point_loc_id].tolist(), [1e5, 1e5])
             self.assertEqual([g.mask_indices for g in state.grounding], [[], [5], []])
             self.assertEqual(len(state.grounding[1].mask_scores), 1)
@@ -477,7 +477,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                 cache=output.cache,
                 grounding_state=state,
             )
-            self.assertEqual(state.grounding[0].point_indices, [tuple(state.last_indices[0].tolist())])
+            self.assertEqual(state.grounding[0].point_indices, [tuple(state.last_grounding_indices[0].tolist())])
             self.assertEqual(state.grounding[1].point_indices, [])
             self.assertEqual(state.grounding[2].point_indices, [])
             self.assertEqual(output.logits[0, -1, config.center_patch_id].item(), -1e6)
