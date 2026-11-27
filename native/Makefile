@@ -1,0 +1,52 @@
+CC ?= cc
+NVCC ?= nvcc
+HIPCC ?= hipcc
+CFLAGS ?= -O2 -Wall -Wextra -std=c11
+NVCCFLAGS ?= -O2
+HIPFLAGS ?= -O2
+BUILD := build
+INCLUDES := -Iinclude
+HEADERS := include/lightformer.h include/rmsnorm_internal.h
+GPU_HEADERS := $(HEADERS) gpu/rmsnorm_kernel.h
+
+.PHONY: cpu cuda rocm test test-cuda test-rocm
+cpu: $(BUILD)/liblightformer_cpu.a
+cuda: $(BUILD)/liblightformer_cuda.a
+rocm: $(BUILD)/liblightformer_hip.a
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/cpu.o: cpu/rmsnorm.c $(HEADERS) | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(BUILD)/cuda.o: cuda/rmsnorm.cu $(GPU_HEADERS) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INCLUDES) -c $< -o $@
+
+$(BUILD)/hip.o: rocm/rmsnorm.hip $(GPU_HEADERS) | $(BUILD)
+	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -c $< -o $@
+
+$(BUILD)/liblightformer_%.a: $(BUILD)/%.o
+	$(AR) rcs $@ $<
+
+$(BUILD)/test_cpu: tests/test_rmsnorm.c $(BUILD)/liblightformer_cpu.a
+	$(CC) $(CFLAGS) $(INCLUDES) $^ -lm -o $@
+
+$(BUILD)/test_cuda.o: tests/test_rmsnorm.c include/lightformer.h | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INCLUDES) -DLF_TEST_CUDA -x cu -c $< -o $@
+
+$(BUILD)/test_cuda: $(BUILD)/test_cuda.o $(BUILD)/liblightformer_cuda.a
+	$(NVCC) $(NVCCFLAGS) $^ -o $@
+
+$(BUILD)/test_hip.o: tests/test_rmsnorm.c include/lightformer.h | $(BUILD)
+	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -DLF_TEST_HIP -x hip -c $< -o $@
+
+$(BUILD)/test_hip: $(BUILD)/test_hip.o $(BUILD)/liblightformer_hip.a
+	$(HIPCC) $(HIPFLAGS) $^ -o $@
+
+test: $(BUILD)/test_cpu
+	$<
+test-cuda: $(BUILD)/test_cuda
+	$<
+test-rocm: $(BUILD)/test_hip
+	$<
