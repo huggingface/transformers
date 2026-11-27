@@ -79,20 +79,26 @@ inputs = processor.apply_chat_template(
     processor_kwargs={"return_metadata": True},
 ).to(model.device)
 
-image_layouts = inputs.pop("image_layouts")
+layouts = inputs.pop("layouts")
 output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
 generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
 
 print(processor.decode(generated_ids[0], skip_special_tokens=True))  # <points coords="1">spoon.</points>
-groundings = processor.post_process_grounding(generated_ids, output.grounding, image_layouts=image_layouts)
+groundings = processor.post_process_grounding(generated_ids, output.grounding, layouts=layouts)
 print(groundings[0][0]["label"], groundings[0][0]["points"])  # spoon. tensor([[366.8, 281.5]])
 ```
 
 [`~Molmo3Processor.post_process_grounding`] returns, for each sequence, one dict per grounding tag of its answer, with
 its `type` and `label`: `points` (with the `image_index` and `(x, y)` pixel coordinates of each point), `points_3d`
 (adds a `depth` in meters), `points_normal`, `video_points` and `video_tracks` (with `timestamps`), or `segmentation`
-(boolean `masks` the size of their image). For a video, pass the `video_layouts` returned by the processor instead
-of the `image_layouts`.
+(boolean `masks` the size of their image). The image processor returns `image_layouts` grouped by sample, and the
+video processor returns one entry in `video_layouts` per video. With `return_metadata=True`, `Molmo3Processor`
+combines them into `layouts` with one list per prompt. Each list
+contains its images and video in placeholder order and is empty for a text-only prompt. Pass `layouts` directly to
+[`~Molmo3Processor.post_process_grounding`]. A tag pointing to both images and a video yields separate elements in
+point order. The processor packs crops and frames into `pixel_values` in the same order and pads pooling windows to
+the widest in the batch. To precompute features, call [`~Molmo3ForConditionalGeneration.get_image_features`] on
+those packed inputs.
 
 ### Multi-turn chat
 

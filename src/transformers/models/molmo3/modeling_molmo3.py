@@ -1171,7 +1171,6 @@ class Molmo3GroundingImageEncoder(nn.Module):
         self.subpatch_location_k_mlp = Molmo3GroundingKeyMLP(config)
         self.mask_affinity = Molmo3MaskAffinity(config)
 
-    # TODO: This needs refactor
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1213,7 +1212,8 @@ class Molmo3GroundingImageEncoder(nn.Module):
         conv_features = conv_features * valid.to(conv_features.dtype)
 
         keys = self.subpatch_location_k_mlp(
-            pooled_patch_hidden_states[:, :, None], subpatch_features + conv_features.to(subpatch_features.dtype)
+            pooled_patch_hidden_states[:, :, None],
+            subpatch_features + conv_features.to(subpatch_features.dtype),
         )
         subpatch_keys, location_keys = keys.split([subpatch_dim, location_dim * num_locations], dim=-1)
         diffusion_weights = self.mask_affinity(patch_features)
@@ -1688,10 +1688,6 @@ class Molmo3Model(Molmo3PreTrainedModel):
         image_grids: torch.Tensor | None = None,
         image_num_crops: torch.Tensor | None = None,
         image_position_ids: torch.Tensor | None = None,
-        pixel_values_videos: torch.Tensor | None = None,
-        video_token_pooling: torch.Tensor | None = None,
-        video_grids: torch.Tensor | None = None,
-        video_position_ids: torch.Tensor | None = None,
         grounding_indices: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
@@ -1705,9 +1701,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
     ) -> tuple | Molmo3ModelOutputWithPast:
         r"""
         image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
-            The (time, row, column) position of each ViT patch of the images.
-        video_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
-            The (time, row, column) position of each ViT patch of the videos.
+            The (time, row, column) position of each ViT patch of the image crops or video frames.
         grounding_indices (`torch.LongTensor` of shape `(batch_size, sequence_length, 3)`, *optional*):
             The `(pooled_patch_index, subpatch_index, location)` selected at each grounding token of `input_ids`, -1
             elsewhere (see [`Molmo3GroundingEmbedding.forward`]). The processor computes them for the points and masks
@@ -1720,30 +1714,25 @@ class Molmo3Model(Molmo3PreTrainedModel):
         # tokens, which the grounding head needs
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You must specify input_ids, inputs_embeds, or both")
-        if pixel_values is not None and pixel_values_videos is not None:
-            raise ValueError("pixel_values and pixel_values_videos are provided at the same time")
-        if (pixel_values is not None or pixel_values_videos is not None) and mm_encoder_outputs is not None:
-            raise ValueError(
-                "You cannot specify both pixel_values/pixel_values_videos and mm_encoder_outputs at the same time"
-            )
+        if pixel_values is not None and mm_encoder_outputs is not None:
+            raise ValueError("You cannot specify both pixel_values and mm_encoder_outputs at the same time")
         if grounding_indices is not None and input_ids is None:
             raise ValueError("grounding_indices need input_ids to locate the grounding tokens")
 
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
+        # The processor packs image crops and video frames in prompt order.
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
             mm_encoder_outputs["image"] = self.get_image_features(
-                pixel_values, image_token_pooling, image_grids, image_position_ids
-            )
-        if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
-            mm_encoder_outputs["video"] = self.get_video_features(
-                pixel_values_videos, video_token_pooling, video_grids, video_position_ids
+                pixel_values=pixel_values,
+                image_token_pooling=image_token_pooling,
+                image_grids=image_grids,
+                image_position_ids=image_position_ids,
+                return_dict=True,
             )
         image_outputs = mm_encoder_outputs.get("image")
-        if image_outputs is None:
-            image_outputs = mm_encoder_outputs.get("video")
         if image_outputs is not None and mm_token_type_ids is None:
             raise ValueError(
                 "`mm_token_type_ids` is required with images or videos: the tokens of each image attend to each other "
@@ -1930,10 +1919,6 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
         image_grids: torch.Tensor | None = None,
         image_num_crops: torch.Tensor | None = None,
         image_position_ids: torch.Tensor | None = None,
-        pixel_values_videos: torch.Tensor | None = None,
-        video_token_pooling: torch.Tensor | None = None,
-        video_grids: torch.Tensor | None = None,
-        video_position_ids: torch.Tensor | None = None,
         grounding_indices: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
@@ -1949,9 +1934,7 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
     ) -> tuple | Molmo3CausalLMOutputWithPast:
         r"""
         image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
-            The (time, row, column) position of each ViT patch of the images.
-        video_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
-            The (time, row, column) position of each ViT patch of the videos.
+            The (time, row, column) position of each ViT patch of the image crops or video frames.
         grounding_indices (`torch.LongTensor` of shape `(batch_size, sequence_length, 3)`, *optional*):
             The `(pooled_patch_index, subpatch_index, location)` selected at each grounding token of `input_ids`, -1
             elsewhere (see [`Molmo3GroundingEmbedding.forward`]). The processor computes them for the points and masks
@@ -1974,11 +1957,12 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
         >>> image = load_image(url)
         >>> messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Point to the spoon."}]}]
         >>> prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
-        >>> inputs = processor(images=[image], text=prompt, return_tensors="pt").to(model.device)
+        >>> inputs = processor(images=[image], text=prompt, return_metadata=True, return_tensors="pt").to(model.device)
+        >>> layouts = inputs.pop("layouts")
 
         >>> output = model.generate(**inputs, max_new_tokens=64, return_dict_in_generate=True)
-        >>> generated_ids = output.sequences[0, inputs["input_ids"].shape[1] :]
-        >>> processor.post_process_grounding(generated_ids, output.grounding[0], images=[image])
+        >>> generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
+        >>> processor.post_process_grounding(generated_ids, output.grounding, layouts)
         ```"""
         outputs = self.model(
             input_ids=input_ids,
@@ -1987,10 +1971,6 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
             image_grids=image_grids,
             image_num_crops=image_num_crops,
             image_position_ids=image_position_ids,
-            pixel_values_videos=pixel_values_videos,
-            video_token_pooling=video_token_pooling,
-            video_grids=video_grids,
-            video_position_ids=video_position_ids,
             grounding_indices=grounding_indices,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -2048,7 +2028,6 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
             # Only read at prefill
             for key in (
                 "image_position_ids",
-                "video_position_ids",
                 "grounding_indices",
             ):
                 model_inputs.pop(key, None)
@@ -2091,9 +2070,7 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
         search, `num_return_sequences > 1`, assisted decoding and decoding without cache are not supported, and
         `inputs_embeds` must come with their `input_ids`.
         """
-        has_images = any(
-            kwargs.get(key) is not None for key in ("pixel_values", "pixel_values_videos", "mm_encoder_outputs")
-        )
+        has_images = kwargs.get("pixel_values") is not None or kwargs.get("mm_encoder_outputs") is not None
         input_ids = kwargs.get("input_ids", kwargs.get("inputs", args[0] if args else None))
         if has_images and kwargs.get("inputs_embeds") is not None and input_ids is None:
             raise ValueError(

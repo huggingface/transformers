@@ -483,7 +483,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
 
         # Difference to Molmo2 which doesn't have position ids and layouts
         all_image_position_ids = []
-        layouts = []
+        image_layouts = []
         pooled_patch_offset = 0
         for image, grid, pooled_indices, position in zip(images, grids, pooled, positions):
             image_position_ids = get_image_position_ids(
@@ -494,9 +494,11 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             image_patch_positions = image_position_ids.reshape(-1, 3)
             is_on_grid = image_patch_positions[:, :1] == 1
             patch_positions = torch.where(is_on_grid, image_patch_positions * torch.tensor([0, 1, 1]), -1)
-            pooled_patch_offset = 0 if position == 0 else pooled_patch_offset + len(layouts[-1]["token_patch_indices"])
+            pooled_patch_offset = (
+                0 if position == 0 else pooled_patch_offset + len(image_layouts[-1]["token_patch_indices"])
+            )
 
-            layouts.append(
+            image_layouts.append(
                 {
                     "height": image.shape[-2],
                     "width": image.shape[-1],
@@ -512,7 +514,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             image_position_ids[..., 0] += 2 * position
             all_image_position_ids.append(image_position_ids)
 
-        layouts = iter(layouts)
+        image_layout_iterator = iter(image_layouts)
         data = {
             "pixel_values": torch.cat(all_crops, dim=0),
             "image_token_pooling": torch.cat(all_pooled, dim=0),
@@ -522,7 +524,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             # The layout of each image of each sample, to map between pixel coordinates and point indices (see
             # `Molmo3Processor.post_process_grounding`). Kept as a list so it stays on CPU and is never moved to the
             # processing device.
-            "image_layouts": [[next(layouts) for _ in range(count)] for count in num_images],
+            "image_layouts": [[next(image_layout_iterator) for _ in range(count)] for count in num_images],
         }
         return BatchFeature(data=data, tensor_type=return_tensors, skip_tensor_conversion=["image_layouts"])
 

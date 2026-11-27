@@ -260,7 +260,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         all_grids: list[torch.Tensor] = []
         # Difference to Molmo2 which doesn't have position ids and layouts
         all_video_position_ids: list[torch.Tensor] = []
-        layouts: list[dict] = []
+        video_layouts: list[dict] = []
         patch_offset = 0
 
         for video in videos:
@@ -301,7 +301,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
             video_position_ids = torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3)
             all_video_position_ids.append(video_position_ids)
             # All the patches of a video are on the patch grid of its frames. Its timestamps are set in `preprocess`.
-            layouts.append(
+            video_layouts.append(
                 {
                     "height": video.shape[-2],
                     "width": video.shape[-1],
@@ -321,7 +321,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
             "video_position_ids": torch.cat(all_video_position_ids, dim=0),
             # The layout of each video, to map between pixel coordinates and point indices (see
             # `Molmo3Processor.post_process_grounding`)
-            "video_layouts": layouts,
+            "video_layouts": video_layouts,
         }
         return BatchFeature(data, tensor_type=return_tensors, skip_tensor_conversion=["video_layouts"])
 
@@ -342,9 +342,11 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         return_metadata = kwargs.get("return_metadata", self.return_metadata)
         outputs = super().preprocess(videos, **{**kwargs, "return_metadata": True})
 
-        for layout, metadata, grid in zip(outputs["video_layouts"], outputs["video_metadata"], outputs["video_grids"]):
-            timestamps = self.get_frame_timestamps(metadata, int(grid[0]))
-            layout["timestamps"] = torch.tensor(timestamps, dtype=torch.float32)
+        for video_layout, video_metadata, video_grid in zip(
+            outputs["video_layouts"], outputs["video_metadata"], outputs["video_grids"]
+        ):
+            timestamps = self.get_frame_timestamps(video_metadata, int(video_grid[0]))
+            video_layout["timestamps"] = torch.tensor(timestamps, dtype=torch.float32)
 
         if not return_metadata:
             outputs.pop("video_metadata")

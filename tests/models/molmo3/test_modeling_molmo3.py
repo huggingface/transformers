@@ -582,8 +582,8 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             return_tensors="pt",
             processor_kwargs={**(processor_kwargs or {}), "return_metadata": True},
         ).to(torch_device)
-        # The image layouts are not a model input, and stay with the inputs for `post_process_grounding`
-        image_layouts = inputs.pop("image_layouts", None)
+        # Keep the layouts for `post_process_grounding`.
+        layouts = inputs.pop("layouts")
         output = self.model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
@@ -591,14 +591,12 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             return_dict_in_generate=True,
             output_logits=True,
         )
-        inputs["image_layouts"] = image_layouts
+        inputs["layouts"] = layouts
         generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
         return output, generated_ids, inputs
 
     def post_process_grounding(self, generated_ids, output, inputs):
-        return self.processor.post_process_grounding(
-            generated_ids, output.grounding, image_layouts=inputs["image_layouts"]
-        )
+        return self.processor.post_process_grounding(generated_ids, output.grounding, layouts=inputs["layouts"])
 
     # TODO: inline
     def assert_logits(self, output, expected, atol):
@@ -849,7 +847,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             text=prompt, videos=[frames], video_metadata=[video_metadata], return_metadata=True, return_tensors="pt"
         ).to(torch_device)
         inputs.pop("video_metadata")
-        video_layouts = inputs.pop("video_layouts")
+        layouts = inputs.pop("layouts")
         output = self.model.generate(
             **inputs, max_new_tokens=128, do_sample=False, return_dict_in_generate=True, output_logits=True
         )
@@ -861,9 +859,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_indices, [(37, 7, 7), (50, 7, 3)])
 
-        ((element,),) = self.processor.post_process_grounding(
-            generated_ids, output.grounding, video_layouts=video_layouts
-        )
+        ((element,),) = self.processor.post_process_grounding(generated_ids, output.grounding, layouts=layouts)
         self.assertEqual((element["type"], element["label"]), ("video_points", "towers"))
         self.assertEqual(element["timestamps"].tolist(), [0.0, 0.0])
         self.assert_points(element, [[103.7, 352.6], [382.2, 423.7]])

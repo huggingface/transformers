@@ -61,6 +61,7 @@ def prompt_selections(processor, inputs, row=0):
 @require_torchvision
 class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Molmo3Processor
+    videos_input_name = "pixel_values"
     model_id = MOLMO3_CHECKPOINT
 
     # As in Molmo2, `pixel_values` concatenates the crops of all images and videos are sampled at most at `max_fps`
@@ -68,6 +69,9 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     test_apply_chat_template_video_frame_sampling = (
         test_processing_molmo2.Molmo2ProcessorTest.test_apply_chat_template_video_frame_sampling
     )
+
+    def get_video_frame_counts(self, inputs):
+        return inputs["image_num_crops"]
 
     @classmethod
     def _setup_tokenizer(cls):
@@ -262,7 +266,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_tensors="pt",
             processor_kwargs={"return_metadata": True},
         )
-        ((layout,),) = inputs["image_layouts"]
+        ((layout,),) = inputs["layouts"]
         self.assertEqual((layout["height"], layout["width"]), (120, 90))
         point_indices, _ = prompt_selections(processor, inputs)
         # The points are listed in the order of their image tokens
@@ -270,9 +274,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
         grounding = Molmo3GroundingOutput(point_indices=point_indices, mask_indices=[], mask_scores=[])
-        ((element,),) = processor.post_process_grounding(
-            [generated_ids], [grounding], image_layouts=inputs["image_layouts"]
-        )
+        ((element,),) = processor.post_process_grounding([generated_ids], [grounding], layouts=inputs["layouts"])
         self.assertEqual(element["image_index"].tolist(), [0, 0])
         for x, y in [(80, 10), (9, 108)]:
             distances = (element["points"] - torch.tensor([x, y])).abs().max(-1).values
@@ -294,18 +296,158 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         }
         # The layouts and the metadata are only returned when asked for
         self.assertNotIn("video_metadata", processor(**call_kwargs))
-        self.assertNotIn("video_layouts", processor(**call_kwargs))
+        self.assertNotIn("layouts", processor(**call_kwargs))
         inputs = processor(**call_kwargs, return_metadata=True)
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
         point_indices, _ = prompt_selections(processor, inputs)
         grounding = Molmo3GroundingOutput(point_indices=point_indices, mask_indices=[], mask_scores=[])
-        ((element,),) = processor.post_process_grounding(
-            [generated_ids], [grounding], video_layouts=inputs["video_layouts"]
-        )
+        ((element,),) = processor.post_process_grounding([generated_ids], [grounding], layouts=inputs["layouts"])
         self.assertEqual(element["type"], "video_points")
         self.assertEqual(element["timestamps"].tolist(), [2.0])
         torch.testing.assert_close(element["points"], torch.tensor([[20.0, 50.0]]), atol=4, rtol=0)
+
+    def test_grounding_layouts_for_mixed_batch(self):
+        processor = self.get_processor()
+        tag = f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}"/>'
+        inputs = processor(
+            text=[processor.video_token + tag, "Text only", processor.image_token + tag],
+            videos=[np.zeros((2, 60, 80, 3), dtype=np.uint8)],
+            video_metadata=[{"total_num_frames": 2, "fps": 1.0, "frames_indices": [0, 1]}],
+            images=[[], [], [self.image()]],
+            grounding=[
+                [{"coordinates": [{"time": 1.0, "x": 20, "y": 50}]}],
+                [],
+                [{"coordinates": [{"x": 30, "y": 70}]}],
+            ],
+            padding=True,
+            return_tensors="pt",
+            return_metadata=True,
+        )
+        generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
+        groundings = [
+            Molmo3GroundingOutput(
+                point_indices=prompt_selections(processor, inputs, row)[0], mask_indices=[], mask_scores=[]
+            )
+            for row in range(3)
+        ]
+        (video_points,), text_only_grounding, (image_points,) = processor.post_process_grounding(
+            [generated_ids, [], generated_ids],
+            groundings,
+            layouts=inputs.layouts,
+        )
+        self.assertEqual(text_only_grounding, [])
+        self.assertEqual(video_points["timestamps"].tolist(), [1.0])
+        self.assertEqual(image_points["image_index"].tolist(), [0])
+        torch.testing.assert_close(video_points["points"], torch.tensor([[20.0, 50.0]]), atol=4, rtol=0)
+        torch.testing.assert_close(image_points["points"], torch.tensor([[30.0, 70.0]]), atol=6, rtol=0)
+
+    def test_interleaved_grounding_layouts(self):
+        processor = self.get_processor()
+        point = POINT_PATCH + POINT_SUBPATCH + POINT_LOC
+        tag = f'<points coords="{point}1{point}2{point}3{POINT_PATCH}"/>'
+        coordinates = [
+            {"mm_ix": 0, "x": 30, "y": 70},
+            {"time": 1.0, "x": 20, "y": 50},
+            {"mm_ix": 1, "x": 10, "y": 30},
+        ]
+        inputs = processor(
+            text=processor.image_token + processor.video_token + processor.image_token + tag,
+            images=[[self.image(), self.image(height=60, width=80)]],
+            videos=[np.zeros((2, 60, 80, 3), dtype=np.uint8)],
+            video_metadata=[{"total_num_frames": 2, "fps": 1.0, "frames_indices": [0, 1]}],
+            grounding=[[{"coordinates": coordinates}]],
+            return_metadata=True,
+            return_tensors="pt",
+        )
+        (prompt_layouts,) = inputs.layouts
+        first_image_layout, video_layout, second_image_layout = prompt_layouts
+        self.assertEqual(first_image_layout["pooled_patch_offset"], 0)
+        self.assertEqual(video_layout["pooled_patch_offset"], len(first_image_layout["token_patch_indices"]))
+        self.assertEqual(
+            second_image_layout["pooled_patch_offset"],
+            video_layout["pooled_patch_offset"] + len(video_layout["token_patch_indices"]),
+        )
+
+        point_indices, _ = prompt_selections(processor, inputs)
+        num_tokens, pooling_size = inputs.image_token_pooling.shape
+        grounding = Molmo3GroundingOutput(
+            point_indices=point_indices,
+            mask_indices=[point_indices[-1][0]],
+            mask_scores=[torch.ones(num_tokens, pooling_size, processor.patch_location**2)],
+        )
+        mask_tag = f'<seg coords="{POINT_PATCH}{SEG_MASK}">last image</seg>'
+        generated_ids = processor.tokenizer.encode(tag + mask_tag + "<|im_end|>", add_special_tokens=False)
+        (elements,) = processor.post_process_grounding([generated_ids], [grounding], inputs.layouts)
+        *point_elements, segmentation = elements
+        self.assertEqual(segmentation["type"], "segmentation")
+        self.assertEqual(segmentation["image_index"].tolist(), [1])
+        self.assertEqual(tuple(segmentation["masks"][0].shape), (60, 80))
+        self.assertEqual([element["type"] for element in point_elements], ["points", "video_points", "points"])
+        self.assertEqual(point_elements[0]["image_index"].tolist(), [0])
+        self.assertEqual(point_elements[1]["timestamps"].tolist(), [1.0])
+        self.assertEqual(point_elements[2]["image_index"].tolist(), [1])
+        for element, coordinate in zip(point_elements, coordinates, strict=True):
+            expected = torch.tensor([[coordinate["x"], coordinate["y"]]], dtype=torch.float32)
+            torch.testing.assert_close(element["points"], expected, atol=6, rtol=0)
+
+    def test_image_and_video_packed_in_prompt_order(self):
+        processor = self.get_processor()
+        images = [self.image(), self.image(height=60, width=80)]
+        frames = np.zeros((2, 60, 80, 3), dtype=np.uint8)
+        video_kwargs = {
+            "videos": [frames],
+            "video_metadata": [{"total_num_frames": 2, "fps": 1.0, "frames_indices": [0, 1]}],
+            "do_sample_frames": False,
+        }
+        image_prompt = processor.image_token * len(images)
+        image_inputs = processor(text=image_prompt, images=[images], return_tensors="pt")
+        video_inputs = processor(text=processor.video_token, **video_kwargs, return_tensors="pt")
+        for video_first in (True, False):
+            prompts = (
+                [processor.video_token, "Text only", image_prompt]
+                if video_first
+                else [image_prompt, "Text only", processor.video_token]
+            )
+            inputs = processor(
+                text=prompts,
+                images=[[], [], images] if video_first else [images, [], []],
+                **video_kwargs,
+                padding=True,
+                return_tensors="pt",
+            )
+            # Putting the same placeholders in one prompt yields the same packed vision inputs.
+            single_prompt_inputs = processor(
+                text=" ".join(prompts), images=[images], **video_kwargs, return_tensors="pt"
+            )
+            for key in ("image_grids", "image_num_crops", "pixel_values", "image_position_ids", "image_token_pooling"):
+                torch.testing.assert_close(single_prompt_inputs[key], inputs[key])
+            self.assertNotIn("pixel_values_videos", inputs)
+            image_pixels, video_pixels = image_inputs.pixel_values, video_inputs.pixel_values
+            image_token_pooling = torch.nn.functional.pad(image_inputs.image_token_pooling, (0, 5), value=-1)
+            video_token_pooling = video_inputs.image_token_pooling
+            if video_first:
+                pixel_values = [video_pixels, image_pixels]
+                position_ids = [video_inputs.image_position_ids, image_inputs.image_position_ids]
+                first_token_pooling, second_token_pooling = video_token_pooling, image_token_pooling
+            else:
+                pixel_values = [image_pixels, video_pixels]
+                position_ids = [image_inputs.image_position_ids, video_inputs.image_position_ids]
+                first_token_pooling, second_token_pooling = image_token_pooling, video_token_pooling
+            patch_offset = pixel_values[0].shape[0] * pixel_values[0].shape[1]
+            token_pooling = torch.cat(
+                (first_token_pooling, torch.where(second_token_pooling >= 0, second_token_pooling + patch_offset, -1))
+            )
+            ordered_inputs = (video_inputs, image_inputs) if video_first else (image_inputs, video_inputs)
+            torch.testing.assert_close(
+                inputs.image_grids, torch.cat([visual_inputs.image_grids for visual_inputs in ordered_inputs])
+            )
+            torch.testing.assert_close(
+                inputs.image_num_crops, torch.cat([visual_inputs.image_num_crops for visual_inputs in ordered_inputs])
+            )
+            torch.testing.assert_close(inputs.pixel_values, torch.cat(pixel_values))
+            torch.testing.assert_close(inputs.image_position_ids, torch.cat(position_ids))
+            torch.testing.assert_close(inputs.image_token_pooling, token_pooling)
 
     def test_video_prompt_timestamp_rounding(self):
         processor = self.get_processor()
@@ -319,11 +461,12 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_metadata=True,
         )
         # 3/20 and 17/20 would render as 0.2 and 0.9 if rounded to float32 before formatting.
-        _, rows, cols = inputs["video_grids"][0].tolist()
-        patches = processor.image_patch_token * (rows * cols)
+        num_frames = inputs["image_num_crops"][0].item()
+        num_tokens = inputs["image_token_pooling"].shape[0] // num_frames
+        patches = processor.image_patch_token * num_tokens
         expected = f"{processor.frame_start_token}0.1 {patches} 0.8 {patches}{processor.frame_end_token}"
         self.assertIn(expected, processor.decode(inputs["input_ids"][0]))
-        torch.testing.assert_close(inputs["video_layouts"][0]["timestamps"], torch.tensor([0.15, 0.85]))
+        torch.testing.assert_close(inputs["layouts"][0][0]["timestamps"], torch.tensor([0.15, 0.85]))
 
     @require_torch
     def test_mm_token_type_ids_image_then_video(self):
@@ -384,7 +527,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             mask_scores=[torch.ones(num_tokens, pooling, processor.patch_location**2)],
         )
         ((points, segmentation),) = processor.post_process_grounding(
-            [generated_ids], [grounding], image_layouts=inputs["image_layouts"]
+            [generated_ids], [grounding], layouts=inputs["layouts"]
         )
 
         self.assertEqual((points["type"], points["label"]), ("points", "a dot"))
@@ -420,7 +563,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             point_indices=[(1, 0, 0), (0, 0, 0), (2, 0, 0), (1, 0, 0)], mask_indices=[], mask_scores=[]
         )
         ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
-        ((element,),) = processor.post_process_grounding([ids], [grounding], image_layouts=[[layout]])
+        ((element,),) = processor.post_process_grounding([ids], [grounding], layouts=[[layout]])
         self.assertEqual((element["type"], element["label"]), ("points_3d", "dots"))
         torch.testing.assert_close(element["points"], torch.tensor([[5.0, 5.0], [45.0, 5.0]]))
         torch.testing.assert_close(element["depth"], torch.tensor([2.5, 4.5]))
@@ -442,9 +585,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_metadata=True,
             return_tensors="pt",
         )
-        layout_sizes = [
-            [(layout["height"], layout["width"]) for layout in sample] for sample in inputs["image_layouts"]
-        ]
+        layout_sizes = [[(layout["height"], layout["width"]) for layout in sample] for sample in inputs["layouts"]]
         self.assertEqual(layout_sizes, sizes)
 
         generated_ids = processor.tokenizer(
@@ -456,7 +597,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             )
             for row in range(len(text))
         ]
-        elements = processor.post_process_grounding(generated_ids, groundings, image_layouts=inputs["image_layouts"])
+        elements = processor.post_process_grounding(generated_ids, groundings, layouts=inputs["layouts"])
         for (element,), points in zip(elements, coordinates):
             self.assertEqual(element["image_index"].tolist(), [points[0]["mm_ix"]])
             expected = torch.tensor([[points[0]["x"], points[0]["y"]]], dtype=torch.float32)
