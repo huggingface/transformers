@@ -1604,18 +1604,17 @@ class Molmo3Model(Molmo3PreTrainedModel):
         image_outputs: BaseModelOutputWithPooling = self.vision_tower(pixel_values, **kwargs)
         patch_features = torch.cat(
             [
-                # TODO: this looks weird
                 image_outputs.hidden_states[layer + 1 if layer >= 0 else layer]
                 for layer in self.config.adapter_config.vision_feature_layer
             ],
             dim=-1,
         )
+
+        # Difference from Molmo2: position embeddings are added before pooling
         position_embeddings = self.patch_position_embedding(image_position_ids.clamp(min=0))
         patch_features = patch_features + position_embeddings.to(patch_features.dtype)
-
         pooled_features = self.multi_modal_projector(patch_features, image_token_pooling).last_hidden_state
         split_sizes = (image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]).tolist()
-        # TODO: we usually don't have these classes
         return Molmo3ImageFeaturesOutput(
             last_hidden_state=image_outputs.last_hidden_state,
             pooler_output=torch.split(pooled_features, split_sizes),
@@ -1625,17 +1624,31 @@ class Molmo3Model(Molmo3PreTrainedModel):
             token_pooling=image_token_pooling,
         )
 
-    def get_placeholder_mask(self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features):
-        """The high- and low-resolution image tokens and the video tokens, which take the image features."""
-        special_image_mask = self.get_token_type_masks(
-            input_ids, inputs_embeds, [self.config.image_patch_id, self.config.image_low_res_id]
-        ).any(-1)
+    def get_placeholder_mask(
+        self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
+    ):
+        """
+        Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token
+        count is equal to the length of multimodal features. If the lengths are different, an error is raised. The
+        placeholders are the high- and low-resolution image tokens, which are also used for video frames.
+        """
+        image_token_ids = torch.tensor(
+            [self.config.image_patch_id, self.config.image_low_res_id], dtype=torch.long, device=inputs_embeds.device
+        )
+        if input_ids is None:
+            special_image_mask = inputs_embeds[..., None, :] == self.get_input_embeddings()(image_token_ids)
+            special_image_mask = special_image_mask.all(-1).any(-1)
+        else:
+            special_image_mask = (input_ids[..., None] == image_token_ids).any(-1)
+
         n_image_tokens = special_image_mask.sum()
+        n_image_features = image_features.shape[0]
+        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
         torch_compilable_check(
             n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
-            f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {image_features.shape[0]}",
+            f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}",
         )
-        return special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        return special_image_mask
 
     @can_return_tuple
     @auto_docstring
@@ -1710,11 +1723,6 @@ class Molmo3Model(Molmo3PreTrainedModel):
                 "bidirectionally. The processor returns them."
             )
 
-        block_sequence_ids = None
-        is_prefill = cache is None or not cache.is_initialized or image_outputs is not None
-        if mm_token_type_ids is not None and is_prefill:
-            block_sequence_ids = get_block_sequence_ids_for_mask(mm_token_type_ids, device=inputs_embeds.device)
-
         image_features = token_pooling = subpatch_features = pooled_patch_offsets = None
         if image_outputs is not None:
             image_features = torch.cat(image_outputs.pooler_output, dim=0).to(inputs_embeds.device)
@@ -1727,37 +1735,44 @@ class Molmo3Model(Molmo3PreTrainedModel):
                     special_image_mask[..., 0],
                 )
 
-        # Each grounding selection is added to the embedding of the token after it: the selections of the prompt come
-        # from `grounding_indices`, and at a decoding step, the selection of the last token from the grounding state
+        # Grounding selections come from `grounding_indices` (prefill) or `grounding_state` (decoding).
+        previous_ids = previous_indices = None
         if subpatch_features is not None and grounding_indices is not None:
+            previous_ids = F.pad(input_ids[:, :-1], [1, 0], value=-1)
+            previous_indices = F.pad(grounding_indices[:, :-1], [0, 0, 1, 0], value=-1)
+        elif image_outputs is None and grounding_state is not None and grounding_state.cache is not None:
+            previous_ids = grounding_state.last_token[:, None]
+            previous_indices = grounding_state.last_indices[:, None]
+            image_features = grounding_state.cache.image_features
+            subpatch_features = grounding_state.cache.subpatch_features
+            pooled_patch_offsets = grounding_state.cache.pooled_patch_offsets
+
+        # Each grounding selection is added to the embedding of the token after it.
+        if previous_ids is not None:
             inputs_embeds = self.grounding.embedding(
                 inputs_embeds,
-                previous_ids=F.pad(input_ids[:, :-1], [1, 0], value=-1),
-                previous_indices=F.pad(grounding_indices[:, :-1], [0, 0, 1, 0], value=-1),
+                previous_ids=previous_ids,
+                previous_indices=previous_indices,
                 image_features=image_features,
                 subpatch_features=subpatch_features,
                 pooled_patch_offsets=pooled_patch_offsets,
             )
-        elif image_outputs is None and grounding_state is not None and grounding_state.cache is not None:
-            inputs_embeds = self.grounding.embedding(
-                inputs_embeds,
-                previous_ids=grounding_state.last_token[:, None],
-                previous_indices=grounding_state.last_indices[:, None],
-                image_features=grounding_state.cache.image_features,
-                subpatch_features=grounding_state.cache.subpatch_features,
-                pooled_patch_offsets=grounding_state.cache.pooled_patch_offsets,
-            )
 
-        # TODO: format as other causal mask calls
-        # An already prepared 4D mask (e.g. from `generate`) is returned as is by `create_causal_mask`
-        causal_mask = create_causal_mask(
-            config=self.config.get_text_config(),
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-            block_sequence_ids=block_sequence_ids,
-        )
+        mask_kwargs = {
+            "config": self.config.get_text_config(),
+            "inputs_embeds": inputs_embeds,
+            "attention_mask": attention_mask,
+            "cache": cache,
+            "position_ids": position_ids,
+        }
+
+        # Only the prompt has image tokens, so the decoding steps are causal
+        is_prefill = cache is None or not cache.is_initialized or image_outputs is not None
+        if mm_token_type_ids is not None and is_prefill:
+            mask_kwargs["block_sequence_ids"] = get_block_sequence_ids_for_mask(
+                mm_token_type_ids, device=inputs_embeds.device
+            )
+        causal_mask = create_causal_mask(**mask_kwargs)
 
         outputs = self.language_model(
             attention_mask=causal_mask,
@@ -1771,7 +1786,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
         grounding_queries = None
         if grounding_state is not None:
             grounding_hidden_states = self.grounding.norm(outputs.pre_norm_hidden_state)
-            if image_features is not None and input_ids is not None:
+            if image_outputs is not None and input_ids is not None:
                 grounding_state.reset(
                     self.grounding.image_encoder(
                         input_ids,
@@ -1818,17 +1833,6 @@ class Molmo3Model(Molmo3PreTrainedModel):
         return self.get_image_features(
             pixel_values_videos, video_token_pooling, image_grids, video_position_ids, **kwargs
         )
-
-    def get_token_type_masks(
-        self, input_ids: torch.LongTensor | None, inputs_embeds: torch.Tensor, token_ids: list[int]
-    ) -> torch.BoolTensor:
-        """`(batch_size, sequence_length, len(token_ids))`: where each of `token_ids` is, from `input_ids` or, without
-        them, from the embeddings (before the image features replace those of the image tokens)."""
-        token_ids = torch.tensor(token_ids, device=inputs_embeds.device)
-        if input_ids is not None:
-            return input_ids[..., None] == token_ids
-        embeddings = self.get_input_embeddings()(token_ids)
-        return (inputs_embeds[..., None, :] == embeddings).all(-1)
 
 
 @auto_docstring(
