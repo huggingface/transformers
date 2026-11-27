@@ -462,7 +462,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             expected = torch.tensor([[points[0]["x"], points[0]["y"]]], dtype=torch.float32)
             torch.testing.assert_close(element["points"], expected, atol=6, rtol=0)
 
-    def test_image_patch_position_ids_per_sample(self):
+    def test_image_position_ids_per_sample(self):
         """The time position of the image patches continues across the images of a sample, not of the batch, in the
         processor and in the image processor given the images nested per sample."""
         processor = self.get_processor()
@@ -474,13 +474,13 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             padding=True,
             return_tensors="pt",
         )
-        positions = single["image_patch_position_ids"]
+        positions = single["image_position_ids"]
         num_crops = positions.shape[0]
         shifted = positions.clone()
         shifted[..., 0] += 2
-        torch.testing.assert_close(inputs["image_patch_position_ids"][:num_crops], positions)
-        torch.testing.assert_close(inputs["image_patch_position_ids"][num_crops : 2 * num_crops], shifted)
-        torch.testing.assert_close(inputs["image_patch_position_ids"][2 * num_crops :], positions)
+        torch.testing.assert_close(inputs["image_position_ids"][:num_crops], positions)
+        torch.testing.assert_close(inputs["image_position_ids"][num_crops : 2 * num_crops], shifted)
+        torch.testing.assert_close(inputs["image_position_ids"][2 * num_crops :], positions)
 
         image_inputs = processor.image_processor([[image, image], [image]], return_tensors="pt")
-        torch.testing.assert_close(image_inputs["image_patch_position_ids"], inputs["image_patch_position_ids"])
+        torch.testing.assert_close(image_inputs["image_position_ids"], inputs["image_position_ids"])

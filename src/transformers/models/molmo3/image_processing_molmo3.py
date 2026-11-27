@@ -195,7 +195,7 @@ def build_resized_image(
     return resized, resized_index_grid
 
 
-def get_image_patch_position_ids(
+def get_image_position_ids(
     height: int, width: int, max_crops: int, overlap_margins: list[int], crop_size: int, patch_size: int
 ) -> torch.Tensor:
     """
@@ -245,7 +245,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
         "image_token_pooling",
         "image_grids",
         "image_num_crops",
-        "image_patch_position_ids",
+        "image_position_ids",
     ]
     resample = PILImageResampling.BILINEAR
     image_mean = IMAGENET_STANDARD_MEAN
@@ -481,17 +481,17 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             all_crops.append(crops)
             patch_offset += crops.shape[0] * crops.shape[1]
 
-        # Difference to Molmo2 which doesn't have patch_position_ids and layouts
-        patch_position_ids = []
+        # Difference to Molmo2 which doesn't have position ids and layouts
+        all_image_position_ids = []
         layouts = []
         pooled_patch_offset = 0
         for image, grid, pooled_indices, position in zip(images, grids, pooled, positions):
-            image_patch_position_ids = get_image_patch_position_ids(
+            image_position_ids = get_image_position_ids(
                 image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
             )
 
             # The patches of the high-resolution crops, outside the overlap margins, are on the patch grid
-            image_patch_positions = image_patch_position_ids.reshape(-1, 3)
+            image_patch_positions = image_position_ids.reshape(-1, 3)
             is_on_grid = image_patch_positions[:, :1] == 1
             patch_positions = torch.where(is_on_grid, image_patch_positions * torch.tensor([0, 1, 1]), -1)
             pooled_patch_offset = 0 if position == 0 else pooled_patch_offset + len(layouts[-1]["token_patch_indices"])
@@ -509,8 +509,8 @@ class Molmo3ImageProcessor(TorchvisionBackend):
                 }
             )
             # Each image of a sample takes two time steps: one for its global crop and one for its high-resolution crops
-            image_patch_position_ids[..., 0] += 2 * position
-            patch_position_ids.append(image_patch_position_ids)
+            image_position_ids[..., 0] += 2 * position
+            all_image_position_ids.append(image_position_ids)
 
         layouts = iter(layouts)
         data = {
@@ -518,7 +518,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             "image_token_pooling": torch.cat(all_pooled, dim=0),
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
-            "image_patch_position_ids": torch.cat(patch_position_ids).to(device),
+            "image_position_ids": torch.cat(all_image_position_ids).to(device),
             # The layout of each image of each sample, to map between pixel coordinates and point indices (see
             # `Molmo3Processor.post_process_grounding`). Kept as a list so it stays on CPU and is never moved to the
             # processing device.

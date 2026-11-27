@@ -128,7 +128,7 @@ class Molmo3VisionText2TextModelTester(VLMModelTester):
             "image_token_pooling": image_token_pooling,
             "image_grids": torch.tensor([[4, 4, 4, 4]] * batch_size, device=torch_device),
             "image_num_crops": torch.ones(batch_size, dtype=torch.long, device=torch_device),
-            "image_patch_position_ids": positions.repeat(batch_size, 1, 1).to(torch_device),
+            "image_position_ids": positions.repeat(batch_size, 1, 1).to(torch_device),
         }
 
     def get_config(self):
@@ -351,7 +351,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             "pixel_values_videos": inputs_dict["pixel_values"],
             "video_token_pooling": inputs_dict["image_token_pooling"],
             "video_grids": torch.tensor([[2, 4, 4]] * batch_size, device=torch_device),
-            "video_patch_position_ids": inputs_dict["image_patch_position_ids"],
+            "video_position_ids": inputs_dict["image_position_ids"],
         }
         return config, inputs_dict
 
@@ -365,7 +365,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             input_ids = inputs_dict.pop("input_ids")
             for key in ("pixel_values", "image_token_pooling", "image_grids", "image_num_crops"):
                 inputs_dict.pop(key, None)
-            inputs_dict.pop("image_patch_position_ids", None)
+            inputs_dict.pop("image_position_ids", None)
             inputs_dict.pop("mm_token_type_ids", None)
             gen_kwargs = {
                 "return_dict_in_generate": True,
@@ -396,7 +396,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                 "image_token_pooling": input_dict["image_token_pooling"][:num_image_tokens],
                 "image_grids": input_dict["image_grids"][:1],
                 "image_num_crops": input_dict["image_num_crops"][:1],
-                "image_patch_position_ids": input_dict["image_patch_position_ids"][:1],
+                "image_position_ids": input_dict["image_position_ids"][:1],
                 "mm_token_type_ids": input_dict["mm_token_type_ids"][:1],
             }
             _ = model(**single)
@@ -496,7 +496,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             "image_token_pooling": inputs_dict["image_token_pooling"][:num_image_tokens],
             "image_grids": inputs_dict["image_grids"][:1],
             "image_num_crops": inputs_dict["image_num_crops"][:1],
-            "image_patch_position_ids": inputs_dict["image_patch_position_ids"][:1],
+            "image_position_ids": inputs_dict["image_position_ids"][:1],
             "mm_token_type_ids": inputs_dict["mm_token_type_ids"][:1],
         }
         # A mask, then a point, then the end of the points

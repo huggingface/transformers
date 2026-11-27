@@ -155,7 +155,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
     do_sample_frames = True
     max_fps = 2
     valid_kwargs = Molmo3VideoProcessorKwargs
-    model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids", "video_patch_position_ids"]
+    model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids", "video_position_ids"]
     do_resize = True
     do_rescale = True
     do_normalize = True
@@ -258,8 +258,8 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         all_crops: list[torch.Tensor] = []
         all_pooled: list[torch.Tensor] = []
         all_grids: list[torch.Tensor] = []
-        # Difference to Molmo2 which doesn't have all_video_patch_position_ids and layouts
-        all_video_patch_position_ids: list[torch.Tensor] = []
+        # Difference to Molmo2 which doesn't have position ids and layouts
+        all_video_position_ids: list[torch.Tensor] = []
         layouts: list[dict] = []
         patch_offset = 0
 
@@ -298,15 +298,15 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
                 torch.arange(crop_patches, device=patches.device),
                 indexing="ij",
             )
-            video_patch_position_ids = torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3)
-            all_video_patch_position_ids.append(video_patch_position_ids)
+            video_position_ids = torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3)
+            all_video_position_ids.append(video_position_ids)
             # All the patches of a video are on the patch grid of its frames. Its timestamps are set in `preprocess`.
             layouts.append(
                 {
                     "height": video.shape[-2],
                     "width": video.shape[-1],
                     "token_patch_indices": token_patch_indices.cpu(),
-                    "patch_positions": video_patch_position_ids.reshape(-1, 3).cpu(),
+                    "patch_positions": video_position_ids.reshape(-1, 3).cpu(),
                     "grid_size": (crop_patches, crop_patches),
                     "num_low_res_tokens": 0,
                     "pooled_patch_offset": 0,
@@ -318,7 +318,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
             "pixel_values_videos": torch.cat(all_crops, dim=0),
             "video_token_pooling": torch.cat(all_pooled, dim=0),
             "video_grids": torch.stack(all_grids, dim=0),
-            "video_patch_position_ids": torch.cat(all_video_patch_position_ids, dim=0),
+            "video_position_ids": torch.cat(all_video_position_ids, dim=0),
             # The layout of each video, to map between pixel coordinates and point indices (see
             # `Molmo3Processor.post_process_grounding`)
             "video_layouts": layouts,

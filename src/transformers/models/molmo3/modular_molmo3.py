@@ -1357,11 +1357,11 @@ class Molmo3Model(Molmo2Model):
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
-        image_patch_position_ids: torch.Tensor,
+        image_position_ids: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Molmo3ImageFeaturesOutput:
         r"""
-        image_patch_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`):
+        image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`):
             The (time, row, column) position of each ViT patch.
         """
         image_outputs: BaseModelOutputWithPooling = self.vision_tower(pixel_values, **kwargs)
@@ -1373,7 +1373,7 @@ class Molmo3Model(Molmo2Model):
             ],
             dim=-1,
         )
-        position_embeddings = self.patch_position_embedding(image_patch_position_ids.clamp(min=0))
+        position_embeddings = self.patch_position_embedding(image_position_ids.clamp(min=0))
         patch_features = patch_features + position_embeddings.to(patch_features.dtype)
 
         pooled_features = self.multi_modal_projector(patch_features, image_token_pooling).last_hidden_state
@@ -1398,11 +1398,11 @@ class Molmo3Model(Molmo2Model):
         pixel_values_videos: torch.Tensor,
         video_token_pooling: torch.Tensor,
         video_grids: torch.Tensor,
-        video_patch_position_ids: torch.Tensor,
+        video_position_ids: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Molmo3ImageFeaturesOutput:
         r"""
-        video_patch_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`):
+        video_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`):
             The (time, row, column) position of each ViT patch.
         """
         # Video frames only go through the low-res path: `num_frames` frames of `rows x cols` tokens, no high-res crops.
@@ -1410,7 +1410,7 @@ class Molmo3Model(Molmo2Model):
         # TODO: can we avoid this?
         image_grids = torch.stack([num_frames * rows, cols, torch.zeros_like(cols), torch.zeros_like(cols)], dim=-1)
         return self.get_image_features(
-            pixel_values_videos, video_token_pooling, image_grids, video_patch_position_ids, **kwargs
+            pixel_values_videos, video_token_pooling, image_grids, video_position_ids, **kwargs
         )
 
     def get_token_type_masks(
@@ -1446,11 +1446,11 @@ class Molmo3Model(Molmo2Model):
         image_token_pooling: torch.Tensor | None = None,
         image_grids: torch.Tensor | None = None,
         image_num_crops: torch.Tensor | None = None,
-        image_patch_position_ids: torch.Tensor | None = None,
+        image_position_ids: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_token_pooling: torch.Tensor | None = None,
         video_grids: torch.Tensor | None = None,
-        video_patch_position_ids: torch.Tensor | None = None,
+        video_position_ids: torch.Tensor | None = None,
         grounding_indices: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
@@ -1463,9 +1463,9 @@ class Molmo3Model(Molmo2Model):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Molmo3ModelOutputWithPast:
         r"""
-        image_patch_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
+        image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the images.
-        video_patch_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
+        video_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the videos.
         grounding_indices (`torch.LongTensor` of shape `(batch_size, sequence_length, 3)`, *optional*):
             The `(pooled_patch_index, subpatch_index, location)` selected at each grounding token of `input_ids`, -1
@@ -1494,11 +1494,11 @@ class Molmo3Model(Molmo2Model):
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
             mm_encoder_outputs["image"] = self.get_image_features(
-                pixel_values, image_token_pooling, image_grids, image_patch_position_ids
+                pixel_values, image_token_pooling, image_grids, image_position_ids
             )
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
             mm_encoder_outputs["video"] = self.get_video_features(
-                pixel_values_videos, video_token_pooling, video_grids, video_patch_position_ids
+                pixel_values_videos, video_token_pooling, video_grids, video_position_ids
             )
         image_outputs = mm_encoder_outputs.get("image")
         if image_outputs is None:
@@ -1612,16 +1612,15 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
-        # TODO: check that image_patch_position_ids is best way to do this (standard), check videos as well
-        image_patch_position_ids: torch.Tensor,
+        image_position_ids: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
-        image_patch_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`):
+        image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`):
             The (time, row, column) position of each ViT patch.
         """
         return self.model.get_image_features(
-            pixel_values, image_token_pooling, image_grids, image_patch_position_ids, **kwargs
+            pixel_values, image_token_pooling, image_grids, image_position_ids, **kwargs
         )
 
     @auto_docstring
@@ -1630,15 +1629,15 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         pixel_values_videos: torch.Tensor,
         video_token_pooling: torch.Tensor,
         video_grids: torch.Tensor,
-        video_patch_position_ids: torch.Tensor,
+        video_position_ids: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
-        video_patch_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`):
+        video_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`):
             The (time, row, column) position of each ViT patch.
         """
         return self.model.get_video_features(
-            pixel_values_videos, video_token_pooling, video_grids, video_patch_position_ids, **kwargs
+            pixel_values_videos, video_token_pooling, video_grids, video_position_ids, **kwargs
         )
 
     @can_return_tuple
@@ -1651,11 +1650,11 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         image_token_pooling: torch.Tensor | None = None,
         image_grids: torch.Tensor | None = None,
         image_num_crops: torch.Tensor | None = None,
-        image_patch_position_ids: torch.Tensor | None = None,
+        image_position_ids: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_token_pooling: torch.Tensor | None = None,
         video_grids: torch.Tensor | None = None,
-        video_patch_position_ids: torch.Tensor | None = None,
+        video_position_ids: torch.Tensor | None = None,
         grounding_indices: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
@@ -1670,9 +1669,9 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Molmo3CausalLMOutputWithPast:
         r"""
-        image_patch_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
+        image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the images.
-        video_patch_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
+        video_position_ids (`torch.Tensor` of shape `(num_frames, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the videos.
         grounding_indices (`torch.LongTensor` of shape `(batch_size, sequence_length, 3)`, *optional*):
             The `(pooled_patch_index, subpatch_index, location)` selected at each grounding token of `input_ids`, -1
@@ -1708,11 +1707,11 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
             image_token_pooling=image_token_pooling,
             image_grids=image_grids,
             image_num_crops=image_num_crops,
-            image_patch_position_ids=image_patch_position_ids,
+            image_position_ids=image_position_ids,
             pixel_values_videos=pixel_values_videos,
             video_token_pooling=video_token_pooling,
             video_grids=video_grids,
-            video_patch_position_ids=video_patch_position_ids,
+            video_position_ids=video_position_ids,
             grounding_indices=grounding_indices,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -1725,9 +1724,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
             **kwargs,
         )
 
-        hidden_states = outputs.last_hidden_state
-        # Only compute necessary logits, and do not upcast them to float if we are not computing the loss
-        hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
+        hidden_states = slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
         if grounding_state is not None and grounding_state.cache is not None and input_ids is not None:
@@ -1768,6 +1765,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
                 "With images or videos, `generate` needs `input_ids` along with `inputs_embeds`: the grounding head "
                 "reads the positions of the image tokens from them."
             )
+
         grounding_state = kwargs.pop("grounding_state", None)
         if has_images and grounding_state is None:
             generation_config = kwargs.get("generation_config") or self.generation_config
@@ -1789,6 +1787,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
                 )
             # Grounding tokens are only decoded correctly with a grounding state, so always keep one
             grounding_state = Molmo3GroundingState()
+
         output = super().generate(*args, grounding_state=grounding_state, **kwargs)
         if not isinstance(output, GenerateDecoderOnlyOutput):
             return output
@@ -1823,8 +1822,8 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         if not is_first_iteration and use_cache:
             # Only read at prefill
             for key in (
-                "image_patch_position_ids",
-                "video_patch_position_ids",
+                "image_position_ids",
+                "video_position_ids",
                 "grounding_indices",
             ):
                 model_inputs.pop(key, None)
@@ -1857,7 +1856,7 @@ class Molmo3ForConditionalGeneration(Molmo2ForConditionalGeneration):
         return create_masks_for_generate(**mask_kwargs)
 
 
-def get_image_patch_position_ids(
+def get_image_position_ids(
     height: int, width: int, max_crops: int, overlap_margins: list[int], crop_size: int, patch_size: int
 ) -> torch.Tensor:
     """
@@ -1906,7 +1905,7 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
         "image_token_pooling",
         "image_grids",
         "image_num_crops",
-        "image_patch_position_ids",
+        "image_position_ids",
     ]
 
     def _prepare_images_structure(self, images: ImageInput, expected_ndims: int = 3) -> ImageInput:
@@ -1983,17 +1982,17 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             all_crops.append(crops)
             patch_offset += crops.shape[0] * crops.shape[1]
 
-        # Difference to Molmo2 which doesn't have patch_position_ids and layouts
-        patch_position_ids = []
+        # Difference to Molmo2 which doesn't have position ids and layouts
+        all_image_position_ids = []
         layouts = []
         pooled_patch_offset = 0
         for image, grid, pooled_indices, position in zip(images, grids, pooled, positions):
-            image_patch_position_ids = get_image_patch_position_ids(
+            image_position_ids = get_image_position_ids(
                 image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
             )
 
             # The patches of the high-resolution crops, outside the overlap margins, are on the patch grid
-            image_patch_positions = image_patch_position_ids.reshape(-1, 3)
+            image_patch_positions = image_position_ids.reshape(-1, 3)
             is_on_grid = image_patch_positions[:, :1] == 1
             patch_positions = torch.where(is_on_grid, image_patch_positions * torch.tensor([0, 1, 1]), -1)
             pooled_patch_offset = 0 if position == 0 else pooled_patch_offset + len(layouts[-1]["token_patch_indices"])
@@ -2011,8 +2010,8 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
                 }
             )
             # Each image of a sample takes two time steps: one for its global crop and one for its high-resolution crops
-            image_patch_position_ids[..., 0] += 2 * position
-            patch_position_ids.append(image_patch_position_ids)
+            image_position_ids[..., 0] += 2 * position
+            all_image_position_ids.append(image_position_ids)
 
         layouts = iter(layouts)
         data = {
@@ -2020,7 +2019,7 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             "image_token_pooling": torch.cat(all_pooled, dim=0),
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
-            "image_patch_position_ids": torch.cat(patch_position_ids).to(device),
+            "image_position_ids": torch.cat(all_image_position_ids).to(device),
             # The layout of each image of each sample, to map between pixel coordinates and point indices (see
             # `Molmo3Processor.post_process_grounding`). Kept as a list so it stays on CPU and is never moved to the
             # processing device.
@@ -2041,7 +2040,7 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
     do_normalize = True
     do_convert_rgb = True
     num_frames = 128
-    model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids", "video_patch_position_ids"]
+    model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids", "video_position_ids"]
 
     def _preprocess(
         self,
@@ -2066,8 +2065,8 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
         all_crops: list[torch.Tensor] = []
         all_pooled: list[torch.Tensor] = []
         all_grids: list[torch.Tensor] = []
-        # Difference to Molmo2 which doesn't have all_video_patch_position_ids and layouts
-        all_video_patch_position_ids: list[torch.Tensor] = []
+        # Difference to Molmo2 which doesn't have position ids and layouts
+        all_video_position_ids: list[torch.Tensor] = []
         layouts: list[dict] = []
         patch_offset = 0
 
@@ -2106,15 +2105,15 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
                 torch.arange(crop_patches, device=patches.device),
                 indexing="ij",
             )
-            video_patch_position_ids = torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3)
-            all_video_patch_position_ids.append(video_patch_position_ids)
+            video_position_ids = torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3)
+            all_video_position_ids.append(video_position_ids)
             # All the patches of a video are on the patch grid of its frames. Its timestamps are set in `preprocess`.
             layouts.append(
                 {
                     "height": video.shape[-2],
                     "width": video.shape[-1],
                     "token_patch_indices": token_patch_indices.cpu(),
-                    "patch_positions": video_patch_position_ids.reshape(-1, 3).cpu(),
+                    "patch_positions": video_position_ids.reshape(-1, 3).cpu(),
                     "grid_size": (crop_patches, crop_patches),
                     "num_low_res_tokens": 0,
                     "pooled_patch_offset": 0,
@@ -2126,7 +2125,7 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
             "pixel_values_videos": torch.cat(all_crops, dim=0),
             "video_token_pooling": torch.cat(all_pooled, dim=0),
             "video_grids": torch.stack(all_grids, dim=0),
-            "video_patch_position_ids": torch.cat(all_video_patch_position_ids, dim=0),
+            "video_position_ids": torch.cat(all_video_position_ids, dim=0),
             # The layout of each video, to map between pixel coordinates and point indices (see
             # `Molmo3Processor.post_process_grounding`)
             "video_layouts": layouts,
