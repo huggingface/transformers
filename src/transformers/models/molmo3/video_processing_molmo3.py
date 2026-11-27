@@ -259,7 +259,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         all_crops: list[torch.Tensor] = []
         all_pooled: list[torch.Tensor] = []
         all_grids: list[torch.Tensor] = []
-        # Difference to Molmo2 which doesn't have all_positions and layouts
+        # Difference to Molmo2 which doesn't have all_video_patch_position_ids and layouts
         all_video_patch_position_ids: list[torch.Tensor] = []
         layouts: list[dict] = []
         patch_offset = 0

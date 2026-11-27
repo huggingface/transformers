@@ -1872,6 +1872,7 @@ def get_image_patch_position_ids(
 
     rows, is_row_kept = axis_positions(tiling_h)
     cols, is_col_kept = axis_positions(tiling_w)
+    
     # (tiling_h, tiling_w, crop_patches, crop_patches), as the patches of the high-resolution crops
     shape = (tiling_h, tiling_w, crop_patches, crop_patches)
     rows, cols = rows[:, None, :, None].expand(shape), cols[None, :, None, :].expand(shape)
@@ -1973,16 +1974,20 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
             patch_offset += crops.shape[0] * crops.shape[1]
 
         # Difference to Molmo2 which doesn't have patch_position_ids and layouts
-        patch_position_ids, layouts, pooled_patch_offset = [], [], 0
+        patch_position_ids = []
+        layouts = []
+        pooled_patch_offset = 0
         for image, grid, pooled_indices, position in zip(images, grids, pooled, positions):
             image_patch_position_ids = get_image_patch_position_ids(
                 image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
             )
+            
             # The patches of the high-resolution crops, outside the overlap margins, are on the patch grid
             image_patch_positions = image_patch_position_ids.reshape(-1, 3)
             is_on_grid = image_patch_positions[:, :1] == 1
             patch_positions = torch.where(is_on_grid, image_patch_positions * torch.tensor([0, 1, 1]), -1)
             pooled_patch_offset = 0 if position == 0 else pooled_patch_offset + len(layouts[-1]["token_patch_indices"])
+            
             layouts.append(
                 {
                     "height": image.shape[-2],
@@ -2051,7 +2056,7 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
         all_crops: list[torch.Tensor] = []
         all_pooled: list[torch.Tensor] = []
         all_grids: list[torch.Tensor] = []
-        # Difference to Molmo2 which doesn't have all_positions and layouts
+        # Difference to Molmo2 which doesn't have all_video_patch_position_ids and layouts
         all_video_patch_position_ids: list[torch.Tensor] = []
         layouts: list[dict] = []
         patch_offset = 0

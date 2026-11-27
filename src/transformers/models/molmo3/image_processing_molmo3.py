@@ -481,7 +481,9 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             patch_offset += crops.shape[0] * crops.shape[1]
 
         # Difference to Molmo2 which doesn't have patch_position_ids and layouts
-        patch_position_ids, layouts, pooled_patch_offset = [], [], 0
+        patch_position_ids = []
+        layouts = []
+        pooled_patch_offset = 0
         for image, grid, pooled_indices, position in zip(images, grids, pooled, positions):
             image_patch_position_ids = get_image_patch_position_ids(
                 image.shape[-2], image.shape[-1], max_crops, overlap_margins, crop_size, patch_size
