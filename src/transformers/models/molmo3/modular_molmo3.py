@@ -39,8 +39,14 @@ from ...image_utils import (
     SizeDict,
     make_nested_list_of_images,
 )
-from ...masking_utils import create_causal_mask, create_masks_for_generate
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, BaseModelOutputWithPooling
+from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
+from ...modeling_outputs import (
+    BaseModelOutput,
+    BaseModelOutputWithPast,
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
 from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
@@ -56,7 +62,6 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ...video_utils import VideoInput, VideoMetadata
-from ..gemma4.modeling_gemma4 import get_block_sequence_ids_for_mask
 from ..llama.modeling_llama import LlamaDecoderLayer, LlamaModel
 from ..molmo2.configuration_molmo2 import (
     Molmo2AdapterConfig,
@@ -68,11 +73,10 @@ from ..molmo2.image_processing_molmo2 import Molmo2ImageProcessor, compute_crop_
 from ..molmo2.modeling_molmo2 import (
     Molmo2Adapter,
     Molmo2Attention,
-    Molmo2CausalLMOutputWithPast,
     Molmo2ForConditionalGeneration,
+    Molmo2ImageProjectorMLP,
     Molmo2MLP,
     Molmo2Model,
-    Molmo2ModelOutputWithPast,
     Molmo2PreTrainedModel,
     Molmo2RMSNorm,
     Molmo2VisionAttention,
@@ -242,31 +246,24 @@ class Molmo3Config(Molmo2Config):
         super().__post_init__(**kwargs)
 
 
-@dataclass
 @auto_docstring(
     custom_intro="""
     Base class for Molmo3 causal language model (or autoregressive) outputs.
     """
 )
-class Molmo3CausalLMOutputWithPast(Molmo2CausalLMOutputWithPast):
+@dataclass
+class Molmo3CausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     pass
 
 
-@dataclass
 @auto_docstring(
     custom_intro="""
     Base class for Molmo3 outputs, with hidden states and attentions.
     """
 )
-class Molmo3ModelOutputWithPast(Molmo2ModelOutputWithPast):
+@dataclass
+class Molmo3ModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     r"""
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `cache` input) to speed up sequential decoding.
-    image_outputs (`BaseModelOutputWithPooling`, *optional*):
-        Output of the image encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
     grounding_queries (`tuple(torch.FloatTensor)`, *optional*):
         The output of [`Molmo3GroundingHead`] at the last position, returned when a `grounding_state` is passed: the
         pooled patch query, subpatch query, location logits and mask query of the token just fed.
@@ -275,19 +272,14 @@ class Molmo3ModelOutputWithPast(Molmo2ModelOutputWithPast):
     grounding_queries: tuple[torch.FloatTensor, ...] | None = None
 
 
-@dataclass
 @auto_docstring(
     custom_intro="""
     Outputs of the Molmo3 text model.
     """
 )
+@dataclass
 class Molmo3TextModelOutputWithPast(BaseModelOutputWithPast):
     r"""
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `cache` input) to speed up sequential decoding.
     pre_norm_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
         Output of the last decoder layer, before the final normalization.
     """
@@ -296,13 +288,13 @@ class Molmo3TextModelOutputWithPast(BaseModelOutputWithPast):
     pre_norm_hidden_state: torch.FloatTensor | None = None
 
 
-@dataclass
 @auto_docstring(
     custom_intro="""
     Image (or video) features of Molmo3: the outputs of the vision tower, the pooled patches, and what the grounding
     head reads.
     """
 )
+@dataclass
 class Molmo3ImageFeaturesOutput(BaseModelOutputWithPooling):
     r"""
     pooler_output (`tuple[torch.FloatTensor]`):
@@ -343,12 +335,12 @@ class Molmo3GroundingOutput:
     no_point: float | None = None
 
 
-@dataclass
 @auto_docstring(
     custom_intro="""
     Outputs of [`Molmo3ForConditionalGeneration.generate`] with `return_dict_in_generate=True`.
     """
 )
+@dataclass
 class Molmo3GenerateOutput(GenerateDecoderOnlyOutput):
     r"""
     grounding (`list[Molmo3GroundingOutput]`, *optional*):
@@ -459,51 +451,68 @@ class Molmo3VisionModel(Molmo2VisionModel):
 class Molmo3PoolingPositionEmbedding(nn.Module):
     """A learned embedding of each slot of a pooling window, added to the features pooled there."""
 
-    def __init__(self, num_positions: int, hidden_size: int):
+    def __init__(self, config: Molmo3AdapterConfig):
         super().__init__()
-        self.bias = nn.Parameter(torch.zeros(num_positions, hidden_size))
+        self.bias = nn.Parameter(
+            torch.zeros(config.num_pooling_positions, config.hidden_size * len(config.vision_feature_layer))
+        )
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """`(num_tokens, pooling_size, hidden_size)` -> the same, with the embedding of each slot added."""
         return features + self.bias[None, : features.shape[-2]].to(features.dtype)
 
 
-class Molmo3PoolingAttention(Molmo2VisionAttention):
-    """Single-query attention pooling over the slots of a pooling window, without output projection. As in the
-    original model, it is computed explicitly in float32: the query is scaled before the product with the keys."""
+class Molmo3ImageProjectorMLP(Molmo2ImageProjectorMLP):
+    pass
 
-    def __init__(self, config: Molmo3AdapterConfig, hidden_size: int):
+
+class Molmo3PoolingAttention(Molmo2VisionAttention):
+    """Single-query cross-attention pooling over the slots of a pooling window, in float32 and without output
+    projection."""
+
+    def __init__(self, config: Molmo3AdapterConfig):
+        hidden_size = config.hidden_size * len(config.vision_feature_layer)
         super().__init__(config, hidden_size=hidden_size)
         del self.o_proj
 
-    # TODO: remove einsum and check where we can inherit from. looks identical to other attn layers
     def forward(
         self,
         hidden_states: torch.Tensor,
         encoder_hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
         hidden_states (`torch.Tensor` of shape `(num_tokens, 1, hidden_size)`):
             The query of each pooled patch.
         encoder_hidden_states (`torch.Tensor` of shape `(num_tokens, pooling_size, hidden_size)`):
             The features of the slots of each pooling window.
-        attention_mask (`torch.Tensor` of shape `(num_tokens, pooling_size)`):
-            Which slots hold a valid patch.
         """
-        query_states = self.q_proj(hidden_states)
-        query_states = query_states.reshape(*query_states.shape[:2], -1, self.head_dim).float()
-        key_states = self.k_proj(encoder_hidden_states)
-        key_states = key_states.reshape(*key_states.shape[:2], -1, self.head_dim).float()
-        value_states = self.v_proj(encoder_hidden_states)
-        value_states = value_states.reshape(*value_states.shape[:2], -1, self.head_dim).float()
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        key_value_shape = (*encoder_hidden_states.shape[:-1], -1, self.head_dim)
 
-        attn_weights = torch.einsum("nqhd,nkhd->nhqk", query_states / math.sqrt(self.head_dim), key_states)
-        attn_weights = attn_weights.masked_fill(~attention_mask[:, None, None, :], torch.finfo(attn_weights.dtype).min)
-        attn_weights = F.softmax(attn_weights, dim=-1)
-        attn_output = torch.einsum("nhqk,nkhd->nqhd", attn_weights, value_states)
-        attn_output = attn_output.to(hidden_states.dtype).reshape(*attn_output.shape[:2], -1)
+        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2).float()
+        key_states = self.k_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2).float()
+        value_states = self.v_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2).float()
+
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            is_causal=self.is_causal,
+            scaling=self.scaling,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            **kwargs,
+        )
+
+        attn_output = attn_output.reshape(*input_shape, -1).to(hidden_states.dtype).contiguous()
         return attn_output, attn_weights
 
 
@@ -518,11 +527,10 @@ class Molmo3Adapter(Molmo2Adapter):
     _can_record_outputs = {"attentions": Molmo3PoolingAttention}
 
     def __init__(self, config: Molmo3AdapterConfig):
-        super().__init__(config)
-        # TODO inline
-        pooling_input_dim = config.hidden_size * len(config.vision_feature_layer)
-        self.image_pooling_2d = Molmo3PoolingAttention(config, hidden_size=pooling_input_dim)
-        self.positional_embeddings = Molmo3PoolingPositionEmbedding(config.num_pooling_positions, pooling_input_dim)
+        Molmo3PreTrainedModel.__init__(self, config)
+        self.image_pooling_2d = Molmo3PoolingAttention(config)
+        self.image_projector = Molmo3ImageProjectorMLP(config)
+        self.positional_embeddings = Molmo3PoolingPositionEmbedding(config)
         self.post_init()
 
     @merge_with_config_defaults
@@ -540,7 +548,6 @@ class Molmo3Adapter(Molmo2Adapter):
         pooled_patches_idx (`torch.Tensor` of shape `(num_tokens, pool_h * pool_w)`):
             Indices into the flattened patch sequence pooled by each output token; `-1` marks padding slots.
         """
-        # TODO: check diff with molmo2
         flat_features = image_features.reshape(-1, image_features.shape[-1])
 
         valid_mask = pooled_patches_idx >= 0
@@ -548,13 +555,17 @@ class Molmo3Adapter(Molmo2Adapter):
 
         patches_to_pool = flat_features[torch.clip(pooled_patches_idx, 0)]
         patches_to_pool = patches_to_pool * valid_mask.to(patches_to_pool.dtype)[..., None]
-        # The position embedding is added after masking, so it also enters the mean over padding slots
+        # Difference from Molmo2: a learned embedding of each pooling slot. It is added after masking, so it also
+        # enters the mean over padding slots
         patches_to_pool = self.positional_embeddings(patches_to_pool)
 
         num_valid_patches = valid_mask.float().sum(-1).clamp(min=1)
         query = patches_to_pool.sum(-2, keepdim=True) / num_valid_patches[:, None, None].to(patches_to_pool.dtype)
 
-        pooled_features, _ = self.image_pooling_2d(query, patches_to_pool, attention_mask=valid_mask, **kwargs)
+        attention_mask = create_bidirectional_mask(
+            config=self.config, inputs_embeds=query, attention_mask=valid_mask, encoder_hidden_states=patches_to_pool
+        )
+        pooled_features, _ = self.image_pooling_2d(query, patches_to_pool, attention_mask=attention_mask, **kwargs)
         pooled_features = pooled_features.squeeze(1)
         pooled_features = self.image_projector(pooled_features)
         return BaseModelOutput(last_hidden_state=pooled_features[valid_token_mask])
@@ -658,18 +669,26 @@ class Molmo3TextModel(LlamaModel):
         )
 
 
-# TODO: check if we can import
 class Molmo3GroundingKeyMLP(nn.Module):
-    """Gated MLP over the hidden state of each pooled patch and the features of its subpatches."""
+    """Gated MLP over the hidden state of each pooled patch and the features of its subpatches, which outputs the keys
+    of the subpatches and of the locations within them."""
 
-    def __init__(self, hidden_size: int, subpatch_hidden_size: int, intermediate_size: int, output_size: int):
+    def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.pooled_patch_gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
-        self.subpatch_gate_proj = nn.Linear(subpatch_hidden_size, intermediate_size, bias=False)
-        self.pooled_patch_up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
-        self.subpatch_up_proj = nn.Linear(subpatch_hidden_size, intermediate_size, bias=False)
+        self.pooled_patch_gate_proj = nn.Linear(
+            config.text_config.hidden_size, 2 * config.subpatch_hidden_size, bias=False
+        )
+        self.subpatch_gate_proj = nn.Linear(config.subpatch_hidden_size, 2 * config.subpatch_hidden_size, bias=False)
+        self.pooled_patch_up_proj = nn.Linear(
+            config.text_config.hidden_size, 2 * config.subpatch_hidden_size, bias=False
+        )
+        self.subpatch_up_proj = nn.Linear(config.subpatch_hidden_size, 2 * config.subpatch_hidden_size, bias=False)
         self.act_fn = ACT2FN["silu"]
-        self.down_proj = nn.Linear(intermediate_size, output_size)
+        # The keys of the subpatches, then those of the locations within them
+        self.down_proj = nn.Linear(
+            2 * config.subpatch_hidden_size,
+            config.point_query_dims[1] + config.point_query_dims[2] * config.patch_location**2,
+        )
 
     def forward(self, pooled_patch_hidden_states: torch.Tensor, subpatch_features: torch.Tensor) -> torch.Tensor:
         gate = self.pooled_patch_gate_proj(pooled_patch_hidden_states) + self.subpatch_gate_proj(subpatch_features)
@@ -677,14 +696,22 @@ class Molmo3GroundingKeyMLP(nn.Module):
         return self.down_proj(self.act_fn(gate) * up)
 
 
-# TODO: check if we can inherit from somewhere
 class Molmo3SubpatchConv(nn.Module):
     """Mixes each ViT patch with its neighbours before the ViT patch keys are read off it."""
 
-    def __init__(self, input_size: int, output_size: int, kernel_size: int):
+    def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.proj = nn.Conv2d(input_size, output_size, 1)
-        self.conv = nn.Conv2d(output_size, output_size, kernel_size, padding=kernel_size // 2)
+        self.proj = nn.Conv2d(
+            config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
+            config.subpatch_hidden_size,
+            1,
+        )
+        self.conv = nn.Conv2d(
+            config.subpatch_hidden_size,
+            config.subpatch_hidden_size,
+            config.subpatch_conv_kernel,
+            padding=config.subpatch_conv_kernel // 2,
+        )
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """`(num_patch_grids, grid * grid, input_size)` -> `(num_patch_grids, grid * grid, output_size)`."""
@@ -699,14 +726,18 @@ class Molmo3SubpatchConv(nn.Module):
 MASK_EDGES = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
 
-# TODO: check if we can inherit from somewhere
 class Molmo3MaskAffinity(nn.Module):
     """Per-location edge weights used to diffuse the mask logits, predicted from the image alone."""
 
-    def __init__(self, input_size: int, num_locations: int):
+    def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.upscale = math.isqrt(num_locations)
-        self.conv = nn.Conv2d(input_size, len(MASK_EDGES) * num_locations, 3, padding=1)
+        self.upscale = config.patch_location
+        self.conv = nn.Conv2d(
+            config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
+            len(MASK_EDGES) * config.patch_location**2,
+            3,
+            padding=1,
+        )
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """`(num_patch_grids, grid * grid, input_size)` -> `(num_patch_grids, 8, grid * upscale, grid * upscale)`."""
@@ -917,18 +948,10 @@ class Molmo3GroundingImageEncoder(nn.Module):
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.config = config
-        hidden_size = config.text_config.hidden_size
-        vision_feature_size = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
-        pooled_patch_dim, subpatch_dim, location_dim = config.point_query_dims
-        num_locations = config.patch_location**2
-        subpatch_hidden_size = config.subpatch_hidden_size
-
-        self.pooled_patch_k_proj = nn.Linear(hidden_size, pooled_patch_dim)
-        self.subpatch_conv = Molmo3SubpatchConv(vision_feature_size, subpatch_hidden_size, config.subpatch_conv_kernel)
-        self.subpatch_location_k_mlp = Molmo3GroundingKeyMLP(
-            hidden_size, subpatch_hidden_size, subpatch_hidden_size * 2, subpatch_dim + location_dim * num_locations
-        )
-        self.mask_affinity = Molmo3MaskAffinity(vision_feature_size, num_locations)
+        self.pooled_patch_k_proj = nn.Linear(config.text_config.hidden_size, config.point_query_dims[0])
+        self.subpatch_conv = Molmo3SubpatchConv(config)
+        self.subpatch_location_k_mlp = Molmo3GroundingKeyMLP(config)
+        self.mask_affinity = Molmo3MaskAffinity(config)
 
     # TODO: This needs refactor
     def forward(
@@ -1331,6 +1354,17 @@ class Molmo3Grounding(nn.Module):
         self.update_state(state, current_ids, grounding_indices, end_of_list_probs, mask_scores)
         logits[:, -1] = self.compute_next_token_logits(logits[:, -1], state)
         return logits
+
+
+def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.LongTensor:
+    """Contiguous runs of image (1) or video (2) tokens attend to each other bidirectionally, and a video starts a new
+    run even right after an image. Returns the run of each vision token, and -1 for the other tokens."""
+    mm_token_type_ids = mm_token_type_ids.to(device)
+    is_vision = mm_token_type_ids != 0
+    is_video = mm_token_type_ids == 2
+    previous = F.pad(mm_token_type_ids, (1, 0))[..., :-1]
+    is_run_start = is_vision & ((previous == 0) | (is_video & (previous != 2)))
+    return torch.where(is_vision, torch.cumsum(is_run_start, -1), -1)
 
 
 @auto_docstring(
