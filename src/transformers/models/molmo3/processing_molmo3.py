@@ -406,14 +406,14 @@ class Molmo3Processor(ProcessorMixin):
         is_patch = (layout["patch_positions"] == torch.tensor([frame, row, col])).all(-1)
         patch_index = is_patch.nonzero()[0, 0]
 
-        # `subpatch` is the slot of the ViT patch in the pooling window of the pooled patch, not a ViT patch index
-        token, subpatch = (layout["token_patch_indices"] == patch_index).nonzero()[0].tolist()
+        # `subpatch_index` is the slot of the ViT patch in the pooling window of the pooled patch, not a ViT patch index
+        token, subpatch_index = (layout["token_patch_indices"] == patch_index).nonzero()[0].tolist()
         pooled_patch_index = layout["pooled_patch_offset"] + token
         patch_location = self.patch_location
         location_x = min(math.floor((patch_x - col) * patch_location), patch_location - 1)
         location_y = min(math.floor((patch_y - row) * patch_location), patch_location - 1)
         location = location_y + location_x * patch_location
-        return pooled_patch_index, subpatch, location
+        return pooled_patch_index, subpatch_index, location
 
     def parse_response(
         self,
@@ -659,17 +659,17 @@ class Molmo3Processor(ProcessorMixin):
         """`(pooled_patch_index, subpatch_index, location)` -> the image (or the time in the video) and the pixel
         coordinates of the point, or `None` for a pooled patch that cannot be pointed at (a low-resolution token or
         padding)."""
-        pooled_patch_index, subpatch, location = (int(v) for v in point_index[:3])
+        pooled_patch_index, subpatch_index, location = (int(v) for v in point_index[:3])
         index = self._layout_index(pooled_patch_index, layouts)
         if index is None:
             return None
 
         layout = layouts[index]
         token_patch_indices = layout["token_patch_indices"]
-        if subpatch >= token_patch_indices.shape[1]:
+        if subpatch_index >= token_patch_indices.shape[1]:
             return None
 
-        patch_index = int(token_patch_indices[pooled_patch_index - layout["pooled_patch_offset"], subpatch])
+        patch_index = int(token_patch_indices[pooled_patch_index - layout["pooled_patch_offset"], subpatch_index])
         if patch_index < 0:
             return None
 
