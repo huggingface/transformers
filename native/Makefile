@@ -71,8 +71,13 @@ $(BUILD)/liblightformer_cuda.so: cuda/rmsnorm.cu $(GPU_HEADERS) $(BUILD)/model_f
 $(BUILD)/liblightformer_hip.so: rocm/rmsnorm.hip $(GPU_HEADERS) $(BUILD)/model_format.o | $(BUILD)
 	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -fPIC -shared $< $(BUILD)/model_format.o -o $@
 
-CLI_SRC := checkpoint/main.c checkpoint/json.c checkpoint/reader.c models/llama/forward.c
+CLI_SRC := checkpoint/main.c checkpoint/json.c checkpoint/reader.c \
+           generation/generate.c models/common/decoder.c models/common/attention.c \
+           models/llama/forward.c models/qwen3_5/deltanet.c tokenization/bpe.c tokenization/unicode.c
+CLI_HEADERS := checkpoint/reader.h checkpoint/json.h generation/generate.h models/common/decoder.h \
+               models/llama/forward.h tokenization/bpe.h tokenization/unicode.h tokenization/unicode_data.h
+
 .PHONY: lightformer
 lightformer: $(BUILD)/lightformer
-$(BUILD)/lightformer: $(CLI_SRC) models/llama/forward.h checkpoint/reader.h checkpoint/json.h $(BUILD)/liblightformer_cpu.a
+$(BUILD)/lightformer: $(CLI_SRC) $(CLI_HEADERS) $(HEADERS) $(BUILD)/liblightformer_cpu.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(BUILD)/liblightformer_cpu.a -lm -o $@

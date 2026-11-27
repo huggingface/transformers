@@ -27,12 +27,18 @@ static size_t file_size(FILE *f) {
     return (size_t)size;
 }
 
-Json read_config(const char *dir) {
-    FILE *f = open_file(dir, "config.json", 0);
+static Json load_json(const char *dir, const char *name, int optional) {
+    FILE *f = open_file(dir, name, optional);
+    if (!f) return (Json){0};
     Json doc = json_read(f, file_size(f));
     fclose(f);
     return doc;
 }
+
+Json read_optional_json_file(const char *dir, const char *name) { return load_json(dir,name,1); }
+Json read_json_file(const char *dir, const char *name) { return load_json(dir,name,0); }
+
+Json read_config(const char *dir) { return read_json_file(dir, "config.json"); }
 
 static Tensor find_tensor(const char *dir, const char *name, int optional) {
     Tensor t = {0};

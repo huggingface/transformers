@@ -200,9 +200,9 @@ size_t dimensions(Json j, size_t *out, size_t capacity) {
     return count;
 }
 
-void print_string(const char *s) {
+void print_bytes(const char *s, size_t length) {
     putchar('"');
-    for (; *s; ++s) {
+    for (; length; --length, ++s) {
         unsigned char c = *s;
         if (c < 32) printf("\\u%04x", c);
         else {
@@ -212,3 +212,19 @@ void print_string(const char *s) {
     }
     putchar('"');
 }
+
+// Iterate an array or object's contents. For objects each call returns a key
+// then a value. The cursor is a borrowed slice of an already validated document.
+Json json_next(Json *cursor, char open) {
+    if (!cursor->p) return (Json){0};
+    space(cursor);
+    if (cursor->p < cursor->end && *cursor->p == open) ++cursor->p;
+    else if (!take(cursor, ',')) take(cursor, ':');
+    space(cursor);
+    if (cursor->p == cursor->end || *cursor->p == ']' || *cursor->p == '}') return (Json){0};
+    const char *start = cursor->p;
+    skip(cursor, 0);
+    return (Json){start, cursor->p};
+}
+
+void print_string(const char *s) { print_bytes(s, strlen(s)); }

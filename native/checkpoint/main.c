@@ -1,4 +1,5 @@
 #include "reader.h"
+#include "../generation/generate.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,18 @@ static LlamaStage parse_stage(const char *command) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 5 && !strcmp(argv[1], "inspect") && !strcmp(argv[3], "--tensor")) {
+    if (argc >= 4 && !strcmp(argv[1], "generate")) {
+        if (*(const unsigned char *)&(uint16_t){1} != 1) fail("generation requires little endian CPU");
+        size_t count = 16;
+        int trace = 0;
+        for (int i = 4; i < argc; ++i) {
+            if (!strcmp(argv[i], "--json")) trace = 1;
+            else if (!strcmp(argv[i], "--max-new-tokens") && ++i < argc)
+                count = unsigned_value((Json){argv[i], argv[i]+strlen(argv[i])});
+            else fail("usage: lightformer generate DIR PROMPT [--max-new-tokens N] [--json]");
+        }
+        generate_text(argv[2], argv[3], count, trace);
+    } else if (argc == 5 && !strcmp(argv[1], "inspect") && !strcmp(argv[3], "--tensor")) {
         Tensor t = open_tensor(argv[2], argv[4]);
         printf("{\"name\":"); print_string(argv[4]);
         printf(",\"dtype\":"); print_string(t.dtype);
@@ -47,6 +59,6 @@ int main(int argc, char **argv) {
         print_activation(output);
         free(output.data);
         free(ids);
-    } else fail("usage: lightformer inspect DIR --tensor NAME | {first-norm,q-proj,k-proj,v-proj} DIR --ids N,N,...");
+    } else fail("usage: lightformer generate DIR PROMPT [--max-new-tokens N] [--json] | inspect DIR --tensor NAME | {first-norm,q-proj,k-proj,v-proj} DIR --ids N,N,...");
     return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 1;
 }

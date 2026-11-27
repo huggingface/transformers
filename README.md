@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+**Lightformer native** runs local Llama, SmolLM2 and Qwen3.5 text checkpoints on CPU. [Build and generate text](native/README.md#generate-text-on-cpu).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://huggingface.co/datasets/huggingface/documentation-images/raw/main/transformers-logo-dark.svg">

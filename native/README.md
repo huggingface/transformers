@@ -1,5 +1,80 @@
 # Lightformer native
 
+## Generate text on CPU
+
+Build from the repository root on little-endian x86-64 Linux with GCC, Make, ar
+and glibc (including the C.UTF-8 locale). Give the executable a local Hugging
+Face directory containing config.json, tokenizer.json, and the original
+safetensors weights and shard index where applicable.
+
+```sh
+make -C native lightformer
+native/build/lightformer generate /path/to/checkpoint "Once upon a time" --max-new-tokens 5
+```
+
+The default output is the decoded continuation. Use `--json` to include the
+prompt IDs and generated IDs. The CLI uses greedy decoding on a single text
+prompt, with an incremental KV cache and, for Qwen3.5, per-layer convolution
+and Gated DeltaNet state. It stops at EOS or the requested token count.
+Chat templates, image inputs, stochastic sampling and GPU execution of the
+complete decoder are outside this path.
+
+| Tested checkpoint | Revision | Five-token continuation for “Once upon a time” |
+| --- | --- | --- |
+| Xenova/llama2.c-stories15M | `17c2f1eabe1e163acc15ad35e225794e7b907682` | `, there was a little` |
+| HuggingFaceTB/SmolLM2-135M | `93efa2f097d58c2a74874c7e644dbc9b0cee75a2` | `, there was a little` |
+| Qwen/Qwen3.5-0.8B (text decoder) | `2fc06364715b967f1860aea9cf38778875588b17` | `, in a world where` |
+
+The supported configurations use dense SiLU MLPs, default RoPE and the
+checkpoint BPE profiles tested above. SmolLM2 shares the Llama decoder.
+Generation promotes F16/BF16 checkpoint weights to FP32 once at startup and
+computes in FP32. Budget about four bytes per text parameter plus tokenizer
+tables, recurrent state and the KV cache for the requested context. Earlier
+inspection/projection commands continue to expose their original dtype paths.
+
+### Layout
+
+- [models/common](models/common) loads the text weights, implements grouped-query
+  attention and composes normalization, attention, residual and MLP operations.
+- [models/llama](models/llama) retains the Llama layer inspection entry points.
+  [models/qwen3_5](models/qwen3_5) implements the recurrent mixer in the hybrid decoder.
+- [generation](generation) runs prefill, then greedy decode to EOS. [tokenization](tokenization)
+  handles the checkpoint BPE vocabulary, merge ranks, special tokens, byte-level and
+  Llama byte-fallback decoding, and Qwen's NFC normalization (Unicode 15.0).
+- [checkpoint](checkpoint) reads HF metadata and safetensors. [cpu](cpu) implements
+  the shared arithmetic. The CLI links against libc and libm.
+
+### Reference validation
+
+For a reproducible comparison, download the pinned text files in a separate
+development environment. The HF CLI, PyTorch and Python are used only to obtain
+checkpoints or run the reference. Example from the repository root:
+
+```sh
+download() {
+    hf download "$1" --revision "$2" --local-dir "$3" \
+        --include '*.json' '*.safetensors' tokenizer.model --exclude 'onnx/*'
+}
+download Xenova/llama2.c-stories15M 17c2f1eabe1e163acc15ad35e225794e7b907682 /tmp/lf-stories15m
+download HuggingFaceTB/SmolLM2-135M 93efa2f097d58c2a74874c7e644dbc9b0cee75a2 /tmp/lf-smollm2-135m
+download Qwen/Qwen3.5-0.8B 2fc06364715b967f1860aea9cf38778875588b17 /tmp/lf-qwen35
+make -C native lightformer test
+python3 native/tests/test_checkpoint.py
+python3 native/tests/test_generate_cli.py
+PYTHONPATH=src python native/tests/check_generation.py /tmp/lf-stories15m /tmp/lf-smollm2-135m /tmp/lf-qwen35
+PYTHONPATH=src python native/tests/check_generation.py /tmp/lf-stories15m /tmp/lf-smollm2-135m /tmp/lf-qwen35 \
+    --prompt 'España  42: París' --count 3
+```
+
+The test checks the registered Transformers tokenizer, the entire FP32 reference
+model's greedy IDs, and the decoded continuation. Both prompts matched on all
+three checkpoints. A longer regression also matched all 16 generated IDs per model
+for `The capital of France is Paris. The capital of Spain is` (use `--count 16`).
+These comparisons establish token agreement on the tested prompts. The clean Debian CPU build described below also
+ran the English prompt on each checkpoint, without Python or a GPU toolkit.
+
+## Native RMSNorm
+
 RMSNorm is a shared operator for contiguous FP32, FP16 and BF16 rows. Each model passes
 its layer epsilon and selects how the checkpoint represents the scale:
 
@@ -32,8 +107,8 @@ static library in `native/build/`. Set `NVCCFLAGS="-O2 -arch=sm_89"` or
 [The C API](include/lightformer.h) accepts host pointers on CPU and
 caller-owned device pointers on GPU. The CUDA and HIP entry points compile
 the same reduction kernel for their respective platforms. The caller chooses
-where to execute each call and when to transfer data. Full-model execution,
-generation and automatic layer offloading are future work.
+where to execute each call and when to transfer data. The generation command below runs the full text decoder on CPU.
+Automatic layer offloading is future work.
 
 
 ### Running existing Transformers layers

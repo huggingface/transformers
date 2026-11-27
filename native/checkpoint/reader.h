@@ -8,6 +8,8 @@ typedef struct {
     char *dtype;
 } Tensor;
 
+Json read_optional_json_file(const char *dir, const char *name);
+Json read_json_file(const char *dir, const char *name);
 Json read_config(const char *dir);
 Tensor open_tensor(const char *dir, const char *name);
 Tensor open_optional_tensor(const char *dir, const char *name);

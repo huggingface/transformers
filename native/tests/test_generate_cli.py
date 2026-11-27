@@ -1,0 +1,54 @@
+"""Native greedy decoding on a tiny local checkpoint, with no HF packages."""
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_checkpoint import BIN, tensor_file
+
+
+class GenerateTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        config = dict(model_type="llama", hidden_size=2, intermediate_size=2, vocab_size=4,
+                      num_hidden_layers=1, num_attention_heads=1, max_position_embeddings=4,
+                      rms_norm_eps=1e-5, tie_word_embeddings=True, eos_token_id=0)
+        (self.path / "config.json").write_text(json.dumps(config))
+        tokenizer = dict(model=dict(type="BPE", byte_fallback=True, vocab={"<s>": 0, "▁": 1, "a": 2, "▁a": 3},
+                                    merges=["▁ a"]), pre_tokenizer=None, added_tokens=[])
+        (self.path / "tokenizer.json").write_text(json.dumps(tokenizer))
+        weights = [("model.norm.weight", [2], [1, 1]),
+                   ("lm_head.weight", [4, 2], [0, 0, 0, 0, 0, 0, 1, 1])]
+        prefix = "model.layers.0."
+        for norm in ["input_layernorm", "post_attention_layernorm"]:
+            weights.append((prefix + norm + ".weight", [2], [1, 1]))
+        for op in ["self_attn." + op for op in ["q_proj", "k_proj", "v_proj", "o_proj"]] + [
+            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"
+        ]:
+            weights.append((prefix + op + ".weight", [2, 2], [0] * 4))
+        tensor_file(self.path / "model.safetensors", weights)
+
+    def run_cli(self, n):
+        return subprocess.run([BIN, "generate", self.path, "a", "--max-new-tokens", str(n), "--json"],
+                              capture_output=True, text=True)
+
+    def test_cache_and_last_context_slot(self):
+        result = self.run_cli(3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), dict(prompt_ids=[0, 3], generated_ids=[3, 3, 3], text=" a a a"))
+        result = self.run_cli(4)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("context", result.stderr)
+
+    def test_generation_config_eos(self):
+        (self.path / "generation_config.json").write_text(json.dumps({"eos_token_id": [0, 3]}))
+        result = self.run_cli(3)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), dict(prompt_ids=[0, 3], generated_ids=[3], text=""))
+
+
+if __name__ == "__main__":
+    unittest.main()
