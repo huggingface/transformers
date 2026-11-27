@@ -7,13 +7,26 @@
 extern "C" {
 #endif
 
-/* Qwen3.5 RMSNorm on contiguous float32 rows. The checkpoint stores a
- * scale delta, so each output column is multiplied by (1 + weight[i]).
- * Input and output may be identical. Weight must not overlap output.
- * rows and width must be positive, epsilon finite and positive.
- * Each function returns zero on success. GPU functions expect device
- * pointers and enqueue on the device's default stream. Synchronization
- * and allocation belong to the caller so data can stay on the device. */
+typedef enum {
+    LF_RMSNORM_UNIT,          /* scale = 1, pass NULL for weight */
+    LF_RMSNORM_WEIGHT,        /* scale = weight[col] */
+    LF_RMSNORM_WEIGHT_DELTA   /* scale = 1 + weight[col] */
+} lf_rmsnorm_scale;
+
+/* Normalize contiguous float32 rows over their last dimension, then apply
+ * the selected scale. Pass the layer's epsilon (finite and positive).
+ * rows and width must be positive. Input and output may be identical.
+ * A weight vector has width elements and must not overlap the output.
+ * Return zero on success. GPU calls enqueue on the default stream using
+ * caller-owned device pointers; the caller manages synchronization. */
+int lf_rmsnorm_cpu(float *out, const float *in, const float *weight,
+                         size_t rows, size_t width, float epsilon, lf_rmsnorm_scale scale);
+int lf_rmsnorm_cuda(float *out, const float *in, const float *weight,
+                          size_t rows, size_t width, float epsilon, lf_rmsnorm_scale scale);
+int lf_rmsnorm_hip(float *out, const float *in, const float *weight,
+                         size_t rows, size_t width, float epsilon, lf_rmsnorm_scale scale);
+
+/* Compatibility entry points for callers using the original delta scale. */
 int lf_qwen35_rmsnorm_cpu(float *out, const float *in, const float *weight,
                          size_t rows, size_t width, float epsilon);
 int lf_qwen35_rmsnorm_cuda(float *out, const float *in, const float *weight,

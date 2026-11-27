@@ -1,8 +1,17 @@
 # Lightformer native
 
-The first port is the float32 forward pass of Qwen3.5 RMSNorm for contiguous
-rows. Its weight is the scale delta stored in the original checkpoint.
-The model reference is [Qwen3_5RMSNorm](../src/transformers/models/qwen3_5/modeling_qwen3_5.py).
+RMSNorm is a shared operator for contiguous float32 rows. Each model passes
+its layer epsilon and selects how the checkpoint represents the scale:
+
+| Mode | Multiplier after normalization | Example |
+| --- | --- | --- |
+| `LF_RMSNORM_WEIGHT` | `weight[col]` | Llama, T5 |
+| `LF_RMSNORM_WEIGHT_DELTA` | `1 + weight[col]` | Gemma, Qwen3.5 decoder RMSNorm |
+| `LF_RMSNORM_UNIT` | `1` | RMSNorm with the affine scale disabled |
+
+The operator reduces the last dimension. For gated layers, the model must
+apply the gate in the order defined by its architecture. Mixed-precision
+casts likewise belong at the positions specified by the model.
 The native libraries build independently of Python, PyTorch and BLAS.
 
 From the repository root:
