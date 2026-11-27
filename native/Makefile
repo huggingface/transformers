@@ -64,3 +64,9 @@ $(BUILD)/liblightformer_cuda.so: cuda/rmsnorm.cu $(GPU_HEADERS) $(BUILD)/model_f
 
 $(BUILD)/liblightformer_hip.so: rocm/rmsnorm.hip $(GPU_HEADERS) $(BUILD)/model_format.o | $(BUILD)
 	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -fPIC -shared $< $(BUILD)/model_format.o -o $@
+
+CLI_SRC := checkpoint/main.c checkpoint/json.c checkpoint/reader.c models/llama_first_norm.c
+.PHONY: lightformer
+lightformer: $(BUILD)/lightformer
+$(BUILD)/lightformer: $(CLI_SRC) checkpoint/reader.h checkpoint/json.h $(BUILD)/liblightformer_cpu.a
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(BUILD)/liblightformer_cpu.a -lm -o $@

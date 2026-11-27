@@ -32,7 +32,7 @@ static library in `native/build/`. Set `NVCCFLAGS="-O2 -arch=sm_89"` or
 [The C API](include/lightformer.h) accepts host pointers on CPU and
 caller-owned device pointers on GPU. The CUDA and HIP entry points compile
 the same reduction kernel for their respective platforms. The caller chooses
-where to execute each call and when to transfer data. Model loading,
+where to execute each call and when to transfer data. Full-model execution,
 generation and automatic layer offloading are future work.
 
 
@@ -59,3 +59,76 @@ PyTorch stream. Calls with gradients enabled use the original forward.
 For numerical reference tests in a Transformers development environment, run
 `PYTHONPATH=.:src python native/tests/check_transformers_rmsnorm.py cpu cuda`
 after building both shared libraries.
+
+## CPU checkpoint CLI
+
+On little-endian 64-bit Linux, build with GCC, Make, ar and the system C/math
+libraries. The inspector reads JSON metadata and file sizes. It resolves shard
+filenames through the index when present. The Llama command reads only the requested
+embedding rows and first norm weight. It supports original F32, F16 and BF16
+weights, CausalLM and bare model tensor names, explicit hidden_size, vocab_size and
+rms_norm_eps. Scope is a local checkpoint with shard files directly in its directory.
+Metadata documents are limited to 100 MB and tensor rank to 32.
+
+From the repository root, download the reference checkpoint outside the checkout:
+
+```sh
+weights=/tmp/lf-smollm2-135m
+rev=93efa2f097d58c2a74874c7e644dbc9b0cee75a2
+mkdir -p "$weights"
+for f in config.json model.safetensors; do
+    curl -fLsS "https://huggingface.co/HuggingFaceTB/SmolLM2-135M/resolve/$rev/$f?download=true" -o "$weights/$f"
+done
+make -C native lightformer test
+cli=native/build/lightformer
+"$cli" inspect "$weights" --tensor model.embed_tokens.weight
+"$cli" first-norm "$weights" --ids 7,1,7 > /tmp/first-norm.json
+"$cli" inspect /home/jorge/qwen35-engine/models/Qwen3.5-0.8B --tensor model.language_model.layers.0.input_layernorm.weight
+```
+
+Each output is JSON. The norm result stores row-major values as little-endian hex
+bytes, shape [number of IDs, hidden_size], and a safetensors dtype. Read it exactly
+in a Transformers test environment:
+
+```python
+import json
+from pathlib import Path
+import torch
+
+data = json.loads(Path("/tmp/first-norm.json").read_text())
+dtype = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}[data["dtype"]]
+rows = torch.frombuffer(bytearray.fromhex(data["little_endian_hex"]), dtype=dtype).reshape(data["shape"])
+```
+
+Run the fixture and independent reference checks from the repository root:
+
+```sh
+python3 native/tests/test_checkpoint.py
+PYTHONPATH=src python native/tests/check_first_norm.py "$weights" /tmp/first-norm.json
+```
+
+On the pinned SmolLM2-135M checkpoint the embedding and first norm weight are BF16.
+All 1,728 BF16 outputs matched exactly (maximum absolute error 0). The two token-7
+rows were byte-identical, and token 1 matched an independent reference lookup.
+The Qwen3.5 inspector reported BF16, shape [1024], 2048 bytes.
+
+To reproduce the clean CPU build, use the same Debian bookworm-slim image and
+mount the source and checkpoint read-only. The build directory starts empty:
+
+```sh
+docker run --rm -v "$PWD/native:/src:ro" -v "$weights:/weights:ro" \
+  debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e sh -ec '
+    apt-get update -qq >&2
+    apt-get install -qy --no-install-recommends gcc libc6-dev make binutils >&2
+    for p in python python3 nvcc hipcc; do if command -v "$p"; then exit 1; fi; done
+    cd /src
+    make BUILD=/tmp/build lightformer test >&2
+    readelf -d /tmp/build/lightformer | grep NEEDED >&2
+    /tmp/build/lightformer inspect /weights --tensor model.embed_tokens.weight >&2
+    /tmp/build/lightformer first-norm /weights --ids 7,1,7
+  ' > /tmp/first-norm-clean.json
+cmp /tmp/first-norm.json /tmp/first-norm-clean.json
+```
+
+Verified with Debian GCC 12.2 on x86-64. ELF NEEDED entries were libc.so.6 and
+libm.so.6. Both CPU builds produced identical output bytes.
