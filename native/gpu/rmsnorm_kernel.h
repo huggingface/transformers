@@ -2,19 +2,20 @@
 #define LF_RMSNORM_KERNEL_H
 
 #include "rmsnorm_internal.h"
+#include "rmsnorm_values.h"
 
 constexpr unsigned rms_threads = 256;
 
 // Shared-memory reduction works with both NVIDIA warps and AMD wavefronts.
-static __global__ void rmsnorm_rows(float *out, const float *in, const float *weight,
-                                   size_t rows, size_t width, float epsilon, lf_rmsnorm_scale scale) {
+static __global__ void rmsnorm_rows(void *out, const void *in, const void *weight,
+                                   size_t rows, size_t width, float epsilon, lf_rmsnorm_format fmt) {
     __shared__ float sums[rms_threads];
     unsigned lane = threadIdx.x;
     for (size_t row = blockIdx.x; row < rows; row += gridDim.x) {
         size_t start = row * width;
         float sum = 0.0f;
         for (size_t col = lane; col < width; col += rms_threads) {
-            float x = in[start + col];
+            float x = lf_load(in, start + col, fmt.input);
             sum += x * x;
         }
         sums[lane] = sum;
@@ -26,14 +27,8 @@ static __global__ void rmsnorm_rows(float *out, const float *in, const float *we
         }
         float inv_rms = rsqrtf(sums[0] / (float)width + epsilon);
         for (size_t col = lane; col < width; col += rms_threads) {
-            float normalized = in[start + col] * inv_rms;
-            if (scale != LF_RMSNORM_UNIT) {
-                float gain = weight[col];
-                if (scale == LF_RMSNORM_WEIGHT_DELTA)
-                    gain += 1.0f;
-                normalized *= gain;
-            }
-            out[start + col] = normalized;
+            float normalized = lf_load(in, start + col, fmt.input) * inv_rms;
+            lf_finish(out, weight, start + col, col, normalized, fmt);
         }
         __syncthreads();
     }

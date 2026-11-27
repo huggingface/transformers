@@ -6,7 +6,7 @@ NVCCFLAGS ?= -O2
 HIPFLAGS ?= -O2
 BUILD := build
 INCLUDES := -Iinclude
-HEADERS := include/lightformer.h include/rmsnorm_internal.h
+HEADERS := include/lightformer.h include/rmsnorm_internal.h include/rmsnorm_values.h
 GPU_HEADERS := $(HEADERS) gpu/rmsnorm_kernel.h
 
 .PHONY: cpu cuda rocm test test-cuda test-rocm
@@ -26,8 +26,11 @@ $(BUILD)/cuda.o: cuda/rmsnorm.cu $(GPU_HEADERS) | $(BUILD)
 $(BUILD)/hip.o: rocm/rmsnorm.hip $(GPU_HEADERS) | $(BUILD)
 	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -c $< -o $@
 
-$(BUILD)/liblightformer_%.a: $(BUILD)/%.o
-	$(AR) rcs $@ $<
+$(BUILD)/model_format.o: models/rmsnorm.c include/lightformer.h | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) -fPIC -c $< -o $@
+
+$(BUILD)/liblightformer_%.a: $(BUILD)/%.o $(BUILD)/model_format.o
+	$(AR) rcs $@ $^
 
 $(BUILD)/test_cpu: tests/test_rmsnorm.c $(BUILD)/liblightformer_cpu.a
 	$(CC) $(CFLAGS) $(INCLUDES) $^ -lm -o $@
@@ -50,3 +53,14 @@ test-cuda: $(BUILD)/test_cuda
 	$<
 test-rocm: $(BUILD)/test_hip
 	$<
+
+
+# Optional shared libraries for FFI callers, including the reference tests.
+$(BUILD)/liblightformer_cpu.so: cpu/rmsnorm.c $(HEADERS) $(BUILD)/model_format.o | $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) -fPIC -shared $< $(BUILD)/model_format.o -lm -o $@
+
+$(BUILD)/liblightformer_cuda.so: cuda/rmsnorm.cu $(GPU_HEADERS) $(BUILD)/model_format.o | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INCLUDES) -Xcompiler=-fPIC -shared $< $(BUILD)/model_format.o -o $@
+
+$(BUILD)/liblightformer_hip.so: rocm/rmsnorm.hip $(GPU_HEADERS) $(BUILD)/model_format.o | $(BUILD)
+	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -fPIC -shared $< $(BUILD)/model_format.o -o $@
