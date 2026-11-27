@@ -2183,6 +2183,14 @@ class Molmo3Processor(ProcessorMixin):
         self.video_token = getattr(tokenizer, "video_token", "<|video|>")
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
         self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
+        # Ends a chat turn (not to be confused with image_end_token = "<im_end>")
+        self.end_of_turn_token = "<|im_end|>"
+        # The tokens a complete answer ends with
+        self.stop_tokens = [
+            token for token in (tokenizer.eos_token, tokenizer.pad_token, self.end_of_turn_token) if token is not None
+        ]
+        self.stop_token_ids = tokenizer.convert_tokens_to_ids(self.stop_tokens)
+
         # The tokens images and videos expand to, which `mm_token_type_ids` marks
         # TODO: not set in tokenizer_config.json
         self.image_start_token = "<im_start>"
@@ -2208,12 +2216,20 @@ class Molmo3Processor(ProcessorMixin):
         # A point selects a pooled patch, a subpatch and a location. Its object ID follows as text.
         # Center and corresponding points use a different patch token. A patch followed by SEG_MASK
         # anchors a mask, and a lone POINT_PATCH ends the list.
+        # TODO: tokens are in extra_special_tokens in tokenizer_config.json but only as a list and not a dict
+        # should we update the config to a dict?
         self.point_patch_token = "<|POINT_PATCH|>"
         self.point_subpatch_token = "<|POINT_SUBPATCH|>"
         self.point_location_token = "<|POINT_LOC|>"
         self.center_patch_token = "<|CENTER_PATCH|>"
         self.corresponding_patch_token = "<|CORRESPONDING_PATCH|>"
         self.segmentation_mask_token = "<|SEG_MASK|>"
+        self.point_patch_token_id = tokenizer.convert_tokens_to_ids(self.point_patch_token)
+        self.point_subpatch_token_id = tokenizer.convert_tokens_to_ids(self.point_subpatch_token)
+        self.point_location_token_id = tokenizer.convert_tokens_to_ids(self.point_location_token)
+        self.center_patch_token_id = tokenizer.convert_tokens_to_ids(self.center_patch_token)
+        self.corresponding_patch_token_id = tokenizer.convert_tokens_to_ids(self.corresponding_patch_token)
+        self.segmentation_mask_token_id = tokenizer.convert_tokens_to_ids(self.segmentation_mask_token)
 
         # Patterns to parse the grounding tags of generated answers. Each tag pattern captures the tag name, its
         # `coords` and its label (the text the tag encloses, if any).
@@ -2361,7 +2377,7 @@ class Molmo3Processor(ProcessorMixin):
                     sample_grounding.extend(block for block in content or [] if block.get("type") == "points")
             groundings.append(sample_grounding)
         if any(groundings):
-            additional_inputs = {**additional_inputs, "grounding": groundings}
+            additional_inputs["grounding"] = groundings
         return batch_images, batch_videos, batch_audios, additional_inputs
 
     def _get_grounding_indices(
@@ -2375,20 +2391,19 @@ class Molmo3Processor(ProcessorMixin):
         """`grounding_indices` of the prompts, of shape `(batch_size, sequence_length, 3)`: what each grounding token
         selects, -1 elsewhere (see [`Molmo3GroundingEmbedding.forward`]). The n-th point (mask) of the grounding of a
         prompt goes to the n-th point (mask) of its tokens."""
-        # image or video layout of each sample
         video_layouts = iter(video_layouts)
+        # image or video layout of each sample
         layouts = [
             [next(video_layouts)] if self.video_token in sample else sample_image_layouts
             for sample, sample_image_layouts in zip(text, chain(image_layouts, repeat([])))
         ]
+
         patch_token_ids = torch.tensor(
-            self.tokenizer.convert_tokens_to_ids(
-                [self.point_patch_token, self.center_patch_token, self.corresponding_patch_token]
-            )
+            [self.point_patch_token_id, self.center_patch_token_id, self.corresponding_patch_token_id]
         )
-        subpatch_id, location_id, mask_id = self.tokenizer.convert_tokens_to_ids(
-            [self.point_subpatch_token, self.point_location_token, self.segmentation_mask_token]
-        )
+        subpatch_id = self.point_subpatch_token_id
+        location_id = self.point_location_token_id
+        mask_id = self.segmentation_mask_token_id
 
         grounding_indices = []
         for ids, sample_grounding, sample_layouts in zip(input_ids, grounding, layouts):
@@ -2396,8 +2411,10 @@ class Molmo3Processor(ProcessorMixin):
             ids = torch.as_tensor(ids)
             next_ids = F.pad(ids[1:], [0, 1], value=-1)
             is_patch = torch.isin(ids, patch_token_ids)
-            is_point, is_mask = is_patch & (next_ids == subpatch_id), is_patch & (next_ids == mask_id)
-            is_subpatch, is_location = ids == subpatch_id, ids == location_id
+            is_point = is_patch & (next_ids == subpatch_id)
+            is_mask = is_patch & (next_ids == mask_id)
+            is_subpatch = ids == subpatch_id
+            is_location = ids == location_id
 
             num_points, num_masks = int(is_location.sum()), int(is_mask.sum())
             point_counts = {len(point_indices), num_points, int(is_point.sum()), int(is_subpatch.sum())}
@@ -2525,6 +2542,7 @@ class Molmo3Processor(ProcessorMixin):
             `dict` or `list[dict]`: The message of the answer, or of each answer of a batch.
         """
         parsed = super().parse_response(response, schema, prefix=prefix, tools=tools)
+
         batched = isinstance(parsed, list)
         messages, responses = (parsed, list(response)) if batched else ([parsed], [response])
         groundings = grounding if batched else [grounding]
@@ -2532,32 +2550,30 @@ class Molmo3Processor(ProcessorMixin):
             groundings = [None] * len(messages)
         if len(groundings) != len(messages):
             raise ValueError(f"Got {len(groundings)} groundings for {len(messages)} answers.")
+
         for message, answer, entry in zip(messages, responses, groundings):
             text = message.get("content")
             if not isinstance(text, str):
                 continue
             if self._is_cut_off(answer):
                 text = message["content"] = self._drop_cut_off_tag(text).rstrip()
+
             # Each point of the text ends with a location token and each mask is a mask token
-            num_points, num_masks = text.count(self.point_location_token), text.count(self.segmentation_mask_token)
+            # Slice in case tag is cut off.
+            num_points = text.count(self.point_location_token)
+            num_masks = text.count(self.segmentation_mask_token)
             if entry is not None and (num_points or num_masks):
                 message["grounding"] = {
-                    "point_indices": [[int(v) for v in p[:3]] for p in entry.point_indices[:num_points]],
-                    "mask_indices": [int(a) for a in entry.mask_indices[:num_masks]],
+                    "point_indices": [list(point) for point in entry.point_indices[:num_points]],
+                    "mask_indices": entry.mask_indices[:num_masks],
                 }
         return parsed
-
-    @property
-    def _stop_tokens(self) -> list[str]:
-        """The tokens a complete answer ends with: the end of its turn, then padding in a batch."""
-        tokens = (self.tokenizer.eos_token, self.tokenizer.pad_token, "<|im_end|>")
-        return [token for token in tokens if token is not None]
 
     def _is_cut_off(self, answer) -> bool:
         """Whether a generated answer (text or token ids) stopped before the end of its turn."""
         if isinstance(answer, str):
-            return not answer.endswith(tuple(self._stop_tokens))
-        return len(answer) == 0 or int(answer[-1]) not in self.tokenizer.convert_tokens_to_ids(self._stop_tokens)
+            return not answer.endswith(tuple(self.stop_tokens))
+        return len(answer) == 0 or int(answer[-1]) not in self.stop_token_ids
 
     def _drop_cut_off_tag(self, text: str) -> str:
         """The text of an answer that was cut off, without the grounding tag it was cut off in (a tag that never
@@ -2638,20 +2654,22 @@ class Molmo3Processor(ProcessorMixin):
         """The grounding tags of one answer as elements of `post_process_grounding`."""
         elements = []
         previous_end = 0
-        for tag, selection in self._iter_grounding_tags(self._answer_text(generated_ids)):
+        for tag, grounding_start, grounding_end in self._iter_grounding_tags(self._answer_text(generated_ids)):
             if tag.start() < previous_end:
                 continue
             kind, coords, label = tag.groups()
             if kind == "seg":
                 element = self._decode_masks(
                     label or None,
-                    grounding.mask_scores[selection],
-                    grounding.mask_indices[selection],
+                    grounding.mask_scores[grounding_start:grounding_end],
+                    grounding.mask_indices[grounding_start:grounding_end],
                     layouts,
                     mask_threshold,
                 )
             else:
-                element = self._decode_points(kind, coords, label or None, grounding.point_indices[selection], layouts)
+                element = self._decode_points(
+                    kind, coords, label or None, grounding.point_indices[grounding_start:grounding_end], layouts
+                )
             if element is not None:
                 elements.append(element)
                 previous_end = tag.end()
@@ -2661,15 +2679,14 @@ class Molmo3Processor(ProcessorMixin):
         """Generated ids as text, without the stop tokens. An answer that does not end in one was cut off, and a
         trailing tag that never closed is dropped."""
         ids = [int(t) for t in generated_ids]
-        stop_ids = self.tokenizer.convert_tokens_to_ids(self._stop_tokens)
-        truncated = not ids or ids[-1] not in stop_ids
-        while ids and ids[-1] in stop_ids:
+        truncated = not ids or ids[-1] not in self.stop_token_ids
+        while ids and ids[-1] in self.stop_token_ids:
             ids.pop()
         text = self.tokenizer.decode(ids, skip_special_tokens=False)
         return self._drop_cut_off_tag(text) if truncated else text
 
     def _iter_grounding_tags(self, text: str):
-        """Yield candidate tags in text order and their slice of the point or mask list."""
+        """Yield candidate tags in text order with the start and end of their points or masks in the list."""
         matches = (match for pattern in self.grounding_tag_patterns for match in pattern.finditer(text))
         for tag in sorted(matches, key=lambda match: match.start()):
             kind, coords, _ = tag.groups()
@@ -2680,8 +2697,8 @@ class Molmo3Processor(ProcessorMixin):
             else:
                 continue
             # Markers anywhere before this tag count, including those in unsupported tags.
-            start = text.count(marker, 0, tag.start())
-            yield tag, slice(start, start + coords.count(marker))
+            grounding_start = text.count(marker, 0, tag.start())
+            yield tag, grounding_start, grounding_start + coords.count(marker)
 
     def _decode_points(self, kind: str, coords: str, label, point_indices: list, layouts: list) -> dict | None:
         """Decode each location together with the metadata the model wrote immediately after it."""
@@ -2794,6 +2811,7 @@ class Molmo3Processor(ProcessorMixin):
         image."""
         n = self.patch_location
         num_rows, num_cols = layout["grid_size"]
+
         # The high-resolution tokens
         token_patch_indices = layout["token_patch_indices"][layout["num_low_res_tokens"] :]
         start = layout["pooled_patch_offset"] + layout["num_low_res_tokens"]
@@ -2802,6 +2820,7 @@ class Molmo3Processor(ProcessorMixin):
         token_patch_indices = token_patch_indices.to(scores.device)
         is_patch = token_patch_indices >= 0
         rows, cols = layout["patch_positions"].to(scores.device)[token_patch_indices[is_patch], 1:].unbind(-1)
+
         # The scores of the `n x n` locations of each ViT patch, at its position in the patch grid
         score = scores.new_zeros(num_rows, n, num_cols, n)
         score[rows, :, cols, :] = scores[is_patch].reshape(-1, n, n)
