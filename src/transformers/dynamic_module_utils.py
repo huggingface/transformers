@@ -25,8 +25,8 @@ import re
 import shutil
 import signal
 import sys
-import tempfile
 import threading
+import uuid
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -355,12 +355,15 @@ def _copy_file_to_cache(source, destination):
     """
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=str(destination.parent))
-    # mkstemp creates the file with mode 0600; restore a normal (umask-respecting)
-    # mode so the cached module stays readable, matching shutil.copyfile's behaviour.
-    _umask = os.umask(0)
-    os.umask(_umask)
-    os.chmod(tmp_name, 0o666 & ~_umask)
+    # Create the temporary file ourselves so the OS applies the process umask to
+    # mode 0o666 without changing it process-wide (os.umask is not thread-safe).
+    while True:
+        tmp_name = str(destination.parent / f".{destination.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            break
+        except FileExistsError:
+            continue
     try:
         with os.fdopen(fd, "wb") as tmp_file:
             with open(source, "rb") as src_file:
