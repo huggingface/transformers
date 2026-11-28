@@ -95,6 +95,31 @@ CPU generation builds independently with the system C toolchain and links to
 libc and libm. GPU builds require their platform SDK and driver. The three decoder executables share the C model and generation code and link their
 respective tensor backend at build time.
 
+### Reproduce a pinned checkpoint comparison
+
+The [coverage inventory](../pendant.md) links each model to its exact Hub revision.
+Use a separate directory for each checkpoint. For example, from the repository root:
+
+```sh
+repo=HuggingFaceTB/SmolLM2-360M
+revision=f8027fd0eaeea54caa13c31d31b9fdc459c38b49
+weights=/tmp/lf-six/SmolLM2-360M
+hf download "$repo" --revision "$revision" --local-dir "$weights" \
+    --include '*.safetensors' '*.json' tokenizer.model merges.txt chat_template.jinja --exclude '*/*'
+python3 native/tests/verify_checkpoint.py "$weights" "$repo" "$revision"
+PYTHONPATH=src python native/tests/check_generation.py "$weights" --count 16 \
+    --binary native/build/lightformer --binary native/build/lightformer-cuda \
+    --prompt 'Once upon a time' --prompt 'España  42: París' \
+    --prompt 'The capital of France is Paris. The capital of Spain is'
+```
+
+The verifier streams each local file and checks its published LFS SHA-256 or
+Git blob ID against that revision, including tokenizer files and any shard index.
+The comparison loads the original weights in Transformers, computes one CPU FP32
+greedy reference per prompt, then checks prompt IDs, generated IDs and the decoded
+continuation for each selected native binary. On AMD use
+`--binary native/build/lightformer-hip` with the same files and prompts.
+
 ### Reference validation
 
 For a reproducible comparison, download the pinned text files in a separate
