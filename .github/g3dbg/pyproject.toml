@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "g3dbg"
+version = "0.0.1"
+description = "Debug capture for the flaky vLLM gemma3 test (temporary)"
+
+[project.entry-points."vllm.general_plugins"]
+g3dbg = "g3dbg.vllm_plugin:register"
+
+[tool.setuptools]
+packages = ["g3dbg"]

@@ -77,27 +77,30 @@ jobs:
         with:
           vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
 
-      - name: "Test: more multimodal models generation"
+      - name: Install the debug capture (g3dbg)
+        run: uv pip install ./transformers/.github/g3dbg || pip install ./transformers/.github/g3dbg
+
+      - name: "Test: gemma3-test_case21 x10 with debug capture"
         if: ${{ !cancelled() }}
         working-directory: vllm
         run: |
-          # 10 runs: how often it fails with the same commits and environment
+          # 10 runs: same commits and environment; each run writes inputs / intermediate tensors / logits of both
+          # sides (transformers in the pytest process, vLLM in its engine processes) to /tmp/g3dbg/run_<i>
+          mkdir -p /tmp/g3dbg
           echo "nproc=$(nproc)"
           rc=0
           for i in $(seq 10); do
             echo "=== run $i"
-            pytest -v -s -p no:randomly tests/models/multimodal/generation/test_common.py \
-              -m "not cpu_model" -k "test_single_image_models and [gemma3-test_case21]" || rc=1
+            G3DBG_DIR=/tmp/g3dbg/run_$i pytest -v -s -p no:randomly -p g3dbg.pytest_plugin               tests/models/multimodal/generation/test_common.py               -m "not cpu_model" -k "test_single_image_models and [gemma3-test_case21]"               > /tmp/g3dbg/pytest_run_$i.log 2>&1 && status=PASSED || { status=FAILED; rc=1; }
+            echo "run $i: $status"
+            mkdir -p /tmp/g3dbg/run_$i && echo $status > /tmp/g3dbg/run_$i/status.txt
+            tail -3 /tmp/g3dbg/pytest_run_$i.log
           done
           exit $rc
 
-  # Other vLLM tests that compare vLLM with transformers (`hf_runner`), outside tests/models: basic correctness, the
-  # OpenAI-compatible server with prompt embeddings computed by transformers, the tensorizer loader with a transformers
-  # model and a compressed-tensors quantized model. One step per area.
-  # Not included:
-  # - the tests of these files without a transformers reference, the 2-GPU / large-GPU ones and
-  #   tests/quantization/test_experts_int8.py (no transformers reference).
-  # - tests/plugins_tests/bitsandbytes and tests/plugins_tests/gguf: they need out-of-tree plugins (`vllm_bnb_plugin`,
-  #   vllm-gguf-plugin); vLLM's CI disables them ("until the ... plugin installation is locked").
-  # - tests/v1/e2e/general/test_async_scheduling_accuracy.py: "preemption test had no preemptions" on CPU (the test
-  #   relies on a small GPU KV cache to force preemptions); vLLM runs it on GPU only.
+      - name: Upload the debug capture
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: g3dbg
+          path: /tmp/g3dbg
