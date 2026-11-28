@@ -44,6 +44,14 @@ class ModelRunner(ABC):
         """Whether the graph keeps the cache as its own state, which `reset_state` starts over for a new sequence."""
         return False
 
+    def reorder_state(self, beam_idx: torch.Tensor) -> None:
+        """Beam search's reorder of the cache the backend keeps as its own state (MLX's); nothing for the others."""
+
+    def can_sample(self, logits_processor, generation_config, synced_gpus, kwargs) -> bool:
+        """Whether the backend runs this `generate` call's sampling loop itself, as `sample(model, input_ids,
+        stopping_criteria, generation_config, streamer, kwargs)` (MLX's)."""
+        return False
+
     @property
     def dtype(self) -> torch.dtype:
         """The precision the program was exported at."""

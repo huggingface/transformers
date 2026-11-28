@@ -19,8 +19,9 @@ from __future__ import annotations
 from typing import Any
 
 from ...utils.import_utils import is_mlx_available, is_torch_available
+from ..decompose import PREFILL_GRAPH
 from ..metadata import ExportMetadata, load_treespec
-from ..mlx_ops import MLXProgram, run_graph, to_mlx, to_torch
+from ..mlx_ops import MLXProgram, lower_graph, run_graph, to_mlx, to_placeholder, to_torch
 from .base import ModelRunner
 
 
@@ -60,7 +61,10 @@ class MLXModelRunner(ModelRunner):
             for index, name in enumerate(program.graph.get("mutations", []))
         }
         self.state: dict[int, mx.array] = {}
-        graph, weights = {**program.graph, "outputs": outputs}, program.weights
+        # Switched on by `sample` for its loop: a call then queues the graph instead of waiting for it, and returns
+        # placeholders of its outputs, which the next call takes back as they are
+        self.lazy = False
+        graph, weights = lower_graph({**program.graph, "outputs": outputs}), program.weights
         self.function = lambda *arrays: run_graph(graph, weights, *arrays)
         if graph["compiled"]:
             self.function = mx.compile(self.function)
@@ -117,10 +121,13 @@ class MLXModelRunner(ModelRunner):
                 stale = {position: tensors[index] for index, position in self.state_positions.items()}
             else:
                 stale = {}
-            mx.eval(outputs)
+            if self.lazy:
+                mx.async_eval(outputs)
+            else:
+                mx.eval(outputs)
+            convert = to_placeholder if self.lazy else lambda output: to_torch(output, self.output_device)
             outputs_torch = [
-                stale[position] if position in stale else to_torch(output, self.output_device)
-                for position, output in enumerate(outputs)
+                stale[position] if position in stale else convert(output) for position, output in enumerate(outputs)
             ]
         result = self.unflatten([outputs_torch[position] for position in self.output_positions])
         # A cache written in place throughout is the loop's own. One that also returns new tensors (a growing cache's
@@ -130,3 +137,78 @@ class MLXModelRunner(ModelRunner):
             if all(id(leaf) in in_place for leaf in torch.utils._pytree.tree_leaves(result["cache"])):
                 result["cache"] = kwargs["cache"]
         return result
+
+    @staticmethod
+    def can_sample(logits_processor, generation_config, synced_gpus, kwargs) -> bool:
+        """Whether `sample` runs this `generate` call: not with scores processed or returned, nor with a cache passed in
+        (whose tensors its steps would leave as placeholders)."""
+        passed_cache = getattr(kwargs.get("cache"), "_is_user_defined", False)
+        return not (logits_processor or generation_config.return_dict_in_generate or synced_gpus or passed_cache)
+
+    def sample(self, model, input_ids, stopping_criteria, generation_config, streamer, kwargs) -> torch.LongTensor:
+        """[`~GenerationMixin._sample`] for `model`, whose decode graph this runs, as mlx-lm generates: each token is
+        picked in MLX, and the step after it is queued before the token is read, so the host's work for a token (reading
+        it, the stopping criteria, the next step's inputs) runs while MLX computes the next one."""
+        import numpy as np
+
+        do_sample = generation_config.do_sample
+        if do_sample:
+            mx.random.seed(int(torch.randint(2**31 - 1, ())))
+        has_eos = any(hasattr(criteria, "eos_token_id") for criteria in stopping_criteria)
+        unfinished = torch.ones(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
+
+        def advance(outputs, kwargs):
+            return model._update_model_kwargs_for_generation(
+                outputs, kwargs, is_encoder_decoder=model.config.is_encoder_decoder
+            )
+
+        # The text graphs only: a multimodal prompt's encoders return what torch reads
+        runners = [runner for runner in (self, model.runners.get(PREFILL_GRAPH)) if runner is not None]
+        for runner in runners:
+            runner.lazy = True
+        try:
+            outputs = model._prefill(input_ids, generation_config, kwargs)
+            kwargs = advance(outputs, kwargs)
+            token = self._pick(outputs, do_sample)
+            while token is not None:
+                following = None
+                if input_ids.shape[-1] + 1 < stopping_criteria.max_length:
+                    outputs = self._queue_step(model, input_ids, token, kwargs)
+                    kwargs = advance(outputs, kwargs)
+                    following = self._pick(outputs, do_sample)
+                tokens = torch.from_numpy(np.array(token)).to(input_ids.device)
+                if has_eos:
+                    tokens = torch.where(unfinished, tokens, generation_config._pad_token_tensor)
+                input_ids = torch.cat([input_ids, tokens[:, None]], dim=-1)
+                if streamer is not None:
+                    streamer.put(tokens.cpu())
+                unfinished &= ~stopping_criteria(input_ids, None)
+                token = following if unfinished.any() else None
+        finally:
+            for runner in runners:
+                runner.lazy = False
+        if streamer is not None:
+            streamer.end()
+        return input_ids
+
+    @staticmethod
+    def _queue_step(model, input_ids, token: mx.array, kwargs: dict) -> Any:
+        """Queue `model`'s step after `token`, still being computed, on `generate`'s own inputs: they only take lengths
+        from the ids, so `token`'s place holds a stand-in, and the text the graph reads is `token` itself."""
+        from ..generation import _text_name
+
+        ids = torch.cat([input_ids, input_ids[:, -1:]], dim=-1)
+        model_inputs = model.prepare_inputs_for_generation(ids, next_sequence_length=1, **kwargs)
+        text = _text_name(model_inputs)
+        model_inputs[text] = torch.zeros_like(model_inputs[text])
+        model_inputs[text]._mlx_array = token[:, None]
+        return model(**model_inputs)
+
+    def _pick(self, outputs, do_sample: bool) -> mx.array:
+        """The next token from `outputs`' logits, queued: greedy, or drawn from MLX's generator, which torch's seeds."""
+        with mx.stream(self.stream):
+            logits = to_mlx(outputs.logits)[:, -1].astype(mx.float32)
+            token = mx.random.categorical(logits) if do_sample else mx.argmax(logits, axis=-1)
+            token = token.astype(mx.int64)
+        mx.async_eval(token)
+        return token
