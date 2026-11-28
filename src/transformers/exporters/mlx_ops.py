@@ -52,27 +52,50 @@ def mlx_dtype(name: str):
     return mx.bool_ if name == "bool" else getattr(mx, name)
 
 
-def _decode(value, values: dict[str, Any]):
+class _Ref(str):
+    """A node's argument that is the value of another node, an input or a weight, by name."""
+
+
+def _lower(value) -> Any:
+    """A node's argument as JSON, read once: its dtypes and subgraphs (a loop's condition and body) built, and the
+    values it reads as `_Ref`s, which `_fill` looks up on each call."""
     if isinstance(value, dict):
         if "__node__" in value:
-            return values[value["__node__"]]
+            return _Ref(value["__node__"])
         if "__graph__" in value:
-            return functools.partial(run_graph, value["__graph__"], {})
+            return functools.partial(run_graph, lower_graph(value["__graph__"]), {})
         if "__dtype__" in value:
             return mlx_dtype(value["__dtype__"])
-        return {key: _decode(item, values) for key, item in value.items()}
+        return {key: _lower(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [_decode(item, values) for item in value]
+        return [_lower(item) for item in value]
     return value
 
 
+def _fill(value, values: dict[str, Any]) -> Any:
+    if type(value) is _Ref:
+        return values[value]
+    if type(value) is list:
+        return [_fill(item, values) for item in value]
+    if type(value) is dict:
+        return {key: _fill(item, values) for key, item in value.items()}
+    return value
+
+
+def lower_graph(graph: dict[str, Any]) -> dict[str, Any]:
+    """`graph`, as saved, ready to run: each node as its MLX op and its arguments, read once."""
+    nodes = [
+        (MLX_OPS[node["target"]], _lower(node["args"]), _lower(node["kwargs"]), node["name"])
+        for node in graph["nodes"]
+    ]
+    return {**graph, "nodes": nodes}
+
+
 def run_graph(graph: dict[str, Any], weights: dict[str, mx.array], *arrays) -> tuple:
-    """The graph's outputs for its inputs `arrays`, as MLX's lazy arrays. `{"__graph__": graph}` arguments are the
-    graphs of a loop's condition and body, which take their inputs as arrays too."""
+    """The outputs of a graph `lower_graph` returned for its inputs `arrays`, as MLX's lazy arrays."""
     values = {**weights, **graph["constants"], **dict(zip(graph["inputs"], arrays))}
-    for node in graph["nodes"]:
-        args, kwargs = _decode(node["args"], values), _decode(node["kwargs"], values)
-        values[node["name"]] = MLX_OPS[node["target"]](*args, **kwargs)
+    for op, args, kwargs, name in graph["nodes"]:
+        values[name] = op(*_fill(args, values), **_fill(kwargs, values))
     return tuple(values[name] for name in graph["outputs"])
 
 
@@ -442,6 +465,16 @@ def _while_loop(cond_fn, body_fn, carried_inputs, additional_inputs):
     return carried
 
 
+def _scan(combine_fn, init, xs, additional_inputs):
+    """`combine_fn` over the leading axis of `xs`, carrying `init`: the last carry, then each step's outputs stacked."""
+    carry, outputs = list(init), []
+    for step in range(xs[0].shape[0]):
+        results = combine_fn(*carry, *(x[step] for x in xs), *additional_inputs)
+        carry, step_outputs = list(results[: len(init)]), results[len(init) :]
+        outputs.append(step_outputs)
+    return (*carry, *(mx.stack(stacked) for stacked in zip(*outputs)))
+
+
 def _flip(x, dims):
     return x[
         tuple(slice(None, None, -1) if axis in {d % x.ndim for d in dims} else slice(None) for axis in range(x.ndim))
@@ -534,6 +567,7 @@ if is_mlx_available():
         "torch.sym_not": operator.not_,
         "torch.sym_ite": lambda condition, true, false: true if condition else false,
         "torch.ops.higher_order.while_loop": _while_loop,
+        "torch.ops.higher_order.scan": _scan,
         # A value read on the host (`.item()`): the runner runs such a graph without `mx.compile`
         "aten._local_scalar_dense.default": lambda x: x.item(),
         "aten._is_all_true.default": mx.all,
@@ -749,5 +783,14 @@ def to_torch(array: mx.array, device: torch.device | str = "cpu") -> torch.Tenso
     elif device.type != "cpu":
         return (tensor.view(torch.bfloat16) if bf16 else tensor).to(device)
     tensor = tensor.view(torch.bfloat16) if bf16 else tensor
+    tensor._mlx_array = array
+    return tensor
+
+
+def to_placeholder(array: mx.array) -> torch.Tensor:
+    """An MLX array not evaluated yet as a torch tensor of its shape and dtype, without data (on `meta`), which `to_mlx`
+    gives back as the array."""
+    dtype = getattr(torch, str(array.dtype).rpartition(".")[2].removesuffix("_"))
+    tensor = torch.empty(array.shape, dtype=dtype, device="meta")
     tensor._mlx_array = array
     return tensor

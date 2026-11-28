@@ -46,6 +46,14 @@ def fuse_for_mlx(graph: Graph, buffers: dict[str, torch.Tensor]) -> None:
     graph.eliminate_dead_code()
 
 
+def _replace(node: Node, function, args: tuple) -> None:
+    """Replace `node` with `function(*args)`, which computes what it does, in all its uses."""
+    with node.graph.inserting_before(node):
+        fused = node.graph.call_function(function, args)
+    fused.meta = dict(node.meta)
+    node.replace_all_uses_with(fused)
+
+
 def _drop_full_slices(graph: Graph) -> None:
     """`x[..., 0:end]` over all of an axis (`end` past its size) as `x`: a no-op the other fusions would not see past."""
     aten = torch.ops.aten
@@ -77,10 +85,7 @@ def _fuse_cache_writes(graph: Graph) -> None:
             continue
         if not isinstance(start, torch.fx.Node) or start.meta["val"].numel() != 1:
             continue
-        with graph.inserting_before(write):
-            fused = graph.call_function(slice_write, (x, values, start, axes[0]))
-        fused.meta = dict(write.meta)
-        write.replace_all_uses_with(fused)
+        _replace(write, slice_write, (x, values, start, axes[0]))
 
 
 def _source(node: Node) -> Node:
@@ -117,10 +122,7 @@ def _fuse_rms_norm(graph: Graph) -> None:
             weight = scaled.args[0] if scaled.args[1] in (normed, *normed.users) else scaled.args[1]
             if weight.meta["val"].dim() != 1:
                 continue
-            with graph.inserting_before(scaled):
-                fused = graph.call_function(rms_norm, (_source(x), weight, add.args[1], scaled.meta["val"].dtype))
-            fused.meta = dict(scaled.meta)
-            scaled.replace_all_uses_with(fused)
+            _replace(scaled, rms_norm, (_source(x), weight, add.args[1], scaled.meta["val"].dtype))
 
 
 def _fuse_swiglu(graph: Graph) -> None:
@@ -134,10 +136,7 @@ def _fuse_swiglu(graph: Graph) -> None:
             up = gated.args[1] if gated.args[0] is silu else gated.args[0]
             if not isinstance(up, torch.fx.Node) or up.meta["val"].shape != gate.meta["val"].shape:
                 continue
-            with graph.inserting_before(gated):
-                fused = graph.call_function(swiglu, (gate, up))
-            fused.meta = dict(gated.meta)
-            gated.replace_all_uses_with(fused)
+            _replace(gated, swiglu, (gate, up))
 
 
 def _drop_repeat_kv(graph: Graph) -> None:
@@ -246,9 +245,4 @@ def _fuse_rope(graph: Graph, buffers: dict[str, torch.Tensor]) -> None:
         positions = positions.args[0]
         if positions.meta["val"].dim() != 2 or 2 * inv_freq.meta["val"].shape[0] != x.meta["val"].shape[-1]:
             continue
-        with graph.inserting_before(add):
-            fused = graph.call_function(
-                rope, (x, positions, inv_freq, scaling, _rope_base(buffers.get(inv_freq.name)))
-            )
-        fused.meta = dict(add.meta)
-        add.replace_all_uses_with(fused)
+        _replace(add, rope, (x, positions, inv_freq, scaling, _rope_base(buffers.get(inv_freq.name))))
