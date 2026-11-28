@@ -539,9 +539,9 @@ class LoMaMatchAssignmentLayer(nn.Module):
         if mask is not None:
             mask = mask.reshape(batch_size // 2, 2, num_keypoints)
             mask_0, mask_1 = mask[:, 0], mask[:, 1]
-            similarity = similarity.masked_fill(
-                ~(mask_0.unsqueeze(-1).bool() & mask_1.unsqueeze(-2).bool()), torch.finfo(similarity.dtype).min
-            )
+            valid_pairs = mask_0.unsqueeze(-1).bool() & mask_1.unsqueeze(-2).bool()
+            similarity = similarity.masked_fill(~valid_pairs, torch.finfo(similarity.dtype).min)
+            return (F.softmax(similarity, dim=2) * F.softmax(similarity, dim=1)).masked_fill(~valid_pairs, 0.0)
 
         return F.softmax(similarity, dim=2) * F.softmax(similarity, dim=1)
 
@@ -644,8 +644,9 @@ class LoMaMatcher(LoMaPreTrainedModel):
         mutual_1 = indices == matches_0.gather(1, matches_1)
 
         mask_paired = mask.reshape(batch_size, 2, num_keypoints)
-        valid_0 = mutual_0 & (maximum_scores_0.values > self.filter_threshold) & mask_paired[:, 0].bool()
-        valid_1 = mutual_1 & valid_0.gather(1, matches_1) & mask_paired[:, 1].bool()
+        mask_0, mask_1 = mask_paired[:, 0].bool(), mask_paired[:, 1].bool()
+        valid_0 = mutual_0 & (maximum_scores_0.values > self.filter_threshold) & mask_0 & mask_1.gather(1, matches_0)
+        valid_1 = mutual_1 & valid_0.gather(1, matches_1) & mask_1
         matching_scores_0 = torch.where(valid_0, maximum_scores_0.values, torch.zeros_like(maximum_scores_0.values))
         matching_scores_1 = torch.where(valid_1, maximum_scores_1.values, torch.zeros_like(maximum_scores_1.values))
         matches_0 = torch.where(valid_0, matches_0, torch.full_like(matches_0, -1))
