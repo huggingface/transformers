@@ -344,6 +344,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("idefics_vision", "IdeficsVisionConfig"),
         ("ijepa", "IJepaConfig"),
         ("imagegpt", "ImageGPTConfig"),
+        ("indictrans2", "IndicTrans2Config"),
         ("informer", "InformerConfig"),
         ("inkling2", "Inkling2Config"),
         ("inkling2_loop", "Inkling2LoopConfig"),
