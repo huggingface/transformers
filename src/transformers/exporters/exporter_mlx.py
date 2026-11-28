@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..utils.import_utils import is_mlx_available, is_torch_available
+from . import mlx_kernels  # noqa: F401  (registers the kernels' patches)
 from .configs import ExportFormat, MLXConfig
 from .exporter_dynamo import DynamoExporter
 from .mlx_fusions import fuse_for_mlx

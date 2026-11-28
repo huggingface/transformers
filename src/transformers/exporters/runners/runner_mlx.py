@@ -32,6 +32,10 @@ if is_mlx_available():
     import mlx.core as mx
 
 
+# A cache leaf the runner holds as state, in place of the tensor it doesn't read
+_HELD = object()
+
+
 class MLXModelRunner(ModelRunner):
     """Runs an [`MLXProgram`] on its tensor inputs flattened as `torch.export` traced them, compiled by `mx.compile`
     once per input shape. Outputs are torch views of MLX's memory.
@@ -61,6 +65,30 @@ class MLXModelRunner(ModelRunner):
             for index, name in enumerate(program.graph.get("mutations", []))
         }
         self.state: dict[int, mx.array] = {}
+        # Whether the cache the graph returns is the one it gets, written in place throughout (a static cache's): a call
+        # keeping it as state then hands the loop's own back instead of rebuilding it. One that also returns new tensors
+        # (a growing cache's keys beside LFM2's conv states written in place) is the graph's.
+        self.cache_in_place = False
+        if isinstance(self.out_spec.context, list) and "cache" in self.out_spec.context:
+            tensor_leaves = [index for index in range(self.out_spec.num_leaves) if index not in self.out_constants]
+            leaf_outputs = dict(
+                zip(tensor_leaves, self.output_positions[len(self.output_positions) - len(tensor_leaves) :])
+            )
+            field = self.out_spec.context.index("cache")
+            start = sum(child.num_leaves for child in self.out_spec.children_specs[:field])
+            leaves = range(start, start + self.out_spec.children_specs[field].num_leaves)
+            cache_outputs = {leaf_outputs[leaf] for leaf in leaves if leaf in leaf_outputs}
+            self.cache_in_place = bool(cache_outputs) and cache_outputs <= set(self.state_positions.values())
+        # Whether all of the cache's leaves among the inputs are held as state once a call kept them: the next calls then
+        # skip walking the cache, whose tensors they don't read
+        self.cache_held = False
+        kwargs_spec = self.in_spec.children_specs[1]
+        if self.cache_in_place and "cache" in kwargs_spec.context:
+            field = kwargs_spec.context.index("cache")
+            constants = sum(key in self.metadata.in_constants for key in kwargs_spec.context[:field])
+            start = sum(child.num_leaves for child in kwargs_spec.children_specs[:field]) - constants
+            cache_inputs = range(start, start + kwargs_spec.children_specs[field].num_leaves)
+            self.cache_held = set(cache_inputs) <= self.state_positions.keys()
         # Switched on by `sample` for its loop: a call then queues the graph instead of waiting for it, and returns
         # placeholders of its outputs, which the next call takes back as they are
         self.lazy = False
@@ -105,8 +133,8 @@ class MLXModelRunner(ModelRunner):
     def __call__(self, share_inputs: bool = True, share_outputs: bool = False, **kwargs) -> Any:
         """`share_outputs`, which `generate` passes, keeps the cache as state: the call reads it from the last one's
         instead of from the cache passed, which keeps its old values, and returns that cache as it got it."""
-        leaves = torch.fx._pytree.tree_flatten_spec(((), {**self.metadata.in_constants, **kwargs}), self.in_spec)
-        tensors = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor)]
+        leaves = self._flatten(kwargs, held=share_outputs and self.cache_held and bool(self.state))
+        tensors = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor) or leaf is _HELD]
         state, self.state = self.state if share_outputs else {}, {}
         if self.output_device.type == "cuda":
             # The views of MLX's arrays it reads back, which torch may still be writing
@@ -129,14 +157,22 @@ class MLXModelRunner(ModelRunner):
             outputs_torch = [
                 stale[position] if position in stale else convert(output) for position, output in enumerate(outputs)
             ]
-        result = self.unflatten([outputs_torch[position] for position in self.output_positions])
-        # A cache written in place throughout is the loop's own. One that also returns new tensors (a growing cache's
-        # keys beside LFM2's conv states written in place) is the graph's, holding the loop's tensors for the rest.
-        if share_outputs and kwargs.get("cache") is not None and "cache" in result:
-            in_place = {id(tensor) for tensor in stale.values()}
-            if all(id(leaf) in in_place for leaf in torch.utils._pytree.tree_leaves(result["cache"])):
-                result["cache"] = kwargs["cache"]
-        return result
+        reuse = {"cache": kwargs["cache"]} if share_outputs and self.cache_in_place and "cache" in kwargs else None
+        return self.unflatten([outputs_torch[position] for position in self.output_positions], reuse)
+
+    def _flatten(self, kwargs: dict, held: bool) -> list:
+        """The program's input leaves, `_HELD` for the cache's when the runner `held` them all as state."""
+        values = {**self.metadata.in_constants, **kwargs}
+        if not held:
+            return torch.fx._pytree.tree_flatten_spec(((), values), self.in_spec)
+        spec, leaves = self.in_spec.children_specs[1], []
+        for key, child in zip(spec.context, spec.children_specs):
+            leaves += (
+                [_HELD] * child.num_leaves
+                if key == "cache"
+                else torch.fx._pytree.tree_flatten_spec(values[key], child)
+            )
+        return leaves
 
     @staticmethod
     def can_sample(logits_processor, generation_config, synced_gpus, kwargs) -> bool:
