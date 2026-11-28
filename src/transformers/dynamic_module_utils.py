@@ -25,6 +25,7 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from types import ModuleType
@@ -343,6 +344,42 @@ def _compute_local_source_files_hash(
     return source_files_hash.hexdigest()[:16]
 
 
+def _copy_file_to_cache(source, destination):
+    """Copy ``source`` to ``destination`` atomically.
+
+    The file is first copied to a unique temporary file in the same directory as
+    ``destination`` and then moved into place with ``os.replace``. This ensures
+    that a concurrent reader (or one arriving while a copy is in progress) never
+    observes a partially written file, and that an interrupted writer leaves only
+    the temporary file behind, which the next loader ignores.
+    """
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{destination.name}.", dir=str(destination.parent))
+    # mkstemp creates the file with mode 0600; restore a normal (umask-respecting)
+    # mode so the cached module stays readable, matching shutil.copyfile's behaviour.
+    _umask = os.umask(0)
+    os.umask(_umask)
+    os.chmod(tmp_name, 0o666 & ~_umask)
+    try:
+        with os.fdopen(fd, "wb") as tmp_file:
+            with open(source, "rb") as src_file:
+                shutil.copyfileobj(src_file, tmp_file)
+            tmp_file.flush()
+            try:
+                os.fsync(tmp_file.fileno())
+            except OSError:
+                # fsync may not be supported on all platforms/filesystems.
+                pass
+        os.replace(tmp_name, destination)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def get_cached_module_file(
     pretrained_model_name_or_path: str | os.PathLike,
     module_file: str,
@@ -456,7 +493,7 @@ def get_cached_module_file(
             resolved_module_file, str(submodule_path / module_file)
         ):
             (submodule_path / module_file).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(resolved_module_file, submodule_path / module_file)
+            _copy_file_to_cache(resolved_module_file, submodule_path / module_file)
             importlib.invalidate_caches()
         for source_file in get_relative_import_files(resolved_module_file):
             try:
@@ -466,7 +503,7 @@ def get_cached_module_file(
                 continue
             if not target_path.exists() or not filecmp.cmp(source_file, str(target_path)):
                 target_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source_file, target_path)
+                _copy_file_to_cache(source_file, target_path)
                 importlib.invalidate_caches()
     else:
         # Get the commit hash
@@ -480,7 +517,7 @@ def get_cached_module_file(
         create_dynamic_module(Path(full_submodule_module_file_path).parent)
 
         if not (submodule_path / module_file).exists():
-            shutil.copyfile(resolved_module_file, submodule_path / module_file)
+            _copy_file_to_cache(resolved_module_file, submodule_path / module_file)
             importlib.invalidate_caches()
         # Make sure we also have every file with relative
         for module_needed in modules_needed:
