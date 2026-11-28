@@ -349,9 +349,9 @@ class LoMaDescriptorNetwork(nn.Module):
 
     def describe_keypoints(self, pixel_values: torch.Tensor, keypoints: torch.Tensor) -> torch.Tensor:
         descriptor_grid = self(pixel_values)
-        return F.grid_sample(descriptor_grid.float(), keypoints[:, None], mode="bilinear", align_corners=False)[
-            :, :, 0
-        ].mT
+        return F.grid_sample(
+            descriptor_grid.float(), keypoints[:, None].float(), mode="bilinear", align_corners=False
+        )[:, :, 0].mT.to(descriptor_grid.dtype)
 
 
 @auto_docstring(
@@ -482,6 +482,13 @@ class LoMaMatcher(LoMaPreTrainedModel):
             Boolean mask indicating valid keypoints.
         """
         batch_size, _, num_keypoints, input_descriptor_dim = descriptors.shape
+        if num_keypoints == 0:
+            shape = (batch_size, 2, 0)
+            return LoMaKeypointMatchingOutput(
+                matches=torch.full(shape, -1, dtype=torch.long, device=descriptors.device),
+                matching_scores=descriptors.new_zeros(shape),
+                mask=mask.reshape(shape),
+            )
 
         # Interleave image pairs into (batch*2, num_keypoints, dim) for LightGlue-compatible layers
         descriptors = self.input_projection(descriptors.reshape(batch_size * 2, num_keypoints, input_descriptor_dim))

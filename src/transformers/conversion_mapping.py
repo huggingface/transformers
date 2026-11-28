@@ -2906,6 +2906,19 @@ def get_model_conversion_mapping(
         if conversions is None:
             continue
 
+        # LoMa instantiates `input_projection` as `nn.Identity()` (no parameters) when `input_descriptor_dim == descriptor_dim`
+        # (`loma-b` / default `LoMaConfig`), and `nn.Linear` only when dimensions differ (`loma-l` / `loma-g`).
+        if (
+            model_type == "loma"
+            and (input_dim := getattr(submodule.config, "input_descriptor_dim", None)) is not None
+            and input_dim == getattr(submodule.config, "descriptor_dim", None)
+        ):
+            conversions = [
+                conversion
+                for conversion in conversions
+                if "matcher.input_projection." not in conversion.target_patterns
+            ]
+
         is_root_model = module_name == ""
         if not is_root_model:
             # Scope each transform so it only matches keys under this sub-module's prefix - but we still allow to
