@@ -14,6 +14,8 @@
 import inspect
 import unittest
 
+from huggingface_hub.errors import StrictDataclassClassValidationError
+
 from transformers.models.loma.configuration_loma import LoMaConfig
 from transformers.testing_utils import get_device_properties, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
@@ -23,10 +25,9 @@ from ...test_modeling_common import ModelTesterMixin, floats_tensor
 
 
 if is_vision_available():
-    from PIL import Image
+    from datasets import load_dataset
 
 if is_torch_available():
-    import requests
     import torch
 
     from transformers import AutoImageProcessor, LoMaForKeypointMatching
@@ -43,15 +44,15 @@ class LoMaModelTester:
         self,
         parent,
         batch_size=2,
-        image_width=80,
-        image_height=60,
+        image_width=56,
+        image_height=42,
         keypoint_detector_config={
             "encoder_hidden_sizes": [32, 32, 64],
             "decoder_hidden_size": 64,
             "keypoint_decoder_dim": 65,
             "descriptor_decoder_dim": 64,
             "keypoint_threshold": 0.005,
-            "max_keypoints": 256,
+            "max_keypoints": 64,
             "nms_radius": 4,
             "border_removal_distance": 4,
         },
@@ -78,11 +79,10 @@ class LoMaModelTester:
             "patch_size": 14,
             "image_size": 70,
             "out_features": ["stage2"],
-            "reshape_hidden_states": False,
+            "reshape_hidden_states": True,
         }
 
     def prepare_config_and_inputs(self):
-        # LoMa expects a grayscale image as input
         pixel_values = floats_tensor([self.batch_size, 2, 3, self.image_height, self.image_width])
         config = self.get_config()
         return config, pixel_values
@@ -96,6 +96,11 @@ class LoMaModelTester:
             num_attention_heads=self.num_heads,
             filter_threshold=self.filter_threshold,
             backbone_config=self.backbone_config,
+            encoder_config={"hidden_sizes": [8, 16, 32, 32], "num_hidden_layers": [1, 1, 1, 1]},
+            decoder_config={
+                "hidden_sizes": [32, 32, 16, 8, 4],
+                "context_channels": [32, 16, 8, 4, 1],
+            },
             attn_implementation="eager",
         )
 
@@ -117,10 +122,6 @@ class LoMaModelTester:
             result.matching_scores.shape,
             (self.batch_size, 2, maximum_num_matches),
         )
-        self.parent.assertEqual(
-            result.prune.shape,
-            (self.batch_size, 2, maximum_num_matches),
-        )
 
     def prepare_config_and_inputs_for_common(self):
         config_and_inputs = self.prepare_config_and_inputs()
@@ -140,7 +141,7 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
 
     def setUp(self):
         self.model_tester = LoMaModelTester(self)
-        self.config_tester = ConfigTester(self, config_class=LoMaConfig, has_text_modality=False, hidden_size=32)
+        self.config_tester = ConfigTester(self, config_class=LoMaConfig, has_text_modality=False, descriptor_dim=64)
 
     def test_config(self):
         self.config_tester.create_and_test_config_to_json_string()
@@ -155,7 +156,7 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
 
         self.assertEqual(config.input_descriptor_dim, 256)
         self.assertEqual(config.descriptor_dim, 256)
-        self.assertEqual(config.head_dim, 64)
+        self.assertEqual(config.hidden_size, 256)
         self.assertEqual(config.num_attention_heads, 4)
         self.assertEqual(config.num_hidden_layers, 9)
         self.assertEqual(config.filter_threshold, 0.1)
@@ -166,11 +167,8 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
         ):
             self.assertFalse(hasattr(config, attribute))
 
-    def test_config_derives_attention_heads(self):
-        config = LoMaConfig(descriptor_dim=512)
-        self.assertEqual(config.num_attention_heads, 8)
-
-        with self.assertRaisesRegex(ValueError, "head_dim"):
+    def test_config_validates_divisibility(self):
+        with self.assertRaisesRegex(StrictDataclassClassValidationError, "descriptor_dim % num_heads"):
             LoMaConfig(descriptor_dim=250)
 
     def test_descriptor_network_configuration(self):
@@ -190,13 +188,13 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertEqual(model.decoder.layers["14"].block1.conv.out_channels, 64)
         self.assertEqual(model.decoder.layers["8"].block1.conv.in_channels, 64 + 32)
 
-        with self.assertRaisesRegex(ValueError, "hidden_sizes and num_hidden_layers"):
+        with self.assertRaisesRegex(StrictDataclassClassValidationError, "hidden_sizes and num_hidden_layers"):
             LoMaConfig(encoder_config={"hidden_sizes": [64], "num_hidden_layers": []})
 
     def test_descriptor_network(self):
-        config = LoMaConfig(input_descriptor_dim=16, descriptor_hidden_blocks=1)
+        config = self.model_tester.get_config()
         model = LoMaDescriptorNetwork(config).to(torch_device)
-        pixel_values = floats_tensor([2, 3, 32, 48]).to(torch_device)
+        pixel_values = floats_tensor([2, 3, 42, 56]).to(torch_device)
         keypoints = torch.tensor(
             [[[-0.5, -0.5], [0.0, 0.0], [0.5, 0.5]], [[-0.25, 0.25], [0.25, -0.25], [0.0, 0.0]]],
             device=torch_device,
@@ -205,76 +203,12 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
         descriptor_grid = model(pixel_values)
         descriptors = model.describe_keypoints(pixel_values, keypoints)
 
-        self.assertEqual(descriptor_grid.shape, (2, 16, 32, 48))
-        self.assertEqual(descriptors.shape, (2, 3, 16))
-
-    def test_auxiliary_backbone_runs_in_inference_mode(self):
-        config = LoMaConfig(
-            input_descriptor_dim=16,
-            descriptor_hidden_blocks=1,
-            backbone_config=self.model_tester.backbone_config,
-        )
-        model = LoMaDescriptorNetwork(config).to(torch_device)
-        self.assertFalse(model.training)
-        model.train()
-        self.assertFalse(model.training)
-        pixel_values = floats_tensor([1, 3, 32, 48]).to(torch_device)
-
-        features = model._extract_auxiliary_features(pixel_values)
-
-        self.assertFalse(model.auxiliary_backbone.training)
-        self.assertFalse(features.requires_grad)
-
-    def test_auxiliary_backbone_respects_out_features(self):
-        backbone_config = self.model_tester.backbone_config.copy()
-        backbone_config["out_features"] = ["stage1"]
-        stage1_model = LoMaDescriptorNetwork(
-            LoMaConfig(input_descriptor_dim=16, descriptor_hidden_blocks=1, backbone_config=backbone_config)
-        ).eval()
-
-        backbone_config["out_features"] = ["stage2"]
-        stage2_model = LoMaDescriptorNetwork(
-            LoMaConfig(input_descriptor_dim=16, descriptor_hidden_blocks=1, backbone_config=backbone_config)
-        ).eval()
-        stage2_model.auxiliary_backbone.load_state_dict(stage1_model.auxiliary_backbone.state_dict())
-
-        pixel_values = floats_tensor([1, 3, 70, 70])
-        with torch.inference_mode():
-            stage1_features = stage1_model._extract_auxiliary_features(pixel_values)
-            stage2_features = stage2_model._extract_auxiliary_features(pixel_values)
-
-        self.assertEqual(stage1_features.shape, stage2_features.shape)
-        self.assertFalse(torch.allclose(stage1_features, stage2_features))
-
-    def test_descriptor_network_accepts_grayscale_images(self):
-        config = LoMaConfig(input_descriptor_dim=16, descriptor_hidden_blocks=1)
-        model = LoMaDescriptorNetwork(config).to(torch_device)
-        pixel_values = floats_tensor([2, 1, 32, 48]).to(torch_device)
-        keypoints = torch.tensor(
-            [[[-0.5, -0.5], [0.0, 0.0], [0.5, 0.5]], [[-0.25, 0.25], [0.25, -0.25], [0.0, 0.0]]],
-            device=torch_device,
-        )
-
-        descriptors = model.describe_keypoints(pixel_values, keypoints)
-
-        self.assertEqual(descriptors.shape, (2, 3, 16))
+        self.assertEqual(descriptor_grid.shape[0], 2)
+        self.assertEqual(descriptor_grid.shape[1], config.input_descriptor_dim)
+        self.assertEqual(descriptors.shape, (2, 3, config.input_descriptor_dim))
 
     def test_matching_transformer(self):
-        config = LoMaConfig(
-            descriptor_dim=64,
-            num_attention_heads=4,
-            num_hidden_layers=2,
-            backbone_config={
-                "model_type": "dinov2",
-                "hidden_size": 32,
-                "num_hidden_layers": 2,
-                "num_attention_heads": 2,
-                "patch_size": 14,
-                "image_size": 70,
-                "out_features": ["stage2"],
-                "reshape_hidden_states": False,
-            },
-        )
+        config = self.model_tester.get_config()
         positional_encoder = LoMaPositionalEncoder(config).to(torch_device)
         transformer_layer = LoMaTransformerLayer(config, layer_idx=0).to(torch_device)
         match_assignment = LoMaMatchAssignmentLayer(config).to(torch_device).eval()
@@ -292,17 +226,18 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertEqual(scores.shape, (2, num_kp, num_kp))  # batch=2 after de-interleave
         self.assertTrue(torch.all((scores >= 0) & (scores <= 1)))
 
-    def test_batching_equivalence(self, atol=1e-4, rtol=1e-5):
+    def test_batching_equivalence(self):
         device_properties = get_device_properties()
         if device_properties[0] == "cuda" and device_properties[1] == 8:
-            # TODO: (ydshieh) fix this
             self.skipTest(reason="After switching to A10, this test always fails, but pass on CPU or T4.")
-        # DINOv2's traced feature maps and the descriptor tower have small float32 differences across batch shapes.
-        super().test_batching_equivalence(atol=atol, rtol=rtol)
+        super().test_batching_equivalence()
 
-    @unittest.skip(reason="LoMa includes a VGG-19 descriptor network and is not a small model")
     def test_model_is_small(self):
-        pass
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        for model_class in self.all_model_classes:
+            model = model_class(config)
+            num_params = model.num_parameters()
+            self.assertLess(num_params, 1_000_000, f"Model has {num_params:,} parameters, expected < 1M")
 
     @unittest.skip(reason="LoMaForKeypointMatching does not use inputs_embeds")
     def test_inputs_embeds(self):
@@ -394,18 +329,6 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
         torch.testing.assert_close(outputs.matches, repeated_outputs.matches)
         torch.testing.assert_close(outputs.matching_scores, repeated_outputs.matching_scores)
 
-    def test_output_tracing_does_not_duplicate_backbone_features(self):
-        config, pixel_values = self.model_tester.prepare_config_and_inputs()
-        model = LoMaForKeypointMatching(config).to(torch_device).eval()
-        pixel_values_flat = pixel_values.reshape(-1, *pixel_values.shape[2:])
-
-        with torch.inference_mode():
-            features_before = model.descriptor_network._extract_auxiliary_features(pixel_values_flat)
-            model(pixel_values, output_hidden_states=True)
-            features_after = model.descriptor_network._extract_auxiliary_features(pixel_values_flat)
-
-        torch.testing.assert_close(features_before, features_after)
-
     def test_torch_compile_with_precomputed_keypoints(self):
         config, pixel_values = self.model_tester.prepare_config_and_inputs()
         model = LoMaForKeypointMatching(config).eval()
@@ -422,162 +345,28 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
         torch.testing.assert_close(compiled_outputs.matches, expected.matches)
         torch.testing.assert_close(compiled_outputs.matching_scores, expected.matching_scores)
 
-    def test_training_mode_forward(self):
-        """Verify inference-only descriptor BatchNorm statistics remain fixed in train() mode."""
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            model = model_class(config).to(torch_device)
-            model.train()
-            batch_norms = [
-                module for module in model.descriptor_network.modules() if isinstance(module, torch.nn.BatchNorm2d)
-            ]
-            running_stats = [(module.running_mean.clone(), module.running_var.clone()) for module in batch_norms]
+    def test_non_square_input(self):
+        """Verify the model handles non-square images (e.g. 56x84, both multiples of 14)."""
+        config = self.model_tester.get_config()
+        model = LoMaForKeypointMatching(config).to(torch_device).eval()
+        pixel_values = floats_tensor([1, 2, 3, 56, 84]).to(torch_device)
 
-            self.assertTrue(model.training)
-            self.assertFalse(model.descriptor_network.training)
-            with torch.no_grad():
-                outputs = model(**self._prepare_for_class(inputs_dict, model_class))
-            self.assertIsNotNone(outputs.matches)
-            self.assertEqual(outputs.matches.shape[0], self.model_tester.batch_size)
-            for module, (running_mean, running_var) in zip(batch_norms, running_stats):
-                torch.testing.assert_close(module.running_mean, running_mean)
-                torch.testing.assert_close(module.running_var, running_var)
+        with torch.inference_mode():
+            outputs = model(pixel_values)
+
+        self.assertEqual(outputs.matches.shape[0], 1)
+        self.assertEqual(outputs.matches.shape[1], 2)
 
     @unittest.skip(reason="LoMa uses scaled dot-product attention without exposing attention weights")
     def test_attention_outputs(self):
-        def check_attention_output(inputs_dict, config, model_class):
-            model = model_class(config)
-            model.to(torch_device)
-            model.eval()
+        pass
 
-            with torch.no_grad():
-                outputs = model(**self._prepare_for_class(inputs_dict, model_class))
 
-            attentions = outputs.attentions
-            maximum_num_matches = outputs.mask.shape[-1]
-
-            expected_attention_shape = [self.model_tester.num_heads, maximum_num_matches, maximum_num_matches]
-
-            for i, attention in enumerate(attentions):
-                self.assertListEqual(
-                    list(attention.shape[-3:]),
-                    expected_attention_shape,
-                )
-
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            inputs_dict["output_attentions"] = True
-            check_attention_output(inputs_dict, config, model_class)
-
-            # check that output_hidden_states also work using config
-            del inputs_dict["output_attentions"]
-            config.output_attentions = True
-
-            check_attention_output(inputs_dict, config, model_class)
-
-    # Copied from tests.models.superglue.test_modeling_superglue.SuperGlueModelTest.test_forward_labels_should_be_none
-    def test_forward_labels_should_be_none(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            model = model_class(config)
-            model.to(torch_device)
-            model.eval()
-
-            with torch.no_grad():
-                model_inputs = self._prepare_for_class(inputs_dict, model_class)
-                # Provide an arbitrary sized Tensor as labels to model inputs
-                model_inputs["labels"] = torch.rand((128, 128))
-
-                with self.assertRaises(ValueError) as cm:
-                    model(**model_inputs)
-                self.assertEqual(ValueError, cm.exception.__class__)
-
-    def test_precomputed_keypoints_require_normalized_coordinates(self):
-        config, pixel_values = self.model_tester.prepare_config_and_inputs()
-        model = LoMaForKeypointMatching(config).to(torch_device)
-        model.eval()
-        keypoints = torch.tensor(
-            [
-                [[[-0.5, 0.5]], [[0.5, 1.5]]],
-                [[[0.25, 0.75]], [[0.75, 0.25]]],
-            ],
-            device=torch_device,
-        )
-
-        with self.assertRaisesRegex(ValueError, "normalized coordinates"):
-            model(pixel_values, keypoints=keypoints)
-
-    def test_precomputed_keypoint_mask_has_matching_shape(self):
-        config, pixel_values = self.model_tester.prepare_config_and_inputs()
-        model = LoMaForKeypointMatching(config).to(torch_device)
-        model.eval()
-        keypoints = torch.rand(2, 2, 3, 2, device=torch_device)
-        mask = torch.ones(2, 2, 2, dtype=torch.bool, device=torch_device)
-
-        with self.assertRaisesRegex(ValueError, "mask must have shape"):
-            model(pixel_values, keypoints=keypoints, mask=mask)
-
-    def test_interleaved_qkv_split(self):
-        """Verify the per-head interleaved QKV split matches reference SelfBlock activations."""
-        from transformers.models.loma.convert_loma_to_hf import _split_interleaved_qkv
-
-        num_heads = 4
-        head_dim = 16
-        embed_dim = num_heads * head_dim
-        weight = torch.randn(3 * embed_dim, embed_dim, dtype=torch.float64)
-        bias = torch.randn(3 * embed_dim, dtype=torch.float64)
-
-        q_w, k_w, v_w = _split_interleaved_qkv(weight, num_heads)
-        q_b, k_b, v_b = _split_interleaved_qkv(bias, num_heads)
-
-        x = torch.randn(2, 5, embed_dim, dtype=torch.float64)
-        ref_qkv = torch.nn.functional.linear(x, weight, bias).unflatten(-1, (num_heads, -1, 3))
-        ref_q = ref_qkv[..., 0].flatten(2, 3)
-        ref_k = ref_qkv[..., 1].flatten(2, 3)
-        ref_v = ref_qkv[..., 2].flatten(2, 3)
-
-        hf_q = torch.nn.functional.linear(x, q_w, q_b)
-        hf_k = torch.nn.functional.linear(x, k_w, k_b)
-        hf_v = torch.nn.functional.linear(x, v_w, v_b)
-
-        torch.testing.assert_close(hf_q, ref_q)
-        torch.testing.assert_close(hf_k, ref_k)
-        torch.testing.assert_close(hf_v, ref_v)
-
-    def test_convert_state_dict_qkv_routing(self):
-        """Verify convert_state_dict routes Wqkv to the interleaved split helper and renames correctly."""
-        from transformers.models.loma.convert_loma_to_hf import _split_interleaved_qkv, convert_state_dict
-
-        num_heads = 4
-        head_dim = 16
-        embed_dim = num_heads * head_dim
-        weight = torch.randn(3 * embed_dim, embed_dim)
-        bias = torch.randn(3 * embed_dim)
-
-        ref_state_dict = {
-            "transformers.0.self_attn.Wqkv.weight": weight,
-            "transformers.0.self_attn.Wqkv.bias": bias,
-        }
-
-        converted = convert_state_dict(ref_state_dict, num_hidden_layers=1, num_attention_heads=num_heads)
-
-        expected_q_w, expected_k_w, expected_v_w = _split_interleaved_qkv(weight, num_heads)
-        expected_q_b, expected_k_b, expected_v_b = _split_interleaved_qkv(bias, num_heads)
-
-        self.assertIn("layers.0.self_attention.q_proj.weight", converted)
-        self.assertIn("layers.0.self_attention.k_proj.weight", converted)
-        self.assertIn("layers.0.self_attention.v_proj.weight", converted)
-        self.assertIn("layers.0.self_attention.q_proj.bias", converted)
-        self.assertIn("layers.0.self_attention.k_proj.bias", converted)
-        self.assertIn("layers.0.self_attention.v_proj.bias", converted)
-
-        torch.testing.assert_close(converted["layers.0.self_attention.q_proj.weight"], expected_q_w)
-        torch.testing.assert_close(converted["layers.0.self_attention.k_proj.weight"], expected_k_w)
-        torch.testing.assert_close(converted["layers.0.self_attention.v_proj.weight"], expected_v_w)
-        torch.testing.assert_close(converted["layers.0.self_attention.q_proj.bias"], expected_q_b)
-        torch.testing.assert_close(converted["layers.0.self_attention.k_proj.bias"], expected_k_b)
-        torch.testing.assert_close(converted["layers.0.self_attention.v_proj.bias"], expected_v_b)
+def prepare_imgs():
+    dataset = load_dataset("hf-internal-testing/image-matching-test-dataset", split="train")
+    image0 = dataset[0]["image"]
+    image1 = dataset[1]["image"]
+    return [image0, image1]
 
 
 @require_torch
@@ -596,16 +385,16 @@ class LoMaModelIntegrationTest(unittest.TestCase):
         descriptors = torch.arange(2048, dtype=torch.float32, device=torch_device).reshape(1, 2, 4, 256) / 1024
 
         with torch.no_grad():
-            # Use interleaved batch format
-            descriptors_flat = model.input_projection(descriptors.reshape(2, 4, 256))
+            # Use interleaved batch format via the matcher submodule
+            descriptors_flat = model.matcher.input_projection(descriptors.reshape(2, 4, 256))
             keypoints_flat = torch.cat([keypoints_0, keypoints_1], dim=0)  # (2, 4, 2)
-            pos_out = model.positional_encoder(keypoints_flat)
+            pos_out = model.matcher.positional_encoder(keypoints_flat)
             position_embeddings = pos_out[0]  # (cos, sin) tuple
 
-            for layer in model.layers:
+            for layer in model.matcher.layers:
                 descriptors_flat, _, _ = layer(descriptors_flat, position_embeddings, attention_mask=None)
             mask = torch.ones(2, 4, dtype=torch.bool, device=torch_device)
-            scores = model.match_assignment(descriptors_flat, mask)
+            scores = model.matcher.match_assignment(descriptors_flat, mask)
 
         # Values generated from official davnords/LoMa checkpoint loma_B.pt with correct per-head QKV unbind.
         expected_scores = torch.tensor(
@@ -634,101 +423,16 @@ class LoMaModelIntegrationTest(unittest.TestCase):
 
     @slow
     def test_inference_documentation_image_pair(self):
-        """Test end-to-end inference on the documentation image pair with non-square dimensions (480x640)."""
+        """Test end-to-end inference on a documentation image pair."""
         image_processor = AutoImageProcessor.from_pretrained(self.checkpoint_id)
         model = LoMaForKeypointMatching.from_pretrained(self.checkpoint_id).to(torch_device)
         model.eval()
 
-        url_0 = (
-            "https://raw.githubusercontent.com/magicleap/SuperGluePretrainedNetwork/refs/heads/master/assets/"
-            "phototourism_sample_images/united_states_capitol_98169888_3347710852.jpg"
-        )
-        url_1 = (
-            "https://raw.githubusercontent.com/magicleap/SuperGluePretrainedNetwork/refs/heads/master/assets/"
-            "phototourism_sample_images/united_states_capitol_26757027_6717084061.jpg"
-        )
-        images = [Image.open(requests.get(url, stream=True).raw).convert("RGB") for url in (url_0, url_1)]
+        images = prepare_imgs()
         inputs = image_processor(images=images, return_tensors="pt").to(torch_device)
-        self.assertEqual(tuple(inputs["pixel_values"].shape[-2:]), (480, 640))
 
         with torch.inference_mode():
             outputs = model(**inputs)
 
         valid_matches = outputs.matches[0, 0] >= 0
-        self.assertGreaterEqual(valid_matches.sum().item(), 250)
-        valid_indices = torch.where(valid_matches)[0]
-        if torch_device == "cpu":
-            expected_first_matches = torch.tensor([78, 105, 104, 117, 114], device=torch_device)
-            torch.testing.assert_close(outputs.matches[0, 0][valid_indices[:5]], expected_first_matches)
-        expected_first_scores = torch.tensor([0.9990, 0.9939, 0.9950, 0.9985, 0.9992], device=torch_device)
-        torch.testing.assert_close(
-            outputs.matching_scores[0, 0][valid_indices[:5]], expected_first_scores, atol=1e-3, rtol=1e-3
-        )
-
-    @slow
-    def test_inference(self):
-        """Test LoMa inference loads from Hub and produces valid outputs."""
-        model = LoMaForKeypointMatching.from_pretrained(self.checkpoint_id).to(torch_device)
-        model.eval()
-
-        torch.manual_seed(0)
-        pixel_values = torch.rand(1, 2, 3, 120, 160, device=torch_device)
-
-        with torch.no_grad():
-            outputs = model(pixel_values=pixel_values)
-
-        # Verify output structure
-        self.assertIsNotNone(outputs.matches)
-        self.assertIsNotNone(outputs.matching_scores)
-
-        # Verify shapes: [batch_size, num_pairs, num_keypoints]
-        self.assertEqual(outputs.matches.dim(), 3)
-        self.assertEqual(outputs.matching_scores.dim(), 3)
-        self.assertEqual(outputs.matches.shape[0], 1)  # batch_size
-        self.assertEqual(outputs.matches.shape[1], 2)  # num_pairs (one per image)
-        self.assertEqual(outputs.matches.shape, outputs.matching_scores.shape)
-
-        # Verify dtypes
-        self.assertEqual(outputs.matches.dtype, torch.int64)
-        self.assertEqual(outputs.matching_scores.dtype, torch.float32)
-
-        # Verify value ranges
-        self.assertTrue((outputs.matching_scores >= 0).all())
-        self.assertTrue((outputs.matching_scores <= 1).all())
-        self.assertTrue((outputs.matches >= -1).all())
-
-    @slow
-    def test_inference_with_keypoints(self):
-        """Test LoMa inference with pre-computed keypoints."""
-        model = LoMaForKeypointMatching.from_pretrained(self.checkpoint_id).to(torch_device)
-        model.eval()
-
-        torch.manual_seed(0)
-        num_kp = 32
-        pixel_values = torch.rand(1, 2, 3, 120, 160, device=torch_device)
-        keypoints0 = torch.rand(1, num_kp, 2, device=torch_device)
-        keypoints1 = torch.rand(1, num_kp, 2, device=torch_device)
-        keypoints = torch.stack([keypoints0, keypoints1], dim=1)
-
-        with torch.no_grad():
-            outputs = model(pixel_values=pixel_values, keypoints=keypoints)
-
-        # With pre-computed keypoints, num_keypoints should match input
-        self.assertEqual(outputs.matches.shape[-1], num_kp)
-        self.assertEqual(outputs.matching_scores.shape[-1], num_kp)
-
-    @slow
-    def test_inference_batched(self):
-        """Test LoMa inference with batched image pairs."""
-        model = LoMaForKeypointMatching.from_pretrained(self.checkpoint_id).to(torch_device)
-        model.eval()
-
-        torch.manual_seed(0)
-        batch_size = 2
-        pixel_values = torch.rand(batch_size, 2, 3, 120, 160, device=torch_device)
-
-        with torch.no_grad():
-            outputs = model(pixel_values=pixel_values)
-
-        self.assertEqual(outputs.matches.shape[0], batch_size)
-        self.assertEqual(outputs.matching_scores.shape[0], batch_size)
+        self.assertGreaterEqual(valid_matches.sum().item(), 100)

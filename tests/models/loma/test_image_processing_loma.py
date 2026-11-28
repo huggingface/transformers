@@ -47,7 +47,6 @@ class LoMaImageProcessingTester(SuperGlueImageProcessingTester):
         keypoints = torch.zeros((batch_size, 2, max_number_keypoints, 2))
         matches = torch.full((batch_size, 2, max_number_keypoints), -1, dtype=torch.int)
         scores = torch.zeros((batch_size, 2, max_number_keypoints))
-        prune = torch.zeros((batch_size, 2, max_number_keypoints), dtype=torch.int)
         for i in range(batch_size):
             random_number_keypoints0 = np.random.randint(10, max_number_keypoints)
             random_number_keypoints1 = np.random.randint(10, max_number_keypoints)
@@ -62,9 +61,7 @@ class LoMaImageProcessingTester(SuperGlueImageProcessingTester):
             matches[i, 1, random_matches_indices0] = random_matches_indices1
             scores[i, 0, random_matches_indices1] = torch.rand((random_number_matches,))
             scores[i, 1, random_matches_indices0] = torch.rand((random_number_matches,))
-        return LoMaKeypointMatchingOutput(
-            mask=mask, keypoints=keypoints, matches=matches, matching_scores=scores, prune=prune
-        )
+        return LoMaKeypointMatchingOutput(mask=mask, keypoints=keypoints, matches=matches, matching_scores=scores)
 
 
 @require_torch
@@ -72,3 +69,13 @@ class LoMaImageProcessingTester(SuperGlueImageProcessingTester):
 @require_vision
 class LoMaImageProcessingTest(SuperGlueImageProcessingTest, unittest.TestCase):
     image_processor_tester_class = LoMaImageProcessingTester
+
+    def test_input_image_properly_converted_to_grayscale(self):
+        """LoMa preserves RGB (do_grayscale=False), so the channels should NOT be identical."""
+        for image_processing_class in self.image_processing_classes.values():
+            image_processor = image_processing_class.from_dict(self.image_processor_dict)
+            image_inputs = self.image_processor_tester.prepare_image_inputs()
+            pre_processed_images = image_processor(image_inputs, return_tensors="pt")
+            for image_pair in pre_processed_images["pixel_values"]:
+                for image in image_pair:
+                    self.assertEqual(image.shape[0], 3)
