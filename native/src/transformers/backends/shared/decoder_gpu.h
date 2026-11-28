@@ -211,6 +211,20 @@ void delta_head(float *out, float *state, const float *q, const float *k, const 
     delta_kernel<<<blocks(vh), threads>>>(out, state, q, k, v, kh, vh, a, dt_bias, log_a, b);
     check(gpu(GetLastError)());
 }
+static __global__ void mark_seen_kernel(float *seen, size_t token) { seen[token] = 1.0f; }
+void mark_seen(float *seen, size_t token) {
+    mark_seen_kernel<<<1, 1>>>(seen, token);
+    check(gpu(GetLastError)());
+}
+static __global__ void repetition_kernel(float *logits, const float *seen, size_t count, float penalty) {
+    size_t i = index1d();
+    if (i < count && seen[i])
+        logits[i] = logits[i] < 0 ? logits[i] * penalty : logits[i] / penalty;
+}
+void apply_repetition_penalty(float *logits, const float *seen, size_t count, float penalty) {
+    repetition_kernel<<<blocks(count), threads>>>(logits, seen, count, penalty);
+    check(gpu(GetLastError)());
+}
 static __global__ void argmax(const float *x, size_t n, size_t *result) {
     __shared__ size_t indices[threads];
     unsigned lane = threadIdx.x;

@@ -29,6 +29,7 @@ typedef struct {
     DecoderConfig cfg;
     DecoderLayer *layer;
     float *embeddings, *norm, *head;
+    float *seen_tokens, repetition_penalty;
 } Decoder;
 
 float *load_decoder_parameter(const char *dir, const char *prefix, const char *name, size_t rows, size_t cols);

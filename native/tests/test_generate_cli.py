@@ -78,6 +78,21 @@ class GenerateTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
+    def test_repetition_penalty_uses_prompt_and_generated_tokens(self):
+        (self.path / "generation_config.json").write_text(json.dumps({"repetition_penalty": 2.0}))
+        for head, expected in [
+            ([0, 0, 0, 0, 0.8, 0.8, 1, 1], [2, 3, 3]),
+            ([-3, -3, -3, -3, -1.2, -1.2, -0.9, -0.9], [2, 3, 3]),
+        ]:
+            with self.subTest(head=head):
+                weights = [(name, shape, head if name == "lm_head.weight" else values)
+                           for name, shape, values in self.weights]
+                weights.append(("model.embed_tokens.weight", [4, 2], [1, 1] * 4))
+                tensor_file(self.path / "model.safetensors", weights)
+                result = self.run_cli(3)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["generated_ids"], expected)
+
     def test_generation_config_eos(self):
         (self.path / "generation_config.json").write_text(json.dumps({"eos_token_id": [0, 3]}))
         result = self.run_cli(3)

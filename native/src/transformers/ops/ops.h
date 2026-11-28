@@ -18,6 +18,8 @@ float *adopt(float *host, size_t count);
 float *tensor_zeros(size_t count);
 void tensor_free(float *ptr);
 void tensor_copy(float *dst, const float *src, size_t count);
+void mark_seen(float *seen, size_t token);
+void apply_repetition_penalty(float *logits, const float *seen, size_t count, float penalty);
 size_t top_token(const float *logits, size_t count);
 void residual(float *x, const float *y, size_t count);
 void silu_product(float *out, const float *gate, const float *value, size_t count);

@@ -144,6 +144,8 @@ size_t decoder_step(Decoder *m, size_t id, size_t pos, int predict) {
     DecoderConfig *c = &m->cfg;
     if (id >= c->vocab || pos >= c->capacity)
         fail("token or position out of range");
+    if (m->seen_tokens)
+        mark_seen(m->seen_tokens, id);
     float *x = tensor_zeros(c->hidden), *n = tensor_zeros(c->hidden), *y = tensor_zeros(c->hidden);
     float *gate = tensor_zeros(c->intermediate), *up = tensor_zeros(c->intermediate);
     tensor_copy(x, m->embeddings + id * c->hidden, c->hidden);
@@ -168,6 +170,8 @@ size_t decoder_step(Decoder *m, size_t id, size_t pos, int predict) {
         normalize(n, x, m->norm, c->hidden, c->eps, scale);
         float *logits = tensor_zeros(c->vocab);
         linear(logits, n, m->head, NULL, c->hidden, c->vocab);
+        if (m->seen_tokens)
+            apply_repetition_penalty(logits, m->seen_tokens, c->vocab, m->repetition_penalty);
         best = top_token(logits, c->vocab);
         tensor_free(logits);
     }
@@ -180,6 +184,7 @@ size_t decoder_step(Decoder *m, size_t id, size_t pos, int predict) {
 }
 
 void free_decoder(Decoder *m) {
+    tensor_free(m->seen_tokens);
     for (size_t i = 0; i < m->cfg.layers; ++i) {
         DecoderLayer *l = m->layer + i;
         Attention *a = &l->attention;

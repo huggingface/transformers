@@ -10,9 +10,9 @@ Seguimiento del recorrido de texto con pesos originales de Hugging Face, desde l
 | Decodificador Llama | RMSNorm, proyecciones Q/K/V y de salida, RoPE estándar, atención causal con caché KV, MLP con compuerta SiLU y conexiones residuales. El número de cabezas de consulta y KV se lee de la configuración. [Decodificador](native/src/transformers/modeling_utils.c) · [Atención](native/src/transformers/modeling_layers.c) |
 | Decodificador de texto Qwen3.5 | Reutiliza las proyecciones, el MLP y la caché KV. Añade RMSNorm con escala `1 + peso`, normalización Q/K, RoPE parcial y compuerta de salida en las capas de atención completa. Las capas Gated DeltaNet mantienen su propio historial de convolución y estado recurrente. [Atención completa](native/src/transformers/modeling_layers.c) · [Gated DeltaNet](native/src/transformers/models/qwen3_5/modeling_qwen3_5.c) |
 
-## Doce checkpoints incorporados al recorrido de texto
+## Dieciocho checkpoints incorporados al recorrido de texto
 
-Cada fila pasó los tres prompts de referencia en CPU y CUDA (RTX 4070 Ti). En cada ejecución coincidieron los IDs del prompt, todos los IDs generados y el texto decodificado. HIP sigue pendiente de ejecución en hardware AMD para las doce filas.
+Cada fila pasó los tres prompts de referencia en CPU y CUDA (RTX 4070 Ti). En cada ejecución coincidieron los IDs del prompt, todos los IDs generados y el texto decodificado. HIP sigue pendiente de ejecución en hardware AMD para las dieciocho filas.
 
 | Checkpoint y configuración de referencia | Componentes que ya tenemos | Qué se comprobó con los pesos originales |
 | --- | --- | --- |
@@ -28,19 +28,25 @@ Cada fila pasó los tres prompts de referencia en CPU y CUDA (RTX 4070 Ti). En c
 | [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B/blob/c1899de289a04d12100db370d81485cdf75e47ca/config.json) | Qwen3, RMSNorm directa por cabeza en Q/K y atención densa. | 16 cabezas de consulta, 8 KV y head_dim explícito de 128. |
 | [HuggingFaceTB/SmolLM-135M](https://huggingface.co/HuggingFaceTB/SmolLM-135M/blob/1d461723eec654e65efdc40cf49301c89c0c92f4/config.json) | Decodificador Llama y RoPE estándar. | Embeddings FP32 y rope_theta de 10000. |
 | [HuggingFaceTB/SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/a10cc1512eabd3dde888204e902eca88bddb4951/config.json) | Decodificador Llama de SmolLM2-360M. | Pesos Instruct BF16. Con la plantilla oficial renderizada externamente, ambos backends generaron `2+2 = 4` y EOS (ID 2). |
+| [Qwen/Qwen2-0.5B](https://huggingface.co/Qwen/Qwen2-0.5B/blob/91d2aff3f957f99e4c74c962f2f408dcc88a18d8/config.json) | Decodificador Qwen2, 14 cabezas de consulta y 2 KV. | Embeddings BF16, ancho oculto 896. |
+| [Qwen/Qwen2-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2-0.5B-Instruct/blob/c540970f9e29518b1d8f06ab8b24cba66ad77b6d/config.json) | Decodificador Qwen2, 14 cabezas de consulta y 2 KV. | Embeddings BF16, ancho oculto 896. Prompt con la plantilla oficial del checkpoint. |
+| [Qwen/Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/7ae557604adf67be50417f59c2c2f167def9a775/config.json) | Decodificador Qwen2, 14 cabezas de consulta y 2 KV. | Embeddings BF16, ancho oculto 896. Prompt con la plantilla oficial del checkpoint. |
+| [Qwen/Qwen2.5-Coder-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct/blob/ea3f2471cf1b1f0db85067f1ef93848e38e88c25/config.json) | Decodificador Qwen2, 14 cabezas de consulta y 2 KV. | Embeddings BF16, ancho oculto 896. Prompt con la plantilla oficial del checkpoint. Prueba adicional con código indentado. |
+| [HuggingFaceTB/SmolLM-360M](https://huggingface.co/HuggingFaceTB/SmolLM-360M/blob/59f7ef243ee09a72cbc14cb054393a3e3b771d41/config.json) | Decodificador Llama, 15 cabezas de consulta y 5 KV. | Embeddings F32, ancho oculto 960. |
+| [HuggingFaceTB/SmolLM-135M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM-135M-Instruct/blob/b5f4b394abe60fe0e4d666139e57bfce520302a9/config.json) | Decodificador Llama, 9 cabezas de consulta y 3 KV. | Embeddings BF16, ancho oculto 576. Prompt con la plantilla oficial del checkpoint. |
 
-Para repetir la prueba adicional de Qwen2.5-Coder, pasar el siguiente texto como un único argumento `--prompt` a [check_generation.py](native/tests/check_generation.py), con un salto de línea final:
+Para repetir la prueba adicional de Qwen2.5-Coder (base e Instruct), pasar el siguiente texto como un único argumento `--prompt` a [check_generation.py](native/tests/check_generation.py), con un salto de línea final:
 
 ```python
 def café(x):
     return x**2  # 42
 ```
 
-Para SmolLM2-360M-Instruct se usó un mensaje de usuario con el contenido `What is 2+2? Answer with one digit.`, renderizado con `apply_chat_template(tokenize=False, add_generation_prompt=True)`, y un límite de 32 tokens nuevos.
+Para SmolLM2-360M-Instruct, Qwen2-0.5B-Instruct, Qwen2.5-0.5B-Instruct, Qwen2.5-Coder-0.5B-Instruct y SmolLM-135M-Instruct se usó un mensaje de usuario con el contenido `What is 2+2? Answer with one digit.`, renderizado con `apply_chat_template(tokenize=False, add_generation_prompt=True)`, y un límite de 32 tokens nuevos.
 
 ## Integridad de los pesos y memoria
 
-Se verificaron pesos, configuración, índice de shards y archivos de tokenización contra la revisión enlazada de cada repositorio. El verificador compara los archivos LFS mediante SHA-256 y los demás mediante su identificador de blob Git. Los doce checkpoints tienen un archivo de pesos cada uno. [Verificador](native/tests/verify_checkpoint.py) · [Comandos](native/README.md#reproduce-a-pinned-checkpoint-comparison)
+Se verificaron pesos, configuración, índice de shards y archivos de tokenización contra la revisión enlazada de cada repositorio. El verificador compara los archivos LFS mediante SHA-256 y los demás mediante su identificador de blob Git. Los dieciocho checkpoints tienen un archivo de pesos cada uno. [Verificador](native/tests/verify_checkpoint.py) · [Comandos](native/README.md#reproduce-a-pinned-checkpoint-comparison)
 
 | Checkpoint | SHA-256 del archivo de pesos |
 | --- | --- |
@@ -56,6 +62,12 @@ Se verificaron pesos, configuración, índice de shards y archivos de tokenizaci
 | Qwen3-0.6B | `f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b` |
 | SmolLM-135M | `c7a387d6fe81ca6dd304aeb809bda3932ff1bbef3ca41c9484502f2f448dc093` |
 | SmolLM2-360M-Instruct | `e6bffe7435d7ddc10fd3b9a9efd429dafbacb1cb17015fb5562664e7532bf86e` |
+| Qwen2-0.5B | `9cd8fc8c85a197b8c551d6b931b5709fe2611889d6b44945876472fecdf77cad` |
+| Qwen2-0.5B-Instruct | `130282af0dfa9fe5840737cc49a0d339d06075f83c5a315c3372c9a0740d0b96` |
+| Qwen2.5-0.5B-Instruct | `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe` |
+| Qwen2.5-Coder-0.5B-Instruct | `f9523886352217ded3aeeef552b381af79d568c6d49a4b9e423288cea56b0a44` |
+| SmolLM-360M | `e91f05d8506ee5efbd8c0fbfc1799c49af2b2f2cce824bc2d801d5af2a716cc2` |
+| SmolLM-135M-Instruct | `c1464c9ebccc6fb497aa4ccc8d74d29b33f9a9eddc4638a4575719357f532f2d` |
 
 Máximos observados durante los tres prompts con hasta 16 tokens nuevos. RAM corresponde a la marca máxima de memoria residente del proceso CPU. VRAM corresponde al uso total de la tarjeta informado por `nvidia-smi`, incluido el escritorio. Muestreo aproximado cada 250 ms.
 

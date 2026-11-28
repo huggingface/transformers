@@ -41,6 +41,9 @@ void generate_text(const char *dir, const char *prompt, size_t count, int trace)
     if (!n || !count || count - 1 > limit || n > limit - (count - 1))
         fail("empty prompt or requested length outside model context");
     Decoder model = load_decoder(dir, root, n + (count - 1));
+    model.repetition_penalty = config_float(generation.p ? generation : root, "repetition_penalty", 1.0f);
+    if (model.repetition_penalty != 1.0f)
+        model.seen_tokens = tensor_zeros(vocab);
     size_t next = 0;
     for (size_t i = 0; i < n; ++i)
         next = decoder_step(&model, ids[i], i, i + 1 == n);

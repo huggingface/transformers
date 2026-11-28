@@ -16,7 +16,10 @@ The default output is the decoded continuation. Use `--json` to include the
 prompt IDs and generated IDs. The CLI uses greedy decoding on a single text
 prompt, with an incremental KV cache and, for Qwen3.5, per-layer convolution
 and Gated DeltaNet state. It stops at EOS or the requested token count.
-Chat templates, image inputs and stochastic sampling are outside this path.
+Greedy selection honors a checkpoint's `repetition_penalty` by adjusting scores for
+tokens already present in the prompt or generated prefix. A value of 1 (the
+default) leaves scores unchanged. Chat templates, image inputs and stochastic
+sampling are outside this path.
 
 | Tested checkpoint | Revision | Five-token continuation for “Once upon a time” |
 | --- | --- | --- |
@@ -24,8 +27,8 @@ Chat templates, image inputs and stochastic sampling are outside this path.
 | HuggingFaceTB/SmolLM2-135M | `93efa2f097d58c2a74874c7e644dbc9b0cee75a2` | `, there was a little` |
 | Qwen/Qwen3.5-0.8B (text decoder) | `2fc06364715b967f1860aea9cf38778875588b17` | `, in a world where` |
 
-The [coverage inventory](../pendant.md) lists twelve additional verified checkpoints
-and their pinned configurations. Qwen1.5 and Qwen2.5 (including Coder) use the
+The [coverage inventory](../pendant.md) lists eighteen additional verified checkpoints
+and their pinned configurations. Qwen1.5, Qwen2 and Qwen2.5 (including Coder) use the
 shared Qwen2 attention policy. Dense Qwen3 uses per-head Q/K normalization.
 The tested Qwen2 and Qwen3 configurations use full attention throughout.
 

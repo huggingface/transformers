@@ -12,6 +12,15 @@ float *tensor_zeros(size_t count) { return floats(count); }
 void tensor_free(float *ptr) { free(ptr); }
 void tensor_copy(float *dst, const float *src, size_t count) { memcpy(dst, src, count * sizeof(float)); }
 
+void mark_seen(float *seen, size_t token) { seen[token] = 1.0f; }
+
+void apply_repetition_penalty(float *logits, const float *seen, size_t count, float penalty) {
+    for (size_t i = 0; i < count; ++i) {
+        if (seen[i])
+            logits[i] = logits[i] < 0 ? logits[i] * penalty : logits[i] / penalty;
+    }
+}
+
 size_t top_token(const float *logits, size_t count) {
     size_t best = 0;
     for (size_t j = 1; j < count; ++j)
