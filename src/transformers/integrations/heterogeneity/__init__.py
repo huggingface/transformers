@@ -38,5 +38,4 @@ __all__ = [
     "apply_generic_heterogeneous_modeling_if_applicable",
     "get_heterogeneous_modeling_specs",
     "get_skip_replacement_factory",
-    "support_generic_heterogeneous_modeling",
 ]
