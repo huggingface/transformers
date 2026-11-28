@@ -1,4 +1,4 @@
-name: "[Temporary] PR #51202: main vs PR outputs of the 2 MIC fixtures, float32 and bfloat16"
+name: "[Temporary] PR #51202: main vs PR, Qwen4Exp MIC fixture with the contract image inputs"
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   compare:
-    name: "main vs PR #51202 (float32 / bfloat16)"
+    name: "main vs PR #51202: Qwen4Exp image inputs (float32 / bfloat16)"
     runs-on:
       group: aws-m8i-l-cache
     timeout-minutes: 60
@@ -51,16 +51,16 @@ jobs:
       - name: Forward with main, then with the PR
         run: |
           mkdir -p /tmp/cmp
-          EXPECT_SRC="$PWD/src" PYTHONPATH="$PWD/src" python .github/cmp51202/run_model.py main /tmp/cmp
+          EXPECT_SRC="$PWD/src" PYTHONPATH="$PWD/src" python .github/cmp51202/run_qwen4exp_image.py main /tmp/cmp
           uv pip install --no-deps -e /tmp/pr
-          EXPECT_SRC="/tmp/pr/src" PYTHONPATH="/tmp/pr/src" python .github/cmp51202/run_model.py pr /tmp/cmp
+          EXPECT_SRC="/tmp/pr/src" PYTHONPATH="/tmp/pr/src" python .github/cmp51202/run_qwen4exp_image.py pr /tmp/cmp
 
       - name: Compare
-        run: python .github/cmp51202/compare.py /tmp/cmp | tee /tmp/cmp/compare.txt
+        run: python .github/cmp51202/compare_qwen4exp.py /tmp/cmp | tee /tmp/cmp/compare_qwen4exp.txt
 
       - name: Upload
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: cmp51202
+          name: cmp51202_qwen4exp_image
           path: /tmp/cmp
