@@ -35,17 +35,14 @@ jobs:
           uv pip install -e ".[vision,sentencepiece]"
           echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores"
 
-      - name: 6 prefills in fresh processes
+      - name: Rotary buffers after loading, 6 fresh processes
         run: |
           mkdir -p /tmp/g3op
-          for i in 1 2 3 4 5 6; do python .github/g3op/run_prefill.py /tmp/g3op/run_$i.json; done
-
-      - name: Compare
-        run: python .github/g3op/compare.py /tmp/g3op | tee /tmp/g3op/compare.txt
+          for i in 1 2 3 4 5 6; do python .github/g3op/dump_rope.py /tmp/g3op/rope_$i.json; done
 
       - name: Upload
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: g3op
+          name: g3op_rope
           path: /tmp/g3op
