@@ -79,6 +79,28 @@ class FalconModelTest(CausalLMModelTest, unittest.TestCase):
     def test_sdpa_can_dispatch_on_flash(self):
         pass
 
+    def test_falcon_alibi_sdpa_matches_eager(self):
+        input_ids = torch.randint(0, 1000, (5, 20))
+
+        config = FalconConfig(
+            vocab_size=1000,
+            hidden_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            new_decoder_architecture=True,
+            alibi=True,
+        )
+
+        falcon = FalconForCausalLM(config)
+        falcon = falcon.eval()
+
+        with torch.no_grad():
+            # output_attentions=True dispatches to eager path
+            falcon_output_eager = falcon(input_ids, output_attentions=True)[0]
+            falcon_output_sdpa = falcon(input_ids)[0]
+
+        torch.testing.assert_close(falcon_output_eager, falcon_output_sdpa, rtol=1e-3, atol=1e-3)
+
     def test_packed_sequences_do_not_attend_across_documents(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = FalconForCausalLM(config).to(torch_device).eval()
@@ -202,25 +224,3 @@ class FalconLanguageGenerationTest(unittest.TestCase):
         self.assertLess(unpadded_inputs.input_ids.shape[-1], padded_inputs.input_ids.shape[-1])  # left-padding exists
         self.assertEqual(unpadded_gen_text[0], expected_output)
         self.assertEqual(padded_gen_text[0], expected_output)
-
-    def test_falcon_alibi_sdpa_matches_eager(self):
-        input_ids = torch.randint(0, 1000, (5, 20))
-
-        config = FalconConfig(
-            vocab_size=1000,
-            hidden_size=64,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            new_decoder_architecture=True,
-            alibi=True,
-        )
-
-        falcon = FalconForCausalLM(config)
-        falcon = falcon.eval()
-
-        with torch.no_grad():
-            # output_attentions=True dispatches to eager path
-            falcon_output_eager = falcon(input_ids, output_attentions=True)[0]
-            falcon_output_sdpa = falcon(input_ids)[0]
-
-        torch.testing.assert_close(falcon_output_eager, falcon_output_sdpa, rtol=1e-3, atol=1e-3)
