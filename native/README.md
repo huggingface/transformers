@@ -24,6 +24,11 @@ Chat templates, image inputs and stochastic sampling are outside this path.
 | HuggingFaceTB/SmolLM2-135M | `93efa2f097d58c2a74874c7e644dbc9b0cee75a2` | `, there was a little` |
 | Qwen/Qwen3.5-0.8B (text decoder) | `2fc06364715b967f1860aea9cf38778875588b17` | `, in a world where` |
 
+The [coverage inventory](../pendant.md) lists twelve additional verified checkpoints
+and their pinned configurations. Qwen1.5 and Qwen2.5 (including Coder) use the
+shared Qwen2 attention policy. Dense Qwen3 uses per-head Q/K normalization.
+The tested Qwen2 and Qwen3 configurations use full attention throughout.
+
 The supported configurations use dense SiLU MLPs, default RoPE and the
 checkpoint BPE profiles tested above. SmolLM2 shares the Llama decoder.
 Generation promotes F16/BF16 checkpoint weights to FP32 once at startup and
@@ -75,7 +80,7 @@ SmolLM2 uses `model_type: llama` and therefore shares the Llama implementation.
 
 | Where to look in Transformers | Where to work in the native tree |
 | --- | --- |
-| `models/<family>/modeling_<family>.py` | [Llama](src/transformers/models/llama/modeling_llama.c) and [Qwen3.5](src/transformers/models/qwen3_5/modeling_qwen3_5.c) for family-specific logic |
+| `models/<family>/modeling_<family>.py` | [Llama](src/transformers/models/llama/modeling_llama.c), [Qwen2](src/transformers/models/qwen2/modeling_qwen2.c), [Qwen3](src/transformers/models/qwen3/modeling_qwen3.c) and [Qwen3.5](src/transformers/models/qwen3_5/modeling_qwen3_5.c) for family-specific logic |
 | `modeling_utils.py`, `modeling_layers.py` | [Shared decoder](src/transformers/modeling_utils.c) and [shared attention layer](src/transformers/modeling_layers.c) for layer composition and cache use |
 | `configuration_utils.py`, `core_model_loading.py` | [Configuration](src/transformers/configuration_utils.c) and [checkpoint I/O](src/transformers/core_model_loading.c) |
 | Tokenization modules, `generation/utils.py`, `cli/` | [BPE](src/transformers/tokenization_bpe.c), [generation](src/transformers/generation/utils.c) and [CLI](src/transformers/cli/main.c) |

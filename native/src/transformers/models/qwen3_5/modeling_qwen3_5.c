@@ -14,6 +14,10 @@ static float *load_conv(const char *dir, const char *prefix, size_t channels, si
 }
 
 void configure_qwen(DecoderConfig *c, Json j) {
+    c->hybrid = 1;
+    c->output_gate = 1;
+    c->qk_norm = 1;
+    c->norm_scale = LF_RMSNORM_WEIGHT_DELTA;
     c->key_heads = config_size(j, "linear_num_key_heads");
     c->value_heads = config_size(j, "linear_num_value_heads");
     c->key_dim = config_size(j, "linear_key_head_dim");

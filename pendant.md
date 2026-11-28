@@ -10,9 +10,9 @@ Seguimiento del recorrido de texto con pesos originales de Hugging Face, desde l
 | Decodificador Llama | RMSNorm, proyecciones Q/K/V y de salida, RoPE estándar, atención causal con caché KV, MLP con compuerta SiLU y conexiones residuales. El número de cabezas de consulta y KV se lee de la configuración. [Decodificador](native/src/transformers/modeling_utils.c) · [Atención](native/src/transformers/modeling_layers.c) |
 | Decodificador de texto Qwen3.5 | Reutiliza las proyecciones, el MLP y la caché KV. Añade RMSNorm con escala `1 + peso`, normalización Q/K, RoPE parcial y compuerta de salida en las capas de atención completa. Las capas Gated DeltaNet mantienen su propio historial de convolución y estado recurrente. [Atención completa](native/src/transformers/modeling_layers.c) · [Gated DeltaNet](native/src/transformers/models/qwen3_5/modeling_qwen3_5.c) |
 
-## Seis checkpoints incorporados al recorrido de texto
+## Doce checkpoints incorporados al recorrido de texto
 
-Cada fila pasó los tres prompts de referencia en CPU y CUDA (RTX 4070 Ti). En cada ejecución coincidieron los IDs del prompt, todos los IDs generados y el texto decodificado. HIP sigue pendiente de ejecución en hardware AMD para las seis filas.
+Cada fila pasó los tres prompts de referencia en CPU y CUDA (RTX 4070 Ti). En cada ejecución coincidieron los IDs del prompt, todos los IDs generados y el texto decodificado. HIP sigue pendiente de ejecución en hardware AMD para las doce filas.
 
 | Checkpoint y configuración de referencia | Componentes que ya tenemos | Qué se comprobó con los pesos originales |
 | --- | --- | --- |
@@ -22,10 +22,25 @@ Cada fila pasó los tres prompts de referencia en CPU y CUDA (RTX 4070 Ti). En c
 | [Qwen/Qwen3.5-0.8B-Base](https://huggingface.co/Qwen/Qwen3.5-0.8B-Base/blob/dc7cdfe2ee4154fa7e30f5b51ca41bfa40174e68/config.json) | Decodificador híbrido del 0.8B, convolución causal, Gated DeltaNet y atención completa. | Decodificación incremental con los pesos Base (BF16 y FP32 en el decodificador), historial de convolución, estado recurrente y caché KV. |
 | [HuggingFaceTB/SmolLM2-1.7B](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B/blob/effd688a12921b4cc83e3312b6feb579f70f9c71/config.json) | Llama con RoPE configurable y atención con una cabeza KV por cabeza de consulta (MHA). | Pesos BF16 promovidos a FP32 y generación con las 32 cabezas de consulta y 32 KV. |
 | [Qwen/Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json) | Gated DeltaNet, atención completa, normalización y proyecciones del decodificador Qwen3.5. | Ancho oculto 2048, pesos BF16 y FP32 del decodificador, proyecciones y estados de las capas híbridas durante la generación. |
+| [Qwen/Qwen2.5-0.5B](https://huggingface.co/Qwen/Qwen2.5-0.5B/blob/060db6499f32faf8b98477b0a26969ef7d8b9987/config.json) | Decodificador Qwen2, atención agrupada 14/2. | Sesgo en Q/K/V, proyección de salida sin sesgo, embeddings BF16. |
+| [Qwen/Qwen2.5-Coder-0.5B](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B/blob/8123ea2e9354afb7ffcc6c8641d1b2f5ecf18301/config.json) | Mismo adaptador Qwen2 y dimensiones que el modelo base. | Pesos Coder BF16 y un cuarto prompt con código, sangría y saltos de línea. |
+| [Qwen/Qwen1.5-0.5B](https://huggingface.co/Qwen/Qwen1.5-0.5B/blob/8f445e3628f3500ee69f24e1303c9f10f5342a39/config.json) | Adaptador Qwen2 con atención 16/16. | Una cabeza KV por cabeza de consulta y ancho oculto 1024. |
+| [Qwen/Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B/blob/c1899de289a04d12100db370d81485cdf75e47ca/config.json) | Qwen3, RMSNorm directa por cabeza en Q/K y atención densa. | 16 cabezas de consulta, 8 KV y head_dim explícito de 128. |
+| [HuggingFaceTB/SmolLM-135M](https://huggingface.co/HuggingFaceTB/SmolLM-135M/blob/1d461723eec654e65efdc40cf49301c89c0c92f4/config.json) | Decodificador Llama y RoPE estándar. | Embeddings FP32 y rope_theta de 10000. |
+| [HuggingFaceTB/SmolLM2-360M-Instruct](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct/blob/a10cc1512eabd3dde888204e902eca88bddb4951/config.json) | Decodificador Llama de SmolLM2-360M. | Pesos Instruct BF16. Con la plantilla oficial renderizada externamente, ambos backends generaron `2+2 = 4` y EOS (ID 2). |
+
+Para repetir la prueba adicional de Qwen2.5-Coder, pasar el siguiente texto como un único argumento `--prompt` a [check_generation.py](native/tests/check_generation.py), con un salto de línea final:
+
+```python
+def café(x):
+    return x**2  # 42
+```
+
+Para SmolLM2-360M-Instruct se usó un mensaje de usuario con el contenido `What is 2+2? Answer with one digit.`, renderizado con `apply_chat_template(tokenize=False, add_generation_prompt=True)`, y un límite de 32 tokens nuevos.
 
 ## Integridad de los pesos y memoria
 
-Se verificaron pesos, configuración, índice de shards y archivos de tokenización contra la revisión enlazada de cada repositorio. El verificador compara los archivos LFS mediante SHA-256 y los demás mediante su identificador de blob Git. Los seis checkpoints tienen un archivo de pesos cada uno. [Verificador](native/tests/verify_checkpoint.py) · [Comandos](native/README.md#reproduce-a-pinned-checkpoint-comparison)
+Se verificaron pesos, configuración, índice de shards y archivos de tokenización contra la revisión enlazada de cada repositorio. El verificador compara los archivos LFS mediante SHA-256 y los demás mediante su identificador de blob Git. Los doce checkpoints tienen un archivo de pesos cada uno. [Verificador](native/tests/verify_checkpoint.py) · [Comandos](native/README.md#reproduce-a-pinned-checkpoint-comparison)
 
 | Checkpoint | SHA-256 del archivo de pesos |
 | --- | --- |
@@ -35,6 +50,12 @@ Se verificaron pesos, configuración, índice de shards y archivos de tokenizaci
 | Qwen3.5-0.8B-Base | `c2b1e5a17d9c1e27685d92ed9b382911ebb99955ecd89052d1721241adfbab6c` |
 | SmolLM2-1.7B | `1193528982f4ac0c0b707ce36fd7dc03a0ef6f3e1a432deb886dce2e90c300c0` |
 | Qwen3.5-2B | `aa33250c4fc64891ddfaba3a314fd9542ea371843c387178b425fbcc5ed680b1` |
+| Qwen2.5-0.5B | `88c142557820ccad55bb59756bfcfcf891de9cc6202816bd346445188a0ed342` |
+| Qwen2.5-Coder-0.5B | `aff8914ec707fcaf9e2d4dc97197cded50b1c63e1d3a7a82e56f54d83ea47f80` |
+| Qwen1.5-0.5B | `a88bcf41b3fa9a20031b6b598abc11f694e35e0b5684d6e14dbe7e894ebbb080` |
+| Qwen3-0.6B | `f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b` |
+| SmolLM-135M | `c7a387d6fe81ca6dd304aeb809bda3932ff1bbef3ca41c9484502f2f448dc093` |
+| SmolLM2-360M-Instruct | `e6bffe7435d7ddc10fd3b9a9efd429dafbacb1cb17015fb5562664e7532bf86e` |
 
 Máximos observados durante los tres prompts con hasta 16 tokens nuevos. RAM corresponde a la marca máxima de memoria residente del proceso CPU. VRAM corresponde al uso total de la tarjeta informado por `nvidia-smi`, incluido el escritorio. Muestreo aproximado cada 250 ms.
 

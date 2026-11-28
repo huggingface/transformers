@@ -30,6 +30,7 @@ class GenerateTest(unittest.TestCase):
             "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"
         ]:
             weights.append((prefix + op + ".weight", [2, 2], [0] * 4))
+        self.weights = weights
         tensor_file(self.path / "model.safetensors", weights)
 
     def run_cli(self, n):
@@ -43,6 +44,39 @@ class GenerateTest(unittest.TestCase):
         result = self.run_cli(4)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("context", result.stderr)
+
+    def test_qwen_attention_weights(self):
+        config_path = self.path / "config.json"
+        config = json.loads(config_path.read_text())
+        for family, parameters in (
+            ("qwen2", ["q_proj.bias", "k_proj.bias", "v_proj.bias"]),
+            ("qwen3", ["q_norm.weight", "k_norm.weight"]),
+        ):
+            with self.subTest(family=family):
+                config_path.write_text(json.dumps(dict(config, model_type=family)))
+                extra = [("model.layers.0.self_attn." + name, [2], [1, 1]) for name in parameters]
+                tensor_file(self.path / "model.safetensors", self.weights + extra)
+                result = self.run_cli(2)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["generated_ids"], [3, 3])
+                tensor_file(self.path / "model.safetensors", self.weights + extra[1:])
+                result = self.run_cli(2)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(parameters[0], result.stderr)
+
+    def test_unsupported_qwen_attention_configuration(self):
+        config_path = self.path / "config.json"
+        config = json.loads(config_path.read_text())
+        for change, message in [
+            ({"use_sliding_window": True}, "sliding-window"),
+            ({"layer_types": ["sliding_attention"]}, "sliding_attention"),
+            ({"layer_types": []}, "too few layer_types"),
+        ]:
+            with self.subTest(change=change):
+                config_path.write_text(json.dumps(dict(config, model_type="qwen2", **change)))
+                result = self.run_cli(1)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
 
     def test_generation_config_eos(self):
         (self.path / "generation_config.json").write_text(json.dumps({"eos_token_id": [0, 3]}))

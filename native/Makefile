@@ -76,7 +76,8 @@ CLI_SRC := $(SRC)/backends/c/decoder_ops.c $(SRC)/backends/c/attention.c $(SRC)/
            $(SRC)/configuration_utils.c $(SRC)/ops/ops.c \
            $(SRC)/cli/main.c $(SRC)/utils/json.c $(SRC)/core_model_loading.c \
            $(SRC)/generation/utils.c $(SRC)/modeling_utils.c $(SRC)/modeling_layers.c \
-           $(SRC)/models/llama/modeling_llama.c $(SRC)/models/qwen3_5/modeling_qwen3_5.c $(SRC)/tokenization_bpe.c $(SRC)/utils/unicode/unicode.c
+           $(SRC)/models/llama/modeling_llama.c $(SRC)/models/qwen2/modeling_qwen2.c $(SRC)/models/qwen3/modeling_qwen3.c \
+           $(SRC)/models/qwen3_5/modeling_qwen3_5.c $(SRC)/tokenization_bpe.c $(SRC)/utils/unicode/unicode.c
 CLI_HEADERS := $(SRC)/configuration_utils.h $(SRC)/ops/ops.h \
               $(SRC)/core_model_loading.h $(SRC)/utils/json.h $(SRC)/generation/utils.h $(SRC)/modeling_utils.h \
                $(SRC)/models/llama/modeling_llama.h $(SRC)/tokenization_bpe.h $(SRC)/utils/unicode/unicode.h $(SRC)/utils/unicode/unicode_data.h

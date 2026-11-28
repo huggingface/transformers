@@ -16,9 +16,6 @@ Decoder load_decoder(const char *dir, Json root, size_t capacity) {
     Decoder m = {0};
     DecoderConfig *c = &m.cfg;
     char *type = string_value(member(root, "model_type"));
-    c->qwen = !strcmp(type, "qwen3_5") || !strcmp(type, "qwen3_5_text");
-    if (!c->qwen && strcmp(type, "llama"))
-        fail("unsupported model_type: %s", type);
     Json j = member(root, "text_config");
     if (!j.p)
         j = root;
@@ -57,10 +54,36 @@ Decoder load_decoder(const char *dir, Json root, size_t capacity) {
     if (!c->rotary || c->rotary % 2)
         fail("invalid rotary dimension");
     Json bias = member(j, "attention_bias");
-    c->bias = bias.p && *bias.p == 't';
+    c->qkv_bias = c->output_bias = bias.p && *bias.p == 't';
     Json types = member(j, "layer_types");
-    if (c->qwen)
+    c->norm_scale = LF_RMSNORM_WEIGHT;
+    if (!strcmp(type, "qwen2") || !strcmp(type, "qwen3")) {
+        Json sliding = member(j, "use_sliding_window");
+        if (sliding.p && *sliding.p == 't')
+            fail("sliding-window attention is unsupported");
+        if (types.p && *types.p != 'n') {
+            Json layers = types;
+            for (size_t i = 0; i < c->layers; ++i) {
+                Json entry = json_next(&layers, '[');
+                if (!entry.p)
+                    fail("too few layer_types");
+                char *kind = string_value(entry);
+                if (strcmp(kind, "full_attention"))
+                    fail("unsupported attention layer: %s", kind);
+                free(kind);
+            }
+            if (json_next(&layers, '[').p)
+                fail("too many layer_types");
+        }
+        if (!strcmp(type, "qwen2"))
+            configure_qwen2(c);
+        else
+            configure_qwen3(c);
+    } else if (!strcmp(type, "qwen3_5") || !strcmp(type, "qwen3_5_text")) {
         configure_qwen(c, j);
+    } else if (strcmp(type, "llama")) {
+        fail("unsupported model_type: %s", type);
+    }
     const char *prefix = !strcmp(type, "qwen3_5") ? "model.language_model." : "model.";
     free(type);
     char embedding_name[100];
@@ -99,7 +122,7 @@ Decoder load_decoder(const char *dir, Json root, size_t capacity) {
         l->gate = load_decoder_parameter(dir, path, "mlp.gate_proj.weight", c->intermediate, c->hidden);
         l->up = load_decoder_parameter(dir, path, "mlp.up_proj.weight", c->intermediate, c->hidden);
         l->down = load_decoder_parameter(dir, path, "mlp.down_proj.weight", c->hidden, c->intermediate);
-        if (c->qwen) {
+        if (c->hybrid) {
             Json entry = json_next(&types, '[');
             char *kind = string_value(entry);
             l->recurrent = !strcmp(kind, "linear_attention");
@@ -112,7 +135,7 @@ Decoder load_decoder(const char *dir, Json root, size_t capacity) {
         else
             load_attention(&l->attention, c, dir, path);
     }
-    if (c->qwen && json_next(&types, '[').p)
+    if (c->hybrid && json_next(&types, '[').p)
         fail("too many layer_types");
     return m;
 }
@@ -124,7 +147,7 @@ size_t decoder_step(Decoder *m, size_t id, size_t pos, int predict) {
     float *x = tensor_zeros(c->hidden), *n = tensor_zeros(c->hidden), *y = tensor_zeros(c->hidden);
     float *gate = tensor_zeros(c->intermediate), *up = tensor_zeros(c->intermediate);
     tensor_copy(x, m->embeddings + id * c->hidden, c->hidden);
-    lf_rmsnorm_scale scale = c->qwen ? LF_RMSNORM_WEIGHT_DELTA : LF_RMSNORM_WEIGHT;
+    lf_rmsnorm_scale scale = c->norm_scale;
     for (size_t i = 0; i < c->layers; ++i) {
         DecoderLayer *l = m->layer + i;
         normalize(n, x, l->pre, c->hidden, c->eps, scale);

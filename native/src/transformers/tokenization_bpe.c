@@ -18,7 +18,7 @@ struct Tokenizer {
     unsigned char *special;
     size_t *merged, *added;
     size_t size, nadded;
-    int bytelevel, qwen;
+    int bytelevel, qwen, include_marks;
     char alphabet[256][5];
 };
 
@@ -70,6 +70,11 @@ Tokenizer *load_tokenizer(const char *dir, size_t size) {
         char *bytes = string_value(member(second, "type"));
         if (strcmp(type, t->qwen ? "Split" : "Digits") || strcmp(bytes, "ByteLevel"))
             fail("unsupported byte-level tokenizer pipeline");
+        if (t->qwen) {
+            char *pattern = string_value(member(member(first, "pattern"), "Regex"));
+            t->include_marks = strstr(pattern, "\\p{M}") != NULL;
+            free(pattern);
+        }
         free(type);
         free(bytes);
     } else {
@@ -174,16 +179,16 @@ static void merge_piece(Tokenizer *t, size_t *ids, size_t *used, size_t start) {
     }
 }
 
-static int letter(wchar_t c, int qwen) {
+static int letter(wchar_t c, int include_marks) {
     unsigned group = unicode_group(c);
-    return group == UNICODE_LETTER || (qwen && group == UNICODE_MARK);
+    return group == UNICODE_LETTER || (include_marks && group == UNICODE_MARK);
 }
 static int number(wchar_t c) { return unicode_group(c) == UNICODE_NUMBER; }
 static int whitespace(wchar_t c) { return iswspace(c) || c == 0x85 || c == 0xa0 || c == 0x2007 || c == 0x202f; }
 
 // ByteLevel regex boundaries for words, contractions, individual numbers,
 // punctuation and whitespace runs in the two supported tokenizer pipelines.
-static size_t byte_piece(const char *s, int qwen) {
+static size_t byte_piece(const char *s, int qwen, int include_marks) {
     static const char *suffix[] = {"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
     for (size_t i = 0; i < sizeof(suffix) / sizeof(*suffix); ++i) {
         size_t n = strlen(suffix[i]);
@@ -195,9 +200,9 @@ static size_t byte_piece(const char *s, int qwen) {
     rune(s + n, &next);
     if ((first == ' ' || (qwen && first != '\n' && first != '\r' && !number(first) &&
                           unicode_group(first) != UNICODE_LETTER)) &&
-        letter(next, qwen)) {
+        letter(next, include_marks)) {
         n += rune(s + n, &first);
-    } else if (first == ' ' && next && !whitespace(next) && !letter(next, qwen) && !number(next))
+    } else if (first == ' ' && next && !whitespace(next) && !letter(next, include_marks) && !number(next))
         n += rune(s + n, &first);
     // Transformers loads the SmolLM2 checkpoint with GPT2Tokenizer's ByteLevel
     // pre-tokenizer. Qwen's regex isolates each numeric character.
@@ -210,10 +215,10 @@ static size_t byte_piece(const char *s, int qwen) {
         }
         return n;
     }
-    if (letter(first, qwen)) {
+    if (letter(first, include_marks)) {
         while (s[n]) {
             size_t k = rune(s + n, &next);
-            if (!letter(next, qwen))
+            if (!letter(next, include_marks))
                 break;
             n += k;
         }
@@ -235,7 +240,7 @@ static size_t byte_piece(const char *s, int qwen) {
     } else {
         while (s[n]) {
             size_t k = rune(s + n, &next);
-            if (letter(next, qwen) || number(next) || whitespace(next))
+            if (letter(next, include_marks) || number(next) || whitespace(next))
                 break;
             n += k;
         }
@@ -274,7 +279,7 @@ static void encode_plain(Tokenizer *t, char *s, size_t *ids, size_t *used) {
         merge_piece(t, ids, used, start);
     } else
         while (*s) {
-            size_t start = *used, n = byte_piece(s, t->qwen);
+            size_t start = *used, n = byte_piece(s, t->qwen, t->include_marks);
             for (size_t i = 0; i < n; ++i)
                 ids[(*used)++] = lookup(&t->vocab, t->alphabet[(unsigned char)s[i]]);
             merge_piece(t, ids, used, start);

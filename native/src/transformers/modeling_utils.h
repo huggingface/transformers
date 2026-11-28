@@ -8,7 +8,8 @@ typedef struct {
     size_t hidden, intermediate, layers, heads, kv_heads, dim, rotary, vocab, capacity;
     size_t key_heads, value_heads, key_dim, value_dim, conv;
     float eps, theta;
-    int qwen, bias;
+    int hybrid, output_gate, qk_norm, qkv_bias, output_bias;
+    lf_rmsnorm_scale norm_scale;
 } DecoderConfig;
 
 typedef struct {
@@ -36,6 +37,8 @@ void load_attention(Attention *a, const DecoderConfig *c, const char *dir, const
 void attention_step(Attention *a, const DecoderConfig *c, const float *x, size_t pos, float *out);
 void load_delta(DeltaNet *d, const DecoderConfig *c, const char *dir, const char *prefix);
 void delta_step(DeltaNet *d, const DecoderConfig *c, const float *x, float *out);
+void configure_qwen2(DecoderConfig *c);
+void configure_qwen3(DecoderConfig *c);
 void configure_qwen(DecoderConfig *c, Json config);
 Decoder load_decoder(const char *dir, Json config, size_t capacity);
 void free_decoder(Decoder *model);
