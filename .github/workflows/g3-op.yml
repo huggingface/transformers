@@ -1,4 +1,4 @@
-name: "[Temporary] torch CPU cos/sin reproducibility over RoPE settings and dtypes"
+name: "[Temporary] torch CPU cos/sin reproducibility: reconcile"
 
 on:
   push:
@@ -9,12 +9,8 @@ permissions:
   contents: read
 
 jobs:
-  sweep:
-    name: "torch ${{ matrix.torch }}: cos/sin x RoPE settings x dtypes, 10 fresh processes"
-    strategy:
-      fail-fast: false
-      matrix:
-        torch: ["2.14.0", "2.15.0"]
+  reconcile:
+    name: "torch 2.14.0: trig_det.py x20 and global cos as first op x20"
     runs-on:
       group: aws-m8i-8xl-cache
     timeout-minutes: 30
@@ -28,20 +24,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install torch ${{ matrix.torch }}+cpu
+      - name: Install torch 2.14.0+cpu
         run: |
-          uv pip install "torch==${{ matrix.torch }}" --index-url https://download.pytorch.org/whl/cpu
+          uv pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
           echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores"
 
-      - name: Sweep (16 threads), 10 fresh processes
+      - name: Reconcile (20 fresh processes each)
         run: |
           mkdir -p /tmp/sweep
-          for i in $(seq 10); do python .github/g3op/trig_sweep.py 16; done > /tmp/sweep/sweep.jsonl
-          python .github/g3op/trig_summary.py /tmp/sweep/sweep.jsonl | tee /tmp/sweep/summary.txt
+          for i in $(seq 20); do python .github/g3op/trig_det.py 16 1; done > /tmp/sweep/trig_det.jsonl
+          for i in $(seq 20); do python .github/g3op/trig_first.py 16; done > /tmp/sweep/first.txt
+          python .github/g3op/reconcile_summary.py /tmp/sweep | tee /tmp/sweep/summary.txt
 
       - name: Upload
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: trig_sweep_torch_${{ matrix.torch }}
+          name: trig_reconcile
           path: /tmp/sweep
