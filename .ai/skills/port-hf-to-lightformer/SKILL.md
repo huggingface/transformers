@@ -9,10 +9,11 @@ notice to the modular source before changing model code. For each operand record
 checkpoint name, storage dtype, logical shape, reduction axes and layout. Trace
 casts, accumulation, scaling and output rounding in execution order.
 
+Follow the [source layout map](../../../native/README.md#layout) to locate the matching native module.
 Search [the native API](../../../native/include/lightformer.h) and the model policies
 before writing a kernel. Keep file access and row selection in the reusable reader,
 weight names and precision choices in a model adapter, and arithmetic in the backend.
-The [Llama adapter](../../../native/models/llama/forward.c) shows the boundary.
+The [Llama adapter](../../../native/src/transformers/models/llama/modeling_llama.c) shows the boundary.
 Preserve optional GPU tooling when adding a CPU path.
 
 Reproduce the [checkpoint validation](../../../native/README.md#cpu-checkpoint-cli).

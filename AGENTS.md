@@ -1,3 +1,9 @@
+## Lightformer native ports
+
+For the native runtime, follow the [source layout map](native/README.md#layout) and
+the [porting workflow](.ai/skills/port-hf-to-lightformer/SKILL.md). Run native builds
+from `native/Makefile`. The upstream Python implementation provides the reference.
+
 ## Commands
 
 - `make style` — ruff format + lint (required for code style checks).

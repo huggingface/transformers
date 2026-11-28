@@ -34,15 +34,32 @@ inspection/projection commands continue to expose their original dtype paths.
 
 ### Layout
 
-- [models/common](models/common) loads the text weights, implements grouped-query
-  attention and composes normalization, attention, residual and MLP operations.
-- [models/llama](models/llama) retains the Llama layer inspection entry points.
-  [models/qwen3_5](models/qwen3_5) implements the recurrent mixer in the hybrid decoder.
-- [generation](generation) runs prefill, then greedy decode to EOS. [tokenization](tokenization)
-  handles the checkpoint BPE vocabulary, merge ranks, special tokens, byte-level and
-  Llama byte-fallback decoding, and Qwen's NFC normalization (Unicode 15.0).
-- [checkpoint](checkpoint) reads HF metadata and safetensors. [cpu](cpu) implements
-  the shared arithmetic. The CLI links against libc and libm.
+For each port, start at the Python reference in `src/transformers/` and follow
+the corresponding path under [native/src/transformers](src/transformers).
+Both trees use the upstream family identifiers, including `qwen3_5`.
+SmolLM2 uses `model_type: llama` and therefore shares the Llama implementation.
+
+| Where to look in Transformers | Where to work in the native tree |
+| --- | --- |
+| `models/<family>/modeling_<family>.py` | [Llama](src/transformers/models/llama/modeling_llama.c) and [Qwen3.5](src/transformers/models/qwen3_5/modeling_qwen3_5.c) for family-specific logic |
+| `modeling_utils.py`, `modeling_layers.py` | [Shared decoder](src/transformers/modeling_utils.c) and [shared attention layer](src/transformers/modeling_layers.c) for layer composition and cache use |
+| `configuration_utils.py`, `core_model_loading.py` | [Configuration](src/transformers/configuration_utils.c) and [checkpoint I/O](src/transformers/core_model_loading.c) |
+| Tokenization modules, `generation/utils.py`, `cli/` | [BPE](src/transformers/tokenization_bpe.c), [generation](src/transformers/generation/utils.c) and [CLI](src/transformers/cli/main.c) |
+| `integrations/` | [Optional Transformers adapter](src/transformers/integrations/rmsnorm.py) for Python callers |
+
+Lightformer implements its own tensor operations. [ops/](src/transformers/ops)
+defines internal operations shared across families, precision conventions and
+dtype conversion. [backends/c](src/transformers/backends/c) implements CPU kernels;
+[backends/cuda](src/transformers/backends/cuda) and [backends/hip](src/transformers/backends/hip)
+hold NVIDIA and AMD entry points. [backends/shared](src/transformers/backends/shared)
+contains GPU kernel code compiled by both toolchains. Keep checkpoint names and
+layer order in the model, device arithmetic in the backend and public C
+signatures in [include/lightformer.h](include/lightformer.h). Add the counterpart
+of an upstream module when its first native operation is ported.
+
+CPU generation builds independently with the system C toolchain and links to
+libc and libm. GPU builds require their platform SDK and driver. Current GPU
+coverage is RMSNorm. See the tests below for independent HF reference checks.
 
 ### Reference validation
 
@@ -100,7 +117,7 @@ From the repository root:
 | NVIDIA | `make -C native test-cuda` | CUDA toolkit and compatible NVIDIA driver/GPU |
 | AMD | `make -C native test-rocm` | ROCm HIP toolchain and compatible AMD driver/GPU |
 
-Use the targets `cpu`, `cuda` or `rocm` to build just the corresponding
+Use the targets `c` (alias `cpu`), `cuda` or `hip` (alias `rocm`) to build just the corresponding
 static library in `native/build/`. Set `NVCCFLAGS="-O2 -arch=sm_89"` or
 `HIPFLAGS="-O2 --offload-arch=gfx1100"`, for example, to target a specific GPU.
 
