@@ -25,10 +25,12 @@ from torch import nn
 from torch.nn import functional as F
 
 from ...activations import ACT2FN
+from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, is_torchdynamo_compiling
+from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoBackbone
 from ..auto.modeling_auto import AutoModelForKeypointDetection
@@ -195,42 +197,10 @@ class LoMaDescriptorNetwork(nn.Module):
         self.encoder = LoMaVgg19Encoder(config.encoder_config)
         self.auxiliary_backbone = AutoBackbone.from_config(config.backbone_config)
         self.decoder = LoMaDescriptorDecoder(config)
-        self.eval()
-
-    def train(self, mode: bool = True):
-        """Keep the pretrained descriptor network in inference mode, including its BatchNorm layers."""
-        return super().train(False)
-
-    @torch.inference_mode()
-    def _extract_auxiliary_features(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        self.auxiliary_backbone.eval()
-        # Use the backbone API so its output-tracing decorators select the configured out_features.
-        backbone_output = self.auxiliary_backbone(pixel_values, output_hidden_states=False)
-        backbone_features = backbone_output.feature_maps[-1]
-
-        # Reshape from (batch, seq, hidden) to (batch, hidden, h, w) spatial format.
-        if backbone_features.ndim == 3:
-            batch_size, seq_len, hidden_size = backbone_features.shape
-            patch_size = getattr(self.auxiliary_backbone.config, "patch_size", 14)
-            patch_h, patch_w = (patch_size, patch_size) if isinstance(patch_size, int) else patch_size
-            h = pixel_values.shape[2] // patch_h
-            w = pixel_values.shape[3] // patch_w
-            # Strip CLS token if present (seq_len = h*w + 1 with CLS, h*w without).
-            if seq_len == h * w + 1:
-                backbone_features = backbone_features[:, 1:]
-            backbone_features = backbone_features.transpose(1, 2).reshape(batch_size, hidden_size, h, w)
-        return backbone_features
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        if pixel_values.shape[1] == 1:
-            pixel_values = pixel_values.repeat(1, 3, 1, 1)
-        elif pixel_values.shape[1] != 3:
-            raise ValueError("LoMaDescriptorNetwork expects one grayscale or three RGB channels")
-
         feature_maps = self.encoder(pixel_values)
-
-        # Frozen auxiliary backbone (DINOv2) provides high-level features at stride 14.
-        feature_maps.append(self._extract_auxiliary_features(pixel_values).clone())
+        feature_maps.append(self.auxiliary_backbone(pixel_values).feature_maps[-1])
 
         descriptor_grid = pixel_values.new_zeros(
             pixel_values.shape[0], self.decoder.descriptor_dim, *feature_maps[-1].shape[-2:]
@@ -266,36 +236,24 @@ class LoMaDescriptorNetwork(nn.Module):
 @dataclass
 class LoMaKeypointMatchingOutput(ModelOutput):
     r"""
-    Base class for LoMa keypoint matching outputs.
-
-    Args:
-        loss (`torch.FloatTensor` of shape `(1,)`, *optional*):
-            Loss computed during training. LoMa is inference-only and returns `None`.
-        matches (`torch.LongTensor` of shape `(batch_size, 2, num_keypoints)`):
-            Index of keypoint matched in the other image, or -1 for unmatched points.
-        matching_scores (`torch.FloatTensor` of shape `(batch_size, 2, num_keypoints)`):
-            Confidence scores of predicted matches.
-        keypoints (`torch.FloatTensor` of shape `(batch_size, 2, num_keypoints, 2)`):
-            Normalized `(x, y)` coordinates of predicted keypoints.
-        prune (`torch.LongTensor` of shape `(batch_size, 2, num_keypoints)`):
-            Layer index at which each keypoint was stopped.
-        mask (`torch.BoolTensor` of shape `(batch_size, 2, num_keypoints)`):
-            Mask indicating valid keypoints.
-        hidden_states (`tuple(torch.FloatTensor)`, *optional*):
-            Tuple of `torch.FloatTensor` (one for the input of the first layer and one for each layer)
-            of shape `(batch_size * 2, num_keypoints, descriptor_dim)`.
-        attentions (`tuple(torch.FloatTensor)`, *optional*):
-            Not used in LoMa (always `None`).
+    matches (`torch.LongTensor` of shape `(batch_size, 2, num_keypoints)`):
+        Index of keypoint matched in the other image, or -1 for unmatched points.
+    matching_scores (`torch.FloatTensor` of shape `(batch_size, 2, num_keypoints)`):
+        Confidence scores of predicted matches.
+    keypoints (`torch.FloatTensor` of shape `(batch_size, 2, num_keypoints, 2)`):
+        Normalized `(x, y)` coordinates of predicted keypoints.
+    mask (`torch.BoolTensor` of shape `(batch_size, 2, num_keypoints)`):
+        Mask indicating valid keypoints.
+    hidden_states (`tuple(torch.FloatTensor)`, *optional*):
+        Tuple of `torch.FloatTensor` (one for the input of the first layer and one for each layer)
+        of shape `(batch_size * 2, num_keypoints, descriptor_dim)`.
     """
 
-    loss: torch.FloatTensor | None = None
     matches: torch.LongTensor | None = None
     matching_scores: torch.FloatTensor | None = None
     keypoints: torch.FloatTensor | None = None
-    prune: torch.LongTensor | None = None
     mask: torch.BoolTensor | None = None
     hidden_states: tuple[torch.FloatTensor, ...] | None = None
-    attentions: tuple[torch.FloatTensor, ...] | None = None
 
 
 class LoMaPositionalEncoder(nn.Module):
@@ -414,6 +372,7 @@ class LoMaAttention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -565,8 +524,6 @@ class LoMaMatchAssignmentLayer(nn.Module):
 
         self.descriptor_dim = config.descriptor_dim
         self.final_projection = nn.Linear(self.descriptor_dim, self.descriptor_dim, bias=True)
-        self.matchability = nn.Linear(self.descriptor_dim, 1, bias=True)
-        # Keep this projection for strict loading of official checkpoints; LoMa uses dual-softmax, not matchability.
 
     def forward(
         self,
@@ -588,12 +545,6 @@ class LoMaMatchAssignmentLayer(nn.Module):
 
         return F.softmax(similarity, dim=2) * F.softmax(similarity, dim=1)
 
-    def get_matchability(self, descriptors: torch.Tensor) -> torch.Tensor:
-        """Get matchability of descriptors as a probability"""
-        matchability = self.matchability(descriptors)
-        matchability = nn.functional.sigmoid(matchability).squeeze(-1)
-        return matchability
-
 
 @auto_docstring
 class LoMaPreTrainedModel(PreTrainedModel):
@@ -609,59 +560,69 @@ class LoMaPreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = False
     _supports_flash_attn = True
     _supports_sdpa = True
+    _keys_to_ignore_on_load_unexpected = [
+        r"^(log_assignment\.\d+|match_assignment|matcher\.match_assignment)\.matchability\."
+    ]
 
 
 @auto_docstring(
     custom_intro="""
-    LoMa model taking image pairs as inputs and returning keypoint correspondences. Note that LoMa is an inference-only
-    model and does not support training.
+    LoMa transformer matcher that refines local descriptors with alternating self- and cross-attention and predicts
+    mutual keypoint matches via dual-softmax assignment.
     """
 )
-class LoMaForKeypointMatching(LoMaPreTrainedModel):
+class LoMaMatcher(LoMaPreTrainedModel):
     _can_record_outputs = {
         "hidden_states": LoMaTransformerLayer,
     }
 
     def __init__(self, config: LoMaConfig):
         super().__init__(config)
-        self.keypoint_detector = AutoModelForKeypointDetection.from_config(config.keypoint_detector_config)
-        self.descriptor_network = LoMaDescriptorNetwork(config)
-        # CODEPATH: input_descriptor_dim != descriptor_dim → all released LoMa checkpoints use 256 for both
+        # CODEPATH: loma-b has input_descriptor_dim == descriptor_dim (no projection); loma-l / loma-g project 256 -> 512 / 1024
         if config.input_descriptor_dim == config.descriptor_dim:
             self.input_projection = nn.Identity()
         else:
-            self.input_projection = nn.Linear(
-                config.input_descriptor_dim, config.descriptor_dim, bias=config.attention_bias
-            )
+            self.input_projection = nn.Linear(config.input_descriptor_dim, config.descriptor_dim, bias=True)
         self.positional_encoder = LoMaPositionalEncoder(config)
         self.layers = nn.ModuleList(
             [LoMaTransformerLayer(config, layer_idx=layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.match_assignment = LoMaMatchAssignmentLayer(config)
         self.filter_threshold = config.filter_threshold
-        self.num_hidden_layers = config.num_hidden_layers
         self.post_init()
 
     @capture_outputs
-    def _match_image_pair(
+    @auto_docstring
+    def forward(
         self,
-        keypoints: torch.Tensor,
-        descriptors: torch.Tensor,
-        mask: torch.Tensor,
+        keypoints: torch.FloatTensor,
+        descriptors: torch.FloatTensor,
+        mask: torch.BoolTensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> LoMaKeypointMatchingOutput:
-        batch_size, _, num_keypoints, descriptor_dim = descriptors.shape
+        r"""
+        keypoints (`torch.FloatTensor` of shape `(batch_size * 2, num_keypoints, 2)`):
+            Normalized `(x, y)` coordinates in the `[-1, 1]` range used by the rotary positional encoding.
+        descriptors (`torch.FloatTensor` of shape `(batch_size, 2, num_keypoints, input_descriptor_dim)`):
+            Local descriptors extracted for each keypoint in the image pair.
+        mask (`torch.BoolTensor` of shape `(batch_size, 2, num_keypoints)`):
+            Boolean mask indicating valid keypoints.
+        """
+        batch_size, _, num_keypoints, input_descriptor_dim = descriptors.shape
 
         # Interleave image pairs into (batch*2, num_keypoints, dim) for LightGlue-compatible layers
-        descriptors = self.input_projection(descriptors.reshape(batch_size * 2, num_keypoints, descriptor_dim))
+        descriptors = self.input_projection(descriptors.reshape(batch_size * 2, num_keypoints, input_descriptor_dim))
         keypoints_flat = keypoints.reshape(batch_size * 2, num_keypoints, 2)
         position_embeddings = self.positional_encoder(keypoints_flat)
         position_embeddings = position_embeddings[0]  # (cos, sin) tuple
 
         mask_flat = mask.reshape(batch_size * 2, num_keypoints)
-        # Build 4D attention mask: (batch*2, 1, 1, num_keypoints)
-        attention_mask = mask_flat[:, None, None, :].to(dtype=descriptors.dtype)
-        attention_mask = (1.0 - attention_mask) * torch.finfo(descriptors.dtype).min
+        attention_mask = create_bidirectional_mask(
+            config=self.config,
+            inputs_embeds=descriptors[:, 0:1, :],
+            attention_mask=mask_flat,
+            allow_is_bidirectional_skip=False,
+        )
 
         for layer in self.layers:
             descriptors, _, _ = layer(descriptors, position_embeddings, attention_mask)
@@ -684,20 +645,33 @@ class LoMaForKeypointMatching(LoMaPreTrainedModel):
         matches_1 = torch.where(valid_1, matches_1, torch.full_like(matches_1, -1))
         matches = torch.stack((matches_0, matches_1), dim=1)
         matching_scores = torch.stack((matching_scores_0, matching_scores_1), dim=1)
-        prune = torch.full_like(matches, self.num_hidden_layers)
+
         return LoMaKeypointMatchingOutput(
             matches=matches,
             matching_scores=matching_scores,
-            prune=prune,
-            mask=mask.reshape(batch_size, 2, num_keypoints),
+            mask=mask_paired,
         )
+
+
+@auto_docstring(
+    custom_intro="""
+    LoMa model taking image pairs as inputs and returning keypoint correspondences. Note that LoMa is an inference-only
+    model and does not support training.
+    """
+)
+class LoMaForKeypointMatching(LoMaPreTrainedModel):
+    def __init__(self, config: LoMaConfig):
+        super().__init__(config)
+        self.keypoint_detector = AutoModelForKeypointDetection.from_config(config.keypoint_detector_config)
+        self.descriptor_network = LoMaDescriptorNetwork(config)
+        self.matcher = LoMaMatcher(config)
+        self.post_init()
 
     @can_return_tuple
     @auto_docstring
     def forward(
         self,
         pixel_values: torch.FloatTensor,
-        labels: torch.LongTensor | None = None,
         keypoints: torch.FloatTensor | None = None,
         mask: torch.BoolTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -705,10 +679,8 @@ class LoMaForKeypointMatching(LoMaPreTrainedModel):
         """
         Args:
             pixel_values (`torch.FloatTensor` of shape `(batch_size, 2, num_channels, height, width)`):
-                A batch of image pairs. Each image must have one or three channels, and the two images in each pair
-                must have the same spatial dimensions.
-            labels (`torch.LongTensor`, *optional*):
-                Must be `None`. LoMa is inference-only and does not accept training labels.
+                A batch of image pairs. Each image has 3 RGB channels (or `num_channels` configured on the auxiliary
+                backbone), and the two images in each pair must have the same spatial dimensions.
             keypoints (`torch.FloatTensor` of shape `(batch_size, 2, num_keypoints, 2)`, *optional*):
                 Normalized `(x, y)` coordinates in the `[0, 1]` range. When omitted, SuperPoint detects keypoints
                 for each image in the pair.
@@ -716,41 +688,26 @@ class LoMaForKeypointMatching(LoMaPreTrainedModel):
                 Mask indicating valid pre-computed keypoints. If omitted with `keypoints`, every supplied keypoint is
                 considered valid.
         """
-        if labels is not None:
-            raise ValueError("LoMa is not trainable, no labels should be provided.")
-
-        if pixel_values.ndim != 5 or pixel_values.size(1) != 2:
-            raise ValueError("pixel_values must have shape (batch_size, 2, num_channels, height, width)")
-
         batch_size, _, num_channels, height, width = pixel_values.shape
         pixel_values_flat = pixel_values.reshape(batch_size * 2, num_channels, height, width)
 
         if keypoints is None:
-            if mask is not None:
-                raise ValueError("mask can only be provided together with keypoints")
-            keypoint_detections = self.keypoint_detector(pixel_values_flat)
-            keypoints, _, _, mask = keypoint_detections[:4]
-            keypoints = keypoints.reshape(batch_size, 2, -1, 2).to(pixel_values)
-            mask = mask.reshape(batch_size, 2, -1)
-        else:
-            if keypoints.ndim != 4 or keypoints.shape[:2] != (batch_size, 2) or keypoints.shape[-1] != 2:
-                raise ValueError("keypoints must have shape (batch_size, 2, num_keypoints, 2)")
-            if not torch.is_floating_point(keypoints):
-                raise ValueError("keypoints must be a floating-point tensor")
-            invalid_keypoints = torch.any((keypoints < 0) | (keypoints > 1))
-            if is_torchdynamo_compiling():
-                # Keep the range check in the compiled graph instead of converting a tensor to a Python boolean.
-                torch._assert_async(
-                    ~invalid_keypoints, "keypoints must contain normalized coordinates in the [0, 1] range"
+            if num_channels == 3:
+                grayscale_pixel_values = (
+                    0.2989 * pixel_values_flat[:, 0:1]
+                    + 0.5870 * pixel_values_flat[:, 1:2]
+                    + 0.1140 * pixel_values_flat[:, 2:3]
                 )
-            elif invalid_keypoints:
-                raise ValueError("keypoints must contain normalized coordinates in the [0, 1] range")
+            else:
+                grayscale_pixel_values = pixel_values_flat
+            keypoint_detections = self.keypoint_detector(grayscale_pixel_values, return_dict=True)
+            keypoints = keypoint_detections.keypoints.reshape(batch_size, 2, -1, 2).to(pixel_values)
+            mask = keypoint_detections.mask.reshape(batch_size, 2, -1).bool()
+        else:
             keypoints = keypoints.to(pixel_values)
             if mask is None:
                 mask = torch.ones(keypoints.shape[:-1], dtype=torch.bool, device=keypoints.device)
             else:
-                if mask.shape != keypoints.shape[:-1]:
-                    raise ValueError("mask must have shape (batch_size, 2, num_keypoints)")
                 mask = mask.to(device=keypoints.device, dtype=torch.bool)
 
         descriptor_keypoints = keypoints.reshape(batch_size * 2, -1, 2) * 2 - 1
@@ -759,22 +716,17 @@ class LoMaForKeypointMatching(LoMaPreTrainedModel):
 
         # Reuse the already-normalized [-1, 1] descriptor keypoints for the matcher's positional encoding.
         # This normalizes each axis independently (x and y both span [-1, 1]) which is required for the
-        # rotary positional encoding.  The previous code divided both axes by max(width, height), which
-        # compressed the shorter axis for non-square images.
-        normalized_keypoints = descriptor_keypoints.reshape(batch_size, 2, -1, 2)
+        # rotary positional encoding.
+        keypoints_flat = descriptor_keypoints
+        matching_outputs = self.matcher(keypoints_flat, descriptors, mask, return_dict=True, **kwargs)
 
-        matching_outputs = self._match_image_pair(normalized_keypoints, descriptors, mask, return_dict=True, **kwargs)
-
-        outputs = LoMaKeypointMatchingOutput(
+        return LoMaKeypointMatchingOutput(
             matches=matching_outputs.matches,
             matching_scores=matching_outputs.matching_scores,
             keypoints=keypoints,
-            prune=matching_outputs.prune,
             mask=mask,
             hidden_states=matching_outputs.hidden_states,
-            attentions=matching_outputs.attentions,
         )
-        return outputs
 
 
 __all__ = ["LoMaPreTrainedModel", "LoMaForKeypointMatching"]

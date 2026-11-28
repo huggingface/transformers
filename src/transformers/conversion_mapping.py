@@ -2512,12 +2512,10 @@ def _build_checkpoint_conversion_mapping():
     mapping["jev"] = [WeightRenaming(r"^weight", "proj.weight")]
 
     # LoMa matching transformer weight renamings.
-    # Note: Full reference LoMa checkpoints (including detector, DINOv2 backbone, VGG encoder,
-    # and the interleaved QKV projections) must be converted via `convert_loma_to_hf.py`.
     loma_mapping = [
-        WeightRenaming(r"^posenc\.Wr\.weight", "positional_encoder.projector.weight"),
-        WeightRenaming(r"^input_proj\.", "input_projection."),
-        WeightRenaming(r"^transformers\.(\d+)\.", r"layers.\1."),
+        WeightRenaming(r"^posenc\.Wr\.weight", "matcher.positional_encoder.projector.weight"),
+        WeightRenaming(r"^input_proj\.", "matcher.input_projection."),
+        WeightRenaming(r"^transformers\.(\d+)\.", r"matcher.layers.\1."),
         WeightRenaming(r"\.self_attn\.ffn\.0\.", ".self_mlp.fc1."),
         WeightRenaming(r"\.self_attn\.ffn\.1\.", ".self_mlp.layer_norm."),
         WeightRenaming(r"\.self_attn\.ffn\.3\.", ".self_mlp.fc2."),
@@ -2529,8 +2527,7 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.cross_attn\.to_out\.", ".cross_attn.o_proj."),
         WeightRenaming(r"\.self_attn\.", ".self_attention."),
         WeightRenaming(r"\.cross_attn\.", ".cross_attention."),
-        WeightRenaming(r"^log_assignment\.8\.final_proj\.", "match_assignment.final_projection."),
-        WeightRenaming(r"^log_assignment\.8\.matchability\.", "match_assignment.matchability."),
+        WeightRenaming(r"^log_assignment\.8\.final_proj\.", "matcher.match_assignment.final_projection."),
     ]
     mapping["loma"] = loma_mapping
     # Gradium's runtime checkpoint (`model.safetensors` next to the runtime's files). Its codec (`mimi.`) and its

@@ -122,13 +122,13 @@ def convert_to_grayscale(
 class LoMaImageProcessor(TorchvisionBackend):
     valid_kwargs = LoMaImageProcessorKwargs
     resample = PILImageResampling.BILINEAR
-    size = {"height": 480, "width": 640}
+    size = {"height": 784, "width": 784}
     default_to_square = False
     do_resize = True
     do_rescale = True
     rescale_factor = 1 / 255
     do_normalize = None
-    do_grayscale = True
+    do_grayscale = False
 
     def __init__(self, **kwargs: Unpack[LoMaImageProcessorKwargs]):
         super().__init__(**kwargs)

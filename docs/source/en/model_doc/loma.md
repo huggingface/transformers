@@ -16,7 +16,7 @@ limitations under the License.
 ⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-03.*
+*This model was contributed to Hugging Face Transformers on 2026-11-28.*
 
 
 # LoMa
@@ -30,9 +30,13 @@ cross-attention before selecting mutual matches with a dual-softmax score matrix
 
 This integration pairs LoMa with the native SuperPoint keypoint detector and LoMa's local descriptor network. The
 matching transformer uses learnable Fourier positional encoding for self-attention and leaves cross-attention
-position-free, matching the reference architecture. The published LoMa-B checkpoint is available as
-[`Falcon7211/loma-b`](https://huggingface.co/Falcon7211/loma-b). The reference repository uses DaD and DeDoDe, so
-end-to-end keypoint and descriptor outputs differ from those original frontends.
+position-free, matching the reference architecture. [`LoMaImageProcessor`] preserves RGB inputs and resizes images to
+`784x784` by default for the DeDoDe-style descriptor network, while [`LoMaForKeypointMatching`] converts inputs to
+BT.601 grayscale internally before running SuperPoint keypoint detection. The published checkpoints are available as
+[`Falcon7211/loma-b`](https://huggingface.co/Falcon7211/loma-b),
+[`Falcon7211/loma-l`](https://huggingface.co/Falcon7211/loma-l), and
+[`Falcon7211/loma-g`](https://huggingface.co/Falcon7211/loma-g). The reference repository uses DaD and DeDoDe, so
+end-to-end keypoint outputs differ from those original frontends.
 
 The original code is available in the [LoMa repository](https://github.com/davnords/LoMa).
 
@@ -66,15 +70,18 @@ print(matches[0])
 
 [[autodoc]] LoMaConfig
 
+## LoMaImageProcessor
+
+[[autodoc]] LoMaImageProcessor
+    - preprocess
+    - post_process_keypoint_matching
+    - visualize_keypoint_matching
+
 ## LoMaPreTrainedModel
 
 [[autodoc]] LoMaPreTrainedModel
-    - forward
 
 ## LoMaForKeypointMatching
 
 [[autodoc]] LoMaForKeypointMatching
-
-## LoMaImageProcessor
-
-[[autodoc]] LoMaImageProcessor
+    - forward

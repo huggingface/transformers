@@ -20,10 +20,9 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ...backbone_utils import consolidate_backbone_kwargs_to_config
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...utils import auto_docstring
-from ..auto import CONFIG_MAPPING, AutoConfig
+from ..auto import AutoConfig
 
 
 @auto_docstring
@@ -40,17 +39,19 @@ class LoMaVgg19EncoderConfig(PreTrainedConfig):
         Kernel size used by the convolution blocks.
     """
 
+    model_type = "loma_vgg19_encoder"
+
     in_channels: int = 3
     hidden_sizes: list[int] | tuple[int, ...] = (64, 128, 256, 512)
     num_hidden_layers: list[int] | tuple[int, ...] = (2, 2, 4, 4)
     conv_kernel_size: int = 3
 
-    def __post_init__(self, **kwargs):
+    def validate_architecture(self):
+        """Part of `@strict`-powered validation. Validates the architecture of the config."""
         if len(self.hidden_sizes) != len(self.num_hidden_layers):
             raise ValueError("hidden_sizes and num_hidden_layers must have the same length")
         if any(num_hidden_layers < 1 for num_hidden_layers in self.num_hidden_layers):
             raise ValueError("num_hidden_layers must contain only positive values")
-        super().__post_init__(**kwargs)
 
 
 @auto_docstring
@@ -65,14 +66,16 @@ class LoMaDescriptorDecoderConfig(PreTrainedConfig):
         Number of context channels produced by each decoder stage.
     """
 
+    model_type = "loma_descriptor_decoder"
+
     scales: list[str] | tuple[str, ...] = ("14", "8", "4", "2", "1")
     hidden_sizes: list[int] | tuple[int, ...] = (768, 512, 256, 64, 32)
     context_channels: list[int] | tuple[int, ...] = (512, 256, 128, 32, 1)
 
-    def __post_init__(self, **kwargs):
+    def validate_architecture(self):
+        """Part of `@strict`-powered validation. Validates the architecture of the config."""
         if len(self.scales) != len(self.hidden_sizes) or len(self.scales) != len(self.context_channels):
             raise ValueError("scales, hidden_sizes, and context_channels must have the same length")
-        super().__post_init__(**kwargs)
 
 
 @auto_docstring(checkpoint="Falcon7211/loma-b")
@@ -85,9 +88,6 @@ class LoMaConfig(PreTrainedConfig):
         Dimension of the local descriptors supplied by the descriptor network.
     descriptor_dim (`int`, *optional*, defaults to 256):
         Dimension of the descriptors used by the matching transformer.
-    head_dim (`int`, *optional*, defaults to 64):
-        Dimension of each attention head. The number of attention heads is derived from `descriptor_dim` when it is
-        not specified.
     num_hidden_layers (`int`, *optional*, defaults to 9):
         Number of self- and cross-attention layers in the matching transformer.
     filter_threshold (`float`, *optional*, defaults to 0.1):
@@ -114,81 +114,57 @@ class LoMaConfig(PreTrainedConfig):
     model_type = "loma"
     sub_configs_defaults = {
         "keypoint_detector_config": SubConfigSpec(config_class=AutoConfig, model_type="superpoint"),
-    }
-
-    keypoint_detector_config: dict | PreTrainedConfig | None = None
-    descriptor_dim: int = 256
-    num_hidden_layers: int = 9
-    num_attention_heads: int | None = None
-    num_key_value_heads: int | None = None
-    filter_threshold: float = 0.1
-    initializer_range: float = 0.02
-    hidden_act: str = "gelu"
-    attention_dropout: float | int = 0.0
-    attention_bias: bool = True
-    sub_configs = {
-        "keypoint_detector_config": AutoConfig,
-        "encoder_config": LoMaVgg19EncoderConfig,
-        "decoder_config": LoMaDescriptorDecoderConfig,
-        "backbone_config": AutoConfig,
-    }
-
-    input_descriptor_dim: int = 256
-    head_dim: int | None = None
-    descriptor_hidden_blocks: int = 5
-    encoder_config: dict | LoMaVgg19EncoderConfig | None = None
-    decoder_config: dict | LoMaDescriptorDecoderConfig | None = None
-    backbone_config: dict | PreTrainedConfig | None = None
-
-    def __post_init__(self, **kwargs):
-        if self.num_attention_heads is None:
-            if self.head_dim is None:
-                self.head_dim = 64
-            if self.descriptor_dim % self.head_dim != 0:
-                raise ValueError("descriptor_dim must be divisible by head_dim")
-            self.num_attention_heads = self.descriptor_dim // self.head_dim
-        elif self.head_dim is None:
-            self.head_dim = self.descriptor_dim // self.num_attention_heads
-        elif self.descriptor_dim // self.num_attention_heads != self.head_dim:
-            raise ValueError("descriptor_dim / num_attention_heads must equal head_dim")
-
-        if isinstance(self.keypoint_detector_config, dict):
-            self.keypoint_detector_config["model_type"] = self.keypoint_detector_config.get("model_type", "superpoint")
-            self.keypoint_detector_config = CONFIG_MAPPING[self.keypoint_detector_config["model_type"]](
-                **self.keypoint_detector_config
-            )
-        elif self.keypoint_detector_config is None:
-            self.keypoint_detector_config = CONFIG_MAPPING["superpoint"]()
-
-        if isinstance(self.encoder_config, dict):
-            self.encoder_config = LoMaVgg19EncoderConfig(**self.encoder_config)
-        elif self.encoder_config is None:
-            self.encoder_config = LoMaVgg19EncoderConfig()
-
-        if isinstance(self.decoder_config, dict):
-            self.decoder_config = LoMaDescriptorDecoderConfig(**self.decoder_config)
-        elif self.decoder_config is None:
-            self.decoder_config = LoMaDescriptorDecoderConfig()
-
-        self.backbone_config, kwargs = consolidate_backbone_kwargs_to_config(
-            backbone_config=self.backbone_config,
-            default_config_type="dinov2",
-            default_config_kwargs={
+        "encoder_config": SubConfigSpec(
+            config_class=LoMaVgg19EncoderConfig,
+            model_type="loma_vgg19_encoder",
+        ),
+        "decoder_config": SubConfigSpec(
+            config_class=LoMaDescriptorDecoderConfig,
+            model_type="loma_descriptor_decoder",
+        ),
+        "backbone_config": SubConfigSpec(
+            config_class=AutoConfig,
+            model_type="dinov2",
+            init_kwargs={
                 "hidden_size": 1024,
                 "num_hidden_layers": 24,
                 "num_attention_heads": 16,
                 "patch_size": 14,
                 "image_size": 518,
                 "out_features": ["stage24"],
-                "reshape_hidden_states": False,
+                "reshape_hidden_states": True,
             },
-            **kwargs,
-        )
+        ),
+    }
 
-        self.num_key_value_heads = self.num_attention_heads
+    keypoint_detector_config: dict | PreTrainedConfig | None = None
+    descriptor_dim: int = 256
+    num_hidden_layers: int = 9
+    num_attention_heads: int = 4
+    num_key_value_heads: int | None = None
+    filter_threshold: float = 0.1
+    initializer_range: float = 0.02
+    hidden_act: str = "gelu"
+    attention_dropout: float | int = 0.0
+    attention_bias: bool = True
+
+    input_descriptor_dim: int = 256
+    descriptor_hidden_blocks: int = 5
+    encoder_config: dict | LoMaVgg19EncoderConfig | None = None
+    decoder_config: dict | LoMaDescriptorDecoderConfig | None = None
+    backbone_config: dict | PreTrainedConfig | None = None
+
+    def __post_init__(self, **kwargs):
+        super().__post_init__(**kwargs)
+        if self.num_key_value_heads is None:
+            self.num_key_value_heads = self.num_attention_heads
+
+        # Keypoint Detector is forced into eager attention mode because SuperPoint does not have Attention
+        # See https://github.com/huggingface/transformers/pull/31718#discussion_r2109733153
+        self.keypoint_detector_config.attn_implementation = "eager"
+
         self.intermediate_size = self.descriptor_dim * 2
         self.hidden_size = self.descriptor_dim
-        super().__post_init__(**kwargs)
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""
