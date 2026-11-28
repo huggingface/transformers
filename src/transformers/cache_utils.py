@@ -1659,6 +1659,10 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
         if len(args) == 0 and len(kwargs) in (1, 2, 3):
             LinearAttentionLayer.lazy_initialization(self, **kwargs)
 
+    @property
+    def is_croppable(self) -> bool:
+        return StaticSlidingWindowLayer.is_croppable.fget(self)
+
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         StaticSlidingWindowLayer.reset(self)
