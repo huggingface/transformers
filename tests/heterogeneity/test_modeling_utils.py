@@ -43,6 +43,7 @@ if is_torch_available():
     from transformers import (
         BambaConfig,
         BambaForCausalLM,
+        ContinuousBatchingConfig,
         DynamicCache,
         FalconH1Config,
         FalconH1ForCausalLM,
@@ -801,7 +802,13 @@ class TestHeterogeneousCache(unittest.TestCase):
                 for prompt in prompts
             ]
 
-        results = model.generate_batch(inputs=prompts, generation_config=generation_config, progress_bar=False)
+        # Flash attention doesn't support float32, so continuous batching must not switch the model to it
+        results = model.generate_batch(
+            inputs=prompts,
+            generation_config=generation_config,
+            continuous_batching_config=ContinuousBatchingConfig(auto_switch_to_flash=False),
+            progress_bar=False,
+        )
 
         self.assertEqual([results[f"req_{i}"].generated_tokens for i in range(len(prompts))], expected)
 
