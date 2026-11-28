@@ -18,13 +18,13 @@ from huggingface_hub.errors import StrictDataclassClassValidationError
 
 from transformers.models.loma.configuration_loma import LoMaConfig
 from transformers.testing_utils import get_device_properties, require_torch, require_vision, slow, torch_device
-from transformers.utils import is_torch_available, is_vision_available
+from transformers.utils import is_datasets_available, is_torch_available
 
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin, floats_tensor
 
 
-if is_vision_available():
+if is_datasets_available():
     from datasets import load_dataset
 
 if is_torch_available():
@@ -136,7 +136,7 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
     all_generative_model_classes = () if is_torch_available() else ()
 
     test_resize_embeddings = False
-    has_attentions = False
+    has_attentions = True
     test_torch_exportable = False  # keypoint matching has data-dependent top-k / non-max suppression
 
     def setUp(self):
@@ -357,6 +357,46 @@ class LoMaModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertEqual(outputs.matches.shape[0], 1)
         self.assertEqual(outputs.matches.shape[1], 2)
 
+    def test_asymmetric_and_zero_keypoints(self):
+        """Verify 0 keypoints and one-sided masked keypoints never produce NaNs or phantom matches."""
+        config, pixel_values = self.model_tester.prepare_config_and_inputs()
+        model = LoMaForKeypointMatching(config).to(torch_device).eval()
+
+        with torch.inference_mode():
+            empty_kpts = torch.empty((self.model_tester.batch_size, 2, 0, 2), device=torch_device)
+            empty_out = model(pixel_values, keypoints=empty_kpts)
+            self.assertEqual(empty_out.matches.shape, (self.model_tester.batch_size, 2, 0))
+            self.assertEqual(empty_out.matching_scores.shape, (self.model_tester.batch_size, 2, 0))
+
+            asym_kpts = torch.rand((self.model_tester.batch_size, 2, 4, 2), device=torch_device)
+            asym_mask = torch.ones((self.model_tester.batch_size, 2, 4), dtype=torch.bool, device=torch_device)
+            asym_mask[:, 1] = False
+            asym_out = model(pixel_values, keypoints=asym_kpts, mask=asym_mask)
+            self.assertTrue(torch.isfinite(asym_out.matching_scores).all())
+            self.assertTrue((asym_out.matches == -1).all())
+            self.assertTrue((asym_out.matching_scores == 0.0).all())
+
+    def test_bt601_grayscale_for_detector_rgb_for_descriptor(self):
+        """Verify keypoint_detector uses BT.601 luminance while descriptor_network receives RGB."""
+        config = self.model_tester.get_config()
+        model = LoMaForKeypointMatching(config).to(torch_device).eval()
+
+        # Construct two RGB pairs with identical BT.601 luminance (0.5) but different chroma.
+        rgb_a = torch.tensor([0.5, 0.5, 0.5], device=torch_device).view(1, 1, 3, 1, 1).expand(1, 2, 3, 42, 56)
+        # Solve 0.2989*r + 0.5870*g + 0.1140*b == 0.5 with r != g != b
+        b_val = (0.5 - 0.2989 * 0.8 - 0.5870 * 0.2) / 0.1140
+        rgb_b = torch.tensor([0.8, 0.2, b_val], device=torch_device).view(1, 1, 3, 1, 1).expand(1, 2, 3, 42, 56)
+
+        kpts = torch.rand((1, 2, 4, 2), device=torch_device)
+        with torch.inference_mode():
+            desc_a = model.descriptor_network.describe_keypoints(
+                rgb_a.reshape(2, 3, 42, 56), kpts.reshape(2, 4, 2) * 2 - 1
+            )
+            desc_b = model.descriptor_network.describe_keypoints(
+                rgb_b.reshape(2, 3, 42, 56), kpts.reshape(2, 4, 2) * 2 - 1
+            )
+        self.assertFalse(torch.allclose(desc_a, desc_b))
+
     @unittest.skip(reason="LoMa uses scaled dot-product attention without exposing attention weights")
     def test_attention_outputs(self):
         pass
@@ -422,17 +462,67 @@ class LoMaModelIntegrationTest(unittest.TestCase):
         torch.testing.assert_close(matches_0, expected_matches_0)
 
     @slow
+    def test_descriptor_network_matches_reference_output(self):
+        """Check the descriptor network against official davnords/LoMa DeDoDe-G outputs at 518x518 RGB."""
+        image_processor = AutoImageProcessor.from_pretrained(self.checkpoint_id)
+        model = LoMaForKeypointMatching.from_pretrained(self.checkpoint_id).to(torch_device)
+        model.eval()
+
+        images = prepare_imgs()
+        inputs = image_processor(images=images, size={"height": 518, "width": 518}, return_tensors="pt").to(
+            torch_device
+        )
+        pixel_values_flat = inputs["pixel_values"][0]
+        keypoints = torch.tensor(
+            [[[-0.5, -0.5], [0.0, 0.0], [0.5, 0.5]], [[-0.25, 0.25], [0.25, -0.25], [0.0, 0.0]]],
+            device=torch_device,
+        )
+
+        with torch.inference_mode():
+            descriptors = model.descriptor_network.describe_keypoints(pixel_values_flat, keypoints)
+
+        # Reference values generated from official davnords/LoMa checkpoint loma_B.pt DeDoDe-G descriptor.
+        expected_descriptors = torch.tensor(
+            [
+                [
+                    [-1.881607, -0.255079, 0.764471, -0.813971, 1.984797, 1.917682],
+                    [0.915879, 0.464990, -1.583072, -0.610341, 3.356795, -2.430399],
+                    [0.675678, 0.840273, -1.638545, -2.456405, 3.382892, 5.903478],
+                ],
+                [
+                    [0.628288, -0.811118, 2.669465, -1.313949, 2.443017, 4.709099],
+                    [-0.615950, 1.031660, -1.167839, 0.771132, 1.570319, -1.880283],
+                    [-0.577499, 0.187420, -1.716312, 0.117726, -0.720581, -0.447916],
+                ],
+            ],
+            device=torch_device,
+        )
+        torch.testing.assert_close(descriptors[:, :, :6], expected_descriptors, rtol=1e-4, atol=1e-4)
+
+    @slow
     def test_inference_documentation_image_pair(self):
-        """Test end-to-end inference on a documentation image pair."""
+        """Test end-to-end inference on the image-matching dataset pair at 784x784 RGB."""
         image_processor = AutoImageProcessor.from_pretrained(self.checkpoint_id)
         model = LoMaForKeypointMatching.from_pretrained(self.checkpoint_id).to(torch_device)
         model.eval()
 
         images = prepare_imgs()
         inputs = image_processor(images=images, return_tensors="pt").to(torch_device)
+        self.assertEqual(tuple(inputs["pixel_values"].shape[-2:]), (784, 784))
 
         with torch.inference_mode():
             outputs = model(**inputs)
 
         valid_matches = outputs.matches[0, 0] >= 0
-        self.assertGreaterEqual(valid_matches.sum().item(), 100)
+        self.assertGreaterEqual(valid_matches.sum().item(), 400)
+        self.assertTrue(torch.all(outputs.matching_scores[0, 0][valid_matches] > model.config.filter_threshold))
+        if torch_device == "cpu":
+            valid_indices = torch.where(valid_matches)[0]
+            expected_first_matches = torch.tensor([40, 57, 88, 115, 78], device=torch_device)
+            expected_first_scores = torch.tensor(
+                [0.305924, 0.482981, 0.411972, 0.188829, 0.721372], device=torch_device
+            )
+            torch.testing.assert_close(outputs.matches[0, 0][valid_indices[:5]], expected_first_matches)
+            torch.testing.assert_close(
+                outputs.matching_scores[0, 0][valid_indices[:5]], expected_first_scores, atol=1e-3, rtol=1e-3
+            )

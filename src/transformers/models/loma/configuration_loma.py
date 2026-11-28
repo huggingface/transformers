@@ -39,8 +39,6 @@ class LoMaVgg19EncoderConfig(PreTrainedConfig):
         Kernel size used by the convolution blocks.
     """
 
-    model_type = "loma_vgg19_encoder"
-
     in_channels: int = 3
     hidden_sizes: list[int] | tuple[int, ...] = (64, 128, 256, 512)
     num_hidden_layers: list[int] | tuple[int, ...] = (2, 2, 4, 4)
@@ -65,8 +63,6 @@ class LoMaDescriptorDecoderConfig(PreTrainedConfig):
     context_channels (`list[int]`, *optional*, defaults to `[512, 256, 128, 32, 1]`):
         Number of context channels produced by each decoder stage.
     """
-
-    model_type = "loma_descriptor_decoder"
 
     scales: list[str] | tuple[str, ...] = ("14", "8", "4", "2", "1")
     hidden_sizes: list[int] | tuple[int, ...] = (768, 512, 256, 64, 32)
@@ -114,14 +110,8 @@ class LoMaConfig(PreTrainedConfig):
     model_type = "loma"
     sub_configs_defaults = {
         "keypoint_detector_config": SubConfigSpec(config_class=AutoConfig, model_type="superpoint"),
-        "encoder_config": SubConfigSpec(
-            config_class=LoMaVgg19EncoderConfig,
-            model_type="loma_vgg19_encoder",
-        ),
-        "decoder_config": SubConfigSpec(
-            config_class=LoMaDescriptorDecoderConfig,
-            model_type="loma_descriptor_decoder",
-        ),
+        "encoder_config": SubConfigSpec(config_class=LoMaVgg19EncoderConfig),
+        "decoder_config": SubConfigSpec(config_class=LoMaDescriptorDecoderConfig),
         "backbone_config": SubConfigSpec(
             config_class=AutoConfig,
             model_type="dinov2",

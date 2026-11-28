@@ -25,6 +25,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ...activations import ACT2FN
+from ...configuration_utils import PreTrainedConfig
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -34,7 +35,7 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoBackbone
 from ..auto.modeling_auto import AutoModelForKeypointDetection
-from .configuration_loma import LoMaConfig, LoMaVgg19EncoderConfig
+from .configuration_loma import LoMaConfig, LoMaDescriptorDecoderConfig, LoMaVgg19EncoderConfig
 
 
 class LoMaConvBlock(nn.Module):
@@ -150,6 +151,12 @@ class LoMaVgg19Encoder(nn.Module):
 class LoMaDescriptorDecoder(nn.Module):
     def __init__(self, config: "LoMaConfig") -> None:
         super().__init__()
+        if not isinstance(config.backbone_config, PreTrainedConfig):
+            raise TypeError("`config.backbone_config` must be a `PreTrainedConfig` instance.")
+        if not isinstance(config.encoder_config, LoMaVgg19EncoderConfig):
+            raise TypeError("`config.encoder_config` must be a `LoMaVgg19EncoderConfig` instance.")
+        if not isinstance(config.decoder_config, LoMaDescriptorDecoderConfig):
+            raise TypeError("`config.decoder_config` must be a `LoMaDescriptorDecoderConfig` instance.")
         descriptor_dim = config.input_descriptor_dim
         hidden_blocks = config.descriptor_hidden_blocks
         backbone_hidden_size = config.backbone_config.hidden_size
@@ -571,7 +578,7 @@ class LoMaPreTrainedModel(PreTrainedModel):
     mutual keypoint matches via dual-softmax assignment.
     """
 )
-class LoMaMatcher(LoMaPreTrainedModel):
+class LoMaMatcherDecoder(LoMaPreTrainedModel):
     _can_record_outputs = {
         "hidden_states": LoMaTransformerLayer,
     }
@@ -672,7 +679,7 @@ class LoMaForKeypointMatching(LoMaPreTrainedModel):
         super().__init__(config)
         self.keypoint_detector = AutoModelForKeypointDetection.from_config(config.keypoint_detector_config)
         self.descriptor_network = LoMaDescriptorNetwork(config)
-        self.matcher = LoMaMatcher(config)
+        self.matcher = LoMaMatcherDecoder(config)
         self.post_init()
 
     @can_return_tuple
@@ -709,16 +716,20 @@ class LoMaForKeypointMatching(LoMaPreTrainedModel):
             else:
                 grayscale_pixel_values = pixel_values_flat
             keypoint_detections = self.keypoint_detector(grayscale_pixel_values, return_dict=True)
-            keypoints = keypoint_detections.keypoints.reshape(batch_size, 2, -1, 2).to(pixel_values)
-            mask = keypoint_detections.mask.reshape(batch_size, 2, -1).bool()
+            detected_keypoints = keypoint_detections.keypoints
+            detected_mask = keypoint_detections.mask
+            if detected_keypoints is None or detected_mask is None:
+                raise ValueError("`keypoint_detector` did not return `keypoints` and `mask`.")
+            keypoints_tensor = detected_keypoints.reshape(batch_size, 2, -1, 2).to(pixel_values)
+            mask_tensor = detected_mask.reshape(batch_size, 2, -1).bool()
         else:
-            keypoints = keypoints.to(pixel_values)
+            keypoints_tensor = keypoints.to(pixel_values)
             if mask is None:
-                mask = torch.ones(keypoints.shape[:-1], dtype=torch.bool, device=keypoints.device)
+                mask_tensor = torch.ones(keypoints_tensor.shape[:-1], dtype=torch.bool, device=keypoints_tensor.device)
             else:
-                mask = mask.to(device=keypoints.device, dtype=torch.bool)
+                mask_tensor = mask.to(device=keypoints_tensor.device, dtype=torch.bool)
 
-        descriptor_keypoints = keypoints.reshape(batch_size * 2, -1, 2) * 2 - 1
+        descriptor_keypoints = keypoints_tensor.reshape(batch_size * 2, -1, 2) * 2 - 1
         descriptors = self.descriptor_network.describe_keypoints(pixel_values_flat, descriptor_keypoints)
         descriptors = descriptors.reshape(batch_size, 2, -1, self.config.input_descriptor_dim).to(pixel_values)
 
@@ -726,13 +737,13 @@ class LoMaForKeypointMatching(LoMaPreTrainedModel):
         # This normalizes each axis independently (x and y both span [-1, 1]) which is required for the
         # rotary positional encoding.
         keypoints_flat = descriptor_keypoints
-        matching_outputs = self.matcher(keypoints_flat, descriptors, mask, return_dict=True, **kwargs)
+        matching_outputs = self.matcher(keypoints_flat, descriptors, mask_tensor, return_dict=True, **kwargs)
 
         return LoMaKeypointMatchingOutput(
             matches=matching_outputs.matches,
             matching_scores=matching_outputs.matching_scores,
-            keypoints=keypoints,
-            mask=mask,
+            keypoints=keypoints_tensor,
+            mask=mask_tensor,
             hidden_states=matching_outputs.hidden_states,
         )
 
