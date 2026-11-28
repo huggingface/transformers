@@ -38,6 +38,7 @@ The example below demonstrates how to generate text based on an image with [`Pip
 <hfoption id="Pipeline">
 
 ```python
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -95,7 +96,7 @@ from PIL import Image
 from transformers import AutoProcessor, PaliGemmaForConditionalGeneration, TorchAoConfig
 
 
-quantization_config = TorchAoConfig("int4_weight_only", group_size=128)
+quantization_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 model = PaliGemmaForConditionalGeneration.from_pretrained(
     "google/paligemma2-28b-mix-224",
     device_map="auto",

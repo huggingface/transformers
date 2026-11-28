@@ -33,6 +33,7 @@ The examples below demonstrate how to perform document understanding tasks using
 
 ```python
 # pip install datasets
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -89,7 +90,7 @@ from datasets import load_dataset
 from transformers import AutoModelForImageTextToText, AutoProcessor, TorchAoConfig
 
 
-quantization_config = TorchAoConfig("int4_weight_only", group_size=128)
+quantization_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 processor = AutoProcessor.from_pretrained("naver-clova-ix/donut-base-finetuned-docvqa")
 model = AutoModelForImageTextToText.from_pretrained("naver-clova-ix/donut-base-finetuned-docvqa", quantization_config=quantization_config, device_map="auto")
 

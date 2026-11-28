@@ -33,6 +33,7 @@ The examples below demonstrate how to calculate similarity scores between an ima
 import requests
 from PIL import Image
 
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AltCLIPModel, AltCLIPProcessor
 
 
@@ -70,7 +71,7 @@ from transformers import AltCLIPModel, AltCLIPProcessor, TorchAoConfig
 
 model = AltCLIPModel.from_pretrained(
     "BAAI/AltCLIP",
-    quantization_config=TorchAoConfig("int4_weight_only", group_size=128),
+    quantization_config=TorchAoConfig(Int4WeightOnlyConfig(group_size=128)),
     device_map="auto",
 )
 

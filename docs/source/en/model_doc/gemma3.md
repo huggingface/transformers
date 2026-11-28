@@ -41,6 +41,7 @@ The example below demonstrates how to generate text based on an image with [`Pip
 <hfoption id="Pipeline">
 
 ```python
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -110,7 +111,7 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 from transformers import AutoProcessor, Gemma3ForConditionalGeneration, TorchAoConfig
 
 
-quantization_config = TorchAoConfig("int4_weight_only", group_size=128)
+quantization_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 model = Gemma3ForConditionalGeneration.from_pretrained(
     "google/gemma-3-27b-it",
     device_map="auto",

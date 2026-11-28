@@ -36,6 +36,7 @@ The example below demonstrates how to predict the `<mask>` token with [`Pipeline
 <hfoption id="Pipeline">
 
 ```python
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -90,7 +91,7 @@ import torch
 from transformers import AutoModelForMaskedLM, AutoTokenizer, TorchAoConfig
 
 
-quantization_config = TorchAoConfig("int4_weight_only", group_size=128)
+quantization_config = TorchAoConfig(Int4WeightOnlyConfig(group_size=128))
 tokenizer = AutoTokenizer.from_pretrained(
     "facebook/xlm-roberta-xl",
 )
