@@ -175,7 +175,7 @@ print(processor.decode(outputs[0][input_len:], skip_special_tokens=False))
 
 ## Notes
 
-- Attention runs in eager mode only because every layer adds a relative position bias and a sink.
+- Attention runs in eager mode or with FlexAttention (`attn_implementation="flex_attention"`). SDPA and FlashAttention are not supported because every layer adds a relative position bias and a per-token sink. Eager attention materializes the attention scores and the bias, which grow with the square of the sequence length; FlexAttention computes both inside the kernel and is the option for long sequences. `output_attentions=True` needs eager attention.
 - The short convolutions use fast GPU kernels when available: Hub kernels when loading with `use_kernels=True`,
   otherwise the [causal-conv1d](https://github.com/Dao-AILab/causal-conv1d) package if installed
   (`pip install causal-conv1d`). Without them, they fall back to a slower PyTorch implementation.

@@ -29,6 +29,7 @@ from transformers.testing_utils import (
     Expectations,
     require_causal_conv1d,
     require_deterministic_for_xpu,
+    require_flex_attention,
     require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
@@ -43,6 +44,7 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
     _test_eager_matches_batched_and_grouped_inference,
     floats_tensor,
+    ids_tensor,
 )
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
@@ -57,6 +59,41 @@ if is_torch_available():
         Inkling2Model,
         Inkling2TextModel,
     )
+
+
+def check_flex_attention_matches_eager(test, model_class):
+    """Flex attention reads the relative position bias and the attention sinks inside the kernel: the logits and the
+    gradients must match the eager attention, which materializes both."""
+    config = test.model_tester.get_config()
+    # Short windows so that the sliding window and the extent of the relative position bias both cut into the sequence
+    config.sliding_window_size = 8
+    config.rel_extent = 12
+    model = model_class(config).to(torch_device).eval()
+    with torch.no_grad():
+        # Random bias and sinks, the default initialization leaves them close to zero
+        for name, param in model.named_parameters():
+            if "relative_position_bias" in name or "sink_proj" in name:
+                param.normal_(std=0.5)
+
+    input_ids = ids_tensor([2, 24], config.vocab_size).to(torch_device)
+    attention_mask = torch.ones_like(input_ids)
+    attention_mask[1, -5:] = 0
+    keep = attention_mask.bool()
+
+    logits, grads = {}, {}
+    for attn_implementation in ("eager", "flex_attention"):
+        model.set_attn_implementation(attn_implementation)
+        model.zero_grad()
+        output = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        output.logits[keep].square().sum().backward()
+        logits[attn_implementation] = output.logits[keep].detach()
+        grads[attn_implementation] = {
+            name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None
+        }
+
+    torch.testing.assert_close(logits["flex_attention"], logits["eager"], atol=1e-4, rtol=1e-4)
+    for name, grad in grads["eager"].items():
+        torch.testing.assert_close(grads["flex_attention"][name], grad, atol=1e-3, rtol=1e-3, msg=name)
 
 
 class Inkling2TextModelTester(CausalLMModelTester):
@@ -101,6 +138,11 @@ class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
         if dtype in ("fp16", "bf16"):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
+
+    @require_flex_attention
+    @require_torch_accelerator
+    def test_flex_attention_matches_eager(self):
+        check_flex_attention_matches_eager(self, Inkling2ForCausalLM)
 
     @require_causal_conv1d
     @require_torch_accelerator

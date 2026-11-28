@@ -194,6 +194,37 @@ class Inkling2LogScaledL2Clip(nn.Module):
         return self.log_scale(hidden_states, position_ids)
 
 
+class Inkling2RelativeBias:
+    """
+    The relative position bias of the attention scores of one layer, as a function of the score position
+    `(batch_idx, head_idx, q_idx, kv_idx)`. Flex attention calls it inside the kernel, so the
+    `[batch, num_heads, q_len, kv_len]` bias is never materialized. The other attention functions turn it into that
+    tensor with `to_dense`.
+
+    Args:
+        rel_logits (`torch.Tensor` of shape `(batch_size, num_heads, query_length, rel_extent)`):
+            Each query's bias for each backward distance.
+        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`):
+            Distance from each query position to each key position, see `get_relative_distance`.
+    """
+
+    def __init__(self, rel_logits: torch.Tensor, relative_distance: torch.Tensor):
+        self.rel_logits = rel_logits
+        self.relative_distance = relative_distance
+
+    def __call__(self, batch_idx, head_idx, q_idx, kv_idx):
+        rel_extent = self.rel_logits.shape[-1]
+        distance = self.relative_distance[q_idx, kv_idx]
+        bias = self.rel_logits[batch_idx, head_idx, q_idx, distance.clamp(0, rel_extent - 1)]
+        return torch.where((distance >= 0) & (distance < rel_extent), bias, torch.zeros_like(bias))
+
+    def to_dense(self) -> torch.Tensor:
+        rel_extent = self.rel_logits.shape[-1]
+        gather_index = self.relative_distance.clamp(0, rel_extent - 1).expand(*self.rel_logits.shape[:2], -1, -1)
+        position_bias = self.rel_logits.gather(-1, gather_index)
+        return position_bias.masked_fill((self.relative_distance < 0) | (self.relative_distance >= rel_extent), 0.0)
+
+
 class Inkling2RelativePositionBias(nn.Module):
     """
     Hidden-states conditioned relative position bias. `linear` and `norm` give each token per-head `relative_states`
@@ -217,15 +248,13 @@ class Inkling2RelativePositionBias(nn.Module):
 
     def forward(
         self, hidden_states: torch.Tensor, relative_distance: torch.Tensor, position_ids: torch.Tensor
-    ) -> torch.Tensor:
+    ) -> Inkling2RelativeBias:
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
 
-        # relative_states: [batch, q_len, num_heads, d_rel] -> bias: [batch, num_heads, q_len, kv_len]
+        # relative_states: [batch, q_len, num_heads, d_rel] -> rel_logits: [batch, num_heads, q_len, rel_extent]
         rel_logits = (relative_states @ self.proj).transpose(1, 2)
-        gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
-        position_bias = rel_logits.gather(-1, gather_index)
-        return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
+        return Inkling2RelativeBias(rel_logits, relative_distance)
 
 
 def apply_mask_to_padding_states(hidden_states, attention_mask):
@@ -563,22 +592,24 @@ def eager_attention_forward(
     attention_mask: torch.Tensor | None,
     scaling: float,
     dropout: float = 0.0,
-    position_bias: torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
+    position_bias: torch.Tensor | Inkling2RelativeBias | None = None,
+    s_aux: torch.Tensor | None = None,
     **kwargs,
 ):
     key_states = repeat_kv(key, module.num_key_value_groups)
     value_states = repeat_kv(value, module.num_key_value_groups)
 
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    if isinstance(position_bias, Inkling2RelativeBias):
+        position_bias = position_bias.to_dense()
     if position_bias is not None:
         attn_weights = attn_weights + position_bias
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
-    if sinks is not None:
+    if s_aux is not None:
         # The sink is one extra logit per query with a zero value: it only absorbs probability mass
-        combined_logits = torch.cat([attn_weights, sinks], dim=-1).float()
+        combined_logits = torch.cat([attn_weights, s_aux], dim=-1).float()
         attn_weights = F.softmax(combined_logits, dim=-1)[..., :-1].to(query.dtype)
     else:
         attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
@@ -673,7 +704,7 @@ class Inkling2SlidingAttention(nn.Module):
             scaling=self.scaling,
             sliding_window=self.sliding_window,
             position_bias=position_bias,
-            sinks=sinks,
+            s_aux=sinks,
             **kwargs,
         )
 
@@ -764,7 +795,7 @@ class Inkling2FullAttention(nn.Module):
             scaling=self.scaling,
             sliding_window=self.sliding_window,
             position_bias=position_bias,
-            sinks=sinks,
+            s_aux=sinks,
             **kwargs,
         )
 
@@ -891,11 +922,9 @@ class Inkling2BlockAttentionResidual(nn.Module):
         # (batch, seq_len, num_queries, hidden_size), the same queries at every position
         query_states = self.query.float().view(-1, hidden_size).expand(*stacked_states.shape[:-2], -1, -1)
 
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
-
-        attn_output, _ = attention_interface(
+        # Always eager: the hidden size is the head dimension and there is one key per block state, so no tensor grows
+        # with the square of the sequence length and flex attention, which does not support such head sizes, is not needed
+        attn_output, _ = eager_attention_forward(
             self, query_states, stacked_states, stacked_states, None, scaling=hidden_size**-0.5
         )
         return attn_output.transpose(1, 2).unbind(-2)
@@ -1315,10 +1344,10 @@ class Inkling2PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["Inkling2SlidingDecoderLayer", "Inkling2FullDecoderLayer", "Inkling2VisionEncoderLayer"]
-    # Disabled because of the per-token attention sinks
+    # Flash attention and SDPA cannot apply the per-token attention sinks, flex attention does it from the logsumexp
     _supports_flash_attn = False
     _supports_sdpa = False
-    _supports_flex_attn = False
+    _supports_flex_attn = True
     _can_compile_fullgraph = False
     _supports_attention_backend = False
     _keep_in_fp32_modules_strict = [
@@ -1579,6 +1608,7 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
     input_modalities = ("image",)
     _supports_flash_attn = True
     _supports_sdpa = True
+    _supports_flex_attn = False
     _can_record_outputs = {
         "hidden_states": Inkling2VisionEncoderLayer,
         "attentions": Inkling2VisionAttention,
