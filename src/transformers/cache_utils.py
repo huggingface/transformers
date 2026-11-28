@@ -1095,6 +1095,12 @@ class LinearAttentionCacheLayerMixin(ABC):
         self.device = None
         self.dtype = None
         self.record_past = False
+        self.recurrent_states_history: dict[int, list[torch.Tensor | None]] = {i: [] for i in range(number_of_states)}
+        self._conv_updated_in_step: dict[int, bool] = dict.fromkeys(range(number_of_states), False)
+
+    def _clear_recurrent_history(self) -> None:
+        self.recurrent_states_history = {i: [] for i in range(self.number_of_states)}
+        self._conv_updated_in_step = dict.fromkeys(range(self.number_of_states), False)
 
     def __repr__(self):
         return f"{self.__class__.__name__}"
@@ -1137,6 +1143,7 @@ class LinearAttentionCacheLayerMixin(ABC):
             if self.is_recurrent_states_initialized[i]:
                 self.recurrent_states[i].zero_()
             self.has_previous_state[i] = False
+        self._clear_recurrent_history()
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
@@ -1146,6 +1153,11 @@ class LinearAttentionCacheLayerMixin(ABC):
             # recurrent_states can stay empty sometimes, see e.g. lfm2 which only uses the conv_states
             if self.is_recurrent_states_initialized[i]:
                 self.recurrent_states[i] = self.recurrent_states[i].index_select(0, beam_idx.to(self.device))
+                if self.record_past and self.recurrent_states_history[i]:
+                    self.recurrent_states_history[i] = [
+                        state.index_select(0, beam_idx.to(state.device)) if state is not None else None
+                        for state in self.recurrent_states_history[i]
+                    ]
 
     @property
     def is_compileable(self) -> bool:
@@ -1165,7 +1177,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         """
         self.record_past = True
         self.recurrent_states_to_keep = recurrent_states_to_keep
-        self.recurrent_states_history = {}
+        self._clear_recurrent_history()
 
     def crop(self, tokens_to_remove: int):
         """
@@ -1182,24 +1194,33 @@ class LinearAttentionCacheLayerMixin(ABC):
             raise RuntimeError(
                 "Linear attention layers can only be cropped by passing a negative int, to specify how many tokens to remove"
             )
-        for i in range(self.number_of_states):
-            tokens_to_remove = abs(tokens_to_remove)
-            # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
-            if tokens_to_remove == 0:
-                self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
-            # This both crop the last `tokens_to_remove`, as well as resize the conv states to `conv_kernel_size` as we never
-            # need more for the next forward
-            else:
-                # Crop the conv states
-                self.conv_states[i] = self.conv_states[i][
-                    ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
-                ]
-                # Reassign the recurrent states (if they exist, as recurrent state is optional)
+        tokens_to_remove = abs(tokens_to_remove)
+        if tokens_to_remove > 0:
+            for i in range(self.number_of_states):
                 if self.is_recurrent_states_initialized[i]:
-                    self.recurrent_states[i] = self.recurrent_states_history[i][-tokens_to_remove]
-            # Drop all the history
-            if self.is_recurrent_states_initialized[i]:
-                self.recurrent_states_history[i] = []
+                    history = self.recurrent_states_history[i]
+                    if len(history) < tokens_to_remove or history[-tokens_to_remove] is None:
+                        raise RuntimeError(
+                            f"Cannot crop {tokens_to_remove} token(s) from recurrent state {i}: "
+                            "the required past recurrent state was not recorded."
+                        )
+        for i in range(self.number_of_states):
+            if self.is_conv_states_initialized[i]:
+                # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
+                if tokens_to_remove == 0:
+                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
+                # This both crop the last `tokens_to_remove`, as well as resize the conv states to `conv_kernel_size` as we never
+                # need more for the next forward
+                else:
+                    # Crop the conv states
+                    self.conv_states[i] = self.conv_states[i][
+                        ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
+                    ]
+            # Restore the recurrent states in-place (if they exist, as recurrent state is optional)
+            if tokens_to_remove > 0 and self.is_recurrent_states_initialized[i]:
+                self.recurrent_states[i].copy_(self.recurrent_states_history[i][-tokens_to_remove])
+        # Drop all the history
+        self._clear_recurrent_history()
 
     def get_max_length(self) -> int:
         # LinearAttention layer have no sequence length dimension, so simply return -1 here
@@ -1258,6 +1279,18 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         if not self.is_conv_states_initialized[state_idx]:
             self.lazy_initialization(conv_states=conv_states, state_idx=state_idx, conv_kernel_size=conv_kernel_size)
 
+        # Snapshot the pre-step recurrent state before the SSM step runs, because single-token decode kernels
+        # (e.g. Mamba/Mamba2 selective_state_update) mutate `recurrent_states[state_idx]` in-place without calling
+        # `update_recurrent_state`, and out-of-place models pass only a single new tensor.
+        if self.record_past:
+            seq_len = conv_states.shape[-1]
+            if seq_len > 0:
+                history = self.recurrent_states_history[state_idx]
+                if self.has_previous_state[state_idx] and self.is_recurrent_states_initialized[state_idx]:
+                    history.append(self.recurrent_states[state_idx].clone())
+                history.extend([None] * (seq_len - 1))
+            self._conv_updated_in_step[state_idx] = True
+
         # This is prefill, simply pad the conv_states if necessary
         if not self.has_previous_state[state_idx]:
             full_conv_states = conv_states
@@ -1296,14 +1329,27 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         Returns:
             `torch.Tensor`: The updated last recurrent states.
         """
-        if not self.is_recurrent_states_initialized[state_idx]:
+        was_initialized = self.is_recurrent_states_initialized[state_idx]
+        if not was_initialized:
             self.lazy_initialization(recurrent_states=recurrent_states, state_idx=state_idx)
+        conv_updated = self._conv_updated_in_step[state_idx]
+        self._conv_updated_in_step[state_idx] = False
         if isinstance(recurrent_states, torch.Tensor):
+            # Fallback if `update_recurrent_state` is called directly without a preceding `update_conv_state`
+            if self.record_past and was_initialized and not conv_updated:
+                self.recurrent_states_history[state_idx].append(self.recurrent_states[state_idx].clone())
             # Note that we copy instead of assigning, to preserve the static address for cudagraphs
             self.recurrent_states[state_idx].copy_(recurrent_states)
         else:
             self.recurrent_states[state_idx].copy_(recurrent_states[-1])
-            self.recurrent_states_history[state_idx] = recurrent_states[:-1]
+            if self.record_past:
+                intermediate = recurrent_states[:-1]
+                if intermediate:
+                    history = self.recurrent_states_history[state_idx]
+                    if conv_updated and len(history) >= len(intermediate):
+                        history[-len(intermediate) :] = intermediate
+                    else:
+                        self.recurrent_states_history[state_idx] = list(intermediate)
         return self.recurrent_states[state_idx]
 
 

@@ -2609,3 +2609,73 @@ class CacheCroppingTests(unittest.TestCase):
         self.assertEqual(kv_length, sliding_window)
         self.assertEqual(returned_keys.shape[-2], kv_length)
         self.assertEqual(returned_keys[0, 0, :, 0].tolist(), [2.0, 3.0, 4.0, 5.0])
+
+    def test_crop_recurrent_states_after_single_token_updates(self):
+        """
+        Regression test: `LinearAttentionLayer` must record pre-step recurrent states during single-token decode steps
+        for both in-place updates (e.g., Mamba/Mamba2) and out-of-place `update_recurrent_state(tensor)` updates
+        (e.g., Qwen3.5), so `crop(-k)` restores the exact prior recurrent state instead of failing with `IndexError`
+        or restoring a stale prefill state.
+        """
+        state_shape = (1, 4, 8)
+        conv_kernel = 4
+
+        def conv_chunk(length: int, offset: float) -> torch.Tensor:
+            return torch.arange(offset, offset + length, dtype=torch.float32).view(1, 1, length).expand(1, 4, length)
+
+        def rec_state(val: float) -> torch.Tensor:
+            return torch.full(state_shape, val, dtype=torch.float32)
+
+        for update_mode in ("in_place", "out_of_place"):
+            with self.subTest(update_mode=update_mode):
+                # 1. DeferredStopCheck pattern: prefill -> activate_past_recording -> step -> crop(0) -> step -> crop(-1)
+                layer = LinearAttentionLayer()
+                layer.update_conv_state(conv_chunk(4, 0.0), conv_kernel_size=conv_kernel)
+                layer.update_recurrent_state(rec_state(10.0))
+                recurrent_ptr = layer.recurrent_states[0].data_ptr()
+
+                layer.activate_past_recording(recurrent_states_to_keep=1)
+                # Step 1 (token 4): state 10 -> 11, then commit via crop(0)
+                layer.update_conv_state(conv_chunk(1, 4.0), conv_kernel_size=conv_kernel)
+                if update_mode == "in_place":
+                    layer.recurrent_states[0].copy_(rec_state(11.0))
+                else:
+                    layer.update_recurrent_state(rec_state(11.0))
+                layer.crop(0)
+                torch.testing.assert_close(layer.recurrent_states[0], rec_state(11.0))
+
+                # Step 2 (extra step past EOS, token 5): state 11 -> 12, then undo via crop(-1)
+                layer.update_conv_state(conv_chunk(1, 5.0), conv_kernel_size=conv_kernel)
+                if update_mode == "in_place":
+                    layer.recurrent_states[0].copy_(rec_state(12.0))
+                else:
+                    layer.update_recurrent_state(rec_state(12.0))
+                layer.crop(-1)
+                torch.testing.assert_close(layer.recurrent_states[0], rec_state(11.0))
+                self.assertEqual(layer.recurrent_states[0].data_ptr(), recurrent_ptr)
+
+                # 2. Assistant drafting pattern: prefill with list history -> 3 single-token steps -> crop(-2)
+                layer = LinearAttentionLayer()
+                layer.activate_past_recording(recurrent_states_to_keep=3)
+                layer.update_conv_state(conv_chunk(4, 0.0), conv_kernel_size=conv_kernel)
+                layer.update_recurrent_state([rec_state(1.0), rec_state(2.0), rec_state(3.0)])
+                for step_idx, next_val in enumerate((4.0, 5.0, 6.0)):
+                    layer.update_conv_state(conv_chunk(1, 4.0 + step_idx), conv_kernel_size=conv_kernel)
+                    if update_mode == "in_place":
+                        layer.recurrent_states[0].copy_(rec_state(next_val))
+                    else:
+                        layer.update_recurrent_state(rec_state(next_val))
+                # Roll back 2 single-token draft steps: 6.0 -> 4.0 (NOT a stale prefill state!)
+                layer.crop(-2)
+                torch.testing.assert_close(layer.recurrent_states[0], rec_state(4.0))
+
+                # 3. Missing intermediate state on multi-token forward must raise RuntimeError, not silently misalign
+                layer.update_conv_state(conv_chunk(3, 10.0), conv_kernel_size=conv_kernel)
+                layer.update_recurrent_state([rec_state(21.0), rec_state(22.0)])
+                # History is [4.0, None, 21.0], live is 22.0: crop(-2) hits the unrecorded intermediate position
+                with self.assertRaises(RuntimeError):
+                    layer.crop(-2)
+                # State must remain uncorrupted when validation rejects the crop
+                torch.testing.assert_close(layer.recurrent_states[0], rec_state(22.0))
+                layer.crop(-1)
+                torch.testing.assert_close(layer.recurrent_states[0], rec_state(21.0))

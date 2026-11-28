@@ -79,6 +79,10 @@ if is_torch_available():
         ImageGPTForCausalImageModeling,
         LlamaConfig,
         LlamaForCausalLM,
+        MambaConfig,
+        MambaForCausalLM,
+        Qwen3_5ForCausalLM,
+        Qwen3_5TextConfig,
         SpeechEncoderDecoderModel,
     )
     from transformers.cache_utils import (
@@ -5948,6 +5952,49 @@ class GenerationIntegrationTests(unittest.TestCase):
                 f"Unexpected warning when input_ids are provided: {warn_msgs}",
             )
 
+    def test_assisted_decoding_with_recurrent_assistant_model(self):
+        """
+        Regression test: assisted decoding with a linear-attention assistant model must record pre-step recurrent
+        states on single-token draft steps so `assistant_cache.crop(-k)` rolls back cleanly instead of raising
+        `IndexError` or restoring stale prefill states.
+        """
+        torch.manual_seed(0)
+        target_config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+        target_model = LlamaForCausalLM(target_config).to(torch_device).eval()
+
+        torch.manual_seed(42)
+        assistant_config = Qwen3_5TextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_conv_kernel_dim=4,
+            layer_types=["linear_attention", "full_attention"],
+        )
+        assistant_model = Qwen3_5ForCausalLM(assistant_config).to(torch_device).eval()
+        assistant_model.generation_config.num_assistant_tokens = 5
+        assistant_model.generation_config.num_assistant_tokens_schedule = "constant"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
+
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], device=torch_device)
+        expected = target_model.generate(input_ids, max_new_tokens=12, do_sample=False)
+        actual = target_model.generate(input_ids, max_new_tokens=12, do_sample=False, assistant_model=assistant_model)
+        self.assertTrue(torch.equal(actual, expected))
+
 
 @require_torch
 class TokenHealingTestCase(unittest.TestCase):
@@ -6303,3 +6350,59 @@ class DeferredStopCheckIntegrationTest(unittest.TestCase):
         (deferred, _), (immediate, _) = self._generate_deferred_and_immediate(inputs)
         self.assertTrue(torch.equal(deferred.sequences, immediate.sequences))
         self.assertEqual(len(deferred.scores), deferred.sequences.shape[1] - prompt_length)
+
+    def test_matches_immediate_check_with_recurrent_states(self):
+        """Early EOS under deferred stop check must roll back recurrent states identically for in-place (Mamba) and
+        out-of-place (Qwen3.5) linear-attention models."""
+        torch.manual_seed(0)
+        models = {
+            "mamba": MambaForCausalLM(
+                MambaConfig(
+                    vocab_size=64,
+                    hidden_size=32,
+                    state_size=8,
+                    num_hidden_layers=2,
+                    conv_kernel=4,
+                    expand=2,
+                )
+            ),
+            "qwen3_5": Qwen3_5ForCausalLM(
+                Qwen3_5TextConfig(
+                    vocab_size=64,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=2,
+                    num_attention_heads=4,
+                    num_key_value_heads=2,
+                    head_dim=8,
+                    linear_num_key_heads=2,
+                    linear_num_value_heads=2,
+                    linear_key_head_dim=8,
+                    linear_value_head_dim=8,
+                    linear_conv_kernel_dim=4,
+                    layer_types=["linear_attention", "full_attention"],
+                )
+            ),
+        }
+        inputs = {"input_ids": torch.tensor([[1, 2, 3, 4]], device=torch_device)}
+        prompt_length = inputs["input_ids"].shape[1]
+
+        for name, model in models.items():
+            with self.subTest(model=name):
+                model = model.to(torch_device).eval()
+                generated = model.generate(**inputs, max_new_tokens=10, do_sample=False)
+                eos_token_id = int(generated[0, prompt_length + 2])
+
+                (deferred, stream), (immediate, _) = self._generate_deferred_and_immediate(
+                    inputs, model=model, eos_token_id=eos_token_id
+                )
+                self.assertTrue(torch.equal(deferred.sequences, immediate.sequences))
+                self.assertEqual(len(deferred.scores), len(immediate.scores))
+                self.assertEqual(stream.tolist(), deferred.sequences[0].cpu().tolist())
+                for def_layer, imm_layer in zip(deferred.cache.layers, immediate.cache.layers):
+                    if isinstance(def_layer, LinearAttentionCacheLayerMixin):
+                        for i in range(def_layer.number_of_states):
+                            if def_layer.is_recurrent_states_initialized[i]:
+                                torch.testing.assert_close(
+                                    def_layer.recurrent_states[i], imm_layer.recurrent_states[i]
+                                )
