@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..utils.import_utils import is_mlx_available, is_torch_available
+from .mlx_kernels import decode_attention, gated_delta_rule
 
 
 if is_torch_available():
@@ -139,6 +140,16 @@ def _slice(x, dim=0, start=None, end=None, step=1):
     return x[tuple(index)]
 
 
+def _slice_scatter(x, src, dim=0, start=None, end=None, step=1):
+    """`x` with `src` written over `x[start:end:step]` on `dim`."""
+    dim = dim % x.ndim
+    start = 0 if start is None else start if start >= 0 else start + x.shape[dim]
+    shape = [1] * x.ndim
+    shape[dim] = src.shape[dim]
+    positions = mx.arange(start, start + step * src.shape[dim], step).reshape(shape)
+    return mx.put_along_axis(x, mx.broadcast_to(positions, src.shape), src.astype(x.dtype), axis=dim)
+
+
 def _split(x, split_size, dim=0):
     return mx.split(x, list(range(split_size, x.shape[dim], split_size)), axis=dim)
 
@@ -232,6 +243,9 @@ def _min_dim(x, dim, keepdim=False):
 
 def _sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
     scale = 1 / math.sqrt(q.shape[-1]) if scale is None else scale
+    # A decode step (one query token): one kernel, where MLX's own takes no mask on CUDA
+    if not is_causal and (out := decode_attention(q, k, v, attn_mask, scale)) is not None:
+        return out
     mask = attn_mask
     if is_causal:
         # Torch aligns the causal mask top-left, MLX's `"causal"` bottom-right: they agree on a square one
@@ -608,6 +622,7 @@ if is_mlx_available():
         "aten.squeeze.dims": _squeeze,
         "aten.expand.default": _expand,
         "aten.slice.Tensor": _slice,
+        "aten.slice_scatter.default": _slice_scatter,
         "aten.select.int": lambda x, dim, index: mx.take(x, index, axis=dim),
         "aten.cat.default": _cat,
         "aten.split.Tensor": _split,
@@ -737,6 +752,8 @@ if is_mlx_available():
         "transformers.exporters.mlx_ops.swiglu": swiglu,
         "transformers.exporters.mlx_ops.rope": rope,
         "transformers.exporters.mlx_ops.slice_write": slice_write,
+        # Kernels (`mlx_kernels`)
+        "transformers_mlx.gated_delta_rule.default": gated_delta_rule,
     }
 
 
