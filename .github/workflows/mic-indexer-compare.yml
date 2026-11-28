@@ -1,0 +1,66 @@
+name: "[Temporary] PR #51202: main vs PR outputs of the 2 MIC fixtures, float32 and bfloat16"
+
+on:
+  push:
+    branches:
+      - mic_indexer_cmp*
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: "main vs PR #51202 (float32 / bfloat16)"
+    runs-on:
+      group: aws-m8i-l-cache
+    timeout-minutes: 60
+    container:
+      image: huggingface/transformers-torch-light
+      options: "--shm-size=16gb"
+    env:
+      DOC_BUILDER_SHA: c69e96c087165ba49b1788e0c3464654dd60253c
+      HF_HOME: /tmp/hf_home
+      HF_HUB_DISABLE_PROGRESS_BARS: 1
+      PYTHONUNBUFFERED: 1
+      OMP_NUM_THREADS: 4
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Two trees (main = e5bbd1d6fe here, the PR merge in /tmp/pr)
+        run: |
+          git config --global --add safe.directory '*'
+          git config --global user.name ci && git config --global user.email ci@localhost
+          git fetch -q origin 317d362ecce1c38e286d6b427eaeaab57ff964bb e5bbd1d6fe33295fa200d34dabfbc20579d249cf 35051a8b5349795b6bf432715cec70aef5910048
+          git worktree add -q --detach /tmp/pr e5bbd1d6fe33295fa200d34dabfbc20579d249cf
+          git -C /tmp/pr merge -q --no-edit 317d362ecce1c38e286d6b427eaeaab57ff964bb
+          echo "main src $(git rev-parse HEAD:src) expected $(git rev-parse e5bbd1d6fe33295fa200d34dabfbc20579d249cf:src)"
+          echo "pr   src $(git -C /tmp/pr rev-parse HEAD:src) expected $(git rev-parse 35051a8b5349795b6bf432715cec70aef5910048:src)"
+          [ "$(git rev-parse HEAD:src)" = "$(git rev-parse e5bbd1d6fe33295fa200d34dabfbc20579d249cf:src)" ]
+          [ "$(git -C /tmp/pr rev-parse HEAD:src)" = "$(git rev-parse 35051a8b5349795b6bf432715cec70aef5910048:src)" ]
+
+      - name: Install (as the PR CI job)
+        run: |
+          uv pip install -e .
+          uv pip install "transformers-ci[contracts,otel] @ git+https://github.com/huggingface/transformers-ci@ca2e2ae585a9bb60eecb0cbd8250535f5f43660e"
+          uv pip install timm jsonschema fugashi unidic-lite "git+https://github.com/huggingface/doc-builder@$DOC_BUILDER_SHA"
+          echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores"
+
+      - name: Forward with main, then with the PR
+        run: |
+          mkdir -p /tmp/cmp
+          EXPECT_SRC="$PWD/src" PYTHONPATH="$PWD/src" python .github/cmp51202/run_model.py main /tmp/cmp
+          uv pip install --no-deps -e /tmp/pr
+          EXPECT_SRC="/tmp/pr/src" PYTHONPATH="/tmp/pr/src" python .github/cmp51202/run_model.py pr /tmp/cmp
+
+      - name: Compare
+        run: python .github/cmp51202/compare.py /tmp/cmp | tee /tmp/cmp/compare.txt
+
+      - name: Upload
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: cmp51202
+          path: /tmp/cmp
