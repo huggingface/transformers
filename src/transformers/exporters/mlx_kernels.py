@@ -280,3 +280,78 @@ def decode_attention(q, k, v, mask, scale):
         output_shapes=[q.shape],
         output_dtypes=[q.dtype],
     )[0]
+
+
+# ── Head norm + rotary (Qwen3, Gemma3, OLMo2: queries and keys normalized per head) ─
+# The per-head RMS norm and the rotary embedding after it in one pass: one warp (Metal: SIMD group) per (batch,
+# token, head), which holds the head's values, reduces their squares, scales them, rotates them at the token's
+# position (the pairs `i` and `i + D / 2` sit in the same lane) and writes them in attention's `[batch, heads,
+# tokens, D]` order.
+_NORM_ROPE_SOURCE = """
+    constexpr int PER = D / 32, HALF = PER / 2;
+    const int index = {index}, row = index / 32, lane = index % 32;
+    const int batch = x_shape[0], tokens = x_shape[1], heads = x_shape[2];
+    if (row >= batch * tokens * heads) return;
+    const int b = row / (tokens * heads), t = (row / heads) % tokens, h = row % heads;
+    float value[PER], squares = 0.0f;
+    for (int i = 0; i < PER; ++i) {{
+        value[i] = static_cast<float>(x[row * D + lane + 32 * i]);
+        squares += value[i] * value[i];
+    }}
+    {reduce}
+    const float inv_rms = {rsqrt}(squares / D + params[0]);
+    for (int i = 0; i < PER; ++i) value[i] *= inv_rms * static_cast<float>(weight[lane + 32 * i]);
+    const float position = static_cast<float>(positions[b * tokens + t]);
+    const int out_row = ((b * heads + h) * tokens + t) * D;
+    for (int i = 0; i < HALF; ++i) {{
+        const float angle = position * inv_freq[lane + 32 * i];
+        const float c = {cos}(angle), s = {sin}(angle), first = value[i], second = value[i + HALF];
+        out[out_row + lane + 32 * i] = static_cast<U>((first * c - second * s) * params[1]);
+        out[out_row + lane + 32 * (i + HALF)] = static_cast<U>((second * c + first * s) * params[1]);
+    }}
+"""
+
+
+@functools.cache
+def _norm_rope_kernel():
+    """The head norm and rotary as one kernel on MLX's GPU, CUDA's or Metal's; `None` on its CPU."""
+    names = {"input_names": ["x", "weight", "inv_freq", "positions", "params"], "output_names": ["out"]}
+    if mx.cuda.is_available():
+        source = _NORM_ROPE_SOURCE.format(
+            index="static_cast<int>(cooperative_groups::this_grid().thread_rank())",
+            reduce="for (int offset = 16; offset > 0; offset /= 2) squares += __shfl_xor_sync(0xffffffff, squares, offset);",
+            rsqrt="rsqrtf",
+            cos="cosf",
+            sin="sinf",
+        )
+        return mx.fast.cuda_kernel("norm_rope", **names, source=source)
+    if mx.metal.is_available():
+        source = _NORM_ROPE_SOURCE.format(
+            index="static_cast<int>(thread_position_in_grid.x)",
+            reduce="squares = simd_sum(squares);",
+            rsqrt="metal::rsqrt",
+            cos="metal::precise::cos",
+            sin="metal::precise::sin",
+        )
+        return mx.fast.metal_kernel("norm_rope", **names, source=source)
+    return None
+
+
+def norm_rope(x, weight, eps, dtype, positions, inv_freq, scaling, base=None):
+    """`rope(rms_norm(x).transpose(0, 2, 1, 3))` for `x` of `[batch, tokens, heads, D]` and `[batch, tokens]`
+    positions, which `mlx_fusions` writes in place of a head norm and the rotary after it: one kernel on the GPU."""
+    from .mlx_ops import rms_norm, rope
+
+    kernel = _norm_rope_kernel()
+    batch, tokens, heads, head_dim = x.shape
+    if kernel is None or head_dim % 64 or head_dim > 256 or positions.ndim != 2:
+        return rope(rms_norm(x, weight, eps, dtype).transpose(0, 2, 1, 3), positions, inv_freq, scaling, base)
+    rows = batch * tokens * heads
+    return kernel(
+        inputs=[x, weight, inv_freq.astype(mx.float32), positions, mx.array([eps, scaling], dtype=mx.float32)],
+        template=[("T", x.dtype), ("U", dtype), ("D", head_dim)],
+        grid=(rows * 32, 1, 1),
+        threadgroup=(min(128, rows * 32), 1, 1),
+        output_shapes=[(batch, heads, tokens, head_dim)],
+        output_dtypes=[dtype],
+    )[0]

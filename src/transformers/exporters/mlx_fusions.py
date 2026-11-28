@@ -20,6 +20,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from ..utils.import_utils import is_torch_available
+from .mlx_kernels import norm_rope
 from .mlx_ops import rms_norm, rope, slice_write, swiglu
 
 
@@ -42,6 +43,8 @@ def fuse_for_mlx(graph: Graph, buffers: dict[str, torch.Tensor]) -> None:
     _fuse_rms_norm(graph)
     _fuse_swiglu(graph)
     _fuse_rope(graph, buffers)
+    _fuse_norm_rope(graph)
+    _share_cache_lengths(graph)
     _drop_repeat_kv(graph)
     graph.eliminate_dead_code()
 
@@ -246,3 +249,37 @@ def _fuse_rope(graph: Graph, buffers: dict[str, torch.Tensor]) -> None:
         if positions.meta["val"].dim() != 2 or 2 * inv_freq.meta["val"].shape[0] != x.meta["val"].shape[-1]:
             continue
         _replace(add, rope, (x, positions, inv_freq, scaling, _rope_base(buffers.get(inv_freq.name))))
+
+
+def _fuse_norm_rope(graph: Graph) -> None:
+    """`rope(permute(rms_norm(x)))` (queries or keys normalized per head, then rotated) as one `norm_rope`. A norm that
+    also feeds something else stays for it."""
+    aten = torch.ops.aten
+    for node in [node for node in graph.nodes if node.target is rope]:
+        permuted = node.args[0]
+        if getattr(permuted, "target", None) != aten.permute.default or list(permuted.args[1]) != [0, 2, 1, 3]:
+            continue
+        normed = permuted.args[0]
+        if getattr(normed, "target", None) is not rms_norm:
+            continue
+        x, weight, eps, dtype = normed.args
+        _replace(node, norm_rope, (x, weight, eps, dtype, *node.args[1:]))
+
+
+def _share_cache_lengths(graph: Graph) -> None:
+    """The cache layers' lengths (int64 scalar inputs) advanced by the same step, as one add whose result they all
+    take: every layer of a decoder sees every token, so their lengths start and advance together, and one kernel
+    replaces one per layer. Each layer still writes at its own input length."""
+    aten = torch.ops.aten
+    advanced = {}
+    for add in [node for node in graph.nodes if node.target == aten.add.Tensor]:
+        length, step = add.args[:2]
+        if add.kwargs.get("alpha", 1) != 1 or type(step) is not int or getattr(length, "op", None) != "placeholder":
+            continue
+        meta = length.meta.get("val")
+        if meta is None or meta.numel() != 1 or meta.dtype != torch.int64:
+            continue
+        if step in advanced:
+            add.replace_all_uses_with(advanced[step])
+        else:
+            advanced[step] = add
