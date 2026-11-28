@@ -81,9 +81,10 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: vllm
         run: |
-          # 3 runs: tells a deterministic change from a flaky near-tie
+          # 10 runs: how often it fails with the same commits and environment
+          echo "nproc=$(nproc)"
           rc=0
-          for i in 1 2 3; do
+          for i in $(seq 10); do
             echo "=== run $i"
             pytest -v -s -p no:randomly tests/models/multimodal/generation/test_common.py \
               -m "not cpu_model" -k "test_single_image_models and [gemma3-test_case21]" || rc=1
