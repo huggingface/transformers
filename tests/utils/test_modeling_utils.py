@@ -2680,6 +2680,47 @@ class ModelUtilsTest(TestCasePlus):
             unset = model(input_ids, output_hidden_states=True)
         torch.testing.assert_close(unset.hidden_states[-1], unset.last_hidden_state)
 
+    def test_composite_model_does_not_duplicate_submodel_output_capturing_hooks(self):
+        """Test that `install_all_output_capturing_hooks` skips child `PreTrainedModel`s that already have
+        `_output_capturing_hooks_installed = True`, so calling a parent composite model with `output_hidden_states=True`
+        does not register duplicate forward hooks on an already-hooked submodel."""
+        from transformers import GitConfig, GitModel
+
+        config = GitConfig(
+            vision_config={
+                "num_channels": 3,
+                "image_size": 16,
+                "patch_size": 8,
+                "hidden_size": 32,
+                "intermediate_size": 37,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+            },
+            vocab_size=99,
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            intermediate_size=37,
+            max_position_embeddings=64,
+            bos_token_id=97,
+            eos_token_id=98,
+            pad_token_id=0,
+        )
+        model = GitModel(config).to(torch_device).eval()
+        pixel_values = torch.randn(2, 3, 16, 16, device=torch_device)
+        input_ids = torch.randint(0, 99, (2, 7), device=torch_device)
+
+        with torch.no_grad():
+            before = model.image_encoder(pixel_values, output_hidden_states=True)
+            parent_outputs = model(input_ids=input_ids, pixel_values=pixel_values, output_hidden_states=True)
+            after = model.image_encoder(pixel_values, output_hidden_states=True)
+
+        self.assertEqual(len(before.hidden_states), config.vision_config.num_hidden_layers + 1)
+        self.assertEqual(len(after.hidden_states), len(before.hidden_states))
+        self.assertEqual(len(parent_outputs.hidden_states), config.num_hidden_layers + 1)
+        for before_hidden_state, after_hidden_state in zip(before.hidden_states, after.hidden_states):
+            torch.testing.assert_close(after_hidden_state, before_hidden_state)
+
     def test_linear_attention_models_can_use_accelerate_hooks(self):
         """
         Test that linear attention models (here only tested on lfm2 as it has small checkpoints) can use device_map and
