@@ -176,6 +176,13 @@ if is_kernels_available():
                     trust_remote_code=True,  # TODO: remove when publisher is trusted
                 ),
             },
+            "tdt_loss": {
+                "cuda": {
+                    Mode.TRAINING | Mode.TORCH_COMPILE: LayerRepository(
+                        repo_id="kernels-community/tdt-loss", layer_name="TDTLoss", version=1
+                    ),
+                },
+            },
         }
 
         # FLA: linear attn modules
