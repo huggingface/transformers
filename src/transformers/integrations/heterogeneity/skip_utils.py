@@ -18,7 +18,6 @@ from __future__ import annotations
 import inspect
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING
 
 from transformers.utils import is_torch_available
@@ -140,8 +139,8 @@ if is_torch_available():
             self.register_buffer("weight", torch.empty(0), persistent=False)
 
         def set_source_class(self, source_class: type[nn.Module]) -> None:
-            self.source_class = source_class
             self._return_entries = _resolve_return_entries(source_class, self._unresolved_return_entries)
+            self.source_class = source_class
 
         def extra_repr(self) -> str:
             return f"source_class={self.source_class.__name__ if self.source_class is not None else None}"
@@ -180,6 +179,15 @@ if is_torch_available():
             return tuple(outputs) if self._return_tuple else outputs[0]
 
 
+@dataclass(frozen=True)
+class _NoOpReplacementFactory:
+    return_entries: tuple[ReturnEntry | None, ...] | None
+    return_tuple: bool
+
+    def __call__(self) -> nn.Module:
+        return _NoOpReplacement(return_entries=self.return_entries, return_tuple=self.return_tuple)
+
+
 def get_skip_replacement_factory(
     to_return: ReturnEntry | list[ReturnEntry | None] | None,
 ) -> Callable[[], nn.Module]:
@@ -216,7 +224,7 @@ def get_skip_replacement_factory(
         return_entries = tuple(to_return)
         return_tuple = True
 
-    return partial(_NoOpReplacement, return_entries=return_entries, return_tuple=return_tuple)
+    return _NoOpReplacementFactory(return_entries=return_entries, return_tuple=return_tuple)
 
 
 def _get_member_path(member_key: MemberKey) -> str:
@@ -322,11 +330,11 @@ def _apply_skip_descriptors(*, layer: nn.Module, layer_idx: int, skip_descriptor
                 continue
 
             first_skip_type, first_replacement_factory = member_path_to_replacement[member_path]
-            if replacement_factory is not first_replacement_factory:
+            if replacement_factory != first_replacement_factory:
                 raise ValueError(
                     f"Layer {layer_idx} skips '{first_skip_type}' and '{skip_type}', but they map the same member "
                     f"('{member_path}') to different replacement factories, so the replacement is ambiguous. Skip "
-                    "types that replace the same member of a layer must use the same factory object."
+                    "types that replace the same member of a layer must use the same replacement."
                 )
 
     for member_path, (_, replacement_factory) in member_path_to_replacement.items():

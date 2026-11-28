@@ -40,6 +40,7 @@ class TestLayerIdxResolvers(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "`idx` is not an argument of `_argument_layer_init`"):
             resolver.resolve(layer_init=_argument_layer_init, args=(object(), object(), 2), kwargs={})
 
+    @require_torch
     def test_model_init_stack_resolver_resolves_list_comprehension_layer_idx(self):
         class Model:
             def __init__(self):
