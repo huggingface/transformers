@@ -29,20 +29,31 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install (torch 2.14.0+cpu as in the flaky runs, transformers from this checkout)
+      - name: Install (torch 2.14.0+cpu as in the flaky runs)
         run: |
-          uv pip install "torch==2.14.0" torchvision --index-url https://download.pytorch.org/whl/cpu
-          uv pip install -e ".[vision,sentencepiece]"
+          uv pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
           echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores"
 
-      - name: Rotary buffers after loading, 6 fresh processes
+      - name: cos/sin determinism (gemma3 rotary inputs), fresh processes and in-process repeats
         run: |
           mkdir -p /tmp/g3op
-          for i in 1 2 3 4 5 6; do python .github/g3op/dump_rope.py /tmp/g3op/rope_$i.json; done
+          for t in 16 1; do
+            for i in $(seq 10); do python .github/g3op/trig_det.py $t 1; done > /tmp/g3op/trig_fresh_t$t.jsonl
+            python .github/g3op/trig_det.py $t 10 > /tmp/g3op/trig_inproc_t$t.json
+          done
+          python - <<'PY'
+          import json
+          for t in (16, 1):
+              fresh = [json.loads(l)["runs"][0] for l in open(f"/tmp/g3op/trig_fresh_t{t}.jsonl")]
+              inproc = json.load(open(f"/tmp/g3op/trig_inproc_t{t}.json"))["runs"]
+              for label, runs in (("10 fresh processes", fresh), ("10 repeats in 1 process", inproc)):
+                  counts = {f"{rt}.{k}": len({r[rt][k] for r in runs}) for rt in ("global", "local") for k in runs[0][rt]}
+                  print(f"threads={t:2d} {label:24s} distinct: {counts}")
+          PY
 
       - name: Upload
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: g3op_rope
+          name: g3op_trig
           path: /tmp/g3op
