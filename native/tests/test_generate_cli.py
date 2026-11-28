@@ -33,8 +33,8 @@ class GenerateTest(unittest.TestCase):
         self.weights = weights
         tensor_file(self.path / "model.safetensors", weights)
 
-    def run_cli(self, n):
-        return subprocess.run([os.environ.get("LIGHTFORMER_BINARY", BIN), "generate", self.path, "a", "--max-new-tokens", str(n), "--json"],
+    def run_cli(self, n, prompt="a"):
+        return subprocess.run([os.environ.get("LIGHTFORMER_BINARY", BIN), "generate", self.path, prompt, "--max-new-tokens", str(n), "--json"],
                               capture_output=True, text=True)
 
     def test_cache_and_last_context_slot(self):
@@ -44,6 +44,25 @@ class GenerateTest(unittest.TestCase):
         result = self.run_cli(4)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("context", result.stderr)
+
+    def test_llama_metaspace_prefix_at_special_token_boundaries(self):
+        path = self.path / "tokenizer.json"
+        tokenizer = json.loads(path.read_text())
+        tokenizer["added_tokens"] = [dict(id=0, content="<s>", special=True)]
+        path.write_text(json.dumps(tokenizer))
+        cases = [
+            ({}, "a<s>a", [0, 3, 0, 2]),
+            ({"legacy": False}, "<s> a", [0, 0, 3]),
+            ({"legacy": False}, "▁a", [0, 3]),
+            ({"legacy": True}, "a<s>a", [0, 3, 0, 3]),
+            ({"add_prefix_space": False}, "a", [0, 2]),
+        ]
+        for config, prompt, expected in cases:
+            with self.subTest(config=config, prompt=prompt):
+                (self.path / "tokenizer_config.json").write_text(json.dumps(config))
+                result = self.run_cli(1, prompt)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["prompt_ids"], expected)
 
     def test_qwen_attention_weights(self):
         config_path = self.path / "config.json"

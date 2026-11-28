@@ -19,6 +19,7 @@ struct Tokenizer {
     size_t *merged, *added;
     size_t size, nadded;
     int bytelevel, qwen, include_marks;
+    enum { PREFIX_FIRST, PREFIX_ALWAYS, PREFIX_NEVER } prefix;
     char alphabet[256][5];
 };
 
@@ -78,6 +79,15 @@ Tokenizer *load_tokenizer(const char *dir, size_t size) {
         free(type);
         free(bytes);
     } else {
+        Json config = read_optional_json_file(dir, "tokenizer_config.json");
+        Json prefix = member(config, "add_prefix_space"), legacy = member(config, "legacy");
+        if (prefix.p && *prefix.p == 'f')
+            t->prefix = PREFIX_NEVER;
+        else if (legacy.p && *legacy.p == 't')
+            t->prefix = PREFIX_ALWAYS;
+        else
+            t->prefix = PREFIX_FIRST;
+        free((void *)config.p);
         Json fallback = member(model, "byte_fallback");
         if (!fallback.p || *fallback.p != 't')
             fail("expected Llama byte-fallback tokenizer");
@@ -251,12 +261,14 @@ static size_t byte_piece(const char *s, int qwen, int include_marks) {
     return n;
 }
 
-static void encode_plain(Tokenizer *t, char *s, size_t *ids, size_t *used) {
+static void encode_plain(Tokenizer *t, char *s, size_t *ids, size_t *used, int first_piece) {
     if (!*s)
         return;
     if (!t->bytelevel) {
         size_t start = *used;
-        ids[(*used)++] = lookup(&t->vocab, "▁");
+        if ((t->prefix == PREFIX_ALWAYS || (first_piece && t->prefix == PREFIX_FIRST)) &&
+            *s != ' ' && strncmp(s, "▁", strlen("▁")) != 0)
+            ids[(*used)++] = lookup(&t->vocab, "▁");
         while (*s) {
             wchar_t wc;
             size_t n = rune(s, &wc);
@@ -308,12 +320,12 @@ size_t *encode_prompt(Tokenizer *t, const char *text, size_t *count) {
             }
         }
         if (!at) {
-            encode_plain(t, s, ids, count);
+            encode_plain(t, s, ids, count, s == copy);
             break;
         }
         char first = *at;
         *at = 0;
-        encode_plain(t, s, ids, count);
+        encode_plain(t, s, ids, count, s == copy);
         *at = first;
         ids[(*count)++] = id;
         s = at + strlen(t->names[id]);
