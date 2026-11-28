@@ -67,12 +67,11 @@ class MLXModelRunner(ModelRunner):
 
     @property
     def device(self) -> torch.device:
-        """Where the outputs come back: the device the model was exported from, so that `generate` runs as it would on
-        the model (its tensors, its cache). Host memory, which Apple Silicon's GPU shares, makes them views of MLX's;
-        another device (an export traced on CUDA) gets copies, and one this machine lacks falls back to the CPU."""
+        """Where the outputs come back, as views of MLX's memory: the device the model was exported from, so that
+        `generate` runs as it would on the model (its tensors, its cache). MPS, which can't view MLX's memory, and a
+        device this machine lacks give the CPU, which Apple Silicon's GPU shares."""
         device = torch.device(self.metadata.export_device or "cpu")
-        available = {"cuda": torch.cuda.is_available(), "mps": torch.backends.mps.is_available()}
-        return device if available.get(device.type, device.type == "cpu") else torch.device("cpu")
+        return device if device.type == "cuda" and torch.cuda.is_available() else torch.device("cpu")
 
     @property
     def stateful(self) -> bool:
@@ -105,6 +104,9 @@ class MLXModelRunner(ModelRunner):
         leaves = torch.fx._pytree.tree_flatten_spec(((), {**self.metadata.in_constants, **kwargs}), self.in_spec)
         tensors = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor)]
         state, self.state = self.state if share_outputs else {}, {}
+        if self.output_device.type == "cuda":
+            # The views of MLX's arrays it reads back, which torch may still be writing
+            torch.cuda.current_stream(self.output_device).synchronize()
         arrays = [state.pop(index) if index in state else to_mlx(tensor) for index, tensor in enumerate(tensors)]
         with mx.stream(self.stream):
             outputs = self.function(*arrays)
@@ -117,7 +119,7 @@ class MLXModelRunner(ModelRunner):
                 stale = {}
             mx.eval(outputs)
             outputs_torch = [
-                stale[position] if position in stale else to_torch(output).to(self.output_device)
+                stale[position] if position in stale else to_torch(output, self.output_device)
                 for position, output in enumerate(outputs)
             ]
         result = self.unflatten([outputs_torch[position] for position in self.output_positions])
