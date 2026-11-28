@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..utils.import_utils import is_mlx_available, is_torch_available
-from .mlx_kernels import decode_attention, gated_delta_rule
+from .mlx_kernels import decode_attention, gated_delta_rule, norm_rope
 
 
 if is_torch_available():
@@ -754,6 +754,7 @@ if is_mlx_available():
         "transformers.exporters.mlx_ops.slice_write": slice_write,
         # Kernels (`mlx_kernels`)
         "transformers_mlx.gated_delta_rule.default": gated_delta_rule,
+        "transformers.exporters.mlx_kernels.norm_rope": norm_rope,
     }
 
 
