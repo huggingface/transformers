@@ -282,43 +282,6 @@ MyModelPreTrainedModel._heterogeneous_modeling_spec = spec
 Nothing else is required: constructing any `MyModel*` class with a heterogeneous configuration applies the spec, and
 [`~PreTrainedModel.from_pretrained`] works as usual.
 
-### Validate the spec
-
-Some mistakes in a spec raise no error. For example, when `layer_cls` is not the class that the model builds its
-layers from, the skips in the configuration are ignored. To find such mistakes, pass a model to
-`validate_heterogeneous_modeling_specs`, for example in a test:
-
-```py
-from transformers.integrations.heterogeneity import validate_heterogeneous_modeling_specs
-
-from my_model.configuration_my_model import MyModelConfig
-from my_model.modeling_my_model import MyModel
-
-# A small configuration, heterogeneous and without skips, in which every kind of layer and layer member appears
-config = MyModelConfig(num_hidden_layers=2, per_layer_config={})
-validate_heterogeneous_modeling_specs(MyModel(config))
-```
-
-If the function finds problems, it raises a `ValueError` that lists them:
-
-- A layer index for which no layer was built with generic heterogeneous modeling. This happens when `layer_cls` is not
-  the class that the model builds its layers from, when `layer_cls.__init__` has no argument named `config`, when the
-  model passes a copy of its configuration to `layer_cls.__init__`, or when `layer_idx_resolver` gives two layers the
-  same index.
-- A spec that no layer was built with. The function can't check such a spec, so build the model from a configuration
-  in which a layer of its `layer_cls` appears.
-- A member that writes a cache but is missing from `cache_writers`, or a listed member that doesn't write the cache.
-- A member that gets the attention mask but is missing from `attention_mask_consumers`, or a listed member that
-  doesn't get the mask.
-- A `(path, class)` key in `cache_writers` or `attention_mask_consumers` that matches no member in the layers of
-  `layer_cls`. The function can't check such a key, so build the model from a configuration in which the member
-  appears.
-
-The function looks for the other problems only when it finds no problem of the first kind, and for the last three only
-in a spec with `skip_support`. To find a wrong `cache_writers` or `attention_mask_consumers` list, it calls the model
-with a short padded prompt and a cache. It doesn't check the skip descriptors themselves. Its docstring describes the
-arguments that the model's `forward` must take and the other limits of the check.
-
 ## Contribute built-in support
 
 Built-in support lives in `transformers.integrations.heterogeneity.supported_models`. To contribute support for a new
