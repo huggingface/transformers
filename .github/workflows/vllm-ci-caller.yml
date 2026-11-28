@@ -80,27 +80,59 @@ jobs:
       - name: Install the debug capture (g3dbg)
         run: uv pip install ./transformers/.github/g3dbg || pip install ./transformers/.github/g3dbg
 
-      - name: "Test: gemma3-test_case21 x10 with debug capture"
-        if: ${{ !cancelled() }}
+      - name: "Test: gemma3-test_case21 run 1 with debug capture"
         working-directory: vllm
         run: |
-          # 10 runs: same commits and environment; each run writes inputs / intermediate tensors / logits of both
-          # sides (transformers in the pytest process, vLLM in its engine processes) to /tmp/g3dbg/run_<i>
+          # each run writes inputs / intermediate tensors / logits of both sides (transformers in the pytest process,
+          # vLLM in its engine processes) to /tmp/g3dbg/run_<i>; run 1 is uploaded on its own to check the capture early
           mkdir -p /tmp/g3dbg
-          echo "nproc=$(nproc)"
+          echo "nproc=$(nproc)"; nproc > /tmp/g3dbg/nproc.txt; lscpu > /tmp/g3dbg/lscpu.txt 2>&1 || true
           rc=0
-          for i in $(seq 10); do
+          for i in $(seq 1 1); do
             echo "=== run $i"
-            G3DBG_DIR=/tmp/g3dbg/run_$i pytest -v -s -p no:randomly -p g3dbg.pytest_plugin               tests/models/multimodal/generation/test_common.py               -m "not cpu_model" -k "test_single_image_models and [gemma3-test_case21]"               > /tmp/g3dbg/pytest_run_$i.log 2>&1 && status=PASSED || { status=FAILED; rc=1; }
-            echo "run $i: $status"
+            G3DBG_DIR=/tmp/g3dbg/run_$i pytest -v -s -p no:randomly -p g3dbg.pytest_plugin \
+              tests/models/multimodal/generation/test_common.py \
+              -m "not cpu_model" -k "test_single_image_models and [gemma3-test_case21]" \
+              > /tmp/g3dbg/pytest_run_$i.log 2>&1 && status=PASSED || { status=FAILED; rc=1; }
             mkdir -p /tmp/g3dbg/run_$i && echo $status > /tmp/g3dbg/run_$i/status.txt
-            tail -3 /tmp/g3dbg/pytest_run_$i.log
+            mv /tmp/g3dbg/pytest_run_$i.log /tmp/g3dbg/run_$i/pytest.log
+            echo "run $i: $status | files: $(find /tmp/g3dbg/run_$i -type f | wc -l) | capture errors: $(cat /tmp/g3dbg/run_$i/capture_errors.txt 2>/dev/null | wc -l) lines"
+            tail -2 /tmp/g3dbg/run_$i/pytest.log
           done
-          exit $rc
+          exit 0
 
-      - name: Upload the debug capture
+      - name: Upload run 1
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: g3dbg
+          name: g3dbg_run_1
+          path: |
+            /tmp/g3dbg/run_1
+            /tmp/g3dbg/nproc.txt
+            /tmp/g3dbg/lscpu.txt
+
+      - name: "Test: gemma3-test_case21 runs 2-10 with debug capture"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: |
+          rc=0
+          for i in $(seq 2 10); do
+            echo "=== run $i"
+            G3DBG_DIR=/tmp/g3dbg/run_$i pytest -v -s -p no:randomly -p g3dbg.pytest_plugin \
+              tests/models/multimodal/generation/test_common.py \
+              -m "not cpu_model" -k "test_single_image_models and [gemma3-test_case21]" \
+              > /tmp/g3dbg/pytest_run_$i.log 2>&1 && status=PASSED || { status=FAILED; rc=1; }
+            mkdir -p /tmp/g3dbg/run_$i && echo $status > /tmp/g3dbg/run_$i/status.txt
+            mv /tmp/g3dbg/pytest_run_$i.log /tmp/g3dbg/run_$i/pytest.log
+            echo "run $i: $status | files: $(find /tmp/g3dbg/run_$i -type f | wc -l) | capture errors: $(cat /tmp/g3dbg/run_$i/capture_errors.txt 2>/dev/null | wc -l) lines"
+            tail -2 /tmp/g3dbg/run_$i/pytest.log
+          done
+          exit $rc
+
+      - name: Upload runs 2-10
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: g3dbg_runs_2_10
           path: /tmp/g3dbg
+          if-no-files-found: warn
