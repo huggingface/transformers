@@ -4,28 +4,28 @@
 void load_attention(Attention *a, const DecoderConfig *c, const char *dir, const char *p) {
     size_t q = product(c->heads, c->dim), kv = product(c->kv_heads, c->dim);
     size_t packed = product(q, c->qwen ? 2 : 1);
-    a->q = load_parameter(dir, p, "self_attn.q_proj.weight", packed, c->hidden);
-    a->k = load_parameter(dir, p, "self_attn.k_proj.weight", kv, c->hidden);
-    a->v = load_parameter(dir, p, "self_attn.v_proj.weight", kv, c->hidden);
-    a->o = load_parameter(dir, p, "self_attn.o_proj.weight", c->hidden, q);
+    a->q = load_decoder_parameter(dir, p, "self_attn.q_proj.weight", packed, c->hidden);
+    a->k = load_decoder_parameter(dir, p, "self_attn.k_proj.weight", kv, c->hidden);
+    a->v = load_decoder_parameter(dir, p, "self_attn.v_proj.weight", kv, c->hidden);
+    a->o = load_decoder_parameter(dir, p, "self_attn.o_proj.weight", c->hidden, q);
     if (c->bias) {
-        a->qb = load_parameter(dir, p, "self_attn.q_proj.bias", packed, 0);
-        a->kb = load_parameter(dir, p, "self_attn.k_proj.bias", kv, 0);
-        a->vb = load_parameter(dir, p, "self_attn.v_proj.bias", kv, 0);
-        a->ob = load_parameter(dir, p, "self_attn.o_proj.bias", c->hidden, 0);
+        a->qb = load_decoder_parameter(dir, p, "self_attn.q_proj.bias", packed, 0);
+        a->kb = load_decoder_parameter(dir, p, "self_attn.k_proj.bias", kv, 0);
+        a->vb = load_decoder_parameter(dir, p, "self_attn.v_proj.bias", kv, 0);
+        a->ob = load_decoder_parameter(dir, p, "self_attn.o_proj.bias", c->hidden, 0);
     }
     if (c->qwen) {
-        a->qn = load_parameter(dir, p, "self_attn.q_norm.weight", c->dim, 0);
-        a->kn = load_parameter(dir, p, "self_attn.k_norm.weight", c->dim, 0);
+        a->qn = load_decoder_parameter(dir, p, "self_attn.q_norm.weight", c->dim, 0);
+        a->kn = load_decoder_parameter(dir, p, "self_attn.k_norm.weight", c->dim, 0);
     }
-    a->keys = floats(product(c->capacity, kv));
-    a->values = floats(product(c->capacity, kv));
+    a->keys = tensor_zeros(product(c->capacity, kv));
+    a->values = tensor_zeros(product(c->capacity, kv));
 }
 
 void attention_step(Attention *a, const DecoderConfig *c, const float *x, size_t pos, float *out) {
     size_t h = c->dim, qwidth = c->heads * h, kv = c->kv_heads * h;
     size_t stride = c->qwen ? 2 * h : h;
-    float *q = floats(c->heads * stride), *mixed = floats(qwidth), *scores = floats(pos + 1);
+    float *q = tensor_zeros(c->heads * stride), *mixed = tensor_zeros(qwidth), *scores = tensor_zeros(pos + 1);
     float *k = a->keys + pos * kv, *v = a->values + pos * kv;
     linear(q, x, a->q, a->qb, c->hidden, c->heads * stride);
     linear(k, x, a->k, a->kb, c->hidden, kv);
@@ -44,11 +44,10 @@ void attention_step(Attention *a, const DecoderConfig *c, const float *x, size_t
         size_t offset = i / (c->heads / c->kv_heads) * h;
         attention_head(mixed + i*h, head, a->keys + offset, a->values + offset, h, kv, pos+1, scores);
         if (c->qwen)
-            for (size_t j = 0; j < h; ++j)
-                mixed[i * h + j] *= sigmoid32(head[h + j]);
+            sigmoid_product(mixed + i * h, head + h, h);
     }
     linear(out, mixed, a->o, a->ob, qwidth, c->hidden);
-    free(scores);
-    free(mixed);
-    free(q);
+    tensor_free(scores);
+    tensor_free(mixed);
+    tensor_free(q);
 }

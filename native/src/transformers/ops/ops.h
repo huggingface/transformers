@@ -11,4 +11,20 @@ void attention_head(float *out, const float *head, const float *keys, const floa
                     size_t h, size_t stride, size_t tokens, float *scores);
 void gated_delta_update(float *y, float *state, const float *q, const float *k, const float *v,
                         size_t kh, size_t vh, float decay, float beta, float *delta);
+
+/* Decoder tensors belong to the linked backend. adopt transfers ownership
+ * of a malloc-backed, host-side FP32 checkpoint buffer. */
+float *adopt(float *host, size_t count);
+float *tensor_zeros(size_t count);
+void tensor_free(float *ptr);
+void tensor_copy(float *dst, const float *src, size_t count);
+size_t top_token(const float *logits, size_t count);
+void residual(float *x, const float *y, size_t count);
+void silu_product(float *out, const float *gate, const float *value, size_t count);
+void sigmoid_product(float *out, const float *gate, size_t count);
+void conv_step(float *qkv, float *history, const float *weight, size_t channels, size_t kernel);
+void unit_vector(float *x, size_t n, float scale);
+void delta_head(float *y, float *state, const float *q, const float *k, const float *v,
+                size_t kh, size_t vh, const float *a, const float *dt_bias,
+                const float *log_a, const float *b);
 #endif

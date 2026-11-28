@@ -30,6 +30,8 @@ typedef struct {
     float *embeddings, *norm, *head;
 } Decoder;
 
+float *load_decoder_parameter(const char *dir, const char *prefix, const char *name, size_t rows, size_t cols);
+float *unpack_decoder_parameter(Tensor *tensor, size_t count);
 void load_attention(Attention *a, const DecoderConfig *c, const char *dir, const char *prefix);
 void attention_step(Attention *a, const DecoderConfig *c, const float *x, size_t pos, float *out);
 void load_delta(DeltaNet *d, const DecoderConfig *c, const char *dir, const char *prefix);

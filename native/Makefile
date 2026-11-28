@@ -72,7 +72,7 @@ $(BUILD)/liblightformer_cuda.so: $(SRC)/backends/cuda/rmsnorm.cu $(GPU_HEADERS) 
 $(BUILD)/liblightformer_hip.so: $(SRC)/backends/hip/rmsnorm.hip $(GPU_HEADERS) $(BUILD)/model_format.o | $(BUILD)
 	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -fPIC -shared $< $(BUILD)/model_format.o -o $@
 
-CLI_SRC := $(SRC)/backends/c/attention.c $(SRC)/backends/c/gated_delta.c \
+CLI_SRC := $(SRC)/backends/c/decoder_ops.c $(SRC)/backends/c/attention.c $(SRC)/backends/c/gated_delta.c \
            $(SRC)/configuration_utils.c $(SRC)/ops/ops.c \
            $(SRC)/cli/main.c $(SRC)/utils/json.c $(SRC)/core_model_loading.c \
            $(SRC)/generation/utils.c $(SRC)/modeling_utils.c $(SRC)/modeling_layers.c \
@@ -85,3 +85,22 @@ CLI_HEADERS := $(SRC)/configuration_utils.h $(SRC)/ops/ops.h \
 lightformer: $(BUILD)/lightformer
 $(BUILD)/lightformer: $(CLI_SRC) $(CLI_HEADERS) $(HEADERS) $(BUILD)/liblightformer_cpu.a
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) $(CLI_SRC) $(BUILD)/liblightformer_cpu.a -lm -o $@
+
+# Link the same model and generation code against one tensor backend.
+GPU_CLI_SRC := $(filter-out $(SRC)/backends/c/%.c $(SRC)/ops/ops.c,$(CLI_SRC))
+$(BUILD)/gpu-cli/%.o: %.c $(CLI_HEADERS) $(HEADERS)
+	mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+GPU_CLI_OBJ := $(patsubst %.c,$(BUILD)/gpu-cli/%.o,$(GPU_CLI_SRC))
+.PHONY: lightformer-cuda lightformer-hip
+lightformer-cuda: $(BUILD)/lightformer-cuda
+lightformer-hip: $(BUILD)/lightformer-hip
+$(BUILD)/decoder_cuda.o: $(SRC)/backends/cuda/decoder.cu include/lightformer.h $(SRC)/backends/shared/decoder_gpu.h $(SRC)/ops/ops.h | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $(INCLUDES) -x cu -c $< -o $@
+$(BUILD)/decoder_hip.o: $(SRC)/backends/hip/decoder.hip include/lightformer.h $(SRC)/backends/shared/decoder_gpu.h $(SRC)/ops/ops.h | $(BUILD)
+	$(HIPCC) $(HIPFLAGS) $(INCLUDES) -x hip -c $< -o $@
+$(BUILD)/lightformer-cuda: $(GPU_CLI_OBJ) $(BUILD)/decoder_cuda.o $(BUILD)/cuda.o $(BUILD)/liblightformer_cpu.a
+	$(NVCC) $(NVCCFLAGS) $^ -o $@
+$(BUILD)/lightformer-hip: $(GPU_CLI_OBJ) $(BUILD)/decoder_hip.o $(BUILD)/hip.o $(BUILD)/liblightformer_cpu.a
+	$(HIPCC) $(HIPFLAGS) $^ -o $@

@@ -3,6 +3,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+float *load_decoder_parameter(const char *dir, const char *prefix, const char *name, size_t rows, size_t cols) {
+    size_t count = product(rows, cols ? cols : 1);
+    return adopt(load_parameter(dir, prefix, name, rows, cols), count);
+}
+
+float *unpack_decoder_parameter(Tensor *tensor, size_t count) {
+    return adopt(unpack_parameter(tensor, count), count);
+}
+
 Decoder load_decoder(const char *dir, Json root, size_t capacity) {
     Decoder m = {0};
     DecoderConfig *c = &m.cfg;
@@ -64,14 +73,14 @@ Decoder load_decoder(const char *dir, Json root, size_t capacity) {
     if (embed.file) {
         if (embed.rank != 2 || embed.shape[0] != c->vocab || embed.shape[1] != c->hidden)
             fail("invalid embeddings shape");
-        m.embeddings = unpack_parameter(&embed, product(c->vocab, c->hidden));
+        m.embeddings = unpack_decoder_parameter(&embed, product(c->vocab, c->hidden));
     } else if (!share)
         fail("missing untied embeddings");
     Tensor head = open_optional_tensor(dir, "lm_head.weight");
     if (head.file) {
         if (head.rank != 2 || head.shape[0] != c->vocab || head.shape[1] != c->hidden)
             fail("invalid lm_head");
-        m.head = unpack_parameter(&head, product(c->vocab, c->hidden));
+        m.head = unpack_decoder_parameter(&head, product(c->vocab, c->hidden));
         if (!m.embeddings)
             m.embeddings = m.head;
     } else {
@@ -79,17 +88,17 @@ Decoder load_decoder(const char *dir, Json root, size_t capacity) {
             fail("missing lm_head");
         m.head = m.embeddings;
     }
-    m.norm = load_parameter(dir, prefix, "norm.weight", c->hidden, 0);
+    m.norm = load_decoder_parameter(dir, prefix, "norm.weight", c->hidden, 0);
     m.layer = allocate(c->layers, sizeof(*m.layer));
     for (size_t i = 0; i < c->layers; ++i) {
         char path[100];
         snprintf(path, sizeof(path), "%slayers.%zu.", prefix, i);
         DecoderLayer *l = m.layer + i;
-        l->pre = load_parameter(dir, path, "input_layernorm.weight", c->hidden, 0);
-        l->post = load_parameter(dir, path, "post_attention_layernorm.weight", c->hidden, 0);
-        l->gate = load_parameter(dir, path, "mlp.gate_proj.weight", c->intermediate, c->hidden);
-        l->up = load_parameter(dir, path, "mlp.up_proj.weight", c->intermediate, c->hidden);
-        l->down = load_parameter(dir, path, "mlp.down_proj.weight", c->hidden, c->intermediate);
+        l->pre = load_decoder_parameter(dir, path, "input_layernorm.weight", c->hidden, 0);
+        l->post = load_decoder_parameter(dir, path, "post_attention_layernorm.weight", c->hidden, 0);
+        l->gate = load_decoder_parameter(dir, path, "mlp.gate_proj.weight", c->intermediate, c->hidden);
+        l->up = load_decoder_parameter(dir, path, "mlp.up_proj.weight", c->intermediate, c->hidden);
+        l->down = load_decoder_parameter(dir, path, "mlp.down_proj.weight", c->hidden, c->intermediate);
         if (c->qwen) {
             Json entry = json_next(&types, '[');
             char *kind = string_value(entry);
@@ -112,9 +121,9 @@ size_t decoder_step(Decoder *m, size_t id, size_t pos, int predict) {
     DecoderConfig *c = &m->cfg;
     if (id >= c->vocab || pos >= c->capacity)
         fail("token or position out of range");
-    float *x = floats(c->hidden), *n = floats(c->hidden), *y = floats(c->hidden);
-    float *gate = floats(c->intermediate), *up = floats(c->intermediate);
-    memcpy(x, m->embeddings + id * c->hidden, c->hidden * sizeof(float));
+    float *x = tensor_zeros(c->hidden), *n = tensor_zeros(c->hidden), *y = tensor_zeros(c->hidden);
+    float *gate = tensor_zeros(c->intermediate), *up = tensor_zeros(c->intermediate);
+    tensor_copy(x, m->embeddings + id * c->hidden, c->hidden);
     lf_rmsnorm_scale scale = c->qwen ? LF_RMSNORM_WEIGHT_DELTA : LF_RMSNORM_WEIGHT;
     for (size_t i = 0; i < c->layers; ++i) {
         DecoderLayer *l = m->layer + i;
@@ -123,32 +132,27 @@ size_t decoder_step(Decoder *m, size_t id, size_t pos, int predict) {
             delta_step(&l->delta, c, n, y);
         else
             attention_step(&l->attention, c, n, pos, y);
-        for (size_t j = 0; j < c->hidden; ++j)
-            x[j] += y[j];
+        residual(x, y, c->hidden);
         normalize(n, x, l->post, c->hidden, c->eps, scale);
         linear(gate, n, l->gate, NULL, c->hidden, c->intermediate);
         linear(up, n, l->up, NULL, c->hidden, c->intermediate);
-        for (size_t j = 0; j < c->intermediate; ++j)
-            gate[j] *= sigmoid32(gate[j]) * up[j];
+        silu_product(gate, gate, up, c->intermediate);
         linear(y, gate, l->down, NULL, c->intermediate, c->hidden);
-        for (size_t j = 0; j < c->hidden; ++j)
-            x[j] += y[j];
+        residual(x, y, c->hidden);
     }
     size_t best = 0;
     if (predict) {
         normalize(n, x, m->norm, c->hidden, c->eps, scale);
-        float *logits = floats(c->vocab);
+        float *logits = tensor_zeros(c->vocab);
         linear(logits, n, m->head, NULL, c->hidden, c->vocab);
-        for (size_t j = 1; j < c->vocab; ++j)
-            if (logits[j] > logits[best])
-                best = j;
-        free(logits);
+        best = top_token(logits, c->vocab);
+        tensor_free(logits);
     }
-    free(x);
-    free(n);
-    free(y);
-    free(gate);
-    free(up);
+    tensor_free(x);
+    tensor_free(n);
+    tensor_free(y);
+    tensor_free(gate);
+    tensor_free(up);
     return best;
 }
 
@@ -157,38 +161,38 @@ void free_decoder(Decoder *m) {
         DecoderLayer *l = m->layer + i;
         Attention *a = &l->attention;
         DeltaNet *d = &l->delta;
-        free(l->pre);
-        free(l->post);
-        free(l->gate);
-        free(l->up);
-        free(l->down);
-        free(a->q);
-        free(a->k);
-        free(a->v);
-        free(a->o);
-        free(a->qn);
-        free(a->kn);
-        free(a->qb);
-        free(a->kb);
-        free(a->vb);
-        free(a->ob);
-        free(a->keys);
-        free(a->values);
-        free(d->qkv);
-        free(d->z);
-        free(d->a);
-        free(d->b);
-        free(d->conv);
-        free(d->log_a);
-        free(d->dt);
-        free(d->norm);
-        free(d->out);
-        free(d->history);
-        free(d->state);
+        tensor_free(l->pre);
+        tensor_free(l->post);
+        tensor_free(l->gate);
+        tensor_free(l->up);
+        tensor_free(l->down);
+        tensor_free(a->q);
+        tensor_free(a->k);
+        tensor_free(a->v);
+        tensor_free(a->o);
+        tensor_free(a->qn);
+        tensor_free(a->kn);
+        tensor_free(a->qb);
+        tensor_free(a->kb);
+        tensor_free(a->vb);
+        tensor_free(a->ob);
+        tensor_free(a->keys);
+        tensor_free(a->values);
+        tensor_free(d->qkv);
+        tensor_free(d->z);
+        tensor_free(d->a);
+        tensor_free(d->b);
+        tensor_free(d->conv);
+        tensor_free(d->log_a);
+        tensor_free(d->dt);
+        tensor_free(d->norm);
+        tensor_free(d->out);
+        tensor_free(d->history);
+        tensor_free(d->state);
     }
     if (m->head != m->embeddings)
-        free(m->head);
-    free(m->embeddings);
-    free(m->norm);
+        tensor_free(m->head);
+    tensor_free(m->embeddings);
+    tensor_free(m->norm);
     free(m->layer);
 }

@@ -16,8 +16,7 @@ The default output is the decoded continuation. Use `--json` to include the
 prompt IDs and generated IDs. The CLI uses greedy decoding on a single text
 prompt, with an incremental KV cache and, for Qwen3.5, per-layer convolution
 and Gated DeltaNet state. It stops at EOS or the requested token count.
-Chat templates, image inputs, stochastic sampling and GPU execution of the
-complete decoder are outside this path.
+Chat templates, image inputs and stochastic sampling are outside this path.
 
 | Tested checkpoint | Revision | Five-token continuation for “Once upon a time” |
 | --- | --- | --- |
@@ -31,6 +30,41 @@ Generation promotes F16/BF16 checkpoint weights to FP32 once at startup and
 computes in FP32. Budget about four bytes per text parameter plus tokenizer
 tables, recurrent state and the KV cache for the requested context. Earlier
 inspection/projection commands continue to expose their original dtype paths.
+
+### Generate text on NVIDIA or AMD GPUs
+
+Build one executable for the target GPU. The examples target an RTX 4070 Ti
+and an AMD gfx1030 device. Set the architecture flags for your hardware.
+
+```sh
+make -C native lightformer-cuda NVCC=/usr/local/cuda/bin/nvcc NVCCFLAGS='-O2 -arch=sm_89'
+make -C native lightformer-hip HIPFLAGS='-O2 --offload-arch=gfx1030'
+native/build/lightformer-cuda generate /path/to/checkpoint 'Once upon a time' --max-new-tokens 16 --json
+native/build/lightformer-hip generate /path/to/checkpoint 'Once upon a time' --max-new-tokens 16 --json
+```
+
+The GPU holds FP32 decoder weights, KV cache, recurrent state and activations.
+Device kernels handle the embedding row copy, projections, normalization, RoPE,
+attention, convolution, gated delta update, MLP, residuals, output head and
+greedy selection. The host loads checkpoints, tokenizes text, schedules kernels
+and reads back the winning ID for each prediction. The model and context must fit
+in device memory. Both GPU targets use their platform runtime and native kernels
+without BLAS or an inference framework.
+
+For each binary on a machine with the corresponding device, run the following
+with the pinned checkpoints from **Reference validation**. The CPU and CUDA runs
+matched Transformers for all three prompts on every checkpoint, checking prompt
+IDs, generated IDs and decoded text. The HIP executable was compiled and linked
+for gfx1030 using Debian bookworm hipcc; AMD runtime parity is pending.
+
+```sh
+binary=native/build/lightformer-cuda  # or lightformer / lightformer-hip in the same directory
+LIGHTFORMER_BINARY="$binary" python3 native/tests/test_generate_cli.py
+for prompt in 'Once upon a time' 'España  42: París' 'The capital of France is Paris. The capital of Spain is'; do
+    PYTHONPATH=src python native/tests/check_generation.py --binary "$binary" --prompt "$prompt" --count 16 \
+        /tmp/lf-stories15m /tmp/lf-smollm2-135m /tmp/lf-qwen35 || exit 1
+done
+```
 
 ### Layout
 
@@ -58,8 +92,8 @@ signatures in [include/lightformer.h](include/lightformer.h). Add the counterpar
 of an upstream module when its first native operation is ported.
 
 CPU generation builds independently with the system C toolchain and links to
-libc and libm. GPU builds require their platform SDK and driver. Current GPU
-coverage is RMSNorm. See the tests below for independent HF reference checks.
+libc and libm. GPU builds require their platform SDK and driver. The three decoder executables share the C model and generation code and link their
+respective tensor backend at build time.
 
 ### Reference validation
 
@@ -124,7 +158,7 @@ static library in `native/build/`. Set `NVCCFLAGS="-O2 -arch=sm_89"` or
 [The C API](include/lightformer.h) accepts host pointers on CPU and
 caller-owned device pointers on GPU. The CUDA and HIP entry points compile
 the same reduction kernel for their respective platforms. The caller chooses
-where to execute each call and when to transfer data. The generation command below runs the full text decoder on CPU.
+where to execute each call and when to transfer data. The generation binaries place the whole text decoder on their selected device.
 Automatic layer offloading is future work.
 
 

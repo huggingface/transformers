@@ -10,7 +10,7 @@ static float *load_conv(const char *dir, const char *prefix, size_t channels, si
     Tensor t = open_tensor(dir, key);
     if (t.rank != 3 || t.shape[0] != channels || t.shape[1] != 1 || t.shape[2] != kernel)
         fail("unexpected convolution shape");
-    return unpack_parameter(&t, product(channels, kernel));
+    return unpack_decoder_parameter(&t, product(channels, kernel));
 }
 
 void configure_qwen(DecoderConfig *c, Json j) {
@@ -32,46 +32,29 @@ static size_t channels(const DecoderConfig *c) {
 
 void load_delta(DeltaNet *d, const DecoderConfig *c, const char *dir, const char *p) {
     size_t ch = channels(c), v = product(c->value_dim, c->value_heads);
-    d->qkv = load_parameter(dir, p, "linear_attn.in_proj_qkv.weight", ch, c->hidden);
-    d->z = load_parameter(dir, p, "linear_attn.in_proj_z.weight", v, c->hidden);
-    d->a = load_parameter(dir, p, "linear_attn.in_proj_a.weight", c->value_heads, c->hidden);
-    d->b = load_parameter(dir, p, "linear_attn.in_proj_b.weight", c->value_heads, c->hidden);
-    d->log_a = load_parameter(dir, p, "linear_attn.A_log", c->value_heads, 0);
-    d->dt = load_parameter(dir, p, "linear_attn.dt_bias", c->value_heads, 0);
+    d->qkv = load_decoder_parameter(dir, p, "linear_attn.in_proj_qkv.weight", ch, c->hidden);
+    d->z = load_decoder_parameter(dir, p, "linear_attn.in_proj_z.weight", v, c->hidden);
+    d->a = load_decoder_parameter(dir, p, "linear_attn.in_proj_a.weight", c->value_heads, c->hidden);
+    d->b = load_decoder_parameter(dir, p, "linear_attn.in_proj_b.weight", c->value_heads, c->hidden);
+    d->log_a = load_decoder_parameter(dir, p, "linear_attn.A_log", c->value_heads, 0);
+    d->dt = load_decoder_parameter(dir, p, "linear_attn.dt_bias", c->value_heads, 0);
     d->conv = load_conv(dir, p, ch, c->conv);
-    d->norm = load_parameter(dir, p, "linear_attn.norm.weight", c->value_dim, 0);
-    d->out = load_parameter(dir, p, "linear_attn.out_proj.weight", c->hidden, v);
-    d->history = floats(product(ch, c->conv));
-    d->state = floats(product(v, c->key_dim));
-}
-
-static void unit_vector(float *x, size_t n, float scale) {
-    float sum = 0;
-    for (size_t i = 0; i < n; ++i)
-        sum += x[i] * x[i];
-    scale /= sqrtf(sum + 1e-6f);
-    for (size_t i = 0; i < n; ++i)
-        x[i] *= scale;
+    d->norm = load_decoder_parameter(dir, p, "linear_attn.norm.weight", c->value_dim, 0);
+    d->out = load_decoder_parameter(dir, p, "linear_attn.out_proj.weight", c->hidden, v);
+    d->history = tensor_zeros(product(ch, c->conv));
+    d->state = tensor_zeros(product(v, c->key_dim));
 }
 
 void delta_step(DeltaNet *d, const DecoderConfig *c, const float *x, float *out) {
     size_t ch = channels(c), kh = c->key_dim, vh = c->value_dim;
     size_t kw = c->key_heads * kh, vw = c->value_heads * vh;
-    float *qkv = floats(ch), *z = floats(vw), *result = floats(vw);
-    float *a = floats(c->value_heads), *b = floats(c->value_heads), *delta = floats(vh);
+    float *qkv = tensor_zeros(ch), *z = tensor_zeros(vw), *result = tensor_zeros(vw);
+    float *a = tensor_zeros(c->value_heads), *b = tensor_zeros(c->value_heads);
     linear(qkv, x, d->qkv, NULL, c->hidden, ch);
     linear(z, x, d->z, NULL, c->hidden, vw);
     linear(a, x, d->a, NULL, c->hidden, c->value_heads);
     linear(b, x, d->b, NULL, c->hidden, c->value_heads);
-    for (size_t i = 0; i < ch; ++i) {
-        float *history = d->history + i * c->conv;
-        memmove(history, history + 1, (c->conv - 1) * sizeof(float));
-        history[c->conv - 1] = qkv[i];
-        float sum = 0;
-        for (size_t j = 0; j < c->conv; ++j)
-            sum += history[j] * d->conv[i * c->conv + j];
-        qkv[i] = sum * sigmoid32(sum);
-    }
+    conv_step(qkv, d->history, d->conv, ch, c->conv);
     for (size_t i = 0; i < c->key_heads; ++i) {
         unit_vector(qkv + i * kh, kh, 1 / sqrtf(kh));
         unit_vector(qkv + kw + i * kh, kh, 1);
@@ -80,21 +63,14 @@ void delta_step(DeltaNet *d, const DecoderConfig *c, const float *x, float *out)
         size_t group = h / (c->value_heads / c->key_heads);
         float *q = qkv + group * kh, *k = q + kw, *v = qkv + 2 * kw + h * vh;
         float *state = d->state + h * vh * kh, *y = result + h * vh;
-        float dt = a[h] + d->dt[h];
-        float softplus = fmaxf(dt, 0) + log1pf(expf(-fabsf(dt)));
-        float decay = expf(-expf(d->log_a[h]) * softplus), beta = sigmoid32(b[h]);
-        gated_delta_update(y, state, q, k, v, kh, vh, decay, beta, delta);
+        delta_head(y, state, q, k, v, kh, vh, a + h, d->dt + h, d->log_a + h, b + h);
         normalize(y, y, d->norm, vh, c->eps, LF_RMSNORM_WEIGHT);
-        for (size_t j = 0; j < vh; ++j) {
-            float gate = z[h * vh + j];
-            y[j] *= gate * sigmoid32(gate);
-        }
+        silu_product(y, z + h * vh, y, vh);
     }
     linear(out, result, d->out, NULL, vw, c->hidden);
-    free(qkv);
-    free(z);
-    free(result);
-    free(a);
-    free(b);
-    free(delta);
+    tensor_free(qkv);
+    tensor_free(z);
+    tensor_free(result);
+    tensor_free(a);
+    tensor_free(b);
 }

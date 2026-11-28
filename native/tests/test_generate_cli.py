@@ -1,5 +1,6 @@
 """Native greedy decoding on a tiny local checkpoint, with no HF packages."""
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -32,7 +33,7 @@ class GenerateTest(unittest.TestCase):
         tensor_file(self.path / "model.safetensors", weights)
 
     def run_cli(self, n):
-        return subprocess.run([BIN, "generate", self.path, "a", "--max-new-tokens", str(n), "--json"],
+        return subprocess.run([os.environ.get("LIGHTFORMER_BINARY", BIN), "generate", self.path, "a", "--max-new-tokens", str(n), "--json"],
                               capture_output=True, text=True)
 
     def test_cache_and_last_context_slot(self):
