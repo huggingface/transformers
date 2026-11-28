@@ -1,0 +1,92 @@
+name: "[Temporary] MIC indexer flakiness (PR #51202)"
+
+# Are DeepSeek-V4-Flash-0731-mic / Qwen3.8-Flash-Next-mic (prototypes fleet, bfloat16) flaky on main and on PR #51202?
+# Same runner group, container, installs and env as pr-ci / fast-integration / transformers (transformers-ci ca2e2ae).
+# One job per commit, 50 runs each, every `torch.topk` call captured (.github/micdbg/sitecustomize.py).
+on:
+  push:
+    branches:
+      - mic_indexer_dbg*
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: "${{ matrix.commit.name }}: 2 contracts x50"
+    strategy:
+      fail-fast: false
+      matrix:
+        commit:
+          - { name: main, merge: "" }
+          - { name: pr51202, merge: "317d362ecce1c38e286d6b427eaeaab57ff964bb" }
+    runs-on:
+      group: aws-m8i-l-cache
+    timeout-minutes: 240
+    container:
+      image: huggingface/transformers-torch-light
+      options: "--shm-size=16gb"
+    env:
+      DOC_BUILDER_SHA: c69e96c087165ba49b1788e0c3464654dd60253c
+      HF_HOME: /tmp/hf_home
+      HF_HUB_DISABLE_PROGRESS_BARS: 1
+      PYTHONUNBUFFERED: 1
+      OMP_NUM_THREADS: 4
+      FLEET_REVISION: 829d0352c0656794e85faf7f2d8f9f09287d7ee8
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Code under test (main = e5bbd1d6fe, or its merge with the PR head = the PR CI merge commit 35051a8b53)
+        env:
+          MERGE: ${{ matrix.commit.merge }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.name ci && git config --global user.email ci@localhost
+          if [ -n "$MERGE" ]; then
+            git fetch -q origin "$MERGE"
+            git merge -q --no-edit FETCH_HEAD
+          fi
+          git fetch -q origin e5bbd1d6fe33295fa200d34dabfbc20579d249cf 35051a8b5349795b6bf432715cec70aef5910048 || true
+          expected=$([ -n "$MERGE" ] && echo 35051a8b5349795b6bf432715cec70aef5910048 || echo e5bbd1d6fe33295fa200d34dabfbc20579d249cf)
+          echo "src tree: $(git rev-parse HEAD:src) | expected ($expected): $(git rev-parse $expected:src)"
+          [ "$(git rev-parse HEAD:src)" = "$(git rev-parse $expected:src)" ] || { echo "src differs from $expected"; exit 1; }
+
+      - name: Install (as the PR CI job)
+        run: |
+          uv pip install -e .
+          uv pip install "transformers-ci[contracts,otel] @ git+https://github.com/huggingface/transformers-ci@ca2e2ae585a9bb60eecb0cbd8250535f5f43660e"
+          uv pip install timm jsonschema fugashi unidic-lite "git+https://github.com/huggingface/doc-builder@$DOC_BUILDER_SHA"
+          mkdir -p /tmp/micdbg
+          { echo "nproc=$(nproc)"; lscpu; pip freeze; } > /tmp/micdbg/env.txt 2>&1
+          echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores"
+
+      - name: Run 1 (uploaded on its own, to check the capture early)
+        run: |
+          export PYTHONPATH="$PWD/src:$PWD/.github/micdbg"
+          bash .github/micdbg/run_contracts.sh 1 1 || true
+
+      - name: Upload run 1
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: micdbg_${{ matrix.commit.name }}_run_1
+          path: |
+            /tmp/micdbg/run_1
+            /tmp/micdbg/env.txt
+            /tmp/micdbg/summary.txt
+
+      - name: Runs 2-50
+        if: ${{ !cancelled() }}
+        run: |
+          export PYTHONPATH="$PWD/src:$PWD/.github/micdbg"
+          bash .github/micdbg/run_contracts.sh 2 50
+
+      - name: Upload all runs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: micdbg_${{ matrix.commit.name }}_all
+          path: /tmp/micdbg
