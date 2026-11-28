@@ -1,0 +1,51 @@
+name: "[Temporary] gemma3 bf16 CPU non-determinism: which op"
+
+# transformers only: 6 fresh processes, each one gemma-3-4b-it prefill (bf16, 16 threads) with a sha256 of every module's
+# output; the first module whose output differs across processes is the non-deterministic op.
+on:
+  push:
+    branches:
+      - g3_op_dbg*
+
+permissions:
+  contents: read
+
+jobs:
+  prefill:
+    name: "gemma3 prefill x6, per-module fingerprints"
+    runs-on:
+      group: aws-m8i-8xl-cache
+    timeout-minutes: 60
+    container:
+      image: huggingface/transformers-torch-light
+      options: "--shm-size=16gb -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    env:
+      HF_HOME: /mnt/cache
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+      HF_HUB_DISABLE_PROGRESS_BARS: 1
+      PYTHONUNBUFFERED: 1
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install (torch 2.14.0+cpu as in the flaky runs, transformers from this checkout)
+        run: |
+          uv pip install "torch==2.14.0" torchvision --index-url https://download.pytorch.org/whl/cpu
+          uv pip install -e ".[vision,sentencepiece]"
+          echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores"
+
+      - name: 6 prefills in fresh processes
+        run: |
+          mkdir -p /tmp/g3op
+          for i in 1 2 3 4 5 6; do python .github/g3op/run_prefill.py /tmp/g3op/run_$i.json; done
+
+      - name: Compare
+        run: python .github/g3op/compare.py /tmp/g3op | tee /tmp/g3op/compare.txt
+
+      - name: Upload
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: g3op
+          path: /tmp/g3op
