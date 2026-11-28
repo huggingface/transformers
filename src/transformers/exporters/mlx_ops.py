@@ -710,17 +710,44 @@ if is_mlx_available():
 
 
 def to_mlx(tensor: torch.Tensor) -> mx.array:
-    """A torch tensor as an MLX array, through host memory. NumPy has no bfloat16: its bits cross as int16."""
+    """A torch tensor as an MLX array: the array itself for a view `to_torch` made, else a copy through host memory.
+    NumPy has no bfloat16: its bits cross as int16."""
+    if (array := getattr(tensor, "_mlx_array", None)) is not None:
+        return array
     tensor = tensor.detach().cpu()
     if tensor.dtype == torch.bfloat16:
         return mx.array(tensor.view(torch.int16).numpy()).view(mx.bfloat16)
     return mx.array(tensor.numpy())
 
 
-def to_torch(array: mx.array) -> torch.Tensor:
-    """An evaluated MLX array as a torch tensor sharing its memory, which keeps the array alive."""
+class _CudaArrayInterface:
+    """A CUDA pointer as `__cuda_array_interface__`, for torch to view: its layout too, as an MLX output can be a strided
+    slice of another (a question-answering head's `start_logits` and `end_logits`)."""
+
+    def __init__(self, tensor: torch.Tensor):
+        array = tensor.numpy()
+        self.__cuda_array_interface__ = {
+            "shape": array.shape,
+            "typestr": array.dtype.str,
+            "data": (tensor.data_ptr(), False),
+            "strides": array.strides,
+            "version": 3,
+        }
+
+
+def to_torch(array: mx.array, device: torch.device | str = "cpu") -> torch.Tensor:
+    """An evaluated MLX array as a torch tensor on `device` sharing its memory, which keeps the array alive and gives it
+    back to `to_mlx`. MLX's CUDA arrays are in unified memory, which a CUDA tensor views too; another device (MPS) gets
+    a copy. NumPy has no bfloat16: its bits cross as int16."""
     import numpy as np
 
-    if array.dtype == mx.bfloat16:
-        return torch.from_numpy(np.asarray(memoryview(array.view(mx.int16)))).view(torch.bfloat16)
-    return torch.from_numpy(np.asarray(memoryview(array)))
+    device = torch.device(device)
+    bf16 = array.dtype == mx.bfloat16
+    tensor = torch.from_numpy(np.asarray(memoryview(array.view(mx.int16) if bf16 else array)))
+    if device.type == "cuda" and mx.cuda.is_available():
+        tensor = torch.as_tensor(_CudaArrayInterface(tensor), device=device)
+    elif device.type != "cpu":
+        return (tensor.view(torch.bfloat16) if bf16 else tensor).to(device)
+    tensor = tensor.view(torch.bfloat16) if bf16 else tensor
+    tensor._mlx_array = array
+    return tensor
