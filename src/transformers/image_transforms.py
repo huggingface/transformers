@@ -439,7 +439,12 @@ def normalize(
     if input_data_format == ChannelDimension.LAST:
         image = (image - mean) / std
     else:
-        image = ((image.T - mean) / std).T
+        # For channels-first, move channel axis to last for broadcasting,
+        # then move it back. This works for both 3D (C, H, W) and 4D (N, C, H, W).
+        channel_axis = get_channel_dimension_axis(image, input_data_format=input_data_format)
+        image = np.moveaxis(image, channel_axis, -1)
+        image = (image - mean) / std
+        image = np.moveaxis(image, -1, channel_axis)
 
     image = to_channel_dimension_format(image, data_format, input_data_format) if data_format is not None else image
     return image
