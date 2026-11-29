@@ -314,6 +314,22 @@ class ImageTransformsTester(unittest.TestCase):
         self.assertEqual(normalized_image.dtype, np.float32)
         self.assertTrue(np.allclose(normalized_image, expected_image, atol=1e-6))
 
+        # Batched channels-first input must be normalized per channel, not just for 3D (C, H, W) inputs.
+        image = np.zeros((2, 3, 2, 2), dtype=np.float32)
+        for c in range(3):
+            image[:, c, :, :] = c * 10.0
+        mean = (0.0, 10.0, 20.0)
+        std = (1.0, 1.0, 1.0)
+        expected_image = np.zeros_like(image)
+        for c in range(3):
+            expected_image[:, c, :, :] = (c * 10.0 - mean[c]) / std[c]
+
+        for kwargs in ({}, {"input_data_format": "channels_first"}):
+            normalized_image = normalize(image, mean=mean, std=std, **kwargs)
+            self.assertIsInstance(normalized_image, np.ndarray)
+            self.assertEqual(normalized_image.shape, (2, 3, 2, 2))
+            self.assertTrue(np.allclose(normalized_image, expected_image, atol=1e-6))
+
     def test_center_crop(self):
         image = np.random.randint(0, 256, (3, 224, 224))
 

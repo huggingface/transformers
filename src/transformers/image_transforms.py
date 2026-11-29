@@ -439,7 +439,7 @@ def normalize(
     if input_data_format == ChannelDimension.LAST:
         image = (image - mean) / std
     else:
-        image = ((image.T - mean) / std).T
+        image = np.moveaxis((np.moveaxis(image, channel_axis, -1) - mean) / std, -1, channel_axis)
 
     image = to_channel_dimension_format(image, data_format, input_data_format) if data_format is not None else image
     return image
