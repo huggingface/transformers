@@ -1,5 +1,7 @@
-name: "[Temporary] chase: torch CPU cos non-reproducibility (gemma3 global RoPE)"
+name: "[Temporary] chase: torch CPU cos/sin non-reproducibility across torch versions"
 
+# Per pod (4 pods): for torch 2.14.0, then the latest 2.14.x, 2.15.x, 2.13.x, 2.12.x (latest patch of each, installed in turn on the SAME pod),
+# 200 fresh processes computing gemma3's global-RoPE cos and sin with 16 threads vs 1 thread.
 on:
   push:
     branches:
@@ -10,14 +12,14 @@ permissions:
 
 jobs:
   chase:
-    name: "pod ${{ matrix.pod }}: cos x200 fresh processes"
+    name: "pod ${{ matrix.pod }}: cos/sin x200 per torch version"
     strategy:
       fail-fast: false
       matrix:
         pod: [1, 2, 3, 4]
     runs-on:
       group: aws-m8i-8xl-cache
-    timeout-minutes: 40
+    timeout-minutes: 120
     container:
       image: huggingface/transformers-torch-light
       options: "--shm-size=16gb"
@@ -28,17 +30,39 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install torch 2.14.0+cpu
+      - name: Pod info
         run: |
-          uv pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
           mkdir -p /tmp/chase
-          { lscpu; echo; nproc; cat /proc/cpuinfo | grep -m1 microcode; } > /tmp/chase/lscpu.txt
-          echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores, $(grep -m1 microcode /proc/cpuinfo)"
+          { lscpu; echo; nproc; grep -m1 microcode /proc/cpuinfo; python --version; } > /tmp/chase/lscpu.txt 2>&1
+          echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores, $(grep -m1 microcode /proc/cpuinfo), $(python --version)"
 
-      - name: 200 fresh processes (16 threads)
-        run: |
-          for i in $(seq 200); do python .github/g3chase/chase.py 16 /tmp/chase; done
-          python .github/g3chase/chase_analyze.py /tmp/chase | tee /tmp/chase/analysis.txt
+      - name: torch 2.14.0 (exact, as in the flaky runs)
+        continue-on-error: true
+        run: bash .github/g3chase/run_version.sh 2.14.0
+
+      - name: torch 2.14.x
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bash .github/g3chase/run_version.sh 2.14
+
+      - name: torch 2.15.x
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bash .github/g3chase/run_version.sh 2.15
+
+      - name: torch 2.13.x
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bash .github/g3chase/run_version.sh 2.13
+
+      - name: torch 2.12.x
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bash .github/g3chase/run_version.sh 2.12
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: cat /tmp/chase/*/analysis.txt 2>/dev/null || true
 
       - name: Upload
         if: ${{ always() }}
