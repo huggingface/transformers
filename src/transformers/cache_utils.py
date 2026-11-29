@@ -284,6 +284,16 @@ class DynamicSlidingWindowLayer(DynamicLayer):
         minimal working size, i.e. `sliding_window - 1` if they reached the sliding window length. This means that `crop(0)` will not
         necessarily always be a no-op, as it may still remove useless states (i.e. states that are not needed for the next `forward`).
         """
+        # Nothing to do if the layer is not initialized (can happen with KV sharing, or when crop is called before any update)
+        if not self.is_initialized:
+            return
+        # Validate tokens_to_remove sign
+        if tokens_to_remove > 0:
+            raise ValueError(
+                f"Calling crop with a positive value ({tokens_to_remove}) is not supported. "
+                "Please use a negative integer to remove that number of tokens from the cache instead."
+            )
+
         # If we are beyond the sliding window, we need to be more careful
         if self.get_seq_length() >= self.sliding_window:
             if not self.record_past:
