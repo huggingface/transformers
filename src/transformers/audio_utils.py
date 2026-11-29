@@ -1294,8 +1294,7 @@ def spectrogram_batch(
         [
             np.pad(waveform, (0, max_length - len(waveform)), mode="constant", constant_values=0)
             for waveform in waveform_list
-        ],
-        dtype=dtype,
+        ]
     )
 
     # Promote to float64, since np.fft uses float64 internally

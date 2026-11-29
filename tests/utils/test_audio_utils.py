@@ -1021,6 +1021,14 @@ class AudioUtilsFunctionTester(unittest.TestCase):
         )
         self.assertEqual(spec.shape, (512, 183))
 
+    def test_spectrogram_batch_preserves_float64_waveforms(self):
+        waveform = np.linspace(-1.0, 1.0, 500, dtype=np.float64)
+        window = window_function(64, "hann")
+        kwargs = {"frame_length": 64, "hop_length": 32, "fft_length": 128, "power": 2.0}
+        expected = spectrogram(waveform, window, **kwargs)
+        actual = spectrogram_batch([waveform], window, **kwargs)[0]
+        np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-12)
+
     def test_spectrogram_batch_shapes(self):
         waveform_list = self._load_datasamples(3)
 
