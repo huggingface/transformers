@@ -53,6 +53,11 @@ TOKEN_POINT_OPEN_STRING = "<0x02>"  # <point>
 TOKEN_POINT_CLOSE_STRING = "<0x03>"  # </point>
 BEGINNING_OF_ANSWER_STRING = "<0x04>"  # <boa>
 
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_REGION = re.compile(
+    rf"<box>\s*({_NUMBER}(?:\s*,\s*{_NUMBER}){{3}})\s*</box>|<point>\s*({_NUMBER}\s*,\s*{_NUMBER})\s*</point>"
+)
+
 
 # Simplified assuming self.crop_top = self.padding_top = 0
 def original_to_transformed_h_coords(original_coords, scale_h):
@@ -113,7 +118,7 @@ def _segment_prompt_into_text_token_conversions(prompt: str) -> list:
     return prompt_text_list
 
 
-def transform_within_tags(text: str, scale_factor: float) -> str:
+def _coordinate_tokens(text: str, scale_factor: float) -> list[str]:
     """
     Given a bounding box of the fashion <box>1, 2, 3, 4</box> | <point>1, 2</point> This function is responsible for
     converting 1, 2, 3, 4 into tokens of 1 2 3 4 without any commas.
@@ -143,8 +148,11 @@ def transform_within_tags(text: str, scale_factor: float) -> str:
         )
     else:
         raise ValueError(f"Invalid number of ints: {len(num_ints)}")
-    tokens = "".join([str(num) for num in num_ints_translated])
-    return token_space_open_string + tokens + token_space_close_string
+    return [token_space_open_string, *(str(num) for num in num_ints_translated), token_space_close_string]
+
+
+def transform_within_tags(text: str, scale_factor: float) -> str:
+    return "".join(_coordinate_tokens(text, scale_factor))
 
 
 def transform_coordinates(text: list[str], scale_factors: list["torch.Tensor"]) -> list[str]:
@@ -287,11 +295,6 @@ class FuyuProcessor(ProcessorMixin):
                 "return_text_replacement_offsets", merged_kwargs["return_text_replacement_offsets"]
             )
 
-            # if there is an image associated with text, process location tags
-            # scale_factor are output from image processor, so we have to do it here
-            if (image_scale_factors := processed_images.get("image_scale_factors")) is not None:
-                sample = [transform_coordinates(sample, scale) for sample, scale in zip(text, image_scale_factors)]
-
             if images_replacements:
                 text, text_replacement_offsets = self.get_text_with_replacements(
                     text,
@@ -304,11 +307,14 @@ class FuyuProcessor(ProcessorMixin):
             else:
                 # encode the text and the placeholders separately, then always pad on the left
                 batch_input_ids, batch_attention_mask = [], []
+                scale_factors = iter(processed_images.get("image_scale_factors", ()))
                 for sample in text:
                     split_sample = re.split(r"(?<=<s>)", sample, maxsplit=1)
-                    prompt_inputs = self.tokenizer(split_sample[-1], **merged_kwargs["text_kwargs"])
-
                     if len(split_sample) == 2:
+                        scale = next(scale_factors, None) if sample.startswith(self.image_token) else None
+                        prompt_inputs = self._tokenize_image_prompt(
+                            split_sample[-1], scale, merged_kwargs["text_kwargs"]
+                        )
                         # strip off the underscore which is always prepended before special image tokens
                         # we are guaranteed that the output are torch tensors
                         placeholder_inputs = self.tokenizer(split_sample[0], **merged_kwargs["text_kwargs"])
@@ -324,6 +330,7 @@ class FuyuProcessor(ProcessorMixin):
                             ).squeeze(0)
                         )
                     else:
+                        prompt_inputs = self.tokenizer(sample, **merged_kwargs["text_kwargs"])
                         batch_input_ids.append(prompt_inputs["input_ids"].squeeze(0))
                         batch_attention_mask.append(prompt_inputs["attention_mask"].squeeze(0))
 
@@ -441,6 +448,26 @@ class FuyuProcessor(ProcessorMixin):
 
         # add BOS token after the image tokens, order kept for BC
         return "".join(image_tokens_with_newlines) + "<s>"
+
+    def _tokenize_image_prompt(self, prompt, scale_factor, text_kwargs):
+        # Coordinates are vocabulary entries: adjacent numbers must remain separate tokens.
+        if scale_factor is None or not _REGION.search(prompt):
+            return self.tokenizer(prompt, **text_kwargs)
+
+        tokens = []
+        start = 0
+        for match in _REGION.finditer(prompt):
+            tokens.extend(self.tokenizer.tokenize(prompt[start : match.start()], add_special_tokens=False))
+            tokens.extend(_coordinate_tokens(match[1] or match[2], scale_factor.item()))
+            start = match.end()
+        tokens.extend(self.tokenizer.tokenize(prompt[start:], add_special_tokens=False))
+        ids = self.tokenizer.convert_tokens_to_ids(tokens)
+
+        _, truncation, max_length, _ = self.tokenizer._get_padding_truncation_strategies(**text_kwargs)
+        if truncation != "do_not_truncate" and len(ids) > max_length:
+            ids = ids[len(ids) - max_length :] if self.tokenizer.truncation_side == "left" else ids[:max_length]
+        input_ids = torch.tensor([ids], dtype=torch.long)
+        return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
 
     @property
     def unused_input_names(self) -> list[str]:

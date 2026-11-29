@@ -69,6 +69,21 @@ class FuyuProcessingTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertTrue("num_image_patches" in output)
         self.assertEqual(len(output["num_image_patches"]), 3)
 
+    def test_grounding_tokens_follow_each_images_scale(self):
+        processor = self.get_processor()
+        processor.tokenizer.add_tokens(["6", "12", "18", "24", "30"])
+        images = [np.zeros((90, 90, 3), dtype=np.uint8), np.zeros((180, 180, 3), dtype=np.uint8)]
+        prompts = ["Read <box>12, 24, 48, 60</box>.", "Describe <point>24, 72</point>."]
+        outputs = processor(text=prompts, images=images, size={"height": 90, "width": 90}, return_tensors="pt")
+
+        for ids, expected in zip(
+            outputs.input_ids,
+            [["<0x00>", "6", "12", "24", "30", "<0x01>"], ["<0x02>", "6", "18", "<0x03>"]],
+        ):
+            expected_ids = processor.tokenizer.convert_tokens_to_ids(expected)
+            start = ids.tolist().index(expected_ids[0])
+            self.assertEqual(ids[start : start + len(expected_ids)].tolist(), expected_ids)
+
     def test_fuyu_processing(self):
         """
         Test to ensure that the standard processing on a gold example matches adept's code.
