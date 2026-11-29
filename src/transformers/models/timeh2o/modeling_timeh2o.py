@@ -398,11 +398,11 @@ class TimeH2OPatchEmbedding(nn.Module):
         self.lookahead_patches = config.lookahead_patches
         if self.equivariant:
             self.proj = TimeH2OParityPatchProjection(patch_length, 1, hidden_size)
-            self.mlp = TimeH2OParityMLP(hidden_size, hidden_size)
+            self.residual = TimeH2OParityMLP(hidden_size, hidden_size)
         else:
             self.proj = nn.Linear(2 * patch_length, hidden_size)
-            self.mlp_in = nn.Linear(hidden_size, hidden_size)
-            self.mlp_out = nn.Linear(hidden_size, hidden_size)
+            self.residual_in = nn.Linear(hidden_size, hidden_size)
+            self.residual_out = nn.Linear(hidden_size, hidden_size)
         self.lookahead = None
         if self.lookahead_patches and self.equivariant:
             self.lookahead = TimeH2OParityPatchProjection(
@@ -427,8 +427,8 @@ class TimeH2OPatchEmbedding(nn.Module):
                 ahead.append(F.pad(features[:, shift:], (0, 0, 0, shift)) * gate)
             embeddings = embeddings + self.lookahead(torch.cat(ahead, dim=-1)) * own
         if self.equivariant:
-            return embeddings + self.mlp(embeddings)
-        return embeddings + self.mlp_out(F.silu(self.mlp_in(embeddings)))
+            return embeddings + self.residual(embeddings)
+        return embeddings + self.residual_out(F.silu(self.residual_in(embeddings)))
 
 
 @auto_docstring
@@ -742,7 +742,8 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
         future_covariate_values (`torch.Tensor` of shape `(batch_size, horizon_length)`, *optional*):
             Known future values of the covariate rows; `NaN` elsewhere.
         future_values (`torch.Tensor` of shape `(batch_size, horizon_length)`, *optional*):
-            Ground truth used to compute the quantile loss.
+            Ground truth used to compute the quantile (pinball) loss, in the model's standardized space. `NaN`
+            entries are ignored.
         horizon_length (`int`, *optional*):
             Number of steps to forecast, rounded up to a whole number of patches and capped at
             `config.horizon_length`. Defaults to `config.horizon_length`.
@@ -756,6 +757,8 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
         horizon_length = min(horizon_length or config.horizon_length, config.horizon_length)
         horizon_steps = -(-horizon_length // patch_length) * patch_length
 
+        # The scaler needs float32 (and float64 internally) even when the weights are in half precision; the scaled
+        # inputs are cast to the model dtype before the embedding.
         context = past_values[..., -(config.context_length // patch_length) * patch_length :].float()
         pad = (-context.shape[-1]) % patch_length
         sequence = F.pad(context, (pad, horizon_steps), value=float("nan"))
@@ -785,7 +788,9 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
         predictions = predictions.permute(0, 2, 1, 3).reshape(batch_size, num_quantiles, -1)
         predictions = predictions[..., -horizon_steps:].sort(dim=1).values
 
-        median_index = list(config.quantiles).index(0.5) if 0.5 in config.quantiles else num_quantiles // 2
+        median_index = list(config.quantiles).index(0.5)
+        # The refined frames are treated as constants (as in the original implementation): gradients reach the
+        # network through the scaled predictions, not through the median feedback.
         loc, scale = refine_forecast_frames(predictions[:, median_index], observed, outputs.loc, outputs.scale, config)
         loc_steps = loc.repeat_interleave(patch_length, -1).unsqueeze(1)
         scale_steps = scale.repeat_interleave(patch_length, -1).unsqueeze(1)
@@ -802,7 +807,13 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
 
         loss = None
         if future_values is not None:
-            loss = self._quantile_loss(forecast, future_values[..., :horizon_length].float(), config.quantiles)
+            # Scale-free loss: compare in the model's standardized `asinh` space, so every series weighs the same.
+            targets = future_values[..., :horizon_steps].float()
+            targets = F.pad(targets, (0, horizon_steps - targets.shape[-1]), value=float("nan"))
+            scaled_targets = torch.asinh((targets[:, None] - loc_steps) / scale_steps)[:, 0]
+            loss = self._quantile_loss(
+                predictions[..., :horizon_length], scaled_targets[..., :horizon_length], config.quantiles
+            )
 
         return TimeH2OOutputForPrediction(
             loss=loss,

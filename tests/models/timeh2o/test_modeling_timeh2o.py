@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import random
+import tempfile
 import unittest
 
 import numpy as np
@@ -43,7 +44,7 @@ class TimeH2OModelTester:
         intermediate_size: int = 64,
         num_attention_heads: int = 2,
         quantiles: list[float] = [0.1, 0.5, 0.9],
-        flip_equivariant: bool = False,
+        flip_equivariant: bool = True,
         lookahead_patches: int = 1,
         is_training: bool = True,
         batch_size: int = 3,
@@ -79,6 +80,7 @@ class TimeH2OModelTester:
             flip_equivariant=self.flip_equivariant,
             lookahead_patches=self.lookahead_patches,
             future_covariate_embed=bool(self.lookahead_patches),
+            variate_attention_every=1,
         )
 
     def get_pipeline_config(self):
@@ -123,6 +125,20 @@ class TimeH2OModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertTrue(torch.isfinite(outputs.quantile_predictions).all())
         # Quantiles are sorted.
         self.assertTrue((outputs.quantile_predictions.diff(dim=1) >= 0).all())
+
+    def test_non_equivariant_variant(self):
+        # The common tests use the flip-equivariant layout of the released checkpoint; cover the plain one here.
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.flip_equivariant = False
+        model = TimeH2OModelForPrediction(config).to(torch_device).eval()
+        with torch.no_grad():
+            outputs = model(**inputs_dict)
+        self.assertTrue(torch.isfinite(outputs.quantile_predictions).all())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir)
+            reloaded = TimeH2OModelForPrediction.from_pretrained(tmp_dir).to(torch_device).eval()
+        with torch.no_grad():
+            torch.testing.assert_close(reloaded(**inputs_dict).quantile_predictions, outputs.quantile_predictions)
 
     def test_missing_values_and_short_horizon(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
@@ -242,10 +258,24 @@ class TimeH2OModelTest(ModelTesterMixin, unittest.TestCase):
 @require_torch
 @slow
 class TimeH2OModelIntegrationTests(unittest.TestCase):
-    @unittest.skip(reason="TODO: enable once the converted checkpoint is available on the Hub")
     def test_inference(self):
-        model = TimeH2OModelForPrediction.from_pretrained("h2oai/timeh2o-v1").to(torch_device)
+        # The original `h2ofm` checkpoint loads as-is; expected values match `h2ofm`'s
+        # `TimeH2O.forecast(..., patch_ensemble=False)` exactly.
+        model = TimeH2OModelForPrediction.from_pretrained("h2oai/timeh2o-v1").to(torch_device).eval()
         past_values = torch.tensor(np.sin(np.arange(200) / 10), dtype=torch.float32, device=torch_device)[None]
         with torch.no_grad():
             outputs = model(past_values=past_values, horizon_length=24)
+
         self.assertEqual(outputs.mean_predictions.shape, (1, 24))
+        self.assertEqual(outputs.quantile_predictions.shape, (1, 9, 24))
+        # fmt: off
+        expected_mean = torch.tensor(
+            [0.9147, 0.9488, 0.9757, 0.9929, 0.9999, 0.9980, 0.9845, 0.9623, 0.9313, 0.8882, 0.8364, 0.7762],
+            device=torch_device,
+        )
+        expected_q10 = torch.tensor([0.9087, 0.9441, 0.9716, 0.9880, 0.9963, 0.9919], device=torch_device)
+        expected_q90 = torch.tensor([0.9189, 0.9539, 0.9821, 0.9971, 1.0061, 1.0018], device=torch_device)
+        # fmt: on
+        torch.testing.assert_close(outputs.mean_predictions[0, :12], expected_mean, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(outputs.quantile_predictions[0, 0, :6], expected_q10, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(outputs.quantile_predictions[0, -1, :6], expected_q90, atol=1e-4, rtol=1e-4)

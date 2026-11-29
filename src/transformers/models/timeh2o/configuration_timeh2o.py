@@ -27,24 +27,24 @@ from ...utils import auto_docstring
 @strict
 class TimeH2OConfig(PreTrainedConfig):
     r"""
-    patch_length (`int`, *optional*, defaults to 32):
+    patch_length (`int`, *optional*, defaults to 16):
         The number of time steps in one patch (token).
-    context_length (`int`, *optional*, defaults to 4096):
+    context_length (`int`, *optional*, defaults to 16384):
         The maximum number of past time steps the model reads. Longer inputs are truncated from the left.
-    horizon_length (`int`, *optional*, defaults to 256):
+    horizon_length (`int`, *optional*, defaults to 1024):
         The number of future time steps decoded in a single forward pass. Must be a multiple of `patch_length`.
     quantiles (`list[float]`, *optional*, defaults to `[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]`):
         The quantile levels predicted for every future time step.
-    lookahead_patches (`int`, *optional*, defaults to 0):
+    lookahead_patches (`int`, *optional*, defaults to 6):
         How many future patches of a known future covariate each token can see.
-    flip_equivariant (`bool`, *optional*, defaults to `False`):
+    flip_equivariant (`bool`, *optional*, defaults to `True`):
         Whether the network is equivariant to flipping the sign of the input series. Hidden channels are split into
         an even and an odd half that are processed by parity-preserving layers.
     variate_attention (`bool`, *optional*, defaults to `True`):
         Whether decoder layers attend across the series (targets and covariates) that share a group id.
-    variate_attention_every (`int`, *optional*, defaults to 1):
+    variate_attention_every (`int`, *optional*, defaults to 4):
         Only every `variate_attention_every`-th decoder layer carries a cross-variate attention block.
-    future_covariate_embed (`bool`, *optional*, defaults to `False`):
+    future_covariate_embed (`bool`, *optional*, defaults to `True`):
         Whether to add a learned role embedding marking rows that are known future covariates.
     rope_theta (`float`, *optional*, defaults to 10000.0):
         The base period of the rotary position embeddings.
@@ -68,21 +68,30 @@ class TimeH2OConfig(PreTrainedConfig):
 
     model_type = "timeh2o"
     keys_to_ignore_at_inference = []
+    # Names used by the original `h2ofm` checkpoints, so that they load as-is.
+    attribute_map = {
+        "d_model": "hidden_size",
+        "d_ff": "intermediate_size",
+        "num_layers": "num_hidden_layers",
+        "num_heads": "num_attention_heads",
+        "patch_size": "patch_length",
+        "max_horizon": "horizon_length",
+    }
     is_encoder_decoder = False
 
-    patch_length: int = 32
-    context_length: int = 4096
-    horizon_length: int = 256
-    hidden_size: int = 512
-    intermediate_size: int = 2048
-    num_hidden_layers: int = 12
-    num_attention_heads: int = 8
+    patch_length: int = 16
+    context_length: int = 16384
+    horizon_length: int = 1024
+    hidden_size: int = 768
+    intermediate_size: int = 1536
+    num_hidden_layers: int = 28
+    num_attention_heads: int = 12
     quantiles: list[float] | tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
-    lookahead_patches: int = 0
-    flip_equivariant: bool = False
+    lookahead_patches: int = 6
+    flip_equivariant: bool = True
     variate_attention: bool = True
-    variate_attention_every: int = 1
-    future_covariate_embed: bool = False
+    variate_attention_every: int = 4
+    future_covariate_embed: bool = True
     rms_norm_eps: float = 1e-6
     rope_theta: float = 10000.0
     min_scale: float = 1e-6
@@ -110,6 +119,8 @@ class TimeH2OConfig(PreTrainedConfig):
             raise ValueError("`lookahead_patches` and `future_covariate_embed` require `variate_attention=True`.")
         if not 1 <= self.variate_attention_every <= self.num_hidden_layers:
             raise ValueError("`variate_attention_every` must be between 1 and `num_hidden_layers`.")
+        if 0.5 not in self.quantiles:
+            raise ValueError("`quantiles` must contain the median (0.5), which drives the horizon refinement.")
 
 
 __all__ = ["TimeH2OConfig"]
