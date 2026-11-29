@@ -1011,6 +1011,11 @@ class Kosmos2TextTransformer(Kosmos2PreTrainedModel):
             image_embeds = None
             image_embeds_position_mask = None
 
+        if position_ids is None and attention_mask is not None:
+            # Cached batches include left padding in their shared sequence length.
+            positions = attention_mask.cumsum(dim=-1, dtype=torch.long).masked_fill(attention_mask == 0, 0)
+            position_ids = positions[:, -input_shape[-1] :] + self.embed_positions.padding_idx
+
         hidden_states = self.forward_embedding(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,

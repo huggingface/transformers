@@ -413,6 +413,21 @@ class Kosmos2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
         pass
 
     @pytest.mark.generate
+    def test_cached_generation_with_left_padded_images(self):
+        config, inputs = self.prepare_config_and_inputs_for_generate(batch_size=2)
+        model = Kosmos2ForConditionalGeneration(config).to(torch_device).eval()
+        input_ids = inputs["input_ids"]
+        pad = config.text_config.pad_token_id
+        input_ids.masked_fill_(input_ids == pad, config.text_config.bos_token_id)
+        input_ids[0, 0] = pad
+        inputs["attention_mask"] = input_ids.ne(pad).long()
+
+        generation_kwargs = {"max_new_tokens": 2, "return_dict_in_generate": True, "output_logits": True}
+        cached = model.generate(**inputs, **generation_kwargs, use_cache=True)
+        recomputed = model.generate(**inputs, **generation_kwargs, use_cache=False)
+        torch.testing.assert_close(cached.logits[1], recomputed.logits[1], atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.generate
     def test_left_padding_compatibility(self):
         # Overwrite -- kosmos2 needs to prepare `image_embeds_position_mask`, and it must be padded accordingly
         _, inputs_dict = self.prepare_config_and_inputs_for_generate()
