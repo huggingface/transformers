@@ -37,7 +37,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_lo
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
 from .configuration_kyutai_speech_to_text import KyutaiSpeechToTextConfig
@@ -633,7 +633,11 @@ class KyutaiSpeechToTextForConditionalGeneration(KyutaiSpeechToTextPreTrainedMod
         self.model = KyutaiSpeechToTextModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.codec_model = AutoModel.from_config(config.codec_config).to(dtype=torch.float32)
+        # The codec is kept in float32 (`_keep_in_fp32_modules_strict`), which flash attention does not support
+        codec_attn_implementation = "sdpa" if is_flash_attention_requested(config.codec_config) else None
+        self.codec_model = AutoModel.from_config(
+            config.codec_config, attn_implementation=codec_attn_implementation
+        ).to(dtype=torch.float32)
 
         # we are in an edge case where for the codec_model self.can_generate is False, setting self.codec_model.generation_config to None
         # yet the codec_model needs a generation config to initialize it's cache for streaming inference
