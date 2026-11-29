@@ -262,12 +262,81 @@ def _patch_experts_interface(original):
     return get_interface
 
 
+# A decode step's experts in two kernels, as finegrained-kernels' batched MoE runs them: each routed pair (a token and
+# one of its experts) reads only its expert's rows. `moe_gate_up`: one warp (Metal: SIMD group) per pair and inner
+# column, which reduces the column's gate and up rows against the token over the hidden size and writes
+# `silu(gate) * up`. `moe_down`: one warp per token and output column, which reduces the down row of each of the
+# token's experts against that pair's inner values and sums them by the routing weights.
+_MOE_GATE_UP_SOURCE = """
+    const int index = {index}, warp = index / 32, lane = index % 32;
+    const int pairs = indices_shape[0] * indices_shape[1];
+    if (warp >= pairs * I) return;
+    const int pair = warp / I, column = warp % I, token = pair / indices_shape[1];
+    const int expert = indices[pair];
+    const int gate_row = (expert * 2 * I + column) * H, up_row = (expert * 2 * I + I + column) * H;
+    float partial = 0.0f, up = 0.0f;
+    for (int i = lane; i < H; i += 32) {{
+        const float value = static_cast<float>(hidden[token * H + i]);
+        partial += value * static_cast<float>(gate_up[gate_row + i]);
+        up += value * static_cast<float>(gate_up[up_row + i]);
+    }}
+    {warp_sum}
+    const float gate = partial;
+    partial = up;
+    {warp_sum}
+    if (lane == 0) out[pair * I + column] = static_cast<T>(gate / (1.0f + {exp}(-gate)) * partial);
+"""
+
+_MOE_DOWN_SOURCE = """
+    const int index = {index}, warp = index / 32, lane = index % 32;
+    const int tokens = indices_shape[0], top_k = indices_shape[1];
+    if (warp >= tokens * H) return;
+    const int token = warp / H, column = warp % H;
+    float total = 0.0f;
+    for (int k = 0; k < top_k; ++k) {{
+        const int pair = token * top_k + k, row = (indices[pair] * H + column) * I;
+        float partial = 0.0f;
+        for (int i = lane; i < I; i += 32) partial += static_cast<float>(inner[pair * I + i]) * static_cast<float>(down[row + i]);
+        {warp_sum}
+        total += partial * static_cast<float>(weights[pair]);
+    }}
+    if (lane == 0) out[token * H + column] = static_cast<T>(total);
+"""
+
+
+# The most routed pairs the two kernels run, where they beat the grouped GEMM of the pairs sorted by expert
+_BATCHED_MOE_PAIRS = 512
+
+
 def moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
-    """`transformers_mlx::moe_experts` (`exporter_mlx`) as mlx-lm's `SwitchGLU` runs it: two `gather_mm`, each reading
-    only the routed experts' weights, with the pairs sorted by expert only when there are many (a prompt)."""
+    """`transformers_mlx::moe_experts` (`exporter_mlx`): up to `_BATCHED_MOE_PAIRS` routed pairs in our two kernels on the GPU;
+    many (a prompt), or MLX's CPU, as mlx-lm's `SwitchGLU` runs them, two `gather_mm` over the pairs sorted by expert."""
     tokens, top_k = top_k_index.shape
-    x = hidden[:, None, None, :]
+    inner, dim = down.shape[2], hidden.shape[-1]
     indices = top_k_index.astype(mx.uint32)
+    gate_up_kernel = _kernel("moe_gate_up", _MOE_GATE_UP_SOURCE, ("hidden", "indices", "gate_up"), ("out",))
+    if gate_up_kernel is not None and indices.size <= _BATCHED_MOE_PAIRS:
+        down_kernel = _kernel("moe_down", _MOE_DOWN_SOURCE, ("inner", "indices", "weights", "down"), ("out",))
+        template = [("T", hidden.dtype), ("H", dim), ("I", inner)]
+        threads = indices.size * inner * 32
+        routed = gate_up_kernel(
+            inputs=[hidden, indices, gate_up],
+            template=template,
+            grid=(threads, 1, 1),
+            threadgroup=(min(256, threads), 1, 1),
+            output_shapes=[(indices.size, inner)],
+            output_dtypes=[hidden.dtype],
+        )[0]
+        threads = tokens * dim * 32
+        return down_kernel(
+            inputs=[routed, indices, top_k_weights.astype(mx.float32), down],
+            template=template,
+            grid=(threads, 1, 1),
+            threadgroup=(min(256, threads), 1, 1),
+            output_shapes=[(tokens, dim)],
+            output_dtypes=[hidden.dtype],
+        )[0]
+    x = hidden[:, None, None, :]
     many = indices.size >= 64
     if many:
         flat = indices.flatten()
