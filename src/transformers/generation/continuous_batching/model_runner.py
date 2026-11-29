@@ -70,6 +70,8 @@ class ModelRunner:
     _probe_max_rows = 32
     _probe_query_tokens = (16, 64)
     _probe_read_tokens = 16384
+    # Share of the peak of a batch added to the block reserved for CUDA graphs, see `reserve_graph_pool`
+    graph_pool_slack = 0.2
 
     def __init__(
         self,
@@ -195,6 +197,21 @@ class ModelRunner:
             forward_fn(*args)
         # Store
         self.inputs_and_outputs.set_graph(graph)
+
+    def reserve_graph_pool(self, pre_lm_head_peak: float, read_cost: float, lm_head_peak: float) -> None:
+        """Allocates a temporary tensor in the graph memory pool, so that the pool reserves non-fragmented memory in one
+        go. The tensor is freed right away when this function returns. This function reserves slightly more needed,
+        because it's preferable to have a bit too much of non fragmented memory than to have unplannedfragmentation."""
+        # Skip this step if CUDA graphs are not used or memory pooling is not available
+        if self.mem_pool is None or not self.use_cuda_graph_varlen:
+            return
+        # In the worst case, a batch reads the whole cache
+        num_cache_tokens = self.cache.num_sectors * self.cache.tokens_per_sector
+        peak_bytes = max(pre_lm_head_peak + read_cost * num_cache_tokens, lm_head_peak)
+        size = int(peak_bytes * (1 + self.graph_pool_slack))
+        # Reserve and free the block right away: it's still kept in the pool for graphs captured on the compute stream
+        with stream_context(self.inputs_and_outputs.compute_stream), memory_pool_context(self.mem_pool):
+            torch.empty(size, dtype=torch.uint8, device=self.cache.device)
 
     def _forward_process_and_sample(
         self,
@@ -385,9 +402,9 @@ class ModelRunner:
     ) -> tuple[int, int, int]:
         """Runs one eager varlen step on fake requests (`num_requests` requests of `num_q_tokens` query tokens, each with
         `past_length` tokens already in cache) and measures the memory it allocates. The step is split in two parts at
-        the LM head: the decoder, and the LM head onwards (LM head, logits processing and sampling). Returns, in bytes and
-        relative to the memory allocated before the step:
-            - `decoder_peak`: the peak of the decoder part, preparation of the batch inputs included
+        the LM head: before the LM head (inputs preparation and decoder), and the LM head onwards (LM head, logits
+        processing and sampling). Returns, in bytes and relative to the memory allocated before the step:
+            - `pre_lm_head_peak`: the peak of the part before the LM head
             - `lm_head_peak`: the peak of the LM head onwards part
             - `allocated_at_lm_head`: the memory still allocated when the LM head starts, eg. the hidden states left by
               the decoder. The LM head onwards part allocates `lm_head_peak - allocated_at_lm_head` by itself.
@@ -395,7 +412,7 @@ class ModelRunner:
         `allocated_at_lm_head` is 0. Errors are not caught."""
         device = torch.device(self.cache.device)
 
-        # Right before the LM head, the decoder peak is read and the peak tracking restarts for the rest of the step
+        # Right before the LM head, the peak so far is read and the peak tracking restarts for the rest of the step
         memory_at_lm_head = []  # (allocated, peak since the step started) when the LM head starts
 
         def split_at_lm_head(module: nn.Module, args: Any) -> None:
@@ -443,14 +460,14 @@ class ModelRunner:
             if hook is not None:
                 hook.remove()
 
-        # If the model can't be split at the LM head, use the whole step peak as peak of the decoder and of the LM head
+        # If the model can't be split at the LM head, use the whole step peak as both peaks
         if not memory_at_lm_head:
             step_peak = final_peak - allocated_before
             return step_peak, step_peak, 0
         # Otherwise, offset the values read during the step by the memory allocated before it
-        allocated_at_lm_head, decoder_peak = (memory - allocated_before for memory in memory_at_lm_head[0])
+        allocated_at_lm_head, pre_lm_head_peak = (memory - allocated_before for memory in memory_at_lm_head[0])
         lm_head_peak = final_peak - allocated_before
-        return decoder_peak, lm_head_peak, allocated_at_lm_head
+        return pre_lm_head_peak, lm_head_peak, allocated_at_lm_head
 
     @classmethod
     def infer_probe_num_blocks(cls, cb_config: ContinuousBatchingConfig) -> int:
@@ -465,17 +482,17 @@ class ModelRunner:
             ceil((read_tokens + max(cls._probe_query_tokens)) / page_size),  # few query tokens reading a long context
         )
 
-    def measure_batch_activations(self, model: nn.Module) -> tuple[int, float, float]:
-        """Measures the activations of the worst-case batch with eager steps on fake requests. Returns the decoder peak
-        of a batch reading no cache, the growth of that peak per cache token read, and the peak of the LM head onwards
-        (LM head, logits processing and sampling) for `max_requests_per_batch` rows of logits. The cache must have at
-        least `probe_num_blocks` blocks."""
+    def measure_batch_activations(self, model: nn.Module) -> tuple[float, ...]:
+        """Measures the activations of the worst-case batch with eager steps on fake requests. Returns the peak before
+        the LM head of a batch reading no cache, the growth of that peak per cache token read, and the peak of the LM
+        head onwards (LM head, logits processing and sampling) for `max_requests_per_batch` rows of logits. The cache
+        must have at least `probe_num_blocks` blocks."""
         max_batch_tokens, num_rows = self.cache.max_batch_tokens, self.cb_config.max_requests_per_batch
         probed_rows = min(num_rows, self._probe_max_rows)
         read_tokens = max(max_batch_tokens, self._probe_read_tokens)
 
         # Peaks of a batch made of a single request with all the batch tokens
-        decoder_peak, lm_head_peak, _ = self.measure_peak_memory(model, 1, max_batch_tokens, 0)
+        pre_lm_head_peak, lm_head_peak, _ = self.measure_peak_memory(model, 1, max_batch_tokens, 0)
         # The peak of the LM head onwards grows with the number of logit rows: we extrapolate it linearly. The cost of a
         # row is measured on one-token requests, so the decoder leaves almost nothing allocated when the LM head starts:
         # in a large batch, the hidden states still allocated then can hide that cost behind them.
@@ -489,18 +506,21 @@ class ModelRunner:
             row_cost = max(0, full_rows_cost - half_rows_cost) / (probed_rows - half_rows)
             lm_head_peak += row_cost * (num_rows - 1)
 
-        # The decoder peak grows with the cache tokens read, but it is a max over layers: in a large batch, that growth
-        # can hide behind MLP activations or token-independent buffers. So it is measured on a few query tokens, where
-        # attention dominates, for two query lengths, since some attention implementations materialize scores of shape
-        # [num_heads, query, key]. The growth is affine in the query length, so we extrapolate it to the batch tokens.
+        # The peak before the LM head grows with the cache tokens read, but it is a max over layers: in a large batch,
+        # that growth can hide behind MLP activations or token-independent buffers. So it is measured on a few query
+        # tokens, where attention dominates, for two query lengths, since some attention implementations materialize
+        # scores of shape [num_heads, query, key]. The growth is affine in the query length, so we extrapolate it to the
+        # batch tokens.
         query_lengths = sorted({min(q, max_batch_tokens) for q in self._probe_query_tokens})
         read_costs = []
         for num_q_tokens in query_lengths:
-            no_read_decoder_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, 0, use_padding=True)
-            read_decoder_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, read_tokens, use_padding=True)
-            read_costs.append(max(0, read_decoder_peak - no_read_decoder_peak) / read_tokens)
+            no_read_pre_lm_head_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, 0, use_padding=True)
+            read_pre_lm_head_peak, _, _ = self.measure_peak_memory(
+                model, 1, num_q_tokens, read_tokens, use_padding=True
+            )
+            read_costs.append(max(0, read_pre_lm_head_peak - no_read_pre_lm_head_peak) / read_tokens)
         read_cost = read_costs[0]
         if len(read_costs) > 1:
             per_query_token = max(0.0, (read_costs[1] - read_costs[0]) / (query_lengths[1] - query_lengths[0]))
             read_cost += per_query_token * (max_batch_tokens - query_lengths[0])
-        return decoder_peak, read_cost, lm_head_peak
+        return pre_lm_head_peak, read_cost, lm_head_peak

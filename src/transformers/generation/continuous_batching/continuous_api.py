@@ -741,6 +741,8 @@ class ContinuousBatchingManager:
         )
         # This is an approximation until the cache is created: it will infer the correct value in cache.__init__
         self._use_prefix_sharing = self.continuous_batching_config.allow_block_sharing
+        # The activations of a batch measured by the sizing probe, kept for the caches re-created with the same size
+        self._activation_sizes: tuple[float, ...] | None = None
 
         # For MPS, warn if the torch version is old enough to cause performance issues
         if self.model.device.type == "mps" and not is_torch_greater_or_equal("2.14", accept_dev=True):
@@ -1189,6 +1191,9 @@ class ContinuousBatchingManager:
             self.continuous_batching_config.num_sectors = num_sectors
 
         batch_processor = self._build_cache_and_batch_processor(cache_tensor_meta, self.continuous_batching_config)
+        # Before any graph is captured, reserve the memory the sizing planned for their activations
+        if self._activation_sizes is not None:
+            batch_processor.model_runner.reserve_graph_pool(*self._activation_sizes)
         # Memoize the size of the cache in the config, so a re-created cache gets the same size
         self.continuous_batching_config.num_sectors = batch_processor.cache.num_sectors
         # Update the approximation now that we know if there is prefix sharing
@@ -1248,6 +1253,7 @@ class ContinuousBatchingManager:
         """Infers how many cache sectors fit in memory. To do that with real values, this function creates a temporary
         batch processor with a small cache and measures the memory cost of a batch. On devices that do not track peak
         memory (MPS, CPU) activations are not measured so CB relies on the margin left by `max_memory_percent` instead.
+        Returns the number of sectors and saves the activation sizes for later use.
         """
         # Get the total memory available for CB on this device
         _, total, reserved, allocated = get_device_and_memory_breakdown()
@@ -1265,7 +1271,8 @@ class ContinuousBatchingManager:
         bytes_per_cache_token = probe.inputs_and_outputs.bytes_per_cache_token()
 
         # And if memory tracking is available, we can measure static and transient memory usage
-        probe_static_bytes, activations = None, (0, 0.0, 0.0)
+        probe_static_bytes, pre_lm_head_peak, read_cost, lm_head_peak = None, 0.0, 0.0, 0.0
+
         if memory_before_probe is not None:
             # Static cost
             memory_after_probe = pop_peak_memory(self.model.device)
@@ -1273,14 +1280,21 @@ class ContinuousBatchingManager:
                 raise RuntimeError(f"The peak of allocated memory stopped being tracked on {self.model.device}.")
             probe_static_bytes = memory_after_probe[0] - memory_before_probe[0]
             # Transient cost, measured by running a few forwards
-            activations = probe.model_runner.measure_batch_activations(self.model)
-        num_sectors = probe.cache.max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *activations)
+            pre_lm_head_peak, read_cost, lm_head_peak = probe.model_runner.measure_batch_activations(self.model)
+
+        # If CUDA graphs are on, we reserve the memory needed for activation in one go to avoid fragmentation
+        scale = 1 + ModelRunner.graph_pool_slack if self.continuous_batching_config.cuda_graph_booleans[0] else 1
+        # Compute the number of sectors that fit in memory
+        sizes = (pre_lm_head_peak * scale, read_cost * scale, lm_head_peak * scale)
+        num_sectors = probe.cache.max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *sizes)
 
         # Free the probe before the real cache is built
         del probe
         gc.collect()
         if hasattr(device_module := torch.get_device_module(), "empty_cache"):
             device_module.empty_cache()
+        # Save the measured activation sizes
+        self._activation_sizes = (pre_lm_head_peak, read_cost, lm_head_peak)
         return num_sectors
 
     def _handle_critical_error(self, error: Exception, batch_processor: ContinuousBatchProcessor | None) -> None:
