@@ -90,8 +90,10 @@ class MLXModelRunner(ModelRunner):
             cache_inputs = range(start, start + kwargs_spec.children_specs[field].num_leaves)
             self.cache_held = set(cache_inputs) <= self.state_positions.keys()
         # Switched on by `sample` for its loop: a call then queues the graph instead of waiting for it, and returns
-        # placeholders of its outputs, which the next call takes back as they are
+        # placeholders of its outputs, which the next call takes back as they are. Its outputs wait in `queued` for
+        # `sample` to evaluate them with the token it picks, all at once.
         self.lazy = False
+        self.queued: list = []
         graph, weights = lower_graph({**program.graph, "outputs": outputs}), program.weights
         self.function = lambda *arrays: run_graph(graph, weights, *arrays)
         if graph["compiled"]:
@@ -150,7 +152,7 @@ class MLXModelRunner(ModelRunner):
             else:
                 stale = {}
             if self.lazy:
-                mx.async_eval(outputs)
+                self.queued = list(outputs)
             else:
                 mx.eval(outputs)
             convert = to_placeholder if self.lazy else lambda output: to_torch(output, self.output_device)
@@ -202,16 +204,23 @@ class MLXModelRunner(ModelRunner):
         runners = [runner for runner in (self, model.runners.get(PREFILL_GRAPH)) if runner is not None]
         for runner in runners:
             runner.lazy = True
+
+        def pick(outputs):
+            queued = [array for runner in runners for array in runner.queued]
+            for runner in runners:
+                runner.queued = []
+            return self._pick(outputs, do_sample, queued)
+
         try:
             outputs = model._prefill(input_ids, generation_config, kwargs)
             kwargs = advance(outputs, kwargs)
-            token = self._pick(outputs, do_sample)
+            token = pick(outputs)
             while token is not None:
                 following = None
                 if input_ids.shape[-1] + 1 < stopping_criteria.max_length:
                     outputs = self._queue_step(model, input_ids, token, kwargs)
                     kwargs = advance(outputs, kwargs)
-                    following = self._pick(outputs, do_sample)
+                    following = pick(outputs)
                 tokens = torch.from_numpy(np.array(token)).to(input_ids.device)
                 if has_eos:
                     tokens = torch.where(unfinished, tokens, generation_config._pad_token_tensor)
@@ -240,11 +249,12 @@ class MLXModelRunner(ModelRunner):
         model_inputs[text]._mlx_array = token[:, None]
         return model(**model_inputs)
 
-    def _pick(self, outputs, do_sample: bool) -> mx.array:
-        """The next token from `outputs`' logits, queued: greedy, or drawn from MLX's generator, which torch's seeds."""
+    def _pick(self, outputs, do_sample: bool, queued: list) -> mx.array:
+        """The next token from `outputs`' logits, queued with the step's other outputs (`queued`) as one evaluation:
+        greedy, or drawn from MLX's generator, which torch's seeds."""
         with mx.stream(self.stream):
             logits = to_mlx(outputs.logits)[:, -1].astype(mx.float32)
             token = mx.random.categorical(logits) if do_sample else mx.argmax(logits, axis=-1)
             token = token.astype(mx.int64)
-        mx.async_eval(token)
+        mx.async_eval(token, *queued)
         return token
