@@ -13,7 +13,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch Marian model."""
 
-import os
+import contextlib
 import tempfile
 import unittest
 from functools import cached_property
@@ -832,10 +832,6 @@ class MarianTatoebaConverterTest(unittest.TestCase):
     def test_convert_models_missing_preprocessing_converts_when_spm_present(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
-            orig_cwd = os.getcwd()
-            os.chdir(tmp_path)
-            self.addCleanup(os.chdir, orig_cwd)
-
             ckpt_dir = tmp_path / "marian_ckpt" / "kor-eng"
             ckpt_dir.mkdir(parents=True)
             (ckpt_dir / "source.spm").write_bytes(b"")
@@ -845,6 +841,7 @@ class MarianTatoebaConverterTest(unittest.TestCase):
             metadata = self._sample_metadata()
             module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
             with (
+                contextlib.chdir(tmp_path),
                 patch.object(converter, "parse_metadata", return_value=metadata),
                 patch(f"{module}.convert") as mock_convert,
                 patch(f"{module}.get_system_metadata", return_value={}),
@@ -860,10 +857,6 @@ class MarianTatoebaConverterTest(unittest.TestCase):
     def test_convert_models_none_preprocessing_converts_when_spm_present(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
-            orig_cwd = os.getcwd()
-            os.chdir(tmp_path)
-            self.addCleanup(os.chdir, orig_cwd)
-
             ckpt_dir = tmp_path / "marian_ckpt" / "kor-eng"
             ckpt_dir.mkdir(parents=True)
             (ckpt_dir / "source.spm").write_bytes(b"")
@@ -873,6 +866,7 @@ class MarianTatoebaConverterTest(unittest.TestCase):
             metadata = self._sample_metadata(**{"pre-processing": None})
             module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
             with (
+                contextlib.chdir(tmp_path),
                 patch.object(converter, "parse_metadata", return_value=metadata),
                 patch(f"{module}.convert") as mock_convert,
                 patch(f"{module}.get_system_metadata", return_value={}),
@@ -888,10 +882,6 @@ class MarianTatoebaConverterTest(unittest.TestCase):
     def test_convert_models_missing_preprocessing_skips_without_spm_files(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
-            orig_cwd = os.getcwd()
-            os.chdir(tmp_path)
-            self.addCleanup(os.chdir, orig_cwd)
-
             ckpt_dir = tmp_path / "marian_ckpt" / "kor-eng"
             ckpt_dir.mkdir(parents=True)
 
@@ -899,6 +889,7 @@ class MarianTatoebaConverterTest(unittest.TestCase):
             metadata = self._sample_metadata()
             module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
             with (
+                contextlib.chdir(tmp_path),
                 patch.object(converter, "parse_metadata", return_value=metadata),
                 patch(f"{module}.convert") as mock_convert,
                 patch.object(converter, "write_model_card") as mock_write_card,
@@ -911,14 +902,11 @@ class MarianTatoebaConverterTest(unittest.TestCase):
     def test_convert_models_skips_explicit_non_sentencepiece_before_download(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
-            orig_cwd = os.getcwd()
-            os.chdir(tmp_path)
-            self.addCleanup(os.chdir, orig_cwd)
-
             converter = self._make_converter(tmp_path / "converted")
             metadata = self._sample_metadata(**{"pre-processing": "normalization + BPE"})
             module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
             with (
+                contextlib.chdir(tmp_path),
                 patch.object(converter, "parse_metadata", return_value=metadata),
                 patch(f"{module}.download_and_unzip") as mock_download,
                 patch(f"{module}.convert") as mock_convert,
