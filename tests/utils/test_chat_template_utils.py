@@ -1160,3 +1160,55 @@ class TemplateSandboxTest(unittest.TestCase):
         )
         self.assertEqual(rendered[0], "Hi|Hello")
         self.assertEqual(chat, original_chat)
+
+
+def test_get_json_schema_section_keywords_inside_sentences():
+    """Section keywords (Args:/Returns:/Raises:) inside sentences must not be treated as headers."""
+    from transformers.utils import get_json_schema
+
+    def get_weather(city: str):
+        """
+        Look up the weather. Returns: a short forecast for the city.
+
+        Args:
+            city: Name of the city.
+        """
+
+    def run_command(command: str):
+        """
+        Run a shell command.
+
+        Args:
+            command: The command to run. Raises: nothing, errors are returned as text.
+        """
+
+    def parse_cli(text: str):
+        """
+        Parse the command-line Args: everything after the program name.
+
+        Args:
+            text: The raw command line.
+        """
+
+    def run_with_timeout(command: str, timeout: int):
+        """
+        Run a shell command.
+
+        Args:
+            command: The command to run. Returns: are stripped from it.
+            timeout: Seconds to wait.
+        """
+
+    assert get_json_schema(get_weather)["function"]["description"] == (
+        "Look up the weather. Returns: a short forecast for the city."
+    )
+    assert get_json_schema(run_command)["function"]["parameters"]["properties"]["command"]["description"] == (
+        "The command to run. Raises: nothing, errors are returned as text."
+    )
+    assert get_json_schema(parse_cli)["function"]["description"] == (
+        "Parse the command-line Args: everything after the program name."
+    )
+    schema = get_json_schema(run_with_timeout)
+    props = schema["function"]["parameters"]["properties"]
+    assert props["command"]["description"] == "The command to run. Returns: are stripped from it."
+    assert props["timeout"]["description"] == "Seconds to wait."
