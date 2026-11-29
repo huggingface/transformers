@@ -230,8 +230,11 @@ def _input_specs(graph: torch.fx.Graph, inputs: list[str]) -> tuple[list, dict[s
             if expr is None or not expr.free_symbols:
                 dims.append(int(dim))
                 continue
+            shape_env = dim.node.shape_env
+            # `var_to_val` in older torch
+            traced = getattr(shape_env, "backed_var_to_val", None) or shape_env.var_to_val
             for symbol in expr.free_symbols:
-                if (value := dim.node.shape_env.var_to_val.get(symbol)) is not None:
+                if (value := traced.get(symbol)) is not None:
                     symbols[str(symbol)] = int(value)
             dims.append(str(expr))
         specs.append([dims, str(values[name].dtype).removeprefix("torch.")])
