@@ -1679,6 +1679,8 @@
         title: PatchTST
       - local: model_doc/time_series_transformer
         title: Time Series Transformer
+      - local: model_doc/timeh2o
+        title: TimeH2O
       - local: model_doc/timesfm
         title: TimesFM
       - local: model_doc/timesfm2_5
