@@ -120,7 +120,13 @@ def video_metadata_validator(value: VideoMetadataType | None = None):
     def check_dict_keys(d: dict[str, Any]) -> bool:
         return all(key in valid_keys for key in d.keys())
 
-    if isinstance(value, Sequence) and isinstance(value[0], Sequence) and isinstance(value[0][0], dict):
+    if (
+        isinstance(value, Sequence)
+        and value
+        and isinstance(value[0], Sequence)
+        and value[0]
+        and isinstance(value[0][0], dict)
+    ):
         for sublist in value:
             for item in sublist:
                 if not check_dict_keys(item):
@@ -128,7 +134,7 @@ def video_metadata_validator(value: VideoMetadataType | None = None):
                         f"Invalid keys found in video metadata. Valid keys: {valid_keys} got: {list(item.keys())}"
                     )
 
-    elif isinstance(value, Sequence) and isinstance(value[0], dict):
+    elif isinstance(value, Sequence) and value and isinstance(value[0], dict):
         for item in value:
             if not check_dict_keys(item):
                 raise ValueError(
