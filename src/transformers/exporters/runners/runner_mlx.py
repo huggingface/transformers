@@ -44,7 +44,7 @@ class MLXModelRunner(ModelRunner):
     (`program.graph["mutations"]`) stay in MLX from one step to the next, where nothing else holds them, so MLX writes
     them in place, and `generate` keeps its own cache object, whose lengths it advances itself."""
 
-    def __init__(self, program: MLXProgram, metadata: ExportMetadata, device=None):
+    def __init__(self, program: MLXProgram, metadata: ExportMetadata, device=None, mlxfn: bool = False):
         super().__init__(metadata)
         self.in_spec = load_treespec(metadata.in_spec)
         # As mlx-lm generates: on a stream of its own, which other MLX work never queues behind, and on a Mac with the
@@ -94,10 +94,25 @@ class MLXModelRunner(ModelRunner):
         # `sample` to evaluate them with the token it picks, all at once.
         self.lazy = False
         self.queued: list = []
+        if mlxfn:
+            self.function = self._mlxfn_function(program, [names.index(name) for name in outputs])
+            return
         graph, weights = lower_graph({**program.graph, "outputs": outputs}), program.weights
         self.function = lambda *arrays: run_graph(graph, weights, *arrays)
         if graph["compiled"]:
             self.function = mx.compile(self.function)
+
+    @staticmethod
+    def _mlxfn_function(program: MLXProgram, distinct: list[int]):
+        """The program's `.mlxfn` in place of its graph, returning each distinct output once, as the graph does."""
+        if program.mlxfn is None:
+            raise ValueError("This export has no `.mlxfn`: write one with `MLXExporter.save_mlxfn`.")
+
+        def function(*arrays):
+            outputs = program.mlxfn(*arrays)
+            return [outputs[index] for index in distinct]
+
+        return function
 
     @property
     def device(self) -> torch.device:
@@ -112,9 +127,13 @@ class MLXModelRunner(ModelRunner):
         return bool(self.state_positions)
 
     @classmethod
-    def from_program(cls, program: MLXProgram, metadata: ExportMetadata, device=None) -> MLXModelRunner:
-        """`device` is MLX's: `"gpu"`, `"cpu"`, or `None` for its default (the GPU where there is one)."""
-        return cls(program, metadata, None if device is None else mx.Device(getattr(mx, str(device))))
+    def from_program(
+        cls, program: MLXProgram, metadata: ExportMetadata, device=None, mlxfn: bool = False
+    ) -> MLXModelRunner:
+        """`device` is MLX's: `"gpu"`, `"cpu"`, or `None` for its default (the GPU where there is one). `mlxfn` runs
+        the export's `.mlxfn` (`MLXExporter.save_mlxfn`) instead of its graph: what MLX's C++ and Swift APIs run, at
+        the shapes it was traced at only."""
+        return cls(program, metadata, None if device is None else mx.Device(getattr(mx, str(device))), mlxfn)
 
     def reset_state(self) -> None:
         """Start the cache over, from the one the next call passes."""

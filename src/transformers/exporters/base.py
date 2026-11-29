@@ -364,6 +364,16 @@ class ExportedModel(PushToHubMixin):
         cached_files(pretrained_model_name_or_path, program_files, **download_kwargs)
         cached_files(
             pretrained_model_name_or_path,
+            [
+                file
+                for entry in manifest["components"].values()
+                for file in exporter.optional_program_files(entry["file"])
+            ],
+            _raise_exceptions_for_missing_entries=False,
+            **download_kwargs,
+        )
+        cached_files(
+            pretrained_model_name_or_path,
             [CONFIG_NAME, GENERATION_CONFIG_NAME],
             _raise_exceptions_for_missing_entries=False,
             **download_kwargs,
@@ -565,6 +575,11 @@ class HfExporter(ABC):
         """Read back what [`~HfExporter.save_programs`] wrote, `{name: path}` to `{name: program}`. `load_model(class
         name)` loads the source model from its checkpoint, for the weights an export saved without."""
         return {name: cls.load_program(path) for name, path in paths.items()}
+
+    @classmethod
+    def optional_program_files(cls, filename: str) -> list[str]:
+        """Files a program saved as `filename` may have beside it, downloaded where they exist (MLX's `.mlxfn`)."""
+        return []
 
     @classmethod
     def program_files(cls, filename: str) -> list[str]:

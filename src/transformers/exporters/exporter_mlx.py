@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
 import json
-from collections.abc import MutableMapping
+from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +28,7 @@ from . import mlx_kernels  # noqa: F401  (registers the kernels' patches)
 from .configs import ExportFormat, MLXConfig
 from .exporter_dynamo import DynamoExporter
 from .mlx_fusions import fuse_for_mlx
-from .mlx_ops import MLX_OPS, MLXProgram, dtype_name, to_mlx, to_torch
+from .mlx_ops import MLX_OPS, MLXProgram, dtype_name, lower_graph, mlx_dtype, run_graph, to_mlx, to_torch
 from .utils import apply_patches
 
 
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from torch.export import ExportedProgram
 
     from ..modeling_utils import PreTrainedModel
+    from .base import ExportedModel
     from .metadata import ExportMetadata
 
 
@@ -109,17 +111,53 @@ class MLXExporter(DynamoExporter):
         names in the model (left to its checkpoint without `save_weights`), and each graph's own constants."""
         arrays = {}
         for filename, program in programs.items():
-            if save_weights:
-                arrays.update({name: program.weights[key] for key, (name, *_) in program.graph["weights"].items()})
-            stem = Path(filename).stem
-            arrays.update({f"{stem}.{name}": program.weights[key] for key, name in program.graph["tensors"].items()})
+            for key, name in _stored_names(program.graph, Path(filename).stem).items():
+                if save_weights or key in program.graph["tensors"]:
+                    arrays[name] = program.weights[key]
             (directory / filename).write_text(json.dumps(program.graph), encoding="utf-8")
         mx.save_safetensors(str(directory / WEIGHTS_FILE), arrays)
+
+    @classmethod
+    def save_mlxfn(cls, exported: ExportedModel, directory, prompt_lengths: Sequence[int] = ()) -> None:
+        """Write each graph of `exported` as MLX's own `.mlxfn` (`mlx_<name>.mlxfn`), which MLX's C++ and Swift APIs run
+        without Python. A graph whose sequence length is dynamic (a prompt graph) is traced once per length in
+        `prompt_lengths`, every other size at the one it was traced with (a static cache's length too): a prompt is then
+        padded up to one of them.
+        Each takes the graph's inputs in order (`inputs` in its JSON) and, by name, the weights of the
+        `mlx_weights.safetensors` that `save_pretrained` writes beside it. Our kernels are traced as the source of the
+        GPU tracing them (CUDA's or Metal's): an `.mlxfn` for Apple devices is traced on one, or on the CPU."""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, component in exported.components.items():
+            program, stem = component.program, f"{cls.program_prefix}{name}"
+            if not program.graph["compiled"]:
+                raise NotImplementedError(
+                    f"`{name}` reads values on the host (a data-dependent size, a loop), which a trace can't."
+                )
+            stored = _stored_names(program.graph, stem)
+            weights = {name: program.weights[key] for key, name in stored.items()}
+            graph = lower_graph(program.graph)
+
+            def function(*arrays, graph=graph, stored=stored, **named):
+                return run_graph(graph, {key: named[weight] for key, weight in stored.items()}, *arrays)
+
+            with mx.exporter(str(directory / f"{stem}.mlxfn"), function) as exporter:
+                for sizes in _trace_sizes(program.graph, prompt_lengths):
+                    inputs = [
+                        mx.zeros(_sizes(dims, sizes), dtype=mlx_dtype(dtype))
+                        for dims, dtype in program.graph["input_specs"]
+                    ]
+                    exporter(*inputs, **weights)
 
     @classmethod
     def program_files(cls, filename: str) -> list[str]:
         """The `.json` graph and the tensors file of the export's graphs."""
         return [filename, WEIGHTS_FILE]
+
+    @classmethod
+    def optional_program_files(cls, filename: str) -> list[str]:
+        """The graph's `.mlxfn`, where `save_mlxfn` wrote one."""
+        return [f"{filename.removesuffix('.json')}.mlxfn"]
 
     @classmethod
     def load_program(cls, path) -> MLXProgram:
@@ -148,11 +186,56 @@ class MLXExporter(DynamoExporter):
                 )
         programs = {}
         for name, path in paths.items():
-            graph = graphs[name]
-            weights = {key: arrays[weight] for key, (weight, *_) in graph["weights"].items()}
-            weights.update({key: arrays[f"{path.stem}.{tensor}"] for key, tensor in graph["tensors"].items()})
-            programs[name] = MLXProgram(graph, weights)
+            stored = _stored_names(graphs[name], path.stem)
+            weights = {weight: arrays[weight] for weight in stored.values()}
+            mlxfn = path.with_suffix(".mlxfn")
+            function = functools.partial(mx.import_function(str(mlxfn)), **weights) if mlxfn.exists() else None
+            programs[name] = MLXProgram(
+                graphs[name], {key: weights[weight] for key, weight in stored.items()}, function
+            )
         return programs
+
+
+def _stored_names(graph: dict, stem: str) -> dict[str, str]:
+    """The name each of a graph's weights is stored under: its name in the model, or the graph's own (`<stem>.<name>`)
+    for a constant the trace lifted."""
+    names = {key: name for key, (name, *_) in graph["weights"].items()}
+    return {**names, **{key: f"{stem}.{name}" for key, name in graph["tensors"].items()}}
+
+
+def _trace_sizes(graph: dict, prompt_lengths: Sequence[int]) -> list[dict[str, int]]:
+    """The values of a graph's size symbols to trace it at: its sequence length (its inputs' second axis: ids,
+    positions, embeddings) at each of `prompt_lengths`, the others at their traced values."""
+    hints = graph["symbols"]
+    lengths = {dims[1] for dims, _ in graph["input_specs"] if len(dims) > 1 and dims[1] in hints}
+    if not lengths or not prompt_lengths:
+        return [hints]
+    return [{**hints, **dict.fromkeys(lengths, prompt_length)} for prompt_length in prompt_lengths]
+
+
+def _sizes(dims: list, sizes: dict[str, int]) -> list[int]:
+    import sympy
+
+    return [dim if isinstance(dim, int) else int(sympy.sympify(dim).subs(sizes)) for dim in dims]
+
+
+def _input_specs(graph: torch.fx.Graph, inputs: list[str]) -> tuple[list, dict[str, int]]:
+    """Each input's `[sizes, dtype]`, a size symbolic in a dynamic export (`"s0"`), and each symbol's traced value."""
+    values = {node.name: node.meta.get("val") for node in graph.nodes if node.op == "placeholder"}
+    specs, symbols = [], {}
+    for name in inputs:
+        dims = []
+        for dim in values[name].shape:
+            expr = dim.node.expr if isinstance(dim, torch.SymInt) else None
+            if expr is None or not expr.free_symbols:
+                dims.append(int(dim))
+                continue
+            for symbol in expr.free_symbols:
+                if (value := dim.node.shape_env.var_to_val.get(symbol)) is not None:
+                    symbols[str(symbol)] = int(value)
+            dims.append(str(expr))
+        specs.append([dims, str(values[name].dtype).removeprefix("torch.")])
+    return specs, symbols
 
 
 def _checkpoint_weights(model: PreTrainedModel, names: set[str]) -> dict[str, mx.array]:
@@ -305,6 +388,8 @@ def _to_mlx_program(
         else:
             tensors[spec.arg.name] = spec.target
 
+    input_specs, symbols = _input_specs(graph, inputs)
+
     output_args = graph.output_node().args[0]
     num_mutations = sum(spec.kind == OutputKind.USER_INPUT_MUTATION for spec in signature.output_specs)
     user_outputs = output_args[num_mutations:]
@@ -323,6 +408,9 @@ def _to_mlx_program(
         "weights": model_weights,
         "tensors": tensors,
         "model_class": type(source_model).__name__ if source_model is not None else None,
+        # Each input's `[sizes, dtype]` and its size symbols' traced values, which `.mlxfn` traces at
+        "input_specs": input_specs,
+        "symbols": symbols,
         # The input each of the first outputs is the new value of (the cache the graph writes)
         "mutations": [spec.target for spec in signature.output_specs if spec.kind == OutputKind.USER_INPUT_MUTATION],
         # Whether `mx.compile` can trace it: not when it reads values on the host, for a size that depends on them
