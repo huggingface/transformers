@@ -127,3 +127,8 @@ trainer.train()
 
 [[autodoc]] Mamba2ForCausalLM
     - forward
+
+## Mamba2ForTokenClassification
+
+[[autodoc]] Mamba2ForTokenClassification
+    - forward
