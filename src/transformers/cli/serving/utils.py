@@ -958,11 +958,36 @@ class CBGenerateRunner(GenerateRunner):
             set_torch_seed(seed)
         if self._fail_if_worker_died(request_id):
             return
+        batch_processor = self.manager.batch_processor
+        if batch_processor is not None and not batch_processor.cache.can_fit_on_empty_cache(prompt_length(inputs)):
+            raise ValueError(
+                f"The prompt has {prompt_length(inputs)} tokens, which exceeds the continuous batching KV cache "
+                f"capacity of {batch_processor.cache.max_single_request_tokens} tokens."
+            )
         batching_kwargs = self._build_continuous_batching_kwargs(generation_kwargs)
         with self.lock:
             self.active_requests[request_id] = [stream, 0]
         self.count_tokens(prompt=prompt_length(inputs))
-        self.manager.add_request(inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs)
+        added_id = self.manager.add_request(
+            inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs
+        )
+        if added_id is None:
+            with self.lock:
+                self.active_requests.pop(request_id, None)
+            if not self._fail_if_worker_died(request_id):
+                self.send_results([], [], [(request_id, RuntimeError("Continuous batching manager is stopping."))])
+
+    @property
+    def max_cb_tokens(self) -> int | None:
+        """Maximum number of tokens a single request can hold in the CB KV cache, or None if unbounded."""
+        batch_processor = self.manager.batch_processor
+        if batch_processor is None:
+            return None
+        return batch_processor.cache.max_single_request_tokens
+
+    def get_cb_limits(self, request_id: int, _stream: bool = False) -> None:
+        """Returns the continuous batching single-request KV cache token limit to the requesting API server."""
+        self.send_results([], [], [(request_id, self.max_cb_tokens)])
 
     def cancel(self, request_id: int) -> None:
         with self.lock:
@@ -1060,7 +1085,7 @@ class CBGenerateRunner(GenerateRunner):
             stream, sent = entry
             if output.error is not None:
                 del self.active_requests[request_id]
-                error = RuntimeError(f"Continuous batching failed for the request: {output.error}")
+                error = ValueError(f"Continuous batching failed for the request: {output.error}")
                 finished.append((request_id, error))
                 return
             generated = output.generated_tokens
@@ -1271,7 +1296,7 @@ class BaseHandler:
         return merged
 
     def _check_prompt_length(self, engine: "EngineClient", inputs: dict) -> None:
-        """Rejects a prompt that leaves no room for an answer in the model's context (or `--max-model-len`)."""
+        """Rejects a prompt that exceeds the model's context length or continuous batching KV cache capacity."""
         limit = self.generation_state.context_length(engine.model_config)
         length = prompt_length(inputs)
         if limit is not None and length >= limit:
@@ -1279,6 +1304,22 @@ class BaseHandler:
                 f"The prompt has {length} tokens, but the model takes at most {limit}, prompt and answer "
                 "(`--max-model-len`)."
             )
+        if getattr(engine, "use_cb", False):
+            max_cb_tokens = getattr(engine, "max_cb_tokens", None)
+            if isinstance(max_cb_tokens, int) and not isinstance(max_cb_tokens, bool) and length > max_cb_tokens:
+                raise ValueError(
+                    f"The prompt has {length} tokens, which exceeds the continuous batching KV cache "
+                    f"capacity of {max_cb_tokens} tokens."
+                )
+
+    async def _validate_prompt_length(self, engine: "EngineClient", inputs: dict) -> None:
+        """Checks prompt length against context length and, for continuous batching, KV cache capacity."""
+        self._check_prompt_length(engine, inputs)
+        if getattr(engine, "use_cb", False) and not getattr(engine, "_cb_limits_known", False):
+            get_limits = getattr(engine, "get_max_cb_tokens", None)
+            if get_limits is not None:
+                await get_limits()
+                self._check_prompt_length(engine, inputs)
 
     @staticmethod
     def _get_finish_reason(generation_kwargs: dict, completion_tokens: int, tool_calls: bool = False) -> str:

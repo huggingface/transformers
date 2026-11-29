@@ -229,6 +229,30 @@ class PagedAttentionCache:
         self.max_decode_fast_path_length = self._infer_max_decode_fast_path_length()
         # Helper attribute for the input/output classes
         self.max_tokens_read = max(ca.tokens_per_page * ca.num_blocks for ca in self.cache_allocators.values())
+        self.max_single_request_tokens = self._infer_max_single_request_tokens()
+
+    def can_fit_on_empty_cache(self, total_length: int) -> bool:
+        """Returns True if a single request of `total_length` tokens can fit on an empty cache."""
+        sectors_needed = 0
+        for allocator in self.cache_allocators.values():
+            blocks_needed = allocator._compute_blocks_needed(0, 0, total_length)
+            if blocks_needed > 0:
+                sectors_needed += ceil(blocks_needed / allocator.blocks_per_sector)
+        return sectors_needed <= self.num_sectors
+
+    def _infer_max_single_request_tokens(self) -> int | None:
+        """Returns the largest total length a single request can have on an empty cache, or None when sliding-window
+        attention bounds KV usage below cache capacity."""
+        if self.read_cache_limit is not None and self.can_fit_on_empty_cache(self.read_cache_limit):
+            return None
+        low, high = 0, self.max_tokens_read
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.can_fit_on_empty_cache(mid):
+                low = mid
+            else:
+                high = mid - 1
+        return low
 
     def _infer_read_cache_limit(self) -> int | None:
         """The maximum number of tokens that can be read from the cache for a single request."""
@@ -351,9 +375,9 @@ class PagedAttentionCache:
     def mark_complete_blocks(self, state: RequestState, complete_blocks: dict[str, int]) -> None:
         """Registers the content hashes of the blocks the last forward pass completed for the request, making them
         available for de-duplication."""
-        # The status can be FINISHED in async mode, because batch N+1 offloaded the request before batch N was over:
-        # the block table no longer exists in that case
-        if not self.allow_block_sharing or not complete_blocks or state.status == RequestStatus.FINISHED:
+        # The status can be FINISHED or FAILED in async mode, because batch N+1 offloaded/failed the request before
+        # batch N was over: the block table no longer exists in that case
+        if not self.allow_block_sharing or not complete_blocks or state.status >= RequestStatus.FINISHED:
             return
         token_ids = state.initial_tokens + state.generated_tokens
         for name, new_complete_blocks in complete_blocks.items():

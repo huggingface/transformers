@@ -461,6 +461,11 @@ class ContinuousBatchProcessor:
         for state in new_states:
             try:
                 self.logit_processor.check_kwargs(state.logit_processor_kwargs)
+                if not self.cache.can_fit_on_empty_cache(len(state.initial_tokens)):
+                    raise ValueError(
+                        f"Request {state.request_id} prompt length ({len(state.initial_tokens)} tokens) exceeds "
+                        f"KV cache capacity ({self.cache.max_single_request_tokens} tokens)."
+                    )
                 self.scheduler.add_waiting_request(state)
             except Exception as e:
                 logger.error(f"Error processing new request: {e}", exc_info=True)
@@ -471,13 +476,53 @@ class ContinuousBatchProcessor:
 
     def _handle_request_error(self, error: Exception, state: RequestState) -> None:
         """Handle general request processing error."""
-        # Include any generated tokens if this is an active request
-        if isinstance(state.request_id, str):
+        # Include any generated tokens if this is an active request; preserve existing tokens if CPU-offloaded
+        if isinstance(state.request_id, str) and state.request_id in self.scheduler.active_requests:
             state.generated_tokens = self.scheduler.get_active_request_static_outputs(state.request_id)
-        else:
+        elif not isinstance(state.request_id, str):
             state.generated_tokens = []
+        # Clear un-forked children before failing so callers expecting num_return_sequences outputs do not hang
+        num_children = state.num_children
+        state.num_children = 0
         # Actual failing of the request
         self.output_router.fail_and_deliver(state, error)
+        for i in range(num_children):
+            child_state = state.fork(f"{state.request_id}__child#{i}")
+            self.output_router.fail_and_deliver(child_state, error)
+
+    def _fail_unschedulable_request(self) -> None:
+        """Fail one unschedulable request when the cache cannot fit it and no active request can be offloaded."""
+        if self.scheduler.starved_requests:
+            state, requested_len = self.scheduler.starved_requests.pop()
+            error = RuntimeError(
+                f"Request {state.request_id} exceeded KV cache capacity "
+                f"(current length {state.current_len()}, requested {requested_len} tokens, "
+                f"max single request tokens {self.cache.max_single_request_tokens})."
+            )
+            logger.error(f"Failing unschedulable active request {state.request_id}: {error}")
+            self._handle_request_error(error, state)
+            self.scheduler.finish_request(state.request_id, no_cache=True)
+            self.offloading_manager.free_request_cpu_cache(state)
+            if not self.scheduler.active_requests:
+                self.scheduler.block_new_requests = False
+            return
+
+        if self.scheduler.waiting_requests:
+            state = self.scheduler._get_waiting_candidates()[0]
+            error = RuntimeError(
+                f"Request {state.request_id} cannot be scheduled within KV cache capacity "
+                f"(length {state.current_len() + len(state.remaining_prefill_tokens)} tokens, "
+                f"max single request tokens {self.cache.max_single_request_tokens})."
+            )
+            logger.error(f"Failing unschedulable waiting request {state.request_id}: {error}")
+            self.scheduler.fail_waiting_request(state.request_id)
+            self.offloading_manager.free_request_cpu_cache(state)
+            if not self.scheduler.active_requests:
+                self.scheduler.block_new_requests = False
+            self._handle_request_error(error, state)
+            return
+
+        raise RuntimeError("No requests can be scheduled and no requests can be offloaded.")
 
     def prepare_next_batch(self) -> bool:
         """Prepare tensors and metadata for the next model forward pass. Returns True if there are requests to process,
@@ -504,10 +549,12 @@ class ContinuousBatchProcessor:
         # requests and offload enough so that the remaining ones can all be scheduled. The loop is necessary because of
         # prefix sharing: offloading a fully shared request has 0 impact. Its termination is guaranteed.
         while requests_in_batch is None:
-            # Stop case: no request can be offloaded
+            # Stop case: no request can be offloaded — fail the unschedulable request and retry remaining ones
             if not self.offloading_manager.offload_requests():
-                raise RuntimeError("No requests can be scheduled and no requests can be offloaded.")
-            # Otherwise, the loop has offloaded at least one request, and we try scheduling again.
+                self._fail_unschedulable_request()
+                if not self.scheduler.has_pending_requests():
+                    return False
+            # Otherwise, the loop has offloaded at least one request (or failed an unschedulable one), and we try scheduling again.
             requests_in_batch, use_decode_fast_path, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
                 self.max_batch_tokens, self.cache.max_tokens_read
             )
@@ -542,8 +589,8 @@ class ContinuousBatchProcessor:
         pending_outputs = []
         for future_state in requests_in_batch:
             state = future_state.state
-            # Early return if the request was finished or offloaded between scheduling and update (async mode)
-            if state.status in (RequestStatus.FINISHED, RequestStatus.PENDING):
+            # Early return if the request was finished, failed, or offloaded between scheduling and update (async mode)
+            if state.status in (RequestStatus.FINISHED, RequestStatus.PENDING, RequestStatus.FAILED):
                 if self.use_async_batching:
                     # Skip this request, but still consume its token from new_tokens if it had one
                     if future_state.has_new_token:
@@ -586,6 +633,8 @@ class ContinuousBatchProcessor:
             while self.scheduler._requests_to_fork:
                 # Get the number of children and reset it so the request is not forked again
                 state_to_fork = self.scheduler._requests_to_fork.pop()
+                if state_to_fork.status >= RequestStatus.FINISHED or state_to_fork.num_children == 0:
+                    continue
                 num_children = state_to_fork.num_children
                 state_to_fork.num_children = 0
                 new_request_ids = [f"{state_to_fork.request_id}__child#{i}" for i in range(num_children)]

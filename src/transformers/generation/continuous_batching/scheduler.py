@@ -75,12 +75,21 @@ class Scheduler(ABC):
         """Checks if there are requests ready to be processed."""
         return bool(len(self.active_requests) or len(self.waiting_requests))
 
-    def finish_request(self, request_id: str) -> None:
+    def finish_request(self, request_id: str, no_cache: bool = False) -> None:
         """Completes processing of a request and frees its allocated cache blocks. This method is called
         when a request has finished generation or encountered an error.
         """
-        self.cache.free_blocks(request_id)
+        self.cache.free_blocks(request_id, no_cache=no_cache)
         self.active_requests.pop(request_id, None)
+        if not self.active_requests:
+            self.block_new_requests = False
+
+    def fail_waiting_request(self, request_id: str) -> None:
+        """Removes an unschedulable request from the waiting queue and frees any blocks associated with it."""
+        self.waiting_requests.pop(request_id, None)
+        if request_id in self.waiting_requests_order:
+            self.waiting_requests_order.remove(request_id)
+        self.cache.free_blocks(request_id, no_cache=True)
 
     def get_active_request_static_outputs(self, request_id: str) -> list[int]:
         """Gets generated tokens for an active request."""
@@ -108,6 +117,8 @@ class Scheduler(ABC):
                     self.waiting_requests_order.remove(request_id)
                 self.cache.free_blocks(request_id)
             self._requests_to_cancel = set()
+            if not self.active_requests:
+                self.block_new_requests = False
         return cancelled_states
 
     def request_is_cancelled(self, request_id: str) -> bool:
@@ -236,6 +247,10 @@ class Scheduler(ABC):
                 read_cache_needed = min(read_cache_needed, self.cache.read_cache_limit)
             # A request that would change the batch from decode to varlen is rejected if the cache budget is too low
             if not (decode_fast_path and is_decode_eligible) and cache_budget < read_cache_needed:
+                if not scheduled_requests:
+                    one_allocation_failed = True
+                    if state.request_id in self.active_requests:
+                        self.starved_requests.append((state, request_len))
                 continue
 
             # Final check before we schedule the request: can the cache handle it, or is the request starved?

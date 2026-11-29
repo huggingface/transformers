@@ -29,12 +29,12 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from huggingface_hub.utils import httpx
 from parameterized import parameterized
 
-from transformers import DecisionConfig
+from transformers import AutoTokenizer, ContinuousBatchingConfig, DecisionConfig
 from transformers.cli.serve import Serve
 from transformers.cli.serving.chat_completion import ChatCompletionHandler
 from transformers.cli.serving.completion import CompletionHandler
@@ -65,6 +65,7 @@ from transformers.cli.serving.utils import (
     response_events_to_chunks,
     set_serve_log_level,
 )
+from transformers.generation.continuous_batching.requests import GenerationOutput, RequestStatus
 from transformers.testing_utils import (
     CaptureLogger,
     require_audio,
@@ -87,6 +88,7 @@ from ..test_memory_cleanup_mixin import MemoryCleanupMixin
 
 if is_serve_available():
     from fastapi import HTTPException
+    from fastapi.testclient import TestClient
     from openai import OpenAI
     from openai.types.responses import Response, ResponseCreatedEvent
 
@@ -3436,3 +3438,222 @@ class TestSeveralApiServers(TestContinuousBatchingChatCompletion):
             results = list(pool.map(stream, range(8)))
         for chunks in results:
             self.assertIsNotNone(chunks[-1].choices[0].finish_reason)
+
+
+@require_serve
+@require_torch
+class TestContinuousBatchingOversizedRequest(unittest.TestCase):
+    """Tests that oversized CB requests fail with HTTP 400 / SSE errors without killing the worker."""
+
+    _MODEL_ID = "hf-internal-testing/tiny-random-LlamaForCausalLM"
+
+    @staticmethod
+    def _parse_sse_data(text: str) -> list[dict]:
+        events = []
+        for line in text.splitlines():
+            if not line.startswith("data: "):
+                continue
+            payload = line[len("data: ") :].strip()
+            if payload != "[DONE]":
+                events.append(json.loads(payload))
+        return events
+
+    @staticmethod
+    def _make_exact_tokens(tokenizer, target: int) -> str:
+        base = "a " * target
+        while len(tokenizer.encode(base)) > target:
+            base = base[:-2]
+        while len(tokenizer.encode(base)) < target:
+            base += " a"
+        return base
+
+    def test_cb_runner_and_engine_client_limits(self) -> None:
+        runner = CBGenerateRunner.__new__(CBGenerateRunner)
+        runner.lock = threading.Lock()
+        runner.active_requests = {42: [False, 0]}
+        runner.send_results = MagicMock()
+        runner.count_tokens = MagicMock()
+        cache = SimpleNamespace(can_fit_on_empty_cache=MagicMock(return_value=False), max_single_request_tokens=256)
+        runner.manager = SimpleNamespace(
+            background_thread_status=SimpleNamespace(fatal_error=None),
+            batch_processor=SimpleNamespace(cache=cache),
+            add_request=MagicMock(),
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            runner.generate(
+                request_id=7,
+                inputs={"input_ids": list(range(300))},
+                generation_kwargs={"max_new_tokens": 5, "do_sample": False, "temperature": 0.0, "eos_token_id": 2},
+                stream=False,
+            )
+        self.assertIn("256", str(ctx.exception))
+        self.assertNotIn(7, runner.active_requests)
+        runner.manager.add_request.assert_not_called()
+
+        ids, tokens, finished = [], [], []
+        runner._collect_output(
+            GenerationOutput(request_id="42", status=RequestStatus.FAILED, error="KV cache capacity exceeded (256)"),
+            ids,
+            tokens,
+            finished,
+        )
+        self.assertNotIn(42, runner.active_requests)
+        self.assertIsInstance(finished[0][1], ValueError)
+
+        engine = EngineClient.__new__(EngineClient)
+        engine.managed_process = None
+        engine.is_dead = False
+        engine.fatal_error = None
+        engine.max_cb_tokens = None
+        engine._cb_limits_known = False
+        engine.use_cb = True
+        engine._send_request = AsyncMock(return_value=256)
+        self.assertEqual(asyncio.run(engine.get_max_cb_tokens()), 256)
+        self.assertEqual(asyncio.run(engine.get_max_cb_tokens()), 256)
+        engine._send_request.assert_awaited_once_with("get_cb_limits", args=())
+
+        engine.shutdown()
+        self.assertFalse(engine._cb_limits_known)
+        self.assertIsNone(engine.max_cb_tokens)
+
+        dead_engine = EngineClient.__new__(EngineClient)
+        dead_engine.is_dead = True
+        dead_engine.fatal_error = "worker died"
+        with self.assertRaises(EngineDeadError):
+            asyncio.run(dead_engine._send_request("generate", args=({}, {})))
+
+    def test_oversized_prompt_and_decode_overflow_keep_cb_worker_healthy(self) -> None:
+        tokenizer = AutoTokenizer.from_pretrained(self._MODEL_ID)
+        cb_config = ContinuousBatchingConfig(
+            num_blocks=16,
+            block_size=16,
+            max_batch_tokens=256,
+            use_cuda_graph=False,
+            use_async_batching=False,
+            auto_switch_to_flash=False,
+        )
+        generation_state = GenerationState(continuous_batching=True, cb_config=cb_config)
+        loader = ModelLoader(device="cpu", dtype="float32", attn_implementation="sdpa", continuous_batching=True)
+        model_manager = ModelManager(loader=loader, generation_state=generation_state, force_model=self._MODEL_ID)
+        app = build_server(
+            model_manager=model_manager,
+            chat_handler=ChatCompletionHandler(model_manager=model_manager, generation_state=generation_state),
+            completion_handler=CompletionHandler(model_manager=model_manager, generation_state=generation_state),
+            response_handler=ResponseHandler(model_manager=model_manager, generation_state=generation_state),
+            transcription_handler=TranscriptionHandler(model_manager),
+            systemone_handler=SystemOneHandler(model_manager=model_manager, generation_state=generation_state),
+        )
+
+        oversized_text = self._make_exact_tokens(tokenizer, 300)
+        near_limit_text = self._make_exact_tokens(tokenizer, 248)
+        exact_256_text = self._make_exact_tokens(tokenizer, 256)
+        gen_cfg = json.dumps({"eos_token_id": -1, "do_sample": False})
+
+        try:
+            with TestClient(app) as client:
+                endpoints = [
+                    (
+                        "/v1/completions",
+                        {"model": self._MODEL_ID, "prompt": oversized_text, "max_tokens": 4, "temperature": 0.0},
+                    ),
+                    (
+                        "/v1/chat/completions",
+                        {
+                            "model": self._MODEL_ID,
+                            "messages": [{"role": "user", "content": oversized_text}],
+                            "max_tokens": 4,
+                            "temperature": 0.0,
+                        },
+                    ),
+                    (
+                        "/v1/responses",
+                        {"model": self._MODEL_ID, "input": oversized_text, "max_output_tokens": 4, "temperature": 0.0},
+                    ),
+                ]
+                for path, body in endpoints:
+                    for stream in (False, True):
+                        r_bad = client.post(path, json={**body, "stream": stream})
+                        self.assertEqual(r_bad.status_code, 400, f"{path} stream={stream}: {r_bad.text}")
+                        self.assertIn("256", r_bad.json()["detail"])
+
+                self.assertFalse(model_manager.is_dead)
+                self.assertEqual(client.get("/health").json(), {"status": "ok"})
+
+                r_dec_ns = client.post(
+                    "/v1/completions",
+                    json={
+                        "model": self._MODEL_ID,
+                        "prompt": near_limit_text,
+                        "max_tokens": 20,
+                        "generation_config": gen_cfg,
+                        "stream": False,
+                    },
+                )
+                self.assertEqual(r_dec_ns.status_code, 400, r_dec_ns.text)
+                self.assertIn("KV cache capacity", r_dec_ns.json()["detail"])
+
+                r_dec_s = client.post(
+                    "/v1/completions",
+                    json={
+                        "model": self._MODEL_ID,
+                        "prompt": near_limit_text,
+                        "max_tokens": 20,
+                        "generation_config": gen_cfg,
+                        "stream": True,
+                    },
+                )
+                self.assertEqual(r_dec_s.status_code, 200, r_dec_s.text)
+                self.assertTrue(any("error" in ev for ev in self._parse_sse_data(r_dec_s.text)))
+
+                # Omitted max_tokens defaults to max_new_tokens=1024 (>256) and must still fail cleanly per-request
+                r_default = client.post(
+                    "/v1/completions",
+                    json={"model": self._MODEL_ID, "prompt": "Hello", "temperature": 0.0, "stream": False},
+                )
+                self.assertEqual(r_default.status_code, 400, r_default.text)
+
+                r_256 = client.post(
+                    "/v1/completions",
+                    json={
+                        "model": self._MODEL_ID,
+                        "prompt": exact_256_text,
+                        "max_tokens": 1,
+                        "generation_config": gen_cfg,
+                        "stream": False,
+                    },
+                )
+                self.assertEqual(r_256.status_code, 200, r_256.text)
+
+                self.assertEqual(
+                    client.post(
+                        "/v1/completions",
+                        json={"model": self._MODEL_ID, "prompt": "Hi", "max_tokens": 4, "temperature": 0.0},
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": self._MODEL_ID,
+                            "messages": [{"role": "user", "content": "Hi"}],
+                            "max_tokens": 4,
+                            "temperature": 0.0,
+                        },
+                    ).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.post(
+                        "/v1/responses",
+                        json={"model": self._MODEL_ID, "input": "Hi", "max_output_tokens": 4, "temperature": 0.0},
+                    ).status_code,
+                    200,
+                )
+                self.assertFalse(model_manager.is_dead)
+                r_health = client.get("/health")
+                self.assertEqual(r_health.status_code, 200)
+                self.assertEqual(r_health.json(), {"status": "ok"})
+        finally:
+            model_manager.shutdown()

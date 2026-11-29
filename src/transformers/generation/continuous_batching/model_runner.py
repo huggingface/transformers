@@ -37,6 +37,10 @@ from .utils import (
 def infer_max_single_request_tokens(cache: PagedAttentionCache) -> int:
     """Returns the largest total length a single request can have on an empty cache, i.e. the largest length for
     which all allocators can be served enough sectors at the same time."""
+    if hasattr(cache, "max_single_request_tokens"):
+        if cache.max_single_request_tokens is not None:
+            return cache.max_single_request_tokens
+        return cache.max_tokens_read
     dummy_state = RequestState(request_id="", initial_tokens=[])
     # Solve using dichotomy
     low, high = 0, cache.max_tokens_read

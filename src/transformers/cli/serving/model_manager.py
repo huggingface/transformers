@@ -119,6 +119,8 @@ class EngineClient:
         self.managed_process: multiprocessing.process.BaseProcess | None = None
         self.is_dead = False
         self.fatal_error: str | None = None
+        self.max_cb_tokens: int | None = None
+        self._cb_limits_known = False
         # The requests in progress, by id: the future of their result, and the streamer of those that stream
         self.pending_requests: dict[int, tuple[asyncio.Future, Detokenizer | None]] = {}
         self._request_counter = itertools.count()
@@ -179,8 +181,19 @@ class EngineClient:
         """Like `submit`, streaming the tokens `function` generates. Returns its output queue and its streamer."""
         return self._send_streaming_request("submit", (function, args))
 
+    async def get_max_cb_tokens(self) -> int | None:
+        """Returns the maximum single-request token capacity of the CB KV cache, or None if unbounded."""
+        if not self.use_cb:
+            return None
+        if not self._cb_limits_known:
+            self.max_cb_tokens = await self._send_request("get_cb_limits", args=())
+            self._cb_limits_known = True
+        return self.max_cb_tokens
+
     def shutdown(self, reason: str = "The model's process stopped.") -> None:
         """Stops the model's process, if this client manages it. Its requests in progress fail with `reason`."""
+        self._cb_limits_known = False
+        self.max_cb_tokens = None
         process = self.managed_process
         if process is None:  # not started, stopped already, or managed externally
             return
@@ -214,6 +227,8 @@ class EngineClient:
     async def _send_request(self, method: str, args: tuple, streamer: Detokenizer | None = None) -> Any:
         """Sends a request to the engine, to call `method(*args)` on its runner, and returns its result. With a
         `streamer`, the request streams: its tokens go to it as they come. Raises the error that failed it."""
+        if self.is_dead:
+            raise EngineDeadError(self.fatal_error)
         if not self.process_running:
             await self.load()
 

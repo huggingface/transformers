@@ -39,6 +39,7 @@ from transformers import (
     ContinuousBatchingConfig,
     GenerationConfig,
     GenerationMixin,
+    LlamaConfig,
     StaticCache,
 )
 from transformers.generation.continuous_batching.cache import (
@@ -55,16 +56,20 @@ from transformers.generation.continuous_batching.cache_allocators import (
 from transformers.generation.continuous_batching.continuous_api import (
     BackgroundThreadStatus,
     ContinuousBatchingManager,
+    ContinuousBatchProcessor,
     OutputRouter,
 )
 from transformers.generation.continuous_batching.distributed import DistributedHelper
 from transformers.generation.continuous_batching.input_outputs import build_attention_mask
+from transformers.generation.continuous_batching.model_runner import infer_max_single_request_tokens
 from transformers.generation.continuous_batching.offloading_manager import OffloadingManager
 from transformers.generation.continuous_batching.requests import (
+    FutureRequestState,
     GenerationOutput,
     RequestState,
     RequestStatus,
 )
+from transformers.generation.continuous_batching.scheduler import FIFOScheduler
 from transformers.generation.continuous_batching.utils import (
     DEVICE_TYPE_TO_GRAPH_NAME,
     _get_allowed_numa_nodes,
@@ -78,6 +83,7 @@ from transformers.testing_utils import (
     require_deterministic_for_xpu,
     require_flash_attn,
     require_flash_attn_3,
+    require_torch,
     require_torch_accelerator,
     require_torch_multi_accelerator,
     scoped_non_kernels,
@@ -3095,3 +3101,291 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
             use_async_batching=True,
             use_cuda_graph=True,
         )
+
+
+@require_torch
+class ContinuousBatchingOversizedRequestTest(unittest.TestCase):
+    """Tests that requests exceeding KV cache capacity fail per-request without killing the CB worker."""
+
+    _MODEL_ID = "hf-internal-testing/tiny-random-LlamaForCausalLM"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.model = AutoModelForCausalLM.from_pretrained(
+            cls._MODEL_ID, attn_implementation="sdpa", dtype=torch.float32
+        ).eval()
+
+    @staticmethod
+    def _make_cache(
+        num_blocks: int = 16,
+        page_size: int = 16,
+        layer_types: list[str] | None = None,
+        sliding_window: int | None = None,
+        allow_block_sharing: bool = False,
+    ) -> PagedAttentionCache:
+        config = LlamaConfig(
+            vocab_size=128,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=len(layer_types) if layer_types is not None else 2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=16,
+            max_position_embeddings=2048,
+            sliding_window=sliding_window,
+            layer_types=layer_types,
+        )
+        cb_config = ContinuousBatchingConfig(
+            num_blocks=num_blocks,
+            page_size=page_size,
+            max_batch_tokens=64,
+            max_memory_percent=0.5,
+            allow_block_sharing=allow_block_sharing,
+            use_cuda_graph=False,
+            use_async_batching=False,
+            auto_switch_to_flash=False,
+        )
+        distributed_helper = DistributedHelper(device_mesh=None, cpu_group_timeout=10, tp_plan={})
+        return PagedAttentionCache(
+            config=config,
+            continuous_batching_config=cb_config,
+            device="cpu",
+            distributed_helper=distributed_helper,
+            dtype=torch.float32,
+        )
+
+    @staticmethod
+    def _make_cb_config(
+        num_blocks: int = 16,
+        page_size: int = 16,
+        max_batch_tokens: int = 256,
+        allow_block_sharing: bool = False,
+        cpu_offload_space: float = 0.0,
+    ) -> ContinuousBatchingConfig:
+        return ContinuousBatchingConfig(
+            num_blocks=num_blocks,
+            page_size=page_size,
+            max_batch_tokens=max_batch_tokens,
+            allow_block_sharing=allow_block_sharing,
+            cpu_offload_space=cpu_offload_space,
+            use_cuda_graph=False,
+            use_async_batching=False,
+            auto_switch_to_flash=False,
+        )
+
+    @staticmethod
+    def _wait_for_request(manager, request_id: str):
+        for output in manager.request_id_iter(request_id):
+            if output.is_finished():
+                return output
+        raise AssertionError(f"Request {request_id} did not finish or fail")
+
+    def test_can_fit_on_empty_cache_full_sliding_hybrid(self) -> None:
+        full_cache = self._make_cache(num_blocks=16, page_size=16)
+        self.assertEqual(full_cache.max_single_request_tokens, 256)
+        self.assertEqual(infer_max_single_request_tokens(full_cache), 256)
+        self.assertTrue(full_cache.can_fit_on_empty_cache(256))
+        self.assertFalse(full_cache.can_fit_on_empty_cache(257))
+
+        sliding_fit = self._make_cache(
+            num_blocks=16, page_size=16, layer_types=["sliding_attention", "sliding_attention"], sliding_window=64
+        )
+        self.assertIsNone(sliding_fit.max_single_request_tokens)
+        self.assertTrue(sliding_fit.can_fit_on_empty_cache(1000))
+        self.assertEqual(infer_max_single_request_tokens(sliding_fit), sliding_fit.max_tokens_read)
+
+        sliding_undersized = self._make_cache(
+            num_blocks=16, page_size=16, layer_types=["sliding_attention", "sliding_attention"], sliding_window=512
+        )
+        self.assertEqual(sliding_undersized.max_single_request_tokens, 256)
+
+        hybrid = self._make_cache(
+            num_blocks=32, page_size=16, layer_types=["sliding_attention", "full_attention"], sliding_window=64
+        )
+        limit = hybrid.max_single_request_tokens
+        self.assertIsNotNone(limit)
+        self.assertLess(limit, hybrid.max_tokens_read)
+        self.assertTrue(hybrid.can_fit_on_empty_cache(limit))
+        self.assertFalse(hybrid.can_fit_on_empty_cache(limit + 1))
+
+    def test_persistent_manager_oversized_prompt_and_decode_overflow_recover(self) -> None:
+        cb_config = self._make_cb_config(num_blocks=16, page_size=16, max_batch_tokens=256)
+        gen_config = GenerationConfig(do_sample=False, max_new_tokens=20, eos_token_id=-1)
+        manager = self.model.init_continuous_batching(
+            generation_config=gen_config, continuous_batching_config=cb_config
+        )
+        manager.start()
+        try:
+            req_prompt = manager.add_request([1] * 300, request_id="oversized_prompt", max_new_tokens=5)
+            out_prompt = self._wait_for_request(manager, req_prompt)
+            self.assertEqual(out_prompt.status, RequestStatus.FAILED)
+            self.assertEqual(out_prompt.generated_tokens, [])
+            self.assertIn("256", out_prompt.error)
+            self.assertTrue(manager.is_running())
+            self.assertIsNone(manager.background_thread_status.fatal_error)
+            self.assertEqual(manager.batch_processor.cache.compute_free_capacity(), 1.0)
+
+            req_ok1 = manager.add_request([1, 2, 3, 4], request_id="valid_1", max_new_tokens=5)
+            out_ok1 = self._wait_for_request(manager, req_ok1)
+            self.assertEqual(out_ok1.status, RequestStatus.FINISHED)
+            self.assertEqual(len(out_ok1.generated_tokens), 5)
+
+            req_decode = manager.add_request([1] * 250, request_id="decode_overflow", max_new_tokens=20)
+            out_decode = self._wait_for_request(manager, req_decode)
+            self.assertEqual(out_decode.status, RequestStatus.FAILED)
+            self.assertGreater(len(out_decode.generated_tokens), 0)
+            self.assertLess(len(out_decode.generated_tokens), 20)
+            self.assertIn("256", out_decode.error)
+            self.assertTrue(manager.is_running())
+            self.assertIsNone(manager.background_thread_status.fatal_error)
+            self.assertFalse(manager.batch_processor.scheduler.block_new_requests)
+            self.assertEqual(manager.batch_processor.cache.compute_free_capacity(), 1.0)
+
+            req_ok2 = manager.add_request([1, 2, 3, 4], request_id="valid_2", max_new_tokens=5)
+            out_ok2 = self._wait_for_request(manager, req_ok2)
+            self.assertEqual(out_ok2.status, RequestStatus.FINISHED)
+            self.assertEqual(len(out_ok2.generated_tokens), 5)
+            self.assertEqual(manager.batch_processor.cache.compute_free_capacity(), 1.0)
+        finally:
+            manager.stop(block=True, timeout=30)
+
+    def test_generate_batch_mixed_chunked_and_num_return_sequences(self) -> None:
+        cb_chunked = self._make_cb_config(num_blocks=16, page_size=16, max_batch_tokens=64)
+        gen_seq = GenerationConfig(do_sample=False, max_new_tokens=5, eos_token_id=-1)
+        for inputs, valid_key, bad_key in (
+            ([[1, 2, 3, 4], [5] * 300], "req_0", "req_1"),
+            ([[5] * 300, [1, 2, 3, 4]], "req_1", "req_0"),
+        ):
+            outs = self.model.generate_batch(
+                inputs=inputs, generation_config=gen_seq, continuous_batching_config=cb_chunked, progress_bar=False
+            )
+            self.assertEqual(outs[valid_key].status, RequestStatus.FINISHED)
+            self.assertEqual(len(outs[valid_key].generated_tokens), 5)
+            self.assertEqual(outs[bad_key].status, RequestStatus.FAILED)
+            self.assertEqual(outs[bad_key].generated_tokens, [])
+
+        gen_chunked = GenerationConfig(do_sample=False, max_new_tokens=20, eos_token_id=-1)
+        outs_decode = self.model.generate_batch(
+            inputs=[[1] * 10, [2] * 250],
+            generation_config=gen_chunked,
+            continuous_batching_config=cb_chunked,
+            progress_bar=False,
+        )
+        self.assertEqual(outs_decode["req_0"].status, RequestStatus.FINISHED)
+        self.assertEqual(len(outs_decode["req_0"].generated_tokens), 20)
+        self.assertEqual(outs_decode["req_1"].status, RequestStatus.FAILED)
+        self.assertGreater(len(outs_decode["req_1"].generated_tokens), 0)
+
+        for max_new, bad_inputs in ((5, [[1] * 10, [2] * 300]), (20, [[2] * 250, [1] * 4])):
+            bad_key = "req_1" if max_new == 5 else "req_0"
+            good_key = "req_0" if max_new == 5 else "req_1"
+            gen_fork = GenerationConfig(
+                do_sample=True, max_new_tokens=max_new, num_return_sequences=2, eos_token_id=-1
+            )
+            outs_fork = self.model.generate_batch(
+                inputs=bad_inputs,
+                generation_config=gen_fork,
+                continuous_batching_config=cb_chunked,
+                progress_bar=False,
+            )
+            self.assertEqual(set(outs_fork.keys()), {"req_0", "req_0__child#0", "req_1", "req_1__child#0"})
+            for k in (good_key, f"{good_key}__child#0"):
+                self.assertEqual(outs_fork[k].status, RequestStatus.FINISHED)
+                self.assertEqual(len(outs_fork[k].generated_tokens), max_new)
+            for k in (bad_key, f"{bad_key}__child#0"):
+                self.assertEqual(outs_fork[k].status, RequestStatus.FAILED)
+
+    def test_prefix_sharing_and_cpu_offload_overflow_recover(self) -> None:
+        cb_share = self._make_cb_config(num_blocks=16, page_size=16, max_batch_tokens=256, allow_block_sharing=True)
+        gen_cfg = GenerationConfig(do_sample=False, max_new_tokens=20, eos_token_id=-1)
+        mgr_share = self.model.init_continuous_batching(generation_config=gen_cfg, continuous_batching_config=cb_share)
+        mgr_share.start()
+        try:
+            r1 = mgr_share.add_request([7] * 240, request_id="r1", max_new_tokens=5)
+            self.assertEqual(self._wait_for_request(mgr_share, r1).status, RequestStatus.FINISHED)
+            r2 = mgr_share.add_request([7] * 240 + [8] * 16, request_id="r2", max_new_tokens=20)
+            r3 = mgr_share.add_request([9] * 100, request_id="r3", max_new_tokens=5)
+            self.assertEqual(self._wait_for_request(mgr_share, r2).status, RequestStatus.FAILED)
+            self.assertEqual(self._wait_for_request(mgr_share, r3).status, RequestStatus.FINISHED)
+            self.assertFalse(mgr_share.batch_processor.scheduler.block_new_requests)
+            mgr_share.batch_processor.cache.evict_cached_blocks()
+            mgr_share.batch_processor.cache.pool.try_to_free_sectors()
+            self.assertEqual(mgr_share.batch_processor.cache.compute_free_capacity(), 1.0)
+        finally:
+            mgr_share.stop(block=True, timeout=30)
+
+        cb_offload = self._make_cb_config(num_blocks=16, page_size=16, max_batch_tokens=256, cpu_offload_space=0.05)
+        gen_offload = GenerationConfig(do_sample=False, max_new_tokens=60, eos_token_id=-1)
+        mgr_offload = self.model.init_continuous_batching(
+            generation_config=gen_offload, continuous_batching_config=cb_offload
+        )
+        mgr_offload.start()
+        try:
+            ra = mgr_offload.add_request([1] * 200, request_id="a", max_new_tokens=60)
+            rb = mgr_offload.add_request([2] * 100, request_id="b", max_new_tokens=5)
+            self.assertEqual(self._wait_for_request(mgr_offload, ra).status, RequestStatus.FAILED)
+            ob = self._wait_for_request(mgr_offload, rb)
+            self.assertEqual(ob.status, RequestStatus.FINISHED)
+            self.assertEqual(len(ob.generated_tokens), 5)
+            self.assertEqual(mgr_offload.batch_processor.offloading_manager._request_id_to_cpu_blocks, {})
+            self.assertEqual(mgr_offload.batch_processor.cache.compute_free_capacity(), 1.0)
+        finally:
+            mgr_offload.stop(block=True, timeout=30)
+
+    def test_failed_request_internal_guards(self) -> None:
+        cache = self._make_cache(num_blocks=16, page_size=16, allow_block_sharing=True)
+        proc = ContinuousBatchProcessor.__new__(ContinuousBatchProcessor)
+        proc.use_async_batching = True
+        proc.scheduler = FIFOScheduler(cache=cache, safety_margin=0.15, max_requests_per_batch=10)
+        proc.cache = cache
+        proc.output_router = OutputRouter()
+        proc.offloading_manager = SimpleNamespace(free_request_cpu_cache=lambda _s: None)
+
+        offloaded_state = RequestState(
+            request_id="req_off", initial_tokens=[1, 2, 3], max_new_tokens=10, num_children=2
+        )
+        offloaded_state.generated_tokens = [101, 102]
+        proc._handle_request_error(RuntimeError("kv cache full"), offloaded_state)
+        self.assertEqual(offloaded_state.num_children, 0)
+        self.assertEqual(offloaded_state.generated_tokens, [101, 102])
+        failed_ids = [proc.output_router.output_queue.get_nowait().request_id for _ in range(3)]
+        self.assertEqual(failed_ids, ["req_off", "req_off__child#0", "req_off__child#1"])
+
+        failed_state = RequestState(
+            request_id="r_fail", initial_tokens=list(range(20)), max_new_tokens=5, num_children=1
+        )
+        failed_state._status = RequestStatus.FAILED
+        cache.mark_complete_blocks(failed_state, {"full_attention": 1})
+
+        ok_state = RequestState(request_id="r_ok", initial_tokens=[4, 5], max_new_tokens=5)
+        ok_state._status = RequestStatus.DECODING
+        proc.scheduler.active_requests["r_ok"] = ok_state
+        cache.can_store_request_tokens(ok_state, len(ok_state.initial_tokens))
+        proc.scheduler._requests_to_fork.append(failed_state)
+        f_fail = FutureRequestState(state=failed_state, has_new_token=True, complete_blocks={}, query_length=1)
+        f_ok = FutureRequestState(state=ok_state, has_new_token=True, complete_blocks={}, query_length=1)
+        proc.inputs_and_outputs = SimpleNamespace(
+            prepare_batch_update=lambda: ([f_fail, f_ok], [111, 222], None), compute_stream=None
+        )
+        proc.update_batch()
+        self.assertEqual(proc.scheduler._requests_to_fork, [])
+        self.assertEqual(ok_state.generated_tokens, [222])
+        proc.scheduler.finish_request("r_ok")
+
+        proc.scheduler.block_new_requests = True
+        proc.scheduler.active_requests["act_1"] = RequestState(
+            request_id="act_1", initial_tokens=[1, 2], max_new_tokens=5
+        )
+        proc.scheduler.set_request_cancellation("act_1")
+        proc.scheduler.clear_cancelled_requests()
+        self.assertFalse(proc.scheduler.block_new_requests)
+
+        starved = RequestState(request_id="act_2", initial_tokens=[1] * 200, max_new_tokens=5)
+        starved._status = RequestStatus.PREFILLING
+        starved.position_offset = 100
+        starved.remaining_prefill_tokens = [1] * 100
+        proc.scheduler.active_requests["act_2"] = starved
+        res_sched, _, _, _ = proc.scheduler.schedule_batch(token_budget=64, cache_budget=50)
+        self.assertIsNone(res_sched)
+        self.assertEqual(proc.scheduler.starved_requests[0][0].request_id, "act_2")
