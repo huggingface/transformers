@@ -94,8 +94,30 @@ class Apertus1p5Vision2TextModelTester(VLMModelTester):
         return {"image_sizes": torch.full((batch_size, 2), self.image_size, dtype=torch.long, device=torch_device)}
 
 
+class Apertus1p5ModelTestMixin:
+    """Overrides shared by the vision and audio test classes. The DeepSpeed tests are skipped because the WavTokenizer
+    audio tokenizer applies `weight_norm` in `__init__`, which needs the full conv weight and fails on the empty shards
+    created under DeepSpeed ZeRO-3."""
+
+    @unittest.skip("WavTokenizer `weight_norm` init is not compatible with DeepSpeed ZeRO-3")
+    def test_resize_embeddings_untied_with_deepspeed(self):
+        pass
+
+    @unittest.skip("WavTokenizer `weight_norm` init is not compatible with DeepSpeed ZeRO-3")
+    def test_resize_embeddings_untied_with_deepspeed_multi_gpu(self):
+        pass
+
+    @unittest.skip("WavTokenizer `weight_norm` init is not compatible with DeepSpeed ZeRO-3")
+    def test_resize_tokens_embeddings_with_deepspeed(self):
+        pass
+
+    @unittest.skip("WavTokenizer `weight_norm` init is not compatible with DeepSpeed ZeRO-3")
+    def test_resize_tokens_embeddings_with_deepspeed_multi_gpu(self):
+        pass
+
+
 @require_torch
-class Apertus1p5Vision2TextModelTest(VLMModelTest, unittest.TestCase):
+class Apertus1p5Vision2TextModelTest(Apertus1p5ModelTestMixin, VLMModelTest, unittest.TestCase):
     model_tester_class = Apertus1p5Vision2TextModelTester
     test_all_params_have_gradient = False  # the media tokenizers assign codes by argmax
     test_torch_exportable = False  # images are tokenized one by one at their own size
@@ -115,6 +137,10 @@ class Apertus1p5Vision2TextModelTest(VLMModelTest, unittest.TestCase):
             outputs.logits[:, :-1].reshape(-1, 40), labels[:, 1:].reshape(-1)
         )
         torch.testing.assert_close(outputs.loss, expected_loss)
+
+    @unittest.skip("The vision tokenizer does not record intermediate outputs")
+    def test_multimodal_outputs_are_returned(self):
+        pass
 
     @unittest.skip("The vision tokenizer does not record intermediate outputs")
     def test_get_image_features_hidden_states(self):
@@ -189,7 +215,7 @@ class Apertus1p5Audio2TextModelTester(ALMModelTester):
 
 
 @require_torch
-class Apertus1p5Audio2TextModelTest(ALMModelTest, unittest.TestCase):
+class Apertus1p5Audio2TextModelTest(Apertus1p5ModelTestMixin, ALMModelTest, unittest.TestCase):
     model_tester_class = Apertus1p5Audio2TextModelTester
     test_all_params_have_gradient = False  # the media tokenizers assign codes by argmax
     test_torch_exportable = False  # clips are tokenized one by one at their own length
@@ -210,6 +236,10 @@ class Apertus1p5Audio2TextModelTest(ALMModelTest, unittest.TestCase):
             padding_mask=padding_mask,
         )
         torch.testing.assert_close(expanded["input_values"], input_values[[0, 1, 0, 1, 2, 2]])
+
+    @unittest.skip("The tester has no image in input dict")
+    def test_multimodal_outputs_are_returned(self):
+        pass
 
     @unittest.skip("The audio tokenizer does not record intermediate outputs")
     def test_get_audio_features_hidden_states(self):
@@ -347,6 +377,8 @@ class Apertus1p5IntegrationTest(unittest.TestCase):
         EXPECTED_TEXTS = Expectations(
             {
                 (None, None): ["mr crilger is the apostle of the middle classes and we're glad to welcome his gospel"],
+                ("cuda", (8, 6)): ["mr quilter is the apostle of the middle classes and we're glad to welcome his gospel"],
+                ("xpu", 5): ["mr quilter is the apostle of the middle classes and we're glad to welcome his gospel"],
             }
         )  # fmt: skip
         EXPECTED_TEXT = EXPECTED_TEXTS.get_expectation()
@@ -368,6 +400,18 @@ class Apertus1p5IntegrationTest(unittest.TestCase):
                 (None, None): [
                     "Two tabby cats are peacefully sleeping on a",
                     "mr crilger is the apostle of the",
+                    "Bern",
+                    "The image shows two cats lying on a pink couch",
+                ],
+                ("cuda", (8, 6)): [
+                    "Two tabby cats are peacefully sleeping on a",
+                    "mr quilter is the apostle of the middle",
+                    "Bern",
+                    "The image shows two cats lying on a pink couch",
+                ],
+                ("xpu", 5): [
+                    "Two tabby cats are peacefully sleeping on a",
+                    "mr quilter is the apostle of the middle",
                     "Bern",
                     "The image shows two cats lying on a pink couch",
                 ],
