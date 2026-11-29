@@ -383,7 +383,6 @@ class BertJapaneseCharacterTokenizationTest(TokenizerTesterMixin, unittest.TestC
             shutil.rmtree(cls.vocab_tmpdirname, ignore_errors=True)
 
     @classmethod
-    @classmethod
     def get_tokenizer(cls, pretrained_name=None, **kwargs):
         """Override to use vocab_tmpdirname instead of tmpdirname to avoid conflicts with saved tokenizer files."""
         pretrained_name = pretrained_name or cls.vocab_tmpdirname
