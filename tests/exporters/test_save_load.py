@@ -26,7 +26,7 @@ import pytest
 from safetensors import safe_open
 
 from tests.exporters.test_runtime import _decompose_static_decode, _tiny_model
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import GenerationConfig, LlamaConfig, LlamaForCausalLM
 from transformers.exporters import ExportedModel
 from transformers.exporters.utils import get_leaf_tensors
 from transformers.testing_utils import (
@@ -289,5 +289,26 @@ class MLXSaveLoadTest(SaveLoadTesterMixin, unittest.TestCase):
             weights = safe_open(str(Path(directory) / "mlx_weights.safetensors"), framework="np")
             self.assertFalse(set(model.state_dict()) & set(weights.keys()))
             loaded = ExportedModel.from_pretrained(directory, device="cpu")
+            generated = loaded.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        self.assertEqual(generated.tolist(), expected.tolist())
+
+    def test_mlxfn_generates_like_the_model(self):
+        """A static generation export saved as `.mlxfn` (its prompt graph traced at the prompt's length) and loaded to
+        run it in place of its graphs generates the model's tokens."""
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        model = _tiny_model()
+        inputs = {"input_ids": torch.randint(0, 64, (1, 4)), "attention_mask": torch.ones(1, 4, dtype=torch.long)}
+        with torch.no_grad():
+            expected = model.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        # The decode step is traced on a cache of the length it generates with
+        generation_config = GenerationConfig(cache_implementation="static", max_cache_len=16)
+        exported = MLXExporter().export_for_generation(
+            model, copy.deepcopy(inputs), MLXConfig(), generation_config=generation_config
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            exported.save_pretrained(directory)
+            MLXExporter.save_mlxfn(exported, directory, prompt_lengths=(4, 8))
+            loaded = ExportedModel.from_pretrained(directory, mlxfn=True)
             generated = loaded.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
         self.assertEqual(generated.tolist(), expected.tolist())

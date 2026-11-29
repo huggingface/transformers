@@ -18,6 +18,7 @@ import importlib.util
 import inspect
 import itertools
 import re
+import tempfile
 
 import pytest
 import torch
@@ -1129,6 +1130,31 @@ class ExportTesterMixin:
                 )
         return exported
 
+    def _check_mlxfn(self, exported, model, inputs, atol, rtol):
+        """`exported` saved with its `.mlxfn`, traced at the shapes it was exported at, and loaded back to run it in
+        place of its graph, returns what eager does on its traced inputs. A graph that reads values on the host can't
+        be traced, so it has none."""
+        if not exported.program.graph["compiled"]:
+            return
+        with torch.no_grad():
+            set_seed(1234)
+            expected = model(**copy.deepcopy(inputs))
+        with tempfile.TemporaryDirectory() as directory:
+            exported.save_pretrained(directory)
+            MLXExporter.save_mlxfn(exported, directory)
+            loaded = ExportedModel.from_pretrained(directory, mlxfn=True)
+            set_seed(1234)
+            outputs = loaded(**copy.deepcopy(inputs))
+        self._check_outputs_close(
+            get_leaf_tensors(outputs),
+            get_leaf_tensors(expected),
+            atol=atol,
+            rtol=rtol,
+            check_device=False,
+            inputs=inputs,
+            msg="as .mlxfn",
+        )
+
     def _check_multimodal_runtime(self, exporter, exported, model, inputs, atol, rtol, check_exactness, check_device):
         """The components of a multimodal model, exported one by one, run end to end through the runtime like the
         whole model: its modality features scattered into placeholder tokens, which a dual encoder (CLIP) has none of.
@@ -1389,6 +1415,9 @@ class ExportTesterMixin:
                         check_exactness=check_exactness,
                         check_device=False,
                     )
+                if exported.get(name) is not None and check_exactness:
+                    with self.subTest(f"{model_class.__name__}/{name} as .mlxfn"):
+                        self._check_mlxfn(exported[name], model, inputs, atol, rtol)
 
             if len(components) > 1:
                 with self.subTest(f"{model_class.__name__}/end to end"):

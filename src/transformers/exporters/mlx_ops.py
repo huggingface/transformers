@@ -38,10 +38,12 @@ if is_mlx_available():
 
 @dataclass
 class MLXProgram:
-    """An MLX export: its graph (`{"inputs", "nodes", "outputs"}`, JSON) and the weights its nodes read."""
+    """An MLX export: its graph (`{"inputs", "nodes", "outputs"}`, JSON) and the weights its nodes read, and its
+    `.mlxfn` with them bound where one was saved (`MLXExporter.save_mlxfn`)."""
 
     graph: dict[str, Any]
     weights: dict[str, mx.array]
+    mlxfn: Callable | None = None
 
 
 # ── Values ──────────────────────────────────────────────────────────────────
