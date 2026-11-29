@@ -112,6 +112,8 @@ class DecisionMixin:
         `Question.answer` turns into answers.
         """
         decision_config = decision_config or self.decision_config
+        # Override any caller preference because we read `.logits` below.
+        kwargs["return_dict"] = True
         inputs = {"input_ids": input_ids, **kwargs}
         num_options = torch.tensor([[len(question.options) for question in decision_questions]])
         question_types = [Question.questions_types.index(question.type) for question in decision_questions]
@@ -120,7 +122,7 @@ class DecisionMixin:
             num_options=num_options.to(self.device),
             question_type_ids=torch.tensor([question_types], device=self.device),
             **{key: value.to(self.device) if hasattr(value, "to") else value for key, value in inputs.items()},
-        )
+        ).logits
         if not isinstance(scores, torch.Tensor):
             scores = scores.logits
         return process_scores(
