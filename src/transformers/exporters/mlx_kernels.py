@@ -328,7 +328,7 @@ def moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
     many (a prompt), or MLX's CPU, as mlx-lm's `SwitchGLU` runs them, two `gather_mm` over the pairs sorted by expert."""
     tokens, top_k = top_k_index.shape
     inner, dim = down.shape[2], hidden.shape[-1]
-    indices = top_k_index.astype(mx.uint32)
+    indices = top_k_index
     gate_up_kernel = _kernel("moe_gate_up", _MOE_GATE_UP_SOURCE, ("hidden", "indices", "gate_up"), ("out",))
     # The kernels read 8 values a lane at a time, from rows that start 16-byte aligned
     if gate_up_kernel is not None and indices.size <= _BATCHED_MOE_PAIRS and dim % 8 == 0 and inner % 8 == 0:
@@ -345,7 +345,8 @@ def moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
         )[0]
         threads = tokens * dim * 32
         return down_kernel(
-            inputs=[routed, indices, top_k_weights.astype(mx.float32), down],
+            # The indices and weights as they come: the kernels cast them as they read them
+            inputs=[routed, indices, top_k_weights, down],
             template=template,
             grid=(threads, 1, 1),
             threadgroup=(min(256, threads), 1, 1),
@@ -353,6 +354,7 @@ def moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
             output_dtypes=[hidden.dtype],
         )[0]
     x = hidden[:, None, None, :]
+    indices = indices.astype(mx.uint32)
     many = indices.size >= 64
     if many:
         flat = indices.flatten()

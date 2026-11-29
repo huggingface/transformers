@@ -469,7 +469,8 @@ def _vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
 
 def _topk(x, k, dim=-1, largest=True, sorted=True):
     indices = mx.argsort(-x if largest else x, axis=dim)
-    indices = mx.take(indices, mx.arange(k), axis=dim)
+    # The first `k` as a slice, which costs no kernel
+    indices = indices[tuple(slice(None) if axis != dim % x.ndim else slice(0, k) for axis in range(x.ndim))]
     return mx.take_along_axis(x, indices, axis=dim), indices.astype(mx.int64)
 
 
