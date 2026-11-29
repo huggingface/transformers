@@ -111,6 +111,24 @@ class TimeH2OParityMLP(nn.Module):
         return self.down_proj(gate * self.up_proj(hidden_states))
 
 
+def resample_matrix(n_from: int, n_to: int, device=None) -> torch.Tensor:
+    """`(n_to, n_from)` area resampling of `n_from` steps onto `n_to`: entry `[i, j]` is the share of target step `i`
+    covered by source step `j`. Integer upsampling repeats, integer downsampling averages."""
+    i = torch.arange(n_to, dtype=torch.float64, device=device)
+    j = torch.arange(n_from, dtype=torch.float64, device=device)
+    low = torch.maximum(i[:, None] / n_to, j[None, :] / n_from)
+    high = torch.minimum((i[:, None] + 1) / n_to, (j[None, :] + 1) / n_from)
+    return ((high - low).clamp_min(0) * n_to).float()
+
+
+def resize_projection_weight(weight: torch.Tensor, source_length: int, resample: torch.Tensor, blocks: int):
+    """Resize a `(d, blocks * source_length)` projection reading `blocks` per-step column blocks to read patches of
+    `resample.shape[1]` steps, with `resample = resample_matrix(target_length, source_length)`."""
+    resample = resample.to(weight.dtype)
+    parts = [weight[:, k * source_length : (k + 1) * source_length] @ resample for k in range(blocks)]
+    return torch.cat(parts, dim=1)
+
+
 class TimeH2OParityPatchProjection(nn.Module):
     """Projects patch values into the odd channels, and flags and squared values into the even channels."""
 
@@ -120,11 +138,32 @@ class TimeH2OParityPatchProjection(nn.Module):
         self.even = nn.Linear(2 * patch_length * num_patches, hidden_size // 2, bias=bias)
         self.odd = nn.Linear(patch_length * num_patches, hidden_size // 2, bias=False)
 
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        parts = features.reshape(*features.shape[:-1], self.num_patches, 2, self.patch_length)
+    def forward(self, features: torch.Tensor, patch_length: int | None = None) -> torch.Tensor:
+        patch_length = patch_length or self.patch_length
+        even_weight, odd_weight = self.even.weight, self.odd.weight
+        if patch_length != self.patch_length:
+            # Read shorter patches by area-resampling every per-step column block of both halves.
+            resample = resample_matrix(patch_length, self.patch_length, device=features.device)
+            even_weight = resize_projection_weight(even_weight, self.patch_length, resample, 2 * self.num_patches)
+            odd_weight = resize_projection_weight(odd_weight, self.patch_length, resample, self.num_patches)
+        parts = features.reshape(*features.shape[:-1], self.num_patches, 2, patch_length)
         values, flags = (part.flatten(-2) for part in parts.unbind(-2))
-        even = self.even(torch.cat((flags, values.square()), -1))
-        return torch.cat((even, self.odd(values)), -1)
+        even = F.linear(torch.cat((flags, values.square()), -1), even_weight, self.even.bias)
+        return torch.cat((even, F.linear(values, odd_weight)), -1)
+
+
+def resize_head_weight(weight: torch.Tensor, bias: torch.Tensor | None, source_length: int, resample: torch.Tensor):
+    """Resize a head emitting `(quantiles, source_length)` values per token to emit `(quantiles, target_length)`, with
+    `resample = resample_matrix(source_length, target_length)`: each target step is the area-weighted mean of the
+    source steps it covers."""
+    resample = resample.to(weight.dtype)
+    target_length = resample.shape[0]
+    num_outputs = weight.shape[0] // source_length
+    weight = torch.einsum("jp,qpd->qjd", resample, weight.view(num_outputs, source_length, -1))
+    weight = weight.reshape(num_outputs * target_length, -1)
+    if bias is not None:
+        bias = (bias.view(num_outputs, source_length) @ resample.T).reshape(-1)
+    return weight, bias
 
 
 class TimeH2OParityQuantileHead(nn.Module):
@@ -137,12 +176,20 @@ class TimeH2OParityQuantileHead(nn.Module):
         self.center = nn.Linear(hidden_size // 2, (self.num_pairs + self.has_median) * patch_length, bias=False)
         self.width = nn.Linear(hidden_size // 2, self.num_pairs * patch_length) if self.num_pairs else None
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, patch_length: int | None = None) -> torch.Tensor:
+        patch_length = patch_length or self.patch_length
         even, odd = hidden_states.chunk(2, dim=-1)
-        center = self.center(odd).unflatten(-1, (-1, self.patch_length))
+        center_weight, resample = self.center.weight, None
+        if patch_length != self.patch_length:
+            # Emit shorter patches: centers through a resized weight, widths resampled after their softplus.
+            resample = resample_matrix(self.patch_length, patch_length, device=hidden_states.device)
+            center_weight, _ = resize_head_weight(center_weight, None, self.patch_length, resample)
+        center = F.linear(odd, center_weight).unflatten(-1, (-1, patch_length))
         if self.width is None:
             return center.flatten(-2)
         width = F.softplus(self.width(even)).unflatten(-1, (self.num_pairs, self.patch_length))
+        if resample is not None:
+            width = width @ resample.T.to(width.dtype)
         pairs = center[..., : self.num_pairs, :]
         return torch.cat((pairs - width, center[..., self.num_pairs :, :], (pairs + width).flip(-2)), dim=-2).flatten(
             -2
@@ -411,13 +458,30 @@ class TimeH2OPatchEmbedding(nn.Module):
         elif self.lookahead_patches:
             self.lookahead = nn.Linear(2 * patch_length * self.lookahead_patches, hidden_size, bias=False)
 
-    def forward(self, values: torch.Tensor, flags: torch.Tensor, future_covariate_mask: torch.Tensor) -> torch.Tensor:
+    def _project(self, layer: nn.Module, features: torch.Tensor, patch_length: int, blocks: int) -> torch.Tensor:
+        """Apply `layer` to patches of `patch_length` steps, resampling its weights from the trained size."""
+        if self.equivariant:
+            return layer(features, patch_length)
+        if patch_length == self.patch_length:
+            return layer(features)
+        resample = resample_matrix(patch_length, self.patch_length, device=features.device)
+        weight = resize_projection_weight(layer.weight, self.patch_length, resample, blocks)
+        return F.linear(features, weight, layer.bias)
+
+    def forward(
+        self,
+        values: torch.Tensor,
+        flags: torch.Tensor,
+        future_covariate_mask: torch.Tensor,
+        patch_length: int | None = None,
+    ) -> torch.Tensor:
+        patch_length = patch_length or self.patch_length
         batch_size, length = values.shape
-        num_patches = length // self.patch_length
+        num_patches = length // patch_length
         features = torch.cat(
             [values.view(batch_size, num_patches, -1), flags.view(batch_size, num_patches, -1)], dim=-1
         )
-        embeddings = self.proj(features)
+        embeddings = self._project(self.proj, features, patch_length, 2)
         if self.lookahead is not None:
             own = flags.view(batch_size, num_patches, -1).amin(-1, keepdim=True).to(embeddings.dtype)
             gate = future_covariate_mask.unsqueeze(-1).to(features.dtype)
@@ -425,7 +489,10 @@ class TimeH2OPatchEmbedding(nn.Module):
             for shift in range(1, self.lookahead_patches + 1):
                 shift = min(shift, num_patches)
                 ahead.append(F.pad(features[:, shift:], (0, 0, 0, shift)) * gate)
-            embeddings = embeddings + self.lookahead(torch.cat(ahead, dim=-1)) * own
+            lookahead = self._project(
+                self.lookahead, torch.cat(ahead, dim=-1), patch_length, 2 * self.lookahead_patches
+            )
+            embeddings = embeddings + lookahead * own
         if self.equivariant:
             return embeddings + self.residual(embeddings)
         return embeddings + self.residual_out(F.silu(self.residual_in(embeddings)))
@@ -513,12 +580,12 @@ def _prefix_patch_moments(values: torch.Tensor, visible: torch.Tensor, patch_len
     return mean, var, count
 
 
-def causal_patch_frames(values: torch.Tensor, visible: torch.Tensor, config: TimeH2OConfig):
+def causal_patch_frames(values: torch.Tensor, visible: torch.Tensor, config: TimeH2OConfig, patch_length: int):
     """Causal per-patch location and scale. Patches seen before `scaler_min_observations` steps borrow the
     statistics of the first patch that has enough of them."""
     batch_size, length = values.shape
-    num_patches = length // config.patch_length
-    mean, var, count = _prefix_patch_moments(values, visible, config.patch_length)
+    num_patches = length // patch_length
+    mean, var, count = _prefix_patch_moments(values, visible, patch_length)
     enough = count >= config.scaler_min_observations
     patch_index = torch.arange(num_patches, device=values.device).expand(batch_size, num_patches)
     donor = torch.where(
@@ -575,6 +642,7 @@ class TimeH2OModel(TimeH2OPreTrainedModel):
         past_observed_mask: torch.Tensor | None = None,
         group_ids: torch.LongTensor | None = None,
         future_covariate_mask: torch.Tensor | None = None,
+        patch_length: int | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> TimeH2OOutput:
         r"""
@@ -588,10 +656,15 @@ class TimeH2OModel(TimeH2OPreTrainedModel):
             attention layers. Defaults to every row in its own group.
         future_covariate_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
             `True` on rows (and steps) that are known future covariates.
+        patch_length (`int`, *optional*):
+            One of `config.patch_sizes`. Defaults to `config.patch_length`.
         """
         config = self.config
+        patch_length = patch_length or config.patch_length
+        if patch_length not in config.patch_sizes:
+            raise ValueError(f"patch_length {patch_length} is not one of {config.patch_sizes}")
         batch_size, length = past_values.shape
-        num_patches = length // config.patch_length
+        num_patches = length // patch_length
         device = past_values.device
         if past_observed_mask is None:
             past_observed_mask = past_values.isfinite()
@@ -601,9 +674,11 @@ class TimeH2OModel(TimeH2OPreTrainedModel):
         else:
             future_covariate_mask = future_covariate_mask.view(batch_size, num_patches, -1).any(-1)
 
-        loc, scale = causal_patch_frames(past_values, past_observed_mask, config)
-        scaled = scale_input(past_values, past_observed_mask, loc, scale, config.patch_length).to(self.dtype)
-        hidden_states = self.embed_patches(scaled, past_observed_mask.to(self.dtype), future_covariate_mask)
+        loc, scale = causal_patch_frames(past_values, past_observed_mask, config, patch_length)
+        scaled = scale_input(past_values, past_observed_mask, loc, scale, patch_length).to(self.dtype)
+        hidden_states = self.embed_patches(
+            scaled, past_observed_mask.to(self.dtype), future_covariate_mask, patch_length
+        )
 
         # Positions count from the first patch holding an observation.
         has_observation = past_observed_mask.view(batch_size, num_patches, -1).any(-1)
@@ -661,10 +736,9 @@ def unscale_values(values, loc, scale) -> torch.Tensor:
 
 
 @torch.no_grad()
-def refine_forecast_frames(median, visible, loc, scale, config: TimeH2OConfig):
+def refine_forecast_frames(median, visible, loc, scale, config: TimeH2OConfig, patch_length: int):
     """Refine the horizon's location and scale sequentially, feeding back the median forecast of each patch."""
     batch_size, num_patches = loc.shape
-    patch_length = config.patch_length
     float32_max = torch.finfo(torch.float32).max
     horizon = median.shape[-1] // patch_length
     counts = visible.view(batch_size, num_patches, patch_length).sum(-1).double()
@@ -698,7 +772,8 @@ def refine_forecast_frames(median, visible, loc, scale, config: TimeH2OConfig):
 
 @auto_docstring(
     custom_intro="""
-    TimeH2O with its quantile head, forecasting `config.horizon_length` future steps in one pass.
+    TimeH2O with its quantile head. By default the forecast averages one pass per trained patch size whose context
+    window holds the history (`patch_ensemble`), as the original implementation does.
     """
 )
 class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
@@ -719,55 +794,43 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
         loss = torch.maximum(levels * errors, (levels - 1) * errors)
         return loss[torch.isfinite(loss)].mean()
 
-    @can_return_tuple
-    @auto_docstring
-    def forward(
+    def _apply_head(self, hidden_states: torch.Tensor, patch_length: int) -> torch.Tensor:
+        if self.config.flip_equivariant:
+            return self.quantile_head(hidden_states, patch_length)
+        if patch_length == self.config.patch_length:
+            return self.quantile_head(hidden_states)
+        resample = resample_matrix(self.config.patch_length, patch_length, device=hidden_states.device)
+        weight, bias = resize_head_weight(
+            self.quantile_head.weight, self.quantile_head.bias, self.config.patch_length, resample
+        )
+        return F.linear(hidden_states, weight, bias)
+
+    def _forecast(
         self,
         past_values: torch.Tensor,
-        group_ids: torch.LongTensor | None = None,
-        future_covariate_mask: torch.Tensor | None = None,
-        future_covariate_values: torch.Tensor | None = None,
-        future_values: torch.Tensor | None = None,
-        horizon_length: int | None = None,
+        group_ids: torch.LongTensor | None,
+        future_covariate_mask: torch.Tensor | None,
+        future_covariate_values: torch.Tensor | None,
+        future_values: torch.Tensor | None,
+        horizon_length: int,
+        patch_length: int,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> TimeH2OOutputForPrediction:
-        r"""
-        past_values (`torch.Tensor` of shape `(batch_size, sequence_length)`):
-            Past values of the series. Missing values are marked with `NaN`. Only the last `config.context_length`
-            steps are read.
-        group_ids (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
-            Rows sharing a group id (a target and its covariates) attend to each other across variates.
-        future_covariate_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
-            `True` for rows that are known future covariates. Required with `future_covariate_values`.
-        future_covariate_values (`torch.Tensor` of shape `(batch_size, horizon_length)`, *optional*):
-            Known future values of the covariate rows; `NaN` elsewhere.
-        future_values (`torch.Tensor` of shape `(batch_size, horizon_length)`, *optional*):
-            Ground truth used to compute the quantile (pinball) loss, in the model's standardized space. `NaN`
-            entries are ignored.
-        horizon_length (`int`, *optional*):
-            Number of steps to forecast, rounded up to a whole number of patches and capped at
-            `config.horizon_length`. Defaults to `config.horizon_length`.
-        """
+    ) -> tuple[torch.Tensor, torch.Tensor | None, TimeH2OOutput]:
+        """One pass at `patch_length`: returns the forecast `(batch, quantiles, horizon_length)`, the loss and the
+        decoder outputs."""
         config = self.config
-        patch_length = config.patch_length
-        if future_covariate_mask is not None and (
-            future_covariate_mask.shape != past_values.shape[:1] or future_covariate_mask.dtype != torch.bool
-        ):
-            raise ValueError(f"future_covariate_mask must be bool with shape {tuple(past_values.shape[:1])}")
-        horizon_length = min(horizon_length or config.horizon_length, config.horizon_length)
         horizon_steps = -(-horizon_length // patch_length) * patch_length
 
-        # The scaler needs float32 (and float64 internally) even when the weights are in half precision; the scaled
-        # inputs are cast to the model dtype before the embedding.
-        context = past_values[..., -(config.context_length // patch_length) * patch_length :].float()
+        # The context window is `config.context_tokens` tokens at every patch size. The scaler needs float32 (and
+        # float64 internally) even when the weights are in half precision; the scaled inputs are cast to the model
+        # dtype before the embedding.
+        context = past_values[..., -config.context_tokens * patch_length :].float()
         pad = (-context.shape[-1]) % patch_length
         sequence = F.pad(context, (pad, horizon_steps), value=float("nan"))
         step_covariate_mask = None
         if future_covariate_mask is not None:
             step_covariate_mask = future_covariate_mask[:, None].expand_as(sequence)
         if future_covariate_values is not None:
-            if future_covariate_mask is None:
-                raise ValueError("future_covariate_values requires an explicit future_covariate_mask")
             future = future_covariate_values[..., :horizon_steps].float()
             future = F.pad(future, (0, horizon_steps - future.shape[-1]), value=float("nan"))
             sequence[..., -horizon_steps:] = torch.where(future.isfinite(), future, sequence[..., -horizon_steps:])
@@ -778,11 +841,12 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
             past_observed_mask=observed,
             group_ids=group_ids,
             future_covariate_mask=step_covariate_mask,
+            patch_length=patch_length,
             **kwargs,
         )
         batch_size, num_patches, _ = outputs.last_hidden_state.shape
         num_quantiles = len(config.quantiles)
-        predictions = self.quantile_head(outputs.last_hidden_state).view(
+        predictions = self._apply_head(outputs.last_hidden_state, patch_length).view(
             batch_size, num_patches, num_quantiles, patch_length
         )
         predictions = predictions.permute(0, 2, 1, 3).reshape(batch_size, num_quantiles, -1)
@@ -791,7 +855,9 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
         median_index = list(config.quantiles).index(0.5)
         # The refined frames are treated as constants (as in the original implementation): gradients reach the
         # network through the scaled predictions, not through the median feedback.
-        loc, scale = refine_forecast_frames(predictions[:, median_index], observed, outputs.loc, outputs.scale, config)
+        loc, scale = refine_forecast_frames(
+            predictions[:, median_index], observed, outputs.loc, outputs.scale, config, patch_length
+        )
         loc_steps = loc.repeat_interleave(patch_length, -1).unsqueeze(1)
         scale_steps = scale.repeat_interleave(patch_length, -1).unsqueeze(1)
         forecast = unscale_values(predictions.float(), loc_steps, scale_steps)
@@ -814,6 +880,85 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
             loss = self._quantile_loss(
                 predictions[..., :horizon_length], scaled_targets[..., :horizon_length], config.quantiles
             )
+        return forecast, loss, outputs
+
+    @can_return_tuple
+    @auto_docstring
+    def forward(
+        self,
+        past_values: torch.Tensor,
+        group_ids: torch.LongTensor | None = None,
+        future_covariate_mask: torch.Tensor | None = None,
+        future_covariate_values: torch.Tensor | None = None,
+        future_values: torch.Tensor | None = None,
+        horizon_length: int | None = None,
+        patch_ensemble: bool | None = None,
+        patch_length: int | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> TimeH2OOutputForPrediction:
+        r"""
+        past_values (`torch.Tensor` of shape `(batch_size, sequence_length)`):
+            Past values of the series. Missing values are marked with `NaN`. Only the last `config.context_length`
+            steps are read.
+        group_ids (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+            Rows sharing a group id (a target and its covariates) attend to each other across variates.
+        future_covariate_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
+            `True` for rows that are known future covariates. Required with `future_covariate_values`.
+        future_covariate_values (`torch.Tensor` of shape `(batch_size, horizon_length)`, *optional*):
+            Known future values of the covariate rows; `NaN` elsewhere.
+        future_values (`torch.Tensor` of shape `(batch_size, horizon_length)`, *optional*):
+            Ground truth used to compute the quantile (pinball) loss, in the model's standardized space. `NaN`
+            entries are ignored.
+        horizon_length (`int`, *optional*):
+            Number of steps to forecast, capped at `config.horizon_length`. Defaults to `config.horizon_length`.
+        patch_ensemble (`bool`, *optional*):
+            Average one pass per trained patch size (`config.patch_sizes`) whose context window of
+            `config.context_tokens` tokens holds the `sequence_length` steps of history. Defaults to
+            `config.variable_patch_sizes`. Ignored when `patch_length` is given.
+        patch_length (`int`, *optional*):
+            Forecast with a single pass at this patch size, one of `config.patch_sizes`.
+        """
+        config = self.config
+        if future_covariate_mask is not None and (
+            future_covariate_mask.shape != past_values.shape[:1] or future_covariate_mask.dtype != torch.bool
+        ):
+            raise ValueError(f"future_covariate_mask must be bool with shape {tuple(past_values.shape[:1])}")
+        if future_covariate_values is not None and future_covariate_mask is None:
+            raise ValueError("future_covariate_values requires an explicit future_covariate_mask")
+        horizon_length = min(horizon_length or config.horizon_length, config.horizon_length)
+
+        if patch_length is not None:
+            if patch_length not in config.patch_sizes:
+                raise ValueError(f"patch_length {patch_length} is not one of {config.patch_sizes}")
+            patch_lengths = [patch_length]
+        elif config.variable_patch_sizes if patch_ensemble is None else patch_ensemble:
+            history = min(past_values.shape[-1], config.context_length)
+            patch_lengths = [size for size in config.patch_sizes if -(-history // size) <= config.context_tokens] or [
+                config.patch_length
+            ]
+        else:
+            patch_lengths = [config.patch_length]
+
+        total = total_loss = outputs = None
+        for size in patch_lengths:
+            forecast, loss, size_outputs = self._forecast(
+                past_values,
+                group_ids,
+                future_covariate_mask,
+                future_covariate_values,
+                future_values,
+                horizon_length,
+                size,
+                **kwargs,
+            )
+            total = forecast if total is None else total + forecast
+            if loss is not None:
+                total_loss = loss if total_loss is None else total_loss + loss
+            if outputs is None or size == config.patch_length:
+                outputs = size_outputs
+        forecast = total / len(patch_lengths)
+        loss = None if total_loss is None else total_loss / len(patch_lengths)
+        median_index = list(config.quantiles).index(0.5)
 
         return TimeH2OOutputForPrediction(
             loss=loss,

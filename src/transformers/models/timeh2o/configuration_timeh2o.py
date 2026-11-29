@@ -46,6 +46,10 @@ class TimeH2OConfig(PreTrainedConfig):
         Only every `variate_attention_every`-th decoder layer carries a cross-variate attention block.
     future_covariate_embed (`bool`, *optional*, defaults to `True`):
         Whether to add a learned role embedding marking rows that are known future covariates.
+    variable_patch_sizes (`bool`, *optional*, defaults to `True`):
+        Whether the model was trained to also read and emit patches of `patch_length / 2`, `patch_length / 4`, ...
+        down to 2 steps, by resampling the patch embedding and head weights. When set, the forecast defaults to the
+        average over every patch size whose context window holds the history (`patch_ensemble=True`).
     rope_theta (`float`, *optional*, defaults to 10000.0):
         The base period of the rotary position embeddings.
     min_scale (`float`, *optional*, defaults to 1e-06):
@@ -92,6 +96,7 @@ class TimeH2OConfig(PreTrainedConfig):
     variate_attention: bool = True
     variate_attention_every: int = 4
     future_covariate_embed: bool = True
+    variable_patch_sizes: bool = True
     rms_norm_eps: float = 1e-6
     rope_theta: float = 10000.0
     min_scale: float = 1e-6
@@ -121,6 +126,20 @@ class TimeH2OConfig(PreTrainedConfig):
             raise ValueError("`variate_attention_every` must be between 1 and `num_hidden_layers`.")
         if 0.5 not in self.quantiles:
             raise ValueError("`quantiles` must contain the median (0.5), which drives the horizon refinement.")
+        if self.variable_patch_sizes and (self.patch_length < 4 or self.patch_length & (self.patch_length - 1)):
+            raise ValueError("`variable_patch_sizes` needs a power-of-two `patch_length` of at least 4.")
+
+    @property
+    def patch_sizes(self) -> list[int]:
+        """The trained patch sizes, ascending: `patch_length` halved down to 2 under `variable_patch_sizes`."""
+        if not self.variable_patch_sizes:
+            return [self.patch_length]
+        return [2 << i for i in range(self.patch_length.bit_length() - 1)]
+
+    @property
+    def context_tokens(self) -> int:
+        """The context window in tokens, the same at every patch size."""
+        return self.context_length // self.patch_length
 
 
 __all__ = ["TimeH2OConfig"]
