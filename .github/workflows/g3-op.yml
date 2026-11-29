@@ -1,4 +1,4 @@
-name: "[Temporary] verify the minimal cos reproducer (for the PyTorch issue)"
+name: "[Temporary] cos/sin per dtype (float32, float64, bf16, fp16)"
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   repro:
-    name: "repro.py x200 fresh processes, torch 2.15.0+cpu"
+    name: "repro_dtypes.py x200 fresh processes, torch 2.15.0+cpu"
     runs-on:
       group: aws-m8i-8xl-cache
     timeout-minutes: 30
@@ -27,5 +27,5 @@ jobs:
           python -c "import torch; print(torch.__version__); print(torch.__config__.show())"
           echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores, $(grep -m1 microcode /proc/cpuinfo), $(python --version)"
           lscpu | grep -i -E "^Flags" | tr ' ' '\n' | grep -E "avx512|amx" | tr '\n' ' '; echo
-      - name: repro.py in 200 fresh processes
-        run: for i in $(seq 200); do python .github/g3chase/repro.py; done | sort | uniq -c
+      - name: repro_dtypes.py in 200 fresh processes
+        run: for i in $(seq 200); do python .github/g3chase/repro_dtypes.py; done | sort | uniq -c
