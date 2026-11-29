@@ -625,3 +625,22 @@ class TokenizerUtilsTest(unittest.TestCase):
                     raise ValueError("real error")
                 except import_protobuf_decode_error():
                     pass
+
+    def test_special_tokens_pattern_requires_both_special_tokens(self):
+        # `cls_sep`, `bos_eos` and `cls_double_sep` interpolate the ids of two special tokens
+        # into the output. Defining only one of them must raise instead of silently returning
+        # `None` inside `input_ids`, which later fails in `torch.tensor` with
+        # "Could not infer dtype of NoneType".
+        patterns = [
+            ("cls_sep", "cls_token_id", "sep_token_id"),
+            ("bos_eos", "bos_token_id", "eos_token_id"),
+            ("cls_double_sep", "cls_token_id", "sep_token_id"),
+        ]
+        for pattern, first, second in patterns:
+            for ids in ({first: 1}, {second: 1}):
+                with self.subTest(pattern=pattern, defined=list(ids)):
+                    tokenizer = object.__new__(PythonBackend)
+                    for key, value in {**{first: None, second: None}, "special_tokens_pattern": pattern, **ids}.items():
+                        object.__setattr__(tokenizer, key, value)
+                    with self.assertRaises(ValueError):
+                        tokenizer.build_inputs_with_special_tokens([1, 2])
