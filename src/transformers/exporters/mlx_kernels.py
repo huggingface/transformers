@@ -32,12 +32,20 @@ if is_mlx_available():
 
 
 # What each kernel's source names, in CUDA and in Metal: the thread's index in the grid (`index`), its block's and its
-# index in the block (`group`, `thread`), a sum of `partial` over its warp (Metal: SIMD group), and the math functions
+# index in the block (`group`, `thread`), a sum of `partial` over its warp (Metal: SIMD group), 8 values of `source`
+# into `values` (`load8`), and the math functions
 _CUDA = {
     "index": "static_cast<int>(cooperative_groups::this_grid().thread_rank())",
     "group": "static_cast<int>(blockIdx.x)",
     "thread": "static_cast<int>(threadIdx.x)",
     "warp_sum": "for (int offset = 16; offset > 0; offset /= 2) partial += __shfl_xor_sync(0xffffffff, partial, offset);",
+    # 8 values from `source` as floats, in 16-byte loads (`source` 16-byte aligned), as MLX's own gemv reads them
+    "load8": (
+        "alignas(16) T raw[8]; "
+        "for (int c = 0; c < int(sizeof(T)) / 2; ++c) reinterpret_cast<uint4*>(raw)[c] = "
+        "reinterpret_cast<const uint4*>(source)[c]; "
+        "for (int q = 0; q < 8; ++q) values[q] = static_cast<float>(raw[q]);"
+    ),
     "shared": "__shared__",
     "barrier": "__syncthreads()",
     "inf": "INFINITY",
@@ -52,6 +60,7 @@ _METAL = {
     "group": "static_cast<int>(threadgroup_position_in_grid.x)",
     "thread": "static_cast<int>(thread_position_in_threadgroup.x)",
     "warp_sum": "partial = simd_sum(partial);",
+    "load8": "for (int q = 0; q < 8; ++q) values[q] = static_cast<float>(source[q]);",
     "shared": "threadgroup",
     "barrier": "threadgroup_barrier(mem_flags::mem_threadgroup)",
     "inf": "metal::numeric_limits<float>::infinity()",
@@ -274,11 +283,13 @@ _MOE_GATE_UP_SOURCE = """
     const int pair = warp / I, column = warp % I, token = pair / indices_shape[1];
     const int expert = indices[pair];
     const int gate_row = (expert * 2 * I + column) * H, up_row = (expert * 2 * I + I + column) * H;
-    float partial = 0.0f, up = 0.0f;
-    for (int i = lane; i < H; i += 32) {{
-        const float value = static_cast<float>(hidden[token * H + i]);
-        partial += value * static_cast<float>(gate_up[gate_row + i]);
-        up += value * static_cast<float>(gate_up[up_row + i]);
+    float partial = 0.0f, up = 0.0f, x[8], g[8], u[8];
+    // Each lane reads 8 values a step, the warp 256
+    for (int i = lane * 8; i < H; i += 256) {{
+        {{ auto source = hidden + token * H + i; float* values = x; {load8} }}
+        {{ auto source = gate_up + gate_row + i; float* values = g; {load8} }}
+        {{ auto source = gate_up + up_row + i; float* values = u; {load8} }}
+        for (int q = 0; q < 8; ++q) {{ partial += x[q] * g[q]; up += x[q] * u[q]; }}
     }}
     {warp_sum}
     const float gate = partial;
@@ -295,8 +306,12 @@ _MOE_DOWN_SOURCE = """
     float total = 0.0f;
     for (int k = 0; k < top_k; ++k) {{
         const int pair = token * top_k + k, row = (indices[pair] * H + column) * I;
-        float partial = 0.0f;
-        for (int i = lane; i < I; i += 32) partial += static_cast<float>(inner[pair * I + i]) * static_cast<float>(down[row + i]);
+        float partial = 0.0f, h[8], d[8];
+        for (int i = lane * 8; i < I; i += 256) {{
+            {{ auto source = inner + pair * I + i; float* values = h; {load8} }}
+            {{ auto source = down + row + i; float* values = d; {load8} }}
+            for (int q = 0; q < 8; ++q) partial += h[q] * d[q];
+        }}
         {warp_sum}
         total += partial * static_cast<float>(weights[pair]);
     }}
@@ -315,7 +330,8 @@ def moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
     inner, dim = down.shape[2], hidden.shape[-1]
     indices = top_k_index.astype(mx.uint32)
     gate_up_kernel = _kernel("moe_gate_up", _MOE_GATE_UP_SOURCE, ("hidden", "indices", "gate_up"), ("out",))
-    if gate_up_kernel is not None and indices.size <= _BATCHED_MOE_PAIRS:
+    # The kernels read 8 values a lane at a time, from rows that start 16-byte aligned
+    if gate_up_kernel is not None and indices.size <= _BATCHED_MOE_PAIRS and dim % 8 == 0 and inner % 8 == 0:
         down_kernel = _kernel("moe_down", _MOE_DOWN_SOURCE, ("inner", "indices", "weights", "down"), ("out",))
         template = [("T", hidden.dtype), ("H", dim), ("I", inner)]
         threads = indices.size * inner * 32
