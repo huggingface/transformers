@@ -53,6 +53,11 @@ def mlx_dtype(name: str):
     return mx.bool_ if name == "bool" else getattr(mx, name)
 
 
+def dtype_name(dtype) -> str:
+    """An MLX dtype's name in torch (`bool`, not MLX's `bool_`), which `mlx_dtype` reads back."""
+    return str(dtype).rpartition(".")[2].removesuffix("_")
+
+
 class _Ref(str):
     """A node's argument that is the value of another node, an input or a weight, by name."""
 
@@ -808,7 +813,6 @@ def to_torch(array: mx.array, device: torch.device | str = "cpu") -> torch.Tenso
 def to_placeholder(array: mx.array) -> torch.Tensor:
     """An MLX array not evaluated yet as a torch tensor of its shape and dtype, without data (on `meta`), which `to_mlx`
     gives back as the array."""
-    dtype = getattr(torch, str(array.dtype).rpartition(".")[2].removesuffix("_"))
-    tensor = torch.empty(array.shape, dtype=dtype, device="meta")
+    tensor = torch.empty(array.shape, dtype=getattr(torch, dtype_name(array.dtype)), device="meta")
     tensor._mlx_array = array
     return tensor

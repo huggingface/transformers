@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import MutableMapping
 from pathlib import Path
@@ -26,7 +27,7 @@ from . import mlx_kernels  # noqa: F401  (registers the kernels' patches)
 from .configs import ExportFormat, MLXConfig
 from .exporter_dynamo import DynamoExporter
 from .mlx_fusions import fuse_for_mlx
-from .mlx_ops import MLX_OPS, MLXProgram, to_mlx, to_torch
+from .mlx_ops import MLX_OPS, MLXProgram, dtype_name, to_mlx, to_torch
 from .utils import apply_patches
 
 
@@ -94,7 +95,7 @@ class MLXExporter(DynamoExporter):
             if spec.target in state and isinstance(state[spec.target], torch.Tensor)
         }
         fuse_for_mlx(exported_program.graph, buffers)
-        program, metadata.out_constants = _to_mlx_program(exported_program, self._mlx_arrays)
+        program, metadata.out_constants = _to_mlx_program(exported_program, self._mlx_arrays, self.source_model)
         return program, metadata
 
     @classmethod
@@ -103,25 +104,21 @@ class MLXExporter(DynamoExporter):
         cls.save_programs({path.name: program}, path.parent)
 
     @classmethod
-    def save_programs(cls, programs: dict[str, MLXProgram], directory: Path) -> None:
-        """Each graph as JSON, and the weights of all of them in one `mlx_weights.safetensors`, by their `state_dict`
-        names: the components of one model (a generation export's prefill and decode) store their weights once."""
-        weights = {}
+    def save_programs(cls, programs: dict[str, MLXProgram], directory: Path, save_weights: bool = True) -> None:
+        """Each graph as JSON, and their tensors in one `mlx_weights.safetensors`: the model's weights once, by their
+        names in the model (left to its checkpoint without `save_weights`), and each graph's own constants."""
+        arrays = {}
         for filename, program in programs.items():
-            names = {}
-            for input_name, name in program.graph["weights"].items():
-                array = program.weights[input_name]
-                if weights.get(name, array) is not array:
-                    # Another component's own tensor under the same name
-                    name = f"{Path(filename).stem}.{name}"
-                weights[name], names[input_name] = array, name
-            graph = {**program.graph, "weights": names}
-            (directory / filename).write_text(json.dumps(graph), encoding="utf-8")
-        mx.save_safetensors(str(directory / WEIGHTS_FILE), weights)
+            if save_weights:
+                arrays.update({name: program.weights[key] for key, (name, *_) in program.graph["weights"].items()})
+            stem = Path(filename).stem
+            arrays.update({f"{stem}.{name}": program.weights[key] for key, name in program.graph["tensors"].items()})
+            (directory / filename).write_text(json.dumps(program.graph), encoding="utf-8")
+        mx.save_safetensors(str(directory / WEIGHTS_FILE), arrays)
 
     @classmethod
     def program_files(cls, filename: str) -> list[str]:
-        """The `.json` graph and the weights file of the export's graphs."""
+        """The `.json` graph and the tensors file of the export's graphs."""
         return [filename, WEIGHTS_FILE]
 
     @classmethod
@@ -130,14 +127,52 @@ class MLXExporter(DynamoExporter):
         return cls.load_programs({path.name: path})[path.name]
 
     @classmethod
-    def load_programs(cls, paths: dict[str, Path]) -> dict[str, MLXProgram]:
-        """The graphs, reading their weights file once: they share its arrays."""
-        weights = mx.load(str(next(iter(paths.values())).parent / WEIGHTS_FILE))
+    def load_programs(cls, paths: dict[str, Path], load_model=None) -> dict[str, MLXProgram]:
+        """The graphs, reading their tensors file once, and the model's weights it lacks from the model's checkpoint
+        (`load_model`): the graphs share their arrays."""
+        graphs = {name: json.loads(path.read_text(encoding="utf-8")) for name, path in paths.items()}
+        arrays = mx.load(str(next(iter(paths.values())).parent / WEIGHTS_FILE))
+        specs = {name: spec for graph in graphs.values() for name, *spec in graph["weights"].values()}
+        if missing := specs.keys() - arrays.keys():
+            if load_model is None:
+                raise ValueError(
+                    f"This export saved no weights, and has no checkpoint to load {sorted(missing)} from."
+                )
+            arrays.update(_checkpoint_weights(load_model(next(iter(graphs.values()))["model_class"]), missing))
+        for name, (shape, dtype) in specs.items():
+            array = arrays[name]
+            if list(array.shape) != shape or dtype_name(array.dtype) != dtype:
+                raise ValueError(
+                    f"`{name}` is {dtype_name(array.dtype)}{list(array.shape)}, but the export was traced with "
+                    f"{dtype}{shape}: the checkpoint changed since."
+                )
         programs = {}
         for name, path in paths.items():
-            graph = json.loads(path.read_text(encoding="utf-8"))
-            programs[name] = MLXProgram(graph, {key: weights[value] for key, value in graph["weights"].items()})
+            graph = graphs[name]
+            weights = {key: arrays[weight] for key, (weight, *_) in graph["weights"].items()}
+            weights.update({key: arrays[f"{path.stem}.{tensor}"] for key, tensor in graph["tensors"].items()})
+            programs[name] = MLXProgram(graph, weights)
         return programs
+
+
+def _checkpoint_weights(model: PreTrainedModel, names: set[str]) -> dict[str, mx.array]:
+    """`model`'s tensors named `names` as MLX arrays, each copied once: on the CPU, the model's tensor then views it, so
+    the two never both hold the weights."""
+    tensors = {
+        **dict(model.named_parameters(remove_duplicate=False)),
+        **dict(model.named_buffers(remove_duplicate=False)),
+    }
+    return {name: _shared_mlx_array(tensors[name], {}) for name in names}
+
+
+def _state_names(model: PreTrainedModel) -> dict[tuple, str]:
+    """`model`'s tensors' names, by storage: the first name of tied weights."""
+    names = {}
+    for name, tensor in itertools.chain(
+        model.named_parameters(remove_duplicate=False), model.named_buffers(remove_duplicate=False)
+    ):
+        names.setdefault(_tensor_key(tensor), name)
+    return names
 
 
 def _mlx_decompositions() -> dict:
@@ -223,8 +258,12 @@ def _shared_mlx_array(tensor: torch.Tensor, mlx_arrays: dict[tuple, tuple]) -> m
     return array
 
 
-def _to_mlx_program(exported_program: ExportedProgram, mlx_arrays: dict[tuple, tuple]) -> tuple[MLXProgram, list]:
-    """The program's graph and weights, and its non-tensor outputs as `[leaf index, value]`.
+def _to_mlx_program(
+    exported_program: ExportedProgram, mlx_arrays: dict[tuple, tuple], source_model: PreTrainedModel | None = None
+) -> tuple[MLXProgram, list]:
+    """The program's graph and weights, and its non-tensor outputs as `[leaf index, value]`. The weights that are
+    `source_model`'s tensors are named as it names them, to be loaded from its checkpoint; the others (constants the
+    trace lifted) are the graph's own `tensors`.
 
     The graph returns the mutated inputs' new values (a `StaticCache` write), then the tensor outputs, as the program
     does: runners unflatten the outputs from the end."""
@@ -254,6 +293,18 @@ def _to_mlx_program(exported_program: ExportedProgram, mlx_arrays: dict[tuple, t
             # A non-tensor input the program was traced with as a constant
             constants[spec.arg.name] = spec.arg.value
 
+    # Named once the weights are MLX arrays, which the model's CPU tensors now view
+    names = _state_names(source_model) if source_model is not None else {}
+    model_weights, tensors = {}, {}
+    for spec in signature.input_specs:
+        if spec.kind == InputKind.USER_INPUT:
+            continue
+        tensor = state[spec.target]
+        if (name := names.get(_tensor_key(tensor))) is not None:
+            model_weights[spec.arg.name] = [name, list(tensor.shape), str(tensor.dtype).removeprefix("torch.")]
+        else:
+            tensors[spec.arg.name] = spec.target
+
     output_args = graph.output_node().args[0]
     num_mutations = sum(spec.kind == OutputKind.USER_INPUT_MUTATION for spec in signature.output_specs)
     user_outputs = output_args[num_mutations:]
@@ -268,8 +319,10 @@ def _to_mlx_program(exported_program: ExportedProgram, mlx_arrays: dict[tuple, t
         "constants": constants,
         "nodes": _nodes(graph),
         "outputs": outputs,
-        # The `state_dict` name of each weight the graph reads, which saving stores it under
-        "weights": {spec.arg.name: spec.target for spec in signature.input_specs if spec.kind != InputKind.USER_INPUT},
+        # The model's tensors the graph reads, as `[name in the model, shape, dtype]`, and its other tensors' names
+        "weights": model_weights,
+        "tensors": tensors,
+        "model_class": type(source_model).__name__ if source_model is not None else None,
         # The input each of the first outputs is the new value of (the cache the graph writes)
         "mutations": [spec.target for spec in signature.output_specs if spec.kind == OutputKind.USER_INPUT_MUTATION],
         # Whether `mx.compile` can trace it: not when it reads values on the host, for a size that depends on them
