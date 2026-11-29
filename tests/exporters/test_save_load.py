@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 
 import pytest
+from safetensors import safe_open
 
 from tests.exporters.test_runtime import _decompose_static_decode, _tiny_model
 from transformers import LlamaConfig, LlamaForCausalLM
@@ -30,6 +31,7 @@ from transformers.exporters import ExportedModel
 from transformers.exporters.utils import get_leaf_tensors
 from transformers.testing_utils import (
     require_executorch,
+    require_mlx,
     require_onnxruntime,
     require_onnxscript,
     require_openvino,
@@ -239,3 +241,37 @@ class OpenVINOSaveLoadTest(SaveLoadTesterMixin, unittest.TestCase):
                 [port.get_any_name() for port in reloaded.program.inputs],
                 [port.get_any_name() for port in loaded.program.inputs],
             )
+
+
+@slow
+@require_torch
+@require_mlx
+@pytest.mark.mlx_export_test
+class MLXSaveLoadTest(SaveLoadTesterMixin, unittest.TestCase):
+    def test_saved_program_loads_back(self):
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        with tempfile.TemporaryDirectory() as directory:
+            entry, _ = self._save_and_load_decode(MLXExporter(), MLXConfig(dynamic=True), directory)
+        self.assertEqual(entry["file"], "mlx_model.json")
+
+    def test_generation_export_stores_weights_once(self):
+        """A static generation export's prefill and decode graphs store their weights once, by their names in the model, and
+        share them once loaded back."""
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        model = _tiny_model()
+        inputs = {"input_ids": torch.randint(0, 64, (1, 4)), "attention_mask": torch.ones(1, 4, dtype=torch.long)}
+        exported = MLXExporter().export_for_generation(model, copy.deepcopy(inputs), MLXConfig())
+        with tempfile.TemporaryDirectory() as directory:
+            exported.save_pretrained(directory)
+            weights = safe_open(str(Path(directory) / "mlx_weights.safetensors"), framework="np")
+            self.assertLessEqual(
+                set(weights.keys()),
+                {name for name, _ in model.named_parameters()} | {name for name, _ in model.named_buffers()},
+            )
+            loaded = ExportedModel.from_pretrained(directory)
+        prefill, decode = (component.program for component in loaded.components.values())
+        shared = prefill.weights.keys() & decode.weights.keys()
+        self.assertTrue(shared)
+        self.assertTrue(all(prefill.weights[name] is decode.weights[name] for name in shared))

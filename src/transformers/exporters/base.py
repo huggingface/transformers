@@ -218,10 +218,12 @@ class ExportedModel(PushToHubMixin):
         # Written aside, then moved over the old files: a program loaded from this directory may still read them
         # (OpenVINO maps its weights), and a moved file leaves the one it replaces readable.
         with tempfile.TemporaryDirectory(dir=directory) as staging:
+            programs = {}
             for name, component in self.components.items():
                 filename = f"{exporter.program_prefix}{name}{exporter.program_suffix}"
-                exporter.save_program(component.program, Path(staging) / filename)
+                programs[filename] = component.program
                 entries[name] = {"file": filename, "metadata": dataclasses.asdict(component.metadata)}
+            exporter.save_programs(programs, Path(staging))
             for file in Path(staging).iterdir():
                 os.replace(file, directory / file.name)
 
@@ -348,9 +350,11 @@ class ExportedModel(PushToHubMixin):
         unknown = [name for name in runner_kwargs if name not in runner_options]
         if unknown:
             raise TypeError(f"Unknown kwargs {unknown}: the {exporter.export_format} runner takes {runner_options}.")
-        program_files = [
-            file for entry in manifest["components"].values() for file in exporter.program_files(entry["file"])
-        ]
+        program_files = list(
+            dict.fromkeys(
+                file for entry in manifest["components"].values() for file in exporter.program_files(entry["file"])
+            )
+        )
         cached_files(pretrained_model_name_or_path, program_files, **download_kwargs)
         cached_files(
             pretrained_model_name_or_path,
@@ -359,14 +363,18 @@ class ExportedModel(PushToHubMixin):
             **download_kwargs,
         )
         directory = Path(manifest_file).parent
-        components = {}
-        for name, entry in manifest["components"].items():
-            metadata = ExportMetadata.from_dict(entry["metadata"])
-            # A program whose inputs or outputs hold a cache can't be read back until the cache is a pytree node.
+        metadatas = {
+            name: ExportMetadata.from_dict(entry["metadata"]) for name, entry in manifest["components"].items()
+        }
+        # A program whose inputs or outputs hold a cache can't be read back until the cache is a pytree node.
+        for metadata in metadatas.values():
             for spec in (metadata.in_spec, metadata.out_spec):
                 if spec is not None:
                     register_treespec_types(spec)
-            components[name] = ExportedComponent(exporter.load_program(directory / entry["file"]), metadata)
+        programs = exporter.load_programs(
+            {name: directory / entry["file"] for name, entry in manifest["components"].items()}
+        )
+        components = {name: ExportedComponent(programs[name], metadatas[name]) for name in manifest["components"]}
         config = (
             AutoConfig.from_pretrained(directory, trust_remote_code=trust_remote_code)
             if (directory / CONFIG_NAME).exists()
@@ -504,6 +512,18 @@ class HfExporter(ABC):
         """Read back a program written by [`~HfExporter.save_program`]. It can differ from what
         [`~HfExporter.export_program`] returned: a runtime `Program` for ExecuTorch, whose `ExecutorchProgramManager`
         can't be rebuilt from the file."""
+
+    @classmethod
+    def save_programs(cls, programs: dict[str, Any], directory: Path) -> None:
+        """Write the programs of one export, `{filename: program}`, to `directory`: each with
+        [`~HfExporter.save_program`], unless the backend writes what they share once (MLX's weights)."""
+        for filename, program in programs.items():
+            cls.save_program(program, directory / filename)
+
+    @classmethod
+    def load_programs(cls, paths: dict[str, Path]) -> dict[str, Any]:
+        """Read back what [`~HfExporter.save_programs`] wrote, `{name: path}` to `{name: program}`."""
+        return {name: cls.load_program(path) for name, path in paths.items()}
 
     @classmethod
     def program_files(cls, filename: str) -> list[str]:

@@ -43,6 +43,10 @@ if TYPE_CHECKING:
     from .metadata import ExportMetadata
 
 
+# The weights of all the graphs of an export
+WEIGHTS_FILE = "mlx_weights.safetensors"
+
+
 class MLXExporter(DynamoExporter):
     """Exporter that converts a [`PreTrainedModel`] to an [`MLXProgram`]: its ATen graph and weights, which MLX runs on
     Apple Silicon GPUs, CUDA GPUs and CPUs.
@@ -54,7 +58,7 @@ class MLXExporter(DynamoExporter):
 
     >>> exported = MLXExporter().export(model, inputs, config=MLXConfig(dynamic=True))
     >>> outputs = exported(**inputs)  # on MLX
-    >>> exported.save_pretrained("exported")  # `mlx_model.json` + `.safetensors`, its metadata and the model config
+    >>> exported.save_pretrained("exported")  # `mlx_model.json`, `mlx_weights.safetensors`, metadata and model config
     ```
     """
 
@@ -96,19 +100,44 @@ class MLXExporter(DynamoExporter):
     @classmethod
     def save_program(cls, program: MLXProgram, path) -> None:
         path = Path(path)
-        path.write_text(json.dumps(program.graph), encoding="utf-8")
-        mx.save_safetensors(str(path.with_suffix(".safetensors")), program.weights)
+        cls.save_programs({path.name: program}, path.parent)
+
+    @classmethod
+    def save_programs(cls, programs: dict[str, MLXProgram], directory: Path) -> None:
+        """Each graph as JSON, and the weights of all of them in one `mlx_weights.safetensors`, by their `state_dict`
+        names: the components of one model (a generation export's prefill and decode) store their weights once."""
+        weights = {}
+        for filename, program in programs.items():
+            names = {}
+            for input_name, name in program.graph["weights"].items():
+                array = program.weights[input_name]
+                if weights.get(name, array) is not array:
+                    # Another component's own tensor under the same name
+                    name = f"{Path(filename).stem}.{name}"
+                weights[name], names[input_name] = array, name
+            graph = {**program.graph, "weights": names}
+            (directory / filename).write_text(json.dumps(graph), encoding="utf-8")
+        mx.save_safetensors(str(directory / WEIGHTS_FILE), weights)
 
     @classmethod
     def program_files(cls, filename: str) -> list[str]:
-        """The `.json` graph and its `.safetensors` weights."""
-        return [filename, f"{filename.removesuffix('.json')}.safetensors"]
+        """The `.json` graph and the weights file of the export's graphs."""
+        return [filename, WEIGHTS_FILE]
 
     @classmethod
     def load_program(cls, path) -> MLXProgram:
         path = Path(path)
-        graph = json.loads(path.read_text(encoding="utf-8"))
-        return MLXProgram(graph, mx.load(str(path.with_suffix(".safetensors"))))
+        return cls.load_programs({path.name: path})[path.name]
+
+    @classmethod
+    def load_programs(cls, paths: dict[str, Path]) -> dict[str, MLXProgram]:
+        """The graphs, reading their weights file once: they share its arrays."""
+        weights = mx.load(str(next(iter(paths.values())).parent / WEIGHTS_FILE))
+        programs = {}
+        for name, path in paths.items():
+            graph = json.loads(path.read_text(encoding="utf-8"))
+            programs[name] = MLXProgram(graph, {key: weights[value] for key, value in graph["weights"].items()})
+        return programs
 
 
 def _mlx_decompositions() -> dict:
@@ -239,6 +268,8 @@ def _to_mlx_program(exported_program: ExportedProgram, mlx_arrays: dict[tuple, t
         "constants": constants,
         "nodes": _nodes(graph),
         "outputs": outputs,
+        # The `state_dict` name of each weight the graph reads, which saving stores it under
+        "weights": {spec.arg.name: spec.target for spec in signature.input_specs if spec.kind != InputKind.USER_INPUT},
         # The input each of the first outputs is the new value of (the cache the graph writes)
         "mutations": [spec.target for spec in signature.output_specs if spec.kind == OutputKind.USER_INPUT_MUTATION],
         # Whether `mx.compile` can trace it: not when it reads values on the host, for a size that depends on them
