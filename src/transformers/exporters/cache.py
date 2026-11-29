@@ -85,6 +85,7 @@ def mask_width(cache, query_length: int) -> int:
 def advance_cache_length(cache, num_new_tokens: int) -> None:
     """Advance each self-attention layer's length counter by `num_new_tokens`, as the eager `update` does: for a cache
     a backend keeps as its own state, so `generate`, which reads the loop's cache, sees how far the sequence got."""
+    counters = []
     for layer in _self_attention_layers(cache):
         counter = getattr(layer, "cumulative_length", None)
         if hasattr(layer, "cumulative_length_int"):
@@ -92,7 +93,10 @@ def advance_cache_length(cache, num_new_tokens: int) -> None:
         if isinstance(counter, int):
             layer.cumulative_length += num_new_tokens
         elif isinstance(counter, torch.Tensor):
-            counter.add_(num_new_tokens)
+            counters.append(counter)
+    # One kernel for all the layers' counters on a GPU, not one each
+    if counters:
+        torch._foreach_add_(counters, num_new_tokens)
 
 
 def _mark_existing_states(cache) -> None:

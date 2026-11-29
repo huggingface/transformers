@@ -269,12 +269,15 @@ def _fuse_norm_rope(graph: Graph) -> None:
 def _share_cache_lengths(graph: Graph) -> None:
     """The cache layers' lengths (int64 scalar inputs) advanced by the same step, as one add whose result they all
     take: every layer of a decoder sees every token, so their lengths start and advance together, and one kernel
-    replaces one per layer. Each layer still writes at its own input length."""
+    replaces one per layer. Each layer still writes at its own input length. The step is a constant, or the query
+    length of a graph taking any number of tokens."""
     aten = torch.ops.aten
     advanced = {}
     for add in [node for node in graph.nodes if node.target == aten.add.Tensor]:
         length, step = add.args[:2]
-        if add.kwargs.get("alpha", 1) != 1 or type(step) is not int or getattr(length, "op", None) != "placeholder":
+        if add.kwargs.get("alpha", 1) != 1 or getattr(length, "op", None) != "placeholder":
+            continue
+        if type(step) is not int and not isinstance(step, torch.fx.Node):
             continue
         meta = length.meta.get("val")
         if meta is None or meta.numel() != 1 or meta.dtype != torch.int64:
