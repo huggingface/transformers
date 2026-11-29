@@ -91,7 +91,6 @@ class Molmo3TextModelOutputWithPast(BaseModelOutputWithPast):
         Output of the last decoder layer, before the final normalization.
     """
 
-    # TODO: check how other models handle this
     pre_norm_hidden_state: torch.FloatTensor | None = None
 
 
@@ -179,17 +178,6 @@ class Molmo3RMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
-def compute_default_rotary_embeddings(
-    position_ids: torch.Tensor, dim: int, theta: float
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute the 1D RoPE tables in float32 on the device of the positions, including after model dtype conversions."""
-    exponents = torch.arange(0, dim, 2, dtype=torch.float32, device=position_ids.device) / dim
-    inv_freq = 1.0 / (theta**exponents)
-    freqs = position_ids[..., None].float() * inv_freq
-    emb = torch.cat((freqs, freqs), dim=-1)
-    return emb.cos(), emb.sin()
-
-
 class Molmo3RotaryEmbedding(nn.Module):
     def __init__(self, config: Molmo3Config):
         super().__init__()
@@ -228,10 +216,6 @@ class Molmo3RotaryEmbedding(nn.Module):
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
-        if self.rope_type == "default":
-            return compute_default_rotary_embeddings(
-                position_ids, self.inv_freq.shape[0] * 2, self.config.rope_parameters["rope_theta"]
-            )
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         emb = torch.cat((freqs, freqs), dim=-1)
         cos = emb.cos() * self.attention_scaling
@@ -487,10 +471,23 @@ class Molmo3PreTrainedModel(PreTrainedModel):
             init.zeros_(module.bias)
 
 
+class Molmo3VisionMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.activation_fn = ACT2FN[config.hidden_act]
+        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
+        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.fc1(hidden_states)
+        hidden_states = self.activation_fn(hidden_states)
+        hidden_states = self.fc2(hidden_states)
+        return hidden_states
+
+
 # Modular automatically inherits RoPE, hence no inheritance for now
 class Molmo3VisionAttention(nn.Module):
-    """Attention of the vision encoder, computed in float32 as in the original model."""
-
     def __init__(self, config: Molmo3VisionConfig | Molmo3AdapterConfig, hidden_size: int | None = None):
         super().__init__()
         self.config = config
@@ -516,15 +513,19 @@ class Molmo3VisionAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        encoder_hidden_states = hidden_states if encoder_hidden_states is None else encoder_hidden_states
+
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
+        key_value_shape = (*encoder_hidden_states.shape[:-1], -1, self.head_dim)
 
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2).float()
-        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2).float()
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2).float()
+        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        key_states = self.k_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2)
+        value_states = self.v_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -536,30 +537,16 @@ class Molmo3VisionAttention(nn.Module):
             key_states,
             value_states,
             attention_mask,
-            is_causal=False,
+            is_causal=self.is_causal,
             scaling=self.scaling,
             dropout=0.0 if not self.training else self.attention_dropout,
             **kwargs,
         )
 
-        attn_output = attn_output.reshape(*input_shape, -1).to(hidden_states.dtype).contiguous()
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
+
         return attn_output, attn_weights
-
-
-class Molmo3VisionMLP(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.activation_fn = ACT2FN[config.hidden_act]
-        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
-        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.fc1(hidden_states)
-        hidden_states = self.activation_fn(hidden_states)
-        hidden_states = self.fc2(hidden_states)
-        return hidden_states
 
 
 class Molmo3VisionEncoderLayer(GradientCheckpointingLayer):
@@ -666,8 +653,7 @@ class Molmo3ImageProjectorMLP(nn.Module):
 
 # Modular automatically inherits RoPE, hence no inheritance for now
 class Molmo3PoolingAttention(nn.Module):
-    """Single-query cross-attention pooling over the slots of a pooling window, in float32 and without output
-    projection."""
+    """Single-query cross-attention pooling over the slots of a pooling window, without output projection."""
 
     def __init__(self, config: Molmo3AdapterConfig):
         super().__init__()
@@ -687,28 +673,25 @@ class Molmo3PoolingAttention(nn.Module):
         self.v_proj = nn.Linear(
             hidden_size or config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
         )
+        self.o_proj = nn.Identity()
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        r"""
-        hidden_states (`torch.Tensor` of shape `(num_tokens, 1, hidden_size)`):
-            The query of each pooled patch.
-        encoder_hidden_states (`torch.Tensor` of shape `(num_tokens, pooling_size, hidden_size)`):
-            The features of the slots of each pooling window.
-        """
+        encoder_hidden_states = hidden_states if encoder_hidden_states is None else encoder_hidden_states
+
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
         key_value_shape = (*encoder_hidden_states.shape[:-1], -1, self.head_dim)
 
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2).float()
-        key_states = self.k_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2).float()
-        value_states = self.v_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2).float()
+        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        key_states = self.k_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2)
+        value_states = self.v_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -726,7 +709,9 @@ class Molmo3PoolingAttention(nn.Module):
             **kwargs,
         )
 
-        attn_output = attn_output.reshape(*input_shape, -1).to(hidden_states.dtype).contiguous()
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = self.o_proj(attn_output)
+
         return attn_output, attn_weights
 
 
@@ -787,7 +772,6 @@ class Molmo3Adapter(Molmo3PreTrainedModel):
         return BaseModelOutput(last_hidden_state=pooled_features[valid_token_mask])
 
 
-# TODO: check if we can inherit from somewhere
 class Molmo3PatchPositionEmbedding(nn.Module):
     """Sinusoidal embedding of the (time, row, column) position of each ViT patch, projected to the ViT feature size
     and added to the ViT features before pooling."""
@@ -821,7 +805,6 @@ class Molmo3TextModel(Molmo3PreTrainedModel):
         )
         self.norm = Molmo3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Molmo3RotaryEmbedding(config)
-        # TODO: check
         self.gradient_checkpointing = False
 
         # Initialize weights and apply final processing
@@ -866,8 +849,7 @@ class Molmo3TextModel(Molmo3PreTrainedModel):
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
 
-        # TODO: why not interate over all layers?
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        for decoder_layer in self.layers:
             hidden_states = decoder_layer(
                 hidden_states,
                 attention_mask=causal_mask,
@@ -1049,14 +1031,6 @@ class Molmo3GroundingState:
 
     def __init__(self):
         self.cache: Molmo3GroundingCache | None = None
-        self.pooled_patch_index = torch.zeros(0, dtype=torch.long)
-        self.subpatch_index = torch.zeros(0, dtype=torch.long)
-        self.rotate_by = torch.zeros(0, dtype=torch.long)
-        self.pooled_patch_resolved = torch.zeros(0, dtype=torch.bool)
-        self.point_list_started = torch.zeros(0, dtype=torch.bool)
-        self.last_patch_ids = torch.empty(0, dtype=torch.long)
-        self.last_ids: torch.Tensor | None = None
-        self.last_grounding_indices: torch.Tensor | None = None
         self.grounding: list[Molmo3GroundingOutput] = []
 
     def reset(self, cache: Molmo3GroundingCache):
@@ -1155,9 +1129,12 @@ class Molmo3GroundingEmbedding(nn.Module):
 
 def apply_pointer_rotary_embedding(features: torch.Tensor, position_ids: torch.Tensor, theta: float) -> torch.Tensor:
     """Rotate a pooled-patch key or query at its 1D pointer position."""
-    cos, sin = compute_default_rotary_embeddings(position_ids, features.shape[-1], theta)
+    dim = features.shape[-1]
+    inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float, device=features.device) / dim))
+    freqs = position_ids[..., None].float() * inv_freq
+    emb = torch.cat((freqs, freqs), dim=-1)
     features_float = features.float()
-    return (features_float * cos + rotate_half(features_float) * sin).to(features.dtype)
+    return (features_float * emb.cos() + rotate_half(features_float) * emb.sin()).to(features.dtype)
 
 
 class Molmo3GroundingImageEncoder(nn.Module):
@@ -1189,8 +1166,9 @@ class Molmo3GroundingImageEncoder(nn.Module):
         is_image = is_high_res | (input_ids == config.image_low_res_id)
         is_pooled_patch = (token_pooling >= 0).any(-1)
 
+        # low-res tokens are never pointed at, so only the high-res count matters
         pooled_patch_positions = torch.zeros_like(is_pooled_patch, dtype=torch.long)
-        pooled_patch_positions[is_pooled_patch] = self.get_image_token_positions(input_ids)[is_image]
+        pooled_patch_positions[is_pooled_patch] = (is_high_res.cumsum(-1) - 1).clamp(min=0)[is_image]
         pooled_patch_hidden_states = hidden_states.new_zeros(batch_size, num_pooled_patches, hidden_states.shape[-1])
         pooled_patch_hidden_states[is_pooled_patch] = hidden_states[is_image]
 
@@ -1232,35 +1210,6 @@ class Molmo3GroundingImageEncoder(nn.Module):
             token_pooling=token_pooling,
             diffusion_weights=diffusion_weights,
         )
-
-    def get_image_token_positions(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Rotary position of each token of `input_ids` (only meaningful for image tokens): a running count of the
-        high-resolution tokens, continued across images. The low-resolution tokens share the position of the first
-        high-resolution token of their image, and an image without high-resolution tokens takes a single position."""
-        config = self.config
-        batch_size = input_ids.shape[0]
-        is_high_res = (input_ids == config.image_patch_id).long()
-        is_image = is_high_res.bool() | (input_ids == config.image_low_res_id)
-        is_image_start = (input_ids == config.low_res_image_start_token_id) | (
-            input_ids == config.frame_start_token_id
-        )
-
-        image_indices = is_image_start.long().cumsum(-1)
-        num_images = int(image_indices.max()) + 1
-        high_res_per_image = image_indices.new_zeros(batch_size, num_images).scatter_add_(
-            1, image_indices, is_high_res
-        )
-        tokens_per_image = image_indices.new_zeros(batch_size, num_images).scatter_add_(
-            1, image_indices, is_image.long()
-        )
-
-        # Each image spans as many positions as it has high-resolution tokens (at least one)
-        image_lengths = torch.where(tokens_per_image > 0, high_res_per_image.clamp(min=1), 0)
-        image_offsets = image_lengths.cumsum(-1) - image_lengths
-        high_res_before_image = high_res_per_image.cumsum(-1) - high_res_per_image
-        positions_in_image = is_high_res.cumsum(-1) - high_res_before_image.gather(1, image_indices) - 1
-        image_token_positions = image_offsets.gather(1, image_indices) + positions_in_image.clamp(min=0)
-        return image_token_positions
 
 
 class Molmo3GroundingHead(nn.Module):
