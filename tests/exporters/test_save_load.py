@@ -256,8 +256,8 @@ class MLXSaveLoadTest(SaveLoadTesterMixin, unittest.TestCase):
         self.assertEqual(entry["file"], "mlx_model.json")
 
     def test_generation_export_stores_weights_once(self):
-        """A static generation export's prefill and decode graphs store their weights once, by their names in the model, and
-        share them once loaded back."""
+        """A static generation export's prefill and decode graphs store the model's weights once, by their names in
+        the model, and share them once loaded back."""
         from transformers.exporters import MLXConfig, MLXExporter
 
         model = _tiny_model()
@@ -266,12 +266,28 @@ class MLXSaveLoadTest(SaveLoadTesterMixin, unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             exported.save_pretrained(directory)
             weights = safe_open(str(Path(directory) / "mlx_weights.safetensors"), framework="np")
-            self.assertLessEqual(
-                set(weights.keys()),
-                {name for name, _ in model.named_parameters()} | {name for name, _ in model.named_buffers()},
-            )
+            self.assertLessEqual(set(model.state_dict()), set(weights.keys()))
             loaded = ExportedModel.from_pretrained(directory)
         prefill, decode = (component.program for component in loaded.components.values())
         shared = prefill.weights.keys() & decode.weights.keys()
         self.assertTrue(shared)
         self.assertTrue(all(prefill.weights[name] is decode.weights[name] for name in shared))
+
+    def test_saved_without_weights_loads_them_from_the_checkpoint(self):
+        """An export saved without its weights, beside the model's checkpoint, saves none of the model's tensors and
+        loads them from the checkpoint, generating as the model does."""
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        model = _tiny_model()
+        inputs = {"input_ids": torch.randint(0, 64, (1, 4)), "attention_mask": torch.ones(1, 4, dtype=torch.long)}
+        with torch.no_grad():
+            expected = model.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        exported = MLXExporter().export_for_generation(model, copy.deepcopy(inputs), MLXConfig())
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            exported.save_pretrained(directory, save_weights=False)
+            weights = safe_open(str(Path(directory) / "mlx_weights.safetensors"), framework="np")
+            self.assertFalse(set(model.state_dict()) & set(weights.keys()))
+            loaded = ExportedModel.from_pretrained(directory, device="cpu")
+            generated = loaded.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        self.assertEqual(generated.tolist(), expected.tolist())
