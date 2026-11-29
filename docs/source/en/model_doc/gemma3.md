@@ -275,3 +275,8 @@ visualizer("<img>What is shown in this image?")
 
 [[autodoc]] Gemma3TextForSequenceClassification
     - forward
+
+## Gemma3TextForQuestionAnswering
+
+[[autodoc]] Gemma3TextForQuestionAnswering
+    - forward

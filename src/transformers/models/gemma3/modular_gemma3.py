@@ -31,7 +31,11 @@ from ...masking_utils import (
     maybe_pad_block_sequence_ids,
     sliding_window_overlay,
 )
-from ...modeling_layers import GenericForSequenceClassification, GradientCheckpointingLayer
+from ...modeling_layers import (
+    GenericForQuestionAnswering,
+    GenericForSequenceClassification,
+    GradientCheckpointingLayer,
+)
 from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, SequenceClassifierOutputWithPast
 from ...modeling_rope_utils import (
     ROPE_INIT_FUNCTIONS,
@@ -904,6 +908,11 @@ class Gemma3TextForSequenceClassification(GenericForSequenceClassification, Gemm
     input_modalities = ("text",)
 
 
+class Gemma3TextForQuestionAnswering(GenericForQuestionAnswering, Gemma3PreTrainedModel):
+    config: Gemma3TextConfig
+    input_modalities = ("text",)
+
+
 class Gemma3ForSequenceClassification(GenericForSequenceClassification, Gemma3PreTrainedModel):
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -941,4 +950,5 @@ __all__ = [
     "Gemma3Model",
     "Gemma3ForSequenceClassification",
     "Gemma3TextForSequenceClassification",
+    "Gemma3TextForQuestionAnswering",
 ]
