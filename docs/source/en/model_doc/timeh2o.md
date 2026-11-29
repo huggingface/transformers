@@ -41,8 +41,11 @@ The main architectural pieces are:
   quantiles.
 
 The original code can be found in the [`h2ofm`](https://github.com/h2oai/h2ofm) package (Apache-2.0). The original
-checkpoints load directly with `from_pretrained`, and the forecasts match `h2ofm`'s
-`TimeH2O.forecast(..., patch_ensemble=False)`.
+checkpoints load directly with `from_pretrained`, and the forecasts match `h2ofm`'s `TimeH2O.forecast`.
+
+By default the forecast averages one pass per trained patch size (16, 8, 4 and 2 steps) whose context window holds
+the history, as `h2ofm` does. Pass `patch_ensemble=False` for a single, faster pass at the default patch size, or
+`patch_length=...` for a single pass at another trained size.
 
 > [!NOTE]
 > The code is released under the Apache-2.0 license, but the [`h2oai/timeh2o-v1`](https://huggingface.co/h2oai/timeh2o-v1)

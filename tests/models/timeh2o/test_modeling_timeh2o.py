@@ -192,6 +192,21 @@ class TimeH2OModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         loss.backward()
 
+    def test_patch_ensemble(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.context_length = 256  # 32 tokens: patch sizes 4 and 8 hold a 100-step history, size 2 does not
+        model = TimeH2OModelForPrediction(config).to(torch_device).eval()
+        self.assertEqual(config.patch_sizes, [2, 4, 8])
+        past_values = torch.randn(2, 100, device=torch_device).cumsum(-1)
+        with torch.no_grad():
+            ensemble = model(past_values=past_values).quantile_predictions
+            single = model(past_values=past_values, patch_ensemble=False).quantile_predictions
+            per_size = [model(past_values=past_values, patch_length=size).quantile_predictions for size in (4, 8)]
+        torch.testing.assert_close(single, per_size[1])
+        torch.testing.assert_close(ensemble, (per_size[0] + per_size[1]) / 2)
+        with self.assertRaises(ValueError):
+            model(past_values=past_values, patch_length=16)
+
     @unittest.skip(reason="Model does not have input embeddings")
     def test_model_get_set_embeddings(self):
         pass
@@ -258,16 +273,35 @@ class TimeH2OModelTest(ModelTesterMixin, unittest.TestCase):
 @require_torch
 @slow
 class TimeH2OModelIntegrationTests(unittest.TestCase):
-    def test_inference(self):
-        # The original `h2ofm` checkpoint loads as-is; expected values match `h2ofm`'s
-        # `TimeH2O.forecast(..., patch_ensemble=False)` exactly.
+    # The original `h2ofm` checkpoint loads as-is; expected values match `h2ofm`'s `TimeH2O.forecast` exactly.
+
+    def _forecast(self, **kwargs):
         model = TimeH2OModelForPrediction.from_pretrained("h2oai/timeh2o-v1").to(torch_device).eval()
         past_values = torch.tensor(np.sin(np.arange(200) / 10), dtype=torch.float32, device=torch_device)[None]
         with torch.no_grad():
-            outputs = model(past_values=past_values, horizon_length=24)
-
+            outputs = model(past_values=past_values, horizon_length=24, **kwargs)
         self.assertEqual(outputs.mean_predictions.shape, (1, 24))
         self.assertEqual(outputs.quantile_predictions.shape, (1, 9, 24))
+        return outputs
+
+    def test_inference(self):
+        # Default: average over patch sizes 2, 4, 8 and 16, as `TimeH2O.forecast(...)`.
+        outputs = self._forecast()
+        # fmt: off
+        expected_mean = torch.tensor(
+            [0.9126, 0.9482, 0.9753, 0.9925, 0.9995, 0.9966, 0.9846, 0.9623, 0.9306, 0.8893, 0.8389, 0.7810],
+            device=torch_device,
+        )
+        expected_q10 = torch.tensor([0.9071, 0.9433, 0.9704, 0.9872, 0.9947, 0.9914], device=torch_device)
+        expected_q90 = torch.tensor([0.9173, 0.9532, 0.9808, 0.9973, 1.0051, 1.0016], device=torch_device)
+        # fmt: on
+        torch.testing.assert_close(outputs.mean_predictions[0, :12], expected_mean, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(outputs.quantile_predictions[0, 0, :6], expected_q10, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(outputs.quantile_predictions[0, -1, :6], expected_q90, atol=1e-4, rtol=1e-4)
+
+    def test_inference_single_patch_length(self):
+        # As `TimeH2O.forecast(..., patch_ensemble=False)`.
+        outputs = self._forecast(patch_ensemble=False)
         # fmt: off
         expected_mean = torch.tensor(
             [0.9147, 0.9488, 0.9757, 0.9929, 0.9999, 0.9980, 0.9845, 0.9623, 0.9313, 0.8882, 0.8364, 0.7762],
