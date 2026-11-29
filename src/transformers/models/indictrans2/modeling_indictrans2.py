@@ -480,6 +480,7 @@ class IndicTrans2PreTrainedModel(PreTrainedModel):
             )
             init.copy_(module.weights, emb_weights)
 
+    # Differs from M2M100: one shared vocabulary there, two separate ones here (same refusal as I-BERT).
     def resize_token_embeddings(self, *args, **kwargs):
         raise NotImplementedError(
             "`resize_token_embeddings` is not supported for IndicTrans2: the source and target vocabularies are "
@@ -511,10 +512,8 @@ class IndicTrans2Encoder(IndicTrans2PreTrainedModel):
         embed_dim = config.hidden_size
         self.padding_idx = config.pad_token_id
         self.max_source_positions = config.max_position_embeddings
-        embed_scale = math.sqrt(embed_dim) if config.scale_embedding else 1.0
-
         self.embed_tokens = IndicTrans2ScaledWordEmbedding(
-            config.encoder_vocab_size, embed_dim, self.padding_idx, embed_scale=embed_scale
+            config.encoder_vocab_size, embed_dim, self.padding_idx, embed_scale=math.sqrt(embed_dim)
         )
 
         self.embed_positions = IndicTrans2SinusoidalPositionalEmbedding(
@@ -522,7 +521,7 @@ class IndicTrans2Encoder(IndicTrans2PreTrainedModel):
             embed_dim,
             self.padding_idx,
         )
-        # CODEPATH: the distilled checkpoints (dist-200M, dist-320M) normalize the embeddings, the 1B ones do not.
+        # CODEPATH: the distilled checkpoints (dist-200M) normalize the embeddings, the 1B ones do not.
         self.layernorm_embedding = nn.LayerNorm(embed_dim) if config.layernorm_embedding else None
         self.layers = nn.ModuleList([IndicTrans2EncoderLayer(config) for _ in range(config.encoder_layers)])
         self.layer_norm = nn.LayerNorm(embed_dim)
@@ -561,18 +560,20 @@ class IndicTrans2Encoder(IndicTrans2PreTrainedModel):
             attention_mask=attention_mask,
         )
 
-        for encoder_layer in self.layers:
+        for idx, encoder_layer in enumerate(self.layers):
             # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
+            to_drop = False
             if self.training and self.layerdrop > 0.0:
                 dropout_probability = torch.rand([])
                 if dropout_probability < self.layerdrop:
-                    continue
+                    to_drop = True
 
-            hidden_states = encoder_layer(
-                hidden_states,
-                attention_mask,
-                **kwargs,
-            )
+            if not to_drop:
+                hidden_states = encoder_layer(
+                    hidden_states,
+                    attention_mask,
+                    **kwargs,
+                )
 
         hidden_states = self.layer_norm(hidden_states)
 
@@ -602,10 +603,8 @@ class IndicTrans2Decoder(IndicTrans2PreTrainedModel):
         self.layerdrop = config.decoder_layerdrop
         self.padding_idx = config.pad_token_id
         self.max_target_positions = config.max_position_embeddings
-        embed_scale = math.sqrt(config.hidden_size) if config.scale_embedding else 1.0
-
         self.embed_tokens = IndicTrans2ScaledWordEmbedding(
-            config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=embed_scale
+            config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=math.sqrt(config.hidden_size)
         )
 
         self.embed_positions = IndicTrans2SinusoidalPositionalEmbedding(
@@ -613,7 +612,7 @@ class IndicTrans2Decoder(IndicTrans2PreTrainedModel):
             config.hidden_size,
             self.padding_idx,
         )
-        # CODEPATH: the distilled checkpoints (dist-200M, dist-320M) normalize the embeddings, the 1B ones do not.
+        # CODEPATH: the distilled checkpoints (dist-200M) normalize the embeddings, the 1B ones do not.
         self.layernorm_embedding = nn.LayerNorm(config.hidden_size) if config.layernorm_embedding else None
         self.layers = nn.ModuleList(
             [IndicTrans2DecoderLayer(config, layer_idx=i) for i in range(config.decoder_layers)]
@@ -640,7 +639,7 @@ class IndicTrans2Decoder(IndicTrans2PreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPastAndCrossAttentions:
         if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You cannot specify both decoder_input_ids and decoder_inputs_embeds at the same time")
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -648,14 +647,7 @@ class IndicTrans2Decoder(IndicTrans2PreTrainedModel):
         if use_cache and cache is None:
             cache = EncoderDecoderCache(DynamicCache(config=self.config), DynamicCache(config=self.config))
 
-        batch_size, seq_length = inputs_embeds.size()[:-1]
         cache_length = cache.get_seq_length() if cache is not None else 0
-
-        if attention_mask is None and not is_torchdynamo_compiling():
-            # required mask seq length can be calculated via length of past cache
-            mask_seq_length = cache_length + seq_length
-            attention_mask = torch.ones(batch_size, mask_seq_length, device=inputs_embeds.device)
-
         self_attn_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
 
         attention_mask = create_causal_mask(
@@ -679,7 +671,7 @@ class IndicTrans2Decoder(IndicTrans2PreTrainedModel):
             hidden_states = self.layernorm_embedding(hidden_states)
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
-        for decoder_layer in self.layers:
+        for idx, decoder_layer in enumerate(self.layers):
             # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
             if self.training and self.layerdrop > 0.0:
                 dropout_probability = torch.rand([])
@@ -706,6 +698,7 @@ class IndicTrans2Decoder(IndicTrans2PreTrainedModel):
 
 @auto_docstring
 class IndicTrans2Model(IndicTrans2PreTrainedModel):
+    # Differs from M2M100: no `shared` embedding, the encoder and decoder each own their table.
     _tied_weights_keys = None
 
     def __init__(self, config: IndicTrans2Config):
@@ -817,6 +810,8 @@ def shift_tokens_right(input_ids: torch.Tensor, pad_token_id: int, decoder_start
 )
 class IndicTrans2ForConditionalGeneration(IndicTrans2PreTrainedModel, GenerationMixin):
     base_model_prefix = "model"
+    # Differs from M2M100: the head ties to the decoder table (target vocabulary), and only when
+    # `tie_word_embeddings` is set (the 1B checkpoints have an untied head).
     _tied_weights_keys = {"lm_head.weight": "model.decoder.embed_tokens.weight"}
 
     def __init__(self, config: IndicTrans2Config):
@@ -847,10 +842,7 @@ class IndicTrans2ForConditionalGeneration(IndicTrans2PreTrainedModel, Generation
     ) -> tuple[torch.Tensor] | Seq2SeqLMOutput:
         r"""
         decoder_input_ids (`torch.LongTensor` of shape `(batch_size, target_sequence_length)`, *optional*):
-            Indices of decoder input sequence tokens in the vocabulary.
-
-            Indices can be obtained using [`AutoTokenizer`]. See [`PreTrainedTokenizer.encode`] and
-            [`PreTrainedTokenizer.__call__`] for details.
+            Indices of decoder input sequence tokens in the target vocabulary.
 
             [What are decoder input IDs?](../glossary#decoder-input-ids)
 
@@ -864,19 +856,17 @@ class IndicTrans2ForConditionalGeneration(IndicTrans2PreTrainedModel, Generation
         Example Translation:
 
         ```python
-        >>> from transformers import AutoTokenizer, IndicTrans2ForConditionalGeneration
+        >>> import torch
+        >>> from transformers import IndicTrans2ForConditionalGeneration
 
-        >>> model = IndicTrans2ForConditionalGeneration.from_pretrained("facebook/IndicTrans2_418M")
-        >>> tokenizer = AutoTokenizer.from_pretrained("facebook/IndicTrans2_418M")
+        >>> model = IndicTrans2ForConditionalGeneration.from_pretrained("ai4bharat/indictrans2-en-indic-dist-200M")
 
-        >>> text_to_translate = "Life is like a box of chocolates"
-        >>> model_inputs = tokenizer(text_to_translate, return_tensors="pt")
-
-        >>> # translate to French
-        >>> gen_tokens = model.generate(**model_inputs, forced_bos_token_id=tokenizer.get_lang_id("fr"))
-        >>> print(tokenizer.batch_decode(gen_tokens, skip_special_tokens=True))
-        ```
-        """
+        >>> # "eng_Latn hin_Deva Hello ." in the source vocabulary of the original IndicTrans2 tokenizer
+        >>> input_ids = torch.tensor([[4, 15, 7951, 5, 2]])
+        >>> generated_ids = model.generate(input_ids, num_beams=5, max_length=256)
+        >>> generated_ids.tolist()  # "नमस्कार।" in the target vocabulary
+        [[2, 24630, 6, 2]]
+        ```"""
         if labels is not None:
             if decoder_input_ids is None:
                 decoder_input_ids = shift_tokens_right(

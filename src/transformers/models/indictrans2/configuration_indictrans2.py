@@ -49,16 +49,10 @@ class IndicTrans2Config(PreTrainedConfig):
     ```"""
 
     model_type = "indictrans2"
-    # The original checkpoints spell the shared sizes per side; both sides are always equal in them.
+    # Differs from M2M100: `hidden_size` is a real field, so it is no longer an alias of `d_model`.
     attribute_map = {
         "num_attention_heads": "encoder_attention_heads",
         "num_hidden_layers": "encoder_layers",
-        "decoder_vocab_size": "vocab_size",
-        "encoder_embed_dim": "hidden_size",
-        "decoder_embed_dim": "hidden_size",
-        "max_source_positions": "max_position_embeddings",
-        "max_target_positions": "max_position_embeddings",
-        "share_decoder_input_output_embed": "tie_word_embeddings",
     }
 
     vocab_size: int = 122672
@@ -79,7 +73,6 @@ class IndicTrans2Config(PreTrainedConfig):
     activation_dropout: float | int = 0.0
     init_std: float = 0.02
     decoder_start_token_id: int | None = 2
-    scale_embedding: bool = True
     pad_token_id: int | None = 1
     bos_token_id: int | None = 0
     eos_token_id: int | list[int] | None = 2

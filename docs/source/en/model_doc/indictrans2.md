@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-28.*
+*This model was published in HF papers on 2023-05-25 and contributed to Hugging Face Transformers on 2026-11-28.*
 
 # IndicTrans2
 
@@ -24,7 +24,9 @@ rendered properly in your Markdown viewer.
 
 ## Overview
 
-IndicTrans2 is AI4Bharat's family of translation models between English and the 22 scheduled languages of India, introduced in *IndicTrans2: Towards High-Quality and Accessible Machine Translation Models for all 22 Scheduled Indian Languages*. The architecture is a pre-norm transformer encoder-decoder with sinusoidal positions, close to [M2M100](./m2m_100), with two differences: the source and target sides have separate vocabularies, and the distilled checkpoints apply a layer norm to the embeddings.
+The IndicTrans2 model was proposed in [IndicTrans2: Towards High-Quality and Accessible Machine Translation Models for all 22 Scheduled Indian Languages](https://huggingface.co/papers/2305.16307) by Jay Gala, Pranjal A Chitale, A K Raghavan, Varun Gumma, Sumanth Doddapaneni, Aswanth Kumar M, Janki Atul Nawale, Anupama Sujatha, Ratish Puduppully, Vivek Raghavan, Pratyush Kumar, Mitesh M Khapra, Raj Dabre and Anoop Kunchukuttan of [AI4Bharat](https://huggingface.co/ai4bharat).
+
+IndicTrans2 translates between English and the 22 scheduled languages of India. The architecture is a pre-norm transformer encoder-decoder with sinusoidal positions, close to [M2M100](./m2m_100), with two differences: the source and target sides have separate vocabularies, and the distilled checkpoints apply a layer norm to the embeddings.
 
 | Checkpoint | Direction |
 |---|---|
@@ -32,9 +34,29 @@ IndicTrans2 is AI4Bharat's family of translation models between English and the 
 | [ai4bharat/indictrans2-indic-en-dist-200M](https://huggingface.co/ai4bharat/indictrans2-indic-en-dist-200M) | Indic to English |
 | [ai4bharat/indictrans2-en-indic-1B](https://huggingface.co/ai4bharat/indictrans2-en-indic-1B) | English to Indic |
 
+This model was contributed by [SeanPeppers](https://huggingface.co/SeanPeppers). The original code can be found [here](https://github.com/AI4Bharat/IndicTrans2).
+
+## Usage example
+
+The example feeds token ids directly, because the IndicTrans2 tokenizer is not part of Transformers yet.
+
+```python
+import torch
+from transformers import IndicTrans2ForConditionalGeneration
+
+model = IndicTrans2ForConditionalGeneration.from_pretrained("ai4bharat/indictrans2-en-indic-dist-200M")
+# "eng_Latn hin_Deva Hello ." in the source vocabulary of the original IndicTrans2 tokenizer
+input_ids = torch.tensor([[4, 15, 7951, 5, 2]])
+generated_ids = model.generate(input_ids, num_beams=5, max_length=256)
+print(generated_ids.tolist())  # [[2, 24630, 6, 2]], "नमस्कार।" in the target vocabulary
+```
+
 ## Usage tips
 
+- The Hub repositories above still hold the original remote-code checkpoints. Convert them with `src/transformers/models/indictrans2/convert_indictrans2_to_hf.py` before loading them with the classes on this page.
 - The source text is `"<src_lang> <tgt_lang> <text>"`, for example `"eng_Latn hin_Deva Hello ."`, where the text has already gone through AI4Bharat's `IndicProcessor` (normalization, transliteration of Indic scripts to Devanagari, entity placeholders). That preprocessing and the matching postprocessing of the output are not part of Transformers.
+- Left-pad batches with the pad id (`1`) and pass the matching `attention_mask`; batched translations then match unbatched ones.
+- The converted generation config uses the authors' decoding settings, `num_beams=5` and `max_length=256`.
 - The encoder vocabulary (`encoder_vocab_size`) and the decoder vocabulary (`vocab_size`) are separate tables, so [`~PreTrainedModel.resize_token_embeddings`] is not supported.
 - The distilled checkpoints tie the output projection to the decoder embeddings (`tie_word_embeddings=True`); the 1B checkpoints do not and have no embedding layer norm (`layernorm_embedding=False`).
 
