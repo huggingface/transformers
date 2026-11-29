@@ -314,6 +314,20 @@ class ImageTransformsTester(unittest.TestCase):
         self.assertEqual(normalized_image.dtype, np.float32)
         self.assertTrue(np.allclose(normalized_image, expected_image, atol=1e-6))
 
+        # Test batched channels-first input (N, C, H, W)
+        batched = np.zeros((2, 3, 2, 2), dtype=np.float32)
+        for c in range(3):
+            batched[:, c, :, :] = c * 10.0
+        normalized_batched = normalize(
+            batched,
+            mean=[0.0, 10.0, 20.0],
+            std=[1.0, 1.0, 1.0],
+            input_data_format="channels_first",
+        )
+        self.assertEqual(normalized_batched.shape, (2, 3, 2, 2))
+        self.assertEqual(normalized_batched.dtype, np.float32)
+        self.assertTrue(np.allclose(normalized_batched, 0.0, atol=1e-6))
+
     def test_center_crop(self):
         image = np.random.randint(0, 256, (3, 224, 224))
 

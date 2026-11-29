@@ -436,10 +436,9 @@ def normalize(
         std = [std] * num_channels
     std = np.array(std, dtype=image.dtype)
 
-    if input_data_format == ChannelDimension.LAST:
-        image = (image - mean) / std
-    else:
-        image = ((image.T - mean) / std).T
+    shape = [1] * image.ndim
+    shape[channel_axis] = num_channels
+    image = (image - mean.reshape(shape)) / std.reshape(shape)
 
     image = to_channel_dimension_format(image, data_format, input_data_format) if data_format is not None else image
     return image
