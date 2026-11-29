@@ -741,6 +741,39 @@ def _build_checkpoint_conversion_mapping():
                 ],
             ),
         ],
+        # Original `h2ofm` TimeH2O checkpoints (e.g. h2oai/timeh2o-v1)
+        "timeh2o": [
+            # Prefixes
+            WeightRenaming(source_patterns=r"^embed\.", target_patterns="model.embed_patches."),
+            WeightRenaming(source_patterns=r"^blocks\.", target_patterns="model.layers."),
+            WeightRenaming(source_patterns=r"^skip_lambdas", target_patterns="model.skip_weights"),
+            WeightRenaming(
+                source_patterns=r"^future_covariates\.", target_patterns="model.future_covariate_embedding."
+            ),
+            WeightRenaming(source_patterns=r"^final_norm\.", target_patterns="model.norm."),
+            WeightRenaming(source_patterns=r"^head\.", target_patterns="quantile_head."),
+            # Decoder layers. Leaf names are spelled out in full so the reverse mapping (used by `save_pretrained`)
+            # stays unambiguous.
+            WeightRenaming(source_patterns=r"\.attn_norm\.", target_patterns=".input_layernorm."),
+            WeightRenaming(source_patterns=r"\.variate_norm\.", target_patterns=".variate_layernorm."),
+            WeightRenaming(source_patterns=r"\.ff_norm\.", target_patterns=".post_attention_layernorm."),
+            WeightRenaming(source_patterns=r"\.attn\.q\.", target_patterns=".self_attn.q_proj."),
+            WeightRenaming(source_patterns=r"\.attn\.k\.", target_patterns=".self_attn.k_proj."),
+            WeightRenaming(source_patterns=r"\.attn\.v\.", target_patterns=".self_attn.v_proj."),
+            WeightRenaming(source_patterns=r"\.attn\.o\.", target_patterns=".self_attn.o_proj."),
+            WeightRenaming(source_patterns=r"\.attn\.per_dim_scale", target_patterns=".self_attn.per_dim_scale"),
+            WeightRenaming(source_patterns=r"\.variate_attn\.q\.", target_patterns=".variate_attn.q_proj."),
+            WeightRenaming(source_patterns=r"\.variate_attn\.k\.", target_patterns=".variate_attn.k_proj."),
+            WeightRenaming(source_patterns=r"\.variate_attn\.v\.", target_patterns=".variate_attn.v_proj."),
+            WeightRenaming(source_patterns=r"\.variate_attn\.o\.", target_patterns=".variate_attn.o_proj."),
+            WeightRenaming(source_patterns=r"\.ff\.wi_0\.", target_patterns=".mlp.gate_proj."),
+            WeightRenaming(source_patterns=r"\.ff\.wi_1\.", target_patterns=".mlp.up_proj."),
+            WeightRenaming(source_patterns=r"\.ff\.wo\.", target_patterns=".mlp.down_proj."),
+            # Patch embedding
+            WeightRenaming(source_patterns=r"\.mlp\.wi_0\.", target_patterns=".residual.gate_proj."),
+            WeightRenaming(source_patterns=r"\.mlp\.wi_1\.", target_patterns=".residual.up_proj."),
+            WeightRenaming(source_patterns=r"\.mlp\.wo\.", target_patterns=".residual.down_proj."),
+        ],
         "deepseek_v4": [
             # General mid-key renames acting on several keys
             WeightRenaming(source_patterns=r"\.attn\.", target_patterns=r".self_attn."),

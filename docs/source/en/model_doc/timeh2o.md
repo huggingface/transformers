@@ -40,7 +40,9 @@ The main architectural pieces are:
 - an optional flip-equivariant parametrization: negating the input series negates the forecast and mirrors the
   quantiles.
 
-The original code can be found in the [`h2ofm`](https://github.com/h2oai/h2ofm) package (Apache-2.0).
+The original code can be found in the [`h2ofm`](https://github.com/h2oai/h2ofm) package (Apache-2.0). The original
+checkpoints load directly with `from_pretrained`, and the forecasts match `h2ofm`'s
+`TimeH2O.forecast(..., patch_ensemble=False)`.
 
 > [!NOTE]
 > The code is released under the Apache-2.0 license, but the [`h2oai/timeh2o-v1`](https://huggingface.co/h2oai/timeh2o-v1)

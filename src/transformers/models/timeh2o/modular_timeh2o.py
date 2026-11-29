@@ -40,24 +40,24 @@ logger = logging.get_logger(__name__)
 @strict
 class TimeH2OConfig(PreTrainedConfig):
     r"""
-    patch_length (`int`, *optional*, defaults to 32):
+    patch_length (`int`, *optional*, defaults to 16):
         The number of time steps in one patch (token).
-    context_length (`int`, *optional*, defaults to 4096):
+    context_length (`int`, *optional*, defaults to 16384):
         The maximum number of past time steps the model reads. Longer inputs are truncated from the left.
-    horizon_length (`int`, *optional*, defaults to 256):
+    horizon_length (`int`, *optional*, defaults to 1024):
         The number of future time steps decoded in a single forward pass. Must be a multiple of `patch_length`.
     quantiles (`list[float]`, *optional*, defaults to `[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]`):
         The quantile levels predicted for every future time step.
-    lookahead_patches (`int`, *optional*, defaults to 0):
+    lookahead_patches (`int`, *optional*, defaults to 6):
         How many future patches of a known future covariate each token can see.
-    flip_equivariant (`bool`, *optional*, defaults to `False`):
+    flip_equivariant (`bool`, *optional*, defaults to `True`):
         Whether the network is equivariant to flipping the sign of the input series. Hidden channels are split into
         an even and an odd half that are processed by parity-preserving layers.
     variate_attention (`bool`, *optional*, defaults to `True`):
         Whether decoder layers attend across the series (targets and covariates) that share a group id.
-    variate_attention_every (`int`, *optional*, defaults to 1):
+    variate_attention_every (`int`, *optional*, defaults to 4):
         Only every `variate_attention_every`-th decoder layer carries a cross-variate attention block.
-    future_covariate_embed (`bool`, *optional*, defaults to `False`):
+    future_covariate_embed (`bool`, *optional*, defaults to `True`):
         Whether to add a learned role embedding marking rows that are known future covariates.
     rope_theta (`float`, *optional*, defaults to 10000.0):
         The base period of the rotary position embeddings.
@@ -81,21 +81,30 @@ class TimeH2OConfig(PreTrainedConfig):
 
     model_type = "timeh2o"
     keys_to_ignore_at_inference = []
+    # Names used by the original `h2ofm` checkpoints, so that they load as-is.
+    attribute_map = {
+        "d_model": "hidden_size",
+        "d_ff": "intermediate_size",
+        "num_layers": "num_hidden_layers",
+        "num_heads": "num_attention_heads",
+        "patch_size": "patch_length",
+        "max_horizon": "horizon_length",
+    }
     is_encoder_decoder = False
 
-    patch_length: int = 32
-    context_length: int = 4096
-    horizon_length: int = 256
-    hidden_size: int = 512
-    intermediate_size: int = 2048
-    num_hidden_layers: int = 12
-    num_attention_heads: int = 8
+    patch_length: int = 16
+    context_length: int = 16384
+    horizon_length: int = 1024
+    hidden_size: int = 768
+    intermediate_size: int = 1536
+    num_hidden_layers: int = 28
+    num_attention_heads: int = 12
     quantiles: list[float] | tuple[float, ...] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
-    lookahead_patches: int = 0
-    flip_equivariant: bool = False
+    lookahead_patches: int = 6
+    flip_equivariant: bool = True
     variate_attention: bool = True
-    variate_attention_every: int = 1
-    future_covariate_embed: bool = False
+    variate_attention_every: int = 4
+    future_covariate_embed: bool = True
     rms_norm_eps: float = 1e-6
     rope_theta: float = 10000.0
     min_scale: float = 1e-6
@@ -123,6 +132,8 @@ class TimeH2OConfig(PreTrainedConfig):
             raise ValueError("`lookahead_patches` and `future_covariate_embed` require `variate_attention=True`.")
         if not 1 <= self.variate_attention_every <= self.num_hidden_layers:
             raise ValueError("`variate_attention_every` must be between 1 and `num_hidden_layers`.")
+        if 0.5 not in self.quantiles:
+            raise ValueError("`quantiles` must contain the median (0.5), which drives the horizon refinement.")
 
 
 @dataclass
@@ -543,11 +554,11 @@ class TimeH2OPatchEmbedding(nn.Module):
         self.lookahead_patches = config.lookahead_patches
         if self.equivariant:
             self.proj = TimeH2OParityPatchProjection(patch_length, 1, hidden_size)
-            self.mlp = TimeH2OParityMLP(hidden_size, hidden_size)
+            self.residual = TimeH2OParityMLP(hidden_size, hidden_size)
         else:
             self.proj = nn.Linear(2 * patch_length, hidden_size)
-            self.mlp_in = nn.Linear(hidden_size, hidden_size)
-            self.mlp_out = nn.Linear(hidden_size, hidden_size)
+            self.residual_in = nn.Linear(hidden_size, hidden_size)
+            self.residual_out = nn.Linear(hidden_size, hidden_size)
         self.lookahead = None
         if self.lookahead_patches and self.equivariant:
             self.lookahead = TimeH2OParityPatchProjection(
@@ -572,8 +583,8 @@ class TimeH2OPatchEmbedding(nn.Module):
                 ahead.append(F.pad(features[:, shift:], (0, 0, 0, shift)) * gate)
             embeddings = embeddings + self.lookahead(torch.cat(ahead, dim=-1)) * own
         if self.equivariant:
-            return embeddings + self.mlp(embeddings)
-        return embeddings + self.mlp_out(F.silu(self.mlp_in(embeddings)))
+            return embeddings + self.residual(embeddings)
+        return embeddings + self.residual_out(F.silu(self.residual_in(embeddings)))
 
 
 @auto_docstring
@@ -761,7 +772,8 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
         future_covariate_values (`torch.Tensor` of shape `(batch_size, horizon_length)`, *optional*):
             Known future values of the covariate rows; `NaN` elsewhere.
         future_values (`torch.Tensor` of shape `(batch_size, horizon_length)`, *optional*):
-            Ground truth used to compute the quantile loss.
+            Ground truth used to compute the quantile (pinball) loss, in the model's standardized space. `NaN`
+            entries are ignored.
         horizon_length (`int`, *optional*):
             Number of steps to forecast, rounded up to a whole number of patches and capped at
             `config.horizon_length`. Defaults to `config.horizon_length`.
@@ -775,6 +787,8 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
         horizon_length = min(horizon_length or config.horizon_length, config.horizon_length)
         horizon_steps = -(-horizon_length // patch_length) * patch_length
 
+        # The scaler needs float32 (and float64 internally) even when the weights are in half precision; the scaled
+        # inputs are cast to the model dtype before the embedding.
         context = past_values[..., -(config.context_length // patch_length) * patch_length :].float()
         pad = (-context.shape[-1]) % patch_length
         sequence = F.pad(context, (pad, horizon_steps), value=float("nan"))
@@ -804,7 +818,9 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
         predictions = predictions.permute(0, 2, 1, 3).reshape(batch_size, num_quantiles, -1)
         predictions = predictions[..., -horizon_steps:].sort(dim=1).values
 
-        median_index = list(config.quantiles).index(0.5) if 0.5 in config.quantiles else num_quantiles // 2
+        median_index = list(config.quantiles).index(0.5)
+        # The refined frames are treated as constants (as in the original implementation): gradients reach the
+        # network through the scaled predictions, not through the median feedback.
         loc, scale = refine_forecast_frames(predictions[:, median_index], observed, outputs.loc, outputs.scale, config)
         loc_steps = loc.repeat_interleave(patch_length, -1).unsqueeze(1)
         scale_steps = scale.repeat_interleave(patch_length, -1).unsqueeze(1)
@@ -821,7 +837,13 @@ class TimeH2OModelForPrediction(TimeH2OPreTrainedModel):
 
         loss = None
         if future_values is not None:
-            loss = self._quantile_loss(forecast, future_values[..., :horizon_length].float(), config.quantiles)
+            # Scale-free loss: compare in the model's standardized `asinh` space, so every series weighs the same.
+            targets = future_values[..., :horizon_steps].float()
+            targets = F.pad(targets, (0, horizon_steps - targets.shape[-1]), value=float("nan"))
+            scaled_targets = torch.asinh((targets[:, None] - loc_steps) / scale_steps)[:, 0]
+            loss = self._quantile_loss(
+                predictions[..., :horizon_length], scaled_targets[..., :horizon_length], config.quantiles
+            )
 
         return TimeH2OOutputForPrediction(
             loss=loss,
