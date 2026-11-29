@@ -90,6 +90,12 @@ class PhimoeModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = PhimoeModel
 
+    # With the default `router_jitter_noise=0.01`, `sparsemixer` (in eval mode) masks the router logits with a
+    # threshold, which makes the routing weights jump (e.g. 0.5 <-> 1.0) when a logit crosses it. The router logits of
+    # the tiny random model are so close to each other that small numerical differences (e.g. eager vs flash attention)
+    # are enough to cross it. A large value disables the masking, so the routing weights are a smooth softmax.
+    small_config_overrides = {"router_jitter_noise": 10.0}
+
 
 @require_torch
 class PhimoeModelTest(CausalLMModelTest, unittest.TestCase):
