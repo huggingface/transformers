@@ -55,7 +55,7 @@ class SentencePieceBackend(PreTrainedTokenizer):
     specific vocabulary augmentation methods of the various underlying dictionary structures (BPE, sentencepiece...).
     """
 
-    _backend_name = "sentencepiece"
+    backend = "sentencepiece"
     vocab_files_names = VOCAB_FILES_NAMES
 
     def __init__(self, **kwargs):

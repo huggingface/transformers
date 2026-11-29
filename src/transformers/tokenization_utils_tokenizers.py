@@ -97,7 +97,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
     specific vocabulary augmentation methods of the various underlying dictionary structures (BPE, sentencepiece...).
     """
 
-    _backend_name = "tokenizers"
+    backend = "tokenizers"
     vocab_files_names = VOCAB_FILES_NAMES
     model = None
     _tokenizer = None

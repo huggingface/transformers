@@ -415,7 +415,7 @@ class PythonBackend(PreTrainedTokenizerBase):
     specific vocabulary augmentation methods of the various underlying dictionary structures (BPE, sentencepiece...).
     """
 
-    _backend_name = "custom"
+    backend = "python"
 
     def __init__(self, **kwargs):
         # 1. Init the parent class

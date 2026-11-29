@@ -187,7 +187,7 @@ def _maybe_remove_lang(text: str | list[str], skip_special_tokens: bool) -> str 
     return [re.sub(r"^lang:[a-z]{2}", "", string) for string in text]
 
 
-_VALID_INIT_KWARGS = {"_from_auto", "backend", "files_loaded"}
+_VALID_INIT_KWARGS = {"_from_auto", "backend"}
 
 
 @requires(backends=("mistral-common",))
@@ -217,7 +217,7 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
     If you have suggestions to improve this class, please open an issue on the [mistral-common GitHub repository](https://github.com/mistralai/mistral-common/issues) if it is related to the tokenizer or on the [Transformers GitHub repository](https://github.com/huggingface/transformers/issues) if it is related to the Hugging Face interface.
     """
 
-    _backend_name = "mistral_common"
+    backend = "mistral_common"
     model_input_names: list[str] = ["input_ids", "attention_mask"]
     padding_side: str = "left"
     truncation_side: str = "right"
@@ -312,6 +312,7 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
             **_MAP_SPECIAL_TOKENS,
             **kwargs,
         )
+        self.files_loaded = [self._tokenizer_path.name]
 
     @property
     def mode(self) -> "ValidationMode":

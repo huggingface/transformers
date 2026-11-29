@@ -1017,7 +1017,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         "mask_token",
     ]
 
-    _backend_name: str | None = None  # set by each backend class, reported by `tokenizer.backend`
+    backend: str | None = None  # set by each backend class, e.g. "tokenizers" or "sentencepiece"
 
     def __init__(self, **kwargs):
         self.init_inputs = ()
@@ -1126,11 +1126,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             self._set_model_specific_special_tokens(special_tokens=model_specific_tokens)
 
         self.deprecation_warnings = {}
-
-        # Backend information (V5: tracking which backend and files were used)
-        backend = kwargs.pop("backend", None)
-        self.backend = self._backend_name or backend
-        self.files_loaded = kwargs.pop("files_loaded", [])
+        self.files_loaded = []  # checkpoint files `from_pretrained` loaded the tokenizer from
 
     def _set_processor_class(self, processor_class: str):
         """Sets processor class so it can be serialized in `tokenizer_config.json`."""
@@ -1819,11 +1815,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                         f"containing all relevant files for a {cls.__name__} tokenizer."
                     )
 
-        for file_id, file_path in vocab_files.items():
-            if file_id not in resolved_vocab_files:
-                continue
-
-        return cls._from_pretrained(
+        files_loaded = [vocab_files[file_id] for file_id, file_path in resolved_vocab_files.items() if file_path]
+        tokenizer = cls._from_pretrained(
             resolved_vocab_files,
             pretrained_model_name_or_path,
             init_configuration,
@@ -1835,6 +1828,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             trust_remote_code=trust_remote_code,
             **kwargs,
         )
+        tokenizer.files_loaded = files_loaded
+        return tokenizer
 
     @classmethod
     def _from_pretrained(
@@ -2181,7 +2176,6 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             tokenizer_config["auto_map"] = self._auto_map
         if getattr(self, "_processor_class", None) is not None:
             tokenizer_config["processor_class"] = self._processor_class
-        tokenizer_config.pop("files_loaded", None)
         tokenizer_config.pop("backend", None)
         # If we have a custom model, we copy the file defining it in the folder and set the attributes so it can be
         # loaded from the Hub.
