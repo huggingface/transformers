@@ -1,7 +1,5 @@
-name: "[Temporary] chase: torch CPU cos/sin non-reproducibility across torch versions"
+name: "[Temporary] verify the minimal cos reproducer (for the PyTorch issue)"
 
-# Per pod (4 pods): for torch 2.14.0, then the latest 2.14.x, 2.15.x, 2.13.x, 2.12.x (latest patch of each, installed in turn on the SAME pod),
-# 200 fresh processes computing gemma3's global-RoPE cos and sin with 16 threads vs 1 thread.
 on:
   push:
     branches:
@@ -11,62 +9,23 @@ permissions:
   contents: read
 
 jobs:
-  chase:
-    name: "pod ${{ matrix.pod }}: cos/sin x200 per torch version"
-    strategy:
-      fail-fast: false
-      matrix:
-        pod: [1, 2, 3, 4]
+  repro:
+    name: "repro.py x200 fresh processes, torch 2.15.0+cpu"
     runs-on:
       group: aws-m8i-8xl-cache
-    timeout-minutes: 120
+    timeout-minutes: 30
     container:
       image: huggingface/transformers-torch-light
       options: "--shm-size=16gb"
-    env:
-      PYTHONUNBUFFERED: 1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
-
-      - name: Pod info
+      - name: Install torch 2.15.0+cpu
         run: |
-          mkdir -p /tmp/chase
-          { lscpu; echo; nproc; grep -m1 microcode /proc/cpuinfo; python --version; } > /tmp/chase/lscpu.txt 2>&1
+          uv pip install "torch==2.15.0" --index-url https://download.pytorch.org/whl/cpu
+          python -c "import torch; print(torch.__version__); print(torch.__config__.show())"
           echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores, $(grep -m1 microcode /proc/cpuinfo), $(python --version)"
-
-      - name: torch 2.14.0 (exact, as in the flaky runs)
-        continue-on-error: true
-        run: bash .github/g3chase/run_version.sh 2.14.0
-
-      - name: torch 2.14.x
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: bash .github/g3chase/run_version.sh 2.14
-
-      - name: torch 2.15.x
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: bash .github/g3chase/run_version.sh 2.15
-
-      - name: torch 2.13.x
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: bash .github/g3chase/run_version.sh 2.13
-
-      - name: torch 2.12.x
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: bash .github/g3chase/run_version.sh 2.12
-
-      - name: Summary
-        if: ${{ !cancelled() }}
-        run: cat /tmp/chase/*/analysis.txt 2>/dev/null || true
-
-      - name: Upload
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
-        with:
-          name: chase_pod_${{ matrix.pod }}
-          path: /tmp/chase
+          lscpu | grep -i -E "^Flags" | tr ' ' '\n' | grep -E "avx512|amx" | tr '\n' ' '; echo
+      - name: repro.py in 200 fresh processes
+        run: for i in $(seq 200); do python .github/g3chase/repro.py; done | sort | uniq -c
