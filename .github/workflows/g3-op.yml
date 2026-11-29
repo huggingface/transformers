@@ -1,7 +1,5 @@
-name: "[Temporary] gemma3 bf16 CPU non-determinism: full trace"
+name: "[Temporary] chase: torch CPU cos non-reproducibility (gemma3 global RoPE)"
 
-# transformers only (gemma-3-4b-it prefill, bf16, 16 threads), on the pod type where transformers' logits vary across
-# processes. PYTHONHASHSEED=0 so module call order is identical across processes.
 on:
   push:
     branches:
@@ -11,51 +9,40 @@ permissions:
   contents: read
 
 jobs:
-  trace:
-    name: "gemma3 trace: sdpa x6, eager x4, SDPA standalone reproducer"
+  chase:
+    name: "pod ${{ matrix.pod }}: cos x200 fresh processes"
+    strategy:
+      fail-fast: false
+      matrix:
+        pod: [1, 2, 3, 4]
     runs-on:
       group: aws-m8i-8xl-cache
-    timeout-minutes: 90
+    timeout-minutes: 40
     container:
       image: huggingface/transformers-torch-light
-      options: "--shm-size=16gb -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+      options: "--shm-size=16gb"
     env:
-      HF_HOME: /mnt/cache
-      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
-      HF_HUB_DISABLE_PROGRESS_BARS: 1
       PYTHONUNBUFFERED: 1
-      PYTHONHASHSEED: 0
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
 
-      - name: Install (torch 2.14.0+cpu as in the flaky runs, transformers from this checkout)
+      - name: Install torch 2.14.0+cpu
         run: |
-          uv pip install "torch==2.14.0" torchvision --index-url https://download.pytorch.org/whl/cpu
-          uv pip install -e ".[vision,sentencepiece]"
-          mkdir -p /tmp/trace
-          { lscpu; echo; nproc; } > /tmp/trace/lscpu.txt
-          echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores"
+          uv pip install "torch==2.14.0" --index-url https://download.pytorch.org/whl/cpu
+          mkdir -p /tmp/chase
+          { lscpu; echo; nproc; cat /proc/cpuinfo | grep -m1 microcode; } > /tmp/chase/lscpu.txt
+          echo "$(lscpu | sed -n 's/^Model name: *//p'), $(nproc) cores, $(grep -m1 microcode /proc/cpuinfo)"
 
-      - name: Trace, sdpa x6 and eager x4 (fresh processes)
+      - name: 200 fresh processes (16 threads)
         run: |
-          for i in 1 2 3 4 5 6; do python .github/g3trace/trace.py sdpa /tmp/trace/sdpa_run_$i; done
-          for i in 1 2 3 4; do python .github/g3trace/trace.py eager /tmp/trace/eager_run_$i; done
-
-      - name: Standalone SDPA reproducer on the saved layer-0 args (16 threads x6, 1 thread x6)
-        if: ${{ !cancelled() }}
-        run: |
-          for i in 1 2 3 4 5 6; do python .github/g3trace/sdpa_repro.py /tmp/trace/sdpa_run_1/full.pt 16; done > /tmp/trace/repro_t16.jsonl
-          for i in 1 2 3 4 5 6; do python .github/g3trace/sdpa_repro.py /tmp/trace/sdpa_run_1/full.pt 1; done > /tmp/trace/repro_t1.jsonl
-
-      - name: Analyze
-        if: ${{ !cancelled() }}
-        run: python .github/g3trace/analyze.py /tmp/trace | tee /tmp/trace/analysis.txt; du -sh /tmp/trace
+          for i in $(seq 200); do python .github/g3chase/chase.py 16 /tmp/chase; done
+          python .github/g3chase/chase_analyze.py /tmp/chase | tee /tmp/chase/analysis.txt
 
       - name: Upload
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: g3trace
-          path: /tmp/trace
+          name: chase_pod_${{ matrix.pod }}
+          path: /tmp/chase
