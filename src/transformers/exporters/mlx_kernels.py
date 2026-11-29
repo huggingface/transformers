@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MLX kernels for what models compute in Python loops. Each is an op of ours (`transformers_mlx::<name>`) that a patch
-of the model's function emits during an MLX export, and the MLX runtime runs as one kernel on its GPU (CUDA's or
-Metal's) or as MLX ops on its CPU: the torch op, its patch and its MLX version, together."""
+"""MLX versions of what models compute in Python loops or as many small ops. Each is an op of ours
+(`transformers_mlx::<name>`) that a patch of the model's function emits during an MLX export, and that the MLX runtime
+runs as one kernel of ours on its GPU (CUDA's or Metal's), or as the few MLX ops computing it: the torch op, its patch
+and its MLX version, together."""
 
 from __future__ import annotations
 
@@ -202,6 +203,84 @@ def gated_delta_rule(query, key, value, decay, beta, state):
         state = state + key_t[..., :, None] * delta[..., None, :]
         outputs.append((state * query[:, :, step][..., :, None]).sum(axis=-2))
     return mx.stack(outputs, axis=2), state
+
+
+# ── Mixture of experts (OLMoE, Mixtral, Qwen MoE, Granite MoE) ────────────────
+
+if is_torch_available():
+    torch.library.define(
+        "transformers_mlx::moe_experts",
+        "(Tensor hidden, Tensor top_k_index, Tensor top_k_weights, Tensor gate_up, Tensor down) -> Tensor",
+    )
+
+    @torch.library.impl("transformers_mlx::moe_experts", "CompositeExplicitAutograd")
+    def _moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
+        """Each token through its top-k experts, `down(silu(gate) * up)` with `gate|up = gate_up(token)`, summed by
+        its routing weights. `hidden` `[tokens, dim]`, `gate_up` `[experts, 2 * inner, dim]`, `down` `[experts, dim,
+        inner]`."""
+        out = torch.zeros(hidden.shape, dtype=torch.float32, device=hidden.device)
+        for expert in top_k_index.unique().tolist():
+            token, slot = (top_k_index == expert).nonzero(as_tuple=True)
+            gate, up = (hidden[token] @ gate_up[expert].T).chunk(2, dim=-1)
+            routed = (torch.nn.functional.silu(gate) * up) @ down[expert].T
+            out.index_add_(0, token, routed.float() * top_k_weights[token, slot, None].float())
+        return out.to(hidden.dtype)
+
+    @torch.library.register_fake("transformers_mlx::moe_experts")
+    def _(hidden, top_k_index, top_k_weights, gate_up, down):
+        return hidden.new_empty(hidden.shape)
+
+
+@register_patch("mlx", "transformers.integrations.moe.ExpertsInterface.get_interface")
+def _patch_experts_interface(original):
+    """The `grouped_mm` and `batched_mm` experts forwards as `transformers_mlx::moe_experts`, for the experts it
+    covers (gated SiLU, no bias, `[experts, out, in]` weights): their sort, histogram and scatter of the tokens by
+    expert become MLX's gathered matmuls. Other experts keep their forward."""
+    from ..activations import SiLUActivation
+    from ..integrations.moe import _default_apply_gate, batched_mm_experts_forward, grouped_mm_experts_forward
+
+    def get_interface(self, experts_implementation, default):
+        forward = original(self, experts_implementation, default)
+        if forward not in (grouped_mm_experts_forward, batched_mm_experts_forward):
+            return forward
+
+        def experts_forward(experts, hidden_states, top_k_index, top_k_weights):
+            covered = (
+                experts.has_gate
+                and not (experts.has_bias or experts.is_transposed or experts.has_post_expert_norm)
+                and type(experts)._apply_gate is _default_apply_gate
+                and isinstance(experts.act_fn, (SiLUActivation, torch.nn.SiLU))
+            )
+            if not covered:
+                return forward(experts, hidden_states, top_k_index, top_k_weights)
+            return torch.ops.transformers_mlx.moe_experts(
+                hidden_states, top_k_index, top_k_weights, experts.gate_up_proj, experts.down_proj
+            )
+
+        return experts_forward
+
+    return get_interface
+
+
+def moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
+    """`transformers_mlx::moe_experts` (`exporter_mlx`) as mlx-lm's `SwitchGLU` runs it: two `gather_mm`, each reading
+    only the routed experts' weights, with the pairs sorted by expert only when there are many (a prompt)."""
+    tokens, top_k = top_k_index.shape
+    x = hidden[:, None, None, :]
+    indices = top_k_index.astype(mx.uint32)
+    many = indices.size >= 64
+    if many:
+        flat = indices.flatten()
+        order = mx.argsort(flat)
+        x, indices = x.flatten(0, -3)[order // top_k], flat[order]
+    gate, up = mx.split(mx.gather_mm(x, gate_up.swapaxes(-1, -2), rhs_indices=indices, sorted_indices=many), 2, -1)
+    routed = mx.gather_mm(
+        gate * mx.sigmoid(gate) * up, down.swapaxes(-1, -2), rhs_indices=indices, sorted_indices=many
+    )
+    if many:
+        routed = routed[mx.argsort(order)].reshape(tokens, top_k, 1, -1)
+    weights = top_k_weights.astype(mx.float32)[..., None]
+    return (routed.squeeze(-2).astype(mx.float32) * weights).sum(axis=1).astype(hidden.dtype)
 
 
 # ── Decode attention (every model, one query token) ───────────────────────────

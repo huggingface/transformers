@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..utils.import_utils import is_mlx_available, is_torch_available
-from .mlx_kernels import decode_attention, gated_delta_rule, norm_rope
+from .mlx_kernels import decode_attention, gated_delta_rule, moe_experts, norm_rope
 
 
 if is_torch_available():
@@ -157,6 +157,16 @@ def _slice_scatter(x, src, dim=0, start=None, end=None, step=1):
     return mx.put_along_axis(x, mx.broadcast_to(positions, src.shape), src.astype(x.dtype), axis=dim)
 
 
+def _scatter_value(x, dim, index, value):
+    """`x` with `value` written at `index` along `dim`, over the block of `x` that `index` covers on the other axes."""
+    dim = dim % x.ndim
+    block = tuple(slice(None) if axis == dim else slice(0, size) for axis, size in enumerate(index.shape))
+    written = mx.put_along_axis(x[block], index, mx.full(index.shape, value, dtype=x.dtype), axis=dim)
+    out = mx.array(x)
+    out[block] = written
+    return out
+
+
 def _split(x, split_size, dim=0):
     return mx.split(x, list(range(split_size, x.shape[dim], split_size)), axis=dim)
 
@@ -200,8 +210,19 @@ def _index_put(x, indices, values, accumulate=False):
                 mask.reshape(mask.shape + (1,) * rest), values.reshape(values.shape[-rest:] if rest else ()), x
             )
     index = _positions(indices)
-    # MLX's GPU scatter takes no 64-bit integers (positions, ids): those scatter on the CPU, which shares the memory
-    with mx.stream(mx.cpu) if x.dtype in (mx.int64, mx.uint64) else contextlib.nullcontext():
+    wide = x.dtype in (mx.int64, mx.uint64)
+    if wide and not accumulate:
+        # MLX's GPU scatter takes no 64-bit integers (positions, ids, a sort's inverse permutation): written as their
+        # two 32-bit halves, the same bits
+        halves = x.view(mx.int32).reshape(*x.shape, 2)
+        values = mx.array(values, dtype=x.dtype) if not isinstance(values, mx.array) else values.astype(x.dtype)
+        # A scalar as one element, which broadcasts as it does: `view` can't change a scalar's width
+        values = values.reshape(values.shape or (1,))
+        out = mx.array(halves)
+        out[index] = values.view(mx.int32).reshape(*values.shape, 2)
+        return out.reshape(-1).view(x.dtype).reshape(x.shape)
+    # A 64-bit sum, whose carry crosses the halves, on the CPU, which shares the memory
+    with mx.stream(mx.cpu) if wide else contextlib.nullcontext():
         if accumulate:
             return x.at[index].add(values)
         # A copy: other nodes may still read `x`, which `__setitem__` would rewrite under them
@@ -630,6 +651,7 @@ if is_mlx_available():
         "aten.expand.default": _expand,
         "aten.slice.Tensor": _slice,
         "aten.slice_scatter.default": _slice_scatter,
+        "aten.scatter.value": _scatter_value,
         "aten.select.int": lambda x, dim, index: mx.take(x, index, axis=dim),
         "aten.cat.default": _cat,
         "aten.split.Tensor": _split,
@@ -683,6 +705,7 @@ if is_mlx_available():
         "aten.maximum.default": mx.maximum,
         "aten.minimum.default": mx.minimum,
         "aten.clamp.default": lambda x, min=None, max=None: mx.clip(x, min, max),
+        "aten.clamp.Tensor": lambda x, min=None, max=None: mx.clip(x, min, max),
         "aten.eq.Tensor": mx.equal,
         "aten.eq.Scalar": mx.equal,
         "aten.ne.Tensor": mx.not_equal,
@@ -761,6 +784,7 @@ if is_mlx_available():
         "transformers.exporters.mlx_ops.slice_write": slice_write,
         # Kernels (`mlx_kernels`)
         "transformers_mlx.gated_delta_rule.default": gated_delta_rule,
+        "transformers_mlx.moe_experts.default": moe_experts,
         "transformers.exporters.mlx_kernels.norm_rope": norm_rope,
     }
 
