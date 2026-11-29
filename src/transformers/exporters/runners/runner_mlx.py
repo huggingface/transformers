@@ -50,6 +50,11 @@ class MLXModelRunner(ModelRunner):
         # As mlx-lm generates: on a stream of its own, which other MLX work never queues behind, and on a Mac with the
         # weights wired, so they stay in GPU memory between steps
         self.stream = mx.new_stream(device or mx.default_device())
+        # Switched on by `sample` for its loop: a call then queues the graph instead of waiting for it, and returns
+        # placeholders of its outputs, which the next call takes back as they are. Its outputs wait in `queued` for
+        # `sample` to evaluate them with the token it picks, all at once.
+        self.lazy = False
+        self.queued: list = []
         self.output_device = self.device
         if mx.metal.is_available():
             mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
@@ -89,11 +94,6 @@ class MLXModelRunner(ModelRunner):
             start = sum(child.num_leaves for child in kwargs_spec.children_specs[:field]) - constants
             cache_inputs = range(start, start + kwargs_spec.children_specs[field].num_leaves)
             self.cache_held = set(cache_inputs) <= self.state_positions.keys()
-        # Switched on by `sample` for its loop: a call then queues the graph instead of waiting for it, and returns
-        # placeholders of its outputs, which the next call takes back as they are. Its outputs wait in `queued` for
-        # `sample` to evaluate them with the token it picks, all at once.
-        self.lazy = False
-        self.queued: list = []
         if mlxfn:
             self.function = self._mlxfn_function(program, [names.index(name) for name in outputs])
             return
@@ -118,7 +118,10 @@ class MLXModelRunner(ModelRunner):
     def device(self) -> torch.device:
         """Where the outputs come back, as views of MLX's memory: the device the model was exported from, so that
         `generate` runs as it would on the model (its tensors, its cache). MPS, which can't view MLX's memory, and a
-        device this machine lacks give the CPU, which Apple Silicon's GPU shares."""
+        device this machine lacks give the CPU, which Apple Silicon's GPU shares. While `sample` runs its loop, the
+        host: the loop keeps its inputs there, which MLX reads, and its calls return placeholders."""
+        if self.lazy:
+            return torch.device("cpu")
         device = torch.device(self.metadata.export_device or "cpu")
         return device if device.type == "cuda" and torch.cuda.is_available() else torch.device("cpu")
 
@@ -157,9 +160,17 @@ class MLXModelRunner(ModelRunner):
         leaves = self._flatten(kwargs, held=share_outputs and self.cache_held and bool(self.state))
         tensors = [leaf for leaf in leaves if isinstance(leaf, torch.Tensor) or leaf is _HELD]
         state, self.state = self.state if share_outputs else {}, {}
-        if self.output_device.type == "cuda":
-            # The views of MLX's arrays it reads back, which torch may still be writing
-            torch.cuda.current_stream(self.output_device).synchronize()
+        # A CUDA tensor it copies in, which torch may still be writing (not a view of MLX's own arrays)
+        copied = next(
+            (
+                t
+                for t in tensors
+                if isinstance(t, torch.Tensor) and t.is_cuda and getattr(t, "_mlx_array", None) is None
+            ),
+            None,
+        )
+        if copied is not None:
+            torch.cuda.current_stream(copied.device).synchronize()
         arrays = [state.pop(index) if index in state else to_mlx(tensor) for index, tensor in enumerate(tensors)]
         with mx.stream(self.stream):
             outputs = self.function(*arrays)
@@ -208,6 +219,13 @@ class MLXModelRunner(ModelRunner):
         it, the stopping criteria, the next step's inputs) runs while MLX computes the next one."""
         import numpy as np
 
+        # The loop's bookkeeping (ids, mask, positions) on the host: on a GPU, each of `generate`'s small ops on them
+        # would be a kernel launch, and the graph's inputs cross to MLX through host memory either way
+        device = input_ids.device
+        input_ids = input_ids.cpu()
+        kwargs = {key: value.cpu() if isinstance(value, torch.Tensor) else value for key, value in kwargs.items()}
+        pad = generation_config._pad_token_tensor
+        pad = pad.cpu() if pad is not None else None
         do_sample = generation_config.do_sample
         if do_sample:
             mx.random.seed(int(torch.randint(2**31 - 1, ())))
@@ -240,9 +258,9 @@ class MLXModelRunner(ModelRunner):
                     outputs = self._queue_step(model, input_ids, token, kwargs)
                     kwargs = advance(outputs, kwargs)
                     following = pick(outputs)
-                tokens = torch.from_numpy(np.array(token)).to(input_ids.device)
+                tokens = torch.from_numpy(np.array(token))
                 if has_eos:
-                    tokens = torch.where(unfinished, tokens, generation_config._pad_token_tensor)
+                    tokens = torch.where(unfinished, tokens, pad)
                 input_ids = torch.cat([input_ids, tokens[:, None]], dim=-1)
                 if streamer is not None:
                     streamer.put(tokens.cpu())
@@ -253,7 +271,7 @@ class MLXModelRunner(ModelRunner):
                 runner.lazy = False
         if streamer is not None:
             streamer.end()
-        return input_ids
+        return input_ids.to(device)
 
     @staticmethod
     def _queue_step(model, input_ids, token: mx.array, kwargs: dict) -> Any:
