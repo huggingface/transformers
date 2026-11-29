@@ -77,15 +77,22 @@ class TatoebaConverter:
         dest_dir = Path(self.model_card_dir)
         dest_dir.mkdir(exist_ok=True)
         for model in tqdm(models_to_convert):  # k, prepro, download, test_set_url in tqdm(model_list):
-            if "SentencePiece" not in model["pre-processing"]:
+            pre_processing = model.get("pre-processing") or ""
+            if pre_processing and "SentencePiece" not in pre_processing:
                 print(f"Skipping {model['release']} because it doesn't appear to use SentencePiece")
                 continue
-            if not os.path.exists(save_dir / model["_name"]):
-                download_and_unzip(f"{TATOEBA_MODELS_URL}/{model['release']}", save_dir / model["_name"])
+            model_dir = save_dir / model["_name"]
+            if not os.path.exists(model_dir):
+                download_and_unzip(f"{TATOEBA_MODELS_URL}/{model['release']}", model_dir)
+            if not pre_processing and not (
+                (model_dir / "source.spm").exists() and (model_dir / "target.spm").exists()
+            ):
+                print(f"Skipping {model['release']} because it doesn't appear to use SentencePiece")
+                continue
             # from convert_marian_to_pytorch
             opus_language_groups_to_hf = convert_opus_name_to_hf_name
             pair_name = opus_language_groups_to_hf(model["_name"])
-            convert(save_dir / model["_name"], dest_dir / f"opus-mt-{pair_name}")
+            convert(model_dir, dest_dir / f"opus-mt-{pair_name}")
             self.write_model_card(model, dry_run=dry_run)
 
     def expand_group_to_two_letter_codes(self, grp_name):
@@ -234,6 +241,8 @@ class TatoebaConverter:
 * OPUS readme: [README.md]({readme_url})
 """
 
+        pre_processing = model_dict.get("pre-processing") or ""
+        pre_processing_line = f"* pre-processing: {pre_processing}\n" if pre_processing else ""
         content = (
             f"""
 * model: {model_dict["modeltype"]}
@@ -241,8 +250,8 @@ class TatoebaConverter:
 * target language code{tgt_multilingual * "s"}: {", ".join(a2_tgt_tags)}
 * dataset: opus {backtranslated_data}
 * release date: {model_dict["release-date"]}
-* pre-processing: {model_dict["pre-processing"]}
 """
+            + pre_processing_line
             + multilingual_data
             + tuned
             + download

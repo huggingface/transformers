@@ -13,9 +13,12 @@
 # limitations under the License.
 """Testing suite for the PyTorch Marian model."""
 
+import os
 import tempfile
 import unittest
 from functools import cached_property
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -802,3 +805,138 @@ class MarianStandaloneDecoderModelTest(ModelTesterMixin, GenerationTesterMixin, 
     @unittest.skip(reason="Decoder cannot keep gradients")
     def test_flex_attention_with_grads():
         return
+
+
+@require_torch
+class MarianTatoebaConverterTest(unittest.TestCase):
+    def _make_converter(self, save_dir: Path):
+        from transformers.models.marian.convert_marian_tatoeba_to_pytorch import TatoebaConverter
+
+        converter = TatoebaConverter.__new__(TatoebaConverter)
+        converter.model_card_dir = save_dir
+        converter.alpha3_to_alpha2 = {"kor": "ko", "eng": "en"}
+        converter.tag2name = {"kor": "Korean", "eng": "English"}
+        return converter
+
+    def _sample_metadata(self, **overrides):
+        metadata = {
+            "_name": "kor-eng",
+            "release": "kor-eng/opus-2022-07-28.zip",
+            "release-date": "2022-07-28",
+            "modeltype": "transformer-big",
+            "_has_backtranslated_data": False,
+        }
+        metadata.update(overrides)
+        return metadata
+
+    def test_convert_models_missing_preprocessing_converts_when_spm_present(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_cwd = os.getcwd()
+            os.chdir(tmp_path)
+            self.addCleanup(os.chdir, orig_cwd)
+
+            ckpt_dir = tmp_path / "marian_ckpt" / "kor-eng"
+            ckpt_dir.mkdir(parents=True)
+            (ckpt_dir / "source.spm").write_bytes(b"")
+            (ckpt_dir / "target.spm").write_bytes(b"")
+
+            converter = self._make_converter(tmp_path / "converted")
+            metadata = self._sample_metadata()
+            module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
+            with (
+                patch.object(converter, "parse_metadata", return_value=metadata),
+                patch(f"{module}.convert") as mock_convert,
+                patch(f"{module}.get_system_metadata", return_value={}),
+            ):
+                converter.convert_models(["kor-eng"], dry_run=False)
+
+            mock_convert.assert_called_once_with(
+                Path("marian_ckpt") / "kor-eng", tmp_path / "converted" / "opus-mt-kor-eng"
+            )
+            readme = (tmp_path / "converted" / "opus-mt-ko-en" / "README.md").read_text(encoding="utf-8")
+            self.assertNotIn("* pre-processing:", readme)
+
+    def test_convert_models_none_preprocessing_converts_when_spm_present(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_cwd = os.getcwd()
+            os.chdir(tmp_path)
+            self.addCleanup(os.chdir, orig_cwd)
+
+            ckpt_dir = tmp_path / "marian_ckpt" / "kor-eng"
+            ckpt_dir.mkdir(parents=True)
+            (ckpt_dir / "source.spm").write_bytes(b"")
+            (ckpt_dir / "target.spm").write_bytes(b"")
+
+            converter = self._make_converter(tmp_path / "converted")
+            metadata = self._sample_metadata(**{"pre-processing": None})
+            module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
+            with (
+                patch.object(converter, "parse_metadata", return_value=metadata),
+                patch(f"{module}.convert") as mock_convert,
+                patch(f"{module}.get_system_metadata", return_value={}),
+            ):
+                converter.convert_models(["kor-eng"], dry_run=False)
+
+            mock_convert.assert_called_once_with(
+                Path("marian_ckpt") / "kor-eng", tmp_path / "converted" / "opus-mt-kor-eng"
+            )
+            readme = (tmp_path / "converted" / "opus-mt-ko-en" / "README.md").read_text(encoding="utf-8")
+            self.assertNotIn("* pre-processing:", readme)
+
+    def test_convert_models_missing_preprocessing_skips_without_spm_files(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_cwd = os.getcwd()
+            os.chdir(tmp_path)
+            self.addCleanup(os.chdir, orig_cwd)
+
+            ckpt_dir = tmp_path / "marian_ckpt" / "kor-eng"
+            ckpt_dir.mkdir(parents=True)
+
+            converter = self._make_converter(tmp_path / "converted")
+            metadata = self._sample_metadata()
+            module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
+            with (
+                patch.object(converter, "parse_metadata", return_value=metadata),
+                patch(f"{module}.convert") as mock_convert,
+                patch.object(converter, "write_model_card") as mock_write_card,
+            ):
+                converter.convert_models(["kor-eng"], dry_run=True)
+
+            mock_convert.assert_not_called()
+            mock_write_card.assert_not_called()
+
+    def test_convert_models_skips_explicit_non_sentencepiece_before_download(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            orig_cwd = os.getcwd()
+            os.chdir(tmp_path)
+            self.addCleanup(os.chdir, orig_cwd)
+
+            converter = self._make_converter(tmp_path / "converted")
+            metadata = self._sample_metadata(**{"pre-processing": "normalization + BPE"})
+            module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
+            with (
+                patch.object(converter, "parse_metadata", return_value=metadata),
+                patch(f"{module}.download_and_unzip") as mock_download,
+                patch(f"{module}.convert") as mock_convert,
+            ):
+                converter.convert_models(["kor-eng"], dry_run=True)
+
+            mock_download.assert_not_called()
+            mock_convert.assert_not_called()
+
+    def test_write_model_card_preserves_preprocessing_when_present(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            converter = self._make_converter(tmp_path / "converted")
+            (tmp_path / "converted").mkdir()
+            metadata = self._sample_metadata(**{"pre-processing": "normalization + SentencePiece (spm32k,spm32k)"})
+            module = "transformers.models.marian.convert_marian_tatoeba_to_pytorch"
+            with patch(f"{module}.get_system_metadata", return_value={}):
+                converter.write_model_card(metadata, dry_run=False)
+
+            readme = (tmp_path / "converted" / "opus-mt-ko-en" / "README.md").read_text(encoding="utf-8")
+            self.assertIn("* pre-processing: normalization + SentencePiece (spm32k,spm32k)", readme)
