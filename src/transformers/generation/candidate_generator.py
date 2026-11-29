@@ -1053,6 +1053,8 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
             forbidden tokens (p = -inf) and block them from being valid candidates.
         vocab_size (`int`, *optional*):
             The size of the vocabulary. Required if `logits_processor` is provided.
+        input_only_token_ids (`torch.Tensor`, *optional*):
+            Tokens that represent input-only multimodal features. A candidate must end before any of these tokens.
     """
 
     def __init__(
@@ -1063,11 +1065,17 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
         max_length: int = 20,
         logits_processor: Optional["LogitsProcessorList"] = None,
         vocab_size: int | None = None,
+        input_only_token_ids: torch.Tensor | None = None,
     ):
         self.num_output_tokens = num_output_tokens
         self.max_matching_ngram_size = max_matching_ngram_size
         self.max_length = max_length
         self.eos_token_id = eos_token_id
+        self.stop_token_ids = eos_token_id
+        if input_only_token_ids is not None:
+            self.stop_token_ids = input_only_token_ids
+            if eos_token_id is not None:
+                self.stop_token_ids = torch.cat((eos_token_id.reshape(-1), input_only_token_ids))
         self.logits_processor = logits_processor
         self.vocab_size = vocab_size
 
@@ -1146,15 +1154,12 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
 
                     match_found = True
 
-                    # remove remaining candidate ids if an "eos" token is found, otherwise the target model may
-                    # accept eos and the rest as valid, thus not stopping generation after "eos"
-                    # NOTE: below code is written based on the fact that assisted decoding supports only bs=1
-                    if self.eos_token_id is not None:
-                        mask = torch.isin(chosen_ids, self.eos_token_id)
-                        match_indices_eos = torch.nonzero(mask)
-                        if match_indices_eos.numel() > 0:
-                            first_eos_index = match_indices_eos[0].item()
-                            chosen_ids = chosen_ids[:first_eos_index]
+                    # Let the target handle EOS normally. Input-only placeholders also cannot be copied because
+                    # they would have no corresponding multimodal features.
+                    if self.stop_token_ids is not None:
+                        stop_indices = torch.isin(chosen_ids, self.stop_token_ids).nonzero()
+                        if stop_indices.numel() > 0:
+                            chosen_ids = chosen_ids[: stop_indices[0].item()]
                     break
             if match_found:
                 break
