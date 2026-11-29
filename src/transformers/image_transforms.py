@@ -439,7 +439,11 @@ def normalize(
     if input_data_format == ChannelDimension.LAST:
         image = (image - mean) / std
     else:
-        image = ((image.T - mean) / std).T
+        # Use np.moveaxis instead of .T to handle any number of leading dims (including batched inputs)
+        # .T reverses ALL axes, so for batched (N,C,H,W) becomes (W,H,C,N) and mean broadcasts wrong
+        image = np.moveaxis(image, channel_axis, -1)
+        image = (image - mean) / std
+        image = np.moveaxis(image, -1, channel_axis)
 
     image = to_channel_dimension_format(image, data_format, input_data_format) if data_format is not None else image
     return image
