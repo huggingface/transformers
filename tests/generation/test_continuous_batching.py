@@ -86,6 +86,7 @@ from transformers.testing_utils import (
     require_flash_linear_attention,
     require_torch_accelerator,
     require_torch_multi_accelerator,
+    scoped_non_kernels,
     slow,
     torch_device,
 )
@@ -142,6 +143,7 @@ def flush_memory(flush_compile: bool = True) -> None:
     gc.collect()
 
 
+@scoped_non_kernels
 def get_tokenizer_and_model(
     model_id: str,
     attn_implementation: str,
@@ -1773,8 +1775,10 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     )
     @slow
     def test_continuous_batching_diverse_models(self, model_id: str, use_cuda_graph: bool, use_compile: bool) -> None:
+        # With the default `max_memory_percent` (0.9), the paged cache leaves too little memory for the warmup and the
+        # CUDA graph capture of gemma-2 on a 24GB GPU (A10)
         continuous_batching_config = ContinuousBatchingConfig(
-            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0
+            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0, max_memory_percent=0.7
         )
         self._test_continuous_batching_parity(
             model_id=model_id,
@@ -1963,6 +1967,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
+    @require_deterministic_for_xpu
     def test_continuous_batching_log_probs(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
         """Test that log probabilities match between continuous batching and regular generate."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
@@ -2648,6 +2653,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
+    @require_deterministic_for_xpu
     def test_per_request_logits_processors(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
         """Tests that per-request logits processor kwargs (temperature, top_k, top_p) work correctly in generation."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
@@ -2722,6 +2728,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         # Build logits processor with do_sample=True (so temperature is included), then set do_sample=False for
         # deterministic generation, which is the same trick that CB uses
         delta = 2e-5 if use_cuda_graph else 1e-5
+        # XPU deterministic kernels leave a fixed ~2e-5 gap between CB and generate
+        if torch_device == "xpu":
+            delta = 3e-5
         for i, req_id in enumerate([req0_id, req1_id]):
             tokenizer, model = get_tokenizer_and_model(model_id, "sdpa", torch_device, torch.float32)
             gen_config = GenerationConfig(
