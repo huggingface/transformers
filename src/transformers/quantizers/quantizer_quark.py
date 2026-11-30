@@ -44,6 +44,7 @@ class QuarkHfQuantizer(HfQuantizer):
     Quark quantizer (https://quark.docs.amd.com/latest/).
     """
 
+    skip_cache_allocator = True
     requires_calibration = True  # On-the-fly quantization with quark is not supported for now.
     quantization_config: "QuarkConfig"
 

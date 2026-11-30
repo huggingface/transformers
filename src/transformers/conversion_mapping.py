@@ -2809,6 +2809,7 @@ def get_model_conversion_mapping(
     # other, so two sibling sub-models with the same model_type both get their own
     # scoped transforms.  A child is an ancestor of everything nested under it, which
     # prevents a parent's transforms from being duplicated with a scoped copy for the child.
+    # TODO: the above comment is full of shit.
     seen_identifiers: defaultdict[str, list[str]] = defaultdict(list)
 
     for module_name, submodule in model.named_modules():
@@ -2872,8 +2873,5 @@ def get_model_conversion_mapping(
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))
-
-    if hf_quantizer is not None:
-        weight_conversions = hf_quantizer.update_weight_conversions(weight_conversions, model)
 
     return weight_conversions

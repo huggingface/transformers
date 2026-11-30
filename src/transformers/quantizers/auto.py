@@ -372,7 +372,7 @@ class QuantizationPlanHfQuantizer(HfQuantizer):
     """
 
     def __init__(self, quantizers: dict[str, HfQuantizer | None], checkpoint_names: bool = False):
-        # The pattern matching (glob) that defines the plan is based on 
+        # The pattern matching (glob) that defines the plan is based on
         # checkpoint module names (the ones that are serialized) and are renamed in `map_module_to_quantizer`
         self.checkpoint_names = checkpoint_names
         self.patterns = None
@@ -403,7 +403,7 @@ class QuantizationPlanHfQuantizer(HfQuantizer):
         """The quantizer of the whole model, if a single one"""
         return self.quantizers["*"] if list(self.quantizers) == ["*"] else None
 
-    def map_module_to_quantizer(self, model):
+    def map_module_to_quantizer(self, model, transforms=None):
         r"""
         E.g. for a plan `{"layers.0.mlp.experts": nvfp4, "*": fp8}` we create the following:
 
@@ -420,14 +420,13 @@ class QuantizationPlanHfQuantizer(HfQuantizer):
             self.renamers[fp8] = ((?P<p0>.*\.scale)|(?P<p1>.*\.input_scale), ["weight_scale_inv", "activation_scale"])
             rename_layer("layers.0.self_attn.q_proj.scale")  # `p0` -> "layers.0.self_attn.q_proj.weight_scale_inv"
 
-        We need them to scope to the layer's quantizer renaming! 
+        We need them to scope to the layer's quantizer renaming!
         """
         from ..conversion_mapping import get_model_conversion_mapping
         from ..core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
         checkpoint = {}
         if self.checkpoint_names:
-            transforms = get_model_conversion_mapping(model)
             converters = [t for t in transforms if isinstance(t, WeightConverter)]
             renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
             checkpoint = {pattern: quantizer for pattern, quantizer in self.quantizers.items() if "*" not in pattern}
@@ -474,7 +473,7 @@ class QuantizationPlanHfQuantizer(HfQuantizer):
     def update_weight_conversions(self, weight_conversions, model):
         """
         We need to add conversion operations like MergeModulelist, etc for scales. We do this by creating a copy of the operation.
-        This is required because of the way the weight converter groups together checkpoint weights. Scales must be separated 
+        This is required because of the way the weight converter groups together checkpoint weights. Scales must be separated
         from the weights.
 
         E.g. the experts' converter merging `gate_proj` and `up_proj` into `gate_up_proj` (FP8):
@@ -490,14 +489,10 @@ class QuantizationPlanHfQuantizer(HfQuantizer):
         """
         from ..core_model_loading import WeightConverter
 
-        if self.patterns is None:
-            self.map_module_to_quantizer(model)
-
+        self.map_module_to_quantizer(model, weight_conversions)
         names = []
         for quantizer in self.all_quantizers:
-            # 1. we update the converter to map scales
-            weight_conversions = quantizer.update_weight_conversions(weight_conversions, model)
-            # 2. OR, If we are not dequantizing, we need to create COPY converters that apply on the scales
+            # If we are not dequantizing, we need to create COPY converters that apply on the scales
             if getattr(quantizer.quantization_config, "dequantize", False):
                 names += [*quantizer.serialized_names["weight"], *quantizer.checkpoint_renames.values()]
 
@@ -552,14 +547,10 @@ class QuantizationPlanHfQuantizer(HfQuantizer):
         return transform
 
     def param_needs_quantization(self, model, param_name, **kwargs):
-        if self.patterns is None:
-            self.map_module_to_quantizer(model)
         quantizer = self.get_quantizer(param_name)
         return quantizer is not None and quantizer.param_needs_quantization(model, param_name, **kwargs)
 
     def param_element_size(self, model, param_name, param):
-        if self.patterns is None:
-            self.map_module_to_quantizer(model)
         quantizer = self.get_quantizer(param_name)
         return param.element_size() if quantizer is None else quantizer.param_element_size(model, param_name, param)
 
@@ -605,9 +596,9 @@ class QuantizationPlanHfQuantizer(HfQuantizer):
         return max_memory
 
     def preprocess_model(self, model, **kwargs):
-        self.map_module_to_quantizer(model)
         for quantizer in self.all_quantizers:
             quantizer.plan_module_names = [pattern for pattern in self.quantizers if "*" not in pattern]
+        self.map_module_to_quantizer(model)
         super().preprocess_model(model, **kwargs)
 
     def replace_modules(self, model):

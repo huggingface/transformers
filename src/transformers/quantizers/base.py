@@ -83,6 +83,7 @@ class HfQuantizer(ABC):
             Whether the quantization method requires to calibrate the model before using it.
     """
 
+    skip_cache_allocator = False
     requires_calibration = False
     # The exact module names of the quantization plan (e.g. `lm_head` in `{"lm_head": fp8, "*": fp8}`), set by the
     # plan: they override a format's default skips, `get_modules_to_not_convert` leaves them out
