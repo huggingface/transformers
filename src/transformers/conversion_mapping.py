@@ -2793,6 +2793,8 @@ def get_model_conversion_mapping(
 
     # note: this function is used in PEFT, so changing the API requires coordination
     weight_conversions = []
+    # Identifiers (class name / model_type) whose transforms were emitted unscoped, i.e. for the whole model
+    unscoped_identifiers: set[str] = set()
 
     # Load models with explicit, user-provided key mapping
     if key_mapping is not None:
@@ -2817,28 +2819,31 @@ def get_model_conversion_mapping(
 
         # Class name takes priority — a class-specific mapping replaces the model_type one, e.g. `LlavaModel`
         # nested under `LlavaForConditionalGeneration` gets only its own, not "llava"'s as well.
-        conversions = get_checkpoint_conversion_mapping(class_name)
+        conversions, identifier = get_checkpoint_conversion_mapping(class_name), class_name
         if conversions is None and model_type is not None:
-            conversions = get_checkpoint_conversion_mapping(model_type)
+            conversions, identifier = get_checkpoint_conversion_mapping(model_type), model_type
 
         if conversions is None:
             continue
 
-        is_root_model = module_name == ""
-        if not is_root_model:
+        scope_prefix = None
+        if module_name != "":
             # Scope each transform so it only matches keys under this sub-module's prefix - but we still allow to
             # arbitrary add/remove base_model_prefix to load ForXXX model from BaseModel and the opposite
             # Note that we need 2 removeprefix calls here, as only one level of nesting would not have the ending dot to module_name
             scope_prefix = module_name.removeprefix(model.base_model_prefix)
             scope_prefix = scope_prefix.removeprefix(".")
-            # `BaseModel` under `ForXXX`: an empty scope is the root's unscoped transforms again, `None` and `""`
-            # being equivalent, so only the root emits them.
-            if scope_prefix == "":
+            # An empty scope is the same as `scope_prefix=None`: it applies to the whole model, so only the module
+            # that first emitted that mapping may do it (`XModel` under its own `XForY` would repeat it).
+            if scope_prefix == "" and identifier in unscoped_identifiers:
                 continue
             for transform in conversions:
                 transform.scope_prefix = scope_prefix
                 transform.base_model_prefix = model.base_model_prefix
         weight_conversions.extend(conversions)
+
+        if scope_prefix in (None, ""):
+            unscoped_identifiers.add(identifier)
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))
