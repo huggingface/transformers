@@ -982,6 +982,31 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
             torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
 
+    @parameterized.expand(
+        [(torch.float32, None), (torch.float16, "flash_attention_2"), (torch.bfloat16, "flash_attention_2")]
+    )
+    def test_switch_to_cb_friendly_attn_needs_half_precision(self, dtype: torch.dtype, expected_switch: str | None):
+        """Flash attention only runs in float16 and bfloat16, so a float32 model keeps its attention implementation
+        even when flash attention is available (mocked here, so no kernel is loaded)."""
+        model = DeepseekV3ForCausalLM(DeepseekV3ModelTester(self).get_config()).to(dtype)
+        model.set_attn_implementation("sdpa")
+        manager = ContinuousBatchingManager.__new__(ContinuousBatchingManager)
+        manager._original_attn_impl = None
+        continuous_api = "transformers.generation.continuous_batching.continuous_api"
+        with (
+            patch(f"{continuous_api}.is_flash_attn_3_available", return_value=False),
+            patch(f"{continuous_api}.is_flash_attn_2_available", return_value=True),
+            patch.object(model, "set_attn_implementation") as set_attn_implementation,
+        ):
+            manager.switch_to_cb_friendly_attn(model, auto_switch_to_flash=True)
+
+        if expected_switch is None:
+            set_attn_implementation.assert_not_called()
+            self.assertIsNone(manager._original_attn_impl)
+        else:
+            set_attn_implementation.assert_called_once_with(expected_switch)
+            self.assertEqual(manager._original_attn_impl, "sdpa")
+
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""
         router = OutputRouter()
