@@ -13,8 +13,6 @@
 # limitations under the License.
 """PyTorch Cosmos3 Edge reasoner model."""
 
-import re
-
 import numpy as np
 import torch
 import torch.nn as nn
@@ -41,6 +39,7 @@ from ...utils import (
     logging,
     torch_compilable_check,
 )
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import (
     get_max_seqlen,
     is_flash_attention_requested,
@@ -180,7 +179,6 @@ class Cosmos3EdgeConfig(PreTrainedConfig):
         "vision_config": Cosmos3EdgeVisionConfig,
         "text_config": Cosmos3EdgeTextConfig,
     }
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     text_config: Cosmos3EdgeTextConfig | dict | None = None
     vision_config: Cosmos3EdgeVisionConfig | dict | None = None
@@ -459,12 +457,13 @@ class Cosmos3EdgeTextModel(LlamaModel, Cosmos3EdgePreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         **kwargs,
@@ -473,14 +472,14 @@ class Cosmos3EdgeTextModel(LlamaModel, Cosmos3EdgePreTrainedModel):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
         # torch.jit.trace() doesn't support cache objects in the output.
-        if use_cache and past_key_values is None and not torch.jit.is_tracing():
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None and not torch.jit.is_tracing():
+            cache = DynamicCache(config=self.config)
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
         if position_ids is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.view(1, 1, -1).expand(3, inputs_embeds.shape[0], -1)
         elif position_ids.ndim == 2:
@@ -497,7 +496,7 @@ class Cosmos3EdgeTextModel(LlamaModel, Cosmos3EdgePreTrainedModel):
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-            past_key_values=past_key_values,
+            cache=cache,
             position_ids=text_position_ids,
         )
 
@@ -509,13 +508,13 @@ class Cosmos3EdgeTextModel(LlamaModel, Cosmos3EdgePreTrainedModel):
                 attention_mask=causal_mask,
                 position_embeddings=position_embeddings,
                 position_ids=text_position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 use_cache=use_cache,
                 **kwargs,
             )
         hidden_states = self.norm(hidden_states)
 
-        return BaseModelOutputWithPast(last_hidden_state=hidden_states, past_key_values=past_key_values)
+        return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
 
 @auto_docstring(custom_intro="Packed variable-resolution SigLIP2 vision tower used by Cosmos3 Edge.")
@@ -633,7 +632,7 @@ class Cosmos3EdgeForConditionalGeneration(Qwen2VLForConditionalGeneration, Cosmo
 
         # Early exit in case we are continuing generation from past kv.
         past_length = 0
-        if (cache := model_kwargs.get("past_key_values")) is not None:
+        if (cache := model_kwargs.get("cache")) is not None:
             past_length = cache.get_seq_length()
         if past_length != 0 and self.model.rope_deltas is not None:
             position_ids = text_positions[None, ...] + self.model.rope_deltas
@@ -969,75 +968,13 @@ class Cosmos3EdgeProcessor(Qwen3VLProcessor):
         timestamps = [idx / video_fps for idx in indices]
         return [(timestamps[i] + timestamps[i + merge_size - 1]) / 2 for i in range(0, len(timestamps), merge_size)]
 
-    def get_text_with_replacements(
-        self,
-        text: list[str],
-        images_replacements: list[str] = [],
-        videos_replacements: list[str] = [],
-        audio_replacements: list[str] = [],
-    ) -> tuple[list[str], list[dict]]:
-        """Replace placeholders while treating the template's full video wrapper as one unit.
-
-        The Edge chat template emits ``<|vision_start|><|video_pad|><|vision_end|>``. Each video must become a
-        separate timestamped vision segment for every frame, so replacing only ``<|video_pad|>`` would leave an
-        invalid outer vision wrapper around all frames.
-        """
-        token_groups = []
-        if images_replacements:
-            token_groups.append(f"(?P<image>{re.escape(self.image_token)})")
-        if videos_replacements:
-            video_wrapper = re.escape(self.vision_start_token + self.video_token + self.vision_end_token)
-            token_groups.append(f"(?P<video>{video_wrapper}|{re.escape(self.video_token)})")
-        if audio_replacements and getattr(self, "audio_token", None) is not None:
-            token_groups.append(f"(?P<audio>{re.escape(self.audio_token)})")
-        if not token_groups:
-            return text, []
-
-        replacements = {
-            "image": iter(images_replacements),
-            "video": iter(videos_replacements),
-            "audio": iter(audio_replacements),
-        }
-        pattern = "|".join(token_groups)
-        batch_replacement_offsets = []
-
-        for batch_index, sample in enumerate(text):
-            last_end = 0
-            offset = 0
-            expanded_sample = []
-            replacement_offsets = []
-            for match in re.finditer(pattern, sample):
-                start, end = match.span()
-                expanded_sample.append(sample[last_end:start])
-                modality = match.lastgroup
-                replacement = next(replacements[modality])
-                start_with_offset = start + offset
-                replacement_offsets.append(
-                    {
-                        "type": modality,
-                        "span": (start, end),
-                        "new_span": (start_with_offset, start_with_offset + len(replacement)),
-                        "text": match.group(),
-                        "replacement": replacement,
-                    }
-                )
-                expanded_sample.append(replacement)
-                offset += len(replacement) - (end - start)
-                last_end = end
-
-            expanded_sample.append(sample[last_end:])
-            text[batch_index] = "".join(expanded_sample)
-            batch_replacement_offsets.append(replacement_offsets)
-        return text, batch_replacement_offsets
-
     def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
         """Compute placeholder counts for serving frameworks without materializing pixels."""
+        merged_kwargs = self._merge_kwargs(**kwargs)
         vision_data = {}
-        images_kwargs = dict(kwargs.get("images_kwargs", kwargs))
-        videos_kwargs = dict(kwargs.get("videos_kwargs", kwargs))
-
         if image_sizes is not None:
-            merge_size = images_kwargs.get("merge_size", self.image_processor.merge_size)
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(**merged_kwargs["images_kwargs"])
+            merge_size = images_kwargs["merge_size"]
             num_image_patches = [
                 self.image_processor.get_number_of_image_patches(height, width, images_kwargs)
                 for height, width in image_sizes
@@ -1046,7 +983,8 @@ class Cosmos3EdgeProcessor(Qwen3VLProcessor):
             vision_data["num_image_tokens"] = [num_patches // merge_size**2 for num_patches in num_image_patches]
 
         if video_sizes is not None:
-            merge_size = videos_kwargs.get("merge_size", self.video_processor.merge_size)
+            videos_kwargs = self.video_processor._merge_and_standardize_kwargs(**merged_kwargs["videos_kwargs"])
+            merge_size = videos_kwargs["merge_size"]
             num_video_patches = [
                 self.video_processor.get_num_of_video_patches(num_frames, height, width, videos_kwargs)
                 for num_frames, height, width in video_sizes

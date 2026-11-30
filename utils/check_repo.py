@@ -148,6 +148,7 @@ PRIVATE_MODELS = [
     "VoxtralRealtimeTextModel",
     "VoxtralRealtimeTextForCausalLM",
     "VoxtralRealtimeTextPreTrainedModel",
+    "PI05ActionExpertModel",
 ]
 
 # Update this list for models that are not tested with a comment explaining the reason it should not be.
@@ -182,9 +183,7 @@ IGNORE_NON_TESTED = [
     "SeamlessM4TTextToUnitModel",  # Building part of bigger (tested) model.
     "SeamlessM4TCodeHifiGan",  # Building part of bigger (tested) model.
     "SeamlessM4TTextToUnitForConditionalGeneration",  # Building part of bigger (tested) model.
-    "PPFormulaNetTextModel",  # Building part of bigger (tested) model. Tested implicitly through PPOCRV5MobileDetForObjectDetection.
     "PPOCRV5MobileDetModel",  # Building part of bigger (tested) model. Tested implicitly through PPOCRV5MobileDetForObjectDetection.
-    "PPDocLayoutV2ReadingOrder",  # Building part of bigger (tested) model. Tested implicitly through PPDocLayoutV2ForObjectDetection.
     "PPDocLayoutV2Model",  # Building part of bigger (tested) model. Tested implicitly through PPDocLayoutV2ForObjectDetection.
     "PPDocLayoutV3Model",  # Building part of bigger (tested) model. Tested implicitly through PPDocLayoutV3ForObjectDetection.
     "PPDocLayoutV4Model",  # Building part of bigger (tested) model. Tested implicitly through PPDocLayoutV4ForObjectDetection.
@@ -207,6 +206,7 @@ IGNORE_NON_TESTED = [
     "Ernie4_5_VL_MoeModel",  # BC alias
     "PeAudioFrameLevelModel",
     "PI0Model",  # special arch, tested through PI0ForConditionalGeneration
+    "PI05Model",  # special arch, tested through PI05ForConditionalGeneration
     "UVDocBridge",  # Building part of a bigger model, tested implicitly through UVDocModel
     "VibeVoiceAcousticTokenizerDecoderModel",
     "VibeVoiceAcousticTokenizerEncoderModel",
@@ -222,6 +222,7 @@ IGNORE_NON_TESTED = [
     "SLANetBackbone",
     "CsmBackboneModel",
     "PeAudioVideoModel",  # FIXME @eustlib, model isn't covered as backbone
+    "OmniASRAudioModel",  # Building part of bigger (tested) model. Tested implicitly through OmniASRForConditionalGeneration.
 ]
 
 # Update this list with test files that don't have a tester with a `all_model_classes` variable and which don't
@@ -414,6 +415,7 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "MoshiForConditionalGeneration",  # no auto class for speech-to-speech
         "Emu3VQVAE",  # no autoclass for VQ-VAE models
         "Emu3TextModel",  # Building part of bigger (tested) model
+        "Apertus1p5VisionTokenizerModel",  # no autoclass for VQ-VAE-style tokenizer models
         "JanusVQVAE",  # no autoclass for VQ-VAE models
         "JanusVisionModel",  # Building part of bigger (tested) model
         "DeepseekOcr2TextModel",  # Building part of bigger (tested) model
@@ -448,6 +450,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "BltPatcher",  # Building part of a bigger model, tested implicitly through BltForCausalLM
         "Florence2VisionBackbone",  # Building part of a bigger model
         "HiggsAudioV2Model",  # Building part of a bigger model
+        "Dots3NoteAudioModel",  # Building part of Dots3NoteForConditionalGeneration
+        "Dots3NoteVisionModel",  # Building part of Dots3NoteForConditionalGeneration
         "Qwen3OmniMoeCode2Wav",  # Building part of a bigger model
         "Qwen3OmniMoeCode2WavTransformerModel",  # Building part of a bigger model
         "Qwen3OmniMoeTalkerCodePredictorModel",  # Building part of a bigger model
@@ -489,6 +493,9 @@ MODEL_TYPE_TO_DOC_MAPPING = OrderedDict(
         ("inkling_audio", "inkling"),
         ("inkling_vision", "inkling"),
         ("inkling_mm_model", "inkling"),
+        ("inkling2_text", "inkling2"),
+        ("inkling2_vision", "inkling2"),
+        ("inkling2_loop_text", "inkling2_loop"),
         ("nemo_speechlm", "nemotron3_5_transcribe"),
     ]
 )

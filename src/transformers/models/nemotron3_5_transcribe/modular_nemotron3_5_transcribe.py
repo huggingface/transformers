@@ -29,6 +29,7 @@ from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ...utils.type_validators import interval
@@ -39,7 +40,7 @@ from ..audioflamingo3.modeling_audioflamingo3 import (
     AudioFlamingo3ModelOutputWithPast,
     AudioFlamingo3PreTrainedModel,
 )
-from ..auto import AutoConfig, AutoModelForAudioFrameClassification
+from ..auto import AutoConfig, AutoModel, AutoModelForAudioFrameClassification
 from ..glmasr.modeling_glmasr import apply_rotary_pos_emb, eager_attention_forward
 from ..nemotron3_diarization.configuration_nemotron3_diarization import Nemotron3DiarizationAudioConfig
 from ..nemotron3_diarization.modeling_nemotron3_diarization import (
@@ -317,7 +318,6 @@ class Nemotron3_5TranscribeAudioModelOutput(BaseModelOutputWithPooling):
 
 class Nemotron3_5TranscribePreTrainedModel(AudioFlamingo3PreTrainedModel):
     _no_split_modules = None
-    _is_stateful = True
     _keys_to_ignore_on_load_unexpected = [
         r"^llm\.mtp\.",
         r"^perception\.preprocessor\.",
@@ -329,7 +329,6 @@ class Nemotron3_5TranscribePreTrainedModel(AudioFlamingo3PreTrainedModel):
         r"^ctc_timestamp\.tokenizer\.model_proto$",
     ]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, Nemotron3_5TranscribeSpeakerEmbedding):
@@ -631,7 +630,10 @@ class Nemotron3_5TranscribeModel(AudioFlamingo3Model):
 
     def __init__(self, config: Nemotron3_5TranscribeConfig):
         super().__init__(config)
-        self.multi_modal_projector = nn.Linear(config.audio_config.hidden_size, config.text_config.hidden_size)
+        self.audio_tower = AutoModel.from_config(config.audio_config).to(dtype=torch.float32)
+        self.multi_modal_projector = nn.Linear(
+            config.audio_config.hidden_size, config.text_config.hidden_size, dtype=torch.float32
+        )
         self.word_timestamp_encoder = Nemotron3_5TranscribeWordTimestampModel(config.word_timestamp_config)
 
     def _embed_input_ids(self, input_ids: torch.LongTensor) -> torch.Tensor:
@@ -643,6 +645,7 @@ class Nemotron3_5TranscribeModel(AudioFlamingo3Model):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -650,7 +653,7 @@ class Nemotron3_5TranscribeModel(AudioFlamingo3Model):
         input_features_mask: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -667,7 +670,7 @@ class Nemotron3_5TranscribeModel(AudioFlamingo3Model):
             input_features_mask=input_features_mask,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
@@ -795,7 +798,8 @@ class Nemotron3_5TranscribeForConditionalGeneration(AudioFlamingo3ForConditional
         )
 
     @staticmethod
-    def create_masks_for_generate(config, inputs_embeds, attention_mask, past_key_values, position_ids=None, **_):
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def create_masks_for_generate(config, inputs_embeds, attention_mask, cache, position_ids=None, **_):
         # TODO: @eustlb, remove once `masking_utils.create_masks_for_generate` skips the layers without attention
         # (Nemotron-H `moe` / `mlp`), which also removes `NemotronHForCausalLM.create_masks_for_generate`
         # as `NemotronHForCausalLM`: the default dispatch does not know the Nemotron-H `moe` layer type, so both masks
@@ -804,7 +808,7 @@ class Nemotron3_5TranscribeForConditionalGeneration(AudioFlamingo3ForConditional
             "config": config.get_text_config(),
             "inputs_embeds": inputs_embeds,
             "attention_mask": attention_mask,
-            "past_key_values": past_key_values,
+            "cache": cache,
             "position_ids": position_ids,
         }
         return {
