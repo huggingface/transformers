@@ -447,7 +447,7 @@ class DeepseekV3Attention(nn.Module):
 
         # If there are more keys than queries, it's better to use KV latents directly (if it is supported)
         key_length = k_rot.shape[2]
-        if seq_length < key_length and flash_attn_can_use_latents(self):
+        if flash_attn_can_use_latents(self) and seq_length < key_length:
             (key_states, value_states), kv_latent_weight = (k_rot, kv_nope), self.kv_b_proj.weight
         else:
             (key_states, value_states), kv_latent_weight = self.expand_kv(kv_nope, k_rot), None

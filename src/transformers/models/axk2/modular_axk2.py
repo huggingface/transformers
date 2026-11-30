@@ -350,7 +350,7 @@ class AXK2Attention(DeepseekV32Attention):
 
         # If there are more keys than queries, it's better to use KV latents directly (if it is supported)
         key_length = k_rot.shape[2]
-        if seq_length < key_length and flash_attn_can_use_latents(self):
+        if flash_attn_can_use_latents(self) and seq_length < key_length:
             (key_states, value_states), kv_latent_weight = (k_rot, k_pass), self.kv_b_proj.weight
         else:
             (key_states, value_states), kv_latent_weight = self.expand_kv(k_pass, k_rot), None
