@@ -47,5 +47,5 @@ jobs:
 
       - name: Check publisher style
         run: |
-          ruff check temp/publish_rwkv7_weights.py tests/models/rwkv/test_rwkv_weight_publisher.py
-          ruff format --check temp/publish_rwkv7_weights.py tests/models/rwkv/test_rwkv_weight_publisher.py
+          ruff check temp/publish_rwkv7_weights.py temp/rwkv_pth2st.py tests/models/rwkv/test_rwkv_weight_publisher.py
+          ruff format --check temp/publish_rwkv7_weights.py temp/rwkv_pth2st.py tests/models/rwkv/test_rwkv_weight_publisher.py
