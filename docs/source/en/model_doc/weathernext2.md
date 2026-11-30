@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2025-06-12 and contributed to Hugging Face Transformers on 2026-11-26.*
+*This model was published in HF papers on 2025-06-12 and contributed to Hugging Face Transformers on 2026-11-30.*
 
 # WeatherNext 2
 
@@ -220,7 +220,7 @@ the checkpoint's `loss_weights` and `vars_with_nan_targets`.
   `model.generation_config` or a [`WeatherNext2GenerationConfig`] passed to `generate`; explicit arguments override them.
   For fixed per-member draws, pass `noise` shaped `(num_steps, initial_batch_size * num_members, noise_channels)` to
   `generate`.
-- With `use_kernels=True`, graph networks and conditioned encoders use `graph_config.chunk_size`, while the
+- With Hub kernels enabled, graph networks and conditioned encoders use `graph_config.chunk_size`, while the
   forecasting head uses `chunk_size`, following [Faster-WeatherNext](https://github.com/Raymondlol/Faster-WeatherNext).
   Set both to `None` to disable kernel tiling. The regular PyTorch path is not tiled.
 - The grid-to-mesh and mesh-to-grid graphs are persistent buffers in `model.geometry`, and the banded mesh mask is
@@ -239,17 +239,15 @@ the checkpoint's `loss_weights` and `vars_with_nan_targets`.
 
 ## Faster inference with a fused kernel
 
-Passing `use_kernels=True` enables tiled grid operations and fused banded mesh attention through the
-[`kernels`](https://github.com/huggingface/kernels) library. These inference kernels fall back to PyTorch on CPU or
-under autograd. Load on an accelerator with `device_map`; the default `sdpa` attention enables the fused attention
-kernel, while other attention implementations keep their original forward.
+With a compatible version of [`kernels`](https://github.com/huggingface/kernels) installed, loading on a supported
+accelerator enables tiled grid operations and fused banded mesh attention by default. The fused attention kernel is
+used with `sdpa`. These inference kernels fall back to PyTorch on CPU or under autograd. Pass `use_kernels=False`
+to use the PyTorch implementation.
 
 ```python
 from transformers import WeatherNext2ForWeatherForecasting
 
-model = WeatherNext2ForWeatherForecasting.from_pretrained(
-    "kashif/weathernext2", device_map="auto", use_kernels=True
-)
+model = WeatherNext2ForWeatherForecasting.from_pretrained("kashif/weathernext2", device_map="auto")
 ```
 
 ## WeatherNext2Config
