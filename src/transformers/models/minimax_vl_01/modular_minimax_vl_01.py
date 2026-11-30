@@ -37,7 +37,7 @@ from ...modeling_outputs import (
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import MultiModalData, ProcessorMixin, Unpack
 from ...utils import TensorType, TransformersKwargs, auto_docstring, can_return_tuple
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import select_hidden_states
 from ..auto import AutoConfig
 from ..glm4_moe.modeling_glm4_moe import (
@@ -57,7 +57,13 @@ from ..llava_next.modeling_llava_next import (
 )
 from ..llava_next.processing_llava_next import LlavaNextProcessor
 from ..minimax.configuration_minimax import MiniMaxConfig
-from ..minimax.modeling_minimax import MiniMaxCache, MiniMaxLightningAttention, MiniMaxModel, MiniMaxPreTrainedModel
+from ..minimax.modeling_minimax import (
+    MiniMaxAttention,
+    MiniMaxCache,
+    MiniMaxLightningAttention,
+    MiniMaxModel,
+    MiniMaxPreTrainedModel,
+)
 
 
 MINIMAX_VL_01_IMAGE_GRID_PINPOINTS = [
@@ -251,6 +257,11 @@ class MiniMaxVL01TextLightningAttention(MiniMaxLightningAttention):
 
 
 class MiniMaxVL01TextRotaryEmbedding(Glm4MoeRotaryEmbedding):
+    pass
+
+
+@no_inherit_decorator
+class MiniMaxVL01TextAttention(MiniMaxAttention):
     pass
 
 
