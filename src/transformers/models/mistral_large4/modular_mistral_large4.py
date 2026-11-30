@@ -24,6 +24,7 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...masking_utils import create_causal_mask
+from ...modeling_flash_attention_utils import flash_attn_can_use_latents
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_rope_utils import dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -461,7 +462,11 @@ class MistralLarge4TextAttention(GlmMoeDsaAttention):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         query_states = self.softmax_scaling(query_states, position_ids, head_dim_first=True)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        kv_b_proj_weight = None
+        if flash_attn_can_use_latents(self, seq_length, k_rot.shape[2]):
+            key_states, value_states, kv_b_proj_weight = k_rot, k_pass, self.kv_b_proj.weight
+        else:
+            key_states, value_states = self.expand_kv(k_pass, k_rot)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:
@@ -505,6 +510,7 @@ class MistralLarge4TextAttention(GlmMoeDsaAttention):
             scaling=self.scaling,
             indices=sparse_indices,  # consumed by flash_mla_with_kvcache; ignored by eager / SDPA
             position_ids=position_ids,
+            kv_b_proj_weight=kv_b_proj_weight,
             **kwargs,
         )
 

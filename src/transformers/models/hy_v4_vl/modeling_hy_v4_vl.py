@@ -31,6 +31,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
+from ...modeling_flash_attention_utils import flash_attn_can_use_latents
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
@@ -367,7 +368,11 @@ class HYV4VLAttention(nn.Module):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        kv_b_proj_weight = None
+        if flash_attn_can_use_latents(self, seq_length, k_rot.shape[2]):
+            key_states, value_states, kv_b_proj_weight = k_rot, k_pass, self.kv_b_proj.weight
+        else:
+            key_states, value_states = self.expand_kv(k_pass, k_rot)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:
@@ -412,6 +417,7 @@ class HYV4VLAttention(nn.Module):
             scaling=self.scaling,
             indices=sparse_indices,  # consumed by flash_mla_with_kvcache; ignored by eager / SDPA
             s_aux=self.sinks,
+            kv_b_proj_weight=kv_b_proj_weight,
             **kwargs,
         )
 

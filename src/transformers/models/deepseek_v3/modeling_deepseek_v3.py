@@ -16,7 +16,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
-from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_flash_attention_utils import FlashAttentionKwargs, flash_attn_can_use_latents
 from ...modeling_layers import (
     GenericForSequenceClassification,
     GenericForTokenClassification,
@@ -445,7 +445,11 @@ class DeepseekV3Attention(nn.Module):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(kv_nope, k_rot)
+        kv_b_proj_weight = None
+        if flash_attn_can_use_latents(self, seq_length, k_rot.shape[2]):
+            key_states, value_states, kv_b_proj_weight = k_rot, kv_nope, self.kv_b_proj.weight
+        else:
+            key_states, value_states = self.expand_kv(kv_nope, k_rot)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -459,6 +463,7 @@ class DeepseekV3Attention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            kv_b_proj_weight=kv_b_proj_weight,
             **kwargs,
         )
 

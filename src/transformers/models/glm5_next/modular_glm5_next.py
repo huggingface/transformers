@@ -43,7 +43,7 @@ from ...integrations import (
 )
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_recurrent_attention_mask
-from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_flash_attention_utils import FlashAttentionKwargs, flash_attn_can_use_latents
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -1100,7 +1100,11 @@ class Glm5NextTextAttention(GlmMoeDsaAttention):
         if cache is not None:
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        kv_b_proj_weight = None
+        if flash_attn_can_use_latents(self, seq_length, k_rot.shape[2]):
+            key_states, value_states, kv_b_proj_weight = k_rot, k_pass, self.kv_b_proj.weight
+        else:
+            key_states, value_states = self.expand_kv(k_pass, k_rot)
 
         if self.indexer is not None:
             topk_indices = self.indexer(
@@ -1132,6 +1136,7 @@ class Glm5NextTextAttention(GlmMoeDsaAttention):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            kv_b_proj_weight=kv_b_proj_weight,
             **kwargs,
         )
 

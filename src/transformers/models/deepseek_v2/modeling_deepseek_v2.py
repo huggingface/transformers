@@ -30,6 +30,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
+from ...modeling_flash_attention_utils import flash_attn_can_use_latents
 from ...modeling_layers import GenericForSequenceClassification, GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update, yarn_apply_mscale
@@ -381,7 +382,12 @@ class DeepseekV2Attention(nn.Module):
 
         query_states = torch.cat((q_nope, q_pe), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_nope, k_pe)
+        # If there are more keys than queries, it's better to use KV latents directly (if it is supported)
+        key_length = k_pe.shape[2]
+        if seq_length < key_length and flash_attn_can_use_latents(self):
+            (key_states, value_states), kv_latent_weight = (k_pe, k_nope), self.kv_b_proj.weight
+        else:
+            (key_states, value_states), kv_latent_weight = self.expand_kv(k_nope, k_pe), None
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -395,6 +401,7 @@ class DeepseekV2Attention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 

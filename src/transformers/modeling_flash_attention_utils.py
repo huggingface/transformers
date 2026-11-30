@@ -33,6 +33,7 @@ from .utils import (
     is_torch_xpu_available,
     logging,
 )
+from .utils.generic import is_flash_attention_requested
 from .utils.import_utils import _package_distribution_mapping, is_tracing
 
 
@@ -155,6 +156,9 @@ _unpad_fn = None
 # function that processes kwargs, generalized to handle any supported kwarg within the function
 _process_flash_kwargs_fn = None
 _process_with_kvcache_kwargs_fn = None
+# whether the varlen function runs a `qv` input on this device. Unlike `supports_mapping`, MLA layers read it before
+# calling flash, at every forward (see `flash_attn_uses_latents`), so it is a global computed once at load time
+_flash_supports_qv = False
 # exceptions where hf API doesn't match the original flash attention API
 _hf_api_to_flash_mapping = {
     "dropout": "dropout_p",
@@ -282,7 +286,7 @@ def lazy_import_flash_attention(
         raise ValueError("Could not find any flash attn implementation based on your environment.")
 
     global _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn
-    global _process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn
+    global _process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn, _flash_supports_qv
     if implementation is not None and _loaded_implementation != implementation:
         _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn = _lazy_imports(
             implementation, attention_wrapper, allow_all_kernels=allow_all_kernels
@@ -303,10 +307,48 @@ def lazy_import_flash_attention(
         _process_with_kvcache_kwargs_fn = (
             _lazy_define_process_function(_flash_with_kvcache_fn) if _flash_with_kvcache_fn is not None else dict
         )
+        # Kernels only run `qv` on one architecture: FA3 on Hopper, FA4 on Blackwell
+        is_fa3 = is_flash_attention_requested(requested_attention_implementation=implementation, version=3)
+        if torch.cuda.is_available():
+            _flash_supports_qv = (
+                _flash_varlen_fn is not None
+                and "qv" in inspect.signature(_flash_varlen_fn).parameters
+                and torch.cuda.get_device_capability()[0] in ((9,) if is_fa3 else (10, 11))
+            )
+        else:
+            _flash_supports_qv = False
 
     return (
         (_flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn),
         (_process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn),
+    )
+
+
+def flash_attn_can_use_latents(module: torch.nn.Module) -> bool:
+    """
+    Returns True if the given module can and should use latents (as in MLA) for flash attention instead of expanding
+    them. This needs:
+        - fewer queries than keys (decode): latents cost ~3x the FLOPs per query-key pair but spare expanding every key
+        - a working kernel taking `qv` as an argument, with the right dimensions (check function for details)
+        - no autograd, since the FA3 backward ignores `qv` and the FA4 one asserts
+        - the weight of `kv_b_proj` itself: a plain linear layer in half precision, not offloaded (on the meta device)
+    """
+    # Stop early if the attention implementation is not flash
+    if not is_flash_attention_requested(module.config):
+        return False
+    lazy_import_flash_attention(module.config._attn_implementation)  # type: ignore <- the config is on the module
+    # Check if the dimensions are supported by the flash attention kernel
+    if is_flash_attention_requested(module.config, version=3):
+        supports_dims = module.qk_rope_head_dim <= 64 and 256 <= module.kv_lora_rank <= 512
+    else:
+        supports_dims = module.qk_rope_head_dim == 64 and module.kv_lora_rank == 512 and 128 % module.num_heads == 0
+    return (
+        _flash_supports_qv
+        and supports_dims
+        and not torch.is_grad_enabled()
+        and isinstance(module.kv_b_proj, torch.nn.Linear)
+        and module.kv_b_proj.weight.dtype in (torch.float16, torch.bfloat16)
+        and module.kv_b_proj.weight.device.type != "meta"
     )
 
 
@@ -633,6 +675,7 @@ def _process_flash_attention_kwargs(
     supports_mapping: dict[str, bool] | None = None,
     block_table: torch.Tensor | None = None,
     cache_seqlens: torch.Tensor | None = None,
+    qv: torch.Tensor | None = None,
     **kwargs,
 ):
     """
@@ -670,6 +713,9 @@ def _process_flash_attention_kwargs(
             The block table used by paged flash attention to know where to read and write the KV cache.
         cache_seqlens (`torch.Tensor`, *optional*):
             The number of cache tokens per sequence. Used by paged flash to know how much KV cache to read and write.
+        qv (`torch.Tensor`, *optional*):
+            A second query part, scored against the values, with the value head dim. MLA layers attending to their
+            latents directly pass the query part that absorbs the key projection, see `flash_attn_uses_latents`.
     Return:
         flash_kwargs (`dict`):
             A dict of kwargs that are requested and supported.
@@ -717,6 +763,11 @@ def _process_flash_attention_kwargs(
     if supports_mapping["cache_seqlens"] and cache_seqlens is not None:
         flash_kwargs["cache_seqlens"] = cache_seqlens
 
+    if qv is not None:
+        if not supports_mapping["qv"]:
+            raise ValueError("This flash attn implementation does not support `qv`. Expand the MLA latents instead.")
+        flash_kwargs["qv"] = qv
+
     # There is a limitation of the flash attention API, as the function `flash_attn_varlen_func`
     # may require `max_length_q`, `max_length_k` to be passed as `int` and not `torch.Tensor`.
     #
@@ -763,6 +814,7 @@ def _flash_attention_forward(
     block_table: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
+    qv: torch.Tensor | None = None,
     **kwargs,
 ):
     """
@@ -783,6 +835,9 @@ def _flash_attention_forward(
             position of padding tokens and 1 for the position of non-padding tokens.
         attn_implementation (`str`, *optional*):
             The attention implementation to use. If None, will default to the one based on the environment.
+        qv (`torch.Tensor`, *optional*):
+            A second query part with the value head dim, laid out like `query_states` and unpadded along with it. Not
+            supported with a block table or packed position ids.
     """
     (
         (flash_fn, flash_varlen_fn, flash_kvcache_fn, pad_fn, unpad_fn),
@@ -836,7 +891,8 @@ def _flash_attention_forward(
         q, k, v, indices_q, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _upad_input(
             query_states, key_states, value_states, attention_mask, query_length, unpad_fn
         )
-        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k)
+        qv = _index_first_axis(qv, indices_q) if qv is not None else None
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
         return pad_fn(out, indices_q, batch_size, query_length)
@@ -844,7 +900,8 @@ def _flash_attention_forward(
     # Padding free (i.e. sequences flattened into one total sequence) and cu_seqlen and max_length are provided
     if is_fa_with_varlen_kwargs:
         q, k, v = (x.reshape(-1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
-        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k)
+        qv = qv.reshape(-1, *qv.shape[-2:]) if qv is not None else None
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, qv=qv)
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)
         out = out[0] if isinstance(out, tuple) else out
         return out.view(batch_size, -1, *out.shape[-2:])
@@ -861,5 +918,5 @@ def _flash_attention_forward(
         return out.view(batch_size, -1, *out.shape[-2:])
 
     # Padding free and same sequence lengths: we can run flash (no varlen)
-    out = flash_fn(query_states, key_states, value_states, **flash_kwargs_fn())
+    out = flash_fn(query_states, key_states, value_states, **flash_kwargs_fn(qv=qv))
     return out[0] if isinstance(out, tuple) else out

@@ -29,7 +29,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask
-from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_flash_attention_utils import FlashAttentionKwargs, flash_attn_can_use_latents
 from ...modeling_layers import (
     GenericForSequenceClassification,
     GenericForTokenClassification,
@@ -465,7 +465,11 @@ class Mistral4Attention(nn.Module):
             self.config.rope_parameters.get("original_max_position_embeddings"),
         ).to(query_states.dtype)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        kv_b_proj_weight = None
+        if flash_attn_can_use_latents(self, seq_length, k_rot.shape[2]):
+            key_states, value_states, kv_b_proj_weight = k_rot, k_pass, self.kv_b_proj.weight
+        else:
+            key_states, value_states = self.expand_kv(k_pass, k_rot)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -480,6 +484,7 @@ class Mistral4Attention(nn.Module):
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
             position_ids=position_ids,
+            kv_b_proj_weight=kv_b_proj_weight,
             **kwargs,
         )
 
