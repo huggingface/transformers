@@ -1872,6 +1872,7 @@ def convert_and_load_state_dict_in_model(
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
     # When doing on-the-fly quantization, we also use sync loading to avoid worker threads loading full-precision
     # tensors to GPU faster than the main thread can quantize them, which would cause a large memory spike.
+    if hf_quantizer is not None and hasattr(hf_quantizer, "map_model_to")
     has_on_the_fly_quantization = hf_quantizer is not None and not hf_quantizer.pre_quantized
     if (
         is_env_variable_true("HF_DEACTIVATE_ASYNC_LOAD")
@@ -1894,12 +1895,12 @@ def convert_and_load_state_dict_in_model(
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
         # 1. Rename the key according to all renaming and weight conversion patterns.
-        # The quantizer has per-layer specific renaming
+        # The quantizer has per-layer specific renaming which we apply first.
         key = original_key if hf_quantizer is None else hf_quantizer.rename_layer(original_key)
         renamed_key, source_pattern = rename_source_key(
             key, renamings, converters, base_model_prefix, meta_model_state_dict
         )
-        # FIXME: this should just not happen
+        # FIXME: this should just not happen its a patch
         if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
             # Key should probably not have been renamed but we might need the `prefix` to be added.
             renamed_key, source_pattern = rename_source_key(
@@ -1914,9 +1915,11 @@ def convert_and_load_state_dict_in_model(
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
             # Otherwise, only potential renaming
             else:
-                new_converter = WeightRenaming(original_key, renamed_key)
+                new_converter = WeightRenaming(original_key, renamed_key) # TODO: these do not have load ops
                 source_pattern = original_key
-            if hf_quantizer is not None and renamed_key not in param_name_to_load:
+            if hf_quantizer is not None and renamed_key not in param_name_to_load: # TODO: only hf quantizer plan has this....
+                # TODO: checking if it needs the renamed key or not would allow skipping it on the fly (per convert not per key!)
+                # This is probably a bit costly, and not ideal in terms of understanding.
                 new_converter = hf_quantizer.update_weight_transform(new_converter, model, renamed_key)
             mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 
@@ -1935,11 +1938,9 @@ def convert_and_load_state_dict_in_model(
 
             # A converter collects its checkpoint tensors into lists (e.g. one tensor per expert); the position in
             # the list lets the sharding op tell which slice of the param each one is
-            tensor_idx = (
-                len(mapping.collected_tensors.get(source_pattern, []))
-                if isinstance(mapping, WeightConverter)
-                else None
-            )
+            tensor_idx = None
+            if isinstance(mapping, WeightConverter):
+                tensor_idx = len(mapping.collected_tensors.get(source_pattern, []))
 
             # 4. Handle DTensor sharding or device_map placement
             param_device = get_device(device_map, renamed_key, valid_torch_device=True)
