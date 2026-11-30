@@ -123,7 +123,7 @@ def _pad(items, key, padding_value, padding_side):
         return [item[key] for item in items]
 
 
-def pad_collate_fn(tokenizer, feature_extractor):
+def pad_collate_fn(tokenizer, feature_extractor, processor=None, preprocess_kwargs=None, dtype=None):
     # Tokenizer
     t_padding_side = None
     # Feature extractor
@@ -158,6 +158,34 @@ def pad_collate_fn(tokenizer, feature_extractor):
 
     def inner(items):
         keys = set(items[0].keys())
+        if (
+            processor is not None
+            and any(set(item) != keys for item in items)
+            and all(isinstance(item.get("text"), Chat) for item in items)
+        ):
+            chats = [item["text"] for item in items]
+            kwargs = dict(preprocess_kwargs or {})
+            kwargs.pop("timeout", None)
+            kwargs.pop("padding", None)
+            continuation = kwargs.pop("continue_final_message", None)
+            if continuation is None:
+                roles = {chat.messages[-1]["role"] for chat in chats}
+                if len(roles) != 1:
+                    raise ValueError("Cannot batch chats with different final-message roles")
+                continuation = roles.pop() == "assistant"
+            batch = processor.apply_chat_template(
+                [chat.messages for chat in chats],
+                tokenize=True,
+                padding=True,
+                return_dict=True,
+                return_tensors="pt",
+                continue_final_message=continuation,
+                add_generation_prompt=not continuation,
+                processor_kwargs=kwargs.pop("processor_kwargs", None) or {},
+                **kwargs,
+            ).to(dtype=dtype)
+            batch["text"] = chats
+            return batch
         for item in items:
             if set(item.keys()) != keys:
                 raise ValueError(
@@ -1235,7 +1263,12 @@ class Pipeline(_ScikitCompat, PushToHubMixin):
             os.environ["TOKENIZERS_PARALLELISM"] = "false"
         # TODO hack by collating feature_extractor and image_processor
         feature_extractor = self.feature_extractor if self.feature_extractor is not None else self.image_processor
-        collate_fn = no_collate_fn if batch_size == 1 else pad_collate_fn(self.tokenizer, feature_extractor)
+        processor = self.processor if self.task == "image-text-to-text" else None
+        collate_fn = (
+            no_collate_fn
+            if batch_size == 1
+            else pad_collate_fn(self.tokenizer, feature_extractor, processor, preprocess_params, self.dtype)
+        )
         dataloader = DataLoader(dataset, num_workers=num_workers, batch_size=batch_size, collate_fn=collate_fn)
         model_iterator = PipelineIterator(dataloader, self.forward, forward_params, loader_batch_size=batch_size)
         final_iterator = PipelineIterator(model_iterator, self.postprocess, postprocess_params)
