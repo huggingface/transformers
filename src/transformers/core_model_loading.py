@@ -1869,7 +1869,7 @@ def convert_and_load_state_dict_in_model(
     )
 
     if hasattr(hf_quantizer, "update_weight_conversions"):
-        hf_quantizer.update_weight_conversions(weight_mapping, model)
+        weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
 
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.

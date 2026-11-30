@@ -2838,7 +2838,6 @@ def get_model_conversion_mapping(
         if conversions is None:
             continue
 
-        scope_prefix = None
         if module_name != "":
             # Scope each transform so it only matches keys under this sub-module's prefix - but we still allow to
             # arbitrary add/remove base_model_prefix to load ForXXX model from BaseModel and the opposite

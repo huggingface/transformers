@@ -21,15 +21,17 @@ from transformers import (
     AutoConfig,
     BitsAndBytesConfig,
     DeepseekV4Config,
+    DeepseekV4ForCausalLM,
     FineGrainedFP8Config,
     LlamaConfig,
     LlamaForCausalLM,
     Mistral4ForCausalLM,
     NVFP4Config,
 )
+from transformers.conversion_mapping import get_model_conversion_mapping
 from transformers.quantizers.auto import (
     AutoHfQuantizer,
-    QuantizationPlanHfQuantizer,
+    MixQuantizationQuantizer,
     get_hf_quantizer,
 )
 from transformers.testing_utils import require_kernels, require_torch, require_torch_gpu, slow
@@ -94,8 +96,8 @@ class QuantizationPlanTest(unittest.TestCase):
         bnb = AutoHfQuantizer.from_config(BitsAndBytesConfig(load_in_8bit=True))
         fp8 = AutoHfQuantizer.from_config(FineGrainedFP8Config(), pre_quantized=True)
         with self.assertRaisesRegex(ValueError, "can't be mixed"):
-            QuantizationPlanHfQuantizer({"*.mlp.*": bnb, "*": fp8})
-        QuantizationPlanHfQuantizer({"*": bnb})  # alone, it swaps its own modules as before
+            MixQuantizationQuantizer({"*.mlp.*": bnb, "*": fp8})
+        MixQuantizationQuantizer({"*": bnb})  # alone, it swaps its own modules as before
 
     def test_loading_attributes_keep_the_saved_config_class(self):
         # A saved FP8 plan takes `FineGrainedFP8Config(dequantize=True)`'s loading attributes, not another format's
@@ -106,7 +108,7 @@ class QuantizationPlanTest(unittest.TestCase):
             AutoHfQuantizer.from_plan(saved, BitsAndBytesConfig(load_in_8bit=True), pre_quantized=True)
 
     def test_postprocess_drops_dequantized_patterns(self):
-        plan = QuantizationPlanHfQuantizer(
+        plan = MixQuantizationQuantizer(
             {
                 "*.self_attn.*": AutoHfQuantizer.from_config(
                     FineGrainedFP8Config(dequantize=True), pre_quantized=True
@@ -157,7 +159,7 @@ class QuantizationPlanTest(unittest.TestCase):
 
     def plan_from_config(self, quantization_config):
         config = DeepseekV4Config(**TINY_DEEPSEEK, quantization_config=dict(quantization_config))
-        with patch.object(QuantizationPlanHfQuantizer, "validate_environment"):
+        with patch.object(MixQuantizationQuantizer, "validate_environment"):
             return get_hf_quantizer(config, None, None, True, {})[:2]
 
     def test_quantization_plan_parsing(self):
@@ -173,10 +175,17 @@ class QuantizationPlanTest(unittest.TestCase):
             "ignore": ["*.attn.*", "*.ffn.shared_experts.*", "head", "mtp.*"],
         }
         hf_quantizer, config = self.plan_from_config(saved)
-        self.assertEqual(len(hf_quantizer.all_quantizers), 2)
-        self.assertIn("layers.0.mlp.experts", hf_quantizer.quantizers)
+        # Three distinct configs: NVFP4 for the experts, the per-layer FP8_PB_WO, and the file's fp8 fallback
+        self.assertEqual(len(hf_quantizer.all_quantizers), 3)
+        # The saved plan names the checkpoint's modules (`ffn`), ours (`mlp`) come from the conversion mapping
+        self.assertIn("layers.0.ffn.experts", hf_quantizer.quantizers)
         self.assertIn("*", hf_quantizer.quantizers)
-        nvfp4, fp8 = hf_quantizer.quantizers["layers.0.mlp.experts"], hf_quantizer.quantizers["*"]
+        nvfp4, fp8 = hf_quantizer.quantizers["layers.0.ffn.experts"], hf_quantizer.quantizers["*"]
+        self.assertIsNot(nvfp4, fp8)
+        with torch.device("meta"):
+            model = DeepseekV4ForCausalLM(DeepseekV4Config(**TINY_DEEPSEEK))
+        hf_quantizer.update_weight_conversions(get_model_conversion_mapping(model), model)
+        self.assertIn("layers.0.mlp.experts", hf_quantizer.quantizers)
         examples = [
             ("model.layers.0.mlp.experts.gate_up_proj", nvfp4),
             ("model.layers.1.mlp.experts.down_proj", fp8),
