@@ -1302,8 +1302,9 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
             # Note that we copy instead of assigning, to preserve the static address for cudagraphs
             self.recurrent_states[state_idx].copy_(recurrent_states)
         else:
+            # In the history, we keep the current one + the new one, otherwise we cannot roll back all the tokens if needed
+            self.recurrent_states_history[state_idx] = [self.recurrent_states.clone()] + recurrent_states[:-1]
             self.recurrent_states[state_idx].copy_(recurrent_states[-1])
-            self.recurrent_states_history[state_idx] = recurrent_states[:-1]
         return self.recurrent_states[state_idx]
 
 
