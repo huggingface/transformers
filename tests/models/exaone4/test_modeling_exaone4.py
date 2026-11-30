@@ -29,6 +29,7 @@ from transformers.testing_utils import (
     require_flash_attn,
     require_torch,
     require_torch_accelerator,
+    skip_tpu,
     slow,
     torch_device,
 )
@@ -69,6 +70,7 @@ class Exaone4ModelTest(CausalLMModelTest, unittest.TestCase):
 
 
 @require_torch
+@skip_tpu("the 32B checkpoint offloaded to the CPU intermittently aborts the process")
 class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     TEST_MODEL_ID = "LGAI-EXAONE/EXAONE-4.0-32B"
 
