@@ -212,11 +212,11 @@ class TransformersDeviceMesh:
         self._unit_meshes: dict[int, DeviceMesh] = {}
 
     def get_mesh(self, dims: str | tuple[str, ...]) -> DeviceMesh:
-        """Select expert axes for ep/efsdp, fsdp_sp mesh when sp > 1 (except split fsdp/sp), otherwise dense."""
+        """Select expert axes for ep/efsdp, the fsdp_sp mesh for fsdp_sp, otherwise dense axes."""
         dims = (dims,) if isinstance(dims, str) else dims
         if "ep" in dims or "efsdp" in dims:
             return self._expert_mesh[dims]
-        if self._fsdp_sp_mesh is not None and "fsdp" not in dims and "sp" not in dims:
+        if "fsdp_sp" in dims:
             return self._fsdp_sp_mesh[dims]
         return self._dense_mesh[dims]
 
