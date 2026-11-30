@@ -292,9 +292,16 @@ def apply_sequence_parallelism(model: nn.Module, sp_mesh: DeviceMesh, sp_plan: d
             "labels while the logits stay sharded. Use a `*ForCausalLM` model, or disable sequence parallelism."
         )
 
-    modules = dict(model.named_modules())
     # the first decoder layer still gets the whole sequence: it is the one that cuts it
-    first_layer = next(name for name, style in sp_plan.items() if style == "sp_split_sequence")
+    first_layer = next((name for name, style in sp_plan.items() if style == "sp_split_sequence"), None)
+    has_attention = any(isinstance(ALL_SP_STYLES[s], SequenceParallelAttention) for s in set(sp_plan.values()))
+    if first_layer is None or not has_attention:
+        raise ValueError(
+            f"`sp_plan` for {model.__class__.__name__} must match at least one `sp_split_sequence` module and one "
+            "attention style (such as `sp_ulysses`)."
+        )
+
+    modules = dict(model.named_modules())
     for name, style in sp_plan.items():
         options = {"split_hidden_states": name == first_layer} if style == "sp_split_sequence" else {}
         ALL_SP_STYLES[style].install_forward(modules[name], sp_mesh, **options)
