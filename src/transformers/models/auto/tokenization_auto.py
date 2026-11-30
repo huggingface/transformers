@@ -753,7 +753,7 @@ class AutoTokenizer:
         trust_remote_code = kwargs.pop("trust_remote_code", None)
         code_revision = kwargs.pop("code_revision", None)
         gguf_file = kwargs.get("gguf_file")
-        mistral_format = kwargs.pop("mistral_format", None)
+        mistral_format = kwargs.pop("mistral_format", False if kwargs.get("convert_from") else None)
 
         if mistral_format is True:
             _use_mistral_format(pretrained_model_name_or_path, mistral_format=True, **kwargs)

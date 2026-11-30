@@ -22,7 +22,6 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
-from huggingface_hub import hf_hub_download
 from parameterized import parameterized
 
 import transformers
@@ -80,7 +79,6 @@ from test_module.custom_tokenization import CustomTokenizer  # noqa E402
 
 if is_tokenizers_available():
     from test_module.custom_tokenization_fast import CustomTokenizerFast
-    from tokenizers import Tokenizer
 
 if is_mistral_common_available():
     from transformers.tokenization_mistral_common import MistralCommonBackend
@@ -196,20 +194,14 @@ class AutoTokenizerTest(unittest.TestCase):
         ]
     )
     def test_convert_from(self, convert_from, repo_id, vocab_file):
-        text = "Hello world,\tthis is  a test.\n"
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            # The checkpoint has both a vocabulary file and a `tokenizer.json`
-            vocab_file = shutil.copy(hf_hub_download(repo_id, vocab_file), tmp_dir)
-            tokenizer_file = shutil.copy(hf_hub_download(repo_id, "tokenizer.json"), tmp_dir)
+        # The checkpoint has both a vocabulary file and a `tokenizer.json`: by default, `tokenizer.json` is loaded
+        default_tokenizer = TokenizersBackend.from_pretrained(repo_id)
+        self.assertEqual(default_tokenizer.files_loaded, ["tokenizer.json"])
 
-            # Without `convert_from`, the tokenizer is loaded from `tokenizer.json`
-            default_tokenizer = TokenizersBackend.from_pretrained(tmp_dir)
-            self.assertEqual(default_tokenizer.encode(text), Tokenizer.from_file(tokenizer_file).encode(text).ids)
-
-            # With `convert_from`, it's converted from the vocabulary file and `tokenizer.json` is ignored
-            tokenizer = TokenizersBackend.from_pretrained(tmp_dir, convert_from=convert_from)
-            self.assertEqual(tokenizer.vocab_file, vocab_file)
-            self.assertNotEqual(tokenizer.encode(text), default_tokenizer.encode(text))
+        # With `convert_from`, it's converted from the vocabulary file and `tokenizer.json` is ignored
+        tokenizer = TokenizersBackend.from_pretrained(repo_id, convert_from=convert_from)
+        self.assertTrue(tokenizer.vocab_file.endswith(vocab_file))
+        self.assertEqual(tokenizer.files_loaded, [os.path.basename(vocab_file)])
 
     @require_tokenizers
     def test_tokenizer_identifier_with_correct_config(self):

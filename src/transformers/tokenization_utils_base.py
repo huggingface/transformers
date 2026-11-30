@@ -48,7 +48,6 @@ from .utils import (
     add_end_docstrings,
     cached_file,
     copy_func,
-    has_file,
     hf_api,
     is_mlx_available,
     is_numpy_array,
@@ -165,20 +164,6 @@ TOKENIZER_CONFIG_FILE = "tokenizer_config.json"
 # Fast tokenizers (provided by HuggingFace tokenizer's library) can be saved in a single file
 FULL_TOKENIZER_FILE = "tokenizer.json"
 _re_tokenizer_file = re.compile(r"tokenizer\.(.*)\.json")
-
-# Vocabulary files a tokenizer can be converted from, in order of priority, for each format
-CONVERTIBLE_VOCAB_FILES = {
-    "sentencepiece": (
-        "tokenizer.model",
-        "spiece.model",
-        "sentencepiece.bpe.model",
-        "sentencepiece.model",
-        "spm.model",
-        "spm_char.model",
-    ),
-    "tiktoken": ("tiktoken.model", "tokenizer.model"),
-    "tekken": ("tekken.json",),
-}
 
 
 class TruncationStrategy(ExplicitEnum):
@@ -1029,6 +1014,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         if "additional_special_tokens" in kwargs and "extra_special_tokens" not in kwargs:
             kwargs["extra_special_tokens"] = kwargs.pop("additional_special_tokens")
 
+        self.files_loaded = kwargs.pop("files_loaded", [])
         self.init_kwargs = copy.deepcopy(kwargs)
         self.name_or_path = kwargs.pop("name_or_path", "")
         self._processor_class = kwargs.pop("processor_class", None)
@@ -1126,7 +1112,6 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             self._set_model_specific_special_tokens(special_tokens=model_specific_tokens)
 
         self.deprecation_warnings = {}
-        self.files_loaded = []  # checkpoint files `from_pretrained` loaded the tokenizer from
 
     def _set_processor_class(self, processor_class: str):
         """Sets processor class so it can be serialized in `tokenizer_config.json`."""
@@ -1586,7 +1571,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 facebook/rag-token-base), specify it here.
             convert_from (`str`, *optional*):
                 Build the tokenizer from the checkpoint's vocabulary file instead of its `tokenizer.json`. One of
-                `"sentencepiece"`, `"tiktoken"` or `"tekken"`, see `CONVERTIBLE_VOCAB_FILES` for the files looked for.
+                `"sentencepiece"` (a `.model` file), `"tiktoken"` (`tiktoken.model` or `tokenizer.model`) or `"tekken"`
+                (`tekken.json`).
             inputs (additional positional arguments, *optional*):
                 Will be passed along to the Tokenizer `__init__` method.
             trust_remote_code (`bool`, *optional*, defaults to `False`):
@@ -1632,12 +1618,6 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         from_auto_class = kwargs.pop("_from_auto", False)
         kwargs.pop("_commit_hash", None)  # BC: not used anymore, `revision` is resolved to a commit hash instead
         gguf_file = kwargs.get("gguf_file")
-        convert_from = kwargs.pop("convert_from", None)
-        if convert_from is not None and convert_from not in CONVERTIBLE_VOCAB_FILES:
-            raise ValueError(
-                f"Passed `convert_from` {convert_from} does not exist. `convert_from` should be one of "
-                f"{', '.join(CONVERTIBLE_VOCAB_FILES)}."
-            )
 
         user_agent = {"file_type": "tokenizer", "from_auto_class": from_auto_class}
         if from_pipeline is not None:
@@ -1746,40 +1726,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 remote_files = []
         elif pretrained_model_name_or_path and os.path.isdir(pretrained_model_name_or_path):
             remote_files = os.listdir(pretrained_model_name_or_path)
-
-        if "tokenizer_file" in vocab_files and vocab_files["tokenizer_file"] not in "\n".join(remote_files):
-            # mistral tokenizer names are different, but we can still convert them if
-            # mistral common is not there
-            other_pattern = r"tekken\.json|tokenizer\.model\.*|tiktoken\.model" + "|".join(
-                getattr(cls, "VOCAB_FILES_NAMES", {}).keys()
-            )
-            if match := re.search(other_pattern, "\n".join(remote_files)):
-                if "spm_file" in vocab_files:
-                    vocab_files["spm_file"] = match.group()
-                else:
-                    vocab_files["vocab_file"] = match.group()
-
-        if convert_from is not None and single_file_id is None and not gguf_file:
-            # Ignore `tokenizer.json` and build the tokenizer from the original vocabulary file
-            vocab_files.pop("tokenizer_file", None)
-            vocab_files["vocab_file"] = None
-            for filename in CONVERTIBLE_VOCAB_FILES[convert_from]:
-                file_path = f"{subfolder}/{filename}" if subfolder else filename
-                if has_file(
-                    pretrained_model_name_or_path,
-                    file_path,
-                    revision=revision,
-                    token=token,
-                    local_files_only=local_files_only,
-                    cache_dir=cache_dir,
-                ):
-                    vocab_files["vocab_file"] = filename
-                    break
-            if vocab_files["vocab_file"] is None and kwargs.get("vocab_file") is None:
-                raise OSError(
-                    f"Can't find a {convert_from} vocabulary file for '{pretrained_model_name_or_path}'. Expected one "
-                    f"of {', '.join(CONVERTIBLE_VOCAB_FILES[convert_from])}."
-                )
+        vocab_files = cls._find_vocab_file(vocab_files, remote_files, kwargs.pop("convert_from", None))
 
         resolved_vocab_files = {}
         for file_id, file_path in vocab_files.items():
@@ -1815,8 +1762,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                         f"containing all relevant files for a {cls.__name__} tokenizer."
                     )
 
-        files_loaded = [vocab_files[file_id] for file_id, file_path in resolved_vocab_files.items() if file_path]
-        tokenizer = cls._from_pretrained(
+        return cls._from_pretrained(
             resolved_vocab_files,
             pretrained_model_name_or_path,
             init_configuration,
@@ -1828,8 +1774,13 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             trust_remote_code=trust_remote_code,
             **kwargs,
         )
-        tokenizer.files_loaded = files_loaded
-        return tokenizer
+
+    @classmethod
+    def _find_vocab_file(cls, vocab_files: dict, repo_files: list[str], convert_from: str | None = None) -> dict:
+        """Return `vocab_files` updated with the vocabulary file to load, picked from the checkpoint's `repo_files`."""
+        if convert_from is not None:
+            raise ValueError(f"`convert_from` is not supported by {cls.__name__}, use `TokenizersBackend` instead.")
+        return vocab_files
 
     @classmethod
     def _from_pretrained(
@@ -2035,6 +1986,11 @@ class PreTrainedTokenizerBase(PushToHubMixin):
 
     @classmethod
     def convert_to_native_format(cls, **kwargs):
+        kwargs["files_loaded"] = [
+            os.path.basename(kwargs[file_id])
+            for file_id in cls.vocab_files_names
+            if isinstance(kwargs.get(file_id), str) and os.path.isfile(kwargs[file_id])
+        ]
         return kwargs
 
     @classmethod
