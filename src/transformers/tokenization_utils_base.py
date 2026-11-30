@@ -1012,6 +1012,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         if "additional_special_tokens" in kwargs and "extra_special_tokens" not in kwargs:
             kwargs["extra_special_tokens"] = kwargs.pop("additional_special_tokens")
 
+        kwargs.pop("backend", None)  # backend is a @property, not serializable
         self.init_kwargs = copy.deepcopy(kwargs)
         self.name_or_path = kwargs.pop("name_or_path", "")
         self._processor_class = kwargs.pop("processor_class", None)
@@ -1110,9 +1111,30 @@ class PreTrainedTokenizerBase(PushToHubMixin):
 
         self.deprecation_warnings = {}
 
-        # Backend information (V5: tracking which backend and files were used)
-        self.backend = kwargs.pop("backend", None)
+        # Backend is a @property now; files_loaded is still stored
         self.files_loaded = kwargs.pop("files_loaded", [])
+
+
+    @property
+    def backend(self) -> str:
+        """
+        Return the actual backend of this tokenizer based on its class, ignoring any user-supplied `backend`
+        argument passed at construction time. The value always matches what kind of tokenizer is actually
+        loaded:
+
+        - `"tokenizers"` for :class:~transformers.TokenizersBackend (fast Rust tokenizers)
+        - `"sentencepiece"` for :class:~transformers.SentencePieceBackend
+        - `"mistral_common"` for :class:~transformers.MistralCommonBackend
+        - `"custom"` for all other (slow) tokenizers
+        """
+        cls_name = type(self).__name__
+        if cls_name == "MistralCommonBackend":
+            return "mistral_common"
+        if cls_name == "SentencePieceBackend":
+            return "sentencepiece"
+        if cls_name == "TokenizersBackend":
+            return "tokenizers"
+        return "custom"
 
     def _set_processor_class(self, processor_class: str):
         """Sets processor class so it can be serialized in `tokenizer_config.json`."""
@@ -3799,3 +3821,5 @@ def generate_merges(vocab, vocab_scores: dict[str, float] | None = None, skip_to
     merges = sorted(merges, key=lambda val: (val[2], len(val[0]), len(val[1])), reverse=reverse)
     merges = [(val[0], val[1]) for val in merges]
     return merges
+
+
