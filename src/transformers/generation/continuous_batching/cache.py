@@ -648,7 +648,7 @@ class PagedAttentionMemoryHandler:
             self.config.hidden_size  # hidden states, shape [M, hidden_size]
             + self.num_attention_heads * head_dim  # query projection, shape [M, num_heads * head_dim]
             + 2 * self.num_key_value_heads * head_dim  # new K and V states
-            + self.kv_heads_at_peak * head_dim  # their copy in the K and V read back from the cache # TODO: optimize
+            + self.kv_numel_at_peak  # their copy in the K and V read back from the cache # TODO: optimize
         )
         io_bytes = self.io_multiplier * (
             7 * i  # bulk_input: [7, M] int32, packed as 7 rows
