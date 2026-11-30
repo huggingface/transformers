@@ -420,7 +420,6 @@ def routing_from_top_k(top_k_index, top_k_weights, num_experts):
     return RoutingData(gate_scal, hist, num_experts, num_top_k, expt_data), gather_indx, scatter_indx
 
 
-@use_kernel_forward_from_hub("MegaBlocksMoeMLP")
 class Mxfp4GptOssMLP(nn.Module):
     def __init__(self, router, experts):
         super().__init__()
