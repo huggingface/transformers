@@ -47,7 +47,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 checkpoint = "rwkv-rs/rwkv7-g1-st"
-subfolder = "rwkv7-g1l-1.5b-20261031-ctx34304"
+subfolder = "base/g1l/rwkv7-g1l-1.5b-20261031-ctx34304"
 tokenizer = AutoTokenizer.from_pretrained(checkpoint, subfolder=subfolder)
 model = AutoModelForCausalLM.from_pretrained(checkpoint, subfolder=subfolder, dtype=torch.bfloat16).cuda()
 inputs = tokenizer.apply_chat_template(

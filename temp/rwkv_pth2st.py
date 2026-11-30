@@ -194,7 +194,7 @@ def converted_tensor(tensor: torch.Tensor, expected_shape: torch.Size) -> torch.
 
 def expected_state_dict(config: RwkvConfig) -> dict[str, torch.Tensor]:
     with torch.device("meta"):
-        return RwkvForCausalLM(config).state_dict()
+        return {key: tensor.to(dtype=torch.bfloat16) for key, tensor in RwkvForCausalLM(config).state_dict().items()}
 
 
 def validate_plan(
@@ -235,8 +235,12 @@ def write_shards(
     output: Path,
     max_shard_size: str,
 ) -> None:
+    shard_tensors = {
+        target_key: tensor.to(dtype=state[target_to_source[target_key]].dtype)
+        for target_key, tensor in expected.items()
+    }
     split = split_torch_state_dict_into_shards(
-        expected,
+        shard_tensors,
         filename_pattern="model{suffix}.safetensors",
         max_shard_size=max_shard_size,
     )
