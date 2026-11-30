@@ -115,13 +115,17 @@ class Gemma4UnifiedAudioFeatureExtractor(SequenceFeatureExtractor):
             return_tensors (`str`, *optional*):
                 The type of tensors to return.
         """
-        # Normalize input to list of 1-D arrays
-        if isinstance(raw_speech, np.ndarray) and raw_speech.ndim == 1:
-            raw_speech = [raw_speech]
-        elif not isinstance(raw_speech, (list, tuple)):
-            raw_speech = [np.asarray(raw_speech)]
+        # Normalize input to a list of 1-D arrays
+        is_batched_numpy = isinstance(raw_speech, np.ndarray) and raw_speech.ndim > 1
+        is_batched_sequence = (
+            isinstance(raw_speech, (list, tuple))
+            and len(raw_speech) > 0
+            and isinstance(raw_speech[0], (np.ndarray, list, tuple))
+        )
+        if is_batched_numpy or is_batched_sequence:
+            raw_speech = [np.asarray(sample) for sample in raw_speech]
         else:
-            raw_speech = [np.asarray(s) for s in raw_speech]
+            raw_speech = [np.asarray(raw_speech)]
 
         # Extract features for each waveform
         all_features = [{"input_features": self._extract_waveform_features(waveform)[0]} for waveform in raw_speech]
