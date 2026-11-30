@@ -362,6 +362,73 @@ def moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
     )
 
 
+# The two kernels on weights quantized in MLX's affine format: each lane reads one packed 32-bit word a step (`32 / BITS`
+# values of one group), and a group's values dequantize as `scale * q + bias`, so a word's dot product is
+# `scale * sum(x * q) + bias * sum(x)`.
+_MOE_GATE_UP_AFFINE_SOURCE = """
+    constexpr int V = 32 / BITS, WORDS = H / V, GROUPS = H / G;
+    constexpr unsigned int MASK = (1u << BITS) - 1u;
+    const int index = {index}, warp = index / 32, lane = index % 32;
+    const int pairs = indices_shape[0] * indices_shape[1];
+    if (warp >= pairs * I) return;
+    const int pair = warp / I, column = warp % I, token = pair / indices_shape[1];
+    const int gate_row = int(indices[pair]) * 2 * I + column, up_row = gate_row + I;
+    float partial = 0.0f, up = 0.0f;
+    for (int word = lane; word < WORDS; word += 32) {{
+        const int start = word * V, group = start / G;
+        const unsigned int packed_gate = gate_up[gate_row * WORDS + word], packed_up = gate_up[up_row * WORDS + word];
+        float gate_dot = 0.0f, up_dot = 0.0f, sum = 0.0f;
+        for (int j = 0; j < V; ++j) {{
+            const float x = static_cast<float>(hidden[token * H + start + j]);
+            gate_dot += x * static_cast<float>((packed_gate >> (BITS * j)) & MASK);
+            up_dot += x * static_cast<float>((packed_up >> (BITS * j)) & MASK);
+            sum += x;
+        }}
+        partial += static_cast<float>(scales[gate_row * GROUPS + group]) * gate_dot
+            + static_cast<float>(biases[gate_row * GROUPS + group]) * sum;
+        up += static_cast<float>(scales[up_row * GROUPS + group]) * up_dot
+            + static_cast<float>(biases[up_row * GROUPS + group]) * sum;
+    }}
+    {warp_sum}
+    const float gate = partial;
+    partial = up;
+    {warp_sum}
+    if (lane == 0) out[pair * I + column] = static_cast<T>(gate / (1.0f + {exp}(-gate)) * partial);
+"""
+
+_MOE_DOWN_AFFINE_SOURCE = """
+    constexpr int V = 32 / BITS, WORDS = I / V, GROUPS = I / G;
+    constexpr unsigned int MASK = (1u << BITS) - 1u;
+    const int index = {index}, warp = index / 32, lane = index % 32;
+    const int tokens = indices_shape[0], top_k = indices_shape[1];
+    if (warp >= tokens * H) return;
+    const int token = warp / H, column = warp % H;
+    float total = 0.0f;
+    for (int k = 0; k < top_k; ++k) {{
+        const int pair = token * top_k + k, row = int(indices[pair]) * H + column;
+        float partial = 0.0f;
+        for (int word = lane; word < WORDS; word += 32) {{
+            const int start = word * V, group = start / G;
+            const unsigned int packed = down[row * WORDS + word];
+            float dot = 0.0f, sum = 0.0f;
+            for (int j = 0; j < V; ++j) {{
+                const float h = static_cast<float>(inner[pair * I + start + j]);
+                dot += h * static_cast<float>((packed >> (BITS * j)) & MASK);
+                sum += h;
+            }}
+            partial += static_cast<float>(scales[row * GROUPS + group]) * dot + static_cast<float>(biases[row * GROUPS + group]) * sum;
+        }}
+        {warp_sum}
+        total += partial * static_cast<float>(weights[pair]);
+    }}
+    if (lane == 0) out[token * H + column] = static_cast<T>(total);
+"""
+
+
+# Fewer on quantized weights: `gather_qmm` dequantizes each group once for all the pairs reading it
+_BATCHED_QUANTIZED_MOE_PAIRS = 32
+
+
 def quantized_moe_experts(
     hidden,
     top_k_index,
@@ -374,8 +441,44 @@ def quantized_moe_experts(
     down_biases,
     **format,
 ):
-    """`moe_experts` on weights `MLXQuantizer` quantized (`format`: their `group_size`, `bits` and `mode`): two
-    `gather_qmm`."""
+    """`moe_experts` on weights `MLXQuantizer` quantized (`format`: their `group_size`, `bits` and `mode`): up to
+    `_BATCHED_QUANTIZED_MOE_PAIRS` routed pairs in our two kernels on the GPU for the affine format at 2, 4 or 8 bits, two
+    `gather_qmm` otherwise."""
+    group_size, bits = format["group_size"], format["bits"]
+    inner, dim = down_scales.shape[-1] * group_size, hidden.shape[-1]
+    kernels = format["mode"] == "affine" and bits in (2, 4, 8) and group_size % (32 // bits) == 0
+    gate_up_kernel = kernels and _kernel(
+        "moe_gate_up_affine",
+        _MOE_GATE_UP_AFFINE_SOURCE,
+        ("hidden", "indices", "gate_up", "scales", "biases"),
+        ("out",),
+    )
+    if gate_up_kernel and top_k_index.size <= _BATCHED_QUANTIZED_MOE_PAIRS:
+        down_kernel = _kernel(
+            "moe_down_affine",
+            _MOE_DOWN_AFFINE_SOURCE,
+            ("inner", "indices", "weights", "down", "scales", "biases"),
+            ("out",),
+        )
+        template = [("T", hidden.dtype), ("H", dim), ("I", inner), ("BITS", bits), ("G", group_size)]
+        threads = top_k_index.size * inner * 32
+        routed = gate_up_kernel(
+            inputs=[hidden, top_k_index, gate_up, gate_up_scales, gate_up_biases],
+            template=template,
+            grid=(threads, 1, 1),
+            threadgroup=(min(256, threads), 1, 1),
+            output_shapes=[(top_k_index.size, inner)],
+            output_dtypes=[hidden.dtype],
+        )[0]
+        threads = top_k_index.shape[0] * dim * 32
+        return down_kernel(
+            inputs=[routed, top_k_index, top_k_weights, down, down_scales, down_biases],
+            template=template,
+            grid=(threads, 1, 1),
+            threadgroup=(min(256, threads), 1, 1),
+            output_shapes=[(top_k_index.shape[0], dim)],
+            output_dtypes=[hidden.dtype],
+        )[0]
 
     def project(weight, scales, biases):
         return lambda x, indices, many: mx.gather_qmm(
