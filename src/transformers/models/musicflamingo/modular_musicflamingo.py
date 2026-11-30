@@ -255,6 +255,30 @@ class MusicFlamingoModel(AudioFlamingo3Model):
         super().__init__(config)
         self.pos_emb = MusicFlamingoRotaryEmbedding(config)
 
+    def get_placeholder_mask(
+        self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor | None = None
+    ):
+        """
+        Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`. `audio_features` is optional since the
+        mask is needed before encoding the audio (to build the rotary time timestamps); the placeholder count is then
+        checked against the audio features in `_build_audio_timestamps`.
+        """
+        if input_ids is None:
+            special_audio_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_audio_mask = special_audio_mask.all(-1)
+        else:
+            special_audio_mask = input_ids == self.config.audio_token_id
+
+        special_audio_mask = special_audio_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+        if audio_features is not None:
+            torch_compilable_check(
+                inputs_embeds[special_audio_mask].numel() == audio_features.numel(),
+                f"Audio features and audio tokens do not match, tokens: {special_audio_mask[..., 0].sum()}, features: {audio_features.shape[0]}",
+            )
+        return special_audio_mask
+
     def _build_audio_timestamps(
         self,
         audio_token_mask: torch.BoolTensor,
@@ -304,7 +328,7 @@ class MusicFlamingoModel(AudioFlamingo3Model):
         input_features: torch.Tensor,
         input_features_mask: torch.Tensor,
         input_ids: torch.LongTensor | None = None,
-        audio_token_mask: torch.BoolTensor | None = None,
+        special_audio_mask: torch.BoolTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
@@ -312,13 +336,14 @@ class MusicFlamingoModel(AudioFlamingo3Model):
             Mask to avoid performing attention on padded feature indices.
         input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Token ids containing the audio token ID placeholders, for reconstructing rotary time embedding timestamps.
-            Ignored if `audio_token_mask` is passed.
-        audio_token_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Mask of the audio token placeholders, used instead of `input_ids` (e.g. when only `inputs_embeds` is
-            available).
+            Ignored if `special_audio_mask` is passed.
+        special_audio_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
+            Mask of the audio token placeholders, as returned by `get_placeholder_mask`. Used instead of `input_ids`,
+            e.g. when only `inputs_embeds` is available.
         """
-        if audio_token_mask is None:
-            audio_token_mask = input_ids == self.config.audio_token_id
+        audio_token_mask = (
+            special_audio_mask[..., 0] if special_audio_mask is not None else input_ids == self.config.audio_token_id
+        )
         audio_output = self.audio_tower(
             input_features,
             input_features_mask=input_features_mask,
@@ -362,21 +387,12 @@ class MusicFlamingoModel(AudioFlamingo3Model):
 
         audio_embeds = None
         if input_features is not None:
-            if input_ids is not None:
-                audio_token_mask = input_ids == self.config.audio_token_id
-            else:
-                audio_token_embed = self.get_input_embeddings()(
-                    torch.full((), self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
-                )
-                audio_token_mask = (inputs_embeds == audio_token_embed).all(-1)
+            special_audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
             audio_embeds = self.get_audio_features(
-                input_features, input_features_mask, audio_token_mask=audio_token_mask, return_dict=True
+                input_features, input_features_mask, special_audio_mask=special_audio_mask, return_dict=True
             ).pooler_output
 
             # replace text-audio token placeholders with audio embeddings
-            special_audio_mask = self.get_placeholder_mask(
-                input_ids, inputs_embeds=inputs_embeds, audio_features=audio_embeds
-            )
             inputs_embeds = inputs_embeds.masked_scatter(
                 special_audio_mask, audio_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             )
