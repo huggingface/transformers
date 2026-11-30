@@ -74,6 +74,10 @@ from transformers.utils import is_executorch_available
 EXPORT_SKIPS: dict[str, dict[str, str]] = {
     # Every backend, every variant.
     "all": {
+        "Llama4Model": ("Not supported for an old model, too much work if we refactor it like qwen."),
+        "Llama4ForConditionalGeneration": (
+            "Not supported for an old model, too much work if we refactor it like qwen."
+        ),
         "HunYuanVLModel": ("Dynamically pools image embeddings based on THW and has packed attention."),
         "HunYuanVLForConditionalGeneration": (
             "Dynamically pools image embeddings based on THW and has packed attention."
