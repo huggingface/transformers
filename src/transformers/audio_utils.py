@@ -1349,6 +1349,14 @@ def spectrogram_batch(
         elif log_mel == "log10":
             spectrogram = np.log10(spectrogram)
         elif log_mel == "dB":
+            if db_range is not None:
+                # Padding frames are discarded from the returned spectrograms
+                # below, so they must not influence the per-item maximum used
+                # for db_range clipping. Zeroing them (they are clipped to
+                # min_value inside the *_to_db_batch helpers) keeps a batched
+                # waveform identical to the same waveform processed alone.
+                for batch_idx, valid_frames in enumerate(true_num_frames):
+                    spectrogram[batch_idx, valid_frames:, :] = 0
             if power == 1.0:
                 spectrogram = amplitude_to_db_batch(spectrogram, reference, min_value, db_range)
             elif power == 2.0:

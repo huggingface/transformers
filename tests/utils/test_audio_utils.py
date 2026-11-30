@@ -491,6 +491,34 @@ class AudioUtilsFunctionTester(unittest.TestCase):
         # fmt: on
         self.assertTrue(np.allclose(spec[:64, 400], expected, atol=1e-5))
 
+    def test_spectrogram_batch_db_range_ignores_padding_frames(self):
+        # Frames that only exist because a waveform was padded to the longest
+        # entry in the batch are discarded from the result. They must not take
+        # part in the db_range clipping threshold either, otherwise a waveform's
+        # features change when an unrelated, longer waveform joins the batch.
+        short = np.array([0, 0, 0.25, 1], dtype=np.float32)
+        long = np.zeros(6, dtype=np.float32)
+        window = np.array([0, 0.5, 1, 0.5], dtype=np.float32)
+
+        for power in (1.0, 2.0):
+            kwargs = dict(
+                window=window,
+                frame_length=4,
+                hop_length=1,
+                center=False,
+                power=power,
+                log_mel="dB",
+                db_range=6.0,
+            )
+            expected = spectrogram(short, **kwargs)
+            np.testing.assert_allclose(spectrogram_batch([short], **kwargs)[0], expected, atol=1e-6)
+            np.testing.assert_allclose(spectrogram_batch([short, long], **kwargs)[0], expected, atol=1e-6)
+
+            kwargs["db_range"] = None
+            expected_no_range = spectrogram(short, **kwargs)
+            mixed_no_range = spectrogram_batch([short, long], **kwargs)[0]
+            np.testing.assert_allclose(mixed_no_range, expected_no_range, atol=1e-6)
+
     def test_spectrogram_batch_integration_test(self):
         waveform_list = self._load_datasamples(3)
 
