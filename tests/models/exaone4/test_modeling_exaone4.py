@@ -24,10 +24,13 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    backend_device_count,
+    get_cpu_ram_total_gib,
     require_flash_attn,
     require_torch,
     require_torch_accelerator,
     slow,
+    torch_device,
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
@@ -138,8 +141,19 @@ class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def test_model_generation_long_flash(self):
         EXPECTED_OUTPUT_TOKEN_IDS = [433, 9055]
         input_ids = [433, 9055] * 2048
+        # `device_map="auto"` fills the GPUs, leaving no room for the activations of this long (4096 tokens) input on
+        # multi-GPU runners: keep 30% of each GPU free
+        n = backend_device_count(torch_device)
+        torch_accel = getattr(torch, torch_device)
+        per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+        max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+        max_memory["cpu"] = f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"
         model = Exaone4ForCausalLM.from_pretrained(
-            self.TEST_MODEL_ID, device_map="auto", dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+            self.TEST_MODEL_ID,
+            device_map="auto",
+            max_memory=max_memory,
+            dtype=torch.bfloat16,
+            attn_implementation="flash_attention_2",
         )
         input_ids = torch.tensor([input_ids]).to(model.model.embed_tokens.weight.device)
 
