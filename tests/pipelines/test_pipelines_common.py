@@ -1077,6 +1077,43 @@ class CustomPipelineTest(unittest.TestCase):
 
         self.assertIsInstance(mask_generator, MaskGenerationPipeline)  # Assert successful loading
 
+    @require_torch
+    def test_custom_decision_pipeline_not_overridden_by_builtin_mapping(self):
+        # Regression test for https://github.com/huggingface/transformers/issues/51490
+        from unittest.mock import MagicMock, patch
+
+        from transformers.models.auto.modeling_auto import MODEL_FOR_DECISION_MAPPING
+        from transformers.pipelines import MODEL_FOR_DECISION_MAPPING as PIPELINE_DECISION_MAPPING
+
+        config_cls = next(iter(MODEL_FOR_DECISION_MAPPING.keys()))
+        config = config_cls()
+        config.custom_pipelines = {
+            "decision": {
+                "impl": "custom_decision.CustomDecisionPipeline",
+                "pt": ("AutoModel",),
+            }
+        }
+
+        captured_model_classes = {}
+        fake_model = MagicMock()
+        fake_model.config = config
+        fake_pipeline_cls = MagicMock(return_value=MagicMock())
+
+        def fake_load_model(model, model_classes=None, **kwargs):
+            captured_model_classes["value"] = model_classes
+            return fake_model
+
+        with (
+            patch("transformers.pipelines.resolve_revision", return_value="main"),
+            patch("transformers.pipelines.get_class_from_dynamic_module", return_value=fake_pipeline_cls),
+            patch("transformers.pipelines.load_model", side_effect=fake_load_model),
+            patch("transformers.pipelines.load_tokenizer", return_value=None),
+        ):
+            pipeline("decision", model="fake/custom-decision-repo", config=config, trust_remote_code=True)
+
+        self.assertEqual(captured_model_classes["value"], ("AutoModel",))
+        self.assertNotEqual(captured_model_classes["value"], (PIPELINE_DECISION_MAPPING[config_cls],))
+
 
 @require_torch
 @is_staging_test
