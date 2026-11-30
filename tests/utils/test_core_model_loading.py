@@ -1844,6 +1844,28 @@ class TestConversionMapping(unittest.TestCase):
         self.assertIn("encoder", scope_prefixes)
         self.assertIn("decoder", scope_prefixes)
 
+    def test_child_with_same_model_type_as_root_is_skipped(self):
+        """When the root model claims a model_type unscoped, a nested child with the
+        same model_type must NOT produce a second (incorrectly scoped) copy of those
+        transforms — the root's unscoped transforms already cover all keys."""
+
+        class _TstChildSame(PreTrainedModel): ...
+
+        class _TstRootSame(PreTrainedModel): ...
+
+        register_checkpoint_conversion_mapping(
+            "_tst_root_child_shared", [WeightRenaming(r"^w", "renamed_w")], overwrite=True
+        )
+
+        child = _TstChildSame(PreTrainedConfig(model_type="_tst_root_child_shared"))
+        root = _TstRootSame(PreTrainedConfig(model_type="_tst_root_child_shared"))
+        root.submodel = child
+
+        transforms = get_model_conversion_mapping(root, add_legacy=False)
+        # Only one unscoped transform (from the root); child must be suppressed.
+        self.assertEqual(len(transforms), 1)
+        self.assertIsNone(transforms[0].scope_prefix)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -116,6 +117,7 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "qwen3_5_moe_text": "qwen3_5_text",
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
+    "pi05": "pi0",
     # class-based mappings
     "AriaModel": "LlavaModel",
     "PaliGemmaModel": "LlavaModel",
@@ -695,16 +697,12 @@ def _build_checkpoint_conversion_mapping():
             ),
             # Unfuse qkv and apply rope permutation
             WeightConverter(
-                source_patterns=["wqkv.weight"],
-                target_patterns=["attn.q_proj.weight", "attn.k_proj.weight", "attn.v_proj.weight"],
-                operations=[
-                    Chunk(dim=0),
-                    PermuteForRope(subconfig_key="vision_config", permute_layer_names=["q_proj", "k_proj"]),
+                source_patterns=[r"wqkv"],
+                target_patterns=[
+                    r"attn.q_proj",
+                    r"attn.k_proj",
+                    r"attn.v_proj",
                 ],
-            ),
-            WeightConverter(
-                source_patterns=["wqkv.bias"],
-                target_patterns=["attn.q_proj.bias", "attn.k_proj.bias", "attn.v_proj.bias"],
                 operations=[
                     Chunk(dim=0),
                     PermuteForRope(subconfig_key="vision_config", permute_layer_names=["q_proj", "k_proj"]),
@@ -1275,6 +1273,7 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(
                 source_patterns=r"action_time_mlp_out", target_patterns="embed_action_time.action_time_mlp_out"
             ),
+            WeightRenaming(source_patterns=r"^time_mlp_(in|out)", target_patterns=r"embed_action_time.time_mlp_\1"),
             WeightRenaming(source_patterns=r"^paligemma_with_expert.paligemma.model", target_patterns="model.vlm"),
             WeightRenaming(source_patterns=r"^paligemma_with_expert.gemma_expert.model", target_patterns="model.dit"),
             # Weight on the hub have only `lm_head` saved, but PI0 doesn't create any lm-head initialized!
@@ -2365,6 +2364,7 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming("post_attn_norm", "post_self_attn_layernorm"),
         WeightRenaming("post_ffn_norm", "post_mlp_layernorm"),
     ]
+    mapping["kolibri1_1"] = mapping["kolibri1"].copy()
 
     mapping["mimo_v2_flash"] = mapping["qwen2_moe"].copy()
     mapping["mimo_v2_flash"] += [
@@ -2710,20 +2710,6 @@ def _build_checkpoint_conversion_mapping():
         *inkling2_loop_experts,
     ] + inkling2_text
 
-    # A `PreTrainedModel` that is its own root's base model (`XModel` under `XForY`) is never scoped: its transforms
-    # are the root's, unscoped. So they are baked into the `XForY` entry here rather than emitted a second time there.
-    mapping["vit"] = mapping["ViTModel"].copy()
-    mapping["DetrForObjectDetection"] = mapping["DetrModel"].copy()
-    # `LlavaModel`'s `^language_model.model` applies to the keys the `llava` entry has just prefixed: unscoped, the
-    # anchors must carry that prefix (and the bare form, for a `BaseModel` checkpoint loaded into a `ForXXX` one).
-    llava_model_renames = [
-        WeightRenaming(r"^model\.language_model\.model", "model.language_model"),
-        WeightRenaming(r"^language_model\.model", "language_model"),
-    ]
-    mapping["llava"] = mapping["llava"] + llava_model_renames
-    mapping["llava_next"] = mapping["llava_next"] + llava_model_renames
-    mapping["mllama"] = mapping["mllama"] + llava_model_renames
-
     for model_type, base_pattern in _MODEL_TO_CONVERSION_PATTERN.items():
         if model_type in mapping:
             continue
@@ -2793,6 +2779,7 @@ def extract_weight_conversions_for_model(
 def get_model_conversion_mapping(
     model: PreTrainedModel,
     key_mapping: dict[str, str] | None = None,
+    hf_quantizer: HfQuantizer | None = None,
     add_legacy: bool = True,
 ) -> list[WeightTransform]:
     """
@@ -2801,7 +2788,10 @@ def get_model_conversion_mapping(
 
     Each `PreTrainedModel` sub-module is looked up by class name then
     `model_type`.  Root transforms are applied globally; sub-module transforms
-    have their `scope_prefix` set so they only match keys under that prefix.
+    have their `scope_prefix` set so they only match keys under that prefix.  After any
+    sub-module is processed, both its class name and `model_type` are marked
+    seen to prevent `XForY` / `XModel` pairs from applying the same mapping
+    twice via different lookup paths.
     """
     from .modeling_utils import PreTrainedModel
 
@@ -2811,6 +2801,14 @@ def get_model_conversion_mapping(
     # Load models with explicit, user-provided key mapping
     if key_mapping is not None:
         weight_conversions = [WeightRenaming(source_patterns=k, target_patterns=v) for k, v in key_mapping.items()]
+
+    # Maps each identifier (class name or model_type) to the module paths that have
+    # already claimed it.  A later module is skipped only when one of those paths is
+    # an ancestor of the current module path — siblings are never ancestors of each
+    # other, so two sibling sub-models with the same model_type both get their own
+    # scoped transforms.  A child is an ancestor of everything nested under it, which
+    # prevents a parent's transforms from being duplicated with a scoped copy for the child.
+    seen_identifiers: defaultdict[str, list[str]] = defaultdict(list)
 
     for module_name, submodule in model.named_modules():
         # Skip if it's not a submodel
@@ -2829,32 +2827,52 @@ def get_model_conversion_mapping(
         ):
             continue
 
-        # Class name takes priority — a class-specific mapping replaces the model_type one, e.g. `LlavaModel`
-        # nested under `LlavaForConditionalGeneration` gets only its own, not "llava"'s as well.
+        # Skip if an ancestor already claimed this class (its unscoped transforms already cover this subtree).
+        if any(seen == "" or module_name.startswith(seen + ".") for seen in seen_identifiers[class_name]):
+            continue
+
+        # Class name takes priority — a class-specific mapping bypasses the model_type
+        # deduplication check (e.g. LlavaModel nested inside LlavaForConditionalGeneration
+        # must still get its own scoped mapping even after "llava" is marked seen).
         conversions = get_checkpoint_conversion_mapping(class_name)
-        if conversions is None and model_type is not None:
-            conversions = get_checkpoint_conversion_mapping(model_type)
+        found_via_class = conversions is not None
+
+        if not found_via_class:
+            # Same ancestor check as above, but via model_type for modules without a class-specific mapping.
+            if model_type and any(
+                seen == "" or module_name.startswith(seen + ".") for seen in seen_identifiers[model_type]
+            ):
+                continue
+            if model_type is not None:
+                conversions = get_checkpoint_conversion_mapping(model_type)
 
         if conversions is None:
             continue
 
-        if module_name != "":
+        is_root_model = module_name == ""
+        if not is_root_model:
             # Scope each transform so it only matches keys under this sub-module's prefix - but we still allow to
             # arbitrary add/remove base_model_prefix to load ForXXX model from BaseModel and the opposite
             # Note that we need 2 removeprefix calls here, as only one level of nesting would not have the ending dot to module_name
             scope_prefix = module_name.removeprefix(model.base_model_prefix)
             scope_prefix = scope_prefix.removeprefix(".")
-            # An empty scope is the same as `scope_prefix=None`: it applies to the whole model, which is the root's
-            # job (`XModel` under its own `XForY` repeats its mapping otherwise). Those mappings are baked into the
-            # `XForY` entries below, see `_build_checkpoint_conversion_mapping`.
-            if scope_prefix == "":
-                continue
             for transform in conversions:
                 transform.scope_prefix = scope_prefix
                 transform.base_model_prefix = model.base_model_prefix
         weight_conversions.extend(conversions)
 
+        seen_identifiers[class_name].append(module_name)
+        # Only record model_type when the hit was via model_type. When the hit was via
+        # class name, other sub-modules sharing the same model_type but without a
+        # class-specific mapping (e.g. DetrModel under DetrForSegmentation) must still
+        # be reachable so their base transforms are picked up and scoped.
+        if not found_via_class and model_type:
+            seen_identifiers[model_type].append(module_name)
+
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))
+
+    if hf_quantizer is not None:
+        weight_conversions = hf_quantizer.update_weight_conversions(weight_conversions, model)
 
     return weight_conversions
