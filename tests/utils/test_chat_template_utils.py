@@ -929,6 +929,32 @@ class JsonSchemaGeneratorTest(unittest.TestCase):
         self.assertEqual(get_json_schema(Tool.fn)["function"], expected_schema)
         self.assertEqual(get_json_schema(Tool().fn)["function"], expected_schema)
 
+    def test_bound_method_with_annotated_receiver(self):
+        class Tool:
+            def fn(self: object, x: int) -> int:
+                """Test function.
+
+                Args:
+                    x: The input.
+                """
+                return x
+
+            class_fn = classmethod(fn)
+
+        expected_schema = {
+            "name": "fn",
+            "description": "Test function.",
+            "parameters": {
+                "type": "object",
+                "properties": {"x": {"type": "integer", "description": "The input."}},
+                "required": ["x"],
+            },
+            "return": {"type": "integer"},
+        }
+        for method in (Tool().fn, Tool.class_fn):
+            with self.subTest(method=method):
+                self.assertEqual(get_json_schema(method)["function"], expected_schema)
+
     def test_everything_all_at_once(self):
         def fn(x: str, y: list[str | int] | None, z: tuple[str | int, str] = (42, "hello")) -> tuple[int, str]:
             """
