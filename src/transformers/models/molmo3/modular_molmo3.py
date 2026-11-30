@@ -62,7 +62,7 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import capture_outputs
 from ...video_utils import VideoInput, VideoMetadata
-from ..llama.modeling_llama import LlamaDecoderLayer, LlamaModel
+from ..llama.modeling_llama import LlamaDecoderLayer
 from ..molmo2.configuration_molmo2 import (
     Molmo2AdapterConfig,
     Molmo2Config,
@@ -79,6 +79,7 @@ from ..molmo2.modeling_molmo2 import (
     Molmo2Model,
     Molmo2PreTrainedModel,
     Molmo2RMSNorm,
+    Molmo2TextModel,
     Molmo2VisionAttention,
     Molmo2VisionModel,
 )
@@ -90,6 +91,7 @@ from ..olmo2.modeling_olmo2 import (
     apply_rotary_pos_emb,  # noqa: F401
     rotate_half,
 )
+from ..swin2sr.modeling_swin2sr import UpsampleOneStep
 from .generation_molmo3 import Molmo3GenerationMixin, Molmo3GroundingCache, Molmo3GroundingState
 
 
@@ -330,7 +332,7 @@ class Molmo3Attention(Molmo2Attention):
     as in Olmo2 (see `apply_rotary_pos_emb`), since `Molmo3RotaryEmbedding` returns float32 tables."""
 
 
-# The decoder layer inherited from Llama uses it; without it, the converter would copy the Llama MLP (with `mlp_bias`)
+# The decoder layer inherited from Llama uses it. Without it, the converter would copy the Llama MLP.
 class Molmo3MLP(Molmo2MLP):
     pass
 
@@ -348,6 +350,21 @@ class Molmo3PreTrainedModel(Molmo2PreTrainedModel):
             init.zeros_(module.bias)
 
 
+class Molmo3VisionAttention(Molmo2VisionAttention):
+    def __init__(
+        self,
+        config: Molmo3VisionConfig | Molmo3AdapterConfig,
+        hidden_size: int | None = None,
+        use_output_projection: bool = True,
+    ):
+        super().__init__(config, hidden_size=hidden_size)
+        self.o_proj = (
+            nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias)
+            if use_output_projection
+            else nn.Identity()
+        )
+
+
 @auto_docstring
 class Molmo3VisionModel(Molmo2VisionModel):
     pass
@@ -363,7 +380,6 @@ class Molmo3PoolingPositionEmbedding(nn.Module):
         )
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        """`(num_tokens, num_subpatches, hidden_size)` -> the same, with the embedding of each slot added."""
         return features + self.bias[None, : features.shape[-2]].to(features.dtype)
 
 
@@ -371,31 +387,20 @@ class Molmo3ImageProjectorMLP(Molmo2ImageProjectorMLP):
     pass
 
 
-class Molmo3PoolingAttention(Molmo2VisionAttention):
-    """Single-query cross-attention pooling over the slots of a pooling window, without output projection."""
-
-    def __init__(self, config: Molmo3AdapterConfig):
-        hidden_size = config.hidden_size * len(config.vision_feature_layer)
-        super().__init__(config, hidden_size=hidden_size)
-        self.o_proj = nn.Identity()
-
-
 @auto_docstring(
     custom_intro="""
-    The Molmo3 vision adapter: pools ViT patch features with a single-query attention layer and projects them into the
-    language model's embedding space.
+    Pools ViT patch features with a single-query attention layer and projects them into the language model's embedding space.
     """
 )
 class Molmo3Adapter(Molmo2Adapter):
-    _no_split_modules = ["Molmo3PoolingAttention"]
-    _can_record_outputs = {"attentions": Molmo3PoolingAttention}
-
     def __init__(self, config: Molmo3AdapterConfig):
-        Molmo3PreTrainedModel.__init__(self, config)
-        self.image_pooling_2d = Molmo3PoolingAttention(config)
-        self.image_projector = Molmo3ImageProjectorMLP(config)
+        super().__init__(config)
+        pooling_input_dim = config.hidden_size * len(config.vision_feature_layer)
+        self.image_pooling_2d = Molmo3VisionAttention(
+            config, hidden_size=pooling_input_dim, use_output_projection=False
+        )
+
         self.positional_embeddings = Molmo3PoolingPositionEmbedding(config)
-        self.post_init()
 
     @merge_with_config_defaults
     @capture_outputs
@@ -456,23 +461,12 @@ class Molmo3PatchPositionEmbedding(nn.Module):
         return self.proj(embedding.flatten(-2).to(self.proj.weight.dtype))
 
 
-class Molmo3TextModel(LlamaModel):
-    config: Molmo3TextConfig
-
+class Molmo3TextModel(Molmo2TextModel):
     def __init__(self, config: Molmo3TextConfig):
-        Molmo3PreTrainedModel.__init__(self, config)
-        self.vocab_size = config.vocab_size
+        super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        # trf-ignore: TRF034 (false positive: LlamaDecoderLayer subclasses GradientCheckpointingLayer)
-        self.layers = nn.ModuleList(
-            [Molmo3DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
-        )
-        self.norm = Molmo3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.rotary_emb = Molmo3RotaryEmbedding(config)
-        self.gradient_checkpointing = False
-
-        # Initialize weights and apply final processing
-        self.post_init()
+        del self.rotary_emb_unscaled
+        del self.rope_types
 
     @merge_with_config_defaults
     @capture_outputs
@@ -588,25 +582,21 @@ class Molmo3SubpatchConv(nn.Module):
 MASK_EDGES = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
 
-class Molmo3MaskAffinity(nn.Module):
+class Molmo3MaskAffinity(UpsampleOneStep):
     """Per-location edge weights used to diffuse the mask logits, predicted from the image alone."""
 
     def __init__(self, config: Molmo3Config):
-        super().__init__()
-        self.upscale = config.subpatch_location_size
-        self.conv = nn.Conv2d(
-            config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
-            len(MASK_EDGES) * config.subpatch_location_size**2,
-            3,
-            padding=1,
-        )
+        scale = config.subpatch_location_size
+        in_channels = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
+        out_channels = len(MASK_EDGES)
+        super().__init__(scale, in_channels, out_channels)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """`(num_patch_grids, grid * grid, input_size)` -> `(num_patch_grids, 8, grid * upscale, grid * upscale)`."""
         num_patch_grids, num_patches, hidden_size = features.shape
         grid = math.isqrt(num_patches)
         x = features.reshape(num_patch_grids, grid, grid, hidden_size).permute(0, 3, 1, 2)
-        return F.pixel_shuffle(self.conv(x), self.upscale)
+        return super().forward(x)
 
 
 class Molmo3GroundingEmbedding(nn.Module):
@@ -1821,8 +1811,13 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
     return_mm_token_type_ids = True
-    # TODO: write list explicitly
-    skip_tensor_conversion = [*ProcessorMixin.skip_tensor_conversion, "image_layouts", "video_layouts", "layouts"]
+    skip_tensor_conversion = [
+        "video_metadata",
+        "text_replacement_offsets",
+        "image_layouts",
+        "video_layouts",
+        "layouts",
+    ]
 
     # Every grounding tag the model writes. Boxes, center-point tracks and `dopoints` are not decoded.
     grounding_tags = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
@@ -2592,7 +2587,7 @@ class Molmo3Processor(ProcessorMixin):
         is_patch = token_patch_indices >= 0
         rows, cols = layout["patch_positions"].to(scores.device)[token_patch_indices[is_patch], 1:].unbind(-1)
 
-        # The scores of the `n x n` locations of each ViT patch, at its position in the patch grid
+        # The scores of the `subpatch_location_size x subpatch_location_size` locations of each subpatch, at its position in the patch grid
         score = scores.new_zeros(num_rows, subpatch_location_size, num_cols, subpatch_location_size)
         score[rows, :, cols, :] = scores[is_patch].reshape(-1, subpatch_location_size, subpatch_location_size)
         score = score.reshape(num_rows * subpatch_location_size, num_cols * subpatch_location_size)

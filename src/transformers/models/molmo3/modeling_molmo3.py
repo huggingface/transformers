@@ -429,24 +429,14 @@ class Molmo3PreTrainedModel(PreTrainedModel):
             init.zeros_(module.bias)
 
 
-class Molmo3VisionMLP(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.activation_fn = ACT2FN[config.hidden_act]
-        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
-        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.fc1(hidden_states)
-        hidden_states = self.activation_fn(hidden_states)
-        hidden_states = self.fc2(hidden_states)
-        return hidden_states
-
-
 # Modular automatically inherits RoPE, hence no inheritance for now
 class Molmo3VisionAttention(nn.Module):
-    def __init__(self, config: Molmo3VisionConfig | Molmo3AdapterConfig, hidden_size: int | None = None):
+    def __init__(
+        self,
+        config: Molmo3VisionConfig | Molmo3AdapterConfig,
+        hidden_size: int | None = None,
+        use_output_projection: bool = True,
+    ):
         super().__init__()
         self.config = config
         self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
@@ -463,8 +453,10 @@ class Molmo3VisionAttention(nn.Module):
         self.v_proj = nn.Linear(
             hidden_size or config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
         )
-        self.o_proj = nn.Linear(
-            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+        self.o_proj = (
+            nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias)
+            if use_output_projection
+            else nn.Identity()
         )
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -505,6 +497,21 @@ class Molmo3VisionAttention(nn.Module):
         attn_output = self.o_proj(attn_output)
 
         return attn_output, attn_weights
+
+
+class Molmo3VisionMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.activation_fn = ACT2FN[config.hidden_act]
+        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
+        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.fc1(hidden_states)
+        hidden_states = self.activation_fn(hidden_states)
+        hidden_states = self.fc2(hidden_states)
+        return hidden_states
 
 
 class Molmo3VisionEncoderLayer(GradientCheckpointingLayer):
@@ -589,7 +596,6 @@ class Molmo3PoolingPositionEmbedding(nn.Module):
         )
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        """`(num_tokens, num_subpatches, hidden_size)` -> the same, with the embedding of each slot added."""
         return features + self.bias[None, : features.shape[-2]].to(features.dtype)
 
 
@@ -609,86 +615,25 @@ class Molmo3ImageProjectorMLP(nn.Module):
         return down_proj
 
 
-# Modular automatically inherits RoPE, hence no inheritance for now
-class Molmo3PoolingAttention(nn.Module):
-    """Single-query cross-attention pooling over the slots of a pooling window, without output projection."""
-
-    def __init__(self, config: Molmo3AdapterConfig):
-        super().__init__()
-        hidden_size = config.hidden_size * len(config.vision_feature_layer)
-        self.config = config
-        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
-        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
-        self.scaling = self.head_dim**-0.5
-        self.attention_dropout = config.attention_dropout
-        self.is_causal = False
-        self.q_proj = nn.Linear(
-            hidden_size or config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.k_proj = nn.Linear(
-            hidden_size or config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.v_proj = nn.Linear(
-            hidden_size or config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.o_proj = nn.Identity()
-
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        encoder_hidden_states = hidden_states if encoder_hidden_states is None else encoder_hidden_states
-
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)
-        key_value_shape = (*encoder_hidden_states.shape[:-1], -1, self.head_dim)
-
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        key_states = self.k_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2)
-        value_states = self.v_proj(encoder_hidden_states).view(key_value_shape).transpose(1, 2)
-
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
-
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            is_causal=self.is_causal,
-            scaling=self.scaling,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            **kwargs,
-        )
-
-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
-
-        return attn_output, attn_weights
-
-
 @auto_docstring(
     custom_intro="""
-    The Molmo3 vision adapter: pools ViT patch features with a single-query attention layer and projects them into the
-    language model's embedding space.
+    Pools ViT patch features with a single-query attention layer and projects them into the language model's embedding space.
     """
 )
 class Molmo3Adapter(Molmo3PreTrainedModel):
     config: Molmo3AdapterConfig
     input_modalities = ("image",)
-    _no_split_modules = ["Molmo3PoolingAttention"]
-    _can_record_outputs = {"attentions": Molmo3PoolingAttention}
+    _no_split_modules = ["Molmo3VisionAttention"]
+    _can_record_outputs = {"attentions": Molmo3VisionAttention}
 
     def __init__(self, config: Molmo3AdapterConfig):
         super().__init__(config)
-        self.image_pooling_2d = Molmo3PoolingAttention(config)
+        pooling_input_dim = config.hidden_size * len(config.vision_feature_layer)
+        self.image_pooling_2d = Molmo3VisionAttention(
+            config, hidden_size=pooling_input_dim, use_output_projection=False
+        )
         self.image_projector = Molmo3ImageProjectorMLP(config)
+
         self.positional_embeddings = Molmo3PoolingPositionEmbedding(config)
         self.post_init()
 
@@ -889,20 +834,22 @@ class Molmo3MaskAffinity(nn.Module):
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.upscale = config.subpatch_location_size
-        self.conv = nn.Conv2d(
-            config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
-            len(MASK_EDGES) * config.subpatch_location_size**2,
-            3,
-            padding=1,
-        )
+        scale = config.subpatch_location_size
+        in_channels = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
+        out_channels = len(MASK_EDGES)
+
+        self.conv = nn.Conv2d(in_channels, (scale**2) * out_channels, 3, 1, 1)
+        self.pixel_shuffle = nn.PixelShuffle(scale)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """`(num_patch_grids, grid * grid, input_size)` -> `(num_patch_grids, 8, grid * upscale, grid * upscale)`."""
         num_patch_grids, num_patches, hidden_size = features.shape
         grid = math.isqrt(num_patches)
         x = features.reshape(num_patch_grids, grid, grid, hidden_size).permute(0, 3, 1, 2)
-        return F.pixel_shuffle(self.conv(x), self.upscale)
+        x = self.conv(x)
+        x = self.pixel_shuffle(x)
+
+        return x
 
 
 class Molmo3GroundingEmbedding(nn.Module):

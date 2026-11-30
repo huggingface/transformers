@@ -41,8 +41,13 @@ from ...video_utils import VideoInput
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
     return_mm_token_type_ids = True
-    # TODO: write list explicitly
-    skip_tensor_conversion = [*ProcessorMixin.skip_tensor_conversion, "image_layouts", "video_layouts", "layouts"]
+    skip_tensor_conversion = [
+        "video_metadata",
+        "text_replacement_offsets",
+        "image_layouts",
+        "video_layouts",
+        "layouts",
+    ]
 
     # Every grounding tag the model writes. Boxes, center-point tracks and `dopoints` are not decoded.
     grounding_tags = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
@@ -812,7 +817,7 @@ class Molmo3Processor(ProcessorMixin):
         is_patch = token_patch_indices >= 0
         rows, cols = layout["patch_positions"].to(scores.device)[token_patch_indices[is_patch], 1:].unbind(-1)
 
-        # The scores of the `n x n` locations of each ViT patch, at its position in the patch grid
+        # The scores of the `subpatch_location_size x subpatch_location_size` locations of each subpatch, at its position in the patch grid
         score = scores.new_zeros(num_rows, subpatch_location_size, num_cols, subpatch_location_size)
         score[rows, :, cols, :] = scores[is_patch].reshape(-1, subpatch_location_size, subpatch_location_size)
         score = score.reshape(num_rows * subpatch_location_size, num_cols * subpatch_location_size)
