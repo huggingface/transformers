@@ -16,6 +16,7 @@ Utility that performs several consistency checks on the repo. This includes:
 - checking all models are properly defined in the __init__ of models/
 - checking all models are in the main __init__
 - checking all models are properly tested
+- checking all image processors are properly tested
 - checking all object in the main __init__ are documented
 - checking all models are in at least one auto class
 - checking all the auto mapping are properly defined (no typos, importable)
@@ -61,6 +62,7 @@ CHECKER_CONFIG = {
         "src/transformers/models/auto/*.py",
         "src/transformers/**/__init__.py",
         "tests/**/test_modeling_*.py",
+        "tests/**/test_image_processing_*.py",
         "docs/**/*.md",
     ],
     "check_args": [],
@@ -223,6 +225,18 @@ IGNORE_NON_TESTED = [
     "CsmBackboneModel",
     "PeAudioVideoModel",  # FIXME @eustlib, model isn't covered as backbone
     "OmniASRAudioModel",  # Building part of bigger (tested) model. Tested implicitly through OmniASRForConditionalGeneration.
+]
+
+# Update this list for models that define an image processor without a dedicated
+# `tests/models/<model>/test_image_processing_<model>.py` file.
+# Being in this list is an exception and should **not** be the rule.
+IGNORE_NON_TESTED_IMAGE_PROCESSORS = [
+    "glm46v",
+    "glm_image",
+    "glmga",
+    "minimax_m3_vl",
+    "pp_formulanet",
+    "rf_detr",
 ]
 
 # Update this list with test files that don't have a tester with a `all_model_classes` variable and which don't
@@ -920,6 +934,48 @@ def check_all_models_are_tested():
         raise Exception(f"There were {len(failures)} failures:\n" + "\n".join(failures))
 
 
+def check_all_image_processors_are_tested():
+    """Check all models defining an image processor have a dedicated image processor test file."""
+    models_dir = Path(PATH_TO_TRANSFORMERS) / "models"
+    tests_models_dir = Path(PATH_TO_TESTS) / "models"
+    ignored = set(IGNORE_NON_TESTED_IMAGE_PROCESSORS)
+
+    models_with_image_processors = sorted(
+        model_dir.name
+        for model_dir in models_dir.iterdir()
+        if model_dir.is_dir()
+        and model_dir.name not in ("auto", "deprecated")
+        and not model_dir.name.startswith("_")
+        and any(p.is_file() for p in model_dir.glob("image_processing_*.py"))
+    )
+
+    failures = []
+    for model_name in models_with_image_processors:
+        expected_test_file = tests_models_dir / model_name / f"test_image_processing_{model_name}.py"
+        if not expected_test_file.is_file():
+            if model_name not in ignored:
+                failures.append(
+                    f"`{model_name}` defines an image processor in `{models_dir / model_name}` but is missing "
+                    f"`{expected_test_file}`. Add image processor tests or, if intentional, add `{model_name}` to "
+                    "`IGNORE_NON_TESTED_IMAGE_PROCESSORS` in `utils/check_repo.py`."
+                )
+        elif model_name in ignored:
+            failures.append(
+                f"`{model_name}` is listed in `IGNORE_NON_TESTED_IMAGE_PROCESSORS` but `{expected_test_file}` "
+                "already exists. Remove it from `IGNORE_NON_TESTED_IMAGE_PROCESSORS` in `utils/check_repo.py`."
+            )
+
+    for model_name in sorted(ignored - set(models_with_image_processors)):
+        failures.append(
+            f"`{model_name}` is listed in `IGNORE_NON_TESTED_IMAGE_PROCESSORS` but does not define an image "
+            f"processor in `{models_dir}`. Remove it from `IGNORE_NON_TESTED_IMAGE_PROCESSORS` in "
+            "`utils/check_repo.py`."
+        )
+
+    if failures:
+        raise Exception(f"There were {len(failures)} failures:\n" + "\n".join(failures))
+
+
 def get_all_auto_configured_models() -> list[str]:
     """Return the list of all models in at least one auto class."""
     result = set()  # To avoid duplicates we concatenate all model classes in a set.
@@ -1466,6 +1522,8 @@ def check_repo_quality():
     print("    - checking all models have tests.")
     check_all_decorator_order()
     check_all_models_are_tested()
+    print("    - checking all image processors have tests.")
+    check_all_image_processors_are_tested()
     print("    - checking all objects have documentation.")
     check_all_objects_are_documented()
     print("    - checking all models are in at least one auto class.")

@@ -149,3 +149,63 @@ def make_nested_model():
             with patch_transformers_path(root / "src" / "transformers"):
                 with self.assertRaisesRegex(Exception, "FooModel"):
                     check_repo.check_models_have_kwargs()
+
+    def _write_file(self, path: Path, content: str = "") -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def test_check_all_image_processors_are_tested_passes_when_present_or_ignored(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self._write_file(root / "src/transformers/models/foo/image_processing_foo.py")
+            self._write_file(root / "tests/models/foo/test_image_processing_foo.py")
+            self._write_file(root / "src/transformers/models/bar/image_processing_bar.py")
+            # Models without their own image_processing_*.py (e.g. reusing another model's) are skipped.
+            self._write_file(root / "src/transformers/models/baz/modeling_baz.py")
+            self._write_file(root / "src/transformers/models/auto/image_processing_auto.py")
+            self._write_file(root / "src/transformers/models/deprecated/old/image_processing_old.py")
+
+            with (
+                patch_transformers_path(root / "src" / "transformers"),
+                patch.object(check_repo, "PATH_TO_TESTS", str(root / "tests")),
+                patch.object(check_repo, "IGNORE_NON_TESTED_IMAGE_PROCESSORS", ["bar"]),
+            ):
+                check_repo.check_all_image_processors_are_tested()
+
+    def test_check_all_image_processors_are_tested_fails_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self._write_file(root / "src/transformers/models/foo/image_processing_foo.py")
+            self._write_file(root / "src/transformers/models/bar/image_processing_pil_bar.py")
+
+            with (
+                patch_transformers_path(root / "src" / "transformers"),
+                patch.object(check_repo, "PATH_TO_TESTS", str(root / "tests")),
+                patch.object(check_repo, "IGNORE_NON_TESTED_IMAGE_PROCESSORS", []),
+            ):
+                with self.assertRaises(Exception) as ctx:
+                    check_repo.check_all_image_processors_are_tested()
+
+            message = str(ctx.exception)
+            self.assertIn("test_image_processing_foo.py", message)
+            self.assertIn("test_image_processing_bar.py", message)
+
+    def test_check_all_image_processors_are_tested_fails_on_stale_allowlist(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self._write_file(root / "src/transformers/models/foo/image_processing_foo.py")
+            self._write_file(root / "tests/models/foo/test_image_processing_foo.py")
+
+            with (
+                patch_transformers_path(root / "src" / "transformers"),
+                patch.object(check_repo, "PATH_TO_TESTS", str(root / "tests")),
+                patch.object(check_repo, "IGNORE_NON_TESTED_IMAGE_PROCESSORS", ["foo", "ghost"]),
+            ):
+                with self.assertRaises(Exception) as ctx:
+                    check_repo.check_all_image_processors_are_tested()
+
+            message = str(ctx.exception)
+            self.assertIn("`foo`", message)
+            self.assertIn("already exists", message)
+            self.assertIn("`ghost`", message)
+            self.assertIn("does not define an image processor", message)
