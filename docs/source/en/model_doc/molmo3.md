@@ -211,4 +211,9 @@ inputs = processor.apply_chat_template(
 
 ## Molmo3GroundingOutput
 
-[[autodoc]] models.molmo3.modeling_molmo3.Molmo3GroundingOutput
+[[autodoc]] models.molmo3.generation_molmo3.Molmo3GroundingOutput
+
+## Molmo3GroundingLogitsProcessor
+
+[[autodoc]] models.molmo3.generation_molmo3.Molmo3GroundingLogitsProcessor
+    - __call__

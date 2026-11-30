@@ -60,17 +60,15 @@ class Molmo3Processor(ProcessorMixin):
         video_processor=None,
         tokenizer=None,
         chat_template: str | None = None,
-        # TODO: do we need this?
-        patch_location: int = 4,
+        subpatch_location_size: int = 4,
         **kwargs,
     ):
         r"""
-        patch_location (`int`, *optional*, defaults to 4):
-            Each ViT patch is split into a `patch_location x patch_location` grid of locations to point at, as in
+        subpatch_location_size (`int`, *optional*, defaults to 4):
+            Side length of the square grid of grounding locations within each subpatch (one ViT patch), as in
             [`Molmo3Config`].
         """
-        # TODO: rename to patch_location_size or something
-        self.patch_location = patch_location
+        self.subpatch_location_size = subpatch_location_size
         # TODO: `image_token` and `video_token` are not set in tokenizer_config.json, so these always use the defaults
         self.image_token = getattr(tokenizer, "image_token", "<|image|>")
         self.video_token = getattr(tokenizer, "video_token", "<|video|>")
@@ -266,14 +264,14 @@ class Molmo3Processor(ProcessorMixin):
                 )
         pixel_values_per_visual, position_ids_per_visual, grids = zip(*ordered_visual_tensors)
         device = pixel_values_per_visual[0].device
-        pooling_size = max(layout["token_patch_indices"].shape[-1] for layout in chain.from_iterable(layouts))
+        num_subpatches = max(layout["token_patch_indices"].shape[-1] for layout in chain.from_iterable(layouts))
         token_pooling_per_visual = []
         patch_offset = 0
         for pixel_values, layout in zip(pixel_values_per_visual, chain.from_iterable(layouts)):
             token_patch_indices = layout["token_patch_indices"].to(device)
             token_patch_indices = torch.where(token_patch_indices >= 0, token_patch_indices + patch_offset, -1)
             token_pooling_per_visual.append(
-                F.pad(token_patch_indices, (0, pooling_size - token_patch_indices.shape[-1]), value=-1)
+                F.pad(token_patch_indices, (0, num_subpatches - token_patch_indices.shape[-1]), value=-1)
             )
             patch_offset += pixel_values.shape[0] * pixel_values.shape[1]
         return {
@@ -428,8 +426,8 @@ class Molmo3Processor(ProcessorMixin):
           A mask is anchored on one.
         - subpatch_index is the slot of the ViT patch in the pooling window of pooled_patch_index (a column of the
           layout's `token_patch_indices`), not the index of the ViT patch itself.
-        - location is the cell of the point in the `patch_location x patch_location` grid the ViT patch is split into,
-          `location_x * patch_location + location_y`.
+        - location is the cell of the point in the `subpatch_location_size x subpatch_location_size` grid the ViT patch is split into,
+          `location_x * subpatch_location_size + location_y`.
         """
         point_indices, mask_indices = [], []
         for entry in grounding:
@@ -491,10 +489,10 @@ class Molmo3Processor(ProcessorMixin):
         # `subpatch_index` is the slot of the ViT patch in the pooling window of the pooled patch, not a ViT patch index
         token, subpatch_index = (layout["token_patch_indices"] == patch_index).nonzero()[0].tolist()
         pooled_patch_index = layout["pooled_patch_offset"] + token
-        patch_location = self.patch_location
-        location_x = min(math.floor((patch_x - col) * patch_location), patch_location - 1)
-        location_y = min(math.floor((patch_y - row) * patch_location), patch_location - 1)
-        location = location_y + location_x * patch_location
+        subpatch_location_size = self.subpatch_location_size
+        location_x = min(math.floor((patch_x - col) * subpatch_location_size), subpatch_location_size - 1)
+        location_y = min(math.floor((patch_y - row) * subpatch_location_size), subpatch_location_size - 1)
+        location = location_y + location_x * subpatch_location_size
         return pooled_patch_index, subpatch_index, location
 
     def parse_response(
@@ -587,7 +585,7 @@ class Molmo3Processor(ProcessorMixin):
         patches its tokens pool and where each patch is in it, as a dict with:
 
         - `height`, `width`: its size before resizing.
-        - `token_patch_indices` (`torch.LongTensor` of shape `(num_pooled_patches, pooling_size)`): the index of the
+        - `token_patch_indices` (`torch.LongTensor` of shape `(num_pooled_patches, num_subpatches)`): the index of the
           ViT patches (among its own patches) each pooled patch pools, low-resolution tokens first, `-1` for padding.
         - `patch_positions` (`torch.LongTensor` of shape `(num_patches, 3)`): the (frame, row, column) of each ViT patch
           on the patch grid of the resized image, `-1` for the patches of the global crop and of the overlap margins of
@@ -765,11 +763,11 @@ class Molmo3Processor(ProcessorMixin):
         else:
             point = {"image": sum(previous_layout["timestamps"] is None for previous_layout in layouts[:layout_index])}
         num_rows, num_cols = layout["grid_size"]
-        patch_location = self.patch_location
-        location_x, location_y = divmod(location, patch_location)
+        subpatch_location_size = self.subpatch_location_size
+        location_x, location_y = divmod(location, subpatch_location_size)
         # The center of the location cell, in patch units
-        patch_x = col + (location_x + 0.5) / patch_location
-        patch_y = row + (location_y + 0.5) / patch_location
+        patch_x = col + (location_x + 0.5) / subpatch_location_size
+        patch_y = row + (location_y + 0.5) / subpatch_location_size
         return {**point, "x": patch_x / num_cols * layout["width"], "y": patch_y / num_rows * layout["height"]}
 
     @staticmethod
@@ -800,9 +798,9 @@ class Molmo3Processor(ProcessorMixin):
         return {"type": "segmentation", "label": label, "image_index": torch.tensor(image_indices), "masks": masks}
 
     def _decode_mask(self, scores, layout, threshold: float) -> torch.Tensor:
-        """`(num_pooled_patches, pooling_size, num_locations)` mask probabilities -> a boolean mask the size of its
+        """`(num_pooled_patches, num_subpatches, num_locations)` mask probabilities -> a boolean mask the size of its
         image."""
-        n = self.patch_location
+        subpatch_location_size = self.subpatch_location_size
         num_rows, num_cols = layout["grid_size"]
 
         # The high-resolution tokens
@@ -815,9 +813,9 @@ class Molmo3Processor(ProcessorMixin):
         rows, cols = layout["patch_positions"].to(scores.device)[token_patch_indices[is_patch], 1:].unbind(-1)
 
         # The scores of the `n x n` locations of each ViT patch, at its position in the patch grid
-        score = scores.new_zeros(num_rows, n, num_cols, n)
-        score[rows, :, cols, :] = scores[is_patch].reshape(-1, n, n)
-        score = score.reshape(num_rows * n, num_cols * n)
+        score = scores.new_zeros(num_rows, subpatch_location_size, num_cols, subpatch_location_size)
+        score[rows, :, cols, :] = scores[is_patch].reshape(-1, subpatch_location_size, subpatch_location_size)
+        score = score.reshape(num_rows * subpatch_location_size, num_cols * subpatch_location_size)
         size = (layout["height"], layout["width"])
         score = F.interpolate(score[None, None], size=size, mode="bilinear", align_corners=False)[0, 0]
         return score > threshold

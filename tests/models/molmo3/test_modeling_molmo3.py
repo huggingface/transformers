@@ -50,7 +50,10 @@ from ...vlm_tester import VLMModelTest, VLMModelTester
 if is_torch_available():
     import torch
 
-    from transformers.models.molmo3.modeling_molmo3 import Molmo3GroundingState
+    from transformers.models.molmo3.generation_molmo3 import (
+        Molmo3GroundingLogitsProcessor,
+        Molmo3GroundingState,
+    )
 
 if is_vision_available():
     from transformers.image_utils import load_image
@@ -449,39 +452,37 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             )
 
             state = Molmo3GroundingState()
+            logits_processor = Molmo3GroundingLogitsProcessor(config, state)
             output = model(**inputs, use_cache=True, grounding_state=state)
+            scores = logits_processor(input_ids, output.logits[:, -1])
             self.assertEqual(state.last_grounding_indices.tolist(), [[3, -1, -1], [5, -1, -1], [-1, -1, -1]])
-            self.assertEqual([g.no_point for g in state.grounding], [None, 0.5, 1.0])
+            self.assertEqual([g.grounding_end_prob for g in state.grounding], [None, 0.5, 1.0])
             self.assertEqual(state.rotate_by.tolist(), [0, 5, 0])
-            self.assertEqual(output.logits[:2, -1, config.text_config.eos_token_id].tolist(), [-1e6, -1e6])
-            self.assertEqual(output.logits[2, -1, config.point_patch_id].item(), -1e6)
+            self.assertEqual(scores[:2, config.text_config.eos_token_id].tolist(), [-torch.inf, -torch.inf])
+            self.assertEqual(scores[2, config.point_patch_id].item(), -torch.inf)
 
             # Force a subpatch even on the unresolved third row. It must not feed back an embedding.
-            output = model(
-                input_ids=input_ids.new_tensor(
-                    [[config.point_subpatch_id], [config.seg_mask_id], [config.point_subpatch_id]]
-                ),
-                cache=output.cache,
-                grounding_state=state,
+            input_ids = input_ids.new_tensor(
+                [[config.point_subpatch_id], [config.seg_mask_id], [config.point_subpatch_id]]
             )
+            output = model(input_ids=input_ids, cache=output.cache, grounding_state=state)
+            scores = logits_processor(input_ids, output.logits[:, -1])
             self.assertEqual(state.last_grounding_indices[0].tolist(), [3, state.subpatch_index[0].item(), -1])
             self.assertEqual(state.last_grounding_indices[1:].tolist(), [[-1, -1, -1], [-1, -1, -1]])
-            self.assertEqual(output.logits[[0, 2], -1, config.point_loc_id].tolist(), [1e5, 1e5])
+            self.assertEqual(scores[[0, 2]].softmax(-1)[:, config.point_loc_id].tolist(), [1.0, 1.0])
             self.assertEqual([g.mask_indices for g in state.grounding], [[], [5], []])
             self.assertEqual(len(state.grounding[1].mask_scores), 1)
 
-            output = model(
-                input_ids=input_ids.new_tensor(
-                    [[config.point_loc_id], [config.point_patch_id], [config.text_config.eos_token_id]]
-                ),
-                cache=output.cache,
-                grounding_state=state,
+            input_ids = input_ids.new_tensor(
+                [[config.point_loc_id], [config.point_patch_id], [config.text_config.eos_token_id]]
             )
+            output = model(input_ids=input_ids, cache=output.cache, grounding_state=state)
+            scores = logits_processor(input_ids, output.logits[:, -1])
             self.assertEqual(state.grounding[0].point_indices, [tuple(state.last_grounding_indices[0].tolist())])
             self.assertEqual(state.grounding[1].point_indices, [])
             self.assertEqual(state.grounding[2].point_indices, [])
-            self.assertEqual(output.logits[0, -1, config.center_patch_id].item(), -1e6)
-            self.assertEqual(output.logits[2, -1, config.seg_mask_id].item(), -1e6)
+            self.assertEqual(scores[0, config.center_patch_id].item(), -torch.inf)
+            self.assertEqual(scores[2, config.seg_mask_id].item(), -torch.inf)
 
     def test_prompt_points_and_masks(self):
         """The selection of each grounding token of the prompt, from `grounding_indices`, is added to the embedding of

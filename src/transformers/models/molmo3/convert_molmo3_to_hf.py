@@ -139,6 +139,7 @@ def convert_config(original: dict) -> Molmo3Config:
 
     ignored = {"architectures", "dtype", "model_type", "transformers_version", "use_cache", "tie_word_embeddings"}
     config = {k: v for k, v in original.items() if k not in ignored | {"vit_config", "adapter_config", "text_config"}}
+    config["subpatch_location_size"] = config.pop("patch_location")
     config["subpatch_hidden_size"] = config.pop("subpatch_hidden")
     return Molmo3Config(
         vision_config=vision_config,
@@ -165,7 +166,7 @@ def convert(input_dir: str, output_dir: str, save_weights: bool = True):
         ),
         tokenizer=tokenizer,
         chat_template=CHAT_TEMPLATE,
-        patch_location=config.patch_location,
+        subpatch_location_size=config.subpatch_location_size,
     )
     generation_config = GenerationConfig.from_pretrained(input_dir)
 

@@ -190,8 +190,8 @@ class Molmo3Config(PreTrainedConfig):
         Token ID like `point_patch_id`, for a point corresponding to an earlier one.
     point_query_dims (`list[int]`, *optional*, defaults to `[512, 512, 32]`):
         Dimensions of the grounding head's queries and keys for the pooled patches, the subpatches and the locations.
-    patch_location (`int`, *optional*, defaults to 4):
-        Each ViT patch is split into a `patch_location x patch_location` grid of locations to point at.
+    subpatch_location_size (`int`, *optional*, defaults to 4):
+        Side length of the square grid of grounding locations within each subpatch (one ViT patch).
     subpatch_hidden_size (`int`, *optional*, defaults to 512):
         Hidden size of the ViT patch features of the grounding head.
     subpatch_conv_kernel (`int`, *optional*, defaults to 3):
@@ -205,7 +205,11 @@ class Molmo3Config(PreTrainedConfig):
     """
 
     model_type = "molmo3"
-    attribute_map = {"image_token_id": "image_patch_id", "video_token_id": "image_patch_id"}
+    attribute_map = {
+        "image_token_id": "image_patch_id",
+        "video_token_id": "image_patch_id",
+        "patch_location": "subpatch_location_size",
+    }
     sub_configs_defaults = {
         "text_config": Molmo3TextConfig,
         "vision_config": Molmo3VisionConfig,
@@ -233,7 +237,7 @@ class Molmo3Config(PreTrainedConfig):
     center_patch_id: int = 151954
     corresponding_patch_id: int = 151955
     point_query_dims: list[int] | None = None
-    patch_location: int = 4
+    subpatch_location_size: int = 4
     subpatch_hidden_size: int = 512
     subpatch_conv_kernel: int = 3
     mask_diffusion_steps: int = 2

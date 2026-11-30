@@ -36,7 +36,8 @@ if is_torch_available():
     import torch
 
     from transformers.models.molmo3.convert_molmo3_to_hf import CHAT_TEMPLATE
-    from transformers.models.molmo3.modeling_molmo3 import Molmo3GroundingOutput, get_block_sequence_ids_for_mask
+    from transformers.models.molmo3.generation_molmo3 import Molmo3GroundingOutput
+    from transformers.models.molmo3.modeling_molmo3 import get_block_sequence_ids_for_mask
 
 # The tokens the model writes in the `coords` of a grounding tag
 POINT_PATCH = "<|POINT_PATCH|>"
@@ -370,11 +371,11 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
 
         point_indices, _ = prompt_selections(processor, inputs)
-        num_tokens, pooling_size = inputs.image_token_pooling.shape
+        num_tokens, num_subpatches = inputs.image_token_pooling.shape
         grounding = Molmo3GroundingOutput(
             point_indices=point_indices,
             mask_indices=[point_indices[-1][0]],
-            mask_scores=[torch.ones(num_tokens, pooling_size, processor.patch_location**2)],
+            mask_scores=[torch.ones(num_tokens, num_subpatches, processor.subpatch_location_size**2)],
         )
         mask_tag = f'<seg coords="{POINT_PATCH}{SEG_MASK}">last image</seg>'
         generated_ids = processor.tokenizer.encode(tag + mask_tag + "<|im_end|>", add_special_tokens=False)
@@ -520,11 +521,11 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             f'<seg coords="{POINT_PATCH}{SEG_MASK}{POINT_PATCH}">a blob</seg>.<|im_end|>'
         )
         generated_ids = processor.tokenizer.encode(answer, add_special_tokens=False)
-        num_tokens, pooling = inputs["image_token_pooling"].shape
+        num_tokens, num_subpatches = inputs["image_token_pooling"].shape
         grounding = Molmo3GroundingOutput(
             point_indices=point_indices,
             mask_indices=[point_indices[0][0]],
-            mask_scores=[torch.ones(num_tokens, pooling, processor.patch_location**2)],
+            mask_scores=[torch.ones(num_tokens, num_subpatches, processor.subpatch_location_size**2)],
         )
         ((points, segmentation),) = processor.post_process_grounding(
             [generated_ids], [grounding], layouts=inputs["layouts"]
