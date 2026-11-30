@@ -120,7 +120,7 @@ if is_torch_available():
     )
     from transformers.generation.utils import ALL_CACHE_NAMES, DeferredStopCheck, _speculative_sampling
     from transformers.modeling_layers import MtpModel
-    from transformers.modeling_multimodal_utils import split_modality_outputs
+    from transformers.modeling_multimodal_utils import placeholder_features, split_modality_outputs
 
 from unittest.mock import patch
 
@@ -1678,7 +1678,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     @pytest.mark.generate
     @require_torch_accelerator
     def test_expand_multimodal_encoder_outputs_across_devices(self):
-        """Tests that beam expansion handles `mm_encoder_outputs` on another device than the text, as with `device_map`."""
+        """Tests that beam expansion repeats each sample's `mm_encoder_outputs` rows, also when they sit on another
+        device than the text, as with `device_map`."""
         for model_class in self.all_generative_model_classes:
             if not any(modality in model_class.input_modalities for modality in ["image", "video"]):
                 self.skipTest("Model takes no images or videos")
@@ -1692,11 +1693,20 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 inputs_dict = model._prepare_multimodal_encoder_kwargs_for_generation(inputs_dict)
             if not inputs_dict["mm_encoder_outputs"]:
                 self.skipTest(reason="The tester's inputs give no multimodal outputs")
-            model._expand_inputs_for_generation(
+            mm_encoder_outputs = inputs_dict["mm_encoder_outputs"]
+            _, expanded = model._expand_inputs_for_generation(
                 expand_size=2,
                 input_ids=inputs_dict["input_ids"].cpu(),
-                mm_encoder_outputs=inputs_dict["mm_encoder_outputs"],
+                mm_encoder_outputs=mm_encoder_outputs,
             )
+            # Each sample's rows, repeated in a row like `input_ids.repeat_interleave(2)` repeats the sample: a wrong
+            # gather would hand a beam another sample's features, which the forward's `masked_scatter` can't notice
+            for modality, outputs in mm_encoder_outputs.items():
+                tokens_per_sample = (inputs_dict["input_ids"] == model._modality_token_id(modality)).sum(-1).tolist()
+                rows = placeholder_features(outputs).split(tokens_per_sample)
+                expected_rows = torch.cat([sample_rows for sample_rows in rows for _ in range(2)])
+                expanded_rows = placeholder_features(expanded["mm_encoder_outputs"][modality])
+                torch.testing.assert_close(expanded_rows, expected_rows)
 
     @pytest.mark.generate
     def test_generate_with_static_cache(self):

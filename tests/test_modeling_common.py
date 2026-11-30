@@ -5869,30 +5869,53 @@ class ModelTesterMixin(ExportTesterMixin):
             set_value_subconfigs(config, "output_attentions", True)
             check_attentions_output(inputs_dict, config, model_class)
 
-    def test_get_audio_embeddings_one_row_per_audio_token(self):
-        # The flat audio embeddings fill the audio placeholder tokens of the text: one row per token, without padding
+    def test_get_modality_embeddings_one_row_per_placeholder_token(self):
+        """The flat embeddings of `get_<modality>_embeddings` fill the placeholder tokens of the text: one row per token,
+        without padding, with `split_sizes` giving each item's rows so that no item spans two samples."""
+        from transformers.modeling_multimodal_utils import placeholder_features
+
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        input_ids = inputs_dict.get("input_ids")
+        if input_ids is None or input_ids.ndim != 2:
+            self.skipTest(reason="Placeholders are counted on `input_ids`")
         for model_class in self.all_model_classes:
-            if "audio" not in model_class.input_modalities or not hasattr(model_class, "get_audio_embeddings"):
-                continue
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            audio_token_id = getattr(config, "audio_token_id", None)
-            if audio_token_id is None or inputs_dict.get("input_ids") is None:
-                continue
-            model = model_class(config).to(torch_device).eval()
-            getter_parameters = inspect.signature(model.get_audio_embeddings).parameters
-            audio_inputs = {key: value for key, value in inputs_dict.items() if key in getter_parameters}
-            if not audio_inputs:
-                continue
-            with torch.no_grad():
-                outputs = model.get_audio_embeddings(**audio_inputs, return_dict=True)
-            num_audio_tokens = (inputs_dict["input_ids"] == audio_token_id).sum().item()
-            self.assertEqual(
-                outputs.pooler_output.shape[0],
-                num_audio_tokens,
-                f"`get_audio_embeddings` should return one row per audio token: {outputs.pooler_output.shape[0]} != "
-                f"{num_audio_tokens}",
-            )
-            self.assertEqual(outputs.split_sizes.sum().item(), num_audio_tokens)
+            model = model_class(copy.deepcopy(config)).to(torch_device).eval()
+            for modality in set(model_class.input_modalities) & {"image", "video", "audio"}:
+                getter_name = f"get_{modality}_embeddings"
+                if not hasattr(model, "get_placeholder_mask") or not hasattr(model, getter_name):
+                    continue
+                parameters = inspect.signature(getattr(model, getter_name)).parameters
+                # `MultimodalMixin`'s getter of a head takes `*args, **kwargs`: its base model's names the inputs
+                if "args" in parameters and getattr(model, "model", None) is not None:
+                    parameters = inspect.signature(getattr(model.model, getter_name)).parameters
+                getter_inputs = {key: value for key, value in inputs_dict.items() if key in parameters}
+                # Models whose videos reuse the image token say so through `_modality_token_id`
+                token_id = (
+                    model._modality_token_id(modality)
+                    if hasattr(model, "_modality_token_id")
+                    else getattr(model.config, f"{modality}_token_id", None)
+                )
+                tokens_per_sample = (input_ids == token_id).sum(-1).cpu() if token_id is not None else None
+                if not getter_inputs or tokens_per_sample is None or tokens_per_sample.sum() == 0:
+                    continue
+                with torch.no_grad():
+                    outputs = getattr(model, getter_name)(**getter_inputs, return_dict=True)
+                split_sizes = outputs.split_sizes.cpu()
+                # Granite 4 Vision only returns deepstack features
+                self.assertEqual(
+                    placeholder_features(outputs).shape[0],
+                    tokens_per_sample.sum().item(),
+                    f"{model_class.__name__}.{getter_name} should return one row per {modality} token",
+                )
+                self.assertEqual(split_sizes.sum().item(), tokens_per_sample.sum().item())
+                # Each sample's rows end where one of its items' rows end
+                sample_ends = set(tokens_per_sample.cumsum(0)[tokens_per_sample > 0].tolist())
+                item_ends = set(split_sizes.cumsum(0).tolist())
+                self.assertTrue(
+                    sample_ends <= item_ends,
+                    f"{model_class.__name__}.{getter_name}'s `split_sizes` {split_sizes.tolist()} do not split at the "
+                    f"samples' {modality} tokens {tokens_per_sample.tolist()}",
+                )
 
     @parameterized.expand([True, False, None])
     def test_get_audio_features_output(self, return_dict: bool | None):

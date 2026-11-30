@@ -1744,8 +1744,10 @@ class Qwen2_5OmniThinkerModel(Qwen2_5OmniPreTrainedModelForConditionalGeneration
         audio_outputs = self.audio_tower(
             input_features, feature_lens=feature_lens, aftercnn_lens=audio_feat_lengths, **kwargs
         )
-        if audio_outputs.last_hidden_state.shape[0] != sum(audio_output_lengths.tolist()):
-            raise ValueError("length of audio_features should match audio_output_lengths")
+        torch_compilable_check(
+            audio_outputs.last_hidden_state.shape[0] == audio_output_lengths.sum(),
+            "length of audio_features should match audio_output_lengths",
+        )
         return BaseModelOutputWithPoolingAndSplitSizes(**audio_outputs, split_sizes=audio_output_lengths)
 
     def get_placeholder_mask(
