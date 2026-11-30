@@ -36,7 +36,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import capture_outputs
 from ..jamba.modeling_jamba import JambaAttention
 from ..llama.modeling_llama import (
@@ -60,6 +60,7 @@ from .configuration_zamba import ZambaConfig
 logger = logging.get_logger(__name__)
 
 
+@no_inherit_decorator
 class ZambaRMSNorm(LlamaRMSNorm):
     pass
 
