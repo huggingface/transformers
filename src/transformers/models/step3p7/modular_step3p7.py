@@ -828,14 +828,18 @@ class Step3p7MLP(DeepseekV4MLP):
     def __init__(self, config, layer_idx, is_shared_expert=False):
         super().__init__(config)
         self.intermediate_size = config.share_expert_dim if is_shared_expert else config.intermediate_size
-        # Zero or a missing per-layer limit disables clipping.
+        # A zero or missing per-layer limit disables clipping
         self.limit = (
-            config.swiglu_limits_shared[layer_idx] if layer_idx is not None and config.swiglu_limits_shared else None
-        ) or float("inf")
+            config.swiglu_limits_shared[layer_idx]
+            if layer_idx is not None and config.swiglu_limits_shared and config.swiglu_limits_shared[layer_idx] != 0
+            else None
+        )
 
     def forward(self, x):
-        gate = self.act_fn(self.gate_proj(x)).clamp(max=self.limit)
-        up = self.up_proj(x).clamp(min=-self.limit, max=self.limit)
+        gate, up = self.act_fn(self.gate_proj(x)), self.up_proj(x)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
         return self.down_proj(gate * up)
 
 
@@ -843,13 +847,18 @@ class Step3p7Experts(DeepseekV4Experts):
     def __init__(self, config, layer_idx):
         super().__init__(config)
         self.intermediate_dim = config.moe_intermediate_size
-        self.limit = (config.swiglu_limits[layer_idx] if config.swiglu_limits else None) or float("inf")
+        # A zero or missing per-layer limit disables clipping
+        self.limit = (
+            config.swiglu_limits[layer_idx] if config.swiglu_limits and config.swiglu_limits[layer_idx] != 0 else None
+        )
         self.limit_after_act = config.limit_after_act
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         gate, up = gate_up.chunk(2, dim=-1)
-        gate = self.act_fn(gate).clamp(max=self.limit)
-        up = up.clamp(min=-self.limit, max=self.limit)
+        gate = self.act_fn(gate)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
         return gate * up
 
 

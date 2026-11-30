@@ -803,7 +803,7 @@ class FP8Experts(nn.Module):
             up = up.clamp(min=-self.limit, max=self.limit)
             glu = gate * torch.sigmoid(gate * self.swiglu_alpha)
             return (up + 1.0) * glu
-        elif self.limit_after_act:
+        elif self.limit is not None and self.limit_after_act:
             gate = self.act_fn(gate).clamp(max=self.limit)
             up = up.clamp(min=-self.limit, max=self.limit)
             return gate * up

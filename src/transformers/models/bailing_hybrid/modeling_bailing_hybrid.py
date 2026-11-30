@@ -154,7 +154,10 @@ class BailingHybridExperts(nn.Module):
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
         self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
         self.act_fn = ACT2FN[config.hidden_act]
-        self.limit = (config.swiglu_limits[layer_idx] if config.swiglu_limits else None) or float("inf")
+        # A zero or missing per-layer limit disables clipping
+        self.limit = (
+            config.swiglu_limits[layer_idx] if config.swiglu_limits and config.swiglu_limits[layer_idx] != 0 else None
+        )
         self.limit_after_act = config.limit_after_act
 
     def forward(
@@ -176,8 +179,10 @@ class BailingHybridExperts(nn.Module):
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         gate, up = gate_up.chunk(2, dim=-1)
-        gate = self.act_fn(gate).clamp(max=self.limit)
-        up = up.clamp(min=-self.limit, max=self.limit)
+        gate = self.act_fn(gate)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
         return gate * up
 
 
@@ -193,14 +198,18 @@ class BailingHybridMLP(nn.Module):
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
-        # Zero or a missing per-layer limit disables clipping.
+        # A zero or missing per-layer limit disables clipping
         self.limit = (
-            config.swiglu_limits_shared[layer_idx] if layer_idx is not None and config.swiglu_limits_shared else None
-        ) or float("inf")
+            config.swiglu_limits_shared[layer_idx]
+            if layer_idx is not None and config.swiglu_limits_shared and config.swiglu_limits_shared[layer_idx] != 0
+            else None
+        )
 
     def forward(self, x) -> torch.Tensor:
-        gate = self.act_fn(self.gate_proj(x)).clamp(max=self.limit)
-        up = self.up_proj(x).clamp(min=-self.limit, max=self.limit)
+        gate, up = self.act_fn(self.gate_proj(x)), self.up_proj(x)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
         return self.down_proj(gate * up)
 
 
