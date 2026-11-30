@@ -37,7 +37,7 @@ from ...integrations import (
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -903,7 +903,7 @@ class LaraMiniSparseMoeBlock(nn.Module):
         return final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
 
 
-class LaraMiniDecoderLayer(GradientCheckpointingLayer):
+class LaraMiniDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: LaraMiniConfig, layer_idx: int):
         super().__init__()
         self.block_type = config.layer_types[layer_idx]
@@ -963,7 +963,7 @@ class LaraMiniDecoderLayer(GradientCheckpointingLayer):
 class LaraMiniPreTrainedModel(PreTrainedModel):
     config: LaraMiniConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["LaraMiniDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

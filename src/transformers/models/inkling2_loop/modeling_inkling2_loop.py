@@ -44,7 +44,7 @@ from ...masking_utils import (
     create_sliding_window_causal_mask,
     find_first_full_attention_index,
 )
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -896,7 +896,7 @@ class Inkling2LoopBlockAttentionResidual(nn.Module):
         return attn_output.transpose(1, 2).unbind(-2)
 
 
-class Inkling2LoopSlidingDecoderLayer(GradientCheckpointingLayer):
+class Inkling2LoopSlidingDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "sliding_attention"
 
     def __init__(self, config: Inkling2LoopTextConfig, layer_idx: int):
@@ -953,7 +953,7 @@ class Inkling2LoopSlidingDecoderLayer(GradientCheckpointingLayer):
         return (residual + hidden_states).to(dtype)
 
 
-class Inkling2LoopSlidingLoopDecoderLayer(GradientCheckpointingLayer):
+class Inkling2LoopSlidingLoopDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "sliding_attention"
 
     def __init__(self, config: Inkling2LoopTextConfig, layer_idx: int):
@@ -1040,7 +1040,7 @@ class Inkling2LoopSlidingLoopDecoderLayer(GradientCheckpointingLayer):
         return (residual + hidden_states).to(dtype)
 
 
-class Inkling2LoopFullDecoderLayer(GradientCheckpointingLayer):
+class Inkling2LoopFullDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "full_attention"
 
     def __init__(self, config: Inkling2LoopTextConfig, layer_idx: int):
@@ -1105,7 +1105,7 @@ class Inkling2LoopFullDecoderLayer(GradientCheckpointingLayer):
         return (residual + hidden_states).to(dtype)
 
 
-class Inkling2LoopFullLoopDecoderLayer(GradientCheckpointingLayer):
+class Inkling2LoopFullLoopDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "full_attention"
 
     def __init__(self, config: Inkling2LoopTextConfig, layer_idx: int):
@@ -1219,7 +1219,7 @@ class Inkling2LoopTopKRouter(nn.Module):
 class Inkling2LoopPreTrainedModel(PreTrainedModel):
     config: Inkling2LoopConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = [
         "Inkling2LoopSlidingDecoderLayer",
         "Inkling2LoopFullDecoderLayer",

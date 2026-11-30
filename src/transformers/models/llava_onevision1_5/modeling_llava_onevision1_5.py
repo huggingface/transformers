@@ -27,7 +27,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -299,7 +299,7 @@ class LlavaOnevision15VisionAttention(nn.Module):
         return attn_output
 
 
-class LlavaOnevision15VisionBlock(GradientCheckpointingLayer):
+class LlavaOnevision15VisionBlock(ActivationCheckpointingLayer):
     def __init__(self, config: LlavaOnevision15VisionConfig) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
@@ -364,7 +364,7 @@ class LlavaOnevision15PreTrainedModel(PreTrainedModel):
     config: LlavaOnevision15Config
     base_model_prefix = "model"
     input_modalities = ("image", "video", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["LlavaOnevision15VisionBlock"]
     _supports_flash_attn = True
     _supports_sdpa = True

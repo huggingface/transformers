@@ -1179,7 +1179,7 @@ def merge_with_config_defaults(func):
                 if arg_name == "use_cache":
                     import torch
 
-                    # Same condition as in `GradientCheckpointingLayer`: without gradients, nothing is checkpointed
+                    # Same condition as in `ActivationCheckpointingLayer`: without gradients, nothing is checkpointed
                     if (
                         getattr(self, "gradient_checkpointing", False)
                         and self.training

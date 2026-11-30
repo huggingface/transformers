@@ -27,7 +27,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
@@ -365,7 +365,7 @@ class Ovis2_5VisionAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class Ovis2_5VisionEncoderLayer(GradientCheckpointingLayer):
+class Ovis2_5VisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Ovis2_5VisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -465,7 +465,7 @@ class Ovis2_5PreTrainedModel(PreTrainedModel):
     config: Ovis2_5Config
     base_model_prefix = "model"
     input_modalities = ("image", "video", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Ovis2_5VisionEncoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
