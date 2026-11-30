@@ -130,7 +130,7 @@ class EsmcModelTester(ModelTesterConfigMixin):
 class EsmcModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     model_tester_class = EsmcModelTester
 
-    test_mismatched_shapes = True
+    
     test_resize_embeddings = False  # ESMC's lm_head decoder is untied (tie_word_embeddings=False)
 
     all_model_classes = (

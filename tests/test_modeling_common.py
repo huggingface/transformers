@@ -2406,7 +2406,7 @@ class ModelTesterMixin(
 
     @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
     def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
-        self._test_eager_matches_batched_and_grouped_inference(self, name, dtype)
+        self._test_eager_matches_batched_and_grouped_inference(name, dtype)
 
     def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
         if not self.all_model_classes[0]._can_set_experts_implementation():
