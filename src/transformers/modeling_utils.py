@@ -3461,30 +3461,32 @@ class PreTrainedModel(
             if self.can_generate():
                 model_to_save.generation_config.save_pretrained(save_directory)
 
-            if _hf_peft_config_loaded:
+        # Every rank selects the adapter weights: the ranks of a TP/FSDP-sharded model save them together.
+        if _hf_peft_config_loaded:
+            logger.info(
+                "Detected adapters on the model, saving the model in the PEFT format, only adapter weights will be saved."
+            )
+            state_dict = model_to_save.get_adapter_state_dict(state_dict=state_dict)
+
+            if save_peft_format:
                 logger.info(
-                    "Detected adapters on the model, saving the model in the PEFT format, only adapter weights will be saved."
+                    "To match the expected format of the PEFT library, all keys of the state dict of adapters will be prepended with `base_model.model`."
                 )
-                state_dict = model_to_save.get_adapter_state_dict(state_dict=state_dict)
+                peft_state_dict = {}
+                for key, value in state_dict.items():
+                    peft_state_dict[f"base_model.model.{key}"] = value
+                state_dict = peft_state_dict
 
-                if save_peft_format:
-                    logger.info(
-                        "To match the expected format of the PEFT library, all keys of the state dict of adapters will be prepended with `base_model.model`."
-                    )
-                    peft_state_dict = {}
-                    for key, value in state_dict.items():
-                        peft_state_dict[f"base_model.model.{key}"] = value
-                    state_dict = peft_state_dict
+            active_adapter = self.active_adapters()
 
-                active_adapter = self.active_adapters()
+            if len(active_adapter) > 1:
+                raise ValueError(
+                    "Multiple active adapters detected, saving multiple active adapters is not supported yet. You can save adapters separately one by one "
+                    "by iteratively calling `model.set_adapter(adapter_name)` then `model.save_pretrained(...)`"
+                )
+            active_adapter = active_adapter[0]
 
-                if len(active_adapter) > 1:
-                    raise ValueError(
-                        "Multiple active adapters detected, saving multiple active adapters is not supported yet. You can save adapters separately one by one "
-                        "by iteratively calling `model.set_adapter(adapter_name)` then `model.save_pretrained(...)`"
-                    )
-                active_adapter = active_adapter[0]
-
+            if save_on_this_rank:
                 current_peft_config = self.peft_config[active_adapter]
                 current_peft_config.save_pretrained(save_directory)
 
