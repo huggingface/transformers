@@ -257,13 +257,10 @@ if is_kernels_available():
         }
 
         # Deformable Attention
-        _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {
-            "cuda": build_kernels_community_layer(
-                "deformable-detr",
-                layer_name="MultiScaleDeformableAttention",
-                version=2,
-            ),
-        }
+        deformable_attn = build_kernels_community_layer(
+            "deformable-detr", layer_name="MultiScaleDeformableAttention", version=2
+        )
+        _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {"cuda": deformable_attn, "rocm": deformable_attn}
 
         # Update every kernel for compile compatibility
         for devices in _KERNEL_MAPPING.values():
