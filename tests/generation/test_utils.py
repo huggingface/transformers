@@ -46,6 +46,7 @@ from transformers.testing_utils import (
     require_flash_attn,
     require_flash_attn_3,
     require_flash_attn_4,
+    require_kernels,
     require_optimum_quanto,
     require_torch,
     require_torch_accelerator,
@@ -79,6 +80,12 @@ if is_torch_available():
         ImageGPTForCausalImageModeling,
         LlamaConfig,
         LlamaForCausalLM,
+        Mamba2Config,
+        Mamba2ForCausalLM,
+        MambaConfig,
+        MambaForCausalLM,
+        Qwen3_5ForCausalLM,
+        Qwen3_5TextConfig,
         SpeechEncoderDecoderModel,
     )
     from transformers.cache_utils import (
@@ -88,6 +95,7 @@ if is_torch_available():
         EncoderDecoderCache,
         LinearAttentionAndFullAttentionLayer,
         LinearAttentionAndSlidingWindowAttentionLayer,
+        LinearAttentionCacheLayerMixin,
         LinearAttentionLayer,
         MtpCache,
         QuantoQuantizedLayer,
@@ -335,6 +343,23 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         )
 
         return output_generate
+
+    @pytest.mark.generate
+    @require_torch_accelerator
+    @require_kernels
+    def test_kernels_greedy_generate(self):
+        for model_class in self.all_generative_model_classes:
+            config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+
+            model = model_class(config).to(torch_device).eval()
+            model.use_kernels = True  # Enable kernels
+
+            output_generate = self._greedy_generate(model=model, inputs_dict=inputs_dict)
+
+            if model.config.is_encoder_decoder:
+                self.assertTrue(output_generate.shape[1] == self.max_new_tokens + 1)
+            else:
+                self.assertTrue(output_generate.shape[1] == self.max_new_tokens + inputs_dict["input_ids"].shape[1])
 
     @pytest.mark.generate
     def test_greedy_generate(self):
@@ -2301,12 +2326,14 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             if not model_class._supports_attention_backend:
                 self.skipTest(f"{model_class.__name__} does not support new attention mask API")
 
-            if model_class._is_stateful:  # non-transformer models most probably have no packing support
-                self.skipTest(f"{model_class.__name__} doesn't support packing!")
-
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
             # disable flakiness via norms as much as possible
             set_config_for_less_flaky_test(config)
+
+            # Linear attention models most probably have no packing support
+            dummy_cache = DynamicCache(config=config)
+            if any(isinstance(layer, LinearAttentionCacheLayerMixin) for layer in dummy_cache.layers):
+                self.skipTest(f"{model_class.__name__} doesn't support packing as it uses linear attention!")
 
             if config.is_encoder_decoder:
                 self.skipTest("Model is an encoder-decoder")
@@ -5944,6 +5971,55 @@ class GenerationIntegrationTests(unittest.TestCase):
                 any("requires some form of `input_ids`" in msg for msg in warn_msgs),
                 f"Unexpected warning when input_ids are provided: {warn_msgs}",
             )
+
+    @parameterized.expand(["qwen3_5", "mamba", "mamba2"])
+    def test_assisted_decoding_with_recurrent_assistant_model(self, assistant_type: str):
+        """
+        Test that a linear attention model with recurrent states can itself be an assistant model, i.e. it can call `generate`
+        (which is several `forward` in a row) before calling `crop()` on its Cache, and the recurrent states will still be correct (i.e.
+        the recurrent state history is saved even for subsequent `forward` calls without `crop`).
+        """
+        torch.manual_seed(0)
+        target_config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2)
+        target_model = LlamaForCausalLM(target_config).to(torch_device).eval()
+
+        # Qwen3.5 recurrent states are updated out-of-place even for the fast path
+        if assistant_type == "qwen3_5":
+            assistant_config = Qwen3_5TextConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                head_dim=8,
+                linear_num_key_heads=2,
+                linear_num_value_heads=2,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+                linear_conv_kernel_dim=4,
+                layer_types=["linear_attention", "full_attention"],
+            )
+            assistant_model = Qwen3_5ForCausalLM(assistant_config).to(torch_device).eval()
+        # Mamba recurrent states are updated in-place for the fast path, so check that we are correctly gating and cloning them
+        elif assistant_type == "mamba":
+            assistant_config = MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2)
+            assistant_model = MambaForCausalLM(assistant_config).to(torch_device).eval()
+        # Mamba2 states are also updated in-place but the function primitive is different
+        else:
+            assistant_config = Mamba2Config(
+                vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+            )
+            assistant_model = Mamba2ForCausalLM(assistant_config).to(torch_device).eval()
+
+        assistant_model.generation_config.num_assistant_tokens = 5
+        assistant_model.generation_config.num_assistant_tokens_schedule = "constant"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
+
+        input_ids = torch.randint(1, 64, (1, 10), device=torch_device)
+        greedy = target_model.generate(input_ids, max_new_tokens=12, do_sample=False)
+        assisted = target_model.generate(
+            input_ids, max_new_tokens=12, do_sample=False, assistant_model=assistant_model
+        )
+        self.assertTrue(torch.equal(greedy, assisted))
 
 
 @require_torch

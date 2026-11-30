@@ -163,6 +163,9 @@ class CohereCompassProcessor(Qwen3VLProcessor):
         self.vision_start_token = "<|VISION_START|>"
         self.vision_end_token = "<|VISION_END|>"
 
+    def get_text_with_replacements(self):
+        raise AttributeError("CohereCompass expects the chat template's outer vision wrapper, so it uses the default")
+
 
 # Same mrope interleaving pattern as Qwen3VL but this model has layer-types
 class CohereCompassRotaryEmbedding(Gemma3RotaryEmbedding):
@@ -414,6 +417,7 @@ class CohereCompassTextModel(Qwen3VLTextModel, CohereCompassPreTrainedModel):
                 hidden_states,
                 position_embeddings=position_embeddings[self.config.layer_types[layer_idx]],
                 attention_mask=causal_mask_mapping[self.config.layer_types[layer_idx]],
+                position_ids=text_position_ids,
                 cache=cache,
                 use_cache=use_cache,
                 **kwargs,
