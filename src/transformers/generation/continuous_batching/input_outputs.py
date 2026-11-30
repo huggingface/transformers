@@ -34,6 +34,7 @@ from .utils import (
     logger,
     pad_to_pow2,
     stream_context,
+    synchronize_device,
 )
 
 
@@ -686,6 +687,7 @@ class ContinuousBatchingAsyncIOs:
             )
         if not torch.get_device_module(device).is_available():
             raise RuntimeError("Async batching requires an available device.")
+        self.device = device
         # IO pairs used to avoid race conditions
         self.current_pair = 0
         self.io_pairs = [
@@ -712,6 +714,8 @@ class ContinuousBatchingAsyncIOs:
         self.io_pairs[1].device_io.compute_stream = None
         # Used in carry over ids computation
         self.max_batch_tokens = cache.max_batch_tokens
+        # The device IOs are reset on the current stream, which the H2D stream does not wait for
+        synchronize_device(device)
 
     # These methods are simple wrapper dispatching to the current IO pair
     def get_cumulative_seqlens(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -839,6 +843,4 @@ class ContinuousBatchingAsyncIOs:
         self.current_pair = 0
         for io_pair in self.io_pairs:
             io_pair.reset()
-        self.h2d_stream.synchronize()
-        self.d2h_stream.synchronize()
-        self.compute_stream.synchronize()
+        synchronize_device(self.device)

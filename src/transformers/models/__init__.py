@@ -131,6 +131,7 @@ if TYPE_CHECKING:
     from .distilbert import *
     from .doge import *
     from .donut import *
+    from .dory import *
     from .dots1 import *
     from .dots3_note import *
     from .dpr import *
@@ -155,6 +156,7 @@ if TYPE_CHECKING:
     from .esmfold2 import *
     from .eurobert import *
     from .evolla import *
+    from .exaone import *
     from .exaone4 import *
     from .exaone4_5 import *
     from .exaone_moe import *
@@ -246,6 +248,7 @@ if TYPE_CHECKING:
     from .informer import *
     from .inkling import *
     from .inkling2 import *
+    from .inkling2_loop import *
     from .instructblip import *
     from .instructblipvideo import *
     from .internlm3 import *
@@ -260,6 +263,7 @@ if TYPE_CHECKING:
     from .kimi_k25 import *
     from .kimi_linear import *
     from .kolibri1 import *
+    from .kolibri1_1 import *
     from .kosmos2 import *
     from .kosmos2_5 import *
     from .kyutai_speech_to_text import *
@@ -286,6 +290,7 @@ if TYPE_CHECKING:
     from .llava_next import *
     from .llava_next_video import *
     from .llava_onevision import *
+    from .llava_onevision1_5 import *
     from .longcat_flash import *
     from .longformer import *
     from .longt5 import *
@@ -308,6 +313,7 @@ if TYPE_CHECKING:
     from .mimi import *
     from .mimo_v2_flash import *
     from .minicpm3 import *
+    from .minicpm5_moe import *
     from .minicpm_ocr import *
     from .minicpmv4_6 import *
     from .minicpmv4_7 import *
@@ -378,6 +384,7 @@ if TYPE_CHECKING:
     from .openai_privacy_filter import *
     from .opt import *
     from .ovis2 import *
+    from .ovis2_5 import *
     from .owlv2 import *
     from .owlvit import *
     from .paddleocr_vl import *
@@ -399,6 +406,7 @@ if TYPE_CHECKING:
     from .phimoe import *
     from .phobert import *
     from .pi0 import *
+    from .pi05 import *
     from .pix2struct import *
     from .pixio import *
     from .pixtral import *
@@ -469,6 +477,8 @@ if TYPE_CHECKING:
     from .sam3_video import *
     from .sam_hq import *
     from .sapiens2 import *
+    from .sarvam_mla import *
+    from .sarvam_moe import *
     from .seamless_m4t import *
     from .seamless_m4t_v2 import *
     from .seed_oss import *

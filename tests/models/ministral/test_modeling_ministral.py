@@ -217,7 +217,7 @@ class MinistralIntegrationTest(unittest.TestCase):
             device_map="auto",
             quantization_config=BitsAndBytesConfig(load_in_4bit=True),
         )
-        tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-8B-Instruct-2410", legacy=False)
+        tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-8B-Instruct-2410")
 
         wiki = load_dataset("wikitext", "wikitext-103-raw-v1", split="validation")
         chunks = [x["text"] for x in wiki.select(range(550)) if x["text"].strip()]
