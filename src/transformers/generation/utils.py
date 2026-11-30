@@ -46,6 +46,7 @@ from ..dynamic_module_utils import (
     resolve_trust_remote_code,
 )
 from ..integrations.deepspeed import is_deepspeed_zero3_enabled
+from ..integrations.moe import batched_mm_is_faster_for_decode
 from ..masking_utils import create_masks_for_generate
 from ..pytorch_utils import move_to_device
 from ..tokenization_python import ExtensionsTrie
@@ -54,7 +55,6 @@ from ..utils import (
     TransformersKwargs,
     has_file,
     is_accelerate_available,
-    is_torch_greater_or_equal,
     logging,
 )
 from ..utils.deprecation import deprecate_kwarg
@@ -2497,19 +2497,27 @@ class GenerationMixin(ContinuousMixin):
         return can_compile
 
     @contextmanager
-    def _optimize_model_for_decode(self: "GenerativePreTrainedModel"):
-        # On non-CPU devices, 'batched_mm' can trade off a bit of memory (by duplicating selected experts weights)
-        # for much better speed during decoding, especially for smaller inputs. On CPU, grouped_mm is usually better,
-        # and so is it on MPS with torch>=2.15 (native grouped_mm kernel).
+    def _optimize_model_for_decode(
+        self: "GenerativePreTrainedModel",
+        num_tokens: int,
+        model_forward: Callable,
+        generation_config: GenerationConfig,
+    ):
+        # Decode steps feed the experts only their new tokens, `num_tokens` of them, where 'batched_mm' can beat
+        # 'grouped_mm' by launching fewer kernels, at the cost of copying the selected experts' weights: we switch when
+        # that pays off for these experts on this device, see `batched_mm_is_faster_for_decode`.
         # The MoE may live in a submodel (e.g. a VLM's `text_config`), not the top-level config, so we look at the
         # implementation of every (sub)config and let `set_experts_implementation` recurse the switch back and forth.
+        # `get_compiled_call` compiles with the default config when the user gave none
+        compile_config = generation_config.compile_config or self._default_compile_config()
+        compile_mode = None if model_forward == self.__call__ else compile_config.mode
         original_experts_implementation = self.get_experts_implementation()
-        device_type = self.device.type
-        keep_grouped_mm = device_type == "cpu" or (device_type == "mps" and is_torch_greater_or_equal("2.15"))
-        switch = not keep_grouped_mm and "grouped_mm" in original_experts_implementation.values()
+        switch = "grouped_mm" in original_experts_implementation.values() and batched_mm_is_faster_for_decode(
+            self, num_tokens, compile_mode
+        )
         if switch:
             logger.info_once(
-                "We will be switching to 'batched_mm' for the decoding stage as it is much more performant than 'grouped_mm' on smaller inputs. "
+                "We will be switching to 'batched_mm' for the decoding stage as it is faster than 'grouped_mm' for these experts and batch size. "
                 "If you experience any issues with this, please open an issue on the Hugging Face Transformers GitHub repository.",
             )
             # We replace every "grouped_mm" with "batched_mm" in the experts implementation, but leave other values unchanged.
@@ -3229,7 +3237,7 @@ class GenerationMixin(ContinuousMixin):
         else:
             stop_check = StopCheck(streamer)
 
-        with self._optimize_model_for_decode():
+        with self._optimize_model_for_decode(input_ids.shape[0], model_forward, generation_config):
             while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
                 if prefill_consumed:
                     next_sequence_length = 1 if model_kwargs["use_cache"] else None
@@ -4095,7 +4103,7 @@ class GenerationMixin(ContinuousMixin):
             if is_first_iteration:
                 outputs = self(**model_inputs)
             else:
-                with self._optimize_model_for_decode():
+                with self._optimize_model_for_decode(candidate_input_ids.numel(), model_forward, generation_config):
                     outputs = model_forward(**model_inputs)
 
             # Some layers (e.g. linear attention, which cannot roll back a recurrent state), only know whether they can `crop` after they

@@ -25,9 +25,15 @@ from unittest.mock import patch
 
 import torch
 
+from transformers import MixtralConfig
 from transformers.activations import ACT2FN
-from transformers.integrations.moe import batched_mm_experts_forward, grouped_mm_experts_forward
-from transformers.testing_utils import require_torch, torch_device
+from transformers.integrations.moe import (
+    batched_mm_experts_forward,
+    batched_mm_is_faster_for_decode,
+    grouped_mm_experts_forward,
+)
+from transformers.models.mixtral.modeling_mixtral import MixtralExperts
+from transformers.testing_utils import require_torch, require_torch_gpu, torch_device
 
 
 def make_experts(num_experts, hidden, inter, is_expert_parallel):
@@ -148,3 +154,26 @@ class GroupedMmFallbackCompileTest(unittest.TestCase):
         # Unused experts should have zero gradients
         for grad in compiled_results[2:]:
             self.assertTrue(torch.all(grad[1::2] == 0))
+
+
+@require_torch
+class BatchedMmIsFasterForDecodeTest(unittest.TestCase):
+    """`batched_mm` copies one expert per token and top-k slot: it only beats `grouped_mm` when the experts are small
+    enough for the kernels it saves to outweigh the copies."""
+
+    def mixtral_like(self, device):
+        # Mixtral-8x7B's experts (352 MB each in bf16), on the meta device as only their sizes matter, next to a
+        # parameter placing the model on `device`
+        config = MixtralConfig(hidden_size=4096, intermediate_size=14336, num_local_experts=8, num_experts_per_tok=2)
+        model = torch.nn.Module()
+        model.anchor = torch.nn.Parameter(torch.zeros(1, device=device))
+        model.experts = MixtralExperts(config).to("meta", torch.bfloat16)
+        return model
+
+    def test_never_on_cpu(self):
+        self.assertFalse(batched_mm_is_faster_for_decode(self.mixtral_like("cpu"), num_tokens=1))
+
+    @require_torch_gpu
+    def test_large_experts_stay_on_grouped_mm(self):
+        # Copying 2 experts of 352 MB per token costs more than all of `grouped_mm`'s launches, even at batch 1
+        self.assertFalse(batched_mm_is_faster_for_decode(self.mixtral_like("cuda"), num_tokens=1))

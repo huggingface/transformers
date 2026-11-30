@@ -644,3 +644,59 @@ def use_experts_implementation(
         return wrapper(experts_class)
 
     return wrapper
+
+
+# What decides between `grouped_mm` and `batched_mm` at decode time, where the experts only see a step's new tokens.
+# Moving bytes, `grouped_mm` always wins: it reads each expert hit once, while `batched_mm` copies one expert per token
+# and top-k slot and reads the copies back (~3x the bytes). `batched_mm` only wins on overhead: it launches 9 kernels,
+# where `grouped_mm` launches ~18 (~5 compiled, which fuses its elementwise ops) and, without a native grouped kernel
+# (anything but Hopper and Blackwell datacenter GPUs), ~2.5 more per expert hit plus a host sync (kernel counts from
+# profiling both paths). The per-kernel and sync costs were measured on six host CPUs driving T4 to H200 GPUs: 9-16 us
+# per small kernel in eager or compiled mode, 11-20 us per host sync, and 3-7 us per kernel replayed in a CUDA graph.
+_KERNEL_SECONDS = 12e-6
+_CUDA_GRAPH_KERNEL_SECONDS = 5e-6
+_HOST_SYNC_SECONDS = 15e-6
+
+
+def batched_mm_is_faster_for_decode(model: torch.nn.Module, num_tokens: int, compile_mode: str | None = None) -> bool:
+    """
+    Whether `batched_mm` beats `grouped_mm` for the experts of `model` on decode steps of `num_tokens` tokens, from the
+    bytes each moves (expert sizes, the device's memory bandwidth) and the kernels each launches.
+
+    Args:
+        model (`torch.nn.Module`):
+            The model whose experts would switch.
+        num_tokens (`int`):
+            The tokens one decode step feeds the experts (batch size, times the candidates in assisted decoding).
+        compile_mode (`str`, *optional*):
+            The `torch.compile` mode decoding runs with, `None` when eager.
+    """
+    device = next(model.parameters()).device
+    # No launch overhead to save on CPU, and MPS has a native grouped kernel from torch 2.15
+    if device.type == "cpu" or (device.type == "mps" and is_torch_greater_or_equal("2.15")):
+        return False
+    experts = next((module for module in model.modules() if hasattr(module, "is_concatenated")), None)
+    top_k = getattr(getattr(experts, "config", None), "num_experts_per_tok", None)
+    properties = torch.cuda.get_device_properties(device) if device.type == "cuda" else None
+    if experts is None or top_k is None or not hasattr(properties, "memory_bus_width"):
+        return True
+
+    weight = next(experts.parameters())
+    native = torch.cuda.get_device_capability(device)[0] in (9, 10) and weight.dtype == torch.bfloat16
+    cuda_graphs = compile_mode in ("reduce-overhead", "max-autotune")
+    # Without the native kernel, `grouped_mm` syncs with the host, which a CUDA graph can't capture
+    if cuda_graphs and not native:
+        return True
+
+    # Double data rate memory: two transfers per clock (kHz) over the bus (bits)
+    bandwidth = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    expert_bytes = sum(param.numel() * param.element_size() for param in experts.parameters()) / experts.num_experts
+    # Experts hit by `num_tokens` tokens routed uniformly
+    experts_hit = experts.num_experts * (1 - (1 - top_k / experts.num_experts) ** num_tokens)
+    kernel_seconds = _CUDA_GRAPH_KERNEL_SECONDS if cuda_graphs else _KERNEL_SECONDS
+    grouped_kernels = (18 if compile_mode is None else 5) + (2 if native else 2.5 * experts_hit)
+    batched_seconds = 3 * num_tokens * top_k * expert_bytes / bandwidth + 9 * kernel_seconds
+    grouped_seconds = experts_hit * expert_bytes / bandwidth + grouped_kernels * kernel_seconds
+    if not native:
+        grouped_seconds += _HOST_SYNC_SECONDS
+    return batched_seconds < grouped_seconds
