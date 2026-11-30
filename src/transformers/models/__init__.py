@@ -290,6 +290,7 @@ if TYPE_CHECKING:
     from .llava_next import *
     from .llava_next_video import *
     from .llava_onevision import *
+    from .llava_onevision1_5 import *
     from .longcat_flash import *
     from .longformer import *
     from .longt5 import *
@@ -312,6 +313,7 @@ if TYPE_CHECKING:
     from .mimi import *
     from .mimo_v2_flash import *
     from .minicpm3 import *
+    from .minicpm5_moe import *
     from .minicpm_ocr import *
     from .minicpmv4_6 import *
     from .minicpmv4_7 import *
