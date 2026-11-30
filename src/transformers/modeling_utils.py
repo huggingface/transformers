@@ -3276,7 +3276,7 @@ class PreTrainedModel(
             self._activation_checkpointing_disable()
 
     def _activation_checkpointing_disable(self):
-        if self.supports_activation_checkpointing:
+        if self.supports_activation_checkpointing or self.supports_gradient_checkpointing:
             # For old GC format (transformers < 4.35.0) for models that live on the Hub
             # we will fall back to the overwritten `_set_gradient_checkpointing` method
             _is_using_old_format = "value" in inspect.signature(self._set_gradient_checkpointing).parameters

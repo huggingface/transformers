@@ -4424,7 +4424,7 @@ class GradientCheckpointingDeprecatedAliasTest(unittest.TestCase):
         self.assertTrue(LlamaModel.supports_gradient_checkpointing)
 
         # The old flag set after class creation (e.g. on a wrapper that inherits support from its submodules) still
-        # enables checkpointing
+        # enables and disables checkpointing
         class NoSupportModel(LlamaModel):
             supports_activation_checkpointing = False
 
@@ -4435,6 +4435,8 @@ class GradientCheckpointingDeprecatedAliasTest(unittest.TestCase):
         model.supports_gradient_checkpointing = True
         model.activation_checkpointing_enable()
         self.assertTrue(model.is_activation_checkpointing)
+        model.activation_checkpointing_disable()
+        self.assertFalse(model.is_activation_checkpointing)
 
 
 @require_torch_accelerator
