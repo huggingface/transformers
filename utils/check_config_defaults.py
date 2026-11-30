@@ -27,7 +27,6 @@ import argparse
 import datetime
 import inspect
 import json
-import math
 import os
 import re
 from collections import Counter
@@ -36,7 +35,6 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 
 from check_config_docstrings import CONFIG_CLASSES_TO_IGNORE_FOR_DOCSTRING_CHECKPOINT_CHECK, _re_checkpoint
-from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError, GatedRepoError, RepositoryNotFoundError
 
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING, CONFIG_MAPPING_NAMES
@@ -92,7 +90,6 @@ MODEL_NAME_TO_DOC_MAPPING = {
 
 IGNORE_KEYS = {
     "model_type",
-    "architectures",
     "transformers_version",
     "_name_or_path",
     "_commit_hash",
@@ -116,13 +113,14 @@ class CheckStatus(str, Enum):
     FETCH_ERROR = "FETCH_ERROR"
     MATCH = "MATCH"
     MISMATCH = "MISMATCH"
+    NONE = "NONE"
 
 
 @dataclass
 class ConfigCheckResult:
     model_type: str
     checkpoint: str | None = None
-    status: CheckStatus = CheckStatus.NO_CHECKPOINT
+    status: CheckStatus = CheckStatus.NONE
     diffs: list = field(default_factory=list)
     detail: str = ""
 
@@ -152,25 +150,25 @@ def is_field_equal(a, b):
         return len(a) == len(b) and all(is_field_equal(x, y) for x, y in zip(a, b))
     if isinstance(a, float) or isinstance(b, float):
         try:
-            return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-9)
+            return float(a) == float(b)
         except (TypeError, ValueError):
             return False
     return a == b
 
 
-def find_config_diffs(default_cls, loaded_json, path=""):
+def find_config_diffs(default_config, hub_config, path=""):
     """List of (key_path, default_value, hub_value) for keys on the hub that differ from the default."""
     diffs = []
-    default_dict = default_cls.to_dict()
-    sub_configs = getattr(type(default_cls), "sub_configs")
+    default_dict = default_config.to_diff_dict()
+    sub_configs = getattr(type(default_config), "sub_configs")
 
-    for key, hub_value in loaded_json.items():
+    for key, hub_value in hub_config.items():
         if key in IGNORE_KEYS or key.startswith("_"):
             continue
 
         # If subconfig, recurse over its own `init_kwargs` from SubConfigSpec
         if key in sub_configs:
-            sub_configs_default = getattr(default_cls, key, None)
+            sub_configs_default = getattr(default_config, key, None)
             if sub_configs_default is None:
                 if hub_value is not None:
                     diffs.append(
@@ -264,18 +262,15 @@ def prepare_config_check(model_type: str) -> tuple[ConfigCheckResult, object | N
     return result, default_config
 
 
-def compare_defaults(result: ConfigCheckResult, default_config) -> ConfigCheckResult:
+def compare_defaults(result: ConfigCheckResult, default_config, config_cls) -> ConfigCheckResult:
     """Compare the defaults of the config class in transformers with the config.json on the Hub."""
     if result.checkpoint is None:
         result.status = CheckStatus.NO_CHECKPOINT
         return result
 
     try:
-        # Download the raw file instead of using `from_pretrained`, because `from_pretrained`
-        # can post-process the downloaded json and hide differences.
-        config_path = hf_hub_download(result.checkpoint, "config.json")
-        with open(config_path, encoding="utf8") as f:
-            hub_config = json.load(f)
+        hub_config = config_cls.from_pretrained(result.checkpoint)
+        hub_config = hub_config.to_diff_dict()
     except GatedRepoError:  # must come before RepositoryNotFoundError, it's a subclass
         result.status = CheckStatus.GATED_REPO
         return result
@@ -292,32 +287,22 @@ def compare_defaults(result: ConfigCheckResult, default_config) -> ConfigCheckRe
     return result
 
 
-def parse_args():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--models-to-check", nargs="*", help="Only check these model types.")
-    parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--save-json", default="output.json", help="Write full report here.")
-    parser.add_argument("--verbose", action="store_true", help="Print every diff for each mismatching model.")
-    return parser.parse_args()
-
-
 def run_checks(model_types, num_workers):
     """Prepare every model, then compare the ones that have a default config against the Hub."""
     skipped_results = []  # models that never reach the comparison
-    pending_results = []
-    pending_default_configs = []
+    pending_jobs = []
 
     for model_type in model_types:
         result, default_config = prepare_config_check(model_type)
         if default_config is None:
             skipped_results.append(result)
-        else:
-            pending_results.append(result)
-            pending_default_configs.append(default_config)
+            continue
+
+        pending_jobs.append((result, default_config, CONFIG_MAPPING[model_type]))
 
     with ThreadPoolExecutor(max_workers=num_workers) as executor:
-        compared_results = list(executor.map(compare_defaults, pending_results, pending_default_configs))
-
+        futures = [executor.submit(compare_defaults, *job) for job in pending_jobs]
+        compared_results = [future.result() for future in futures]
     return sorted(skipped_results + compared_results, key=lambda r: r.model_type)
 
 
@@ -395,7 +380,12 @@ def build_failure_error(failed_results):
 
 
 def check_config_defaults_match_checkpoint():
-    args = parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--models-to-check", nargs="*", help="Only check these model types.")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--save-json", help="Write full report here.")
+    parser.add_argument("--verbose", action="store_true", help="Print every diff for each mismatching model.")
+    args = parser.parse_args()
 
     model_types = sorted(CONFIG_MAPPING_NAMES)
     if args.models_to_check:
