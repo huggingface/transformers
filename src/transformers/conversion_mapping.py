@@ -2831,6 +2831,10 @@ def get_model_conversion_mapping(
             # Note that we need 2 removeprefix calls here, as only one level of nesting would not have the ending dot to module_name
             scope_prefix = module_name.removeprefix(model.base_model_prefix)
             scope_prefix = scope_prefix.removeprefix(".")
+            # `BaseModel` under `ForXXX`: an empty scope is the root's unscoped transforms again, `None` and `""`
+            # being equivalent, so only the root emits them.
+            if scope_prefix == "":
+                continue
             for transform in conversions:
                 transform.scope_prefix = scope_prefix
                 transform.base_model_prefix = model.base_model_prefix
