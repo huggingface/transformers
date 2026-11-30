@@ -648,14 +648,19 @@ def use_experts_implementation(
 
 # What decides between `grouped_mm` and `batched_mm` at decode time, where the experts only see a step's new tokens.
 # Moving bytes, `grouped_mm` always wins: it reads each expert hit once, while `batched_mm` copies one expert per token
-# and top-k slot and reads the copies back (~3x the bytes). `batched_mm` only wins on overhead: it launches 9 kernels,
-# where `grouped_mm` launches ~18 (~5 compiled, which fuses its elementwise ops) and, without a native grouped kernel
-# (anything but Hopper and Blackwell datacenter GPUs), ~2.5 more per expert hit plus a host sync (kernel counts from
-# profiling both paths). The per-kernel and sync costs were measured on six host CPUs driving T4 to H200 GPUs: 9-16 us
-# per small kernel in eager or compiled mode, 11-20 us per host sync, and 3-7 us per kernel replayed in a CUDA graph.
+# and top-k slot and reads the copies back (~3x the bytes). `batched_mm` only wins on host overhead: it launches 9
+# kernels and never syncs, so the host queues the next layers' kernels while the GPU runs and a decoder layer takes
+# max(host, GPU) time. `grouped_mm` launches ~18 kernels (~5 compiled, which fuses its elementwise ops) and, without a
+# native grouped kernel (anything but Hopper and Blackwell datacenter GPUs), ~2.5 more per expert hit from torch's C++
+# loop, then syncs with the host: the layer's host time, including the ~64 kernels a decoder layer launches outside
+# its experts, no longer overlaps the GPU and adds to it. Kernel counts are from profiling both paths and OLMoE,
+# Qwen3-MoE and GPT-OSS decode steps (63-66 kernels per layer outside the experts). Host costs were measured on six
+# CPUs driving T4 to H200 GPUs: 9-16 us per small kernel launched from Python, eager or compiled, ~7 us per kernel
+# launched from torch's C++ loop, and 3-7 us per kernel replayed in a CUDA graph.
 _KERNEL_SECONDS = 12e-6
+_CPP_KERNEL_SECONDS = 7e-6
 _CUDA_GRAPH_KERNEL_SECONDS = 5e-6
-_HOST_SYNC_SECONDS = 15e-6
+_LAYER_KERNELS_OUTSIDE_EXPERTS = 64
 
 
 def batched_mm_is_faster_for_decode(model: torch.nn.Module, num_tokens: int, compile_mode: str | None = None) -> bool:
@@ -693,10 +698,17 @@ def batched_mm_is_faster_for_decode(model: torch.nn.Module, num_tokens: int, com
     expert_bytes = sum(param.numel() * param.element_size() for param in experts.parameters()) / experts.num_experts
     # Experts hit by `num_tokens` tokens routed uniformly
     experts_hit = experts.num_experts * (1 - (1 - top_k / experts.num_experts) ** num_tokens)
-    kernel_seconds = _CUDA_GRAPH_KERNEL_SECONDS if cuda_graphs else _KERNEL_SECONDS
-    grouped_kernels = (18 if compile_mode is None else 5) + (2 if native else 2.5 * experts_hit)
-    batched_seconds = 3 * num_tokens * top_k * expert_bytes / bandwidth + 9 * kernel_seconds
-    grouped_seconds = experts_hit * expert_bytes / bandwidth + grouped_kernels * kernel_seconds
-    if not native:
-        grouped_seconds += _HOST_SYNC_SECONDS
-    return batched_seconds < grouped_seconds
+    batched_gpu = 3 * num_tokens * top_k * expert_bytes / bandwidth
+    grouped_gpu = experts_hit * expert_bytes / bandwidth
+    if cuda_graphs:
+        # Replayed graphs leave no host work: each kernel only costs its launch on the GPU
+        return batched_gpu + 9 * _CUDA_GRAPH_KERNEL_SECONDS < grouped_gpu + 7 * _CUDA_GRAPH_KERNEL_SECONDS
+
+    grouped_kernels = 18 if compile_mode is None else 5
+    batched_host = (_LAYER_KERNELS_OUTSIDE_EXPERTS + 9) * _KERNEL_SECONDS
+    grouped_host = (_LAYER_KERNELS_OUTSIDE_EXPERTS + grouped_kernels) * _KERNEL_SECONDS
+    if native:
+        grouped_seconds = max(grouped_host + 2 * _KERNEL_SECONDS, grouped_gpu)
+    else:
+        grouped_seconds = grouped_host + 2.5 * experts_hit * _CPP_KERNEL_SECONDS + grouped_gpu
+    return max(batched_host, batched_gpu) < grouped_seconds

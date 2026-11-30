@@ -175,5 +175,5 @@ class BatchedMmIsFasterForDecodeTest(unittest.TestCase):
 
     @require_torch_gpu
     def test_large_experts_stay_on_grouped_mm(self):
-        # Copying 2 experts of 352 MB per token costs more than all of `grouped_mm`'s launches, even at batch 1
-        self.assertFalse(batched_mm_is_faster_for_decode(self.mixtral_like("cuda"), num_tokens=1))
+        # At 16 tokens, `batched_mm` would copy ~11 GB of expert weights per layer, far more than `grouped_mm` reads
+        self.assertFalse(batched_mm_is_faster_for_decode(self.mixtral_like("cuda"), num_tokens=16))
