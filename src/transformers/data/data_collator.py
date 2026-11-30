@@ -1016,11 +1016,11 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
 
         valid_ids = word_ids != -1
 
-        # Create 3D mask where [batch, token_i, token_j] is True if token_i and token_j are the same word
-        same_word = (word_ids[:, :, None] == word_ids[:, None, :]) & valid_ids[:, :, None] & valid_ids[:, None, :]
+        # Offset each row's word ids so they're unique across the batch
+        global_ids = word_ids + np.arange(word_ids.shape[0])[:, None] * (word_ids.max() + 1)
 
-        # For each token, set True if any token in the same word is masked
-        return np.any(same_word & mask[:, None, :], axis=2)
+        # A token is masked if any token in its word was masked. Special tokens are never masked.
+        return np.isin(global_ids, global_ids[mask & valid_ids]) & valid_ids
 
 
 def to_numpy(x) -> np.ndarray[Any]:
