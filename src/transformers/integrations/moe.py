@@ -13,8 +13,9 @@
 # limitations under the License.
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
-from functools import wraps
+from functools import cache, lru_cache, wraps
 
 from ..utils import logging
 from ..utils.generic import GeneralInterface
@@ -594,16 +595,14 @@ _KERNEL_SECONDS = 12e-6
 _CPP_KERNEL_SECONDS = 7e-6
 _CUDA_GRAPH_KERNEL_SECONDS = 5e-6
 _LAYER_KERNELS_OUTSIDE_EXPERTS = 64
-# Memory bandwidth of each CUDA device, as reading its clock rate queries the driver (~0.4 ms)
-_MEMORY_BANDWIDTH: dict[int, float] = {}
 
 
+@cache
 def _memory_bandwidth(device: torch.device) -> float:
-    if device.index not in _MEMORY_BANDWIDTH:
-        properties = torch.cuda.get_device_properties(device)
-        # Double data rate memory: two transfers per clock (kHz) over the bus (bits)
-        _MEMORY_BANDWIDTH[device.index] = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
-    return _MEMORY_BANDWIDTH[device.index]
+    # Reading the clock rate queries the driver (~0.4 ms): once per device
+    properties = torch.cuda.get_device_properties(device)
+    # Double data rate memory: two transfers per clock (kHz) over the bus (bits)
+    return 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
 
 
 def get_best_experts_implementation(
@@ -625,32 +624,58 @@ def get_best_experts_implementation(
             The experts each token is routed to, of shape `(num_tokens, top_k)`.
     """
     weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
-    # torch's grouped matmul syncs with the host without a native kernel (anything but Hopper and Blackwell
-    # datacenter GPUs in bf16). FP8 experts run the Triton FP8 kernel instead, which reads its offsets on the device.
-    grouped_mm_syncs = (
-        weight.device.type == "cuda"
-        and weight.element_size() > 1
-        and not (torch.cuda.get_device_capability(weight.device)[0] in (9, 10) and weight.dtype == torch.bfloat16)
-    )
-    num_tokens = hidden_states.shape[0]
     training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
     # Exported or traced by torch.jit / torch.fx, the graph serves every token count: the one that never copies weights
     exporting = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
     if weight.device.type != "cuda" or training or exporting:
         return "grouped_mm"
+    # The rest only depends on shapes and devices, so it's cached. Traced, it runs once anyway, and caching would
+    # guard the graph on the cache
+    compiling = is_torchdynamo_compiling()
+    best = _best_experts_implementation.__wrapped__ if compiling else _best_experts_implementation
+    parameters = tuple((tuple(param.shape), param.dtype) for param in experts.parameters())
+    # Only eager code runs while a CUDA graph captures
+    capturing = not compiling and torch.cuda.is_current_stream_capturing()
+    return best(
+        weight.device,
+        weight.dtype,
+        parameters,
+        experts.num_experts,
+        hidden_states.shape[0],
+        top_k_index.shape[-1],
+        compiling,
+        capturing,
+    )
+
+
+@lru_cache(maxsize=1024)
+def _best_experts_implementation(
+    device: torch.device,
+    dtype: torch.dtype,
+    parameters: tuple[tuple[tuple[int, ...], torch.dtype], ...],
+    num_experts: int,
+    num_tokens: int,
+    top_k: int,
+    compiling: bool,
+    capturing: bool,
+) -> str:
+    # torch's grouped matmul syncs with the host without a native kernel (anything but Hopper and Blackwell
+    # datacenter GPUs in bf16). FP8 experts run the Triton FP8 kernel instead, which reads its offsets on the device.
+    grouped_mm_syncs = dtype.itemsize > 1 and not (
+        torch.cuda.get_device_capability(device)[0] in (9, 10) and dtype == torch.bfloat16
+    )
     # Captured into a CUDA graph as it runs, a `grouped_mm` that syncs would break the capture
-    if grouped_mm_syncs and torch.cuda.is_current_stream_capturing():
+    if grouped_mm_syncs and capturing:
         return "batched_mm"
-    top_k = top_k_index.shape[-1]
-    bandwidth = _memory_bandwidth(weight.device)
-    expert_bytes = sum(param.numel() * param.element_size() for param in experts.parameters()) / experts.num_experts
+    bandwidth = _memory_bandwidth(device)
+    expert_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in parameters) / num_experts
     # Experts hit by `num_tokens` tokens routed uniformly
-    experts_hit = experts.num_experts * (1 - (1 - top_k / experts.num_experts) ** num_tokens)
+    experts_hit = num_experts * (1 - (1 - top_k / num_experts) ** num_tokens)
     batched_gpu = 3 * num_tokens * top_k * expert_bytes / bandwidth
     grouped_gpu = experts_hit * expert_bytes / bandwidth
     # Traced, the graph may be replayed in a CUDA graph (`generate` compiles its decoding with
     # `mode="reduce-overhead"`), which leaves no host work, and captures `grouped_mm` only when it doesn't sync
-    if is_torchdynamo_compiling() and not grouped_mm_syncs:
+    if compiling and not grouped_mm_syncs:
         batched_seconds = batched_gpu + 9 * _CUDA_GRAPH_KERNEL_SECONDS
         grouped_seconds = grouped_gpu + 7 * _CUDA_GRAPH_KERNEL_SECONDS
         return "batched_mm" if batched_seconds < grouped_seconds else "grouped_mm"
