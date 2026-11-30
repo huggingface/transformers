@@ -421,7 +421,14 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
                 1 - self.config.diffusion_loss_weight
             ) * loss + self.config.diffusion_loss_weight * diffusion_loss.to(loss.device)
 
-        return VibeVoiceCausalLMOutputWithPast(loss=loss, logits=logits, **outputs)
+        return VibeVoiceCausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            audio_outputs=outputs.audio_outputs,
+        )
 
 
 __all__ = [

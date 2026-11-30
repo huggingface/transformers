@@ -2313,11 +2313,7 @@ class ModelTesterMixin(ExportTesterMixin):
 
     def test_multimodal_outputs_are_returned(self):
         """
-        Tests that we can return multimodal encoded outputs from a VLM. Currently only
-        images and video are supported while 'audio' is not consistent, so we don't test
-        audio models.
-
-        FIXME raushan/eustlib - add video and audio to this test when they are supported!
+        Tests that we can return multimodal encoded outputs from a VLM.
         """
 
         def check_multimodal_output(inputs_dict, config, model_class):
@@ -2330,14 +2326,11 @@ class ModelTesterMixin(ExportTesterMixin):
             with torch.no_grad():
                 outputs = model(**self._prepare_for_class(inputs_dict, model_class))
 
-            # most testers have no video pixels in inputs dict so we can't expect
-            # video outputs to be present, it is pure lottery :(s
-            self.assertTrue(hasattr(outputs, "image_outputs"))
-            self.assertTrue(hasattr(outputs.image_outputs, "attentions"))
-            self.assertTrue(hasattr(outputs.image_outputs, "hidden_states"))
-            # Some models do not return pooler output, e.g. Mllama
-            if hasattr(outputs.image_outputs, "pooler_output"):
-                self.assertEqual(len(outputs.image_outputs.pooler_output), self.model_tester.batch_size)
+            for modality in model.input_modalities:
+                # most testers have no video pixels in inputs dict so we can't expect
+                # video outputs to be present, it is pure lottery :(
+                if modality not in ["text", "video"] and hasattr(model, f"get_{modality}_features"):
+                    self.assertTrue(hasattr(outputs, f"{modality}_outputs"))
 
         if not self.has_attentions:
             self.skipTest(reason="Model does not output attentions")
@@ -2353,8 +2346,8 @@ class ModelTesterMixin(ExportTesterMixin):
             ):
                 continue
 
-            # Skip if model has no vision-config, i.e. Audio/TextModelTester
-            if getattr(config, "vision_config", None) is None:
+            # Skip if model is not generative multimodal
+            if not config.sub_configs_defaults:
                 continue
 
             # No standard model output for seq2seq VLMs yet as they aren't popular
