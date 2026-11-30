@@ -228,9 +228,13 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
         model_path = "PaddlePaddle/PP-DocLayoutV4_safetensors"
-        self.model = PPDocLayoutV4ForObjectDetection.from_pretrained(model_path).to(torch_device)
+        # The expected outputs below are specific to this checkpoint.
+        revision = "22c93f78d4ab0725d7f828b63a003945291f502c"
+        self.model = PPDocLayoutV4ForObjectDetection.from_pretrained(model_path, revision=revision).to(torch_device)
         self.image_processor = (
-            PPDocLayoutV4ImageProcessor.from_pretrained(model_path) if is_vision_available() else None
+            PPDocLayoutV4ImageProcessor.from_pretrained(model_path, revision=revision)
+            if is_vision_available()
+            else None
         )
         img_url = url_to_local_path(
             "https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/layout_demo.jpg"
@@ -247,9 +251,9 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         logits_expectations = Expectations(
             {
                 (None, None): [
-                    [-3.5623, -4.5347, -5.0415],
-                    [-3.7752, -3.6966, -4.4212],
-                    [-4.4829, -4.3740, -4.5478],
+                    [-4.2486, -4.8831, -4.7990],
+                    [-3.8614, -5.4523, -3.9363],
+                    [-8.9768, -6.3783, -4.0130],
                 ]
             }
         )
@@ -261,9 +265,9 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         boxes_expectations = Expectations(
             {
                 (None, None): [
-                    [0.3719, 0.1785, 0.3313],
-                    [0.7257, 0.4412, 0.3301],
-                    [0.7253, 0.2664, 0.3306],
+                    [0.3712, 0.1785, 0.3311],
+                    [0.3701, 0.4902, 0.3322],
+                    [0.0732, 0.9699, 0.4911],
                 ]
             }
         )
@@ -277,9 +281,9 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         relative_order_expectations = Expectations(
             {
                 (None, None): [
-                    [0.0000, 42.6447, 46.4521],
-                    [-42.6447, 0.0000, -28.6615],
-                    [-46.4521, 28.6615, 0.0000],
+                    [0.0000, 29.3936, 26.5176],
+                    [-29.3936, 0.0000, 30.0546],
+                    [-26.5176, -30.0546, 0.0000],
                 ]
             }
         )
@@ -296,19 +300,19 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         scores_expectations = Expectations(
             {
                 (None, None): [
-                    0.9885,
-                    0.9781,
-                    0.9938,
-                    0.9900,
-                    0.9871,
+                    0.9914,
                     0.9833,
-                    0.9771,
-                    0.9010,
-                    0.9529,
-                    0.6550,
-                    0.7850,
+                    0.9937,
                     0.9787,
-                    0.9286,
+                    0.9913,
+                    0.9908,
+                    0.9843,
+                    0.9692,
+                    0.9722,
+                    0.5507,
+                    0.7776,
+                    0.9810,
+                    0.9695,
                 ]
             }
         )
@@ -324,10 +328,10 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         slice_boxes_expectations = Expectations(
             {
                 (None, None): [
-                    [336.0739, 182.0364, 894.1705, 652.6191],
-                    [336.4460, 681.8829, 868.7751, 796.9087],
-                    [334.0145, 840.8432, 889.1123, 1452.2927],
-                    [920.6475, 183.6178, 1476.7504, 462.7547],
+                    [334.5687, 182.0230, 893.1158, 652.7181],
+                    [337.3473, 683.4015, 868.3945, 797.3905],
+                    [334.7218, 841.7142, 889.7272, 1451.6581],
+                    [920.9368, 183.3390, 1477.1572, 463.4896],
                 ]
             }
         )
@@ -338,10 +342,10 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         polygon_points_expectations = Expectations(
             {
                 (None, None): [
-                    [336.0739, 182.0364],
-                    [893.9496, 182.2223],
-                    [894.1705, 652.5367],
-                    [336.4081, 652.6191],
+                    [334.5687, 182.0230],
+                    [893.0937, 182.3383],
+                    [893.1158, 652.7181],
+                    [334.8837, 652.4763],
                 ]
             }
         )
@@ -359,7 +363,7 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         )[0]
 
         # Paddle reference geometry for the same document; allow the interpolation difference between backends.
-        expected_warp = torch.tensor([[-0.0193634, 0.9999876, -0.4065545, -0.0003686, 0.0038717]], device=torch_device)
+        expected_warp = torch.tensor([[-0.0528717, 0.9999689, 0.0729437, 0.0023888, 0.0047123]], device=torch_device)
         torch.testing.assert_close(outputs.warp_params, expected_warp, rtol=0, atol=0.002)
         torch.testing.assert_close(results["warp_params"], outputs.warp_params[0])
         empty = self.image_processor.post_process_object_detection(
