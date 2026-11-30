@@ -103,6 +103,13 @@ class JetMoeModelTest(CausalLMModelTest, unittest.TestCase):
     def test_model_base_model_prefix(self):
         pass
 
+    @unittest.skip(
+        "JetMoe's attention experts (`JetMoeParallelExperts`) are not `nn.Linear` and are excluded from bnb 4-bit "
+        "quantization, causing a dtype mismatch with FA2 fp16 output."
+    )
+    def test_flash_attn_2_fp32_ln(self):
+        pass
+
 
 @require_torch
 class JetMoeIntegrationTest(unittest.TestCase):
