@@ -57,12 +57,12 @@ class ModuleFusionSpec:
         """Return whether `module` is compatible with this fusion family."""
         raise NotImplementedError
 
-    def make_fused_class(self, original_cls: type[nn.Module]) -> type[nn.Module]:
-        """Build the runtime replacement class for a compatible module class."""
-        raise NotImplementedError
-
     def is_fused(self, module: nn.Module) -> bool:
         """Return whether `module` is an instance of a class built by `make_fused_class`."""
+        raise NotImplementedError
+
+    def make_fused_class(self, original_cls: type[nn.Module]) -> type[nn.Module]:
+        """Build the runtime replacement class for a compatible module class."""
         raise NotImplementedError
 
     def make_transforms(self, module: nn.Module) -> list[WeightTransform]:
@@ -112,13 +112,13 @@ class PatchEmbeddingsFusionSpec(ModuleFusionSpec):
             and proj.groups == 1
         )
 
+    def is_fused(self, module: nn.Module) -> bool:
+        return isinstance(module, _FusedPatchEmbeddingMixin)
+
     def make_fused_class(self, original_cls: type[nn.Module]) -> type[nn.Module]:
         fused_cls = type(f"Fused{original_cls.__name__}", (_FusedPatchEmbeddingMixin, original_cls), {})
         fused_cls.__qualname__ = f"Fused{original_cls.__qualname__}"
         return fused_cls
-
-    def is_fused(self, module: nn.Module) -> bool:
-        return isinstance(module, _FusedPatchEmbeddingMixin)
 
     def make_transforms(self, module: nn.Module) -> list[WeightTransform]:
         return [
@@ -225,10 +225,11 @@ def get_fusion_patch_mapping(
 def get_fusion_weight_transforms(model: nn.Module) -> list[WeightTransform]:
     """Return the weight transforms that load and save the fused modules of `model` in the original checkpoint layout."""
 
-    transforms = {}
-    for module in model.modules():
-        for spec in _FUSION_REGISTRY.values():
-            if spec.is_fused(module):
-                for transform in spec.make_transforms(module):
-                    transforms.setdefault(tuple(transform.source_patterns), transform)
+    transforms = {
+        tuple(transform.source_patterns): transform
+        for module in model.modules()
+        for spec in _FUSION_REGISTRY.values()
+        if spec.is_fused(module)
+        for transform in spec.make_transforms(module)
+    }
     return list(transforms.values())

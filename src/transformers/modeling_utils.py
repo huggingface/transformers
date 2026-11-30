@@ -3811,10 +3811,17 @@ class PreTrainedModel(
 
     @classmethod
     def get_init_context(
-        cls, dtype: torch.dtype, is_quantized: bool, _is_ds_init_called: bool, allow_all_kernels: bool | None
+        cls,
+        dtype: torch.dtype,
+        is_quantized: bool,
+        _is_ds_init_called: bool,
+        allow_all_kernels: bool | None,
+        config: PreTrainedConfig | None = None,
     ):
         # Need to instantiate with correct dtype
         init_contexts = [local_torch_dtype(dtype, cls.__name__), init.no_tie_weights(), apply_patches()]
+        if fusion_config := getattr(config, "fusion_config", None):
+            init_contexts.append(apply_patches(get_fusion_patch_mapping(cls, config, fusion_config)))
         # Needed as we cannot forward the `allow_all_kernels` arg in the model's __init__
         if allow_all_kernels:
             init_contexts.append(allow_all_hub_kernels())
@@ -4369,9 +4376,6 @@ class PreTrainedModel(
         if fusion_config is not None:
             config.fusion_config = copy.deepcopy(fusion_config)
 
-        fusion_config = getattr(config, "fusion_config", None)
-        fusion_patch_mapping = get_fusion_patch_mapping(cls, config, fusion_config) if fusion_config else {}
-
         # Kernel patches: single-layer replacement (stateful __init__) then fusions.
         if kernel_config is not None and use_kernels:
             from .integrations.hub_kernels import register_kernel_replacements_and_fusions
@@ -4381,8 +4385,7 @@ class PreTrainedModel(
             with ContextManagers(allow_all_kernels_context):
                 register_kernel_replacements_and_fusions(cls, config, kernel_config)
 
-        model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels)
-        model_init_context.append(apply_patches(fusion_patch_mapping))
+        model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels, config)
 
         config = copy.deepcopy(config)  # We do not want to modify the config inplace in from_pretrained.
         with ContextManagers(model_init_context):

@@ -56,7 +56,7 @@ Fusion is set up separately for each `from_pretrained()` call that requests it:
 
 This lets a fusion use a different runtime module structure while still loading from the original checkpoint format, and by default saving back to it as well.
 
-Note: fusion is class-level: one compatible module class maps to one fused replacement class.
+Note: fusion replaces whole classes, so every module of a fusable class gets fused.
 
 ## Current fusion families
 
