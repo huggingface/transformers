@@ -971,6 +971,33 @@ class ModelUtilsTest(TestCasePlus):
                 for p1, p2 in zip(model.parameters(), new_model.parameters()):
                     torch.testing.assert_close(p1, p2)
 
+    def test_checkpoint_sharding_rejects_path_traversal(self):
+        config = BertConfig(
+            vocab_size=16,
+            hidden_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            intermediate_size=8,
+            max_position_embeddings=8,
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo = os.path.join(tmp_dir, "repo")
+            outside_dir = os.path.join(tmp_dir, "outside")
+            BertModel(config).save_pretrained(repo, max_shard_size="1kB")
+            BertModel(config).save_pretrained(outside_dir, max_shard_size="1kB")
+
+            index_file = os.path.join(repo, SAFE_WEIGHTS_INDEX_NAME)
+            with open(index_file, encoding="utf-8") as f:
+                index = json.load(f)
+
+            # Both of these point at real shards, so without a check the repo would load the outside model's weights
+            for bad_dir in [os.path.join("..", "outside"), outside_dir]:
+                bad_weight_map = {key: os.path.join(bad_dir, shard) for key, shard in index["weight_map"].items()}
+                with open(index_file, "w", encoding="utf-8") as f:
+                    json.dump({**index, "weight_map": bad_weight_map}, f)
+                with self.assertRaises(ValueError):
+                    BertModel.from_pretrained(repo)
+
     def test_transformers_weights_config_field_rejects_path_traversal(self):
         config = BertConfig(
             vocab_size=16,
@@ -2129,16 +2156,16 @@ class ModelUtilsTest(TestCasePlus):
 
         # If we set `use_cache=True` while training, then a cache is returned
         model_outputs = model(**model_inputs, use_cache=True)
-        self.assertIsInstance(model_outputs.past_key_values, DynamicCache)
+        self.assertIsInstance(model_outputs.cache, DynamicCache)
         self.assertTrue(model.training)
 
         # simulate injecting virtual tokens like in prefix tuning
         num_virtual_tokens = 3
-        past_key_values = [
+        cache = [
             (torch.randn(1, 2, num_virtual_tokens, 8), torch.randn(1, 2, num_virtual_tokens, 8)),
             (torch.randn(1, 2, num_virtual_tokens, 8), torch.randn(1, 2, num_virtual_tokens, 8)),
         ]
-        past_key_values = DynamicCache(past_key_values)
+        cache = DynamicCache(cache)
         model_inputs["attention_mask"] = torch.cat(
             (
                 model_inputs["attention_mask"],
@@ -2146,14 +2173,14 @@ class ModelUtilsTest(TestCasePlus):
             ),
             dim=1,
         )
-        model_outputs = model(**model_inputs, past_key_values=past_key_values, use_cache=True)
+        model_outputs = model(**model_inputs, cache=cache, use_cache=True)
         self.assertTrue(model.training)
 
         # We can also disable the cache to skip a few operations, if the training loop doesn't need cache
         # NOTE: after #41900, we need to pass the correct attention mask size
         model_inputs["attention_mask"] = model_inputs["attention_mask"][:, :-num_virtual_tokens]
         model_outputs = model(**model_inputs, use_cache=False)
-        self.assertIsNone(model_outputs.past_key_values)
+        self.assertIsNone(model_outputs.cache)
         self.assertTrue(model.training)
 
     def test_restore_default_dtype_from_pretrained(self):
@@ -2707,13 +2734,13 @@ class ModelUtilsTest(TestCasePlus):
 
         The signature check is driven directly, so this needs neither the kernel nor the hardware to be available.
         """
-        from kernels.layer.layer import _validate_layer
+        from kernels._internals.layer.layer import _validate_layer
 
         from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
         # Stands in for a hub kernel layer: same forward signature as the class it would replace
         class KernelGatedDeltaNet(torch.nn.Module):
-            def forward(self, hidden_states, cache_params=None, attention_mask=None, **kwargs):
+            def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
                 return hidden_states
 
         # Raises `TypeError: ... different number of arguments` if the decorator hides the signature
@@ -2740,6 +2767,22 @@ class ModelUtilsTest(TestCasePlus):
                 caching_allocator_warmup(model, expanded_device_map, None)
 
         self.assertIn("Skipping caching allocator warmup", cl.out)
+
+    def test_activation_checkpointing_keeps_the_cache_without_gradients(self):
+        """
+        Activation checkpointing drops the cache in training mode, since the backward replay would write it a second
+        time. Without gradients there is no backward, so a forward in training mode, like generating from a model being
+        trained, must fill the cache.
+        """
+        model = LlamaForCausalLM(
+            LlamaConfig(hidden_size=32, num_hidden_layers=2, num_attention_heads=4, intermediate_size=37)
+        )
+        model.activation_checkpointing_enable()
+        model.train()
+        input_ids = torch.tensor([[1, 2, 3, 4]])
+        with torch.no_grad():
+            cache = model(input_ids, use_cache=True).cache
+        self.assertEqual(cache.get_seq_length(), 4)
 
     def test_mismatched_keys_with_quantizer(self):
         from transformers import FineGrainedFP8Config
@@ -3218,6 +3261,14 @@ class TestAttentionImplementation(unittest.TestCase):
             _ = AutoModel.from_pretrained("hf-tiny-model-private/tiny-random-MCTCTModel", attn_implementation="foo")
 
         self.assertTrue('The only possible arguments are `attn_implementation="eager"' in str(cm.exception))
+
+    def test_error_flash_kernel_without_flash_support(self):
+        # A Flash Attention kernel from the Hub must not bypass the model's `_supports_flash_attn`
+        model = BaseModel(PreTrainedConfig())
+        with self.assertRaises(ValueError) as cm:
+            model._check_and_adjust_attn_implementation("kernels-community/flash-attn3")
+
+        self.assertIn("BaseModel does not support Flash Attention yet", str(cm.exception))
 
     def test_registered_experts_implementation_is_valid(self):
         from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS

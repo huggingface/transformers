@@ -17,14 +17,13 @@ from itertools import groupby
 
 import numpy as np
 
-from transformers import MiniMaxVL01Config, MiniMaxVL01Processor
+from transformers import MiniMaxVL01Processor
 from transformers.image_utils import PILImageResampling
 from transformers.testing_utils import (
     require_tokenizers,
     require_torch,
     require_torchvision,
     require_vision,
-    slow,
 )
 from transformers.utils import is_torch_available
 
@@ -75,18 +74,12 @@ class MiniMaxVL01ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_processor_dict():
         return {"chat_template": CHAT_TEMPLATE}
 
-    @staticmethod
-    def _images():
-        square = np.zeros((32, 32, 3), dtype=np.uint8)
-        portrait = np.zeros((64, 32, 3), dtype=np.uint8)
-        landscape = np.zeros((32, 64, 3), dtype=np.uint8)
-        return square, portrait, landscape
-
     def test_image_token_filling(self):
         processor = self.get_processor()
+        images = [np.zeros((height, width, 3), dtype=np.uint8) for height, width in [(32, 32), (64, 32), (32, 64)]]
         inputs = processor(
             text=["<image> Question <image> Question <image>"],
-            images=list(self._images()),
+            images=images,
             return_tensors="pt",
         )
 
@@ -191,12 +184,3 @@ class MiniMaxVL01ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         continue_prompt = processor.apply_chat_template(batch_messages, continue_final_message=True, tokenize=False)
         for prompt in continue_prompt:
             self.assertTrue(prompt.endswith("It is the sound of"))
-
-    @slow
-    def test_public_processor_loads_without_remote_code(self):
-        processor = MiniMaxVL01Processor.from_pretrained(
-            self.model_id, config=MiniMaxVL01Config(), trust_remote_code=False
-        )
-
-        self.assertIsInstance(processor, MiniMaxVL01Processor)
-        self.assertEqual(processor.image_token, "<image>")

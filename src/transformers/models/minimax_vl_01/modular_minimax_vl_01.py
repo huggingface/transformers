@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from copy import deepcopy
-from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -30,12 +29,16 @@ from ...image_utils import (
     SizeDict,
     get_image_size,
 )
-from ...modeling_outputs import BaseModelOutputWithPooling
-from ...processing_utils import MultiModalData, Unpack
+from ...modeling_outputs import (
+    BaseModelOutputWithPooling,
+    MultimodalMoeBaseModelOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
+)
+from ...modeling_utils import slice_logits_to_keep
+from ...processing_utils import MultiModalData, ProcessorMixin, Unpack
 from ...utils import TensorType, TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.generic import merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs, select_hidden_states
-from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWithPast
+from ...utils.output_capturing import select_hidden_states
 from ..auto import AutoConfig
 from ..glm4_moe.modeling_glm4_moe import (
     Glm4MoeRotaryEmbedding,
@@ -190,13 +193,15 @@ class MiniMaxVL01Config(LlavaNextConfig):
         )
 
         if self.text_config is None:
-            # The spec reuses init_kwargs, so isolate mutable layer and RoPE defaults before initialization.
+            # SubConfigSpec passes nested defaults through by reference.
             self.text_config = deepcopy(self.sub_configs_defaults["text_config"].init_kwargs)
         elif isinstance(self.text_config, PreTrainedConfig) and self.text_config.model_type == "minimax":
             self.text_config = MiniMaxVL01TextConfig(**self.text_config.to_dict())
 
         PreTrainedConfig.__post_init__(self, **kwargs)
 
+    def validate_architecture(self):
+        PreTrainedConfig.validate_architecture(self)
         if not isinstance(self.text_config, MiniMaxVL01TextConfig):
             raise TypeError("`text_config` must be a dictionary or a native MiniMax-VL-01 text configuration.")
         if (
@@ -254,11 +259,7 @@ class MiniMaxVL01TextPreTrainedModel(MiniMaxPreTrainedModel):
 
 
 class MiniMaxVL01TextModel(MiniMaxModel):
-    @merge_with_config_defaults
-    @capture_outputs
-    @auto_docstring
-    def forward(self, **super_kwargs):
-        return super().forward(**super_kwargs)
+    pass
 
 
 class MiniMaxVL01ImageProcessorKwargs(LlavaNextImageProcessorKwargs, total=False):
@@ -320,56 +321,38 @@ class MiniMaxVL01ImageProcessor(LlavaNextImageProcessor):
         do_normalize: bool,
         image_mean: float | list[float] | None,
         image_std: float | list[float] | None,
-        do_pad: bool | None,
         disable_grouping: bool | None,
         return_tensors: str | TensorType | None,
         **kwargs,
     ) -> BatchFeature:
-        if do_pad:
-            raise ValueError("MiniMax-VL-01 does not support `do_pad=True`.")
-        processed_images = []
-        image_sizes = []
-
-        if size and size.height and size.width:
-            size_tuple = (size.height, size.width)
-        else:
-            size_tuple = (size.shortest_edge, size.shortest_edge)
-
-        if crop_size and crop_size.height:
-            patch_size = crop_size.height
-        elif size and size.height:
-            patch_size = size.height
-        else:
-            patch_size = size.shortest_edge
-
-        for image in images:
+        size_tuple = (size.height, size.width)
+        image_sizes = [get_image_size(image, ChannelDimension.FIRST) for image in images]
+        # Stacking different dtypes would change the rounding in the resize step.
+        if len({image.dtype for image in images}) > 1:
+            disable_grouping = True
+        grouped_images, grouped_images_index = group_images_by_shape(images, disable_grouping=disable_grouping)
+        processed_groups = {}
+        for shape, stacked_images in grouped_images.items():
             image_patches = self._get_image_patches(
-                image,
+                stacked_images,
                 image_grid_pinpoints,
                 size=size_tuple,
-                patch_size=patch_size,
+                patch_size=size.height,
                 resample=resample,
             )
-
-            processed_image_patches_grouped = {}
-            grouped_image_patches, grouped_image_patches_index = group_images_by_shape(
-                image_patches, disable_grouping=disable_grouping
+            if do_resize:
+                image_patches = [
+                    patch if patch.shape[-2:] == size_tuple else self.resize(patch, size=size, resample=resample)
+                    for patch in image_patches
+                ]
+            stacked_patches = torch.stack(image_patches, dim=1)
+            if do_center_crop:
+                stacked_patches = self.center_crop(stacked_patches, crop_size)
+            processed_groups[shape] = self.rescale_and_normalize(
+                stacked_patches, do_rescale, rescale_factor, do_normalize, image_mean, image_std
             )
-            for shape, stacked_image_patches in grouped_image_patches.items():
-                if do_resize:
-                    stacked_image_patches = self.resize(image=stacked_image_patches, size=size, resample=resample)
-                if do_center_crop:
-                    stacked_image_patches = self.center_crop(stacked_image_patches, crop_size)
-                image_mean_tuple = tuple(image_mean) if isinstance(image_mean, list) else image_mean
-                image_std_tuple = tuple(image_std) if isinstance(image_std, list) else image_std
-                stacked_image_patches = self.rescale_and_normalize(
-                    stacked_image_patches, do_rescale, rescale_factor, do_normalize, image_mean_tuple, image_std_tuple
-                )
-                processed_image_patches_grouped[shape] = stacked_image_patches
-            processed_image_patches = reorder_images(processed_image_patches_grouped, grouped_image_patches_index)
-            processed_images.append(torch.stack(processed_image_patches, dim=0))
-            image_sizes.append(get_image_size(image, ChannelDimension.FIRST))
 
+        processed_images = reorder_images(processed_groups, grouped_images_index)
         return BatchFeature(
             data={"pixel_values": torch.cat(processed_images, dim=0), "image_sizes": image_sizes},
             tensor_type=return_tensors,
@@ -422,33 +405,19 @@ class MiniMaxVL01ImageProcessorPil(LlavaNextImageProcessorPil):
         do_normalize: bool,
         image_mean: float | list[float] | None,
         image_std: float | list[float] | None,
-        do_pad: bool | None,
         return_tensors: str | TensorType | None,
         **kwargs,
     ) -> BatchFeature:
-        if do_pad:
-            raise ValueError("MiniMax-VL-01 does not support `do_pad=True`.")
         processed_images = []
         image_sizes = []
-
-        if size and size.height and size.width:
-            size_tuple = (size.height, size.width)
-        else:
-            size_tuple = (size.shortest_edge, size.shortest_edge)
-
-        if crop_size and crop_size.height:
-            patch_size = crop_size.height
-        elif size and size.height:
-            patch_size = size.height
-        else:
-            patch_size = size.shortest_edge
+        size_tuple = (size.height, size.width)
 
         for image in images:
             image_patches = self.get_image_patches(
                 image,
                 image_grid_pinpoints,
                 size=size_tuple,
-                patch_size=patch_size,
+                patch_size=size.height,
                 resample=resample,
             )
 
@@ -478,35 +447,25 @@ class MiniMaxVL01Processor(LlavaNextProcessor):
 
     def __init__(
         self,
-        image_processor=None,
-        tokenizer=None,
-        patch_size=None,
+        image_processor,
+        tokenizer,
         chat_template=None,
-        image_token="<image>",
         num_additional_image_tokens=1,
         **kwargs,
     ):
         r"""
-        patch_size (`int`, *optional*):
-            Patch size from the vision tower. Defaults to the image processor's `patch_size`.
-        image_token (`str`, *optional*, defaults to `"<image>"`):
-            Special token used to denote an image location.
         num_additional_image_tokens (`int`, *optional*, defaults to `1`):
             Number of non-spatial tokens emitted by CLIP before its CLS token is removed.
         """
-        if image_processor is not None:
-            if patch_size is None:
-                patch_size = image_processor.patch_size
-        super().__init__(
-            image_processor=image_processor,
-            tokenizer=tokenizer,
-            patch_size=patch_size,
-            chat_template=chat_template,
-            image_token=image_token,
-            num_additional_image_tokens=num_additional_image_tokens,
-            **kwargs,
-        )
-        del self.vision_feature_select_strategy
+        self.num_additional_image_tokens = num_additional_image_tokens
+        # The released tokenizer has <image> in its vocabulary but does not name it in its config.
+        self.image_token = getattr(tokenizer, "image_token", "<image>")
+        self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        ProcessorMixin.__init__(self, image_processor, tokenizer, chat_template=chat_template)
+
+    @property
+    def patch_size(self):
+        return self.image_processor.patch_size
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         image_size = image_inputs["image_sizes"][image_idx]
@@ -520,27 +479,17 @@ class MiniMaxVL01Processor(LlavaNextProcessor):
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         vision_data = {}
         if image_sizes is not None:
-            size = kwargs.get("size") or self.image_processor.size
-            if isinstance(size, SizeDict):
-                size = (
-                    (size.shortest_edge, size.shortest_edge)
-                    if size.shortest_edge is not None
-                    else (min(size.height, size.width), min(size.height, size.width))
-                )
-            else:
-                size = (
-                    (size["shortest_edge"], size["shortest_edge"])
-                    if "shortest_edge" in size
-                    else (min(size["height"], size["width"]), min(size["height"], size["width"]))
-                )
-            processed_height, processed_width = size
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
+            size = images_kwargs["size"]
 
             batch_num_image_tokens = []
             num_image_patches = [1] * len(image_sizes)
             for image_size in image_sizes:
                 orig_height, orig_width = image_size
                 num_image_tokens = (
-                    self._get_number_of_features(orig_height, orig_width, processed_height, processed_width) - 1
+                    self._get_number_of_features(orig_height, orig_width, size["height"], size["width"]) - 1
                 )
                 batch_num_image_tokens.append(num_image_tokens)
             vision_data.update({"num_image_tokens": batch_num_image_tokens, "num_image_patches": num_image_patches})
@@ -588,32 +537,6 @@ def unpad_image(tensor, original_size):
     new_width = int(original_width * current_height) // original_height
     padding = (current_width - new_width) // 2
     return tensor[:, :, padding : current_width - padding]
-
-
-@auto_docstring(custom_intro="Base class for MiniMax-VL-01 model outputs.")
-@dataclass
-class MiniMaxVL01ModelOutputWithPast(AriaModelOutputWithPast):
-    r"""
-    image_hidden_states (`torch.FloatTensor` of shape `(num_image_tokens, hidden_size)`, *optional*):
-        Packed and projected image features inserted at image placeholder positions.
-    router_logits (`tuple(torch.FloatTensor)`, *optional*, returned when `output_router_logits=True` is passed):
-        Tuple of router logits, one per text layer, of shape `(batch_size * sequence_length, num_local_experts)`.
-    """
-
-
-@auto_docstring(custom_intro="Base class for MiniMax-VL-01 causal language model outputs.")
-@dataclass
-class MiniMaxVL01CausalLMOutputWithPast(AriaCausalLMOutputWithPast):
-    r"""
-    loss (`torch.FloatTensor` of shape `(1,)`, *optional*):
-        Causal language modeling loss, returned when `labels` are provided.
-    logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Float32 prediction scores before softmax.
-    image_hidden_states (`torch.FloatTensor` of shape `(num_image_tokens, hidden_size)`, *optional*):
-        Packed and projected image features inserted at image placeholder positions.
-    router_logits (`tuple(torch.FloatTensor)`, *optional*, returned when `output_router_logits=True` is passed):
-        Tuple of router logits, one per text layer, of shape `(batch_size * sequence_length, num_local_experts)`.
-    """
 
 
 class MiniMaxVL01MultiModalProjector(LlavaNextMultiModalProjector):
@@ -748,13 +671,13 @@ class MiniMaxVL01Model(LlavaNextModel):
         image_sizes: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         vision_feature_layer: int | list[int] | None = None,
         use_cache: bool | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MiniMaxVL01ModelOutputWithPast:
+    ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         r"""
         pixel_values (`torch.FloatTensor`, *optional*):
             A flat tensor of shape `(total_crops, channels, height, width)` or a padded 5D crop tensor.
@@ -778,6 +701,7 @@ class MiniMaxVL01Model(LlavaNextModel):
                 image_sizes,
                 vision_feature_layer=vision_feature_layer,
                 return_dict=True,
+                **kwargs,
             )
 
         if mm_encoder_outputs.get("image") is not None:
@@ -792,21 +716,14 @@ class MiniMaxVL01Model(LlavaNextModel):
         outputs = self.language_model(
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
         )
 
         # Extend the standard LLaVA-NeXT forward output with the text backbone's MoE router logits.
-        return MiniMaxVL01ModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            image_hidden_states=image_features if mm_encoder_outputs.get("image") is not None else None,
-            router_logits=outputs.router_logits,
-        )
+        return MultimodalMoeBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
 
 @auto_docstring(
@@ -847,7 +764,7 @@ class MiniMaxVL01ForConditionalGeneration(LlavaNextForConditionalGeneration):
         image_sizes: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         vision_feature_layer: int | list[int] | None = None,
         labels: torch.LongTensor | None = None,
@@ -855,7 +772,7 @@ class MiniMaxVL01ForConditionalGeneration(LlavaNextForConditionalGeneration):
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MiniMaxVL01CausalLMOutputWithPast:
+    ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
         r"""
         pixel_values (`torch.FloatTensor`, *optional*):
             A flat tensor of shape `(total_crops, channels, height, width)` or a padded 5D crop tensor.
@@ -872,7 +789,7 @@ class MiniMaxVL01ForConditionalGeneration(LlavaNextForConditionalGeneration):
             vision_feature_layer=vision_feature_layer,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             mm_encoder_outputs=mm_encoder_outputs,
@@ -880,12 +797,8 @@ class MiniMaxVL01ForConditionalGeneration(LlavaNextForConditionalGeneration):
             **kwargs,
         )
 
-        hidden_states = outputs[0]
-        if labels is not None:
-            slice_indices = slice(None)
-        else:
-            slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        logits = self.lm_head(hidden_states[:, slice_indices, :]).float()
+        hidden_states = slice_logits_to_keep(outputs.last_hidden_state, 0 if labels is not None else logits_to_keep)
+        logits = self.lm_head(hidden_states).float()
 
         loss = None
         if labels is not None:
@@ -893,13 +806,13 @@ class MiniMaxVL01ForConditionalGeneration(LlavaNextForConditionalGeneration):
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return MiniMaxVL01CausalLMOutputWithPast(
+        return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            image_hidden_states=outputs.image_hidden_states,
+            image_outputs=outputs.image_outputs,
             router_logits=outputs.router_logits,
         )
 

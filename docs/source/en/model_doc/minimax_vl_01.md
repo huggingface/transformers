@@ -94,6 +94,7 @@ inputs = processor.apply_chat_template(
     return_tensors="pt",
 ).to(model.device)
 
+# The released config leaves EOS unset and has no pad ID. Use the tokenizer's EOS for both.
 generated_ids = model.generate(
     **inputs,
     max_new_tokens=64,

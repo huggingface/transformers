@@ -62,16 +62,12 @@ class MiniMaxVL01TextConfig(PreTrainedConfig):
     ```"""
 
     model_type = "minimax_vl_01_text"
-    keys_to_ignore_at_inference = ["past_key_values"]
     default_theta = 1000000.0
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
         "layers.*.self_attn.v_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
     }
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
@@ -254,13 +250,15 @@ class MiniMaxVL01Config(PreTrainedConfig):
         )
 
         if self.text_config is None:
-            # The spec reuses init_kwargs, so isolate mutable layer and RoPE defaults before initialization.
+            # SubConfigSpec passes nested defaults through by reference.
             self.text_config = deepcopy(self.sub_configs_defaults["text_config"].init_kwargs)
         elif isinstance(self.text_config, PreTrainedConfig) and self.text_config.model_type == "minimax":
             self.text_config = MiniMaxVL01TextConfig(**self.text_config.to_dict())
 
         super().__post_init__(**kwargs)
 
+    def validate_architecture(self):
+        super().validate_architecture()
         if not isinstance(self.text_config, MiniMaxVL01TextConfig):
             raise TypeError("`text_config` must be a dictionary or a native MiniMax-VL-01 text configuration.")
         if (

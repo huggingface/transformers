@@ -19,7 +19,6 @@
 # limitations under the License.
 
 from ...image_processing_utils import select_best_resolution
-from ...image_utils import SizeDict
 from ...processing_utils import MultiModalData, ProcessorMixin
 from ...utils import auto_docstring
 
@@ -28,33 +27,20 @@ from ...utils import auto_docstring
 class MiniMaxVL01Processor(ProcessorMixin):
     def __init__(
         self,
-        image_processor=None,
-        tokenizer=None,
-        patch_size=None,
+        image_processor,
+        tokenizer,
         chat_template=None,
-        image_token="<image>",
         num_additional_image_tokens=1,
         **kwargs,
     ):
         r"""
-        patch_size (`int`, *optional*):
-            Patch size from the vision tower. Defaults to the image processor's `patch_size`.
-        image_token (`str`, *optional*, defaults to `"<image>"`):
-            Special token used to denote an image location.
         num_additional_image_tokens (`int`, *optional*, defaults to `1`):
             Number of non-spatial tokens emitted by CLIP before its CLS token is removed.
         """
-        if image_processor is not None:
-            if patch_size is None:
-                patch_size = image_processor.patch_size
-        self.patch_size = patch_size
         self.num_additional_image_tokens = num_additional_image_tokens
-        self.image_token = tokenizer.image_token if hasattr(tokenizer, "image_token") else image_token
-        self.image_token_id = (
-            tokenizer.image_token_id
-            if getattr(tokenizer, "image_token_id", None)
-            else tokenizer.convert_tokens_to_ids(self.image_token)
-        )
+        # The released tokenizer has <image> in its vocabulary but does not name it in its config.
+        self.image_token = getattr(tokenizer, "image_token", "<image>")
+        self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
         super().__init__(image_processor, tokenizer, chat_template=chat_template)
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
@@ -120,32 +106,26 @@ class MiniMaxVL01Processor(ProcessorMixin):
         """
         vision_data = {}
         if image_sizes is not None:
-            size = kwargs.get("size") or self.image_processor.size
-            if isinstance(size, SizeDict):
-                size = (
-                    (size.shortest_edge, size.shortest_edge)
-                    if size.shortest_edge is not None
-                    else (min(size.height, size.width), min(size.height, size.width))
-                )
-            else:
-                size = (
-                    (size["shortest_edge"], size["shortest_edge"])
-                    if "shortest_edge" in size
-                    else (min(size["height"], size["width"]), min(size["height"], size["width"]))
-                )
-            processed_height, processed_width = size
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
+            size = images_kwargs["size"]
 
             batch_num_image_tokens = []
             num_image_patches = [1] * len(image_sizes)
             for image_size in image_sizes:
                 orig_height, orig_width = image_size
                 num_image_tokens = (
-                    self._get_number_of_features(orig_height, orig_width, processed_height, processed_width) - 1
+                    self._get_number_of_features(orig_height, orig_width, size["height"], size["width"]) - 1
                 )
                 batch_num_image_tokens.append(num_image_tokens)
             vision_data.update({"num_image_tokens": batch_num_image_tokens, "num_image_patches": num_image_patches})
 
         return MultiModalData(**vision_data)
+
+    @property
+    def patch_size(self):
+        return self.image_processor.patch_size
 
 
 __all__ = ["MiniMaxVL01Processor"]

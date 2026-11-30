@@ -199,57 +199,39 @@ class MiniMaxVL01ImageProcessor(TorchvisionBackend):
         do_normalize: bool,
         image_mean: float | list[float] | None,
         image_std: float | list[float] | None,
-        do_pad: bool | None,
         disable_grouping: bool | None,
         return_tensors: str | TensorType | None,
         **kwargs,
     ) -> BatchFeature:
         """Custom preprocessing for LLaVA-NeXT with patch processing."""
-        if do_pad:
-            raise ValueError("MiniMax-VL-01 does not support `do_pad=True`.")
-        processed_images = []
-        image_sizes = []
-
-        if size and size.height and size.width:
-            size_tuple = (size.height, size.width)
-        else:
-            size_tuple = (size.shortest_edge, size.shortest_edge)
-
-        if crop_size and crop_size.height:
-            patch_size = crop_size.height
-        elif size and size.height:
-            patch_size = size.height
-        else:
-            patch_size = size.shortest_edge
-
-        for image in images:
+        size_tuple = (size.height, size.width)
+        image_sizes = [get_image_size(image, ChannelDimension.FIRST) for image in images]
+        # Stacking different dtypes would change the rounding in the resize step.
+        if len({image.dtype for image in images}) > 1:
+            disable_grouping = True
+        grouped_images, grouped_images_index = group_images_by_shape(images, disable_grouping=disable_grouping)
+        processed_groups = {}
+        for shape, stacked_images in grouped_images.items():
             image_patches = self._get_image_patches(
-                image,
+                stacked_images,
                 image_grid_pinpoints,
                 size=size_tuple,
-                patch_size=patch_size,
+                patch_size=size.height,
                 resample=resample,
             )
-
-            processed_image_patches_grouped = {}
-            grouped_image_patches, grouped_image_patches_index = group_images_by_shape(
-                image_patches, disable_grouping=disable_grouping
+            if do_resize:
+                image_patches = [
+                    patch if patch.shape[-2:] == size_tuple else self.resize(patch, size=size, resample=resample)
+                    for patch in image_patches
+                ]
+            stacked_patches = torch.stack(image_patches, dim=1)
+            if do_center_crop:
+                stacked_patches = self.center_crop(stacked_patches, crop_size)
+            processed_groups[shape] = self.rescale_and_normalize(
+                stacked_patches, do_rescale, rescale_factor, do_normalize, image_mean, image_std
             )
-            for shape, stacked_image_patches in grouped_image_patches.items():
-                if do_resize:
-                    stacked_image_patches = self.resize(image=stacked_image_patches, size=size, resample=resample)
-                if do_center_crop:
-                    stacked_image_patches = self.center_crop(stacked_image_patches, crop_size)
-                image_mean_tuple = tuple(image_mean) if isinstance(image_mean, list) else image_mean
-                image_std_tuple = tuple(image_std) if isinstance(image_std, list) else image_std
-                stacked_image_patches = self.rescale_and_normalize(
-                    stacked_image_patches, do_rescale, rescale_factor, do_normalize, image_mean_tuple, image_std_tuple
-                )
-                processed_image_patches_grouped[shape] = stacked_image_patches
-            processed_image_patches = reorder_images(processed_image_patches_grouped, grouped_image_patches_index)
-            processed_images.append(torch.stack(processed_image_patches, dim=0))
-            image_sizes.append(get_image_size(image, ChannelDimension.FIRST))
 
+        processed_images = reorder_images(processed_groups, grouped_images_index)
         return BatchFeature(
             data={"pixel_values": torch.cat(processed_images, dim=0), "image_sizes": image_sizes},
             tensor_type=return_tensors,

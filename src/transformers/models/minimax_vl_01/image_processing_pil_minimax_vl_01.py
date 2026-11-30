@@ -199,34 +199,20 @@ class MiniMaxVL01ImageProcessorPil(PilBackend):
         do_normalize: bool,
         image_mean: float | list[float] | None,
         image_std: float | list[float] | None,
-        do_pad: bool | None,
         return_tensors: str | TensorType | None,
         **kwargs,
     ) -> BatchFeature:
         """Custom preprocessing for LLaVA-NeXT with patch processing."""
-        if do_pad:
-            raise ValueError("MiniMax-VL-01 does not support `do_pad=True`.")
         processed_images = []
         image_sizes = []
-
-        if size and size.height and size.width:
-            size_tuple = (size.height, size.width)
-        else:
-            size_tuple = (size.shortest_edge, size.shortest_edge)
-
-        if crop_size and crop_size.height:
-            patch_size = crop_size.height
-        elif size and size.height:
-            patch_size = size.height
-        else:
-            patch_size = size.shortest_edge
+        size_tuple = (size.height, size.width)
 
         for image in images:
             image_patches = self.get_image_patches(
                 image,
                 image_grid_pinpoints,
                 size=size_tuple,
-                patch_size=patch_size,
+                patch_size=size.height,
                 resample=resample,
             )
 

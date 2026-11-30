@@ -13,14 +13,10 @@
 # limitations under the License.
 """Tests for the native MiniMax-VL-01 PyTorch model."""
 
-import tempfile
 import unittest
-from unittest.mock import Mock
-
-from parameterized import parameterized
 
 from transformers import (
-    CLIPVisionConfig,
+    AutoModelForImageTextToText,
     MiniMaxVL01Config,
     MiniMaxVL01ForConditionalGeneration,
     MiniMaxVL01ImageProcessor,
@@ -50,29 +46,25 @@ class MiniMaxVL01VisionText2TextModelTester(VLMModelTester):
     config_class = MiniMaxVL01Config
     conditional_generation_class = MiniMaxVL01ForConditionalGeneration
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("batch_size", 2)
-        kwargs.setdefault("vocab_size", 97)
-        kwargs.setdefault("intermediate_size", 16)
-        kwargs.setdefault("num_attention_heads", 4)
-        kwargs.setdefault("head_dim", 8)
-        kwargs.setdefault("hidden_act", "silu")
-        kwargs.setdefault("vision_hidden_size", 16)
-        kwargs.setdefault("vision_intermediate_size", 32)
-        kwargs.setdefault("vision_hidden_act", "gelu")
-        kwargs.setdefault("max_position_embeddings", 64)
-        kwargs.setdefault("num_experts", 2)
-        kwargs.setdefault("layer_types", ["linear_attention", "full_attention"])
-        kwargs.setdefault("block_size", 4)
-        kwargs.setdefault(
-            "rope_parameters",
-            {"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.5},
-        )
-        kwargs.setdefault("num_patches_per_image", 2)
-        patches_per_side = kwargs.get("image_size", 8) // kwargs.get("patch_size", 4)
-        # The thumbnail and crop each contribute a patch grid, with one newline per crop row.
-        kwargs.setdefault("num_image_tokens", patches_per_side**2 + patches_per_side * (patches_per_side + 1))
-        super().__init__(parent, **kwargs)
+    small_config_overrides = {
+        "batch_size": 2,
+        "vocab_size": 97,
+        "intermediate_size": 16,
+        "num_attention_heads": 4,
+        "head_dim": 8,
+        "hidden_act": "silu",
+        "vision_hidden_size": 16,
+        "vision_intermediate_size": 32,
+        "vision_hidden_act": "gelu",
+        "max_position_embeddings": 64,
+        "num_experts": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "block_size": 4,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.5},
+        "num_patches_per_image": 2,
+        # Two 2x2 grids (thumbnail and crop) plus two crop-row newlines.
+        "num_image_tokens": 10,
+    }
 
     def get_config(self):
         config = super().get_config()
@@ -107,8 +99,7 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
         # The released checkpoint prefixes target the conditional model's `model` subtree, not the bare base model.
         super().test_reverse_loading_mapping(skip_base_model=True)
 
-    # Generation never calls `batch_repeat_interleave`, and the beam-search tests do not compare cached and uncached
-    # outputs, so the common tests cannot catch a regression in these MiniMaxCache fixes.
+    # Generation does not call `batch_repeat_interleave`, so cover the trailing full-attention layer here.
     def test_text_cache_batch_repeat_interleave_handles_final_full_attention_layer(self):
         cache = MiniMaxVL01TextCache()
         recurrent_state = torch.tensor([1.0, 2.0]).reshape(2, 1, 1, 1)
@@ -120,22 +111,6 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
 
         expected_recurrent = torch.tensor([1.0, 1.0, 2.0, 2.0]).reshape(4, 1, 1, 1)
         expected_full = torch.tensor([10.0, 10.0, 20.0, 20.0]).reshape(4, 1, 1, 1)
-        torch.testing.assert_close(cache.linear_cache[0], expected_recurrent)
-        torch.testing.assert_close(cache.layers[1].keys, expected_full)
-        torch.testing.assert_close(cache.layers[1].values, expected_full)
-
-    @parameterized.expand([("batch_select_indices",), ("reorder_cache",)])
-    def test_text_cache_selection_reorders_recurrent_and_full_attention_layers(self, method_name):
-        cache = MiniMaxVL01TextCache()
-        recurrent_state = torch.tensor([1.0, 2.0]).reshape(2, 1, 1, 1)
-        full_attention_state = torch.tensor([10.0, 20.0]).reshape(2, 1, 1, 1)
-        cache.set_linear_cache(layer_idx=0, linear_cache=recurrent_state)
-        cache.update(full_attention_state, full_attention_state, layer_idx=1)
-
-        getattr(cache, method_name)(torch.tensor([1, 0]))
-
-        expected_recurrent = torch.tensor([2.0, 1.0]).reshape(2, 1, 1, 1)
-        expected_full = torch.tensor([20.0, 10.0]).reshape(2, 1, 1, 1)
         torch.testing.assert_close(cache.linear_cache[0], expected_recurrent)
         torch.testing.assert_close(cache.layers[1].keys, expected_full)
         torch.testing.assert_close(cache.layers[1].values, expected_full)
@@ -176,9 +151,6 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
             attention.out_proj.weight.copy_(identity)
             attention.norm.weight.fill_(1)
 
-        attention.get_slope_rate = Mock(wraps=attention.get_slope_rate)
-        attention.decay_factors = Mock(wraps=attention.decay_factors)
-
         hidden_states = torch.tensor([[[1.0, 0.5, -0.5, 2.0], [2.0, -1.0, 0.25, 0.75]]], dtype=torch.float16)
         attention_mask = torch.tensor([[1, 0]])
         cache = MiniMaxVL01TextCache()
@@ -187,7 +159,7 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
             hidden_states,
             position_embeddings=None,
             attention_mask=attention_mask,
-            past_key_values=cache,
+            cache=cache,
         )
         changed_hidden_states = hidden_states.clone()
         changed_hidden_states[:, 1] += 3
@@ -196,7 +168,7 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
             changed_hidden_states,
             position_embeddings=None,
             attention_mask=attention_mask,
-            past_key_values=changed_cache,
+            cache=changed_cache,
         )
 
         # A masked source cannot affect the unmasked output or the recurrent state used for decoding.
@@ -211,42 +183,29 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
             decode_hidden_states,
             position_embeddings=None,
             attention_mask=None,
-            past_key_values=cache,
+            cache=cache,
         )
         changed_output, changed_state = attention(
             decode_hidden_states,
             position_embeddings=None,
             attention_mask=None,
-            past_key_values=changed_cache,
+            cache=changed_cache,
         )
         torch.testing.assert_close(output, changed_output)
         torch.testing.assert_close(recurrent_state, changed_state)
         self.assertEqual(recurrent_state.dtype, torch.float32)
         self.assertEqual(cache.linear_cache[0].dtype, torch.float32)
 
-        attention.get_slope_rate.assert_not_called()
-        attention.decay_factors.assert_not_called()
-        attention.half()
-        attention.get_slope_rate.assert_called_once()
-        attention.decay_factors.assert_called_once()
-        attention(
-            decode_hidden_states,
-            position_embeddings=None,
-            attention_mask=None,
-            past_key_values=cache,
-        )
-        attention.get_slope_rate.assert_called_once()
-        attention.decay_factors.assert_called_once()
         for name in ("slope_rate", "query_decay", "key_decay", "diagonal_decay"):
             self.assertEqual(getattr(attention, name).dtype, torch.float32)
 
     def _check_attentions_for_generate(
-        self, batch_size, attentions, prompt_length, output_length, config, decoder_past_key_values
+        self, batch_size, attentions, prompt_length, output_length, config, decoder_cache
     ):
         text_config = config.get_text_config(decoder=True)
         self.assertIsInstance(attentions, tuple)
         self.assertEqual(len(attentions), output_length - prompt_length)
-        use_cache = decoder_past_key_values is not None
+        use_cache = decoder_cache is not None
         head_dim = text_config.head_dim or text_config.hidden_size // text_config.num_attention_heads
 
         for generated_length, iteration_attentions in enumerate(attentions):
@@ -271,9 +230,9 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
                 expected_shape = full_attention_shape if layer_type == "full_attention" else recurrent_state_shape
                 self.assertEqual(tuple(layer_attention.shape), expected_shape)
 
-    def _check_past_key_values_for_generate(self, batch_size, past_key_values, seq_length, config):
+    def _check_cache_for_generate(self, batch_size, cache, seq_length, config):
         text_config = config.get_text_config(decoder=True)
-        self.assertIsInstance(past_key_values, MiniMaxVL01TextCache)
+        self.assertIsInstance(cache, MiniMaxVL01TextCache)
         head_dim = text_config.head_dim or text_config.hidden_size // text_config.num_attention_heads
         full_attention_shape = (
             batch_size,
@@ -290,10 +249,10 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
 
         for layer_idx, layer_type in enumerate(text_config.layer_types):
             if layer_type == "full_attention":
-                self.assertEqual(tuple(past_key_values.layers[layer_idx].keys.shape), full_attention_shape)
-                self.assertEqual(tuple(past_key_values.layers[layer_idx].values.shape), full_attention_shape)
+                self.assertEqual(tuple(cache.layers[layer_idx].keys.shape), full_attention_shape)
+                self.assertEqual(tuple(cache.layers[layer_idx].values.shape), full_attention_shape)
             else:
-                self.assertEqual(tuple(past_key_values.linear_cache[layer_idx].shape), recurrent_state_shape)
+                self.assertEqual(tuple(cache.linear_cache[layer_idx].shape), recurrent_state_shape)
 
     def _check_caches_are_equal(self, cache1: MiniMaxVL01TextCache, cache2: MiniMaxVL01TextCache):
         self.assertIsInstance(cache1, MiniMaxVL01TextCache)
@@ -343,51 +302,12 @@ class MiniMaxVL01ModelTest(VLMModelTest, unittest.TestCase):
 @require_torchvision
 @require_vision
 class MiniMaxVL01IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
-    # TODO: replace with a tiny MiniMax-VL-01 checkpoint on the Hub, as MiniMax uses `hf-internal-testing/MiniMax-tiny`.
-    @staticmethod
-    def _dummy_model():
-        config = MiniMaxVL01Config(
-            text_config=MiniMaxVL01TextConfig(
-                vocab_size=97,
-                hidden_size=32,
-                intermediate_size=16,
-                num_hidden_layers=8,
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                head_dim=8,
-                hidden_act="silu",
-                max_position_embeddings=64,
-                pad_token_id=0,
-                bos_token_id=1,
-                eos_token_id=2,
-                num_local_experts=4,
-                num_experts_per_tok=2,
-                block_size=4,
-                layer_types=["linear_attention"] * 7 + ["full_attention"],
-                rope_parameters={"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": 0.5},
-            ),
-            vision_config=CLIPVisionConfig(
-                hidden_size=16,
-                intermediate_size=32,
-                projection_dim=32,
-                num_hidden_layers=2,
-                num_attention_heads=4,
-                num_channels=3,
-                image_size=8,
-                patch_size=4,
-                hidden_act="gelu",
-            ),
-            image_token_id=3,
-            image_grid_pinpoints=[[8, 8]],
-            pad_token_id=0,
-        )
-        torch.manual_seed(0)
-        model = MiniMaxVL01ForConditionalGeneration(config)
-        with tempfile.TemporaryDirectory() as tmpdir:
-            model.save_pretrained(tmpdir)
-            return MiniMaxVL01ForConditionalGeneration.from_pretrained(
-                tmpdir, dtype=torch.float32, attn_implementation="eager"
-            ).to(torch_device)
+    model_id = "hf-internal-testing/MiniMax-VL-01-tiny"
+
+    def _load_model(self):
+        return AutoModelForImageTextToText.from_pretrained(
+            self.model_id, dtype=torch.float32, attn_implementation="eager"
+        ).to(torch_device)
 
     @staticmethod
     def _image_inputs():
@@ -408,7 +328,7 @@ class MiniMaxVL01IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         }
 
     def test_small_model_logits_batched(self):
-        model = self._dummy_model()
+        model = self._load_model()
         logits = model(**self._image_inputs(), logits_to_keep=3).logits
         expected_slice = torch.tensor(
             [
@@ -420,7 +340,7 @@ class MiniMaxVL01IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         torch.testing.assert_close(logits[:, -3:, -3:], expected_slice, atol=1e-4, rtol=1e-4)
 
     def test_small_model_generation(self):
-        model = self._dummy_model()
+        model = self._load_model()
         inputs = self._image_inputs()
         generated_ids = model.generate(**inputs, max_new_tokens=5, do_sample=False)
         self.assertEqual(

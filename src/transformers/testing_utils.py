@@ -80,6 +80,7 @@ from .utils import (
     is_apex_available,
     is_apollo_torch_available,
     is_aqlm_available,
+    is_audio_available,
     is_auto_round_available,
     is_av_available,
     is_bitsandbytes_available,
@@ -240,35 +241,6 @@ _VLM_COMMON_MODEL_NAMES_MAP = {
     "vision_config_class": "VisionConfig",
     "conditional_generation_class": "ForConditionalGeneration",
 }
-
-# Shared text-model defaults for CausalLMModelTester and MultiModalModelTester.
-_TEXT_MODEL_TESTER_DEFAULTS = {
-    "batch_size": 13,
-    "seq_length": 7,
-    "is_training": True,
-    "use_input_mask": True,
-    "use_labels": True,
-    "vocab_size": 99,
-    "hidden_size": 32,
-    "num_hidden_layers": 2,
-    "num_attention_heads": 2,
-    "num_key_value_heads": 2,
-    "intermediate_size": 32,
-    "hidden_act": "gelu",
-    "max_position_embeddings": 512,
-    "pad_token_id": 0,
-    "bos_token_id": 1,
-    "eos_token_id": 2,
-    "expert_interval": 1,
-    "moe_layer_start_index": 0,
-    "moe_intermediate_size": 16,
-    "shared_expert_intermediate_size": 36,
-    "shared_expert_gate": True,
-    "moe_num_shared_experts": 2,
-    "num_experts_per_tok": 2,
-    "num_experts": 8,
-}
-
 
 if is_torch_available():
     import torch
@@ -886,6 +858,14 @@ def require_torchcodec(test_case):
     return unittest.skipUnless(is_torchcodec_available(), "test requires Torchcodec")(test_case)
 
 
+def require_audio(test_case):
+    """
+    Decorator marking a test that requires the audio dependencies (soundfile and soxr, installed with
+    `transformers[audio]`). These tests are skipped when they aren't installed.
+    """
+    return unittest.skipUnless(is_audio_available(), "test requires audio")(test_case)
+
+
 def require_torchaudio(test_case):
     """
     Decorator marking a test that requires torchaudio. These tests are skipped when torchaudio isn't installed.
@@ -1076,6 +1056,15 @@ def require_torch_tpu(test_case):
     Decorator marking a test that requires TPU (in PyTorch via torch_tpu).
     """
     return unittest.skipUnless(is_torch_tpu_available(), "test requires PyTorch TPU")(test_case)
+
+
+def skip_tpu(reason):
+    """
+    Decorator skipping a test function or class when the test device is a TPU, with `reason` as the skip message.
+
+    The test is left untouched on any other device.
+    """
+    return unittest.skipIf(torch_device == "tpu", reason)
 
 
 def require_torch_npu(test_case):
@@ -2846,23 +2835,24 @@ async def _stream_subprocess(cmd, env=None, stdin=None, timeout=None, quiet=Fals
     return _RunOutput(await p.wait(), out, err)
 
 
-def execute_subprocess_async(cmd, env=None, stdin=None, timeout=180, quiet=False, echo=True) -> _RunOutput:
+def execute_subprocess_async(
+    cmd, env=None, stdin=None, timeout=180, quiet=False, echo=True, allow_empty_output=False
+) -> _RunOutput:
+    """Run a subprocess, requiring output unless `allow_empty_output=True`."""
     loop = asyncio.get_event_loop()
     result = loop.run_until_complete(
         _stream_subprocess(cmd, env=env, stdin=stdin, timeout=timeout, quiet=quiet, echo=echo)
     )
 
     cmd_str = " ".join(cmd)
-    if result.returncode > 0:
+    if result.returncode != 0:
         stderr = "\n".join(result.stderr)
         raise RuntimeError(
             f"'{cmd_str}' failed with returncode {result.returncode}\n\n"
             f"The combined stderr from workers follows:\n{stderr}"
         )
 
-    # check that the subprocess actually did run and produced some output, should the test rely on
-    # the remote side to do the testing
-    if not result.stdout and not result.stderr:
+    if not allow_empty_output and not result.stdout and not result.stderr:
         raise RuntimeError(f"'{cmd_str}' produced no output.")
 
     return result
@@ -3480,10 +3470,18 @@ if is_torch_xpu_available():
 
 
 if is_torch_available() and is_torch_tpu_available():
+
+    def _tpu_device_count() -> int:
+        # Before the first TPU op, device_count() ignores TPU_VISIBLE_DEVICES.
+        # Apply it here so test collection doesn't claim TPU chips.
+        count = torch.accelerator.device_count()
+        visible = os.environ.get("TPU_VISIBLE_DEVICES")
+        return min(count, len(visible.split(","))) if visible else count
+
     # `torch.tpu` does not expose the whole accelerator API yet, so anything missing is left out and
     # falls back to the `default` entry of its table rather than being faked here.
     BACKEND_MANUAL_SEED["tpu"] = torch.tpu.manual_seed
-    BACKEND_DEVICE_COUNT["tpu"] = torch.accelerator.device_count
+    BACKEND_DEVICE_COUNT["tpu"] = _tpu_device_count
     BACKEND_SYNCHRONIZE["tpu"] = torch.accelerator.synchronize
     BACKEND_TORCH_ACCELERATOR_MODULE["tpu"] = torch.tpu
     if hasattr(torch.tpu, "empty_cache"):
@@ -4951,41 +4949,46 @@ def force_serialization_as_bin_files():
         PreTrainedModel.save_pretrained = original_save
 
 
-@contextmanager
-def preserve_module_forwards(model: "PreTrainedModel"):
+def scoped_non_kernels(test):
     """
-    A context to keep track of __dict__["forward"] for each module. Upon entering, the context creates a dict where keys
-    are module and values module.__dict__["forward"]; on exit those entries are restored (if there was no "forward" key
-    in __dict__, we only pop the "forward" key).
-    This cancels the effect of a call to "kernelize" because it re-routes module.forward by adding a "forward" key to
-    the modules' __dict__ object. Exists mainly because `kernels` does not provide an `unkernelize` function.
+    Decorator that temporarily disables kernels usage. Important for e.g. integration tests that rely on exact previous numbers.
     """
-    original_fw = {}
-    _fw_not_set = object()  # has a unique id
 
-    # Before entering: create the dictionnary of original __dict__["forward"]
-    for _, module in model.named_modules():
-        # This is a dictionnary w/ keys -> module that can be kernelized
-        _kernel_funcs = getattr(module, "_kernel_funcs", {})
-        kernelizable_modules = list(_kernel_funcs.values())
-        # If the module is simply a wrapper around a kernel function, it has the attribute "kernel_layer_name"
-        if hasattr(type(module), "kernel_layer_name"):
-            kernelizable_modules.append(module)
-        # Go through kernelizable modules and keep track of the original forward
-        for k_module in kernelizable_modules:
-            original_fw[k_module] = k_module.__dict__.get("forward", _fw_not_set)
+    @functools.wraps(test)
+    def wrapper(*args, **kwargs):
+        with patch.dict("os.environ", {"USE_HUB_KERNELS": "NO"}):
+            return test(*args, **kwargs)
 
-    # Enter context manager
-    try:
-        yield
+    # Mark to avoid class level usage duplication
+    wrapper._is_scoped_kernels = True
 
-    # On exit: restore the original __dict__["forward"] if they were set, otherwise pop them
-    finally:
-        for module, original_forward in original_fw.items():
-            if original_forward is _fw_not_set:
-                module.__dict__.pop("forward", None)
-            else:
-                module.__dict__["forward"] = original_forward
+    return wrapper
+
+
+def scoped_non_kernels_class(test_class):
+    """Apply `scoped_non_kernels` to test methods and lifecycle hooks."""
+    class_hooks = {"setUpClass", "tearDownClass", "setup_class", "teardown_class"}
+    all_hooks = class_hooks | {"setUp", "tearDown", "setup_method", "teardown_method"}
+
+    for name in dir(test_class):
+        if not (name.startswith("test") or name in all_hooks):
+            continue
+
+        descriptor = inspect.getattr_static(test_class, name)
+        test = descriptor.__func__ if isinstance(descriptor, (classmethod, staticmethod)) else descriptor
+
+        if not callable(test) or getattr(test, "_is_scoped_kernels", False):
+            continue
+
+        wrapped = scoped_non_kernels(test)
+        if isinstance(descriptor, classmethod):
+            wrapped = classmethod(wrapped)
+        elif isinstance(descriptor, staticmethod):
+            wrapped = staticmethod(wrapped)
+
+        setattr(test_class, name, wrapped)
+
+    return test_class
 
 
 # ---------------------------------------------------------------------------
