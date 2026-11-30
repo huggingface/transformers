@@ -2253,3 +2253,15 @@ class ToolArgCoercionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_json_parser_string_escape():
+    """Escaped delimiters in string_delims should be captured correctly."""
+    from transformers.utils.chat_parsing.content_parsers import parse_content
+
+    args = {"string_delims": [["'", "'"]], "string_escape": "\\", "allow_non_json": True}
+
+    assert parse_content(r"'Paris'", "json", args) == "Paris"
+    assert parse_content(r"'Saint-Jean-d\'Angély'", "json", args) == "Saint-Jean-d'Angély"
+    assert parse_content(r"'Paris\nFrance'", "json", args) == "Paris\nFrance"
+    assert parse_content(r"'C:\\Users'", "json", args) == "C:\\Users"

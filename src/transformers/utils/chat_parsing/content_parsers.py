@@ -52,9 +52,11 @@ def _json(text: str, args: dict) -> Any:
       - `unquoted_keys` (bool): quote bare-identifier keys before parsing.
       - `string_delims` ([[open, close], ...]): strings delimited by these
         custom markers are pre-extracted, then restored as standard JSON strings.
+      - `string_escape` (str): optional escape character for `string_delims` (e.g. "\\").
       - `allow_non_json` (bool): return stripped text if parsing fails.
     """
     string_delims = args.get("string_delims", [])
+    string_escape = args.get("string_escape")
     unquoted_keys = args.get("unquoted_keys", False)
 
     if string_delims and (_LAX_OPEN in text or _LAX_CLOSE in text):
@@ -63,10 +65,29 @@ def _json(text: str, args: dict) -> Any:
     working = text
     captured: list[str] = []
     for open_d, close_d in string_delims:
-        pattern = re.escape(open_d) + r"(.*?)" + re.escape(close_d)
+        if string_escape:
+            esc = re.escape(string_escape)
+            opn = re.escape(open_d)
+            cls = re.escape(close_d)
+            pattern = rf"{opn}((?:{esc}.|(?!{cls}).)*?){cls}"
+            escape_map = {
+                string_escape + close_d: close_d,
+                string_escape + string_escape: string_escape,
+                string_escape + "n": "\n",
+                string_escape + "r": "\r",
+                string_escape + "t": "\t",
+            }
+            unescape_re = re.compile("|".join(re.escape(k) for k in escape_map))
+        else:
+            pattern = re.escape(open_d) + r"(.*?)" + re.escape(close_d)
+            unescape_re = None
+            escape_map = None
 
         def _capture(m: Any) -> str:
-            captured.append(m.group(1))
+            val = m.group(1)
+            if unescape_re is not None and escape_map is not None:
+                val = unescape_re.sub(lambda match: escape_map[match.group(0)], val)
+            captured.append(val)
             return f"{_LAX_OPEN}{len(captured) - 1}{_LAX_CLOSE}"
 
         working = re.sub(pattern, _capture, working, flags=re.DOTALL)
