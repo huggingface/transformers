@@ -1695,9 +1695,12 @@ class ContinuousBatchingConfig:
     `generate_batch` method or the `continuous_batching_context_manager` context manager.
 
     Args:
-        page_size (`int`, *optional*, defaults to 256):
+        page_size (`int`, *optional*):
             The number of tokens stored for each layer inside a (full-attention) page. A block storing the cache of N
-            layers has N pages (one per layer), each holding cache for `page_size` tokens for one layer. Default is 256.
+            layers has N pages (one per layer), each holding cache for `page_size` tokens for one layer. Defaults to 32
+            with flash attention 3, whose paged kernel takes any page size, and to 256 otherwise (flash attention 2's
+            paged kernel needs multiples of 256). Prefix sharing works page by page, so smaller pages share more of a
+            common prompt.
         num_blocks (`int`, *optional*):
             Number of blocks in the KV cache. Auto-inferred from GPU memory when `None`.
         max_batch_tokens (`int`, *optional*):
@@ -1775,8 +1778,9 @@ class ContinuousBatchingConfig:
 
     # The number of tokens stored inside a (full attention) page. A block storing the cache of N layers has N pages, one
     # per layer. Since different page types can hold different number of tokens, this is for a full attention page.
-    # Default is 256. Must be at least 4 (for an efficient cache, it should be well above that)
-    page_size: int = 256
+    # Defaults to 32 with flash attention 3, 256 otherwise. Must be at least 4 (for an efficient cache, it should be well
+    # above that)
+    page_size: int | None = None
 
     # Number of blocks the cache contains. Usually better to leave it as None and be auto inferred.
     num_blocks: int | None = None
@@ -1925,5 +1929,5 @@ class ContinuousBatchingConfig:
 
     @property
     def fallback_max_blocks_per_request(self) -> int:
-        """Fallback if no user-hint is given and decode path is available."""
-        return 32
+        """Fallback if no user-hint is given and decode path is available: enough blocks for 8192 tokens."""
+        return 8192 // self.page_size
