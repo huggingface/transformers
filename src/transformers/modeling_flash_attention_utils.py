@@ -472,7 +472,7 @@ def _upad_input(
         )  # There is a memcpy here, that is very bad.
         indices_q = cu_seqlens_q[:-1]
         query_layer = query_layer.squeeze(1)
-    elif not is_causal:
+    elif not is_causal:  # encoder-decoder case
         # Non-causal attention with a different number of queries and keys, e.g. cross-attention: the mask is over the
         # keys and says nothing about the queries, so keep them all (padded queries only produce outputs nobody reads).
         query_layer = query_layer.reshape(batch_size * query_length, *query_layer.shape[2:])
