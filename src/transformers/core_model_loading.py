@@ -1868,11 +1868,13 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
+    if hasattr(hf_quantizer, "update_weight_conversions"):
+        hf_quantizer.update_weight_conversions(weight_mapping, model)
+
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
     # When doing on-the-fly quantization, we also use sync loading to avoid worker threads loading full-precision
     # tensors to GPU faster than the main thread can quantize them, which would cause a large memory spike.
-    if hf_quantizer is not None and hasattr(hf_quantizer, "map_model_to")
     has_on_the_fly_quantization = hf_quantizer is not None and not hf_quantizer.pre_quantized
     if (
         is_env_variable_true("HF_DEACTIVATE_ASYNC_LOAD")
@@ -1915,9 +1917,9 @@ def convert_and_load_state_dict_in_model(
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
             # Otherwise, only potential renaming
             else:
-                new_converter = WeightRenaming(original_key, renamed_key) # TODO: these do not have load ops
+                new_converter = WeightRenaming(original_key, renamed_key)  # TODO: these do not have load ops
                 source_pattern = original_key
-            if hf_quantizer is not None and renamed_key not in param_name_to_load: # TODO: only hf quantizer plan has this....
+            if hf_quantizer is not None and renamed_key not in param_name_to_load:
                 # TODO: checking if it needs the renamed key or not would allow skipping it on the fly (per convert not per key!)
                 # This is probably a bit costly, and not ideal in terms of understanding.
                 new_converter = hf_quantizer.update_weight_transform(new_converter, model, renamed_key)

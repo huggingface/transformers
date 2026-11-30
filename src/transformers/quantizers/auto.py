@@ -254,7 +254,7 @@ class AutoHfQuantizer:
                 shared[key] = cls.from_config(config, pre_quantized=pre_quantized)
             quantizers[pattern] = shared[key]
 
-        return QuantizationPlanHfQuantizer(quantizers, checkpoint_names)
+        return MixQuantizationQuantizer(quantizers, checkpoint_names)
 
     @classmethod
     def from_config(cls, quantization_config: QuantizationConfigMixin | dict, **kwargs):
@@ -361,7 +361,7 @@ class AutoHfQuantizer:
         return True
 
 
-class QuantizationPlanHfQuantizer(HfQuantizer):
+class MixQuantizationQuantizer(HfQuantizer):
     """
     A quantization plan: like the dtype plan's, the glob pattern a module or param matches picks its quantizer, the
     others stay unquantized.
