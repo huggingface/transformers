@@ -476,7 +476,7 @@ def grouped_mm_experts_forward(
     # post-mask covers the whole forward — no per-grouped_mm masking is needed, because
     # intermediate sentinel-row NaN is only ever consumed by the next grouped_mm, which itself
     # only reads rows `< offsets[-1]`:
-    #   - fwd post-mask on `proj_out`: kills `proj_out[sentinel] * 0 = NaN * 0 = NaN`
+    #   - fwd post-mask on `weighted_out`: kills `proj_out[sentinel] * 0 = NaN * 0 = NaN`
     #     before the per-token reduction sums it.
     #   - bwd pre-mask on `selected_hidden_states_g`: its `masked_fill_` backward zeros sentinel
     #     rows of `d_selected_hidden_states_g` after the up grouped_mm bwd writes them as
