@@ -479,6 +479,77 @@ class TrainerCallbackTest(unittest.TestCase):
         # Should have recorded control state for each step
         self.assertEqual(len(callback.control_modifications), 2)
 
+    def test_callback_receives_accelerator_and_model_wrapped(self):
+        """Callbacks should receive accelerator and updated model_wrapped across init, train, and eval."""
+        import torch
+
+        class DummyWrappedModel(torch.nn.Module):
+            def __init__(self, module):
+                super().__init__()
+                self.module = module
+
+            def forward(self, *args, **kwargs):
+                return self.module(*args, **kwargs)
+
+        recorded = {}
+
+        class AcceleratorAndWrappedModelCallback(TrainerCallback):
+            def on_init_end(self, args, state, control, **kwargs):
+                recorded["on_init_end"] = (kwargs.get("accelerator"), kwargs.get("model"), kwargs.get("model_wrapped"))
+
+            def on_train_begin(self, args, state, control, **kwargs):
+                recorded["on_train_begin"] = (
+                    kwargs.get("accelerator"),
+                    kwargs.get("model"),
+                    kwargs.get("model_wrapped"),
+                )
+
+            def on_train_end(self, args, state, control, **kwargs):
+                recorded["on_train_end"] = (
+                    kwargs.get("accelerator"),
+                    kwargs.get("model"),
+                    kwargs.get("model_wrapped"),
+                )
+
+            def on_evaluate(self, args, state, control, **kwargs):
+                recorded["on_evaluate"] = (kwargs.get("accelerator"), kwargs.get("model"), kwargs.get("model_wrapped"))
+
+        trainer = self._create_trainer(
+            callbacks=[AcceleratorAndWrappedModelCallback()],
+            max_steps=1,
+            logging_strategy="no",
+            save_strategy="no",
+        )
+
+        self.assertIs(recorded["on_init_end"][0], trainer.accelerator)
+        self.assertIs(recorded["on_init_end"][1], trainer.model)
+        self.assertIs(recorded["on_init_end"][2], trainer.model_wrapped)
+
+        wrapped_for_train = DummyWrappedModel(trainer.model)
+        with patch.object(trainer, "_wrap_model", return_value=wrapped_for_train):
+            trainer.train()
+
+        self.assertIs(recorded["on_train_begin"][0], trainer.accelerator)
+        self.assertIs(recorded["on_train_begin"][1], trainer.model)
+        self.assertIs(recorded["on_train_begin"][2], wrapped_for_train)
+        self.assertIs(recorded["on_train_end"][0], trainer.accelerator)
+        self.assertIs(recorded["on_train_end"][1], trainer.model)
+        self.assertIs(recorded["on_train_end"][2], wrapped_for_train)
+
+        # Standalone evaluate() before train() when accelerator wraps the model
+        eval_trainer = self._create_trainer(
+            callbacks=[AcceleratorAndWrappedModelCallback()],
+            logging_strategy="no",
+            save_strategy="no",
+        )
+        wrapped_for_eval = DummyWrappedModel(eval_trainer.model)
+        with patch.object(eval_trainer.accelerator, "prepare_model", return_value=wrapped_for_eval):
+            eval_trainer.evaluate()
+
+        self.assertIs(recorded["on_evaluate"][0], eval_trainer.accelerator)
+        self.assertIs(recorded["on_evaluate"][1], eval_trainer.model)
+        self.assertIs(recorded["on_evaluate"][2], wrapped_for_eval)
+
 
 @require_torch
 class StatefulCallbackTest(unittest.TestCase):
@@ -1232,6 +1303,35 @@ class CallbackHandlerTest(unittest.TestCase):
         self.assertEqual(received_kwargs["model"], "test_model")
         self.assertEqual(received_kwargs["processing_class"], "test_processor")
         self.assertEqual(received_kwargs["logs"], {"loss": 1.0})
+        self.assertIsNone(received_kwargs["accelerator"])
+        self.assertIsNone(received_kwargs["model_wrapped"])
+
+    def test_call_event_passes_accelerator_and_model_wrapped(self):
+        """call_event should forward accelerator and model_wrapped to callbacks."""
+        received_kwargs = {}
+
+        class KwargsRecorderCallback(TrainerCallback):
+            def on_train_end(self, args, state, control, **kwargs):
+                received_kwargs.update(kwargs)
+
+        handler = CallbackHandler(
+            callbacks=[DefaultFlowCallback(), KwargsRecorderCallback()],
+            model="test_model",
+            processing_class="test_processor",
+            optimizer="test_optimizer",
+            lr_scheduler="test_scheduler",
+            accelerator="test_accelerator",
+            model_wrapped="test_model_wrapped",
+        )
+
+        handler.call_event("on_train_end", None, TrainerState(), TrainerControl())
+
+        self.assertEqual(received_kwargs["accelerator"], "test_accelerator")
+        self.assertEqual(received_kwargs["model_wrapped"], "test_model_wrapped")
+
+        handler.model_wrapped = "updated_model_wrapped"
+        handler.call_event("on_train_end", None, TrainerState(), TrainerControl())
+        self.assertEqual(received_kwargs["model_wrapped"], "updated_model_wrapped")
 
 
 class EarlyStoppingCallbackTest(unittest.TestCase):

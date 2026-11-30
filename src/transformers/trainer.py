@@ -594,7 +594,13 @@ class Trainer:
 
         callbacks = default_callbacks if callbacks is None else default_callbacks + callbacks
         self.callback_handler = CallbackHandler(
-            callbacks, self.model, self.processing_class, self.optimizer, self.lr_scheduler
+            callbacks,
+            self.model,
+            self.processing_class,
+            self.optimizer,
+            self.lr_scheduler,
+            accelerator=self.accelerator,
+            model_wrapped=self.model_wrapped,
         )
         self.add_callback(PrinterCallback if self.args.disable_tqdm else DEFAULT_PROGRESS_CALLBACK)
 
@@ -1833,7 +1839,7 @@ class Trainer:
             self._load_scaler(resume_from_checkpoint)
 
         # Update the references for the callback_handler
-        for attr in ("model", "optimizer", "lr_scheduler"):
+        for attr in ("model", "model_wrapped", "optimizer", "lr_scheduler", "accelerator"):
             setattr(self.callback_handler, attr, getattr(self, attr))
         self.callback_handler.train_dataloader = train_dataloader
 
@@ -2988,6 +2994,8 @@ class Trainer:
         if hasattr(self.optimizer, "eval") and callable(self.optimizer.eval):
             self.optimizer.eval()
 
+        for attr in ("model", "model_wrapped", "accelerator"):
+            setattr(self.callback_handler, attr, getattr(self, attr))
         self.callback_handler.eval_dataloader = dataloader
         # Do this before wrapping.
         eval_dataset = getattr(dataloader, "dataset", None)
