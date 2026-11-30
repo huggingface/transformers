@@ -542,10 +542,13 @@ def grouped_mm_experts_forward(
     if self.has_post_expert_norm:
         proj_out = self.post_expert_norm(proj_out)
 
-    # Restore original order
-    inv_perm = torch.empty_like(perm)
-    inv_perm[perm] = torch.arange(perm.size(0), device=device)
-    proj_out = proj_out[inv_perm]  # (S, hidden_dim)
+    # Restore original order: a gather is faster, but its backward sorts and accumulates, while index_copy_'s is a gather
+    if proj_out.requires_grad:
+        proj_out = torch.empty_like(proj_out).index_copy_(0, perm, proj_out)  # (S, hidden_dim)
+    else:
+        inv_perm = torch.empty_like(perm)
+        inv_perm[perm] = torch.arange(perm.size(0), device=device)
+        proj_out = proj_out[inv_perm]  # (S, hidden_dim)
 
     # Accumulate results using deterministic reshape+sum instead of index_add_
     # index_add_ with duplicate indices is non-deterministic on CUDA due to atomicAdd
