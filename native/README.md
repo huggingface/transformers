@@ -27,7 +27,7 @@ sampling are outside this path.
 | HuggingFaceTB/SmolLM2-135M | `93efa2f097d58c2a74874c7e644dbc9b0cee75a2` | `, there was a little` |
 | Qwen/Qwen3.5-0.8B (text decoder) | `2fc06364715b967f1860aea9cf38778875588b17` | `, in a world where` |
 
-The [coverage inventory](../pendant.md) lists twenty-four additional verified checkpoints
+The [coverage inventory](../pendant.md) lists thirty additional verified checkpoints
 and their pinned configurations. Qwen1.5, Qwen2 and Qwen2.5 (including Coder) use the
 shared Qwen2 attention policy. Dense Qwen3 uses per-head Q/K normalization.
 The tested Qwen2 and Qwen3 configurations use full attention throughout.
@@ -128,7 +128,9 @@ The verifier streams each local file and checks its published LFS SHA-256 or
 Git blob ID against that revision, including tokenizer files and any shard index.
 The comparison loads the original weights in Transformers, computes one CPU FP32
 greedy reference per prompt, then checks prompt IDs, generated IDs and the decoded
-continuation for each selected native binary. On AMD use
+continuation for each selected native binary. For a CUDA FP32 Transformers reference,
+install Accelerate in the reference environment and pass `--reference-device cuda`.
+The native CPU and GPU binaries can both be checked against this reference. On AMD use
 `--binary native/build/lightformer-hip` with the same files and prompts.
 
 ### Reference validation
