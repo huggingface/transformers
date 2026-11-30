@@ -161,7 +161,7 @@ class AutoExpertsTest(unittest.TestCase):
     """`experts_implementation="auto"` runs `batched_mm` only where its few kernel launches outweigh copying the
     selected experts' weights."""
 
-    def best(self, device, num_tokens, hidden_size=16, intermediate_size=32, num_experts=8):
+    def best(self, device, num_tokens, hidden_size=16, intermediate_size=32, num_experts=8, dtype=torch.bfloat16):
         config = Qwen3MoeConfig(
             hidden_size=hidden_size,
             moe_intermediate_size=intermediate_size,
@@ -169,7 +169,7 @@ class AutoExpertsTest(unittest.TestCase):
             num_experts_per_tok=2,
         )
         with torch.device(device):
-            experts = Qwen3MoeExperts(config).to(torch.bfloat16)
+            experts = Qwen3MoeExperts(config).to(dtype)
             hidden_states = torch.zeros(num_tokens, hidden_size)
             top_k_index = torch.zeros(num_tokens, 2, dtype=torch.long)
         return get_best_experts_implementation(experts, hidden_states, top_k_index)
@@ -182,6 +182,13 @@ class AutoExpertsTest(unittest.TestCase):
     def test_gradients_run_grouped_mm(self):
         # `batched_mm`'s backward would keep the copied weights
         self.assertEqual(self.best("cuda", num_tokens=1), "grouped_mm")
+
+    @require_torch_gpu
+    def test_capture_runs_batched_mm_when_grouped_mm_syncs(self):
+        # torch's grouped matmul syncs on float32 weights on every GPU, which a CUDA graph can't capture: even with
+        # gradients, only `batched_mm` can run
+        with patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True):
+            self.assertEqual(self.best("cuda", num_tokens=4, dtype=torch.float32), "batched_mm")
 
     @require_torch_gpu
     def test_large_experts_run_grouped_mm(self):

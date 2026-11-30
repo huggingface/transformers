@@ -590,15 +590,16 @@ def get_best_experts_implementation(
     """
     The faster of `batched_mm` and `grouped_mm` on these tokens. `grouped_mm` reads each expert hit once, while
     `batched_mm` copies one expert per token and top-k slot: it only wins when its fewer kernel launches outweigh the
-    copies, i.e. for few tokens and small experts. `grouped_mm` is kept with gradients (`batched_mm`'s backward would
-    keep the copies), off CUDA, and when traced for any token count (`torch.export`, `torch.jit`, `torch.fx`).
+    copies, i.e. for few tokens and small experts. `grouped_mm` is kept off CUDA, with gradients, and when traced for
+    any token count (`torch.export`, `torch.jit`, `torch.fx`), unless a CUDA graph is capturing and `grouped_mm` would
+    sync, which only `batched_mm` survives.
     """
     weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
-    training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
-    tracing = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
-    if weight.device.type != "cuda" or training or tracing:
+    if weight.device.type != "cuda":
         return "grouped_mm"
 
+    training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
+    tracing = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
     compiling = is_torchdynamo_compiling()
     # A CUDA graph only captures eager code
     capturing = not compiling and is_cuda_stream_capturing()
@@ -609,6 +610,8 @@ def get_best_experts_implementation(
         down_shape=tuple(experts.down_proj.shape),
         num_tokens=hidden_states.shape[0],
         top_k=top_k_index.shape[-1],
+        training=training,
+        tracing=tracing,
         compiling=compiling,
         capturing=capturing,
     )
@@ -622,6 +625,8 @@ def _best_experts_implementation(
     down_shape: tuple[int, ...],
     num_tokens: int,
     top_k: int,
+    training: bool,
+    tracing: bool,
     compiling: bool,
     capturing: bool,
 ) -> Literal["batched_mm", "grouped_mm"]:
@@ -631,6 +636,10 @@ def _best_experts_implementation(
     grouped_mm_syncs = dtype.itemsize > 1 and not native_grouped_mm
     if grouped_mm_syncs and capturing:
         return "batched_mm"
+    # With gradients, `batched_mm`'s backward would keep the copies. Traced for any token count, it would copy them at
+    # prefill sizes too.
+    if training or tracing:
+        return "grouped_mm"
 
     properties = torch.cuda.get_device_properties(device)
     # Double data rate memory: two transfers per clock (kHz) over the bus (bits)
