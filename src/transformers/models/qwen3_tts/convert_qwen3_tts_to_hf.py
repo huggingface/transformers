@@ -286,13 +286,13 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     else:
         dtype = torch.float32
     logger.info(f"Creating model with dtype {dtype}")
-    # Build directly in the target dtype: an fp32 model next to the loaded state dict does not fit in 16 GB of RAM
-    # for the 1.7B checkpoints.
-    model = Qwen3TTSForConditionalGeneration._from_config(config, dtype=dtype)
-    logger.info(f"Number of parameters in model state dict: {len(model.state_dict())}")
-
-    logger.info("Loading weights into model")
-    model.load_state_dict(converted_state_dict, strict=True)
+    # Loading through `from_pretrained` builds the model on the meta device and assigns the converted tensors, so
+    # the weights are held once rather than twice (the 1.7B checkpoints would not fit in 16 GB of RAM otherwise).
+    model = Qwen3TTSForConditionalGeneration.from_pretrained(
+        None, config=config, state_dict=converted_state_dict, dtype=dtype
+    )
+    del converted_state_dict, original_state_dict
+    gc.collect()
 
     if (Path(checkpoint_path) / "generation_config.json").exists():
         model.generation_config = GenerationConfig.from_pretrained(str(checkpoint_path))
@@ -307,7 +307,7 @@ def convert_checkpoint(checkpoint_path, output_dir, push_to_hub, bfloat16, max_s
     convert_processor(Path(checkpoint_path), output_path, audio_tokenizer_id, config.audio_config, push_to_hub)
 
     logger.info("Verifying conversion by reloading model")
-    del model, converted_state_dict, original_state_dict
+    del model
     gc.collect()
     reloaded = Qwen3TTSForConditionalGeneration.from_pretrained(str(output_path))
     logger.info(f"Model reloaded successfully with {sum(p.numel() for p in reloaded.parameters())} parameters")
