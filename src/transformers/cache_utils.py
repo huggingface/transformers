@@ -1165,7 +1165,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         """
         self.record_past = True
         self.recurrent_states_to_keep = recurrent_states_to_keep
-        self.recurrent_states_history = {}
+        self.recurrent_states_history = dict.fromkeys(range(self.number_of_states), [])
 
     def crop(self, tokens_to_remove: int):
         """
@@ -1298,13 +1298,22 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         """
         if not self.is_recurrent_states_initialized[state_idx]:
             self.lazy_initialization(recurrent_states=recurrent_states, state_idx=state_idx)
-        if isinstance(recurrent_states, torch.Tensor):
-            # Note that we copy instead of assigning, to preserve the static address for cudagraphs
-            self.recurrent_states[state_idx].copy_(recurrent_states)
-        else:
+
+        # It can either be a Tensor or a list, independently of `record_past`
+        history, last_state = [], recurrent_states
+        if not isinstance(recurrent_states, torch.Tensor):
+            history, last_state = recurrent_states[:-1], recurrent_states[-1]
+
+        # In this case, save the history
+        if self.record_past:
             # In the history, we keep the current one + the new one, otherwise we cannot roll back all the tokens if needed
-            self.recurrent_states_history[state_idx] = [self.recurrent_states[state_idx].clone()] + recurrent_states[:-1]  # fmt: skip
-            self.recurrent_states[state_idx].copy_(recurrent_states[-1])
+            # Note that we need to clone since the recurrent state will be updated in-place
+            history = [self.recurrent_states[state_idx].clone()] + history
+            # Note that we extend instead of assigning, as some assisted decoding methods may call several `forward` in a row before `crop`
+            self.recurrent_states_history[state_idx].extend(history)
+
+        # Note that we copy instead of assigning, to preserve the static address for cudagraphs
+        self.recurrent_states[state_idx].copy_(last_state)
         return self.recurrent_states[state_idx]
 
 
