@@ -1541,8 +1541,10 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     )
     @slow
     def test_continuous_batching_diverse_models(self, model_id: str, use_cuda_graph: bool, use_compile: bool) -> None:
+        # With the default `max_memory_percent` (0.9), the paged cache leaves too little memory for the warmup and the
+        # CUDA graph capture of gemma-2 on a 24GB GPU (A10)
         continuous_batching_config = ContinuousBatchingConfig(
-            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0
+            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0, max_memory_percent=0.7
         )
         self._test_continuous_batching_parity(
             model_id=model_id,
