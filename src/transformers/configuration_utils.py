@@ -403,7 +403,7 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         "layers.*": "free_full_weight",
         "norm": "keep_full_weight",
     }
-    base_model_sp_plan: ClassVar[dict[str, str]] = {
+    base_model_sp_plan = {
         "layers.*": "sp_split_sequence",
         "layers.*.self_attn": "sp_ulysses",
     }
