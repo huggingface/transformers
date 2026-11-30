@@ -139,6 +139,27 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
 
+    def test_quantizers_skip_message_gate_down_proj(self):
+        # The message gates cast their input to the dtype of `down_proj.weight`, which is `uint8` once quantized
+        # by bitsandbytes 4-bit, so quantizers must leave these projections in full precision
+        from transformers.quantizers.base import HfQuantizer
+        from transformers.quantizers.quantizers_utils import should_convert_module
+
+        model = Inkling2LoopForCausalLM(self.model_tester.get_config())
+        modules_to_not_convert = HfQuantizer.get_modules_to_not_convert(
+            model, keep_in_fp32_modules=model._keep_in_fp32_modules
+        )
+        module_names = [name for name, _ in model.named_modules()]
+        gate_down_projs = [name for name in module_names if name.endswith("message_gate.down_proj")]
+        self.assertTrue(gate_down_projs)
+        for name in gate_down_projs:
+            self.assertFalse(should_convert_module(name, modules_to_not_convert), name)
+        # other projections are still quantized
+        other_projs = [name for name in module_names if name.endswith("o_proj")]
+        self.assertTrue(other_projs)
+        for name in other_projs:
+            self.assertTrue(should_convert_module(name, modules_to_not_convert), name)
+
 
 class Inkling2LoopVisionText2TextModelTester(VLMModelTester):
     base_model_class = Inkling2LoopModel
