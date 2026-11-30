@@ -281,16 +281,17 @@ def _make_allocator(
     sliding_window: int | None = None,
     allow_block_sharing: bool = True,
 ) -> FullAttentionCacheAllocator | SlidingAttentionCacheAllocator:
-    """Builds an allocator on a minimal namespace config: allocators only read head_dim, num_key_value_heads and
-    sliding_window from the model config, so tests do not need a full PreTrainedConfig."""
-    config = SimpleNamespace(head_dim=head_dim, num_key_value_heads=num_kv_heads, sliding_window=sliding_window)
+    """Builds an allocator on a minimal namespace config: allocators only read sliding_window from the model config,
+    so tests do not need a full PreTrainedConfig. The shapes of the cached keys and values are given as metadata."""
+    layer_indices = layer_indices if layer_indices is not None else [0]
+    key_or_value_meta = (torch.Size([1, num_kv_heads, 1, head_dim]), torch.float16, torch.device("cpu"))
     return cls(
         index=index,
-        config=config,  # type: ignore
-        num_key_value_heads=num_kv_heads,
+        config=SimpleNamespace(sliding_window=sliding_window),  # type: ignore
+        cache_tensor_meta={layer_idx: [key_or_value_meta, key_or_value_meta] for layer_idx in layer_indices},
         cache_dtype=torch.float16,
         page_size=page_size,
-        layer_indices=layer_indices if layer_indices is not None else [0],
+        layer_indices=layer_indices,
         allow_block_sharing=allow_block_sharing,
     )
 
@@ -322,11 +323,15 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
     def test_mla_allocator_returns_contiguous_latents(self):
         """The latents read back from the cache go through the projections of the model, and some linear layers
         (the fp8 ones for instance) only accept contiguous inputs."""
-        config = SimpleNamespace(kv_lora_rank=6, qk_rope_head_dim=2)
+        # Each MLA layer caches a KV latent of kv_lora_rank=6 and a rotated key of qk_rope_head_dim=2
+        latents_meta = [
+            (torch.Size([1, 1, 1, 6]), torch.float16, torch.device("cpu")),
+            (torch.Size([1, 1, 1, 2]), torch.float16, torch.device("cpu")),
+        ]
         allocator = MLACacheAllocator(
             index=0,
-            config=config,  # type: ignore
-            num_key_value_heads=1,
+            config=SimpleNamespace(),  # type: ignore
+            cache_tensor_meta={0: latents_meta, 1: latents_meta},
             cache_dtype=torch.float16,
             page_size=4,
             layer_indices=[0, 1],
