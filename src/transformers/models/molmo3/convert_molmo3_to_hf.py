@@ -23,8 +23,6 @@ import argparse
 import json
 import os
 
-import torch
-
 from transformers import (
     AutoTokenizer,
     GenerationConfig,
@@ -36,7 +34,7 @@ from transformers import (
 )
 
 
-CHAT_TEMPLATE = r"""{#- Count the images of the conversation: with more than one, each is prefixed with "Image <n>" -#}
+CHAT_TEMPLATE = r"""{#- Count the images of the conversation. If there are more than one, each is prefixed with "Image <n>" -#}
 {%- set counts = namespace(images=0, image=0) -%}
 {%- for message in messages -%}
     {%- if message['content'] is not string -%}
@@ -53,7 +51,6 @@ CHAT_TEMPLATE = r"""{#- Count the images of the conversation: with more than one
         {{- raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') -}}
     {%- endif -%}
 
-    {#- The text of the message, with placeholders for its images and videos -#}
     {%- set text = namespace(value='') -%}
     {%- if message['content'] is string -%}
         {%- set text.value = message['content'] -%}
@@ -74,7 +71,6 @@ CHAT_TEMPLATE = r"""{#- Count the images of the conversation: with more than one
                     {%- set text.value = text.value + item['text'] -%}
                 {%- endif -%}
             {%- elif item['type'] == 'points' -%}
-                {#- Points given in the prompt, as the model writes them; the processor computes their ids -#}
                 {%- set coords = namespace(value='') -%}
                 {%- for coordinate in item['coordinates'] -%}
                     {%- set coords.value = coords.value + '<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>' + loop.index|string -%}
@@ -137,7 +133,7 @@ def convert_config(original: dict) -> Molmo3Config:
     text_config["rms_norm_eps"] = text_config.pop("layer_norm_eps")
     text_config["rope_parameters"] = {"rope_type": "default", "rope_theta": text_config.pop("rope_theta")}
 
-    ignored = {"architectures", "dtype", "model_type", "transformers_version", "use_cache", "tie_word_embeddings"}
+    ignored = {"architectures", "model_type", "transformers_version", "use_cache", "tie_word_embeddings"}
     config = {k: v for k, v in original.items() if k not in ignored | {"vit_config", "adapter_config", "text_config"}}
     config["subpatch_location_size"] = config.pop("patch_location")
     config["subpatch_hidden_size"] = config.pop("subpatch_hidden")
@@ -157,7 +153,34 @@ def convert(input_dir: str, output_dir: str, save_weights: bool = True):
         processor_config = json.load(f)
 
     # Batched generation pads on the left
-    tokenizer = AutoTokenizer.from_pretrained(input_dir, config=config, padding_side="left")
+    tokenizer = AutoTokenizer.from_pretrained(
+        input_dir,
+        config=config,
+        padding_side="left",
+        model_max_length=config.text_config.max_position_embeddings,
+        image_token="<|image|>",
+        video_token="<|video|>",
+        image_start_token="<im_start>",
+        low_res_image_start_token="<low_res_im_start>",
+        image_end_token="<im_end>",
+        image_patch_token="<im_patch>",
+        image_low_res_token="<im_low>",
+        image_col_token="<im_col>",
+        frame_start_token="<frame_start>",
+        frame_end_token="<frame_end>",
+        point_patch_token="<|POINT_PATCH|>",
+        point_subpatch_token="<|POINT_SUBPATCH|>",
+        point_location_token="<|POINT_LOC|>",
+        center_patch_token="<|CENTER_PATCH|>",
+        corresponding_patch_token="<|CORRESPONDING_PATCH|>",
+        segmentation_mask_token="<|SEG_MASK|>",
+    )
+    # save_pretrained writes the named tokens as top-level fields from the special tokens map.
+    tokenizer.init_kwargs.pop("model_specific_special_tokens", None)
+    # Offline mode applies only while reading the source checkpoint.
+    tokenizer.init_kwargs.pop("local_files_only", None)
+    config.text_config.eos_token_id = tokenizer.eos_token_id
+    config.text_config.pad_token_id = tokenizer.pad_token_id
     tokenizer.response_template = RESPONSE_TEMPLATE
     processor = Molmo3Processor(
         image_processor=Molmo3ImageProcessor(max_crops=processor_config.get("max_crops", 8)),
@@ -172,7 +195,7 @@ def convert(input_dir: str, output_dir: str, save_weights: bool = True):
 
     os.makedirs(output_dir, exist_ok=True)
     if save_weights:
-        model = Molmo3ForConditionalGeneration.from_pretrained(input_dir, config=config, dtype=torch.bfloat16)
+        model = Molmo3ForConditionalGeneration.from_pretrained(input_dir, config=config, dtype=config.dtype)
         model.generation_config = generation_config
         model.save_pretrained(output_dir)
     else:

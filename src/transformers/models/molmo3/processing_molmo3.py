@@ -74,29 +74,21 @@ class Molmo3Processor(ProcessorMixin):
             [`Molmo3Config`].
         """
         self.subpatch_location_size = subpatch_location_size
-        # TODO: `image_token` and `video_token` are not set in tokenizer_config.json, so these always use the defaults
-        self.image_token = getattr(tokenizer, "image_token", "<|image|>")
-        self.video_token = getattr(tokenizer, "video_token", "<|video|>")
-        self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
-        self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
-        # Ends a chat turn (not to be confused with image_end_token = "<im_end>")
-        self.end_of_turn_token = "<|im_end|>"
-        # The tokens a complete answer ends with
-        self.stop_tokens = [
-            token for token in (tokenizer.eos_token, tokenizer.pad_token, self.end_of_turn_token) if token is not None
-        ]
+        self.image_token = tokenizer.image_token
+        self.video_token = tokenizer.video_token
+        self.image_token_id = tokenizer.image_token_id
+        self.video_token_id = tokenizer.video_token_id
+        self.stop_tokens = [tokenizer.eos_token, tokenizer.pad_token]
         self.stop_token_ids = tokenizer.convert_tokens_to_ids(self.stop_tokens)
 
-        # The tokens images and videos expand to, which `mm_token_type_ids` marks
-        # TODO: not set in tokenizer_config.json
-        self.image_start_token = "<im_start>"
-        self.low_res_image_start_token = "<low_res_im_start>"
-        self.image_end_token = "<im_end>"
-        self.image_patch_token = "<im_patch>"
-        self.image_low_res_token = "<im_low>"
-        self.image_col_token = "<im_col>"
-        self.frame_start_token = "<frame_start>"
-        self.frame_end_token = "<frame_end>"
+        self.image_start_token = tokenizer.image_start_token
+        self.low_res_image_start_token = tokenizer.low_res_image_start_token
+        self.image_end_token = tokenizer.image_end_token
+        self.image_patch_token = tokenizer.image_patch_token
+        self.image_low_res_token = tokenizer.image_low_res_token
+        self.image_col_token = tokenizer.image_col_token
+        self.frame_start_token = tokenizer.frame_start_token
+        self.frame_end_token = tokenizer.frame_end_token
         self.image_token_ids = tokenizer.convert_tokens_to_ids(
             [
                 self.image_patch_token,
@@ -109,25 +101,18 @@ class Molmo3Processor(ProcessorMixin):
                 self.image_low_res_token,
             ]
         )
-        self.frame_start_token_id = tokenizer.convert_tokens_to_ids(self.frame_start_token)
-        self.frame_end_token_id = tokenizer.convert_tokens_to_ids(self.frame_end_token)
-        # A point selects a pooled patch, a subpatch and a location. Its object ID follows as text.
-        # Center and corresponding points use a different patch token. A patch followed by SEG_MASK
-        # anchors a mask, and a lone POINT_PATCH ends the list.
-        # TODO: tokens are in extra_special_tokens in tokenizer_config.json but only as a list and not a dict
-        # should we update the config to a dict?
-        self.point_patch_token = "<|POINT_PATCH|>"
-        self.point_subpatch_token = "<|POINT_SUBPATCH|>"
-        self.point_location_token = "<|POINT_LOC|>"
-        self.center_patch_token = "<|CENTER_PATCH|>"
-        self.corresponding_patch_token = "<|CORRESPONDING_PATCH|>"
-        self.segmentation_mask_token = "<|SEG_MASK|>"
-        self.point_patch_token_id = tokenizer.convert_tokens_to_ids(self.point_patch_token)
-        self.point_subpatch_token_id = tokenizer.convert_tokens_to_ids(self.point_subpatch_token)
-        self.point_location_token_id = tokenizer.convert_tokens_to_ids(self.point_location_token)
-        self.center_patch_token_id = tokenizer.convert_tokens_to_ids(self.center_patch_token)
-        self.corresponding_patch_token_id = tokenizer.convert_tokens_to_ids(self.corresponding_patch_token)
-        self.segmentation_mask_token_id = tokenizer.convert_tokens_to_ids(self.segmentation_mask_token)
+        self.frame_start_token_id = tokenizer.frame_start_token_id
+        self.frame_end_token_id = tokenizer.frame_end_token_id
+
+        self.point_location_token = tokenizer.point_location_token
+        self.center_patch_token = tokenizer.center_patch_token
+        self.segmentation_mask_token = tokenizer.segmentation_mask_token
+        self.point_patch_token_id = tokenizer.point_patch_token_id
+        self.point_subpatch_token_id = tokenizer.point_subpatch_token_id
+        self.point_location_token_id = tokenizer.point_location_token_id
+        self.center_patch_token_id = tokenizer.center_patch_token_id
+        self.corresponding_patch_token_id = tokenizer.corresponding_patch_token_id
+        self.segmentation_mask_token_id = tokenizer.segmentation_mask_token_id
 
         # Patterns to parse the grounding tags of generated answers. Each tag pattern captures the tag name, its
         # `coords` and its label (the text the tag encloses, if any).
