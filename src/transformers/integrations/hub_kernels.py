@@ -491,6 +491,9 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
         "causal_conv1d_forward",
         "mamba_scan_forward",
         "mamba2_scan_forward",
+        "dynamic_causal_conv1d_forward",
+        "relative_position_bias_forward",
+        "get_relative_distance",
     }
 )
 def kernelize(

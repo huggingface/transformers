@@ -194,6 +194,7 @@ class Inkling2LogScaledL2Clip(nn.Module):
         return self.log_scale(hidden_states, position_ids)
 
 
+@use_kernel_forward_from_hub("relative_position_bias_forward")
 def relative_position_bias_forward(
     rel_logits: torch.Tensor, relative_distance: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
 ) -> torch.Tensor:
@@ -204,6 +205,7 @@ def relative_position_bias_forward(
     return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= rel_extent), 0.0)
 
 
+@use_kernelized_func(relative_position_bias_forward)
 class Inkling2RelativePositionBias(nn.Module):
     """
     Hidden-states conditioned relative position bias. `linear` and `norm` give each token per-head `relative_states`
@@ -405,17 +407,23 @@ class Inkling2ShortConvolution(nn.Module):
         return hidden_states.to(dtype=input_dtype)
 
 
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_forward")
 def dynamic_causal_conv1d_forward(
     hidden_states: torch.Tensor,
-    weights: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
     cache: Cache | None,
     layer_idx: int,
     state_idx: int = 0,
     **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
-    """Causal conv with per-token taps `weights` (`[batch, seq_len, num_heads, head_channels, kernel_size]`)."""
+    """
+    Causal conv whose taps are `static_weight` (`[kernel_size, channels]`) plus `dynamic_weights` (`[batch, seq_len,
+    num_heads, kernel_size]`), shared within each head.
+    """
     batch_size, seq_len, channels = hidden_states.shape
-    kernel_size = weights.shape[-1]
+    num_heads, kernel_size = dynamic_weights.shape[-2:]
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
     context = hidden_states.transpose(1, 2)
     if cache is not None:
         context = cache.update_conv_state(context, layer_idx, state_idx=state_idx, conv_kernel_size=kernel_size)
@@ -431,6 +439,7 @@ def dynamic_causal_conv1d_forward(
     return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
 
 
+@use_kernelized_func(dynamic_causal_conv1d_forward)
 class Inkling2DynamicShortConvolution(nn.Module):
     """
     Short causal convolution whose taps are the sum of static per-channel weights and per-token weights projected from
@@ -465,15 +474,14 @@ class Inkling2DynamicShortConvolution(nn.Module):
         """
         input_dtype = hidden_states.dtype
         batch_size, seq_len, hidden_size = hidden_states.shape
-        dynamic_weights = self.weight_proj(dynamic_input).float()
-        dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, self.conv_kernel_size)
-        weights = self.static_weight.float().T.view(self.num_heads, -1, self.conv_kernel_size) + dynamic_weights
+        dynamic_weights = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, -1)
 
         hidden_states = hidden_states.float()
         residual = hidden_states
         hidden_states = dynamic_causal_conv1d_forward(
             apply_mask_to_padding_states(hidden_states, conv_mask),
-            weights,
+            self.static_weight,
+            dynamic_weights,
             cache,
             self.layer_idx + cache_offset,
             state_idx=self.conv_idx,
@@ -1393,6 +1401,7 @@ class Inkling2NormedEmbedding(nn.Embedding):
         return self.embed_norm(super().forward(input_ids))
 
 
+@use_kernel_forward_from_hub("get_relative_distance")
 def get_relative_distance(
     inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool, **kwargs: Unpack[TransformersKwargs]
 ) -> torch.Tensor:
@@ -1418,6 +1427,7 @@ def get_relative_distance(
 
 
 @auto_docstring
+@use_kernelized_func(get_relative_distance)
 class Inkling2TextModel(Inkling2PreTrainedModel):
     config: Inkling2TextConfig
 
