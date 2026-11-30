@@ -961,16 +961,6 @@ class Trainer:
         if eval_dataset is None and self.eval_dataset is None:
             raise ValueError("Trainer: evaluation requires an eval_dataset.")
 
-        # If we have persistent workers, don't do a fork bomb especially as eval datasets
-        # don't change during training
-        dataloader_key = eval_dataset if isinstance(eval_dataset, str) else "eval"
-        if (
-            hasattr(self, "_eval_dataloaders")
-            and dataloader_key in self._eval_dataloaders
-            and self.args.dataloader_persistent_workers
-        ):
-            return self._eval_dataloaders[dataloader_key]
-
         eval_dataset = (
             self.eval_dataset[eval_dataset]
             if isinstance(eval_dataset, str)
@@ -978,6 +968,14 @@ class Trainer:
             if eval_dataset is not None
             else self.eval_dataset
         )
+
+        dataloader_key = id(eval_dataset)
+        if (
+            hasattr(self, "_eval_dataloaders")
+            and dataloader_key in self._eval_dataloaders
+            and self.args.dataloader_persistent_workers
+        ):
+            return self._eval_dataloaders[dataloader_key][1]
 
         return self._get_dataloader(
             dataset=eval_dataset,
@@ -1026,10 +1024,11 @@ class Trainer:
         batch_size: int,
         sampler_fn: Callable[[Dataset], torch.utils.data.Sampler] | None = None,
         is_training: bool = False,
-        dataloader_key: str | None = None,
+        dataloader_key: int | None = None,
     ) -> DataLoader:
         """Create a [`~torch.utils.data.DataLoader`] from the given dataset."""
 
+        original_dataset = dataset
         data_collator = self.data_collator
         if is_datasets_available() and isinstance(dataset, datasets.Dataset):
             dataset = self._remove_unused_columns(dataset, description=description)
@@ -1074,12 +1073,12 @@ class Trainer:
                 prepared_bs.num_processes = 1
                 prepared_bs.process_index = 0
 
-        # Store the prepared dataloader for subsequent evaluations if using persistent workers.
+        # Retain the original dataset so its id cannot be reused after column removal creates a new dataset.
         if dataloader_key is not None and self.args.dataloader_persistent_workers:
             if hasattr(self, "_eval_dataloaders"):
-                self._eval_dataloaders[dataloader_key] = dataloader
+                self._eval_dataloaders[dataloader_key] = (original_dataset, dataloader)
             else:
-                self._eval_dataloaders = {dataloader_key: dataloader}
+                self._eval_dataloaders = {dataloader_key: (original_dataset, dataloader)}
 
         return dataloader
 

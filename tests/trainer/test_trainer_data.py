@@ -244,6 +244,31 @@ class TrainerDataloaderTest(TestCasePlus):
         self.assertEqual(first_dataloader, first_dataloader_repeated)
         self.assertEqual(second_dataloader, second_dataloader_repeated)
 
+    def test_evaluate_override_with_persistent_workers(self):
+        first_dataset = RegressionDataset(length=4)
+        second_dataset = RegressionDataset(length=8)
+        first_dataset.ys[0].fill(0)
+        second_dataset.ys[0].fill(10)
+        args = TrainingArguments(
+            self.get_auto_remove_tmp_dir(),
+            use_cpu=True,
+            dataloader_persistent_workers=True,
+            dataloader_num_workers=1,
+            dataloader_multiprocessing_context="spawn",
+            report_to="none",
+        )
+        trainer = Trainer(RegressionModel(), args, eval_dataset=first_dataset)
+        first_dataloader = trainer.get_eval_dataloader()
+
+        metrics = trainer.evaluate({"first": first_dataset, "second": second_dataset})
+
+        self.assertEqual(metrics["eval_first_loss"], 0)
+        self.assertEqual(metrics["eval_second_loss"], 100)
+        second_dataloader = trainer.get_eval_dataloader(second_dataset)
+        self.assertIs(trainer.get_eval_dataloader(first_dataset), first_dataloader)
+        self.assertIs(trainer.get_eval_dataloader(second_dataset), second_dataloader)
+        self.assertIsNot(first_dataloader, second_dataloader)
+
     def _build_iterable_trainer(self, **args_kwargs):
         train_dataset = SampleIterableDataset()
         config = GPT2Config(vocab_size=100, n_positions=128, n_embd=32, n_layer=3, n_head=4)
