@@ -15,10 +15,8 @@
 
 import copy
 import math
-import types
 from abc import ABC, abstractmethod
 
-import pytest
 from parameterized import parameterized
 
 from transformers import is_torch_available
@@ -35,7 +33,6 @@ if is_torch_available():
     from torch.distributed.tensor import DTensor
 
     from transformers.distributed import DistributedConfig
-    from transformers.distributed.sequence_parallel import apply_sequence_parallelism
 
 
 # Set to None to run the sequence parallel tests for every causal language model.
@@ -48,44 +45,6 @@ SEQUENCE_PARALLEL_TEST_MODEL_TYPES = {
     "qwen3",
     "qwen3_moe",
 }
-
-
-def _refusal(config, model_class, sp_size):
-    """
-    The error that stops `model_class` from loading with sequence parallelism, or `None`. The model is built from the
-    config a checkpoint reloads, as the workers do, and its plan is resolved as the load does.
-    """
-    mesh = types.SimpleNamespace(size=lambda: sp_size, get_local_rank=lambda: 0)
-    try:
-        with torch.device("meta"):
-            model = model_class(type(config).from_dict(config.to_diff_dict()))
-        _, _, _, sp_plan = model._resolve_parallel_plans(DistributedConfig(sp_size=sp_size))
-        apply_sequence_parallelism(model, mesh, sp_plan)
-    except Exception as error:
-        return error
-    return None
-
-
-def _test_sp_refused(rank, config, model_class):
-    """Loading with sequence parallelism raises instead of splitting the sequences of a model it cannot shard."""
-    with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
-        with pytest.raises(ValueError):
-            model_class.from_pretrained(model_dir, distributed_config=DistributedConfig(sp_size=dist.get_world_size()))
-        dist.barrier()
-
-
-def _load_sp_and_reference_models(model_dir, model_class):
-    """The checkpoint loaded with `sp_size` the world size, the same weights unsharded, and the `sp` mesh."""
-    model_sp = model_class.from_pretrained(
-        model_dir, distributed_config=DistributedConfig(sp_size=dist.get_world_size())
-    )
-    model_ref = model_class.from_pretrained(model_dir)
-    return model_sp, model_ref, model_sp._mesh_manager.get_mesh("sp")
-
-
-def _full(tensor):
-    """The whole value of a tensor FSDP2 holds as a `DTensor`, or `tensor` itself."""
-    return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
 
 def _make_batch(vocab_size: int, case: str):
@@ -121,16 +80,21 @@ def _make_batch(vocab_size: int, case: str):
 def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case):
     """Concatenating every rank's logit slice (trimmed of any SP padding) matches the unsharded logits."""
     with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
-        model_sp, model_ref, sp_mesh = _load_sp_and_reference_models(model_dir, model_class)
+        sp_size = dist.get_world_size()
+        model_sp = model_class.from_pretrained(model_dir, distributed_config=DistributedConfig(sp_size=sp_size))
+        model_ref = model_class.from_pretrained(model_dir)
+        sp_mesh = model_sp._mesh_manager.get_mesh("sp")
         inputs, _ = _make_batch(config.get_text_config().vocab_size, case)
 
         with torch.no_grad():
             logits = model_ref(**inputs, use_cache=False).logits
-            logits_sp = _full(model_sp(**inputs).logits).contiguous()
+            logits_sp = model_sp(**inputs).logits
+            if isinstance(logits_sp, DTensor):
+                logits_sp = logits_sp.full_tensor()
+            logits_sp = logits_sp.contiguous()
 
         # Each rank outputs its slice of the (possibly auto-padded) sequence; stitch all slices and trim padding.
         seq_len = inputs["input_ids"].shape[1]
-        sp_size = sp_mesh.size()
         assert logits_sp.shape[1] == math.ceil(seq_len / sp_size)
         gathered = [torch.empty_like(logits_sp) for _ in range(sp_size)]
         dist.all_gather(gathered, logits_sp, group=sp_mesh.get_group())
@@ -142,7 +106,10 @@ def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case):
 def _test_sp_backward_impl(rank, config, model_class, atol, rtol, case):
     """Every rank reports the loss of the whole sequences, and the gradients averaged over the sp ranks match."""
     with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
-        model_sp, model_ref, _ = _load_sp_and_reference_models(model_dir, model_class)
+        model_sp = model_class.from_pretrained(
+            model_dir, distributed_config=DistributedConfig(sp_size=dist.get_world_size())
+        )
+        model_ref = model_class.from_pretrained(model_dir)
         inputs, labels = _make_batch(config.get_text_config().vocab_size, case)
 
         loss = model_ref(**inputs, labels=labels, use_cache=False).loss
@@ -157,7 +124,12 @@ def _test_sp_backward_impl(rank, config, model_class, atol, rtol, case):
             model_ref.named_parameters(), model_sp.named_parameters(), strict=True
         ):
             grad = torch.zeros_like(param) if param.grad is None else param.grad
-            grad_sp = torch.zeros_like(grad) if param_sp.grad is None else _full(param_sp.grad)
+            if param_sp.grad is None:
+                grad_sp = torch.zeros_like(grad)
+            elif isinstance(param_sp.grad, DTensor):
+                grad_sp = param_sp.grad.full_tensor()
+            else:
+                grad_sp = param_sp.grad
             torch.testing.assert_close(grad_sp, grad, atol=atol, rtol=rtol, msg=f"{name} differs")
         dist.barrier()
 
@@ -190,9 +162,9 @@ class SequenceParallelTesterMixin(ABC):
             self.skipTest(f"Distributed tests spawn one process per device, which {torch_device!r} doesn't allow")
         if _get_available_fsdp_workers() < self.sequence_parallel_size:
             self.skipTest(f"Need at least {self.sequence_parallel_size} workers")
-        model_type = self.model_tester.get_config().model_type
-        if SEQUENCE_PARALLEL_TEST_MODEL_TYPES is not None and model_type not in SEQUENCE_PARALLEL_TEST_MODEL_TYPES:
-            self.skipTest(f"Sequence parallel tests are not enabled for model_type={model_type!r}")
+        config = self.model_tester.get_config()
+        if getattr(config, "base_model_sp_plan", None) is None:
+            self.skipTest("Model does not have a sequence parallel plan (base_model_sp_plan)")
 
     def _get_sp_config(self):
         config = copy.deepcopy(self.model_tester.get_config())
@@ -204,13 +176,6 @@ class SequenceParallelTesterMixin(ABC):
     def _run_sp_test(self, test_impl, case):
         self._skip_if_sp_not_supported()
         config, model_class = self._get_sp_config(), self.model_tester.causal_lm_class
-        if (refusal := _refusal(config, model_class, self.sequence_parallel_size)) is not None:
-            # a `ValueError` is the load refusing the model, which the workers check
-            if isinstance(refusal, ValueError):
-                run_distributed(world_size=self.sequence_parallel_size, backend="gloo")(_test_sp_refused)(
-                    config, model_class
-                )
-            self.skipTest(f"Sequence parallelism cannot run this model: {refusal}")
         run_distributed(world_size=self.sequence_parallel_size, backend="gloo")(test_impl)(
             config, model_class, self.sequence_parallel_atol, self.sequence_parallel_rtol, case
         )
