@@ -959,6 +959,14 @@ class CBGenerateRunner(GenerateRunner):
         if self._fail_if_worker_died(request_id):
             return
         batching_kwargs = self._build_continuous_batching_kwargs(generation_kwargs)
+        # The batching manager would deny the request too, but as a failed request (500): checking first makes it a 400
+        num_prompt_tokens = prompt_length(inputs)
+        cache = self.manager.batch_processor.cache  # type: ignore[union-attr]  # set by the warmup
+        if not cache.can_hold_request(num_prompt_tokens + 1):
+            raise ValueError(
+                f"The prompt has {num_prompt_tokens} tokens, but the KV cache holds at most "
+                f"{cache.max_single_request_tokens} tokens for a single request, prompt and answer."
+            )
         with self.lock:
             self.active_requests[request_id] = [stream, 0]
         self.count_tokens(prompt=prompt_length(inputs))

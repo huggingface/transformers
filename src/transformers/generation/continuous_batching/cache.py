@@ -223,6 +223,8 @@ class PagedAttentionCache:
         self.max_decode_fast_path_length = self._infer_max_decode_fast_path_length()
         # Helper attribute for the input/output classes
         self.max_tokens_read = max(ca.tokens_per_page * ca.num_blocks for ca in self.cache_allocators.values())
+        # Helper attribute for the model runner and for admitting requests (computed while the cache is empty)
+        self.max_single_request_tokens = self._infer_max_single_request_tokens()
 
     def _create_allocator(
         self,
@@ -267,6 +269,26 @@ class PagedAttentionCache:
         for allocator in self.cache_allocators.values():
             acc = min(acc, allocator.tokens_per_page * self.max_blocks_per_request)
         return int(acc)
+
+    def _infer_max_single_request_tokens(self) -> int:
+        """Returns the largest total length a single request can have on an empty cache, i.e. the largest length for
+        which all allocators can be served enough sectors at the same time."""
+        dummy_state = RequestState(request_id="", initial_tokens=[])
+        # Solve using dichotomy
+        low, high = 0, self.max_tokens_read
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.can_store_request_tokens(dummy_state, mid, dry_run=True):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
+    def can_hold_request(self, num_tokens: int) -> bool:
+        """Whether a request of `num_tokens` tokens in total fits in the cache when it is the only request."""
+        # The read_cache_limit applies for instance when all layers are sliding, so the nb of cached tokens is capped
+        num_tokens = min(num_tokens, self.read_cache_limit) if self.read_cache_limit is not None else num_tokens
+        return num_tokens <= self.max_single_request_tokens
 
     def can_store_request_tokens(self, state: RequestState, request_len: int, dry_run: bool = False) -> bool:
         """Checks if the new tokens for a request can be stored in the cache. If they can, actual cache allocation is
