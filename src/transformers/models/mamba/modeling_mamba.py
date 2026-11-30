@@ -375,9 +375,11 @@ def mamba_scan_forward(
 
     # Recurrent form
     if recurrent_state is not None and seq_len == 1:
-        # Will update the recurrent state in-place
-        return mamba_selective_state_update(
-            recurrent_state,
+        # We need to clone here because the kernel below updates it in-place, and we want out-of-place for the Cache in case
+        # we record the history
+        next_state = recurrent_state.clone()
+        out = mamba_selective_state_update(
+            next_state,
             hidden_states[..., 0],
             time_step[..., 0],
             A,
@@ -388,6 +390,8 @@ def mamba_scan_forward(
             dt_bias=time_proj_bias,
             dt_softplus=True,
         ).unsqueeze(-1)
+        cache.update_recurrent_state(next_state, module.layer_idx)
+        return out
 
     # Otherwise, full sequence form
     num_intermediate_recurrent_states = (
@@ -671,7 +675,6 @@ class MambaPreTrainedModel(PreTrainedModel):
     base_model_prefix = "backbone"
     _no_split_modules = ["MambaBlock", "MambaMixer"]
     supports_gradient_checkpointing = True
-    _is_stateful = True
 
     def _init_weights(self, module):
         """Initialize the weights."""
