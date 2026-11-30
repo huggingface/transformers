@@ -1165,10 +1165,8 @@ class Fp8Dequantize(ConversionOps):
             and (scale_rows, scale_cols) == (math.ceil(rows / block[0]), math.ceil(cols / block[1]))
         ):
             block_m, block_n = block
-            use_repeat_interleave = True
         elif is_exact_division:
             block_m, block_n = rows // scale_rows, cols // scale_cols
-            use_repeat_interleave = False
         else:
             raise ValueError(
                 f"Weight shape ({rows}, {cols}) not divisible by scale grid ({scale_rows}, {scale_cols}) and does not match weight_block_size {block}."
@@ -1193,13 +1191,12 @@ class Fp8Dequantize(ConversionOps):
         original_shape = quantized_fp32.shape
 
         # Use memory-efficient broadcast path for exact divisions; use repeat_interleave/crop only for partial blocks
-        if use_repeat_interleave:
-            s = s_fp32.repeat_interleave(block_m, dim=-2).repeat_interleave(block_n, dim=-1)[..., :rows, :cols]
-            return (quantized_fp32 * s).to(output_dtype).reshape(original_shape)
-        else:
+        if (rows, cols) == (scale_rows * block_m, scale_cols * block_n):
             q = quantized_fp32.reshape(-1, scale_rows, block_m, scale_cols, block_n)
             s = s_fp32.reshape(-1, scale_rows, scale_cols).unsqueeze(-1).unsqueeze(2)
             return (q * s).to(output_dtype).reshape(original_shape)
+        s = s_fp32.repeat_interleave(block_m, dim=-2).repeat_interleave(block_n, dim=-1)[..., :rows, :cols]
+        return (quantized_fp32 * s).to(output_dtype).reshape(original_shape)
 
     def _get_target_dtype(self, model: torch.nn.Module | None, full_layer_name: str | None) -> torch.dtype | None:
         if model is None or full_layer_name is None:
