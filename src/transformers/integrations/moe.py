@@ -21,6 +21,7 @@ from typing import Literal
 from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import (
+    is_cuda_stream_capturing,
     is_jit_tracing,
     is_torch_available,
     is_torch_fx_proxy,
@@ -600,7 +601,7 @@ def get_best_experts_implementation(
 
     compiling = is_torchdynamo_compiling()
     # A CUDA graph only captures eager code
-    capturing = not compiling and torch.cuda.is_current_stream_capturing()
+    capturing = not compiling and is_cuda_stream_capturing()
     return _best_experts_implementation(
         device=weight.device,
         dtype=weight.dtype,
