@@ -18,6 +18,7 @@ if is_hqq_available():
     from hqq.core.quantize import Quantizer as HQQQuantizer
 
 _is_torch_greater_or_equal_than_2_7 = is_torch_greater_or_equal("2.7", accept_dev=True)
+_is_torch_greater_or_equal_than_2_13 = is_torch_greater_or_equal("2.13")
 
 
 class CacheLayerMixin(ABC):
@@ -1025,10 +1026,17 @@ class Fp8QuantizedLayer(BaseQuantizedLayer):
 
     def _quantize(self, tensor, scale=None):
         """Quantize `tensor` to FP8, calibrating the scale on its amplitude if it is not provided."""
-        if scale is None:
+        has_frozen_scale = scale is not None
+        if not has_frozen_scale:
             # `clamp` guards against an all-zeros tensor, which would give a null scale
             scale = (tensor.abs().amax().float() / self.fp8_max).clamp(min=torch.finfo(torch.float32).tiny)
-        return (tensor.float() / scale).to(self.fp8_dtype), scale
+        scaled = tensor.float() / scale
+        # PyTorch 2.13 added saturating E4M3 casts on CPU and CUDA (pytorch/pytorch#178817).
+        if has_frozen_scale and (
+            not _is_torch_greater_or_equal_than_2_13 or tensor.device.type not in ("cpu", "cuda")
+        ):
+            scaled.clamp_(-self.fp8_max, self.fp8_max)
+        return scaled.to(self.fp8_dtype), scale
 
     def _dequantize(self, qtensor):
         quant_tensor, scale = qtensor

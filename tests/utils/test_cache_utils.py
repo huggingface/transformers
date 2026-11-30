@@ -309,12 +309,14 @@ class CacheTest(unittest.TestCase):
         calibrated_scale = calibrated_scale.clone()
 
         # Even states with a much larger amplitude do not change the scale, which is frozen after calibration
-        cached_keys, _ = layer.update(torch.randn(1, 2, 1, 8) * 100, torch.randn(1, 2, 1, 8))
+        prefill_amax = keys.abs().amax()
+        new_keys = torch.tensor([-2.0, 2.0]).repeat(4).expand(1, 2, 1, 8) * prefill_amax
+        cached_keys, _ = layer.update(new_keys, torch.randn_like(new_keys))
         self.assertEqual(cached_keys.shape, (1, 2, 6, 8))
         self.assertEqual(cached_keys.dtype, keys.dtype)
-        quantized_keys, scale = layer._quantized_keys
+        _, scale = layer._quantized_keys
         self.assertTrue(torch.equal(scale, calibrated_scale))
-        self.assertEqual(quantized_keys.shape, (1, 2, 6, 8))
+        torch.testing.assert_close(cached_keys[:, :, -1:], new_keys.sign() * prefill_amax)
 
     def test_fp8_quantized_cache_rejects_group_wise_options(self):
         """Tests that the `fp8` backend, which quantizes per-tensor, does not silently drop the group-wise options."""
