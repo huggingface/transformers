@@ -19,10 +19,13 @@ from functools import wraps
 from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import (
+    is_jit_tracing,
     is_torch_available,
+    is_torch_fx_proxy,
     is_torch_greater_or_equal,
     is_torch_less_or_equal,
     is_torchdynamo_compiling,
+    is_torchdynamo_exporting,
 )
 from .deepgemm import deepgemm_bf16_experts_forward
 from .sonicmoe import sonicmoe_experts_forward
@@ -537,10 +540,23 @@ def grouped_mm_experts_forward(
     return final_hidden_states.to(hidden_states.dtype)
 
 
+def auto_experts_forward(
+    self: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """`batched_mm` or `grouped_mm`, whichever is faster on these tokens (see `get_best_experts_implementation`)."""
+    if get_best_experts_implementation(self, hidden_states, top_k_index) == "batched_mm":
+        return batched_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+    return grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+
+
 class ExpertsInterface(GeneralInterface):
     """Interface for registering custom experts forward functions."""
 
     _global_mapping = {
+        "auto": auto_experts_forward,
         "deepgemm": deepgemm_bf16_experts_forward,
         "batched_mm": batched_mm_experts_forward,
         "grouped_mm": grouped_mm_experts_forward,
@@ -563,6 +579,89 @@ class ExpertsInterface(GeneralInterface):
 
 
 ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
+
+
+# What `experts_implementation="auto"` decides on. Moving bytes, `grouped_mm` always wins: it reads each expert hit
+# once, while `batched_mm` copies one expert per token and top-k slot and reads the copies back (~3x the bytes).
+# `batched_mm` only wins on host overhead: it launches 9 kernels and never syncs, so the host queues the next layers'
+# kernels while the GPU runs and a decoder layer takes max(host, GPU) time. `grouped_mm` launches ~18 kernels and,
+# when it syncs with the host (torch's grouped matmul without a native kernel), ~2.5 more per expert hit from torch's C++ loop: the layer's host time, including the ~64 kernels a decoder
+# layer launches outside its experts, then adds to the GPU time instead of overlapping it. Kernel counts are from
+# profiling both paths and OLMoE, Qwen3-MoE and GPT-OSS decode steps (63-66 kernels per layer outside the experts).
+# Host costs were measured on six CPUs driving T4 to H200 GPUs: 9-16 us per small kernel launched from Python, eager
+# or compiled, ~7 us per kernel launched from torch's C++ loop, and 3-7 us per kernel replayed in a CUDA graph.
+_KERNEL_SECONDS = 12e-6
+_CPP_KERNEL_SECONDS = 7e-6
+_CUDA_GRAPH_KERNEL_SECONDS = 5e-6
+_LAYER_KERNELS_OUTSIDE_EXPERTS = 64
+# Memory bandwidth of each CUDA device, as reading its clock rate queries the driver (~0.4 ms)
+_MEMORY_BANDWIDTH: dict[int, float] = {}
+
+
+def _memory_bandwidth(device: torch.device) -> float:
+    if device.index not in _MEMORY_BANDWIDTH:
+        properties = torch.cuda.get_device_properties(device)
+        # Double data rate memory: two transfers per clock (kHz) over the bus (bits)
+        _MEMORY_BANDWIDTH[device.index] = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    return _MEMORY_BANDWIDTH[device.index]
+
+
+def get_best_experts_implementation(
+    experts: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+) -> str:
+    """
+    The fastest experts implementation on these tokens, `"batched_mm"` or `"grouped_mm"`, from the bytes each moves
+    (expert sizes, the device's memory bandwidth) and the kernels each launches. `"batched_mm"` only on CUDA, and never
+    with gradients: its backward would keep the copied weights.
+
+    Args:
+        experts (`torch.nn.Module`):
+            The experts module.
+        hidden_states (`torch.Tensor`):
+            The tokens routed to the experts, of shape `(num_tokens, hidden_size)`.
+        top_k_index (`torch.Tensor`):
+            The experts each token is routed to, of shape `(num_tokens, top_k)`.
+    """
+    weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
+    # torch's grouped matmul syncs with the host without a native kernel (anything but Hopper and Blackwell
+    # datacenter GPUs in bf16). FP8 experts run the Triton FP8 kernel instead, which reads its offsets on the device.
+    grouped_mm_syncs = (
+        weight.device.type == "cuda"
+        and weight.element_size() > 1
+        and not (torch.cuda.get_device_capability(weight.device)[0] in (9, 10) and weight.dtype == torch.bfloat16)
+    )
+    num_tokens = hidden_states.shape[0]
+    training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
+    # Exported or traced by torch.jit / torch.fx, the graph serves every token count: the one that never copies weights
+    exporting = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
+    if weight.device.type != "cuda" or training or exporting:
+        return "grouped_mm"
+    # Captured into a CUDA graph as it runs, a `grouped_mm` that syncs would break the capture
+    if grouped_mm_syncs and torch.cuda.is_current_stream_capturing():
+        return "batched_mm"
+    top_k = top_k_index.shape[-1]
+    bandwidth = _memory_bandwidth(weight.device)
+    expert_bytes = sum(param.numel() * param.element_size() for param in experts.parameters()) / experts.num_experts
+    # Experts hit by `num_tokens` tokens routed uniformly
+    experts_hit = experts.num_experts * (1 - (1 - top_k / experts.num_experts) ** num_tokens)
+    batched_gpu = 3 * num_tokens * top_k * expert_bytes / bandwidth
+    grouped_gpu = experts_hit * expert_bytes / bandwidth
+    # Traced, the graph may be replayed in a CUDA graph (`generate` compiles its decoding with
+    # `mode="reduce-overhead"`), which leaves no host work, and captures `grouped_mm` only when it doesn't sync
+    if is_torchdynamo_compiling() and not grouped_mm_syncs:
+        batched_seconds = batched_gpu + 9 * _CUDA_GRAPH_KERNEL_SECONDS
+        grouped_seconds = grouped_gpu + 7 * _CUDA_GRAPH_KERNEL_SECONDS
+        return "batched_mm" if batched_seconds < grouped_seconds else "grouped_mm"
+
+    batched_host = (_LAYER_KERNELS_OUTSIDE_EXPERTS + 9) * _KERNEL_SECONDS
+    grouped_host = (_LAYER_KERNELS_OUTSIDE_EXPERTS + 18) * _KERNEL_SECONDS
+    if grouped_mm_syncs:
+        grouped_seconds = grouped_host + 2.5 * experts_hit * _CPP_KERNEL_SECONDS + grouped_gpu
+    else:
+        grouped_seconds = max(grouped_host + 2 * _KERNEL_SECONDS, grouped_gpu)
+    return "batched_mm" if max(batched_host, batched_gpu) < grouped_seconds else "grouped_mm"
 
 
 def _default_apply_gate(self, gate_up_out: torch.Tensor) -> torch.Tensor:
@@ -644,71 +743,3 @@ def use_experts_implementation(
         return wrapper(experts_class)
 
     return wrapper
-
-
-# What decides between `grouped_mm` and `batched_mm` at decode time, where the experts only see a step's new tokens.
-# Moving bytes, `grouped_mm` always wins: it reads each expert hit once, while `batched_mm` copies one expert per token
-# and top-k slot and reads the copies back (~3x the bytes). `batched_mm` only wins on host overhead: it launches 9
-# kernels and never syncs, so the host queues the next layers' kernels while the GPU runs and a decoder layer takes
-# max(host, GPU) time. `grouped_mm` launches ~18 kernels (~5 compiled, which fuses its elementwise ops) and, without a
-# native grouped kernel (anything but Hopper and Blackwell datacenter GPUs), ~2.5 more per expert hit from torch's C++
-# loop, then syncs with the host: the layer's host time, including the ~64 kernels a decoder layer launches outside
-# its experts, no longer overlaps the GPU and adds to it. Kernel counts are from profiling both paths and OLMoE,
-# Qwen3-MoE and GPT-OSS decode steps (63-66 kernels per layer outside the experts). Host costs were measured on six
-# CPUs driving T4 to H200 GPUs: 9-16 us per small kernel launched from Python, eager or compiled, ~7 us per kernel
-# launched from torch's C++ loop, and 3-7 us per kernel replayed in a CUDA graph.
-_KERNEL_SECONDS = 12e-6
-_CPP_KERNEL_SECONDS = 7e-6
-_CUDA_GRAPH_KERNEL_SECONDS = 5e-6
-_LAYER_KERNELS_OUTSIDE_EXPERTS = 64
-
-
-def batched_mm_is_faster_for_decode(model: torch.nn.Module, num_tokens: int, compile_mode: str | None = None) -> bool:
-    """
-    Whether `batched_mm` beats `grouped_mm` for the experts of `model` on decode steps of `num_tokens` tokens, from the
-    bytes each moves (expert sizes, the device's memory bandwidth) and the kernels each launches.
-
-    Args:
-        model (`torch.nn.Module`):
-            The model whose experts would switch.
-        num_tokens (`int`):
-            The tokens one decode step feeds the experts (batch size, times the candidates in assisted decoding).
-        compile_mode (`str`, *optional*):
-            The `torch.compile` mode decoding runs with, `None` when eager.
-    """
-    device = next(model.parameters()).device
-    # No launch overhead to save on CPU, and MPS has a native grouped kernel from torch 2.15
-    if device.type == "cpu" or (device.type == "mps" and is_torch_greater_or_equal("2.15")):
-        return False
-    experts = next((module for module in model.modules() if hasattr(module, "is_concatenated")), None)
-    top_k = getattr(getattr(experts, "config", None), "num_experts_per_tok", None)
-    properties = torch.cuda.get_device_properties(device) if device.type == "cuda" else None
-    if experts is None or top_k is None or not hasattr(properties, "memory_bus_width"):
-        return True
-
-    weight = next(experts.parameters())
-    native = torch.cuda.get_device_capability(device)[0] in (9, 10) and weight.dtype == torch.bfloat16
-    cuda_graphs = compile_mode in ("reduce-overhead", "max-autotune")
-    # Without the native kernel, `grouped_mm` syncs with the host, which a CUDA graph can't capture
-    if cuda_graphs and not native:
-        return True
-
-    # Double data rate memory: two transfers per clock (kHz) over the bus (bits)
-    bandwidth = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
-    expert_bytes = sum(param.numel() * param.element_size() for param in experts.parameters()) / experts.num_experts
-    # Experts hit by `num_tokens` tokens routed uniformly
-    experts_hit = experts.num_experts * (1 - (1 - top_k / experts.num_experts) ** num_tokens)
-    batched_gpu = 3 * num_tokens * top_k * expert_bytes / bandwidth
-    grouped_gpu = experts_hit * expert_bytes / bandwidth
-    if cuda_graphs:
-        # Replayed graphs leave no host work: each kernel only costs its launch on the GPU
-        return batched_gpu + 9 * _CUDA_GRAPH_KERNEL_SECONDS < grouped_gpu + 7 * _CUDA_GRAPH_KERNEL_SECONDS
-
-    grouped_kernels = 18 if compile_mode is None else 5
-    batched_host = (_LAYER_KERNELS_OUTSIDE_EXPERTS + 9) * _KERNEL_SECONDS
-    grouped_host = (_LAYER_KERNELS_OUTSIDE_EXPERTS + grouped_kernels) * _KERNEL_SECONDS
-    if native:
-        grouped_seconds = max(grouped_host + 2 * _KERNEL_SECONDS, grouped_gpu)
-    else:
-        grouped_seconds = grouped_host + 2.5 * experts_hit * _CPP_KERNEL_SECONDS + grouped_gpu
-    return max(batched_host, batched_gpu) < grouped_seconds
