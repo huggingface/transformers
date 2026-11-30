@@ -2710,6 +2710,20 @@ def _build_checkpoint_conversion_mapping():
         *inkling2_loop_experts,
     ] + inkling2_text
 
+    # A `PreTrainedModel` that is its own root's base model (`XModel` under `XForY`) is never scoped: its transforms
+    # are the root's, unscoped. So they are baked into the `XForY` entry here rather than emitted a second time there.
+    mapping["vit"] = mapping["ViTModel"].copy()
+    mapping["DetrForObjectDetection"] = mapping["DetrModel"].copy()
+    # `LlavaModel`'s `^language_model.model` applies to the keys the `llava` entry has just prefixed: unscoped, the
+    # anchors must carry that prefix (and the bare form, for a `BaseModel` checkpoint loaded into a `ForXXX` one).
+    llava_model_renames = [
+        WeightRenaming(r"^model\.language_model\.model", "model.language_model"),
+        WeightRenaming(r"^language_model\.model", "language_model"),
+    ]
+    mapping["llava"] = mapping["llava"] + llava_model_renames
+    mapping["llava_next"] = mapping["llava_next"] + llava_model_renames
+    mapping["mllama"] = mapping["mllama"] + llava_model_renames
+
     for model_type, base_pattern in _MODEL_TO_CONVERSION_PATTERN.items():
         if model_type in mapping:
             continue
@@ -2793,8 +2807,6 @@ def get_model_conversion_mapping(
 
     # note: this function is used in PEFT, so changing the API requires coordination
     weight_conversions = []
-    # Identifiers (class name / model_type) whose transforms were emitted unscoped, i.e. for the whole model
-    unscoped_identifiers: set[str] = set()
 
     # Load models with explicit, user-provided key mapping
     if key_mapping is not None:
@@ -2819,9 +2831,9 @@ def get_model_conversion_mapping(
 
         # Class name takes priority — a class-specific mapping replaces the model_type one, e.g. `LlavaModel`
         # nested under `LlavaForConditionalGeneration` gets only its own, not "llava"'s as well.
-        conversions, identifier = get_checkpoint_conversion_mapping(class_name), class_name
+        conversions = get_checkpoint_conversion_mapping(class_name)
         if conversions is None and model_type is not None:
-            conversions, identifier = get_checkpoint_conversion_mapping(model_type), model_type
+            conversions = get_checkpoint_conversion_mapping(model_type)
 
         if conversions is None:
             continue
@@ -2833,17 +2845,15 @@ def get_model_conversion_mapping(
             # Note that we need 2 removeprefix calls here, as only one level of nesting would not have the ending dot to module_name
             scope_prefix = module_name.removeprefix(model.base_model_prefix)
             scope_prefix = scope_prefix.removeprefix(".")
-            # An empty scope is the same as `scope_prefix=None`: it applies to the whole model, so only the module
-            # that first emitted that mapping may do it (`XModel` under its own `XForY` would repeat it).
-            if scope_prefix == "" and identifier in unscoped_identifiers:
+            # An empty scope is the same as `scope_prefix=None`: it applies to the whole model, which is the root's
+            # job (`XModel` under its own `XForY` repeats its mapping otherwise). Those mappings are baked into the
+            # `XForY` entries below, see `_build_checkpoint_conversion_mapping`.
+            if scope_prefix == "":
                 continue
             for transform in conversions:
                 transform.scope_prefix = scope_prefix
                 transform.base_model_prefix = model.base_model_prefix
         weight_conversions.extend(conversions)
-
-        if scope_prefix in (None, ""):
-            unscoped_identifiers.add(identifier)
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))
