@@ -752,13 +752,13 @@ class ContinuousBatchingManager:
         # Check if flash attention is supported and available
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
         is_paged = target_implem == "paged|eager"
-        if not is_flash and not is_paged and model._supports_flash_attn and auto_switch_to_flash:
-            # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
-            is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
+        # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
+        is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
+        if not is_flash and not is_paged and is_half_precision and model._supports_flash_attn and auto_switch_to_flash:
             # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
-            if is_half_precision and is_flash_attn_3_available(kernels_fallback_ok=True):
+            if is_flash_attn_3_available(kernels_fallback_ok=True):
                 version = 3
-            elif is_half_precision and is_flash_attn_2_available(kernels_fallback_ok=True):
+            elif is_flash_attn_2_available(kernels_fallback_ok=True):
                 version = 2
             # TODO: add FA4 to this list
             else:
@@ -770,11 +770,6 @@ class ContinuousBatchingManager:
                 logger.warning(
                     f"{msg} Switching from {original_attn_impl} to {target_implem}. If you need to use eager or sdpa, "
                     "set `auto_switch_to_flash=False` in the continuous batching config."
-                )
-            elif not is_half_precision:
-                logger.info(
-                    f"{msg} Flash attention needs a float16 or bfloat16 model, so this {model.dtype} model is not "
-                    "switched to it."
                 )
             else:
                 logger.info(f"{msg} Consider using a flash `attn_implementation` when loading the model.")
