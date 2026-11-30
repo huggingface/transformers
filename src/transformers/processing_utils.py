@@ -25,6 +25,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict, TypeVar, Union, Unpack, is_typeddict
 
@@ -68,6 +69,7 @@ from .utils import (
     list_repo_templates,
     logging,
     resolve_revision,
+    to_py_obj,
 )
 from .utils.chat_template_utils import (
     _CONTROL_TOKEN_END,
@@ -2087,9 +2089,15 @@ class ProcessorMixin(PushToHubMixin):
                 continue
 
             if "tokenizer" in sub_processor_type:
-                tokenizer = cls._load_tokenizer_from_pretrained(
-                    sub_processor_type, pretrained_model_name_or_path, **kwargs
-                )
+                # This is only necessary for real official checkpoints on the hub. DO NOT remove it
+                if "PixtralProcessor" in cls.__name__:
+                    from .tokenization_utils_tokenizers import TokenizersBackend
+
+                    tokenizer = TokenizersBackend.from_pretrained(pretrained_model_name_or_path, **kwargs)
+                else:
+                    tokenizer = cls._load_tokenizer_from_pretrained(
+                        sub_processor_type, pretrained_model_name_or_path, **kwargs
+                    )
                 processor_dict[sub_processor_type] = tokenizer
             elif (
                 isinstance(sub_processor_config := processor_dict.get(sub_processor_type), dict)
@@ -2107,10 +2115,15 @@ class ProcessorMixin(PushToHubMixin):
                     )
                     auto_processor_class = cls.get_possibly_dynamic_module(sub_processor_class_name)
 
-                sub_processor, unused_kwargs = auto_processor_class.from_pretrained(
+                sub_processor = auto_processor_class.from_pretrained(
                     pretrained_model_name_or_path,
                     processor_config=sub_processor_config,
                     **{**kwargs, "return_unused_kwargs": True},
+                )
+                # Remote-code sub-processors may override `from_dict` / `from_pretrained` without supporting
+                # `return_unused_kwargs` and return the bare object: then none of the kwargs counts as used.
+                sub_processor, unused_kwargs = (
+                    sub_processor if isinstance(sub_processor, tuple) else (sub_processor, kwargs)
                 )
                 keys_to_remove.update({k for k in kwargs if k not in unused_kwargs and k not in processor_sig})
                 processor_dict[sub_processor_type] = sub_processor
@@ -2132,8 +2145,8 @@ class ProcessorMixin(PushToHubMixin):
         ]
         for lookup_location in lookup_locations:
             for custom_class in lookup_location._extra_content.values():
-                if isinstance(custom_class, tuple):
-                    for custom_subclass in custom_class:
+                if isinstance(custom_class, dict):
+                    for custom_subclass in custom_class.values():
                         if custom_subclass is not None and custom_subclass.__name__ == module_name:
                             return custom_subclass
                 elif custom_class is not None and custom_class.__name__ == module_name:
@@ -2385,15 +2398,21 @@ class ProcessorMixin(PushToHubMixin):
             current_mask = [0] * len(input_ids[i])
             placeholder_ends = [r["span"][1] for r in replacement_offsets[i]]
             chars_gained = [0] + [r["new_span"][1] - r["span"][1] for r in replacement_offsets[i]]
-            for span in generation_indices[i]:
-                # Shift the span past any placeholders that were expanded before it
-                start_char, end_char = (
-                    char + chars_gained[bisect.bisect_right(placeholder_ends, char)] for char in span
-                )
-                # Mask every token overlapping the span. Zero-width tokens (padding, added specials) never
-                # match, and a span truncated away simply matches nothing
-                for pos, (token_start, token_end) in enumerate(offset_mapping[i]):
-                    if token_start < end_char and token_end > start_char:
+            # Shift both ends of each span past any placeholders expanded before them.
+            spans = sorted(
+                tuple(char + chars_gained[bisect.bisect_right(placeholder_ends, char)] for char in span)
+                for span in generation_indices[i]
+            )
+            if spans:
+                starts, ends = zip(*spans)
+                # Among spans starting before a token's end, only the latest end matters for overlap.
+                latest_ends = list(accumulate(ends, max))
+                offsets = offset_mapping[i]
+                if not isinstance(offsets, (list, tuple)):
+                    offsets = to_py_obj(offsets)
+                for pos, (token_start, token_end) in enumerate(offsets):
+                    span_index = bisect.bisect_left(starts, token_end) - 1
+                    if span_index >= 0 and token_start < latest_ends[span_index]:
                         current_mask[pos] = 1
             assistant_masks.append(current_mask)
         processed_dict["assistant_masks"] = assistant_masks
