@@ -14,10 +14,12 @@
 """Sequence parallel tester mixin for model tests."""
 
 import copy
+import math
 import types
 from abc import ABC, abstractmethod
 
 import pytest
+from parameterized import parameterized
 
 from transformers import is_torch_available
 from transformers.testing_utils import SINGLE_PROCESS_DEVICES, is_sequence_parallel_test, torch_device
@@ -86,49 +88,62 @@ def _full(tensor):
     return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
 
 
-def _inputs_and_labels(config, seq_len=8, packed=False, padded=False):
+def _make_batch(vocab_size: int, case: str):
     """
-    Two rows of `seq_len` tokens, with themselves as labels. `packed` puts two documents in every row, so
-    `position_ids` restart mid-sequence; `padded` masks the end of the first row and the start of the second.
+    Build one of three deterministic 2-row batches that exercise every SP code path:
+
+      - "unpacked": 8 tokens -> splits evenly as [4 | 4] across 2 ranks.
+      - "packed":   8 tokens with a 5-token doc spanning both ranks + a 3-token doc restarting mid-rank-1.
+      - "padded":   7 tokens (odd length forces SP to auto-pad to 8) + 2D `attention_mask`
+                    with right-padding on row 0 and left-padding on row 1 (masked labels = -100).
     """
-    input_ids = torch.randint(0, config.vocab_size, (2, seq_len), generator=torch.Generator().manual_seed(0))
-    inputs, labels = {"input_ids": input_ids}, input_ids.clone()
-    if packed:
-        first = seq_len // 2
-        inputs["position_ids"] = torch.cat([torch.arange(first), torch.arange(seq_len - first)]).expand(2, -1)
-    if padded:
-        attention_mask = torch.ones_like(input_ids)
-        attention_mask[0, -3:] = 0
-        attention_mask[1, :2] = 0
+    seq_len = 7 if case == "padded" else 8
+    input_ids = torch.randint(0, vocab_size, (2, seq_len), generator=torch.Generator().manual_seed(0))
+    inputs = {"input_ids": input_ids}
+    labels = input_ids.clone()
+
+    if case == "packed":
+        # Two packed documents per row: [0, 1, 2, 3 | 4, 0, 1, 2]
+        inputs["position_ids"] = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2]] * 2)
+    elif case == "padded":
+        attention_mask = torch.tensor(
+            [
+                [1, 1, 1, 1, 0, 0, 0],  # right-padded
+                [0, 0, 1, 1, 1, 1, 1],  # left-padded
+            ]
+        )
         inputs["attention_mask"] = attention_mask
         labels = labels.masked_fill(attention_mask == 0, -100)
+
     return inputs, labels
 
 
-def _test_sp_forward_impl(rank, config, model_class, atol, rtol, batch_options):
-    """This rank's slice of the logits matches the logits of the whole sequences."""
+def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case):
+    """Concatenating every rank's logit slice (trimmed of any SP padding) matches the unsharded logits."""
     with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
         model_sp, model_ref, sp_mesh = _load_sp_and_reference_models(model_dir, model_class)
-        inputs, _ = _inputs_and_labels(config, **batch_options)
+        inputs, _ = _make_batch(config.get_text_config().vocab_size, case)
 
         with torch.no_grad():
             logits = model_ref(**inputs, use_cache=False).logits
-            logits_sp = _full(model_sp(**inputs).logits)
+            logits_sp = _full(model_sp(**inputs).logits).contiguous()
 
-        # this rank's slice of the sequences padded to a multiple of `sp_size`: the padding at the end of the last
-        # slice has no counterpart in the unsharded logits
-        start = sp_mesh.get_local_rank() * logits_sp.shape[1]
-        expected = logits[:, start : start + logits_sp.shape[1]]
-        logits_sp = logits_sp[:, : expected.shape[1]]
-        torch.testing.assert_close(logits_sp, expected, atol=atol, rtol=rtol, msg="SP and non-SP logits differ")
+        # Each rank outputs its slice of the (possibly auto-padded) sequence; stitch all slices and trim padding.
+        seq_len = inputs["input_ids"].shape[1]
+        sp_size = sp_mesh.size()
+        assert logits_sp.shape[1] == math.ceil(seq_len / sp_size)
+        gathered = [torch.empty_like(logits_sp) for _ in range(sp_size)]
+        dist.all_gather(gathered, logits_sp, group=sp_mesh.get_group())
+        full_logits_sp = torch.cat(gathered, dim=1)[:, :seq_len]
+        torch.testing.assert_close(full_logits_sp, logits, atol=atol, rtol=rtol, msg="SP and non-SP logits differ")
         dist.barrier()
 
 
-def _test_sp_backward_impl(rank, config, model_class, atol, rtol, batch_options):
+def _test_sp_backward_impl(rank, config, model_class, atol, rtol, case):
     """Every rank reports the loss of the whole sequences, and the gradients averaged over the sp ranks match."""
     with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
-        model_sp, model_ref, sp_mesh = _load_sp_and_reference_models(model_dir, model_class)
-        inputs, labels = _inputs_and_labels(config, **batch_options)
+        model_sp, model_ref, _ = _load_sp_and_reference_models(model_dir, model_class)
+        inputs, labels = _make_batch(config.get_text_config().vocab_size, case)
 
         loss = model_ref(**inputs, labels=labels, use_cache=False).loss
         loss.backward()
@@ -186,7 +201,7 @@ class SequenceParallelTesterMixin(ABC):
             config.get_text_config().output_router_logits = False
         return config
 
-    def _run_sp_test(self, test_impl, **batch_options):
+    def _run_sp_test(self, test_impl, case):
         self._skip_if_sp_not_supported()
         config, model_class = self._get_sp_config(), self.model_tester.causal_lm_class
         if (refusal := _refusal(config, model_class, self.sequence_parallel_size)) is not None:
@@ -197,32 +212,15 @@ class SequenceParallelTesterMixin(ABC):
                 )
             self.skipTest(f"Sequence parallelism cannot run this model: {refusal}")
         run_distributed(world_size=self.sequence_parallel_size, backend="gloo")(test_impl)(
-            config, model_class, self.sequence_parallel_atol, self.sequence_parallel_rtol, batch_options
+            config, model_class, self.sequence_parallel_atol, self.sequence_parallel_rtol, case
         )
 
+    @parameterized.expand(["unpacked", "packed", "padded"])
     @is_sequence_parallel_test
-    def test_sp_forward(self):
-        self._run_sp_test(_test_sp_forward_impl)
+    def test_sp_forward(self, case):
+        self._run_sp_test(_test_sp_forward_impl, case)
 
+    @parameterized.expand(["unpacked", "packed", "padded"])
     @is_sequence_parallel_test
-    def test_sp_forward_packed(self):
-        """Two documents in every sequence: `position_ids` restart mid-sequence, and so does the mask."""
-        self._run_sp_test(_test_sp_forward_impl, packed=True)
-
-    @is_sequence_parallel_test
-    def test_sp_forward_padded(self):
-        """7 tokens over 2 ranks, so the model pads the sequences, and a 2D `attention_mask` of padded rows."""
-        self._run_sp_test(_test_sp_forward_impl, seq_len=7, padded=True)
-
-    @is_sequence_parallel_test
-    def test_sp_backward(self):
-        self._run_sp_test(_test_sp_backward_impl)
-
-    @is_sequence_parallel_test
-    def test_sp_backward_packed(self):
-        self._run_sp_test(_test_sp_backward_impl, packed=True)
-
-    @is_sequence_parallel_test
-    def test_sp_backward_padded(self):
-        """The padding the model appends and the masked positions are not trained on."""
-        self._run_sp_test(_test_sp_backward_impl, seq_len=7, padded=True)
+    def test_sp_backward(self, case):
+        self._run_sp_test(_test_sp_backward_impl, case)
