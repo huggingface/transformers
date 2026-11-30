@@ -52,6 +52,9 @@ AUTO_GENERATED_MESSAGE = """#                🚨🚨🚨🚨🚨🚨🚨🚨�
 
 _MODULE_SOURCE_CACHE = {}
 
+# `GradientCheckpointingLayer` is a deprecated alias of `ActivationCheckpointingLayer`, will be removed in v6
+CHECKPOINTING_LAYER_NAMES = {"ActivationCheckpointingLayer", "GradientCheckpointingLayer"}
+
 
 def get_module_source_and_tree_from_name(module_name: str) -> tuple[str, cst.Module]:
     spec = importlib.util.find_spec(module_name)
@@ -266,7 +269,7 @@ class ReplaceParentClassCallTransformer(cst.CSTTransformer):
             # Replace only if it's a base, or a few special rules
             if (
                 full_parent_class_name in self.new_bases
-                or (full_parent_class_name == "nn.Module" and "ActivationCheckpointingLayer" in self.new_bases)
+                or (full_parent_class_name == "nn.Module" and CHECKPOINTING_LAYER_NAMES & set(self.new_bases))
                 or (
                     full_parent_class_name == "PreTrainedModel"
                     and any("PreTrainedModel" in base for base in self.new_bases)
@@ -1066,7 +1069,7 @@ def replace_class_node(
     )
     # If we have both `nn.Module` and `ActivationCheckpointingLayer`, remove `nn.Module`
     new_class_bases_names = {get_full_attribute_name(k.value) for k in new_class_bases}
-    if "nn.Module" in new_class_bases_names and "ActivationCheckpointingLayer" in new_class_bases_names:
+    if "nn.Module" in new_class_bases_names and CHECKPOINTING_LAYER_NAMES & new_class_bases_names:
         new_class_bases = [k for k in new_class_bases if get_full_attribute_name(k.value) != "nn.Module"]
 
     # Keep decorators according to the modular/original merge priority
