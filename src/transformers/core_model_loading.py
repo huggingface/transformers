@@ -1926,10 +1926,8 @@ def convert_and_load_state_dict_in_model(
             # 3. Handle dtype casting
             needs_quantization = mapping.quantization_operation is not None  # set by `update_weight_transform`
             _dtype = dtype
-            if dtype_plan != {} and dtype_policy_alt.search(renamed_key):
-                matched_dtype_pattern = dtype_policy_alt.search(renamed_key)
-                if matched_dtype_pattern is not None:
-                    _dtype = dtype_plan[dtype_policy_by_group_name[matched_dtype_pattern.lastgroup]]
+            if dtype_plan and (matched := dtype_policy_alt.search(renamed_key)):
+                _dtype = dtype_plan[dtype_policy_by_group_name[matched.lastgroup]]
             elif empty_param is not None and empty_param.dtype != _dtype and not needs_quantization:
                 # Skip params quantized on load. Casting them first would zero int8 storage or round fp8 twice.
                 _dtype = empty_param.dtype
