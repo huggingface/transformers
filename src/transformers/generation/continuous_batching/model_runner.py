@@ -367,6 +367,10 @@ class ModelRunner:
                     future_states, self.logit_processor, use_decode_fast_path, padded_q, padded_kv, use_padding=True
                 )
                 batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=True)
+                # Fake requests can be longer than the model's context, which would make the forward crash
+                max_positions = getattr(model.config.get_text_config(), "max_position_embeddings", None)
+                if max_positions is not None:
+                    batch_data["position_ids"].remainder_(max_positions)
                 # Flash sizes the workspace according to max_length_k, so we set it to the maximum value for one request
                 if not use_decode_fast_path:
                     # The graph key is read from the IO holding the graphs, so we update it there as well
@@ -445,6 +449,10 @@ class ModelRunner:
                     use_padding=use_padding,
                 )
                 batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=use_padding)
+                # Fake requests can be longer than the model's context, which would make the forward crash
+                max_positions = getattr(model.config.get_text_config(), "max_position_embeddings", None)
+                if max_positions is not None:
+                    batch_data["position_ids"].remainder_(max_positions)
                 if self.supports_logits_to_keep(model):
                     batch_data["logits_to_keep"] = batch_data["logits_indices"]
 
@@ -506,19 +514,15 @@ class ModelRunner:
             row_cost = max(0, full_rows_cost - half_rows_cost) / (probed_rows - half_rows)
             lm_head_peak += row_cost * (num_rows - 1)
 
-        # The peak before the LM head grows with the cache tokens read, but it is a max over layers: in a large batch,
-        # that growth can hide behind MLP activations or token-independent buffers. So it is measured on a few query
-        # tokens, where attention dominates, for two query lengths, since some attention implementations materialize
-        # scores of shape [num_heads, query, key]. The growth is affine in the query length, so we extrapolate it to the
-        # batch tokens.
+        # Here, we want to measure the growth of memory cost per cache token read. To avoid measuring something that
+        # only depends on the number of input tokens, we use only a few query tokens, and measure the slope between two
+        # amount of tokens read. With the slope, we can extrapolate the growth to any number of tokens read.
         query_lengths = sorted({min(q, max_batch_tokens) for q in self._probe_query_tokens})
         read_costs = []
         for num_q_tokens in query_lengths:
-            no_read_pre_lm_head_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, 0, use_padding=True)
-            read_pre_lm_head_peak, _, _ = self.measure_peak_memory(
-                model, 1, num_q_tokens, read_tokens, use_padding=True
-            )
-            read_costs.append(max(0, read_pre_lm_head_peak - no_read_pre_lm_head_peak) / read_tokens)
+            half_read_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, read_tokens // 2, use_padding=True)
+            full_read_peak, _, _ = self.measure_peak_memory(model, 1, num_q_tokens, read_tokens, use_padding=True)
+            read_costs.append(max(0, full_read_peak - half_read_peak) / (read_tokens - read_tokens // 2))
         read_cost = read_costs[0]
         if len(read_costs) > 1:
             per_query_token = max(0.0, (read_costs[1] - read_costs[0]) / (query_lengths[1] - query_lengths[0]))
