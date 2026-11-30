@@ -161,35 +161,34 @@ class AutoExpertsTest(unittest.TestCase):
     """`experts_implementation="auto"` runs `batched_mm` only where its few kernel launches outweigh copying the
     selected experts' weights."""
 
-    def experts(self, device, num_experts, hidden, inter):
-        experts = torch.nn.Module()
-        experts.has_gate = True
-        experts.num_experts = num_experts
-        empty = {"device": device, "dtype": torch.bfloat16}
-        experts.gate_up_proj = torch.nn.Parameter(torch.empty(num_experts, 2 * inter, hidden, **empty))
-        experts.down_proj = torch.nn.Parameter(torch.empty(num_experts, hidden, inter, **empty))
-        return experts
-
-    def best(self, experts, num_tokens, top_k):
-        device = experts.gate_up_proj.device
-        hidden_states = torch.zeros(num_tokens, experts.gate_up_proj.shape[-1], device=device)
-        top_k_index = torch.zeros(num_tokens, top_k, dtype=torch.long, device=device)
+    def best(self, device, num_tokens, hidden_size=16, intermediate_size=32, num_experts=8):
+        config = Qwen3MoeConfig(
+            hidden_size=hidden_size,
+            moe_intermediate_size=intermediate_size,
+            num_experts=num_experts,
+            num_experts_per_tok=2,
+        )
+        with torch.device(device):
+            experts = Qwen3MoeExperts(config).to(torch.bfloat16)
+            hidden_states = torch.zeros(num_tokens, hidden_size)
+            top_k_index = torch.zeros(num_tokens, 2, dtype=torch.long)
         return get_best_experts_implementation(experts, hidden_states, top_k_index)
 
     def test_cpu_runs_grouped_mm(self):
         with torch.no_grad():
-            self.assertEqual(self.best(self.experts("cpu", 8, 16, 32), num_tokens=1, top_k=2), "grouped_mm")
+            self.assertEqual(self.best("cpu", num_tokens=1), "grouped_mm")
 
     @require_torch_gpu
     def test_gradients_run_grouped_mm(self):
         # `batched_mm`'s backward would keep the copied weights
-        self.assertEqual(self.best(self.experts("cuda", 8, 16, 32), num_tokens=1, top_k=2), "grouped_mm")
+        self.assertEqual(self.best("cuda", num_tokens=1), "grouped_mm")
 
     @require_torch_gpu
     def test_large_experts_run_grouped_mm(self):
-        # Two of Mixtral-8x7B's experts (352 MB each in bf16): at 16 tokens, `batched_mm` would copy ~11 GB per layer
+        # Mixtral-8x7B-sized experts (352 MB each in bf16): at 16 tokens, `batched_mm` would copy ~11 GB per layer
         with torch.no_grad():
-            self.assertEqual(self.best(self.experts("cuda", 2, 4096, 14336), num_tokens=16, top_k=2), "grouped_mm")
+            best = self.best("cuda", num_tokens=16, hidden_size=4096, intermediate_size=14336, num_experts=2)
+        self.assertEqual(best, "grouped_mm")
 
     def test_auto_matches_grouped_mm(self):
         config = Qwen3MoeConfig(hidden_size=16, moe_intermediate_size=32, num_experts=8, num_experts_per_tok=2)

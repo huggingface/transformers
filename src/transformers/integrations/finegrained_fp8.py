@@ -894,9 +894,9 @@ class FP8ExpertsInterface(ExpertsInterface):
 
     _global_mapping = {
         "auto": fp8_auto_experts_forward,
-        "deepgemm": deepgemm_fp8_fp4_experts_forward,
         "batched_mm": fp8_batched_mm_experts_forward,
         "grouped_mm": fp8_grouped_mm_experts_forward,
+        "deepgemm": deepgemm_fp8_fp4_experts_forward,
         "deepgemm_megamoe": deepgemm_fp8_fp4_megamoe_experts_forward,
     }
 
