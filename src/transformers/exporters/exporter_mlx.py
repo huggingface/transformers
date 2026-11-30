@@ -29,7 +29,7 @@ from .configs import ExportFormat, MLXConfig
 from .exporter_dynamo import DynamoExporter
 from .mlx_fusions import fuse_for_mlx
 from .mlx_ops import MLX_OPS, MLXProgram, dtype_name, lower_graph, mlx_dtype, run_graph, to_mlx, to_torch
-from .utils import apply_patches
+from .utils import apply_patches, quantize_converted_model
 
 
 if is_torch_available():
@@ -98,7 +98,7 @@ class MLXExporter(DynamoExporter):
         }
         fuse_for_mlx(exported_program.graph, buffers)
         program, metadata.out_constants = _to_mlx_program(exported_program, self._mlx_arrays, self.source_model)
-        return program, metadata
+        return quantize_converted_model(program, sample_inputs, config), metadata
 
     @classmethod
     def save_program(cls, program: MLXProgram, path) -> None:
@@ -108,7 +108,8 @@ class MLXExporter(DynamoExporter):
     @classmethod
     def save_programs(cls, programs: dict[str, MLXProgram], directory: Path, save_weights: bool = True) -> None:
         """Each graph as JSON, and their tensors in one `mlx_weights.safetensors`: the model's weights once, by their
-        names in the model (left to its checkpoint without `save_weights`), and each graph's own constants."""
+        names in the model (left to its checkpoint without `save_weights`, quantized ones too: loading quantizes them
+        again, to the same values), and each graph's own constants."""
         arrays = {}
         for filename, program in programs.items():
             for key, name in _stored_names(program.graph, Path(filename).stem).items():
@@ -171,6 +172,17 @@ class MLXExporter(DynamoExporter):
         graphs = {name: json.loads(path.read_text(encoding="utf-8")) for name, path in paths.items()}
         arrays = mx.load(str(next(iter(paths.values())).parent / WEIGHTS_FILE))
         specs = {name: spec for graph in graphs.values() for name, *spec in graph["weights"].values()}
+        quantized = {
+            graph["weights"][key][0]: quantization
+            for graph in graphs.values()
+            for key, quantization in graph.get("quantized", {}).items()
+        }
+        # The model's weights to read: the quantized ones only where their quantized parts weren't saved
+        specs = {
+            name: spec
+            for name, spec in specs.items()
+            if name not in quantized or _quantized_name(name, quantized[name]) not in arrays
+        }
         if missing := specs.keys() - arrays.keys():
             if load_model is None:
                 raise ValueError(
@@ -184,6 +196,11 @@ class MLXExporter(DynamoExporter):
                     f"`{name}` is {dtype_name(array.dtype)}{list(array.shape)}, but the export was traced with "
                     f"{dtype}{shape}: the checkpoint changed since."
                 )
+        for name, quantization in quantized.items():
+            if (stored := _quantized_name(name, quantization)) not in arrays:
+                parts = mx.quantize(arrays[name], **{key: quantization[key] for key in ("group_size", "bits", "mode")})
+                mx.eval(parts)
+                arrays.update({stored + suffix: part for suffix, part in zip(quantization["parts"], parts)})
         programs = {}
         for name, path in paths.items():
             stored = _stored_names(graphs[name], path.stem)
@@ -197,10 +214,21 @@ class MLXExporter(DynamoExporter):
 
 
 def _stored_names(graph: dict, stem: str) -> dict[str, str]:
-    """The name each of a graph's weights is stored under: its name in the model, or the graph's own (`<stem>.<name>`)
-    for a constant the trace lifted."""
-    names = {key: name for key, (name, *_) in graph["weights"].items()}
+    """The name each of a graph's weights is stored under: its name in the model (with its format's, and its parts', for
+    one `MLXQuantizer` quantized), or the graph's own (`<stem>.<name>`) for a constant the trace lifted."""
+    names = {}
+    for key, (name, *_) in graph["weights"].items():
+        if (quantization := graph.get("quantized", {}).get(key)) is None:
+            names[key] = name
+        else:
+            stored = _quantized_name(name, quantization)
+            names.update({key + suffix: stored + suffix for suffix in quantization["parts"]})
     return {**names, **{key: f"{stem}.{name}" for key, name in graph["tensors"].items()}}
+
+
+def _quantized_name(name: str, quantization: dict) -> str:
+    """A quantized weight's name: its name in the model and its format (`.weight.affine4g64`)."""
+    return f"{name}.{quantization['mode']}{quantization['bits']}g{quantization['group_size']}"
 
 
 def _trace_sizes(graph: dict, prompt_lengths: Sequence[int]) -> list[dict[str, int]]:

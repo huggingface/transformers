@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..utils.import_utils import is_mlx_available, is_torch_available
-from .mlx_kernels import decode_attention, gated_delta_rule, moe_experts, norm_rope
+from .mlx_kernels import decode_attention, gated_delta_rule, moe_experts, norm_rope, quantized_moe_experts
 
 
 if is_torch_available():
@@ -310,6 +310,20 @@ def _linear(x, weight, bias=None):
     # A matmul on the transposed view, rather than the permute and `addmm` the decomposition writes
     out = x @ weight.T
     return out if bias is None else out + bias
+
+
+def quantized_linear(x, weight, scales, biases, bias, group_size, bits, mode):
+    """`linear` on a weight `MLXQuantizer` quantized: `mx.quantized_matmul`."""
+    out = mx.quantized_matmul(x, weight, scales, biases, transpose=True, group_size=group_size, bits=bits, mode=mode)
+    return out if bias is None else out + bias
+
+
+def quantized_embedding(weight, scales, biases, indices, *_, group_size, bits, mode):
+    """`embedding` on a weight `MLXQuantizer` quantized: the rows it reads, dequantized."""
+    biases = None if biases is None else biases[indices]
+    return mx.dequantize(
+        weight[indices], scales[indices], biases, group_size=group_size, bits=bits, mode=mode, dtype=scales.dtype
+    )
 
 
 def _layer_norm(x, normalized_shape, weight=None, bias=None, eps=1e-5, cudnn_enable=True):
@@ -783,6 +797,10 @@ if is_mlx_available():
         "transformers.exporters.mlx_ops.swiglu": swiglu,
         "transformers.exporters.mlx_ops.rope": rope,
         "transformers.exporters.mlx_ops.slice_write": slice_write,
+        # Quantized (`MLXQuantizer`)
+        "transformers.exporters.mlx_ops.quantized_linear": quantized_linear,
+        "transformers.exporters.mlx_ops.quantized_embedding": quantized_embedding,
+        "transformers.exporters.mlx_kernels.quantized_moe_experts": quantized_moe_experts,
         # Kernels (`mlx_kernels`)
         "transformers_mlx.gated_delta_rule.default": gated_delta_rule,
         "transformers_mlx.moe_experts.default": moe_experts,
