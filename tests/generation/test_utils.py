@@ -6234,6 +6234,22 @@ class _CollectingStreamer:
         pass
 
 
+@require_torch
+class DeferredStopCheckSupportTest(unittest.TestCase):
+    """Where the stop decision is deferred: mps always, cuda only for a compiled forward, never for an assistant."""
+
+    def test_devices(self):
+        is_supported = DeferredStopCheck.is_supported
+        mps, cuda, cpu = torch.device("mps"), torch.device("cuda"), torch.device("cpu")
+        self.assertTrue(is_supported(mps, None, False, is_assistant=False))
+        self.assertTrue(is_supported(mps, None, False, is_assistant=False, is_compiled=True))
+        # An uncompiled CUDA forward is host-bound: deferring gains nothing there
+        self.assertFalse(is_supported(cuda, None, False, is_assistant=False))
+        self.assertTrue(is_supported(cuda, None, False, is_assistant=False, is_compiled=True))
+        self.assertFalse(is_supported(cpu, None, False, is_assistant=False, is_compiled=True))
+        self.assertFalse(is_supported(cuda, None, False, is_assistant=True, is_compiled=True))
+
+
 @require_torch_accelerator
 class DeferredStopCheckIntegrationTest(unittest.TestCase):
     """Deferring the stop decision must not change a single token of what `generate` returns."""
@@ -6307,6 +6323,33 @@ class DeferredStopCheckIntegrationTest(unittest.TestCase):
         inputs = tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
 
         self._assert_matches(inputs, model=model)
+
+    def test_matches_immediate_check_with_one_new_token(self):
+        """The only step is the one whose token was streamed right away: `finish` must not stream it again."""
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        self._assert_matches(inputs, max_new_tokens=1)
+
+    def test_matches_immediate_check_when_stopping_on_the_first_token(self):
+        """The first token, streamed right away, is also the last: the extra step after it must not be streamed."""
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        prompt_length = inputs["input_ids"].shape[1]
+        generated = self.model.generate(**inputs, max_new_tokens=1, do_sample=False)
+        self._assert_matches(inputs, eos_token_id=int(generated[0, prompt_length]))
+
+    def test_streams_the_first_token_without_holding_it_back(self):
+        """Holding the first token back would add a whole decode step to the time to first token."""
+        input_ids = torch.zeros((1, 3), dtype=torch.long, device=torch_device)
+        unfinished = torch.ones(1, dtype=torch.long, device=torch_device)
+        streamer = _CollectingStreamer()
+        stop_check = DeferredStopCheck(
+            input_ids, max_length=10, cache=None, cache_is_returned=False, streamer=streamer
+        )
+        # the first token at once, each following one a step behind
+        for step, (token, streamed) in enumerate([(7, [7]), (8, [7]), (9, [7, 8])]):
+            stop_check(unfinished, torch.tensor([token], device=torch_device), length=4 + step)
+            self.assertEqual([t.item() for t in streamer.tokens], streamed)
+        self.assertEqual(stop_check.finish(), 0)
+        self.assertEqual([t.item() for t in streamer.tokens], [7, 8, 9])
 
     def test_matches_immediate_check_without_a_cache(self):
         inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)

@@ -407,8 +407,10 @@ class DeferredStopCheck(StopCheck):
     Reading `unfinished_sequences.max() == 0` blocks the host until the device has caught up, every step, leaving it unable to queue
     the next step meanwhile. Copying that flag asynchronously and reading it on the *following* step removes the stall. It costs one
     extra `forward` pass, whose results the caller undoes using the count returned by `finish`.
-    Streaming needs the tokens themselves on the host, which is the same synchronization, so tokens are streamed one step behind.
-    The extra token is never streamed: it is still in flight when the loop breaks, and `finish` drops it.
+    Streaming needs the tokens themselves on the host, which is the same synchronization, so tokens are streamed one step behind,
+    except the first one: it comes out of the prefill, which the host waits for anyway, and holding it back would add a whole decode
+    step to the time to first token. The extra token is never streamed: it is still in flight when the loop breaks, and `finish`
+    drops it.
     """
 
     def __init__(
@@ -440,16 +442,30 @@ class DeferredStopCheck(StopCheck):
         )
         self.is_first_step = True
         self.stop_reported = False
+        # Whether the tokens of the last call were streamed right away, so that its slot must not be streamed again
+        self.last_streamed = False
 
     @staticmethod
-    def is_supported(device: torch.device, cache: "Cache | None", cache_is_returned: bool, is_assistant: bool) -> bool:
+    def is_supported(
+        device: torch.device,
+        cache: "Cache | None",
+        cache_is_returned: bool,
+        is_assistant: bool,
+        is_compiled: bool = False,
+    ) -> bool:
         """
         Whether the stop decision can safely be deferred by a step, in this decoding context.
-        In general, we do not defer unless the device is `"mps"`, and if the user requests to return the `Cache`, we need this
-        `Cache` to be able to rollback its states correctly, so that the last `forward` can be correctly reverted.
+        We defer on `"mps"`, and on `"cuda"` when the forward is compiled. Deferring only pays off when the device, not the host, is
+        what limits each step: on an uncompiled CUDA forward the host spends longer launching a step than the device spends running it,
+        so the device is already idle when the host reads the flag and there is nothing to gain. A compiled forward (CUDA graphs) turns
+        that around, and the read then leaves the device idle while the host prepares the next step.
+        If the user requests to return the `Cache`, we need this `Cache` to be able to rollback its states correctly, so that the last
+        `forward` can be correctly reverted.
         """
-        # Only mps for now, we should enable it for cuda if we observe perf gains - also skip if it's an assistant
-        if device.type != "mps" or is_assistant:
+        # Skip if it's an assistant
+        if is_assistant:
+            return False
+        if not (device.type == "mps" or (device.type == "cuda" and is_compiled)):
             return False
         # Since this is called after prefill, if we still do not have any cache, it means we'll never have one
         if cache is None:
@@ -461,7 +477,11 @@ class DeferredStopCheck(StopCheck):
     def __call__(self, unfinished_sequences: torch.Tensor, tokens: torch.Tensor, length: int) -> bool:
         should_stop, tokens_cpu, copy_done = self.slots[0]
         should_stop.copy_(unfinished_sequences.max() == 0, non_blocking=True)
-        if self.streamer is not None:
+        stream_now = self.streamer is not None and self.is_first_step
+        if stream_now:
+            # The first token is not held back: see the class docstring
+            self.streamer.put(tokens.cpu())
+        elif self.streamer is not None:
             tokens_cpu.copy_(tokens, non_blocking=True)
         copy_done.record()
 
@@ -469,10 +489,11 @@ class DeferredStopCheck(StopCheck):
         should_stop_before, tokens_cpu_before, copy_done_before = self.slots[0]
         copy_done_before.synchronize()
         if not self.is_first_step:
-            if self.streamer is not None:
+            if self.streamer is not None and not self.last_streamed:
                 self.streamer.put(tokens_cpu_before.clone())
             self.stop_reported = bool(should_stop_before)
         self.is_first_step = False
+        self.last_streamed = stream_now
         stopping = self.stop_reported or (self.max_length is not None and length >= self.max_length)
         if not stopping and self.cache is not None:
             self.cache.crop(0)
@@ -482,7 +503,7 @@ class DeferredStopCheck(StopCheck):
         for *_, copy_done in self.slots:
             copy_done.synchronize()
         steps_to_undo = 1 if self.stop_reported else 0
-        if self.streamer is not None and not steps_to_undo:
+        if self.streamer is not None and not steps_to_undo and not self.last_streamed:
             _, tokens_cpu, _ = self.slots[1]
             self.streamer.put(tokens_cpu.clone())
         if self.cache is not None:
@@ -3197,11 +3218,8 @@ class GenerationMixin(ContinuousMixin):
         if pad_token_id is not None:
             pad_token_id = pad_token_id.to(input_ids.device)
 
-        model_forward = (
-            self.get_compiled_call(generation_config.compile_config)
-            if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-            else self.__call__
-        )
+        is_compiled = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+        model_forward = self.get_compiled_call(generation_config.compile_config) if is_compiled else self.__call__
 
         prefill_consumed = False
         outputs = self._prefill(
@@ -3219,7 +3237,11 @@ class GenerationMixin(ContinuousMixin):
         # The cache outlives `generate` if the user asked to return it, or if it is one they passed in.
         cache_is_returned = generation_config.return_dict_in_generate or getattr(cache, "_is_user_defined", False)
         if DeferredStopCheck.is_supported(
-            input_ids.device, cache, cache_is_returned, is_assistant=generation_config.is_assistant
+            input_ids.device,
+            cache,
+            cache_is_returned,
+            is_assistant=generation_config.is_assistant,
+            is_compiled=is_compiled,
         ):
             stop_check = DeferredStopCheck(input_ids, stopping_criteria.max_length, cache, cache_is_returned, streamer)
         else:
