@@ -422,11 +422,10 @@ class MixQuantizationQuantizer(HfQuantizer):
 
         We need them to scope to the layer's quantizer renaming!
         """
-        from ..conversion_mapping import get_model_conversion_mapping
         from ..core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
         checkpoint = {}
-        if self.checkpoint_names:
+        if self.checkpoint_names:  # Loading from a file with renames
             converters = [t for t in transforms if isinstance(t, WeightConverter)]
             renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
             checkpoint = {pattern: quantizer for pattern, quantizer in self.quantizers.items() if "*" not in pattern}
@@ -444,7 +443,7 @@ class MixQuantizationQuantizer(HfQuantizer):
         self.patterns = [(f"*{pattern.removesuffix('.*')}.*", patterns[pattern]) for pattern in order]
         self.compile_matcher()
 
-        # Each format's `checkpoint_renames` as one regex too, with our names in order, for `rename_layer`
+        # Each quantization format's `checkpoint_renames` as one regex too, with our names in order, for `rename_layer`
         self.renamers = {}
         for quantizer in self.all_quantizers:
             names = quantizer.get_checkpoint_renames(model)
@@ -632,6 +631,7 @@ class MixQuantizationQuantizer(HfQuantizer):
             if quantizer.pre_quantized and getattr(quantizer.quantization_config, "dequantize", False)
         }
         self.set_quantizers({p: None if q in dequantized else q for p, q in self.quantizers.items()})
+        # TODO: why that fuck is this even needed here ?
         self.patterns = [(glob, None if q in dequantized else q) for glob, q in self.patterns]
 
         if not self.all_quantizers:
