@@ -477,12 +477,14 @@ class DeferredStopCheck(StopCheck):
     def __call__(self, unfinished_sequences: torch.Tensor, tokens: torch.Tensor, length: int) -> bool:
         should_stop, tokens_cpu, copy_done = self.slots[0]
         should_stop.copy_(unfinished_sequences.max() == 0, non_blocking=True)
-        stream_now = self.streamer is not None and self.is_first_step
-        if stream_now:
-            # The first token is not held back: see the class docstring
-            self.streamer.put(tokens.cpu())
-        elif self.streamer is not None:
-            tokens_cpu.copy_(tokens, non_blocking=True)
+        stream_now = False
+        if self.streamer is not None:
+            if self.is_first_step:
+                # The first token is not held back: see the class docstring
+                self.streamer.put(tokens.cpu())
+                stream_now = True
+            else:
+                tokens_cpu.copy_(tokens, non_blocking=True)
         copy_done.record()
 
         self.slots.rotate()
