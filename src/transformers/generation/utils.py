@@ -54,6 +54,7 @@ from ..utils import (
     TransformersKwargs,
     has_file,
     is_accelerate_available,
+    is_torch_greater_or_equal,
     logging,
 )
 from ..utils.deprecation import deprecate_kwarg
@@ -2498,11 +2499,14 @@ class GenerationMixin(ContinuousMixin):
     @contextmanager
     def _optimize_model_for_decode(self: "GenerativePreTrainedModel"):
         # On non-CPU devices, 'batched_mm' can trade off a bit of memory (by duplicating selected experts weights)
-        # for much better speed during decoding, especially for smaller inputs. On CPU, grouped_mm is usually better.
+        # for much better speed during decoding, especially for smaller inputs. On CPU, grouped_mm is usually better,
+        # and so is it on MPS with torch>=2.15, the first release with an MPS grouped_mm kernel.
         # The MoE may live in a submodel (e.g. a VLM's `text_config`), not the top-level config, so we look at the
         # implementation of every (sub)config and let `set_experts_implementation` recurse the switch back and forth.
         original_experts_implementation = self.get_experts_implementation()
-        switch = self.device.type != "cpu" and "grouped_mm" in original_experts_implementation.values()
+        device_type = self.device.type
+        keep_grouped_mm = device_type == "cpu" or (device_type == "mps" and is_torch_greater_or_equal("2.15"))
+        switch = not keep_grouped_mm and "grouped_mm" in original_experts_implementation.values()
         if switch:
             logger.info_once(
                 "We will be switching to 'batched_mm' for the decoding stage as it is much more performant than 'grouped_mm' on smaller inputs. "
