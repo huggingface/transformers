@@ -239,7 +239,15 @@ def is_attention_mask_causal(attention_mask):
     Check if an attention mask is causal (compatible with causal attention).
 
     Context parallelism only supports causal attention patterns. This function
-    checks if the provided attention mask is compatible.
+    checks if the provided attention mask is compatible, meaning that no
+    position can attend to a strictly later position, in every batch element
+    and in every attention head.
+
+    A mask may use either value convention, and the convention is read from the
+    mask itself. Where the attended region uses zero, zero means allowed and
+    anything else blocks. Where it uses non-zero values, non-zero means allowed
+    and zero blocks. This covers additive float masks (`0` / `-inf`), boolean
+    masks in both directions, and integer `0`/`1` masks.
 
     Args:
         attention_mask (`torch.Tensor`): The attention mask to check.
@@ -256,24 +264,33 @@ def is_attention_mask_causal(attention_mask):
         return True
     elif attention_mask.dim() in [3, 4]:
         # (batch_size, seq_len, seq_len) or (batch_size, num_heads, seq_len, seq_len)
-        # Check if it's lower triangular (causal)
         seq_len = attention_mask.shape[-1]
         if seq_len <= 1:
             return True  # Single token or empty is always causal
 
-        # Take first batch and head (if 4D) for checking pattern
-        if attention_mask.dim() == 4:
-            mask = attention_mask[0, 0]  # First batch, first head
-        else:
-            mask = attention_mask[0]  # First batch
+        positions = torch.arange(seq_len, device=attention_mask.device)
+        future = positions.unsqueeze(0) > positions.unsqueeze(1)  # strictly above the diagonal
 
-        # Check if upper triangular part is masked (should be 0 or very negative for causal)
-        upper_triangular = torch.triu(mask, diagonal=1)
+        # The attended region (diagonal and below) tells us which value means
+        # "allowed" for this batch element and head. A causal mask always
+        # attends to itself, so if that region holds zeros they are the allowed
+        # marker, otherwise non-zero values are.
+        allowed_last = attention_mask[..., ~future]
+        zero_means_allowed = (allowed_last == 0).any(dim=-1)
 
-        # For causal masks, upper triangular should be 0 or very negative (like -inf)
-        # Use a reasonable threshold to handle float precision issues
-        is_causal = torch.all(upper_triangular <= 1e-6) or torch.all(upper_triangular < -1e4)
-        return is_causal.item() if isinstance(is_causal, torch.Tensor) else is_causal
+        future_values = attention_mask[..., future]
+        blocked = torch.where(
+            zero_means_allowed.unsqueeze(-1),
+            future_values != 0,  # zero is allowed, so anything non-zero blocks
+            future_values == 0,  # non-zero is allowed, so only zero blocks
+        )
+        is_causal = blocked.all(dim=-1)
+        if attention_mask.is_floating_point():
+            # An element that blocks every position attends nowhere, so it cannot
+            # attend forward either. This is what a batch element made purely of
+            # padding looks like.
+            is_causal = is_causal | (attention_mask < -1e4).all(dim=(-2, -1))
+        return bool(is_causal.all().item())
 
     # For unknown dimensions, be conservative and reject
     return False

@@ -52,6 +52,7 @@ from transformers.trainer_pt_utils import (
     LengthGroupedSampler,
     ShardSampler,
     get_parameter_names,
+    is_attention_mask_causal,
     numpy_pad_and_concatenate,
     torch_pad_and_concatenate,
 )
@@ -1177,3 +1178,84 @@ class TrainerDynamicShapesAndIterableTest(TestCasePlus, TrainerIntegrationCommon
             preds = trainer.predict(test_dataset).predictions
             x = test_dataset.dataset.x
             self.assertTrue(np.allclose(preds, 1.5 * x + 2.5))
+
+
+class AttentionMaskCausalityTest(unittest.TestCase):
+    """`is_attention_mask_causal` gates the Trainer context parallelism path, so it must
+    never accept a mask that lets one position attend to a later one."""
+
+    seq_len = 4
+
+    def _causal_pattern(self):
+        idx = torch.arange(self.seq_len)
+        return idx[:, None] >= idx[None, :]
+
+    def _additive(self, blocked=float("-inf")):
+        mask = torch.full((self.seq_len, self.seq_len), blocked)
+        mask[self._causal_pattern()] = 0.0
+        return mask
+
+    def test_causal_masks_are_accepted_in_every_value_convention(self):
+        tril = self._causal_pattern()
+        cases = {
+            "additive zero allows, -inf blocks": self._additive(),
+            "additive zero allows, finite penalty blocks": self._additive(-1e9),
+            "boolean true allows": tril.clone(),
+            "boolean true blocks": ~tril,
+            "integer one allows": tril.long(),
+            "integer zero allows": (~tril).long(),
+            "float one allows, zero blocks": tril.float(),
+        }
+        for name, mask in cases.items():
+            with self.subTest(name):
+                self.assertTrue(is_attention_mask_causal(mask.unsqueeze(0)))
+
+    def test_bidirectional_masks_are_rejected(self):
+        seq_len = self.seq_len
+        cases = {
+            "additive all zero": torch.zeros(seq_len, seq_len),
+            "float all one": torch.ones(seq_len, seq_len),
+            "boolean all true": torch.ones(seq_len, seq_len, dtype=torch.bool),
+        }
+        for name, mask in cases.items():
+            with self.subTest(name):
+                self.assertFalse(is_attention_mask_causal(mask.unsqueeze(0)))
+
+    def test_every_batch_element_and_head_is_checked(self):
+        causal = self._additive()
+        bidirectional = torch.zeros_like(causal)
+
+        mixed_batch = torch.stack([causal, bidirectional])[:, None]
+        self.assertFalse(is_attention_mask_causal(mixed_batch))
+
+        mixed_last_batch = torch.stack([causal, causal, bidirectional])[:, None]
+        self.assertFalse(is_attention_mask_causal(mixed_last_batch))
+
+        mixed_head = torch.stack([causal, bidirectional])[None]
+        self.assertFalse(is_attention_mask_causal(mixed_head))
+
+        mixed_four_dim = torch.stack([causal, causal]).repeat(2, 3, 1, 1)
+        mixed_four_dim[1, 2] = bidirectional
+        self.assertFalse(is_attention_mask_causal(mixed_four_dim))
+
+        all_causal_four_dim = torch.stack([causal, causal]).repeat(2, 3, 1, 1)
+        self.assertTrue(is_attention_mask_causal(all_causal_four_dim))
+
+    def test_a_fully_masked_row_does_not_look_bidirectional(self):
+        padded = self._additive()
+        padded[3, :] = float("-inf")
+        self.assertTrue(is_attention_mask_causal(padded.unsqueeze(0)))
+
+        padded_bool = ~self._causal_pattern()
+        padded_bool[3, :] = True
+        self.assertTrue(is_attention_mask_causal(padded_bool.unsqueeze(0)))
+
+        # A whole element of padding blocks everything, so it cannot attend forward
+        fully_masked = torch.full((1, self.seq_len, self.seq_len), float("-inf"))
+        self.assertTrue(is_attention_mask_causal(fully_masked))
+
+    def test_other_dimensions_keep_their_behaviour(self):
+        self.assertTrue(is_attention_mask_causal(None))
+        self.assertTrue(is_attention_mask_causal(torch.ones(2, self.seq_len, dtype=torch.long)))
+        self.assertTrue(is_attention_mask_causal(self._additive().unsqueeze(0).unsqueeze(0)[:, :, :1, :1]))
+        self.assertFalse(is_attention_mask_causal(torch.ones(1, 1, 2, 2, 2)))
