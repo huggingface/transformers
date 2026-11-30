@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import is_torch_available, is_torch_distributed_available
-from .parallel_utils import ALL_PARALLEL_STYLES, _use_local_dtensor_params
+from .parallel_utils import ALL_PARALLEL_STYLES, _use_local_dtensor_params, defer_all_reduce
 
 
 if TYPE_CHECKING:
@@ -417,12 +417,54 @@ if is_torch_distributed_available():
     ALL_PARALLEL_STYLES.register("ep_dispatch_experts", EpDispatchExpertsParallel())
 
 
+# Children allowed on a MoE block whose output is a linear sum of routed experts and shared expert(s): blocks with
+# extra submodules (e.g. a post-MLP layernorm like `AXK1MoE` or nested modality MoEs) are not fused.
+_FUSABLE_MOE_CHILDREN = frozenset(
+    {"experts", "gate", "router", "shared_experts", "shared_expert", "shared_expert_gate"}
+)
+
+
+def _find_fusable_moe_parent(
+    experts_name: str,
+    experts: nn.Module,
+    modules: dict[str, nn.Module],
+    tp_plan: dict[str, str] | None,
+) -> nn.Module | None:
+    """Return the parent MoE block if it sums `experts` with a `rowwise` shared expert and has no extra submodules."""
+    if not tp_plan or not experts_name.endswith(".experts") or _uses_megamoe(experts):
+        return None
+    parent_name = experts_name.removesuffix(".experts")
+    parent = modules.get(parent_name)
+    if parent is None or parent_name in tp_plan or not set(parent._modules) <= _FUSABLE_MOE_CHILDREN:
+        return None
+    has_shared = any(
+        tp_plan.get(f"{parent_name}.{child}.down_proj") == "rowwise" for child in ("shared_experts", "shared_expert")
+    )
+    return parent if has_shared else None
+
+
+def _wrap_single_mlp_all_reduce(parent: nn.Module, ep_group, tp_group) -> None:
+    """Reduce routed and shared experts together once per MoE block at inference:
+    `all_reduce(routed) + all_reduce(shared) == all_reduce(routed + shared)`."""
+    original_forward = parent.forward
+
+    def fused_forward(*args, **kwargs):
+        if torch.is_grad_enabled():
+            return original_forward(*args, **kwargs)
+        with defer_all_reduce(ep_group, tp_group):
+            output = original_forward(*args, **kwargs)
+        return _AllReduceForward.apply(output, tp_group)
+
+    parent.forward = fused_forward
+
+
 def apply_expert_parallelism(
     model: nn.Module,
     ep_mesh: DeviceMesh,
     tp_mesh: DeviceMesh,
     plan: dict[str, str],
     ep_implementation: str = "auto",
+    tp_plan: dict[str, str] | None = None,
 ):
     """
     Shard experts on EP; `ep_dispatch_experts` modules reach them through the `EPImplementation` that
@@ -430,6 +472,11 @@ def apply_expert_parallelism(
     """
     modules = dict(model.named_modules())
     parameters = dict(model.named_parameters())
+    can_fuse_mlp = (
+        tp_mesh.size() > 1
+        and ep_implementation in ("auto", "all_reduce")
+        and get_process_group_ranks(tp_mesh.get_group()) == get_process_group_ranks(ep_mesh.get_group())
+    )
 
     for name, style_name in plan.items():
         style = ALL_PARALLEL_STYLES[style_name]
@@ -443,6 +490,8 @@ def apply_expert_parallelism(
             # Dispatch hooks need both meshes to redistribute tokens between TP and EP ranks.
             if style_name == "ep_dispatch_experts":
                 style.install_forward(module, ep_mesh=ep_mesh, tp_mesh=tp_mesh, ep_implementation=ep_implementation)
+                if can_fuse_mlp and (parent := _find_fusable_moe_parent(name, module, modules, tp_plan)) is not None:
+                    _wrap_single_mlp_all_reduce(parent, ep_mesh.get_group(), tp_mesh.get_group())
             else:
                 style.install_forward(module, ep_mesh)
         module._is_hooked = True
