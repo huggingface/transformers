@@ -38,6 +38,7 @@ from ...image_utils import (
     PILImageResampling,
     SizeDict,
 )
+from ...integrations import use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, BaseModelOutputWithPooling
@@ -707,16 +708,15 @@ class Molmo2ImageProcessor(TorchvisionBackend):
 
     def get_image_grid_and_crops(self, height: int, width: int, images_kwargs=None) -> tuple[list[int], int]:
         """Return the `[low_res_h, low_res_w, high_res_h, high_res_w]` pooled grid and the crop count for one image."""
-        if images_kwargs is None:
-            images_kwargs = {}
-        max_crops = images_kwargs.get("max_crops", self.max_crops)
-        overlap_margins = images_kwargs.get("overlap_margins", self.overlap_margins)
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        pooling_size = images_kwargs.get("pooling_size", self.pooling_size)
-        size = images_kwargs.get("size", self.size)
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
+        max_crops = images_kwargs["max_crops"]
+        overlap_margins = images_kwargs["overlap_margins"]
+        patch_size = images_kwargs["patch_size"]
+        pooling_size = images_kwargs["pooling_size"]
+        size = images_kwargs["size"]
 
-        base_h = size["height"] if isinstance(size, dict) else size.height
-        base_w = size["width"] if isinstance(size, dict) else size.width
+        base_h = size.height
+        base_w = size.width
         pooling_h, pooling_w = pooling_size
 
         tiling_h, tiling_w, canvas_height, canvas_width = compute_crop_geometry(
@@ -1027,13 +1027,15 @@ class Molmo2Processor(ProcessorMixin):
 
         return "".join(low_res_tokens + high_res_tokens)
 
-    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+    def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
         """
         Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
 
         Args:
             image_sizes (`list[list[int]]`, *optional*):
                 The input sizes formatted as (height, width) per each image.
+            video_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (num_frames, height, width) per each video.
 
         Returns:
             `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
@@ -1046,10 +1048,23 @@ class Molmo2Processor(ProcessorMixin):
             num_image_tokens, num_image_patches = [], []
             for image_size in image_sizes:
                 image_grid, num_crops = self.image_processor.get_image_grid_and_crops(*image_size, images_kwargs)
-                image_string = self.replace_image_token({"image_grids": [image_grid]}, image_idx=0)
-                num_image_tokens.append(len(self.tokenizer.tokenize(image_string)))
+                # `<im_patch>` tokens of the low-res view followed by those of the high-res view
+                resized_h, resized_w, height, width = image_grid
+                num_image_tokens.append(resized_h * resized_w + height * width)
                 num_image_patches.append(num_crops)
             vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
+
+        if video_sizes is not None:
+            videos_kwargs = self.video_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["videos_kwargs"]
+            )
+            size = videos_kwargs["size"]
+            patch_size = videos_kwargs["patch_size"]
+            pooling_h, pooling_w = videos_kwargs["pooling_size"]
+            # Every frame is resized to `size`, so the count doesn't depend on the video's own size
+            num_rows = math.ceil(size["height"] // patch_size / pooling_h)
+            num_cols = math.ceil(size["width"] // patch_size / pooling_w)
+            vision_data["num_video_tokens"] = [num_frames * num_rows * num_cols for num_frames, _, _ in video_sizes]
 
         return MultiModalData(**vision_data)
 
@@ -1108,6 +1123,7 @@ class Molmo2RMSNorm(LlamaRMSNorm):
     pass
 
 
+@use_kernelized_func(apply_rotary_pos_emb)
 class Molmo2Attention(Olmo2Attention):
     """Olmo2 attention whose q/k RMSNorm runs either over the full projection (`olmo`) or per head (`qwen3`)."""
 
@@ -1642,13 +1658,7 @@ class Molmo2Model(LlavaModel):
             **kwargs,
         )
 
-        return Molmo2ModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            image_hidden_states=image_features,
-        )
+        return Molmo2ModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
 
 @auto_docstring(
@@ -1776,7 +1786,7 @@ class Molmo2ForConditionalGeneration(Molmo2PreTrainedModel, GenerationMixin):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            image_hidden_states=outputs.image_hidden_states,
+            image_outputs=outputs.image_outputs,
         )
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
