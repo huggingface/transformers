@@ -34,6 +34,7 @@ from .utils import (
     logger,
     pad_to_pow2,
     stream_context,
+    synchronize_device,
 )
 
 
@@ -713,6 +714,8 @@ class ContinuousBatchingAsyncIOs:
         self.io_pairs[1].device_io.compute_stream = None
         # Used in carry over ids computation
         self.max_batch_tokens = cache.max_batch_tokens
+        # The device IOs are reset on the current stream, which the H2D stream does not wait for
+        synchronize_device(device)
 
     # These methods are simple wrapper dispatching to the current IO pair
     def get_cumulative_seqlens(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -756,8 +759,6 @@ class ContinuousBatchingAsyncIOs:
     # The get_model_kwargs method is where the H2D transfer happens
     def get_model_kwargs(self, use_padding: bool = False) -> PagedAttentionArgs:
         io_pair = self.io_pairs[self.current_pair]
-        # The device tensors are initialized and reset on the current stream, so the transfer must wait for it
-        self.h2d_stream.wait_stream(torch.get_device_module(self.device).current_stream(self.device))
         io_pair.transfer_inputs_h2d(self.h2d_stream)
         self.h2d_stream.record_event(io_pair.h2d_over)
         self.compute_stream.wait_event(io_pair.h2d_over)
@@ -842,6 +843,4 @@ class ContinuousBatchingAsyncIOs:
         self.current_pair = 0
         for io_pair in self.io_pairs:
             io_pair.reset()
-        self.h2d_stream.synchronize()
-        self.d2h_stream.synchronize()
-        self.compute_stream.synchronize()
+        synchronize_device(self.device)
