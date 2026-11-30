@@ -1048,10 +1048,8 @@ class WeightTransform:
         """Return `(renamed_key, source_pattern_that_matched)`, or `(source_key, None)` if it does not match.
         Subclasses only implement `_rename`, which sees the key with its scope already stripped."""
         matched = self._scoped_match(source_key)
-        if matched is None:
-            return source_key, None
-        renamed = self._rename(matched[1], matched[2])
-        if renamed is None:
+        renamed = self._rename(matched[1], matched[2]) if matched else None
+        if not renamed:
             return source_key, None
         return (matched[0] or "") + renamed[0], renamed[1]
 
@@ -1667,13 +1665,9 @@ def rename_source_key(
 
 
 def match_model_prefix(key: str, base_model_prefix: str, model_keys: dict) -> str:
-    """Add or strip the root's `base_model_prefix` so that `key` matches `model_keys`, the model's own state dict."""
-    if key in model_keys:
-        return key
-    stripped = key.removeprefix(f"{base_model_prefix}.")
-    if stripped in model_keys:
-        return stripped
-    return f"{base_model_prefix}.{key}" if f"{base_model_prefix}.{key}" in model_keys else key
+    """Give `key` the root's `base_model_prefix` the model wants: bare, stripped, or prefixed."""
+    candidates = (key, key.removeprefix(f"{base_model_prefix}."), f"{base_model_prefix}.{key}")
+    return next((candidate for candidate in candidates if candidate in model_keys), key)
 
 
 def _add_unmatched_checkpoint_key(
