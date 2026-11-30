@@ -1,8 +1,10 @@
 # [Temporary] Do not merge.
-# Run `Qwen3VLMoeModelTest::test_cached_decode_matches_cacheless` many times on the PR CI hardware (Intel m8i,
-# `aws-m8i-l-cache`) with the same image / env as the `tests_generate` job, to check whether it is flaky there.
-# It failed once in the merge queue (run 44786420520, commit 47f65ea302) but never on AMD runners (0 / 20,000).
-name: "[Temporary] Qwen3-VL-MoE flaky check on PR CI hardware"
+# Run `ProphetNetModelTest::test_encoder_decoder_model_generate` many times on the PR CI hardware (Intel m8i,
+# `aws-m8i-l-cache`) with the same image / env as the `tests_torch` job, to check whether it is flaky there.
+# It failed twice in PR CI (merge queue run 44105200320 at cdf74ebdab, 2026-11-17; push run 46455457464 at 323aa47fcb,
+# 2026-11-30) but never on AMD runners (0 / 150,000).
+# (The file name is a leftover: this branch was first used for the Qwen3-VL-MoE check, see PR #51294.)
+name: "[Temporary] ProphetNet flaky check on PR CI hardware"
 
 on:
   push:
@@ -25,11 +27,13 @@ jobs:
       fail-fast: false
       matrix:
         commit:
-          - name: failing-commit
-            sha: 47f65ea3020ba2cfcba73ceacc0e258f8e856bca
+          - name: failing-commit-1130
+            sha: 323aa47fcb55dfe1145e807835c175f57e06a761
+          - name: failing-commit-1117
+            sha: cdf74ebdabc756f99e75e18b9018c9fd07166013
         shard: [0, 1, 2, 3]
     env:
-      # Same as the PR CI `tests_generate` job
+      # Same as the PR CI `tests_torch` job
       OMP_NUM_THREADS: 1
       TRANSFORMERS_IS_CI: "true"
       DISABLE_SAFETENSORS_CONVERSION: "true"
@@ -38,11 +42,11 @@ jobs:
       HF_MODULES_CACHE: /tmp/hf_modules_cache
       HF_XET_CACHE: /tmp/hf_xet_cache
       HF_METRICS_CACHE: /tmp/hf_metrics_cache
-      TEST_ID: tests/models/qwen3_vl_moe/test_modeling_qwen3_vl_moe.py::Qwen3VLMoeModelTest::test_cached_decode_matches_cacheless
-      # 12,500 runs per job, as 5 separate pytest processes of 2,500 runs: one process of 12,500 runs grows the workers'
-      # memory until the container is killed (exit code 137)
-      NUM_BATCHES: 5
-      FLAKE_RUNS: 2500
+      TEST_ID: tests/models/prophetnet/test_modeling_prophetnet.py::ProphetNetModelTest::test_encoder_decoder_model_generate
+      # 100,000 runs per job, as 10 separate pytest processes of 10,000 runs (a single huge process grows the workers'
+      # memory)
+      NUM_BATCHES: 10
+      FLAKE_RUNS: 10000
       NUM_WORKERS: 8
     defaults:
       run:
@@ -52,14 +56,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ matrix.commit.sha }}
-
-      # The stats plugin lives on this temporary branch, not in the commit under test
-      - name: Checkout the stats plugin
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          path: tmp_tools
-          sparse-checkout: .github/tmp_q3
 
       - name: Fix git safe directory
         run: git config --global --add safe.directory '*'
@@ -81,9 +77,7 @@ jobs:
           mkdir -p reports
           status=0
           for b in $(seq 1 $NUM_BATCHES); do
-            # Q3_RANDOM_SEEDS=1: a random (recorded) weights seed instead of `set_seed(42)`, and a recorded input seed
-            Q3_RANDOM_SEEDS=1 Q3_STATS_DIR=reports/stats PYTHONPATH=$GITHUB_WORKSPACE/tmp_tools/.github/tmp_q3 \
-              python -m pytest -p no:cacheprovider -p q3_stats_plugin --flake-finder --flake-runs=$FLAKE_RUNS \
+            python -m pytest -p no:cacheprovider --flake-finder --flake-runs=$FLAKE_RUNS \
               -n $NUM_WORKERS -q -rf "$TEST_ID" > reports/pytest_batch$b.log 2>&1 || status=1
             echo "batch $b: $(tail -n 1 reports/pytest_batch$b.log)"
             grep -E "^(FAILED|E +AssertionError)" reports/pytest_batch$b.log | head -n 5 || true
