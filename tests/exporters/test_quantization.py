@@ -39,6 +39,7 @@ from transformers.exporters.quantizers.utils import capture_calibration_inputs
 from transformers.exporters.utils import get_leaf_tensors
 from transformers.testing_utils import (
     require_executorch,
+    require_mlx,
     require_nncf,
     require_onnxruntime,
     require_onnxscript,
@@ -785,3 +786,99 @@ class ExecutorchQuantizationTest(QuantizationTesterMixin, unittest.TestCase):
             model, copy.deepcopy(inputs), ExecutorchConfig(backend="xnnpack", dynamic=False, quantizer=quantizer)
         )
         self._assert_executorch_program_runs(exported, inputs)
+
+
+@slow
+@require_torch
+@require_mlx
+@pytest.mark.mlx_export_test
+class MLXQuantizationTest(QuantizationTesterMixin, unittest.TestCase):
+    group_size, bits = 32, 4
+
+    def _quantizer(self):
+        from transformers.exporters import MLXQuantizationConfig, MLXQuantizer
+
+        return MLXQuantizer(MLXQuantizationConfig(group_size=self.group_size, bits=self.bits))
+
+    def _dequantized(self, model):
+        """`model` with the weights `MLXQuantizer` quantizes (its linear layers', embeddings' and experts') as MLX
+        quantizes and dequantizes them: what the quantized export computes with."""
+        import mlx.core as mx
+        import numpy as np
+
+        reference = copy.deepcopy(model)
+        for module in reference.modules():
+            names = ["weight"] if isinstance(module, (torch.nn.Linear, torch.nn.Embedding)) else []
+            names += [name for name in ("gate_up_proj", "down_proj") if getattr(module, name, None) is not None]
+            for name in names:
+                weight = getattr(module, name)
+                if not isinstance(weight, torch.Tensor) or weight.shape[-1] % self.group_size:
+                    continue
+                parts = mx.quantize(
+                    mx.array(weight.detach().float().numpy()), group_size=self.group_size, bits=self.bits
+                )
+                rounded = mx.dequantize(*parts, group_size=self.group_size, bits=self.bits)
+                weight.data = torch.from_numpy(np.array(rounded)).to(weight.dtype)
+        return reference
+
+    def _check_against_dequantized(self, model, inputs):
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        with torch.no_grad():
+            expected = self._dequantized(model)(**copy.deepcopy(inputs)).logits
+        exported = MLXExporter().export(model, copy.deepcopy(inputs), MLXConfig(quantizer=self._quantizer()))
+        graph = exported.program.graph
+        self.assertTrue(graph["quantized"])
+        self.assertIn("transformers.exporters.mlx_ops.quantized_linear", {node["target"] for node in graph["nodes"]})
+        torch.testing.assert_close(exported(**copy.deepcopy(inputs)).logits, expected, atol=1e-4, rtol=1e-4)
+        return graph
+
+    def test_dense_matches_the_dequantized_model(self):
+        """A quantized dense model (linear layers, embeddings, head) computes what the model does with its weights
+        quantized and dequantized by MLX."""
+        inputs = {"input_ids": torch.randint(0, 64, (1, 8)), "attention_mask": torch.ones(1, 8, dtype=torch.long)}
+        graph = self._check_against_dequantized(self._dense_model(), inputs)
+        self.assertIn(
+            "transformers.exporters.mlx_ops.quantized_embedding", {node["target"] for node in graph["nodes"]}
+        )
+
+    def test_moe_matches_the_dequantized_model(self):
+        """A quantized MoE runs its experts as `gather_qmm`, and computes what the model does with its weights quantized
+        and dequantized by MLX."""
+        inputs = {"input_ids": torch.randint(0, 64, (1, 8)), "attention_mask": torch.ones(1, 8, dtype=torch.long)}
+        graph = self._check_against_dequantized(self._moe_model(), inputs)
+        self.assertIn(
+            "transformers.exporters.mlx_kernels.quantized_moe_experts", {node["target"] for node in graph["nodes"]}
+        )
+
+    @disable_hub_kernels
+    def test_saved_quantized_and_quantized_again_from_the_checkpoint(self):
+        """A quantized generation export saves its quantized weights once for its graphs, and saved without its
+        weights next to the model's checkpoint, quantizes them again on load: both generate as the export does."""
+        import tempfile
+        from pathlib import Path
+
+        from safetensors import safe_open
+
+        from transformers.exporters import ExportedModel, MLXConfig, MLXExporter
+
+        model = self._dense_model()
+        inputs = {"input_ids": torch.randint(0, 64, (1, 4)), "attention_mask": torch.ones(1, 4, dtype=torch.long)}
+        exported = MLXExporter().export_for_generation(
+            model, copy.deepcopy(inputs), MLXConfig(quantizer=self._quantizer())
+        )
+        expected = exported.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        with tempfile.TemporaryDirectory() as directory:
+            exported.save_pretrained(Path(directory, "with_weights"))
+            names = set(
+                safe_open(str(Path(directory, "with_weights", "mlx_weights.safetensors")), framework="np").keys()
+            )
+            self.assertIn(f"model.layers.0.mlp.gate_proj.weight.affine{self.bits}g{self.group_size}.scales", names)
+            self.assertNotIn("model.layers.0.mlp.gate_proj.weight", names)
+            model.save_pretrained(Path(directory, "next_to_checkpoint"))
+            exported.save_pretrained(Path(directory, "next_to_checkpoint"), save_weights=False)
+            for name in ("with_weights", "next_to_checkpoint"):
+                with self.subTest(name):
+                    loaded = ExportedModel.from_pretrained(Path(directory, name))
+                    generated = loaded.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+                    self.assertEqual(generated.tolist(), expected.tolist())

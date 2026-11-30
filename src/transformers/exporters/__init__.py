@@ -40,6 +40,8 @@ _import_structure = {
     "multimodal": ["ExportedMultimodalModel"],
     "quantizers": [
         "ExportQuantizer",
+        "MLXQuantizationConfig",
+        "MLXQuantizer",
         "NNCFOnnxQuantizer",
         "NNCFOpenVINOQuantizer",
         "NNCFQuantizationConfig",
@@ -76,6 +78,8 @@ if TYPE_CHECKING:
     from .multimodal import ExportedMultimodalModel
     from .quantizers import (
         ExportQuantizer,
+        MLXQuantizationConfig,
+        MLXQuantizer,
         NNCFOnnxQuantizer,
         NNCFOpenVINOQuantizer,
         NNCFQuantizationConfig,

@@ -18,6 +18,7 @@ from ...utils import _LazyModule
 
 _import_structure = {
     "base": ["CalibrationSet", "ExportQuantizer"],
+    "quantizer_mlx": ["MLXQuantizationConfig", "MLXQuantizer"],
     "quantizer_nncf": [
         "NNCFOnnxQuantizer",
         "NNCFOpenVINOQuantizer",
@@ -31,6 +32,7 @@ _import_structure = {
 
 if TYPE_CHECKING:
     from .base import CalibrationSet, ExportQuantizer
+    from .quantizer_mlx import MLXQuantizationConfig, MLXQuantizer
     from .quantizer_nncf import (
         NNCFOnnxQuantizer,
         NNCFOpenVINOQuantizer,

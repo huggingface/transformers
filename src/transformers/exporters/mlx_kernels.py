@@ -353,17 +353,58 @@ def moe_experts(hidden, top_k_index, top_k_weights, gate_up, down):
             output_shapes=[(tokens, dim)],
             output_dtypes=[hidden.dtype],
         )[0]
+    return _switch_glu(
+        hidden,
+        top_k_index,
+        top_k_weights,
+        lambda x, indices, many: mx.gather_mm(x, gate_up.swapaxes(-1, -2), rhs_indices=indices, sorted_indices=many),
+        lambda x, indices, many: mx.gather_mm(x, down.swapaxes(-1, -2), rhs_indices=indices, sorted_indices=many),
+    )
+
+
+def quantized_moe_experts(
+    hidden,
+    top_k_index,
+    top_k_weights,
+    gate_up,
+    gate_up_scales,
+    gate_up_biases,
+    down,
+    down_scales,
+    down_biases,
+    **format,
+):
+    """`moe_experts` on weights `MLXQuantizer` quantized (`format`: their `group_size`, `bits` and `mode`): two
+    `gather_qmm`."""
+
+    def project(weight, scales, biases):
+        return lambda x, indices, many: mx.gather_qmm(
+            x, weight, scales, biases, rhs_indices=indices, transpose=True, sorted_indices=many, **format
+        )
+
+    return _switch_glu(
+        hidden,
+        top_k_index,
+        top_k_weights,
+        project(gate_up, gate_up_scales, gate_up_biases),
+        project(down, down_scales, down_biases),
+    )
+
+
+def _switch_glu(hidden, top_k_index, top_k_weights, gate_up, down):
+    """The routed pairs through `down(silu(gate) * up)`, as mlx-lm's `SwitchGLU` runs them: `gate_up(x, indices,
+    sorted)` and `down(...)` the gathered matmuls of each pair's expert, the pairs sorted by expert when there are many,
+    summed by the routing weights."""
+    tokens, top_k = top_k_index.shape
     x = hidden[:, None, None, :]
-    indices = indices.astype(mx.uint32)
+    indices = top_k_index.astype(mx.uint32)
     many = indices.size >= 64
     if many:
         flat = indices.flatten()
         order = mx.argsort(flat)
         x, indices = x.flatten(0, -3)[order // top_k], flat[order]
-    gate, up = mx.split(mx.gather_mm(x, gate_up.swapaxes(-1, -2), rhs_indices=indices, sorted_indices=many), 2, -1)
-    routed = mx.gather_mm(
-        gate * mx.sigmoid(gate) * up, down.swapaxes(-1, -2), rhs_indices=indices, sorted_indices=many
-    )
+    gate, up = mx.split(gate_up(x, indices, many), 2, -1)
+    routed = down(gate * mx.sigmoid(gate) * up, indices, many)
     if many:
         routed = routed[mx.argsort(order)].reshape(tokens, top_k, 1, -1)
     weights = top_k_weights.astype(mx.float32)[..., None]
