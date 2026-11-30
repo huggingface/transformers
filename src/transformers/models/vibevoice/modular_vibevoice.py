@@ -402,7 +402,7 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
         # trf-ignore: TRF041 config.diffusion_loss_weight
         if (
             acoustic_loss_mask is not None
-            and outputs.audio_outputs.last_hidden_state is not None
+            and outputs.audio_outputs is not None
             and self.config.diffusion_loss_weight > 0.0
         ):
             if noise_scheduler is None:
