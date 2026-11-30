@@ -597,16 +597,19 @@ def get_best_experts_implementation(
     tracing = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
     if weight.device.type != "cuda" or training or tracing:
         return "grouped_mm"
+
     compiling = is_torchdynamo_compiling()
+    # A CUDA graph only captures eager code
+    capturing = not compiling and torch.cuda.is_current_stream_capturing()
     return _best_experts_implementation(
-        weight.device,
-        weight.dtype,
-        tuple(weight.shape),
-        tuple(experts.down_proj.shape),
-        hidden_states.shape[0],
-        top_k_index.shape[-1],
-        compiling,
-        not compiling and torch.cuda.is_current_stream_capturing(),
+        device=weight.device,
+        dtype=weight.dtype,
+        up_shape=tuple(weight.shape),
+        down_shape=tuple(experts.down_proj.shape),
+        num_tokens=hidden_states.shape[0],
+        top_k=top_k_index.shape[-1],
+        compiling=compiling,
+        capturing=capturing,
     )
 
 
@@ -623,9 +626,8 @@ def _best_experts_implementation(
 ) -> Literal["batched_mm", "grouped_mm"]:
     # Without a native kernel (anything but Hopper and Blackwell datacenter GPUs in bf16), torch's grouped matmul syncs
     # with the host, which a CUDA graph can't capture. FP8 experts run a Triton kernel instead, which doesn't sync.
-    grouped_mm_syncs = dtype.itemsize > 1 and not (
-        torch.cuda.get_device_capability(device)[0] in (9, 10) and dtype == torch.bfloat16
-    )
+    native_grouped_mm = torch.cuda.get_device_capability(device)[0] in (9, 10) and dtype == torch.bfloat16
+    grouped_mm_syncs = dtype.itemsize > 1 and not native_grouped_mm
     if grouped_mm_syncs and capturing:
         return "batched_mm"
 
@@ -638,23 +640,31 @@ def _best_experts_implementation(
     # Experts hit by tokens routed uniformly
     experts_hit = num_experts * (1 - (1 - top_k / num_experts) ** num_tokens)
     # `batched_mm` copies one expert per token and top-k slot and reads the copies back
-    batched_gpu = 3 * num_tokens * top_k * expert_bytes / bandwidth
-    grouped_gpu = experts_hit * expert_bytes / bandwidth
+    batched_gpu_seconds = 3 * num_tokens * top_k * expert_bytes / bandwidth
+    grouped_gpu_seconds = experts_hit * expert_bytes / bandwidth
 
-    # Compiled, the graph may be replayed in a CUDA graph (`generate`'s compiled decoding), where kernels cost ~5 us
-    # each on the GPU and nothing on the host: `batched_mm` launches 9, `grouped_mm` 7
     if compiling and not grouped_mm_syncs:
-        return "batched_mm" if batched_gpu + 9 * 5e-6 < grouped_gpu + 7 * 5e-6 else "grouped_mm"
-
-    # In eager, a decoder layer launches ~64 kernels outside its experts, ~12 us each from Python (measured: 63-66, and
-    # 9-16 us on six host CPUs). `batched_mm` adds 9 and never syncs, so its layer costs max(host, GPU) time.
-    # `grouped_mm` adds 18 and its matmuls: 2 with a native kernel, else ~2.5 per expert hit from torch's C++ loop
-    # (~7 us each) and a sync, which leaves the GPU idle while the host launches: host and GPU times add up.
-    batched_seconds = max((64 + 9) * 12e-6, batched_gpu)
-    if grouped_mm_syncs:
-        grouped_seconds = (64 + 18) * 12e-6 + 2.5 * experts_hit * 7e-6 + grouped_gpu
+        # The graph may be replayed in a CUDA graph (`generate`'s compiled decoding): no host work left, and ~5 us per
+        # kernel on the GPU, of which `batched_mm` launches 9 and `grouped_mm` 7
+        graph_kernel_seconds = 5e-6
+        batched_seconds = batched_gpu_seconds + 9 * graph_kernel_seconds
+        grouped_seconds = grouped_gpu_seconds + 7 * graph_kernel_seconds
     else:
-        grouped_seconds = max((64 + 18 + 2) * 12e-6, grouped_gpu)
+        # In eager, a decoder layer launches ~64 kernels outside its experts, ~12 us each from Python (measured: 63-66,
+        # and 9-16 us on six host CPUs). `batched_mm` adds 9 and never syncs, so its layer costs max(host, GPU) time.
+        # `grouped_mm` adds 18 and its matmuls: 2 with a native kernel, else ~2.5 per expert hit from torch's C++ loop
+        # (~7 us each) and a sync, which leaves the GPU idle while the host launches: host and GPU times add up.
+        kernels_outside_experts, kernel_seconds, cpp_kernel_seconds = 64, 12e-6, 7e-6
+        batched_host_seconds = (kernels_outside_experts + 9) * kernel_seconds
+        grouped_host_seconds = (kernels_outside_experts + 18) * kernel_seconds
+        batched_seconds = max(batched_host_seconds, batched_gpu_seconds)
+        if grouped_mm_syncs:
+            grouped_matmul_seconds = 2.5 * experts_hit * cpp_kernel_seconds
+            grouped_seconds = grouped_host_seconds + grouped_matmul_seconds + grouped_gpu_seconds
+        else:
+            grouped_matmul_seconds = 2 * kernel_seconds
+            grouped_seconds = max(grouped_host_seconds + grouped_matmul_seconds, grouped_gpu_seconds)
+
     return "batched_mm" if batched_seconds < grouped_seconds else "grouped_mm"
 
 
