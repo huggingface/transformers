@@ -102,7 +102,7 @@ Shared pool (first two chunks reserved for padding / never allocated)
   chunk = pool unit sized so full and sliding blocks tile the same bytes
 ```
 
-Continuous batching supports two attention types only: `full_attention` (`FullAttentionCacheAllocator`) and `sliding_attention` (`SlidingAttentionCacheAllocator`). Hybrid models get one allocator of each kind. Attention type comes from the model (`layer_types` / `sliding_window`), not from [`ContinuousBatchingConfig`].
+Continuous batching supports two attention types: `full_attention` (`FullAttentionCacheAllocator`) and `sliding_attention` (`SlidingAttentionCacheAllocator`). Hybrid models get one allocator of each kind. Attention type comes from the model (`layer_types` / `sliding_window`), not from [`ContinuousBatchingConfig`].
 
 Sliding layers keep only a fixed window of recent tokens by recycling a small set of pages. They do not support kernel block tables or block sharing.
 

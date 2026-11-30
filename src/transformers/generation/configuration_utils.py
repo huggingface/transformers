@@ -1711,7 +1711,7 @@ class ContinuousBatchingConfig:
         max_memory_percent (`float`, *optional*):
             Maximum percentage of free GPU memory (after the model is loaded) to use for continuous batching: the KV
             cache, the input / output buffers and the activations. When `None`, resolved at runtime to 0.9, or 0.6 on
-            MPS and CPU where memory is shared with the host. The rest of the free memory is a margin, which is usefull
+            MPS and CPU where memory is shared with the host. The rest of the free memory is a margin, which is useful
             because some costs like the memory of CUDA graphs outside of torch are hard to measure.
         max_requests_per_batch (`int`, *optional*):
             Maximum number of requests per batch. Auto-inferred from workload hints when `None`, with fallback of 1024.
@@ -1791,11 +1791,11 @@ class ContinuousBatchingConfig:
     # Exact number of sectors in the cache. Filled in when the cache is created, which memoizes its size.
     num_sectors: int | None = None
 
-    # The maximum number of tokens in a batch. Once the page size is set, this can be auto inferred using GPU size.
+    # The maximum number of tokens in a batch. If None, defaults to 8192.
     max_batch_tokens: int | None = None
 
-    # The max percentage of free GPU memory (after the model is loaded) to use for the KV cache. If None, auto resolved
-    # to 0.9 (no logit processing) or 0.8 (logit processing) to leave headroom for temporary tensors.
+    # The max percentage of free GPU memory (after the model is loaded) to use for continuous batching. If None, auto
+    # resolved to 0.9, or 0.6 on MPS and CPU where memory is shared with the host.
     max_memory_percent: float | None = None
 
     # The maximum number of requests in a batch. Helps limiting the memory footprint of the logits, which scale with the

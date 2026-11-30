@@ -585,7 +585,6 @@ class PagedAttentionCache:
         return self._block_table_key
 
 
-# TODO: can we get rid of this class?
 class HookedDummyCache:
     def __init__(self) -> None:
         self.hooked = {}
