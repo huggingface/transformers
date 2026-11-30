@@ -5236,7 +5236,7 @@ class ModelTesterMixin(ExportTesterMixin):
 
                     # Skip if the conversion is scoped to a sub-model, as the conversion is already tested on the sub-model.
                     # Also, it might be the case that the original/weights model did not include the sub-model (e.g. LlavaForConditionalGeneration)
-                    if conversion.scopes is not None:
+                    if conversion.scope is not None:
                         continue
 
                     # Single pass over serialized_keys: the compiled regex already tests all

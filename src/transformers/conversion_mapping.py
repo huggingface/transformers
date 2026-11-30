@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -2816,7 +2815,7 @@ def extract_weight_conversions_for_model(
 
     Looks up by class name first (enables task-head-specific overrides), then
     falls back to `model.config.model_type`.  Transforms are returned
-    unmodified; the caller sets `scopes` on each transform for sub-module isolation.
+    unmodified; the caller sets `scope` on each transform for sub-module isolation.
     """
     class_name = type(model).__name__
     model_type = model.config.model_type
@@ -2839,11 +2838,9 @@ def get_model_conversion_mapping(
     loading and, when reversed, during saving).
 
     Each `PreTrainedModel` sub-module is looked up by class name then
-    `model_type`.  Root transforms are applied globally; sub-module transforms
-    have their `scopes` set so they only match keys under that prefix.  After any
-    sub-module is processed, both its class name and `model_type` are marked
-    seen to prevent `XForY` / `XModel` pairs from applying the same mapping
-    twice via different lookup paths.
+    `model_type`.  Root transforms are applied globally; a sub-module's transforms
+    get their `scope` set to that sub-module's path, as its mapping is written
+    relative to itself.
     """
     from .modeling_utils import PreTrainedModel
 
@@ -2853,14 +2850,6 @@ def get_model_conversion_mapping(
     # Load models with explicit, user-provided key mapping
     if key_mapping is not None:
         weight_conversions = [WeightRenaming(source_patterns=k, target_patterns=v) for k, v in key_mapping.items()]
-
-    # Maps each identifier (class name or model_type) to the module paths that have
-    # already claimed it.  A later module is skipped only when one of those paths is
-    # an ancestor of the current module path — siblings are never ancestors of each
-    # other, so two sibling sub-models with the same model_type both get their own
-    # scoped transforms.  A child is an ancestor of everything nested under it, which
-    # prevents a parent's transforms from being duplicated with a scoped copy for the child.
-    seen_identifiers: defaultdict[str, list[str]] = defaultdict(list)
 
     for module_name, submodule in model.named_modules():
         # Skip if it's not a submodel
@@ -2879,46 +2868,22 @@ def get_model_conversion_mapping(
         ):
             continue
 
-        # Skip if an ancestor already claimed this class (its unscoped transforms already cover this subtree).
-        if any(seen == "" or module_name.startswith(seen + ".") for seen in seen_identifiers[class_name]):
-            continue
-
-        # Class name takes priority — a class-specific mapping bypasses the model_type
-        # deduplication check (e.g. LlavaModel nested inside LlavaForConditionalGeneration
-        # must still get its own scoped mapping even after "llava" is marked seen).
+        # Class name takes priority — a class-specific mapping replaces the model_type one, e.g. `LlavaModel`
+        # nested under `LlavaForConditionalGeneration` gets only its own, not "llava"'s as well.
         conversions = get_checkpoint_conversion_mapping(class_name)
-        found_via_class = conversions is not None
-
-        if not found_via_class:
-            # Same ancestor check as above, but via model_type for modules without a class-specific mapping.
-            if model_type and any(
-                seen == "" or module_name.startswith(seen + ".") for seen in seen_identifiers[model_type]
-            ):
-                continue
-            if model_type is not None:
-                conversions = get_checkpoint_conversion_mapping(model_type)
+        if conversions is None and model_type is not None:
+            conversions = get_checkpoint_conversion_mapping(model_type)
 
         if conversions is None:
             continue
 
-        is_root_model = module_name == ""
-        if not is_root_model:
-            # Scope each transform to this sub-module, under both prefixes a checkpoint may use for it
-            scope = f"{module_name.removeprefix(model.base_model_prefix).removeprefix('.')}."
-            if scope == ".":
-                continue
-            scopes = (f"{model.base_model_prefix}.{scope}", scope) if model.base_model_prefix else (scope,)
+        # A sub-model's mapping is written relative to itself: scope it to its module path so it only ever sees
+        # the keys under that path. The root's mapping is already written in absolute keys, so it stays unscoped.
+        if module_name != "":
             for transform in conversions:
-                transform.scopes = scopes
-        weight_conversions.extend(conversions)
+                transform.scope = f"{module_name}."
 
-        seen_identifiers[class_name].append(module_name)
-        # Only record model_type when the hit was via model_type. When the hit was via
-        # class name, other sub-modules sharing the same model_type but without a
-        # class-specific mapping (e.g. DetrModel under DetrForSegmentation) must still
-        # be reachable so their base transforms are picked up and scoped.
-        if not found_via_class and model_type:
-            seen_identifiers[model_type].append(module_name)
+        weight_conversions.extend(conversions)
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))

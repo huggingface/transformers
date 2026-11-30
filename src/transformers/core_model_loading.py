@@ -941,7 +941,7 @@ class WeightTransform:
         "_original_source_patterns",
         "_original_target_patterns",
         "_was_used",
-        "scopes",
+        "scope",
     )
 
     def __init__(self, source_patterns: str | list[str], target_patterns: str | list[str]):
@@ -960,9 +960,9 @@ class WeightTransform:
         # Flag to notice if the Transform was used
         self._was_used = False
 
-        # Optional scope bound at lookup time: the prefixes this transform may match, e.g.
-        # `("model.vision_tower.", "vision_tower.")`. `None` means it applies to the whole model.
-        self.scopes: tuple[str, ...] | None = None
+        # Optional key prefix this transform is restricted to, e.g. `"model.vision_tower."`. `None` means the
+        # whole model. Set by `get_model_conversion_mapping` for a sub-model, whose mapping is written relative to it.
+        self.scope: str | None = None
 
         # We need to process a few exceptions here when instantiating the reverse mapping (i.e. the targets become
         # sources, and sources become targets). The issues lie in the sources usually, so here we need to check the
@@ -1034,15 +1034,13 @@ class WeightTransform:
         self.layer_targets[target_key].add(source_key)
 
     def _scoped_match(self, source_key: str) -> tuple[str | None, str, re.Match[str]] | None:
-        """Strip this transform's scope from `source_key`, then match `compiled_sources` against the rest."""
-        prefix = None
-        if self.scopes is not None:
-            prefix = next((bound for bound in self.scopes if source_key.startswith(bound)), None)
-            if prefix is None:
+        """Strip this transform's `scope` from `source_key`, then match `compiled_sources` against the rest."""
+        if self.scope is not None:
+            if not source_key.startswith(self.scope):
                 return None
-        key_to_match = source_key.removeprefix(prefix) if prefix else source_key
-        match_object = self.compiled_sources.search(key_to_match)
-        return None if match_object is None else (prefix, key_to_match, match_object)
+            source_key = source_key[len(self.scope) :]
+        match_object = self.compiled_sources.search(source_key)
+        return None if match_object is None else (self.scope, source_key, match_object)
 
     def rename_source_key(self, source_key: str) -> tuple[str, str | None]:
         """Return `(renamed_key, source_pattern_that_matched)`, or `(source_key, None)` if it does not match.
@@ -1088,7 +1086,7 @@ class WeightTransform:
     def copy(self, source_patterns, target_patterns, **kwargs) -> WeightTransform:
         """A transform of the same type and scope, with new patterns and e.g. new `operations`."""
         copy = self.__class__(source_patterns=source_patterns, target_patterns=target_patterns, **kwargs)
-        copy.scopes = self.scopes
+        copy.scope = self.scope
         return copy
 
     def materialize_tensors(self) -> dict[str, list[torch.Tensor]]:
@@ -1288,7 +1286,7 @@ class PrefixChange(WeightRenaming):
         result = PrefixChange(
             prefix_to_add=self.prefix_to_remove, prefix_to_remove=self.prefix_to_add, model_prefix=self.model_prefix
         )
-        result.scopes = self.scopes
+        result.scope = self.scope
         return result
 
 
@@ -1623,7 +1621,7 @@ def rename_source_key(
     Rename a checkpoint key by first applying all `WeightRenaming`s, then at most one `WeightConverter`.
     This means that the `WeightConverter` must specify the final name for the key, but some `WeightRenaming`s can act on other
     parts of that key beforehand. If `reverse` is True, i.e. when reverting all the `WeightTransform`s, the opposite is performed
-    to be coherent and correctly respect the `scopes` of all `WeightTransform`s: first try to match 1 `WeightConverter`, and only
+    to be coherent and correctly respect the `scope` of all `WeightTransform`s: first try to match 1 `WeightConverter`, and only
     then try to apply all `WeightRenaming`s. Indeed, in reverse mode, all reverse transforms should be applied in the opposite order to
     be consistent.
     Note that we proceed in this way because there is no need for a Converter-then-Rename order because Converters act only on specific

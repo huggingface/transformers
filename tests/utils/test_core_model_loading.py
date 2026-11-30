@@ -762,7 +762,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         }
 
         scoped_rename = WeightRenaming("^old_q", "q")
-        scoped_rename.scopes = ("vision_model.",)
+        scoped_rename.scope = "vision_model."
 
         loading_info, _ = convert_and_load_state_dict_in_model(
             model,
@@ -780,91 +780,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         torch.testing.assert_close(model.language_model.q.weight, torch.zeros(1, 2))
         torch.testing.assert_close(model.q.weight, torch.zeros(1, 2))
 
-    def test_scoped_match_falls_back_when_checkpoint_omits_base_prefix(self):
-        """``scopes`` with and without ``base_model_prefix``, and the checkpoint key omits the prefix
-        (raw submodule checkpoint, ``old_q.weight``): the rename must still land at
-        ``model.q.weight`` via ``base_model_prefix``-adjusted matching.
-        """
-
-        class _Sub(PreTrainedModel):
-            def __init__(self, config):
-                super().__init__(config)
-                self.q = DummyParamModule((1, 2))
-                self.post_init()
-
-        class _Root(PreTrainedModel):
-            base_model_prefix = "model"
-
-            def __init__(self, config):
-                super().__init__(config)
-                self.model = _Sub(config)
-                self.post_init()
-
-        model = _Root(PreTrainedConfig())
-        val = torch.tensor([[1.0, 2.0]])
-        checkpoint = {"old_q.weight": val.clone()}
-
-        scoped_rename = WeightRenaming("^old_q", "q")
-        scoped_rename.scopes = ("model.", "")
-
-        loading_info, _ = convert_and_load_state_dict_in_model(
-            model,
-            checkpoint,
-            LoadStateDictConfig(weight_mapping=[scoped_rename]),
-        )
-
-        self.assertEqual(loading_info.missing_keys, set())
-        self.assertEqual(loading_info.unexpected_keys, set())
-        self.assertEqual(loading_info.mismatched_keys, set())
-        self.assertEqual(loading_info.conversion_errors, {})
-        torch.testing.assert_close(model.model.q.weight, val)
-
-    def test_scoped_match_strips_one_base_prefix_level_for_nested_scope(self):
-        """``scopes`` is nested under ``base_model_prefix`` (``'model.sub'`` with
-        ``base_model_prefix='model'``) and the checkpoint omits the outer ``'model.'``
-        (``sub.old_q.weight``): the rename must still land at ``model.sub.q.weight``.
-        """
-
-        class _Inner(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.q = DummyParamModule((1, 2))
-
-        class _Middle(PreTrainedModel):
-            def __init__(self, config):
-                super().__init__(config)
-                self.sub = _Inner()
-                self.post_init()
-
-        class _Root(PreTrainedModel):
-            base_model_prefix = "model"
-
-            def __init__(self, config):
-                super().__init__(config)
-                self.model = _Middle(config)
-                self.post_init()
-
-        model = _Root(PreTrainedConfig())
-        val = torch.tensor([[1.0, 2.0]])
-        checkpoint = {"sub.old_q.weight": val.clone()}
-
-        scoped_rename = WeightRenaming("^old_q", "q")
-        scoped_rename.scopes = ("model.sub.", "sub.")
-
-        loading_info, _ = convert_and_load_state_dict_in_model(
-            model,
-            checkpoint,
-            LoadStateDictConfig(weight_mapping=[scoped_rename]),
-        )
-
-        self.assertEqual(loading_info.missing_keys, set())
-        self.assertEqual(loading_info.unexpected_keys, set())
-        self.assertEqual(loading_info.mismatched_keys, set())
-        self.assertEqual(loading_info.conversion_errors, {})
-        torch.testing.assert_close(model.model.sub.q.weight, val)
-
-    def test_scoped_match_round_trips_when_scope_equals_base_model_prefix(self):
-        """``scopes`` with and without ``base_model_prefix``: loading a checkpoint and then saving via
+    def test_scoped_match_round_trips_when_scope_is_the_base_model_path(self):
+        """A sub-model sitting at ``model`` is scoped to ``model.``: loading a checkpoint and then saving via
         ``revert_weight_conversion`` must reconstruct the same checkpoint keys (forward and
         reverse renames are symmetric).
         """
@@ -888,7 +805,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         checkpoint = {"model.old_q.weight": val.clone()}
 
         scoped_rename = WeightRenaming("^old_q", "q")
-        scoped_rename.scopes = ("model.", "")
+        scoped_rename.scope = "model."
 
         loading_info, _ = convert_and_load_state_dict_in_model(
             model,
@@ -954,7 +871,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             operations=[Chunk(dim=0)],
         )
         # scopes mirrors what get_model_conversion_mapping sets for a submodel
-        qkv_converter.scopes = ("encoder.",)
+        qkv_converter.scope = "encoder."
 
         weight_mapping = [
             WeightRenaming("^decoder", "encoder"),  # step 1: fix prefix
@@ -1813,7 +1730,7 @@ class TestConversionMapping(unittest.TestCase):
         root.decoder = child_b
 
         transforms = get_model_conversion_mapping(root, add_legacy=False)
-        scope_prefixes = [t.scopes[0] for t in transforms]
+        scope_prefixes = [t.scope for t in transforms]
 
         # Both siblings must be represented with their own scoped transforms.
         self.assertIn("encoder.", scope_prefixes)
@@ -1834,15 +1751,14 @@ class TestConversionMapping(unittest.TestCase):
         root.decoder = child_b
 
         transforms = get_model_conversion_mapping(root, add_legacy=False)
-        scope_prefixes = [t.scopes[0] for t in transforms]
+        scope_prefixes = [t.scope for t in transforms]
 
         self.assertIn("encoder.", scope_prefixes)
         self.assertIn("decoder.", scope_prefixes)
 
-    def test_child_with_same_model_type_as_root_is_skipped(self):
-        """When the root model claims a model_type unscoped, a nested child with the
-        same model_type must NOT produce a second (incorrectly scoped) copy of those
-        transforms — the root's unscoped transforms already cover all keys."""
+    def test_child_with_same_model_type_as_root_is_scoped(self):
+        """A nested child with the same model_type as the root gets its own copy scoped to
+        its path: the root's transforms match absolute keys, the child's match relative ones."""
 
         class _TstChildSame(PreTrainedModel): ...
 
@@ -1857,9 +1773,7 @@ class TestConversionMapping(unittest.TestCase):
         root.submodel = child
 
         transforms = get_model_conversion_mapping(root, add_legacy=False)
-        # Only one unscoped transform (from the root); child must be suppressed.
-        self.assertEqual(len(transforms), 1)
-        self.assertIsNone(transforms[0].scopes)
+        self.assertEqual([transform.scope for transform in transforms], [None, "submodel."])
 
 
 if __name__ == "__main__":
