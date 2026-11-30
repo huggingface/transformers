@@ -4441,7 +4441,6 @@ class PreTrainedModel(
                     dtype=dtype,
                     device_map=device_map,
                     checkpoint_files=checkpoint_files,
-                    use_kernels=use_kernels,
                 )
 
         if gguf_file:
