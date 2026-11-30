@@ -36,12 +36,7 @@ from .expert_parallel import apply_expert_parallelism
 from .fsdp import ALL_FSDP_STYLES, _resolve_tied_embed_lm_head_plan, apply_fully_sharded_data_parallelism
 from .parallel_utils import ALL_PARALLEL_STYLES, _get_parameter_plan, replace_layer_number_by_wildcard
 from .pipeline_parallel import apply_pipeline_parallelism
-from .sequence_parallel import (
-    ALL_SP_STYLES,
-    SequenceParallelAttention,
-    SplitSequenceParallel,
-    apply_sequence_parallelism,
-)
+from .sequence_parallel import ALL_SP_STYLES, apply_sequence_parallelism
 from .tensor_parallel import apply_tensor_parallelism, gather_state_dict_for_save
 from .utils import (
     TransformersDeviceMesh,
@@ -114,7 +109,8 @@ class DistributedMixin:
             if plan := getattr(module, "_sp_plan", None):
                 self._sp_plan.update({f"{name}.{k}": v for k, v in plan.items() if k})
         # the model itself, `""` always gets "sp_model" (refuses a cache, padding, label split, loss reduction)
-        self._sp_plan = {"": "sp_model", **self._sp_plan}
+        if self._sp_plan:
+            self._sp_plan = {"": "sp_model", **self._sp_plan}
 
     @property
     def tp_plan(self) -> dict[str, str]:
@@ -282,11 +278,11 @@ class DistributedMixin:
         ep_plan = dict(self.ep_plan) if distributed_config.ep_size > 1 else {}
         # HSDP shards each replica with the FSDP plan.
         fsdp_plan = dict(self.fsdp_plan) if distributed_config.dp_size > 1 else {}
-        sp_plan = dict(self.sp_plan) if distributed_config.sp_size > 1 else {}
+        sp_plan = {"": "sp_model", **self.sp_plan} if distributed_config.sp_size > 1 and self.sp_plan else {}
 
         # `tp_plan={}` is an explicit request for no TP rules (e.g. the EP plan alone across the TP ranks).
         tp_disabled = distributed_config.tp_plan == {}
-        for kind, plan in (("tp", tp_plan), ("ep", ep_plan), ("fsdp", fsdp_plan)):
+        for kind, plan in (("tp", tp_plan), ("ep", ep_plan), ("fsdp", fsdp_plan), ("sp", sp_plan)):
             size = distributed_config.dp_size if kind == "fsdp" else getattr(distributed_config, f"{kind}_size")
             if size > 1 and not plan and not (kind == "tp" and tp_disabled):
                 raise ValueError(
@@ -329,22 +325,6 @@ class DistributedMixin:
         sp_plan = self._expand_parallel_plan(sp_plan)
         # FSDP2 needs a submodule sharded before the module containing it, e.g. `mlp.gate` before its layer.
         fsdp_plan = dict(sorted(fsdp_plan.items(), key=lambda item: item[0].count("."), reverse=True))
-
-        if distributed_config.sp_size > 1:
-            styles = [ALL_SP_STYLES[style] for style in sp_plan.values()]
-            # a split style on the decoder layers, and an attention style (Ulysses, or another registered one)
-            for name, kind in (
-                ("sp_split_sequence", SplitSequenceParallel),
-                ("sp_ulysses", SequenceParallelAttention),
-            ):
-                if not any(isinstance(style, kind) for style in styles):
-                    raise ValueError(
-                        f"`sp_plan` has no `{name}` rule matching a module of {type(self).__name__}. Context "
-                        "parallelism needs `sp_split_sequence` on the decoder layers, to keep this rank's slice of the "
-                        "sequence, and an attention style such as `sp_ulysses` on their attention modules, to give "
-                        "attention the whole sequence. Add them to `base_model_sp_plan` of the model's config, pass "
-                        "`sp_plan`, or set `sp_size=1`."
-                    )
 
         return tp_plan, ep_plan, fsdp_plan, sp_plan
 

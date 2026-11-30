@@ -30,7 +30,12 @@ from transformers import (
     MistralConfig,
 )
 from transformers.distributed import DistributedConfig
-from transformers.distributed.sequence_parallel import ALL_SP_STYLES, SplitSequenceParallel, UlyssesAttention
+from transformers.distributed.sequence_parallel import (
+    ALL_SP_STYLES,
+    SplitSequenceParallel,
+    UlyssesAttention,
+    apply_sequence_parallelism,
+)
 from transformers.distributed.utils import gather_full_state_dict
 from transformers.masking_utils import create_sliding_window_causal_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -430,7 +435,7 @@ class TestSequenceParallelConfig(unittest.TestCase):
         config = _config()
         config.base_model_sp_plan = None
         model = LlamaForCausalLM(config)
-        with self.assertRaisesRegex(ValueError, r"`sp_plan` has no `sp_split_sequence` rule matching a module"):
+        with self.assertRaisesRegex(ValueError, r"has no `sp_plan`"):
             model._resolve_parallel_plans(DistributedConfig(sp_size=2))
 
 
@@ -459,15 +464,16 @@ class TestSequenceParallelPlan(unittest.TestCase):
         self.assertNotIn("base_model_sp_plan", config.to_dict())
 
     def test_refuses_a_plan_missing_a_style(self):
-        for base_model_sp_plan, missing in (
-            ({"layers.*": "sp_split_sequence"}, ["sp_ulysses"]),
-            ({"layers.*.self_attn": "sp_ulysses"}, ["sp_split_sequence"]),
+        for base_model_sp_plan in (
+            {"layers.*": "sp_split_sequence"},
+            {"layers.*.self_attn": "sp_ulysses"},
         ):
             config = _config()
             config.base_model_sp_plan = base_model_sp_plan
             model = LlamaForCausalLM(config)
-            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, rf"has no `{missing[0]}` rule"):
-                model._resolve_parallel_plans(DistributedConfig(sp_size=2))
+            _, _, _, sp_plan = model._resolve_parallel_plans(DistributedConfig(sp_size=2))
+            with self.subTest(plan=base_model_sp_plan), self.assertRaisesRegex(ValueError, "must match at least one"):
+                apply_sequence_parallelism(model, _mesh(), sp_plan)
 
 
 @is_fsdp_test
