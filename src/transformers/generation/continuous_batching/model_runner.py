@@ -447,7 +447,7 @@ class ModelRunner:
                 if max_positions is not None:
                     batch_data["position_ids"].remainder_(max_positions)
                 if self.supports_logits_to_keep(model):
-                    batch_data["logits_to_keep"] = batch_data["logits_indices"]
+                    batch_data["logits_to_keep"] = batch_data["logits_indices"]  # ty:ignore[invalid-key]
 
                 # The inputs are written on the default stream, so the forward on the compute stream must wait for them
                 synchronize_device(device)
