@@ -1236,6 +1236,72 @@ class Rwkv7sAutoDecoTest(unittest.TestCase):
         self.assertEqual(penalized.shape, (3, 11))
         self.assertNotIsInstance(next(reversed(model._rwkv7s_generation_graphs.values())), _Rwkv7sMtpGenerationRunner)
 
+    @torch.no_grad()
+    def test_fp8_tmix_inference_and_cuda_graph_generation(self):
+        from transformers.integrations.compressed_tensors import CompressedTensorsFP8Linear, quantize_fp8_per_row
+
+        torch.manual_seed(143)
+        cfg = tiny_config(num_hidden_layers=3, mtp_depth=2, mtp_intermediate_size=128)
+        model = Rwkv7sForCausalLM._from_config(cfg, dtype=torch.bfloat16).cuda().eval()
+        for parameter in model.parameters():
+            if parameter.ndim >= 2:
+                parameter.normal_(std=0.05)
+        model.model.layers[0].mlp.s2.normal_(std=0.05)
+        model.model.layers[0].mlp.rosa_proj.weight.normal_(std=0.05)
+
+        for layer in model.model.layers:
+            for proj_name in ("r_proj", "k_proj", "v_proj", "o_proj"):
+                linear = getattr(layer.linear_attn, proj_name)
+                fp8_linear = CompressedTensorsFP8Linear(linear.in_features, linear.out_features, has_bias=False).cuda()
+                qweight, scale = quantize_fp8_per_row(linear.weight.data)
+                fp8_linear.weight.data.copy_(qweight)
+                fp8_linear.weight_scale.data.copy_(scale.unsqueeze(0))
+                setattr(layer.linear_attn, proj_name, fp8_linear)
+
+        self.assertTrue(model.model._supports_fused_projections(training=False))
+        self.assertFalse(model.model._supports_fused_projections(training=True))
+
+        # Large packed batch (> 32 tokens) uses W8A8 and matches unfused CompressedTensorsFP8Linear.
+        small_ids = torch.randint(1, cfg.vocab_size, (2, 7), device="cuda")
+        large_ids = torch.randint(1, cfg.vocab_size, (2, 20), device="cuda")
+        large_out = model(large_ids, use_cache=False).logits
+        with mock.patch.object(model.model, "_supports_fused_projections", return_value=False):
+            unfused_large = model(large_ids, use_cache=False).logits
+        torch.testing.assert_close(large_out.float(), unfused_large.float(), atol=5e-2, rtol=5e-2)
+
+        # Small packed batch (<= 32 tokens) uses W8A16; regular and MTP CUDA Graph generation match eager bit-for-bit.
+        cache = Rwkv7sCache(cfg)
+        token = model(small_ids, cache=cache, logits_to_keep=1).logits[:, -1].argmax(-1)
+        expected_tokens = [token]
+        for _ in range(3):
+            token = model(token[:, None], cache=cache).logits[:, -1].argmax(-1)
+            expected_tokens.append(token)
+        expected = torch.cat((small_ids, torch.stack(expected_tokens, dim=1)), dim=1)
+        for use_mtp in (False, True):
+            with self.subTest(use_mtp=use_mtp):
+                actual = model.generate(
+                    small_ids,
+                    max_new_tokens=4,
+                    prefill_chunk_size=3,
+                    do_sample=False,
+                    use_mtp=use_mtp,
+                    eos_token_id=None,
+                )
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+        # inputs_embeds without DeepEmbed/ROSA and per-tensor FP8 weight_scale run cleanly.
+        embeds = model.model.embed_tokens(small_ids)
+        with mock.patch.object(model.model, "_supports_fused_projections", return_value=False):
+            unfused_embeds = model(inputs_embeds=embeds, use_cache=False).logits
+        torch.testing.assert_close(
+            model(inputs_embeds=embeds, use_cache=False).logits.float(), unfused_embeds.float(), atol=5e-2, rtol=5e-2
+        )
+        for proj_name in ("r_proj", "k_proj", "v_proj", "o_proj"):
+            proj = getattr(model.model.layers[2].linear_attn, proj_name)
+            proj.weight_scale = torch.nn.Parameter(proj.weight_scale.mean().view(1))
+        self.assertTrue(torch.isfinite(model(small_ids, use_cache=False).logits).all())
+        self.assertTrue(torch.isfinite(model(large_ids, use_cache=False).logits).all())
+
 
 if __name__ == "__main__":
     unittest.main()

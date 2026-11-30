@@ -125,8 +125,11 @@ model = get_peft_model(
 | QLoRA with bitsandbytes | Unfused | Use a BF16 model with compatible or merged adapters |
 
 The output head is also a valid target. If any projection needs its own module forward, the entire forward uses the
-unfused projection path. FlashRWKV2 still runs TimeMix token shift, WKV recurrence, and readout. NoRA requires the
-Joluck/NoRA PEFT fork and `use_nora=True`.
+unfused projection path. FlashRWKV2 still runs TimeMix token shift, WKV control preparation, WKV recurrence, readout,
+ChannelMix token shift, and the DeepEmbed/ROSA epilogue. NoRA requires the Joluck/NoRA PEFT fork and `use_nora=True`.
+During eval-mode inference and CUDA Graph generation, FP8 E4M3 TimeMix projections (`r_proj`, `k_proj`, `v_proj`, and
+`o_proj` with per-channel or per-tensor FP32 `weight_scale`) automatically dispatch to FlashRWKV2's fused W8A16
+(`<= 32` tokens) and W8A8 (`> 32` tokens) kernels.
 
 ## Chat and tool generation
 

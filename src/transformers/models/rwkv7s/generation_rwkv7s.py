@@ -190,7 +190,7 @@ def _recurrent_forward(
     flash_rwkv2,
     wkv_mode: str,
     recurrent_state,
-    receptance: torch.Tensor,
+    receptance: torch.Tensor | None,
     decay_logits: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -198,7 +198,7 @@ def _recurrent_forward(
     recurrent_b: torch.Tensor,
     decay_bias: torch.Tensor,
     inference_metadata,
-) -> torch.Tensor:
+) -> torch.Tensor | None:
     cu_seqlens, state_indices, max_seqlen, ticket = inference_metadata
     return getattr(flash_rwkv2, f"infer_tmix_wkv7_recurrent_{wkv_mode}_forward_varlen")(
         receptance,
@@ -734,10 +734,7 @@ class _Rwkv7sVerifyState:
             (self.num_layers, batch_size * width, config.hidden_size), dtype=torch.bfloat16, device=device
         )
         self.saved_cmix_norm = torch.empty(
-            (self.num_layers, batch_size, width, config.hidden_size), dtype=torch.bfloat16, device=device
-        )
-        self._dummy_r = torch.zeros(
-            (batch_size * width, self.num_heads, self.head_size), dtype=torch.bfloat16, device=device
+            (self.num_layers, batch_size * width, config.hidden_size), dtype=torch.bfloat16, device=device
         )
         self._state_indices = torch.arange(batch_size, dtype=torch.int32, device=device)
         self._verify_metadata = None
@@ -793,7 +790,9 @@ class _Rwkv7sVerifyState:
         self.main_state.attention_shift.copy_(
             self.saved_tmix_norm.view(self.num_layers, batch_size, width, -1)[:, rows, last_pos]
         )
-        self.main_state.feed_forward_shift.copy_(self.saved_cmix_norm[:, rows, last_pos])
+        self.main_state.feed_forward_shift.copy_(
+            self.saved_cmix_norm.view(self.num_layers, batch_size, width, -1)[:, rows, last_pos]
+        )
 
         offsets = [0]
         gather_indices: list[int] = []
@@ -807,7 +806,7 @@ class _Rwkv7sVerifyState:
         )
         metadata = (cu_seqlens, self._state_indices, max_len, ticket)
         flat_idx = torch.tensor(gather_indices, dtype=torch.long, device=device)
-        dummy_r, all_full = self._dummy_r[:total], total == batch_size * width
+        all_full = total == batch_size * width
         for layer_idx, layer in enumerate(model.layers):
             slot = self.saved_wkv[layer_idx].view(5, batch_size * width, self.num_heads, self.head_size)
             packed = slot if all_full else slot[:, flat_idx]
@@ -815,7 +814,7 @@ class _Rwkv7sVerifyState:
                 flash_rwkv2,
                 self.wkv_mode,
                 self.main_state.recurrent_states[layer_idx],
-                dummy_r,
+                None,
                 *(packed[i].contiguous() for i in range(5)),
                 layer.linear_attn.w0,
                 metadata,
@@ -1235,7 +1234,7 @@ class Rwkv7sGenerationMixin(GenerationMixin):
         synced_gpus: bool,
         model_kwargs: dict,
     ) -> tuple[int, torch.Tensor | None, tuple[StopStringCriteria, ...], bool, bool]:
-        if flash_rwkv2_linear_spec(self.lm_head) is None or not self.model._supports_fused_projections():
+        if flash_rwkv2_linear_spec(self.lm_head) is None or not self.model._supports_fused_projections(training=False):
             raise ValueError("RWKV-7S generation requires fused projections. Merge unsupported PEFT adapters first.")
         if input_ids.device.type != "cuda" or self.lm_head.weight.device != input_ids.device:
             raise ValueError("RWKV-7S generation requires the model and a static input batch on one CUDA device.")

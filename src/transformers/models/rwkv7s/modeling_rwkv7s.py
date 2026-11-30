@@ -25,7 +25,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, LinearAttentionLayer
 from ...integrations import use_experts_implementation
-from ...integrations.flash_rwkv2 import flash_rwkv2_linear_spec, load_flash_rwkv2
+from ...integrations.flash_rwkv2 import flash_rwkv2_fp8_linear_spec, flash_rwkv2_linear_spec, load_flash_rwkv2
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
@@ -407,25 +407,34 @@ class Rwkv7sAttention(nn.Module):
         if use_unfused_projections:
             dtype = hidden_states.dtype
             projection_dtype = self.w0.dtype
-            receptance = self.r_proj(xr.to(projection_dtype)).to(dtype)
-            key = self.k_proj(xk.to(projection_dtype)).to(dtype)
-            value = self.v_proj(xv.to(projection_dtype)).to(dtype)
-            decay = ((xw @ self.w1.to(dtype)).tanh() @ self.w2.to(dtype)).float()
-            # The training recurrence applies the decay activation to biased logits.
-            decay_logits = (decay + self.w0.float()).to(dtype)
-            rate = (self.a0.float() + (xa @ self.a1.to(dtype) @ self.a2.to(dtype)).float()).sigmoid().to(dtype)
-            gate = (xg @ self.g1.to(dtype)).sigmoid() @ self.g2.to(dtype)
-            if self.layer_idx == 0:
-                v_first = value
-            else:
-                value_gate = (self.v0.float() + (xv @ self.v1.to(dtype) @ self.v2.to(dtype)).float()).sigmoid()
-                value = (value.float() + (v_first.float() - value.float()) * value_gate).to(dtype)
-            direction = F.normalize(
-                (key.float() * self.k_k.float()).unflatten(-1, (self.num_heads, self.head_size)), dim=-1
-            ).flatten(-2)
-            negative_direction = (-direction).to(dtype)
-            scaled_direction = (direction * rate.float()).to(dtype)
-            key = (key.float() * (1.0 + (rate.float() - 1.0) * self.k_a.float())).to(dtype)
+            receptance = self.r_proj(xr.to(projection_dtype)).to(dtype).contiguous()
+            key = self.k_proj(xk.to(projection_dtype)).to(dtype).contiguous()
+            value = self.v_proj(xv.to(projection_dtype)).to(dtype).contiguous()
+            decay_logits, key, value, negative_direction, scaled_direction, gate, v_first = (
+                flash_rwkv2.pretrain_tmix_wkv_prepare_from_kv_bf16(
+                    key,
+                    value,
+                    xw.contiguous(),
+                    xa.contiguous(),
+                    xg.contiguous(),
+                    self.w0.to(dtype).contiguous(),
+                    self.w1.to(dtype),
+                    self.w2.to(dtype),
+                    self.a0.to(dtype).contiguous(),
+                    self.a1.to(dtype),
+                    self.a2.to(dtype),
+                    self.g1.to(dtype),
+                    self.g2.to(dtype),
+                    self.k_k.to(dtype).contiguous(),
+                    self.k_a.to(dtype).contiguous(),
+                    x_v=xv.contiguous() if self.layer_idx != 0 else None,
+                    v_first=v_first.contiguous() if self.layer_idx != 0 else None,
+                    v0=self.v0.to(dtype).contiguous() if self.layer_idx != 0 else None,
+                    v1=self.v1.to(dtype) if self.layer_idx != 0 else None,
+                    v2=self.v2.to(dtype) if self.layer_idx != 0 else None,
+                    head_size=self.head_size,
+                )
+            )
             o_weight, o_a, o_b, o_scale, o_nora = None, None, None, 1.0, False
         else:
             r_weight, r_a, r_b, r_scale, r_nora = flash_rwkv2_linear_spec(self.r_proj)
@@ -543,49 +552,60 @@ class Rwkv7sAttention(nn.Module):
             save_normalized=None if saved_tmix is None else saved_tmix[self.layer_idx],
         )
 
-        r_weight, r_lora_a, r_lora_b, r_lora_scale, r_nora = flash_rwkv2_linear_spec(self.r_proj)
-        k_weight, k_lora_a, k_lora_b, k_lora_scale, k_nora = flash_rwkv2_linear_spec(self.k_proj)
-        v_weight, v_lora_a, v_lora_b, v_lora_scale, v_nora = flash_rwkv2_linear_spec(self.v_proj)
-        receptance, decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first = (
-            flash_rwkv2.infer_tmix_wkv_prepare_forward_varlen(
-                xr,
-                xw,
-                xk,
-                xv,
-                xa,
-                xg,
-                r_weight,
-                k_weight,
-                v_weight,
-                self.w1.t(),
-                self.a1.t(),
-                self.g1.t(),
-                self.v1.t() if self.layer_idx != 0 else None,
-                self.w2.t(),
-                self.a2.t(),
-                self.g2.t(),
-                self.v2.t() if self.layer_idx != 0 else None,
-                self.v0 if self.layer_idx != 0 else None,
-                self.k_k,
-                self.a0,
-                self.k_a,
-                v_first=v_first,
-                receptance_lora_a=r_lora_a,
-                receptance_lora_b=r_lora_b,
-                receptance_lora_scale=r_lora_scale,
-                receptance_use_nora=r_nora,
-                key_lora_a=k_lora_a,
-                key_lora_b=k_lora_b,
-                key_lora_scale=k_lora_scale,
-                key_use_nora=k_nora,
-                value_lora_a=v_lora_a,
-                value_lora_b=v_lora_b,
-                value_lora_scale=v_lora_scale,
-                value_use_nora=v_nora,
-                head_size=self.head_size,
-                batch_size=state_indices.numel(),
-                max_seqlen=max_seqlen,
+        fp8_mode = "wfp8e4m3_abf16" if xr.shape[0] <= 32 else "wfp8e4m3_afp8e4m3"
+        r_spec = flash_rwkv2_linear_spec(self.r_proj)
+        if r_spec is not None:
+            (r_w, r_a, r_b, r_s, r_n), (k_w, k_a, k_b, k_s, k_n), (v_w, v_a, v_b, v_s, v_n) = (
+                r_spec,
+                flash_rwkv2_linear_spec(self.k_proj),
+                flash_rwkv2_linear_spec(self.v_proj),
             )
+            prepare_fn, scale_kwargs = flash_rwkv2.infer_tmix_wkv_prepare_forward_varlen, {}
+        else:
+            (r_w, r_ws, r_a, r_b, r_s, r_n), (k_w, k_ws, k_a, k_b, k_s, k_n), (v_w, v_ws, v_a, v_b, v_s, v_n) = (
+                flash_rwkv2_fp8_linear_spec(proj) for proj in (self.r_proj, self.k_proj, self.v_proj)
+            )
+            prepare_fn = getattr(flash_rwkv2, f"infer_tmix_wkv_prepare_{fp8_mode}_forward_varlen")
+            scale_kwargs = {"receptance_weight_scale": r_ws, "key_weight_scale": k_ws, "value_weight_scale": v_ws}
+        receptance, decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first = prepare_fn(
+            xr,
+            xw,
+            xk,
+            xv,
+            xa,
+            xg,
+            r_w,
+            k_w,
+            v_w,
+            self.w1.t(),
+            self.a1.t(),
+            self.g1.t(),
+            self.v1.t() if self.layer_idx != 0 else None,
+            self.w2.t(),
+            self.a2.t(),
+            self.g2.t(),
+            self.v2.t() if self.layer_idx != 0 else None,
+            self.v0 if self.layer_idx != 0 else None,
+            self.k_k,
+            self.a0,
+            self.k_a,
+            **scale_kwargs,
+            v_first=v_first,
+            receptance_lora_a=r_a,
+            receptance_lora_b=r_b,
+            receptance_lora_scale=r_s,
+            receptance_use_nora=r_n,
+            key_lora_a=k_a,
+            key_lora_b=k_b,
+            key_lora_scale=k_s,
+            key_use_nora=k_n,
+            value_lora_a=v_a,
+            value_lora_b=v_b,
+            value_lora_scale=v_s,
+            value_use_nora=v_n,
+            head_size=self.head_size,
+            batch_size=state_indices.numel(),
+            max_seqlen=max_seqlen,
         )
         recurrent_output = cache.recurrent_forward(
             flash_rwkv2,
@@ -599,8 +619,15 @@ class Rwkv7sAttention(nn.Module):
             self.w0,
             inference_metadata,
         )
-        o_weight, o_lora_a, o_lora_b, o_lora_scale, o_nora = flash_rwkv2_linear_spec(self.o_proj)
-        output = flash_rwkv2.infer_tmix_readout_forward_varlen(
+        o_spec = flash_rwkv2_linear_spec(self.o_proj)
+        if o_spec is not None:
+            o_weight, o_a, o_b, o_s, o_n = o_spec
+            readout_fn, o_args = flash_rwkv2.infer_tmix_readout_forward_varlen, (o_weight,)
+        else:
+            o_weight, o_ws, o_a, o_b, o_s, o_n = flash_rwkv2_fp8_linear_spec(self.o_proj)
+            readout_fn = getattr(flash_rwkv2, f"infer_tmix_readout_{fp8_mode}_forward_varlen")
+            o_args = (o_weight, o_ws)
+        output = readout_fn(
             recurrent_output.view(-1, self.hidden_size),
             receptance,
             key,
@@ -609,11 +636,11 @@ class Rwkv7sAttention(nn.Module):
             self.g_norm.weight,
             self.g_norm.bias,
             gate,
-            o_weight,
-            output_lora_a=o_lora_a,
-            output_lora_b=o_lora_b,
-            output_lora_scale=o_lora_scale,
-            output_use_nora=o_nora,
+            *o_args,
+            output_lora_a=o_a,
+            output_lora_b=o_b,
+            output_lora_scale=o_s,
+            output_use_nora=o_n,
             head_size=self.head_size,
             batch_size=state_indices.numel(),
             max_seqlen=max_seqlen,
@@ -763,55 +790,69 @@ class Rwkv7sFeedForward(nn.Module):
         saved_cmix_norm: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
+        flash_rwkv2 = load_flash_rwkv2()
         if hidden_states.ndim == 3:
             cu_seqlens = kwargs.pop("cu_seq_lens_q", None)
-            normed = hidden_states
-            previous = (
-                F.pad(normed[:, :-1], (0, 0, 1, 0))
-                if feed_forward_shift is None
-                else torch.cat((feed_forward_shift[:, None], normed[:, :-1]), dim=1)
+            normed = hidden_states.contiguous()
+            shifted = flash_rwkv2.pretrain_cmix_tokenshift_bf16(
+                normed.squeeze(0) if cu_seqlens is not None else normed,
+                self.x_k.to(normed.dtype).contiguous(),
+                initial_shift=feed_forward_shift.contiguous() if feed_forward_shift is not None else None,
+                cu_seqlens=cu_seqlens,
+                return_final_state=feed_forward_shift is not None,
             )
-            if cu_seqlens is not None:
-                previous = previous.index_fill(1, cu_seqlens[:-1].long(), 0)
-            state_out = normed[:, -1] if feed_forward_shift is not None else None
+            mixed, state_out = shifted if feed_forward_shift is not None else (shifted, None)
+            normed_flat = normed.view(-1, normed.shape[-1])
+            flat = mixed.reshape(-1, normed.shape[-1])
+            _, topk_weights, topk_indices = self.gate(flat)
+            epilogue_fn = flash_rwkv2.pretrain_cmix_deepembed_rosa_bf16
+            epilogue_residual = None if residual is None else residual.contiguous().view(-1, normed.shape[-1])
         else:
-            _, state_indices, max_seqlen, _ = inference_metadata
-            state_out = hidden_states + residual
-            normed = (
-                load_flash_rwkv2()
-                .infer_embedding_ln0_forward_varlen(
-                    state_out.contiguous(),
-                    layer_norm.weight,
-                    layer_norm.bias,
+            cu_seqlens, state_indices, max_seqlen, ticket = inference_metadata
+            state_out, normed_flat, flat, topk_weights, topk_indices, _, _ = (
+                flash_rwkv2.infer_cmix_postnorm_tokenshift_forward_varlen(
+                    hidden_states.contiguous(),
+                    residual.contiguous(),
+                    layer_norm.weight.contiguous(),
+                    layer_norm.bias.contiguous(),
+                    self.x_k.contiguous(),
+                    self.gate.weight.contiguous(),
+                    self.gate.top_k,
+                    shift_state_pool=feed_forward_shift,
+                    cu_seqlens=cu_seqlens,
+                    state_indices=state_indices,
+                    e_score_correction_bias=self.gate.e_score_correction_bias.float().contiguous(),
+                    routed_scaling_factor=self.gate.routed_scaling_factor,
+                    norm_topk_prob=self.gate.norm_topk_prob,
+                    max_seqlen=max_seqlen,
                     eps=self.config.layer_norm_epsilon,
+                    validated_metadata=ticket,
+                    save_normalized=saved_cmix_norm,
                 )
-                .view(state_indices.numel(), max_seqlen, -1)
             )
-            if saved_cmix_norm is not None:
-                saved_cmix_norm.copy_(normed)
-            previous = (
-                feed_forward_shift[:, None, :]
-                if max_seqlen == 1
-                else torch.cat((feed_forward_shift[:, None, :], normed[:, :-1, :]), dim=1)
-            )
+            epilogue_fn = flash_rwkv2.infer_cmix_deepembed_rosa_forward_varlen
+            epilogue_residual = None
 
-        x = normed.float()
-        flat = (x + (previous.float() - x) * self.x_k.float()).to(normed.dtype).reshape(-1, normed.shape[-1])
-        if hidden_states.ndim == 2:
-            feed_forward_shift.copy_(normed[:, -1, :])
-        _, topk_weights, topk_indices = self.gate(flat)
-        output = (self.experts(flat, topk_indices, topk_weights) + self.shared_experts(flat.to(self.x_k.dtype))).to(
-            normed.dtype
-        )
+        dtype = normed_flat.dtype
+        routed_out = self.experts(flat, topk_indices, topk_weights).to(dtype).contiguous()
+        shared_out = self.shared_experts(flat.to(self.x_k.dtype)).to(dtype).contiguous()
+        epilogue_kwargs = {"residual": epilogue_residual}
         if input_ids is not None:
-            rank = self.config.deep_embed_dim
-            x_flat = normed.reshape(-1, normed.shape[-1])
-            emb = self.s_emb(input_ids.reshape(-1)).view(-1, rank, rank).to(x_flat.dtype)
-            ss = torch.bmm((x_flat @ self.s1.to(x_flat.dtype)).unsqueeze(1), emb).squeeze(1)
-            output = output * ((ss @ self.s2.to(x_flat.dtype)) + self.s0.to(x_flat.dtype))
+            epilogue_kwargs.update(
+                normed=normed_flat,
+                input_ids=input_ids.reshape(-1).contiguous(),
+                s_emb=self.s_emb.weight.to(dtype).contiguous(),
+                s1=self.s1.to(dtype).contiguous(),
+                s2=self.s2.to(dtype).contiguous(),
+                s0=self.s0.to(dtype).contiguous(),
+            )
         if rosa_tokens is not None:
-            rosa_hidden = self.rosa_emb(rosa_tokens.clamp_min(0)).to(self.x_k.dtype)
-            output = output + self.rosa_proj(rosa_hidden).to(normed.dtype) * (rosa_tokens >= 0).unsqueeze(-1)
+            epilogue_kwargs.update(
+                rosa_tokens=rosa_tokens.contiguous(),
+                rosa_emb=self.rosa_emb.weight.to(dtype).contiguous(),
+                rosa_proj=self.rosa_proj.weight.to(dtype).contiguous(),
+            )
+        output = epilogue_fn(routed_out, shared_out, **epilogue_kwargs)
         return output.view_as(hidden_states), state_out
 
 
@@ -857,7 +898,7 @@ class Rwkv7sDecoderLayer(GradientCheckpointingLayer):
                 **kwargs,
             )
             hidden_states = hidden_states + attention_output
-            feed_forward_output, next_feed_forward_shift = self.mlp(
+            hidden_states, next_feed_forward_shift = self.mlp(
                 flash_rwkv2.infer_embedding_ln0_forward_varlen(
                     hidden_states,
                     self.post_attention_layernorm.weight.to(hidden_states.dtype),
@@ -865,11 +906,11 @@ class Rwkv7sDecoderLayer(GradientCheckpointingLayer):
                     eps=self.post_attention_layernorm.eps,
                 ),
                 feed_forward_shift,
+                residual=hidden_states,
                 input_ids=input_ids,
                 rosa_tokens=rosa_tokens,
                 **kwargs,
             )
-            hidden_states = hidden_states + feed_forward_output
             return hidden_states, v_first, next_attention_shift, next_wkv_state, next_feed_forward_shift
 
         attention_output, layer_input, v_first = self.linear_attn(
@@ -1086,16 +1127,18 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
         self.gradient_checkpointing = False
         self.post_init()
 
-    def _supports_fused_projections(self) -> bool:
+    def _supports_fused_projections(self, *, training: bool = True) -> bool:
+        spec_fns = (flash_rwkv2_linear_spec,) if training else (flash_rwkv2_linear_spec, flash_rwkv2_fp8_linear_spec)
         return all(
-            flash_rwkv2_linear_spec(projection) is not None
-            for layer in self.layers
-            for projection in (
-                layer.linear_attn.r_proj,
-                layer.linear_attn.k_proj,
-                layer.linear_attn.v_proj,
-                layer.linear_attn.o_proj,
+            any(
+                all(
+                    fn(p) is not None
+                    for p in (layer.linear_attn.r_proj, layer.linear_attn.k_proj, layer.linear_attn.v_proj)
+                )
+                for fn in spec_fns
             )
+            and any(fn(layer.linear_attn.o_proj) is not None for fn in spec_fns)
+            for layer in self.layers
         )
 
     def _forward_state_only(
@@ -1211,16 +1254,16 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
         inputs = input_ids if inputs_embeds is None else inputs_embeds
         if not inputs.is_cuda or not self.norm.weight.is_cuda:
             raise RuntimeError("RWKV-7S requires CUDA inputs and model weights.")
+        training_path = self.training or torch.is_grad_enabled()
         use_unfused_projections = kwargs.pop("_use_unfused_projections", None)
         if use_unfused_projections is None:
-            use_unfused_projections = not self._supports_fused_projections()
+            use_unfused_projections = not self._supports_fused_projections(training=training_path)
         kbit_training = use_unfused_projections and getattr(self.config, "quantization_config", None) is not None
         if not kbit_training and (
             self.norm.weight.dtype != torch.bfloat16
             or (inputs_embeds is not None and inputs_embeds.dtype != torch.bfloat16)
         ):
             raise TypeError("RWKV-7S requires bfloat16 model weights and input embeddings.")
-        training_path = self.training or torch.is_grad_enabled()
         if use_cache is None:
             use_cache = cache is not None or (not training_path and self.config.use_cache)
         training_path = training_path or use_unfused_projections or cu_seq_lens_q is not None
@@ -1537,7 +1580,10 @@ class Rwkv7sForCausalLM(Rwkv7sPreTrainedModel, Rwkv7sGenerationMixin):
             raise ValueError("`train_autodeco` and `train_mtp` cannot both be True.")
 
         head_spec = flash_rwkv2_linear_spec(self.lm_head)
-        use_unfused_projections = head_spec is None or not self.model._supports_fused_projections()
+        for_training = self.training or torch.is_grad_enabled()
+        use_unfused_projections = head_spec is None or not self.model._supports_fused_projections(
+            training=for_training
+        )
         freeze_backbone = train_autodeco or train_mtp
         with torch.no_grad() if freeze_backbone else nullcontext():
             outputs: Rwkv7sModelOutputWithPast = self.model(
