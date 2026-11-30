@@ -80,6 +80,8 @@ if is_torch_available():
         ImageGPTForCausalImageModeling,
         LlamaConfig,
         LlamaForCausalLM,
+        Mamba2Config,
+        Mamba2ForCausalLM,
         MambaConfig,
         MambaForCausalLM,
         Qwen3_5ForCausalLM,
@@ -5970,7 +5972,7 @@ class GenerationIntegrationTests(unittest.TestCase):
                 f"Unexpected warning when input_ids are provided: {warn_msgs}",
             )
 
-    @parameterized.expand(["qwen3_5", "mamba"])
+    @parameterized.expand(["qwen3_5", "mamba", "mamba2"])
     def test_assisted_decoding_with_recurrent_assistant_model(self, assistant_type: str):
         """
         Test that a linear attention model with recurrent states can itself be an assistant model, i.e. it can call `generate`
@@ -5998,9 +6000,15 @@ class GenerationIntegrationTests(unittest.TestCase):
             )
             assistant_model = Qwen3_5ForCausalLM(assistant_config).to(torch_device).eval()
         # Mamba recurrent states are updated in-place for the fast path, so check that we are correctly gating and cloning them
-        else:
+        elif assistant_type == "mamba":
             assistant_config = MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2)
             assistant_model = MambaForCausalLM(assistant_config).to(torch_device).eval()
+        # Mamba2 states are also updated in-place but the function primitive is different
+        else:
+            assistant_config = Mamba2Config(
+                vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+            )
+            assistant_model = Mamba2ForCausalLM(assistant_config).to(torch_device).eval()
 
         assistant_model.generation_config.num_assistant_tokens = 5
         assistant_model.generation_config.num_assistant_tokens_schedule = "constant"
