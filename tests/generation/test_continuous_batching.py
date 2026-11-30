@@ -37,6 +37,7 @@ from transformers import (
     AutoTokenizer,
     CompileConfig,
     ContinuousBatchingConfig,
+    DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
     StaticCache,
@@ -50,6 +51,7 @@ from transformers.generation.continuous_batching.cache_allocators import (
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
+    MLACacheAllocator,
     SlidingAttentionCacheAllocator,
     StateCacheAllocator,
     StateSpec,
@@ -84,6 +86,7 @@ from transformers.testing_utils import (
     require_flash_linear_attention,
     require_torch_accelerator,
     require_torch_multi_accelerator,
+    scoped_non_kernels,
     slow,
     torch_device,
 )
@@ -97,6 +100,7 @@ from transformers.utils import (
 from transformers.utils.generic import is_flash_attention_requested
 
 from ..distributed_testing_utils import run_distributed
+from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
 
 
 # Constants for tests
@@ -138,6 +142,7 @@ def flush_memory(flush_compile: bool = True) -> None:
     gc.collect()
 
 
+@scoped_non_kernels
 def get_tokenizer_and_model(
     model_id: str,
     attn_implementation: str,
@@ -333,6 +338,22 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(second_output.generated_tokens, [101, 102])
         self.assertEqual(second_output.logprobs, [-1.01, -1.02])
         self.assertEqual(len(second_output.timestamps), 2)
+
+    def test_mla_allocator_returns_contiguous_latents(self):
+        """The latents read back from the cache go through the projections of the model, and some linear layers
+        (the fp8 ones for instance) only accept contiguous inputs."""
+        rows = {"key": ((1, 6), torch.float16), "value": ((1, 2), torch.float16)}
+        allocator = MLACacheAllocator(index=0, rows=rows, page_size=4, layer_indices=[0, 1], allow_block_sharing=True)
+        _setup_cache_pool([allocator], num_sectors=2)
+        kv_latent = torch.randn(3, 1, 6, dtype=torch.float16)
+        rotated_key = torch.randn(3, 1, 2, dtype=torch.float16)
+        index = 2 * allocator.write_trash_index + torch.arange(3)  # the first rows after the two trash sectors
+        for layer_idx in (0, 1):
+            cached = allocator.update({"key": kv_latent, "value": rotated_key}, layer_idx, index, index)
+            cached_kv_latent, cached_rotated_key = cached["key"], cached["value"]
+            self.assertTrue(cached_kv_latent.is_contiguous() and cached_rotated_key.is_contiguous())
+            torch.testing.assert_close(cached_kv_latent, kv_latent)
+            torch.testing.assert_close(cached_rotated_key, rotated_key)
 
     def test_streaming_output_after_soft_reset_does_not_shorten_generation(self):
         state = RequestState(request_id="r", initial_tokens=[10, 11], max_new_tokens=5, streaming=True)
@@ -1119,6 +1140,41 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             for check in cached_availability_checks:
                 check.cache_clear()
 
+    @parameterized.expand(["eager", "sdpa"])
+    def test_continuous_batching_mla(self, attn_implementation: str) -> None:
+        """Test continuous batching on a model with MLA layers: they cache two latents of different shapes rather than
+        keys and values of shape [num_key_value_heads, head_dim]."""
+        torch.manual_seed(0)
+        # The default tester config has latents of the same shape, so we make them ragged like real checkpoints
+        config = DeepseekV3ModelTester(self, qk_rope_head_dim=8).get_config()
+        model = DeepseekV3ForCausalLM(config).to(torch_device).eval()
+        model.set_attn_implementation(attn_implementation)
+        generation_config = GenerationConfig(max_new_tokens=10, do_sample=False, pad_token_id=config.pad_token_id)
+        # Prompts both shorter and longer than max_batch_tokens, so the prefill of the long one reads from the cache
+        input_ids = [torch.randint(1, config.vocab_size, (length,)).tolist() for length in (5, 23, 70)]
+
+        continuous_batching_config = ContinuousBatchingConfig(
+            auto_switch_to_flash=False, page_size=16, num_blocks=64, max_batch_tokens=64, return_logprobs=True
+        )
+        outputs = model.generate_batch(
+            inputs=input_ids,
+            generation_config=generation_config,
+            continuous_batching_config=continuous_batching_config,
+        )
+
+        # The logprobs of the generated tokens have to match those of a plain forward over each whole sequence. Greedy
+        # tokens alone tell little on a tiny random model: a lost cache row can leave the argmax unchanged
+        self.assertEqual(len(outputs), len(input_ids))
+        for output in outputs.values():
+            self.assertIsNone(output.error)
+            self.assertEqual(len(output.generated_tokens), generation_config.max_new_tokens)
+            sequence = torch.tensor([output.prompt_ids + output.generated_tokens], device=torch_device)
+            with torch.no_grad():
+                logprobs = model(sequence).logits[0].float().log_softmax(dim=-1)
+            generated = torch.tensor(output.generated_tokens, device=torch_device)
+            expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
+            torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
+
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""
         router = OutputRouter()
@@ -1730,8 +1786,10 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     )
     @slow
     def test_continuous_batching_diverse_models(self, model_id: str, use_cuda_graph: bool, use_compile: bool) -> None:
+        # With the default `max_memory_percent` (0.9), the paged cache leaves too little memory for the warmup and the
+        # CUDA graph capture of gemma-2 on a 24GB GPU (A10)
         continuous_batching_config = ContinuousBatchingConfig(
-            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0
+            use_cuda_graph=use_cuda_graph, default_compile_level=1 if use_compile else 0, max_memory_percent=0.7
         )
         self._test_continuous_batching_parity(
             model_id=model_id,
@@ -1920,6 +1978,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
+    @require_deterministic_for_xpu
     def test_continuous_batching_log_probs(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
         """Test that log probabilities match between continuous batching and regular generate."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
@@ -2515,6 +2574,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
+    @require_deterministic_for_xpu
     def test_per_request_logits_processors(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
         """Tests that per-request logits processor kwargs (temperature, top_k, top_p) work correctly in generation."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
@@ -2589,6 +2649,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         # Build logits processor with do_sample=True (so temperature is included), then set do_sample=False for
         # deterministic generation, which is the same trick that CB uses
         delta = 2e-5 if use_cuda_graph else 1e-5
+        # XPU deterministic kernels leave a fixed ~2e-5 gap between CB and generate
+        if torch_device == "xpu":
+            delta = 3e-5
         for i, req_id in enumerate([req0_id, req1_id]):
             tokenizer, model = get_tokenizer_and_model(model_id, "sdpa", torch_device, torch.float32)
             gen_config = GenerationConfig(
