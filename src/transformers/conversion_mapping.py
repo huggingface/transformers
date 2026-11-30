@@ -2790,10 +2790,9 @@ def register_checkpoint_conversion_mapping(
     """
     Register a conversion mapping for a model type string or a class name.
 
-    Class names take priority over `model_type` strings during lookup (see
-    `extract_weight_conversions_for_model`), making it possible to define
-    task-head-specific or class-specific conversions that differ from the shared
-    `model_type` baseline.
+    Class names take priority over `model_type` strings during lookup (see `get_model_conversion_mapping`), making
+    it possible to define task-head-specific or class-specific conversions that differ from the shared `model_type`
+    baseline.
     """
     global _checkpoint_conversion_mapping_cache
     if _checkpoint_conversion_mapping_cache is None:
@@ -2805,26 +2804,6 @@ def register_checkpoint_conversion_mapping(
     _checkpoint_conversion_mapping_cache[model_type_or_class_name] = mapping
     # Keep track of what was added manually by the user
     USER_REGISTERED_MAPPINGS.add(model_type_or_class_name)
-
-
-def extract_weight_conversions_for_model(
-    model: PreTrainedModel,
-) -> list[WeightTransform] | None:
-    """
-    Return the registered conversion list for `model`, or `None` if none exists.
-
-    Looks up by class name first (enables task-head-specific overrides), then
-    falls back to `model.config.model_type`.  Transforms are returned
-    unmodified; the caller sets `scope` on each transform for sub-module isolation.
-    """
-    class_name = type(model).__name__
-    model_type = model.config.model_type
-
-    # Class name takes priority — allows ForXxx-specific overrides
-    conversions = get_checkpoint_conversion_mapping(class_name)
-    if conversions is None and model_type:
-        conversions = get_checkpoint_conversion_mapping(model_type)
-    return conversions
 
 
 def get_model_conversion_mapping(

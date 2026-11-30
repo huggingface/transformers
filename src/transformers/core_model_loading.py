@@ -1035,7 +1035,7 @@ class WeightTransform:
         if name == "scope" and hasattr(self, "compiled_sources"):
             object.__setattr__(self, "compiled_sources", self._compile_sources())
 
-    def add_tensor(self, source_key: str, source_pattern: str, future: Future):
+    def add_tensor(self, source_pattern: str, future: Future):
         self.collected_tensors[source_pattern].append(future)
 
     def rename_source_key(self, source_key: str) -> tuple[str, str | None]:
@@ -1866,7 +1866,7 @@ def convert_and_load_state_dict_in_model(
                 tensor_idx=tensor_idx,
             )
 
-            mapping.add_tensor(original_key, source_pattern, future_or_tensor)
+            mapping.add_tensor(source_pattern, future_or_tensor)
         elif source_pattern is not None:  # add all target keys as unexpected
             mapping = pattern_to_converter[source_pattern]
             for k in mapping.target_patterns:
@@ -1980,7 +1980,7 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
             mapping = conversion_mapping.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))
             source_pattern = original_key
 
-        mapping.add_tensor(original_key, source_pattern, tensor)
+        mapping.add_tensor(source_pattern, tensor)
 
     new_state_dict = {}
     for first_param_name, reversed_converter in conversion_mapping.items():

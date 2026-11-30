@@ -353,7 +353,6 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             ]
         ):
             converter.add_tensor(
-                f"model.layers.0.experts.{idx}.w1.weight",
                 "experts.*.w1.weight",
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
             )
@@ -365,7 +364,6 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             ]
         ):
             converter.add_tensor(
-                f"model.layers.0.experts.{idx}.w3.weight",
                 "experts.*.w3.weight",
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
             )
@@ -1728,11 +1726,11 @@ class TestConversionMapping(unittest.TestCase):
         root.decoder = child_b
 
         transforms = get_model_conversion_mapping(root, add_legacy=False)
-        scope_prefixes = [t.scope for t in transforms]
+        scopes = [t.scope for t in transforms]
 
         # Both siblings must be represented with their own scoped transforms.
-        self.assertIn("encoder.", scope_prefixes)
-        self.assertIn("decoder.", scope_prefixes)
+        self.assertIn("encoder.", scopes)
+        self.assertIn("decoder.", scopes)
 
     def test_sibling_submodels_same_class_both_get_transforms(self):
         """Two sibling sub-models of the *same* class must each get their own scoped transforms."""
@@ -1749,10 +1747,10 @@ class TestConversionMapping(unittest.TestCase):
         root.decoder = child_b
 
         transforms = get_model_conversion_mapping(root, add_legacy=False)
-        scope_prefixes = [t.scope for t in transforms]
+        scopes = [t.scope for t in transforms]
 
-        self.assertIn("encoder.", scope_prefixes)
-        self.assertIn("decoder.", scope_prefixes)
+        self.assertIn("encoder.", scopes)
+        self.assertIn("decoder.", scopes)
 
     def test_child_with_same_model_type_as_root_is_scoped(self):
         """A nested child with the same model_type as the root gets its own copy scoped to

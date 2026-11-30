@@ -433,16 +433,12 @@ def get_packed_weights(param, empty_param, device_mesh, rank, dim):
     """
 ```
 
-The TP operation is stored in the [`WeightTransform`] and applied after conversion operations:
+TP sharding is not stored on the transform: it is a `sharding_op` picked per key (`DtensorShardOperation` when the
+parameter is a DTensor) and handed to the materialization, which applies it before the conversion operations run:
 
 ```python
-if matched_tp_pattern := tp_plan_alt.search(renamed_key):
-    tp_layer = ALL_PARALLEL_STYLES[model.tp_plan[matched_tp_pattern]]
-    mapping.distributed_operation = tp_layer(
-        device_mesh=device_mesh,
-        rank=device_mesh.get_local_rank(),
-        empty_param=empty_param.clone()
-    )
+sharding_op = DtensorShardOperation(empty_param) if is_dtensor(empty_param) else None
+future_or_tensor = spawn_materialize(thread_pool, tensor, param_device, dtype, sharding_op=sharding_op, ...)
 ```
 
 ## Quantization integration
