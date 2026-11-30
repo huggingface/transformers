@@ -2881,7 +2881,7 @@ def get_model_conversion_mapping(
         # the keys under that path. The root's mapping is already written in absolute keys, so it stays unscoped.
         if module_name != "":
             for transform in conversions:
-                transform.scope = f"{module_name}."
+                transform.bind_scope(f"{module_name}.")
 
         weight_conversions.extend(conversions)
 

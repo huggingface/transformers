@@ -5243,8 +5243,8 @@ class ModelTesterMixin(ExportTesterMixin):
                     # pattern branches at once, so one call per key is enough.
                     matched_groups: set[str] = set()
                     for key in serialized_keys:
-                        if (match := conversion._scoped_match(key)) is not None:
-                            matched_groups.add(match[2].lastgroup)  # "g0", "g1", ...
+                        if (match := conversion.compiled_sources.search(key)) is not None:
+                            matched_groups.add(match.lastgroup)  # "g0", "g1", ...
 
                     for pattern_index, source_pattern in enumerate(conversion.source_patterns):
                         # Some patterns are written for gen-model only and won't be applied on base model

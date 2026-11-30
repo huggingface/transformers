@@ -762,7 +762,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         }
 
         scoped_rename = WeightRenaming("^old_q", "q")
-        scoped_rename.scope = "vision_model."
+        scoped_rename.bind_scope("vision_model.")
 
         loading_info, _ = convert_and_load_state_dict_in_model(
             model,
@@ -805,7 +805,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         checkpoint = {"model.old_q.weight": val.clone()}
 
         scoped_rename = WeightRenaming("^old_q", "q")
-        scoped_rename.scope = "model."
+        scoped_rename.bind_scope("model.")
 
         loading_info, _ = convert_and_load_state_dict_in_model(
             model,
@@ -871,7 +871,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             operations=[Chunk(dim=0)],
         )
         # scopes mirrors what get_model_conversion_mapping sets for a submodel
-        qkv_converter.scope = "encoder."
+        qkv_converter.bind_scope("encoder.")
 
         weight_mapping = [
             WeightRenaming("^decoder", "encoder"),  # step 1: fix prefix
