@@ -353,7 +353,6 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             ]
         ):
             converter.add_tensor(
-                "model.layers.0.experts.gate_up_proj.weight",
                 f"model.layers.0.experts.{idx}.w1.weight",
                 "experts.*.w1.weight",
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
@@ -366,7 +365,6 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             ]
         ):
             converter.add_tensor(
-                "model.layers.0.experts.gate_up_proj.weight",
                 f"model.layers.0.experts.{idx}.w3.weight",
                 "experts.*.w3.weight",
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),

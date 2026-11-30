@@ -934,10 +934,8 @@ class WeightTransform:
         "source_patterns",
         "target_patterns",
         "compiled_sources",
-        "distributed_operation",
         "quantization_operation",
         "collected_tensors",
-        "layer_targets",
         "_original_source_patterns",
         "_original_target_patterns",
         "_was_used",
@@ -952,10 +950,8 @@ class WeightTransform:
         self._original_target_patterns = self.target_patterns.copy()
 
         # Init fields that will be used during conversion
-        self.distributed_operation: Any = None
         self.quantization_operation: ConversionOps | None = None
         self.collected_tensors: dict[str, list[Future]] = defaultdict(list)
-        self.layer_targets: dict[str, set[str]] = defaultdict(set)
 
         # Flag to notice if the Transform was used
         self._was_used = False
@@ -1044,9 +1040,8 @@ class WeightTransform:
                 value = [value]
         object.__setattr__(self, name, value)
 
-    def add_tensor(self, target_key: str, source_key: str, source_pattern: str, future: Future):
+    def add_tensor(self, source_key: str, source_pattern: str, future: Future):
         self.collected_tensors[source_pattern].append(future)
-        self.layer_targets[target_key].add(source_key)
 
     def rename_source_key(self, source_key: str) -> tuple[str, str | None]:
         """Return `(renamed_key, source_pattern_that_matched)`, or `(source_key, None)` if it does not match.
@@ -1068,14 +1063,16 @@ class WeightTransform:
         then correctly expanded in the Operations)."""
         # We have a match, so the Transform was used
         self._was_used = True
-        replacement = self.target_patterns[0]
-        # Allow capturing groups in patterns, i.e. to add a prefix to all keys (e.g. timm_wrapper, sam3)
-        if r"\1" in replacement:
-            # The index of the internal group we need to replace is the index of the matched named group as it comes
-            # inside that matched named group
-            replaced_group_idx = self.compiled_sources.groupindex[group_name] + 1
-            replacement = replacement.replace(r"\1", match_object.group(replaced_group_idx))
-        return replacement
+        return self._expand(match_object, group_name, self.target_patterns[0])
+
+    def _expand(self, match_object: re.Match[str], group_name: str, replacement: str) -> str:
+        r"""Expand the `\N` backreferences of `replacement` against the groups captured inside the matched branch,
+        i.e. allow capturing groups in patterns, to add a prefix to all keys (e.g. timm_wrapper, sam3)."""
+        if not re.search(r"\\\d", replacement):
+            return replacement
+        # The internal groups of a branch start right after its named group
+        group_start = self.compiled_sources.groupindex[group_name]
+        return re.sub(r"\\(\d+)", lambda m: match_object.group(group_start + int(m.group(1))), replacement)
 
     def reverse_transform(self) -> WeightTransform:
         """Reverse the current `WeightTransform` instance, to be able to save with the opposite weight transformations."""
@@ -1212,15 +1209,7 @@ class GroupWeightRename(WeightRenaming):
             return None
 
         self._was_used = True
-        replacement = self.target_patterns[group_index]
-        if re.search(r"\\\d", replacement):
-            group_start = self.compiled_sources.groupindex[group_name]
-            replacement = re.sub(
-                r"\\(\d+)",
-                lambda m: match_object.group(group_start + int(m.group(1))),
-                replacement,
-            )
-        return replacement
+        return self._expand(match_object, group_name, self.target_patterns[group_index])
 
     def reverse_transform(self) -> GroupWeightRename:
         # Swap source↔target then sort pairs by (new) source pattern so the guard
@@ -1720,11 +1709,6 @@ def convert_and_load_state_dict_in_model(
                 operations=[Chunk(dim=0, chunks=3)]),
                 collected_tensors={
                     "qkv": [Future]},
-                layer_targets={
-                    "model.layers.0.attention.q.weight": {"model.layers.0.attention.qkv.weight"},
-                    "model.layers.0.attention.k.weight": {"model.layers.0.attention.qkv.weight"},
-                    "model.layers.0.attention.v.weight": {"model.layers.0.attention.qkv.weight"},
-                }
             ),
         ...
     }
@@ -1909,7 +1893,7 @@ def convert_and_load_state_dict_in_model(
                 tensor_idx=tensor_idx,
             )
 
-            mapping.add_tensor(renamed_key, original_key, source_pattern, future_or_tensor)
+            mapping.add_tensor(original_key, source_pattern, future_or_tensor)
         elif source_pattern is not None:  # add all target keys as unexpected
             mapping = pattern_to_converter[source_pattern]
             for k in mapping.target_patterns:
@@ -2023,7 +2007,7 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
             mapping = conversion_mapping.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))
             source_pattern = original_key
 
-        mapping.add_tensor(renamed_key, original_key, source_pattern, tensor)
+        mapping.add_tensor(original_key, source_pattern, tensor)
 
     new_state_dict = {}
     for first_param_name, reversed_converter in conversion_mapping.items():
