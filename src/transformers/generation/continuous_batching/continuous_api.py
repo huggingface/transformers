@@ -159,6 +159,7 @@ class BackgroundThreadStatus:
         self._pauses_requested = 0
         self._local_pauses_requested = ThreadLocalCounter()
         self._paused = False
+        self._prefix_cache_reset_requested = False
 
     def clear(self) -> None:
         """Clear the statuses and the pause state. This method should ONLY be called by the main thread itself BEFORE
@@ -293,6 +294,22 @@ class BackgroundThreadStatus:
             self._condition.notify_all()
             self._condition.wait_for(lambda: not self._paused)
 
+    # --------------------------------------------- PREFIX CACHE METHODS --------------------------------------------- #
+
+    def request_prefix_cache_reset(self) -> None:
+        """Called by any thread to ask the generation loop to reset the prefix cache. The loop applies it at its next
+        TP all-reduce, on all ranks, before it schedules the requests it receives there."""
+        with self._condition:
+            self._prefix_cache_reset_requested = True
+
+    def take_prefix_cache_reset_request(self) -> bool:
+        """Called by the generation loop: returns whether a prefix cache reset was requested since the last call, and
+        clears the request."""
+        with self._condition:
+            requested = self._prefix_cache_reset_requested
+            self._prefix_cache_reset_requested = False
+            return requested
+
 
 # Continuous Batch Processor (Internal Logic)
 class ContinuousBatchProcessor:
@@ -423,11 +440,13 @@ class ContinuousBatchProcessor:
         else:
             payload = ([], [])
 
-        # Cheap 3 ints broadcast of payload size (from rank 0), requested stop status and requested pause (all to all)
-        payload_size, tp_status, pause_requested = self.distributed_helper.tp_all_reduce_state(
+        # Cheap 4 ints broadcast of payload size (from rank 0), requested stop status, requested pause and requested
+        # prefix cache reset (all to all)
+        payload_size, tp_status, pause_requested, reset_prefix_cache = self.distributed_helper.tp_all_reduce_state(
             payload_size=len(payload[0]) + len(payload[1]),  # always 0 for non-TP drivers
             stop_status=self.background_thread_status.local_status,
             pause_requested=self.background_thread_status.is_pause_requested(),
+            reset_prefix_cache=self.background_thread_status.take_prefix_cache_reset_request(),
         )
 
         # Update the local stop status with the new one
@@ -450,6 +469,10 @@ class ContinuousBatchProcessor:
                     timeout=timedelta(seconds=timeout) if timeout is not None else None,
                     wait_all_ranks=True,
                 )
+
+        # The reset happens before the new requests are added, so none of them can match a block cached before it
+        if reset_prefix_cache:
+            self.cache.reset_prefix_cache()
 
         # After the pause window is done, we can still exit early if there is no payload
         if payload_size == 0:
@@ -914,15 +937,10 @@ class ContinuousBatchingManager:
             self.background_thread_status.release_pause()
 
     def reset_prefix_cache(self) -> None:
-        """Stops requests submitted from now on from reusing the keys and values computed before this call, so a prompt
-        seen before the weights were updated is prefilled again with the new weights. Requests in flight keep their
-        cache. Must be called inside the `pause` context, since the generation loop owns the cache. If TP is on, all
-        ranks must call it."""
-        if self.batch_processor is None or not self.background_thread_status.is_pause_requested(local=True):
-            raise RuntimeError(
-                "Call `reset_prefix_cache` inside the `pause` context: the generation loop uses the cache."
-            )
-        self.batch_processor.cache.reset_prefix_cache()
+        """Resets the prefix cache: requests submitted after this call never reuse the keys and values cached before
+        it, for example after the weights of the model changed. Requests in flight keep their cache. The generation
+        loop applies the reset at its next step, on all TP ranks, so it can be called from any rank."""
+        self.background_thread_status.request_prefix_cache_reset()
 
     # ---------------------------- REQUEST SUBMISSION, CANCELLATION AND RETRIEVAL METHODS ---------------------------- #
 

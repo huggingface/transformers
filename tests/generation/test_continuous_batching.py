@@ -2060,9 +2060,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         return self._test_block_sharing(model_id, {"full_attention"}, input_msg)
 
     def test_reset_prefix_cache_after_weight_update(self) -> None:
-        """A prompt generated before a weight update reuses its cached blocks unless `reset_prefix_cache` is called in
-        the pause: after the reset it matches no prefix and generates what a fresh manager generates with the new
-        weights."""
+        """After a weight update and a prefix cache reset, the same manager generates what a fresh manager generates
+        with the new weights, and the blocks cached before the reset are gone."""
         tokenizer, model = get_tokenizer_and_model(
             "Qwen/Qwen2.5-0.5B-Instruct", "sdpa", torch_device, dtype=torch.float32
         )
@@ -2074,38 +2073,37 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         )[0]
         self.assertGreaterEqual(len(inputs), 33, "the prompt must hold a complete block of 32 tokens")
 
-        # Spy on prefix matching to observe how many prompt tokens get matched
-        matched_tokens: list[int] = []
-        original_search = PagedAttentionCache.search_prefix_match
-
-        def spy_search(cache_self, request_id, prompt_ids):
-            matched = original_search(cache_self, request_id, prompt_ids)
-            matched_tokens.append(matched)
-            return matched
-
         def generate(manager) -> list[int]:
             request_id = manager.add_request(inputs, max_new_tokens=8)
             return next(manager.request_id_iter(request_id)).generated_tokens
 
-        cb_config = ContinuousBatchingConfig(page_size=32, auto_switch_to_flash=False)
-        with patch.object(PagedAttentionCache, "search_prefix_match", autospec=True, side_effect=spy_search):
-            with model.continuous_batching_context_manager(
-                generation_config=model.generation_config, continuous_batching_config=cb_config
-            ) as manager:
-                generate(manager)  # leaves the prompt's first block hashed
-                with self.assertRaises(RuntimeError):
-                    manager.reset_prefix_cache()  # outside the pause
-                with manager.pause():
-                    with torch.no_grad():
-                        model.model.layers[0].self_attn.k_proj.weight.mul_(2.0)
-                    manager.reset_prefix_cache()
-                tokens_after_update = generate(manager)
-            self.assertEqual(matched_tokens, [0, 0], "the prompt reused blocks computed before the weight update")
+        def block_hashes(manager) -> set[int]:
+            return {
+                h for ca in manager.batch_processor.cache.cache_allocators.values() for h in ca.ledger.hash_to_block
+            }
 
-            with model.continuous_batching_context_manager(
-                generation_config=model.generation_config, continuous_batching_config=cb_config
-            ) as manager:
-                expected_tokens = generate(manager)
+        cb_config = ContinuousBatchingConfig(page_size=32, auto_switch_to_flash=False)
+        with model.continuous_batching_context_manager(
+            generation_config=model.generation_config, continuous_batching_config=cb_config
+        ) as manager:
+            tokens_before_update = generate(manager)
+            hashes_before_update = block_hashes(manager)
+            self.assertEqual(len(hashes_before_update), 1)
+            with manager.pause():
+                with torch.no_grad():
+                    model.model.layers[0].self_attn.v_proj.weight.neg_()
+            manager.reset_prefix_cache()
+            tokens_after_update = generate(manager)
+            # The block cached before the reset was evicted, and the new request's block hashes from a new root
+            hashes_after_update = block_hashes(manager)
+            self.assertEqual(len(hashes_after_update), 1)
+            self.assertTrue(hashes_after_update.isdisjoint(hashes_before_update))
+        self.assertNotEqual(tokens_after_update, tokens_before_update)
+
+        with model.continuous_batching_context_manager(
+            generation_config=model.generation_config, continuous_batching_config=cb_config
+        ) as manager:
+            expected_tokens = generate(manager)
         self.assertEqual(tokens_after_update, expected_tokens)
 
     def test_block_sharing_with_hybrid_model(self) -> None:
@@ -3050,6 +3048,70 @@ def _tp_pause_generation_worker(
             )
 
 
+def _tp_reset_prefix_cache_worker(rank: int, model_id: str, attn_implementation: str) -> None:
+    """Loads `model_id` with `DistributedConfig(tp_size=...)` and generates the same prompt twice, with a prefix cache
+    reset asked by rank 0 only in between. Every rank must apply the reset before scheduling the second request: a rank
+    that kept its cached block would skip part of the prefill, and its forward pass would no longer match the
+    collectives of the other ranks. Rank 0 owns the cross-rank assertions."""
+    import time
+
+    import torch.distributed as dist
+
+    from transformers.distributed import DistributedConfig
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        attn_implementation=attn_implementation,
+        distributed_config=DistributedConfig(tp_size=int(os.environ["WORLD_SIZE"])),
+        dtype="auto",
+    ).eval()
+    chat = [{"role": "user", "content": _DEFAULT_USER_MESSAGES[1]}]
+    input_ids = tokenizer.apply_chat_template(chat, add_generation_prompt=True)
+    input_ids = input_ids if isinstance(input_ids, list) else input_ids["input_ids"]
+    assert len(input_ids) >= 33, "the prompt must hold a complete block of 32 tokens"
+
+    # A dedicated group for the test's own synchronization, see `_tp_pause_generation_worker`
+    sync_group = dist.new_group(backend="gloo")
+    manager = model.init_continuous_batching(
+        generation_config=GenerationConfig(do_sample=False, max_new_tokens=8),
+        continuous_batching_config=ContinuousBatchingConfig(page_size=32, cpu_group_timeout=120),
+    )
+    manager.logit_processor.clear()
+    manager.start()
+
+    def generate() -> list[int]:
+        # `add_request` only enqueues on the TP driver, and the request is then broadcast to every rank
+        manager.add_request(input_ids, max_new_tokens=8, streaming=False)
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            result = manager.get_result(timeout=1.0)
+            if result is not None and result.is_finished():
+                return result.generated_tokens
+        raise TimeoutError(f"rank {rank}: the request did not finish")
+
+    try:
+        tokens_before_reset = generate()
+        if rank == 0:
+            manager.reset_prefix_cache()
+        tokens_after_reset = generate()
+        hash_roots = [ca.ledger.hash_root for ca in manager.batch_processor.cache.cache_allocators.values()]
+    finally:
+        # No rank may stop while another one still waits for its result, since the stop goes through the same
+        # all-reduce as the requests
+        dist.barrier(group=sync_group)
+        manager.stop(block=True)
+
+    assert all(root == 1 for root in hash_roots), f"rank {rank}: hash roots are {hash_roots} after one reset"
+    # The weights did not change, so recomputing the prefix gives the same tokens
+    assert tokens_after_reset == tokens_before_reset, f"rank {rank}: {tokens_after_reset} != {tokens_before_reset}"
+
+    gathered_tokens = [None] * manager.distributed_helper.tp_size
+    dist.all_gather_object(gathered_tokens, tokens_after_reset, group=manager.distributed_helper.tp_group)
+    if rank == 0:
+        assert all(tokens == gathered_tokens[0] for tokens in gathered_tokens), f"ranks diverge: {gathered_tokens}"
+
+
 @require_torch_multi_accelerator
 class ContinuousBatchingTensorParallelTest(unittest.TestCase):
     """Integration tests for continuous batching with tensor parallelism. Each test spawns a TP-sized process group
@@ -3089,6 +3151,14 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
             max_new_tokens=20,
             num_pauses=5,
             skew_seconds=0.25,
+        )
+
+    @require_flash_attn
+    def test_continuous_batching_tp_reset_prefix_cache(self) -> None:
+        """Test that a prefix cache reset asked by one rank is applied on every TP rank before the next requests are
+        scheduled, so the ranks keep running the same forward passes."""
+        run_distributed(world_size=self.tp_size, backend="nccl")(_tp_reset_prefix_cache_worker)(
+            model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0", attn_implementation="flash_attention_2"
         )
 
     @slow

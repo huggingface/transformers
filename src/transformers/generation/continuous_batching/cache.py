@@ -372,12 +372,12 @@ class PagedAttentionCache:
         return evicted_any
 
     def reset_prefix_cache(self) -> None:
-        """Makes the keys and values computed so far unreachable to prefix matching, typically because the weights
-        changed. Blocks kept only for prefix sharing go back to the pool. Blocks of requests in flight stay with their
-        requests, but new requests never match them, since their hash chains start from a new root."""
+        """Resets the prefix cache by evicting cached blocks (those with no requests in flight) and changing the hash
+        root, so existing blocks can never match the prefixes of new requests. This method is typically called because
+        the weights of the model changed."""
         self.evict_cached_blocks()
         for allocator in self.cache_allocators.values():
-            allocator.ledger.epoch += 1
+            allocator.ledger.hash_root += 1
 
     def extend_read_and_write_indices(
         self,
