@@ -4413,7 +4413,6 @@ class PreTrainedModel(
         # Obtain the weight conversion mapping for this model if any are registered and apply to all submodels recursively
         weight_conversions = get_model_conversion_mapping(model, key_mapping)
 
-        # TODO: GGUF needs to update weight converters here?
         if distributed_config is not None:
             model = cls.maybe_distribute_model(model, distributed_config, mesh_manager)
 
@@ -4635,29 +4634,6 @@ class PreTrainedModel(
             )
 
         return loading_info
-
-    def retrieve_modules_from_names(self, names, add_prefix=False, remove_prefix=False):
-        module_keys = {".".join(key.split(".")[:-1]) for key in names}
-
-        # torch.nn.ParameterList is a special case where two parameter keywords
-        # are appended to the module name, *e.g.* bert.special_embeddings.0
-        module_keys = module_keys.union(
-            {".".join(key.split(".")[:-2]) for key in names if len(key) > 0 and key[-1].isdigit()}
-        )
-
-        retrieved_modules = []
-        # retrieve all modules that has at least one missing weight name
-        for name, module in self.named_modules():
-            if remove_prefix:
-                _prefix = f"{self.base_model_prefix}."
-                name = name.removeprefix(_prefix)
-            elif add_prefix:
-                name = ".".join([self.base_model_prefix, name]) if len(name) > 0 else self.base_model_prefix
-
-            if name in module_keys:
-                retrieved_modules.append(module)
-
-        return retrieved_modules
 
     @classmethod
     def register_for_auto_class(cls, auto_class="AutoModel"):
