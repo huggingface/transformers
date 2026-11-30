@@ -1371,11 +1371,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             model = model_class(config).to(torch_device)
             model.eval()
 
-            # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
-            outputs = model(**inputs)
-            if "cache" not in outputs or all(outputs.cache.is_linear):
-                self.skipTest(reason="This model doesn't return `cache` or all the layers are linear")
-
             generate_kwargs = {
                 "pad_token_id": -1,
                 "eos_token_id": -1,
@@ -1532,11 +1527,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             if "inputs_embeds" not in inspect.signature(model.prepare_inputs_for_generation).parameters:
                 self.skipTest(reason="This model does not support `inputs_embeds` in generation")
-
-            # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
-            outputs = model(**inputs_dict)
-            if "cache" not in outputs or all(outputs.cache.is_linear):
-                self.skipTest(reason="This model doesn't return `cache` or all the layers are linear")
 
             input_ids = inputs_dict.pop("input_ids")
 
