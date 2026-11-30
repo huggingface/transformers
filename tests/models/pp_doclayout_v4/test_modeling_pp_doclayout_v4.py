@@ -228,13 +228,9 @@ class PPDocLayoutV4ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
         model_path = "PaddlePaddle/PP-DocLayoutV4_safetensors"
-        # The expected outputs below are specific to this checkpoint.
-        revision = "22c93f78d4ab0725d7f828b63a003945291f502c"
-        self.model = PPDocLayoutV4ForObjectDetection.from_pretrained(model_path, revision=revision).to(torch_device)
+        self.model = PPDocLayoutV4ForObjectDetection.from_pretrained(model_path).to(torch_device)
         self.image_processor = (
-            PPDocLayoutV4ImageProcessor.from_pretrained(model_path, revision=revision)
-            if is_vision_available()
-            else None
+            PPDocLayoutV4ImageProcessor.from_pretrained(model_path) if is_vision_available() else None
         )
         img_url = url_to_local_path(
             "https://paddle-model-ecology.bj.bcebos.com/paddlex/imgs/demo_image/layout_demo.jpg"
