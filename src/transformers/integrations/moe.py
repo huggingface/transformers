@@ -117,16 +117,18 @@ def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 
         weights (`torch.Tensor`): Routing weights of shape (num_tokens, num_top_k).
         chunk_bytes (`int`, *optional*, defaults to 256 MiB): Size of the weighted rows of one chunk.
     Returns:
-        `torch.Tensor`: Output of shape (num_tokens, hidden_dim), in the promoted dtype of `rows` and `weights`.
+        `torch.Tensor`: Output of shape (num_tokens, hidden_dim), in the dtype of `rows`.
     """
     # Routers often return float32 weights, which would promote the whole (S, hidden_dim) product to float32 (and
     # its gradients with it). Chunking keeps the same float32 sums while only one chunk of them is alive at a time.
     num_top_k, hidden_dim = rows.shape[1:]
     itemsize = torch.promote_types(rows.dtype, weights.dtype).itemsize
     chunk = max(1, chunk_bytes // (num_top_k * hidden_dim * itemsize))
-    if rows.shape[0] <= chunk:
-        return (rows * weights.unsqueeze(-1)).sum(dim=1)
-    return torch.cat([(r * w.unsqueeze(-1)).sum(dim=1) for r, w in zip(rows.split(chunk), weights.split(chunk))])
+    if torch.compiler.is_compiling() or rows.shape[0] <= chunk:
+        return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+    return torch.cat(
+        [(r * w.unsqueeze(-1)).sum(dim=1).to(rows.dtype) for r, w in zip(rows.split(chunk), weights.split(chunk))]
+    )
 
 
 def batched_mm_experts_forward(
