@@ -2514,7 +2514,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         with patch.object(ContinuousBatchingIOs, "_reset_static_tensors", autospec=True, side_effect=delayed_reset):
             self._test_continuous_batching_parity(
                 model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-                continuous_batching_config=ContinuousBatchingConfig(use_cuda_graph=True, use_async_batching=True),
+                continuous_batching_config=ContinuousBatchingConfig(
+                    use_cuda_graph=True, use_async_batching=True, num_blocks=16, max_batch_tokens=256
+                ),
                 attn_implementation="sdpa",
             )
 
