@@ -26,6 +26,7 @@ from ...utils.import_utils import define_import_structure
 if TYPE_CHECKING:
     from .configuration_indictrans2 import *
     from .modeling_indictrans2 import *
+    from .tokenization_indictrans2 import *
 else:
     import sys
 

@@ -417,16 +417,18 @@ class IndicTrans2ForConditionalGeneration(M2M100ForConditionalGeneration):
         Example Translation:
 
         ```python
-        >>> import torch
-        >>> from transformers import IndicTrans2ForConditionalGeneration
+        >>> from transformers import AutoTokenizer, IndicTrans2ForConditionalGeneration
 
+        >>> tokenizer = AutoTokenizer.from_pretrained(
+        ...     "ai4bharat/indictrans2-en-indic-dist-200M", src_lang="eng_Latn", tgt_lang="hin_Deva"
+        ... )
         >>> model = IndicTrans2ForConditionalGeneration.from_pretrained("ai4bharat/indictrans2-en-indic-dist-200M")
 
-        >>> # "eng_Latn hin_Deva Hello ." in the source vocabulary of the original IndicTrans2 tokenizer
-        >>> input_ids = torch.tensor([[4, 15, 7951, 5, 2]])
-        >>> generated_ids = model.generate(input_ids, num_beams=5, max_length=256)
-        >>> generated_ids.tolist()  # "नमस्कार।" in the target vocabulary
-        [[2, 24630, 6, 2]]
+        >>> # "Hello." after `IndicProcessor.preprocess_batch(..., is_target=True)` from IndicTransToolkit
+        >>> inputs = tokenizer(["Hello ."], return_tensors="pt")
+        >>> generated_ids = model.generate(**inputs, num_beams=5, max_length=256)
+        >>> tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
+        ['नमस्कार ।']
         ```"""
         return super().forward(**super_kwargs)
 

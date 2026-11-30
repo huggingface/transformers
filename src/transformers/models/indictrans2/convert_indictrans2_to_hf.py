@@ -15,7 +15,8 @@
 """
 Convert an original AI4Bharat IndicTrans2 checkpoint (remote-code `IndicTrans` format) to a native Transformers
 checkpoint. The weight names already match, so only `config.json` and `generation_config.json` are rewritten; the
-weights are loaded strictly and saved again with `save_pretrained`.
+weights are loaded strictly and saved again with `save_pretrained`. The tokenizer keeps the original SentencePiece
+models and dictionaries and gets a native `tokenizer_config.json`.
 
 Reproducible Usage
 ==================
@@ -47,7 +48,7 @@ import torch
 from huggingface_hub import snapshot_download
 from safetensors.torch import load_file
 
-from transformers import GenerationConfig, IndicTrans2Config, IndicTrans2ForConditionalGeneration
+from transformers import GenerationConfig, IndicTrans2Config, IndicTrans2ForConditionalGeneration, IndicTrans2Tokenizer
 
 
 logger = logging.getLogger(__name__)
@@ -170,6 +171,21 @@ def write_model(src_root: Path, dst_root: Path) -> IndicTrans2ForConditionalGene
     return model
 
 
+def write_tokenizer(src_root: Path, dst_root: Path) -> None:
+    with open(src_root / "tokenizer_config.json", encoding="utf-8") as f:
+        original = json.load(f)
+    tokenizer = IndicTrans2Tokenizer(
+        vocab_file=str(src_root / "model.SRC"),
+        target_spm_file=str(src_root / "model.TGT"),
+        source_dict_file=str(src_root / "dict.SRC.json"),
+        target_dict_file=str(src_root / "dict.TGT.json"),
+        model_max_length=original["model_max_length"],
+        clean_up_tokenization_spaces=original["clean_up_tokenization_spaces"],
+    )
+    tokenizer.save_pretrained(dst_root)
+    logger.info("Tokenizer saved to %s", dst_root)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Convert an original IndicTrans2 checkpoint to Transformers.")
     parser.add_argument(
@@ -187,7 +203,16 @@ def main() -> None:
             snapshot_download(
                 args.model_id,
                 revision=revision,
-                allow_patterns=["config.json", "generation_config.json", "model.safetensors"],
+                allow_patterns=[
+                    "config.json",
+                    "generation_config.json",
+                    "model.safetensors",
+                    "tokenizer_config.json",
+                    "model.SRC",
+                    "model.TGT",
+                    "dict.SRC.json",
+                    "dict.TGT.json",
+                ],
             )
         )
     elif args.src_dir:
@@ -201,12 +226,15 @@ def main() -> None:
         shutil.rmtree(dst_root)
 
     model = write_model(src_root, dst_root)
+    write_tokenizer(src_root, dst_root)
 
     # Reload to check the checkpoint round-trips without remote code.
     IndicTrans2ForConditionalGeneration.from_pretrained(dst_root)
+    tokenizer = IndicTrans2Tokenizer.from_pretrained(dst_root)
 
     if args.push_to_hub:
         model.push_to_hub(args.push_to_hub)
+        tokenizer.push_to_hub(args.push_to_hub)
 
 
 if __name__ == "__main__":

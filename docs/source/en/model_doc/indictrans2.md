@@ -38,24 +38,33 @@ This model was contributed by [SeanPeppers](https://huggingface.co/SeanPeppers).
 
 ## Usage example
 
-The example feeds token ids directly, because the IndicTrans2 tokenizer is not part of Transformers yet.
+[`IndicTrans2Tokenizer`] adds the language tags itself, so pass the text through AI4Bharat's `IndicProcessor` from [IndicTransToolkit](https://github.com/VarunGumma/IndicTransToolkit) with `is_target=True`, which skips the tag prefix, and give the languages to the tokenizer.
 
 ```python
-import torch
-from transformers import IndicTrans2ForConditionalGeneration
+from IndicTransToolkit.processor import IndicProcessor
+from transformers import AutoTokenizer, IndicTrans2ForConditionalGeneration
 
-model = IndicTrans2ForConditionalGeneration.from_pretrained("ai4bharat/indictrans2-en-indic-dist-200M")
-# "eng_Latn hin_Deva Hello ." in the source vocabulary of the original IndicTrans2 tokenizer
-input_ids = torch.tensor([[4, 15, 7951, 5, 2]])
-generated_ids = model.generate(input_ids, num_beams=5, max_length=256)
-print(generated_ids.tolist())  # [[2, 24630, 6, 2]], "नमस्कार।" in the target vocabulary
+checkpoint = "ai4bharat/indictrans2-en-indic-dist-200M"
+tokenizer = AutoTokenizer.from_pretrained(checkpoint, src_lang="eng_Latn", tgt_lang="hin_Deva")
+model = IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint)
+processor = IndicProcessor(inference=True)
+
+sentences = ["Hello.", "When I was young, I used to go to the park every day."]
+batch = processor.preprocess_batch(sentences, src_lang="eng_Latn", tgt_lang="hin_Deva", is_target=True)
+inputs = tokenizer(batch, padding=True, return_tensors="pt")
+generated_ids = model.generate(**inputs, num_beams=5, max_length=256)
+translations = processor.postprocess_batch(
+    tokenizer.batch_decode(generated_ids, skip_special_tokens=True), lang="hin_Deva"
+)
+print(translations)  # ['नमस्कार।', 'जब मैं छोटा था, मैं हर दिन पार्क जाता था।']
 ```
 
 ## Usage tips
 
-- The Hub repositories above still hold the original remote-code checkpoints. Convert them with `src/transformers/models/indictrans2/convert_indictrans2_to_hf.py` before loading them with the classes on this page.
-- The source text is `"<src_lang> <tgt_lang> <text>"`, for example `"eng_Latn hin_Deva Hello ."`, where the text has already gone through AI4Bharat's `IndicProcessor` (normalization, transliteration of Indic scripts to Devanagari, entity placeholders). That preprocessing and the matching postprocessing of the output are not part of Transformers.
-- Left-pad batches with the pad id (`1`) and pass the matching `attention_mask`; batched translations then match unbatched ones.
+- The Hub repositories above still hold the original remote-code checkpoints. Convert them with `src/transformers/models/indictrans2/convert_indictrans2_to_hf.py` before loading them with the classes on this page; the script also writes the tokenizer files.
+- Call `preprocess_batch` before every `postprocess_batch`: postprocessing pops the entity placeholders (URLs, emails, numbers) that preprocessing queued and waits for them otherwise.
+- The tokenizer builds `[src_lang, tgt_lang, *tokens, </s>]` and pads on the left, as the original tokenizer did. Set `src_lang` and `tgt_lang` on the tokenizer to change direction or target language. The tags are ordinary source tokens, not special tokens.
+- `text_target` uses the target SentencePiece model and dictionary and pads `labels` on the right. `decode` always uses the target dictionary, because generated ids are target ids.
 - The converted generation config uses the authors' decoding settings, `num_beams=5` and `max_length=256`.
 - The encoder vocabulary (`encoder_vocab_size`) and the decoder vocabulary (`vocab_size`) are separate tables, so [`~PreTrainedModel.resize_token_embeddings`] is not supported.
 - The distilled checkpoints tie the output projection to the decoder embeddings (`tie_word_embeddings=True`); the 1B checkpoints do not and have no embedding layer norm (`layernorm_embedding=False`).
@@ -63,6 +72,10 @@ print(generated_ids.tolist())  # [[2, 24630, 6, 2]], "नमस्कार।" 
 ## IndicTrans2Config
 
 [[autodoc]] IndicTrans2Config
+
+## IndicTrans2Tokenizer
+
+[[autodoc]] IndicTrans2Tokenizer
 
 ## IndicTrans2Model
 
