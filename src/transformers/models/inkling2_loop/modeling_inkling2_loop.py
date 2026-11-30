@@ -241,19 +241,7 @@ class Inkling2LoopLogScaledL2Clip(nn.Module):
 def relative_position_bias_forward(
     rel_logits: torch.Tensor, relative_distance: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
 ) -> torch.Tensor:
-    """
-    Relative position bias of the attention scores, a module-level function so that it can be replaced by name.
-
-    Args:
-        rel_logits (`torch.Tensor` of shape `(batch_size, num_heads, query_length, rel_extent)`):
-            Each query's bias for each backward distance.
-        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`):
-            Distance from each query position to each key position, see `get_relative_distance`.
-
-    Returns:
-        `torch.Tensor` of shape `(batch_size, num_heads, query_length, key_length)`: the bias, zero outside
-        `0 <= distance < rel_extent`.
-    """
+    """Gathers `rel_logits` (`[batch, num_heads, q_len, rel_extent]`) at `relative_distance`, zero outside the extent."""
     rel_extent = rel_logits.shape[-1]
     gather_index = relative_distance.clamp(0, rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
     position_bias = rel_logits.gather(-1, gather_index)
@@ -282,10 +270,14 @@ class Inkling2LoopRelativePositionBias(nn.Module):
         self.proj = nn.Parameter(torch.empty(config.d_rel, rel_extent))
 
     def forward(
-        self, hidden_states: torch.Tensor, relative_distance: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
+        self,
+        hidden_states: torch.Tensor,
+        relative_distance: torch.Tensor,
+        position_ids: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
-        relative_states = self.norm(relative_states, kwargs["position_ids"])
+        relative_states = self.norm(relative_states, position_ids)
 
         # relative_states: [batch, q_len, num_heads, d_rel] -> rel_logits: [batch, num_heads, q_len, rel_extent]
         rel_logits = (relative_states @ self.proj).transpose(1, 2)
@@ -465,25 +457,7 @@ def dynamic_causal_conv1d_forward(
     state_idx: int = 0,
     **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
-    """
-    Causal depthwise convolution whose taps change with each token, reading and updating its conv state in `cache`. A
-    module-level function so that it can be replaced by name.
-
-    Args:
-        hidden_states (`torch.Tensor` of shape `(batch_size, seq_len, channels)`):
-            The input to the convolution.
-        weights (`torch.Tensor` of shape `(batch_size, seq_len, num_heads, channels // num_heads, kernel_size)`):
-            The taps of each token, `weights[..., lag]` weighting the token `lag` steps back.
-        cache (`Cache`, *optional*):
-            The cache holding the conv state, updated in place.
-        layer_idx (`int`):
-            The index of the layer in `cache`.
-        state_idx (`int`, *optional*, defaults to 0):
-            Which of the layer's conv states to use.
-
-    Returns:
-        `torch.Tensor` of shape `(batch_size, seq_len, channels)`: The output of the convolution.
-    """
+    """Causal conv with per-token taps `weights` (`[batch, seq_len, num_heads, head_channels, kernel_size]`)."""
     batch_size, seq_len, channels = hidden_states.shape
     kernel_size = weights.shape[-1]
     context = hidden_states.transpose(1, 2)
@@ -534,7 +508,7 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
             Offset added to `layer_idx` to get the cache layer holding the state of this call.
         """
         input_dtype = hidden_states.dtype
-        batch_size, seq_len, _ = hidden_states.shape
+        batch_size, seq_len, hidden_size = hidden_states.shape
         dynamic_weights = self.weight_proj(dynamic_input).float()
         dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, self.conv_kernel_size)
         weights = self.static_weight.float().T.view(self.num_heads, -1, self.conv_kernel_size) + dynamic_weights
