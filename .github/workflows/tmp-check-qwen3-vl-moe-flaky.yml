@@ -1,10 +1,14 @@
 # [Temporary] Do not merge.
-# Run `ProphetNetModelTest::test_encoder_decoder_model_generate` many times on the PR CI hardware (Intel m8i,
-# `aws-m8i-l-cache`) with the same image / env as the `tests_torch` job, to check whether it is flaky there.
-# It failed twice in PR CI (merge queue run 44105200320 at cdf74ebdab, 2026-11-17; push run 46455457464 at 323aa47fcb,
-# 2026-11-30) but never on AMD runners (0 / 150,000).
+# Verify the ProphetNet predict-stream relative position fix on the PR CI hardware (Intel m8i, `aws-m8i-l-cache`) with
+# the same image / env as the `tests_torch` job.
+# - `flaky` jobs: `ProphetNetModelTest::test_encoder_decoder_model_generate` (failed in PR CI on 11-17 and 11-30), with
+#   the capture plugin `.github/tmp_pn/pn_capture_plugin.py`: random (recorded) weights / input seeds per run (without
+#   it, flakefinder repeats reuse the same random model), per-step stats, full dumps of failing runs.
+#   baseline = main 6e8080971c as is; fix = same commit + `.github/tmp_pn/model_fix.patch` + `test_changes.patch`.
+# - `causal` jobs: the new `test_causal_lm_logits_are_causal` (from `test_changes.patch`), expected to always fail on
+#   baseline and always pass with the fix.
 # (The file name is a leftover: this branch was first used for the Qwen3-VL-MoE check, see PR #51294.)
-name: "[Temporary] ProphetNet flaky check on PR CI hardware"
+name: "[Temporary] ProphetNet fix check on PR CI hardware"
 
 on:
   push:
@@ -14,9 +18,22 @@ on:
 permissions:
   contents: read
 
+env:
+  BASE_SHA: 6e8080971c92aad57e61a62c4e684f7d7d3ab27f
+  # Same as the PR CI `tests_torch` job
+  OMP_NUM_THREADS: 1
+  TRANSFORMERS_IS_CI: "true"
+  DISABLE_SAFETENSORS_CONVERSION: "true"
+  HF_HOME: /mnt/cache
+  HF_DATASETS_CACHE: /tmp/hf_datasets_cache
+  HF_MODULES_CACHE: /tmp/hf_modules_cache
+  HF_XET_CACHE: /tmp/hf_xet_cache
+  HF_METRICS_CACHE: /tmp/hf_metrics_cache
+  NUM_WORKERS: 8
+
 jobs:
-  flakefinder:
-    name: "${{ matrix.commit.name }} [shard ${{ matrix.shard }}]"
+  check:
+    name: "${{ matrix.test.name }} / ${{ matrix.variant }} [shard ${{ matrix.shard }}]"
     runs-on:
       group: aws-m8i-l-cache
     container:
@@ -26,39 +43,57 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        commit:
-          - name: failing-commit-1130
-            sha: 323aa47fcb55dfe1145e807835c175f57e06a761
-          - name: failing-commit-1117
-            sha: cdf74ebdabc756f99e75e18b9018c9fd07166013
+        variant: [baseline, fix]
+        test:
+          # 20,000 runs per job as 4 pytest processes of 5,000
+          - name: flaky
+            id: tests/models/prophetnet/test_modeling_prophetnet.py::ProphetNetModelTest::test_encoder_decoder_model_generate
+            batches: 4
+            runs: 5000
         shard: [0, 1, 2, 3]
-    env:
-      # Same as the PR CI `tests_torch` job
-      OMP_NUM_THREADS: 1
-      TRANSFORMERS_IS_CI: "true"
-      DISABLE_SAFETENSORS_CONVERSION: "true"
-      HF_HOME: /mnt/cache
-      HF_DATASETS_CACHE: /tmp/hf_datasets_cache
-      HF_MODULES_CACHE: /tmp/hf_modules_cache
-      HF_XET_CACHE: /tmp/hf_xet_cache
-      HF_METRICS_CACHE: /tmp/hf_metrics_cache
-      TEST_ID: tests/models/prophetnet/test_modeling_prophetnet.py::ProphetNetModelTest::test_encoder_decoder_model_generate
-      # 100,000 runs per job, as 10 separate pytest processes of 10,000 runs (a single huge process grows the workers'
-      # memory)
-      NUM_BATCHES: 10
-      FLAKE_RUNS: 10000
-      NUM_WORKERS: 8
+        include:
+          - variant: baseline
+            shard: 0
+            test:
+              name: causal
+              id: tests/models/prophetnet/test_modeling_prophetnet.py::ProphetNetModelTest::test_causal_lm_logits_are_causal
+              batches: 1
+              runs: 100
+          - variant: fix
+            shard: 0
+            test:
+              name: causal
+              id: tests/models/prophetnet/test_modeling_prophetnet.py::ProphetNetModelTest::test_causal_lm_logits_are_causal
+              batches: 1
+              runs: 100
     defaults:
       run:
         shell: bash
     steps:
-      - name: Checkout the commit under test
+      - name: Checkout the base commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ matrix.commit.sha }}
+          ref: ${{ env.BASE_SHA }}
+
+      # The plugin and the patches live on this temporary branch, not in the commit under test
+      - name: Checkout the plugin and the patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: tmp_tools
+          sparse-checkout: .github/tmp_pn
 
       - name: Fix git safe directory
         run: git config --global --add safe.directory '*'
+
+      - name: Apply the patches
+        run: |
+          P=tmp_tools/.github/tmp_pn
+          # the new causal test exists only in the test patch: apply it on baseline too (model unchanged there)
+          if [ "${{ matrix.variant }}" = "fix" ] || [ "${{ matrix.test.name }}" = "causal" ]; then git apply $P/test_changes.patch; fi
+          if [ "${{ matrix.variant }}" = "fix" ]; then git apply $P/model_fix.patch; fi
+          git diff --stat
+          grep -n "rel_pos_embeddings.permute" src/transformers/models/prophetnet/modeling_prophetnet.py
 
       - name: Install
         run: |
@@ -76,9 +111,12 @@ jobs:
         run: |
           mkdir -p reports
           status=0
-          for b in $(seq 1 $NUM_BATCHES); do
-            python -m pytest -p no:cacheprovider --flake-finder --flake-runs=$FLAKE_RUNS \
-              -n $NUM_WORKERS -q -rf "$TEST_ID" > reports/pytest_batch$b.log 2>&1 || status=1
+          PLUGIN=""
+          if [ "${{ matrix.test.name }}" = "flaky" ]; then PLUGIN="-p pn_capture_plugin"; fi
+          for b in $(seq 1 ${{ matrix.test.batches }}); do
+            PN_STATS_DIR=reports/stats PYTHONPATH=$GITHUB_WORKSPACE/tmp_tools/.github/tmp_pn \
+              python -m pytest -p no:cacheprovider $PLUGIN --flake-finder --flake-runs=${{ matrix.test.runs }} \
+              -n $NUM_WORKERS -q -rf "${{ matrix.test.id }}" > reports/pytest_batch$b.log 2>&1 || status=1
             echo "batch $b: $(tail -n 1 reports/pytest_batch$b.log)"
             grep -E "^(FAILED|E +AssertionError)" reports/pytest_batch$b.log | head -n 5 || true
           done
@@ -88,5 +126,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
-          name: log-${{ matrix.commit.name }}-shard-${{ matrix.shard }}
+          name: log-${{ matrix.test.name }}-${{ matrix.variant }}-shard-${{ matrix.shard }}
           path: reports/

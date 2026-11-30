@@ -1,0 +1,26 @@
+diff --git a/src/transformers/models/prophetnet/modeling_prophetnet.py b/src/transformers/models/prophetnet/modeling_prophetnet.py
+index d4a3ee770e..57a3084f02 100644
+--- a/src/transformers/models/prophetnet/modeling_prophetnet.py
++++ b/src/transformers/models/prophetnet/modeling_prophetnet.py
+@@ -803,15 +803,15 @@ class ProphetNetNgramSelfAttention(nn.Module):
+         rel_pos_embeddings = rel_pos_embeddings.view(
+             hidden_states.shape[:-1] + (self.num_buckets, self.num_attn_heads)
+         )
+-        rel_pos_embeddings = rel_pos_embeddings.permute(0, 2, 1, 4, 3)
+-        # [batch_size * ngram * sequence_length * num_heads, num_buckets]
++        rel_pos_embeddings = rel_pos_embeddings.permute(0, 1, 4, 2, 3)
++        # [batch_size * ngram * num_heads * sequence_length, num_buckets]
+         rel_pos_embeddings = rel_pos_embeddings.reshape(-1, self.num_buckets)
+-        # [ngram, batch_size, num_heads * sequence_length, -1]
+-        predict_relative_position_buckets = predict_relative_position_buckets.unsqueeze(0)
++        # [batch_size, ngram, num_heads * sequence_length, -1]
++        predict_relative_position_buckets = predict_relative_position_buckets.unsqueeze(1)
+         predict_relative_position_buckets = predict_relative_position_buckets.repeat(
+-            self.ngram, 1, self.num_attn_heads, 1
++            1, self.ngram, self.num_attn_heads, 1
+         )
+-        # [ngram * batch_size * num_heads * sequence_length, -1]
++        # [batch_size * ngram * num_heads * sequence_length, -1]
+         predict_relative_position_buckets = predict_relative_position_buckets.view(
+             -1, predict_relative_position_buckets.size(-1)
+         ).long()

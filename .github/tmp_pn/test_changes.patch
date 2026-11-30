@@ -1,0 +1,48 @@
+diff --git a/tests/models/prophetnet/test_modeling_prophetnet.py b/tests/models/prophetnet/test_modeling_prophetnet.py
+index 9ce81fc7fb..e3f1d45b8c 100644
+--- a/tests/models/prophetnet/test_modeling_prophetnet.py
++++ b/tests/models/prophetnet/test_modeling_prophetnet.py
+@@ -301,6 +301,23 @@ class ProphetNetModelTester(ModelTesterConfigMixin):
+         output_with_past_cache = model.generate(input_ids[:1], num_beams=2, max_length=10, do_sample=True)
+         self.parent.assertTrue(torch.all(output_with_past_cache == output_without_past_cache))
+ 
++    def create_and_check_causal_lm_logits_are_causal(
++        self,
++        config,
++        input_ids,
++        decoder_input_ids,
++        attention_mask,
++        decoder_attention_mask,
++        lm_labels,
++    ):
++        # Appending a token must not change the logits of the previous positions. The predict-stream relative
++        # position bias used to be gathered in the wrong order for sequences longer than 1, which broke this.
++        model = ProphetNetForCausalLM(config=config).to(torch_device).eval()
++        with torch.no_grad():
++            logits_prefix = model(input_ids[:, :-1], use_cache=False).logits
++            logits_full = model(input_ids, use_cache=False).logits[:, :-1]
++        torch.testing.assert_close(logits_prefix, logits_full, atol=1e-6, rtol=0)
++
+     def create_and_check_model_fp16_forward(
+         self,
+         config,
+@@ -821,6 +838,10 @@ class ProphetNetModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTeste
+         config_and_inputs = self.model_tester.prepare_config_and_inputs()
+         self.model_tester.create_and_check_decoder_generate_with_past_key_value_states(*config_and_inputs)
+ 
++    def test_causal_lm_logits_are_causal(self):
++        config_and_inputs = self.model_tester.prepare_config_and_inputs()
++        self.model_tester.create_and_check_causal_lm_logits_are_causal(*config_and_inputs)
++
+     def test_attn_mask_model(self):
+         config_and_inputs = self.model_tester.prepare_config_and_inputs()
+         self.model_tester.check_model_with_attn_mask(*config_and_inputs)
+@@ -1091,7 +1112,7 @@ class ProphetNetModelIntegrationTest(unittest.TestCase):
+         expected_shape = torch.Size((1, 12, 30522))
+         self.assertEqual(output_predited_logits.shape, expected_shape)
+         expected_slice = torch.tensor(
+-            [[[-7.7729, -8.0343, -8.26001], [-7.74213, -7.8629, -8.6000], [-7.7328, -7.8269, -8.5264]]]
++            [[[-7.6213, -7.9008, -7.9979], [-7.6834, -7.8467, -8.2187], [-7.5326, -7.4762, -8.1914]]]
+         ).to(torch_device)
+         #        torch.testing.assert_close(output_predited_logits[:, :3, :3], expected_slice, rtol=1e-4, atol=1e-4)
+         assert torch.allclose(output_predited_logits[:, :3, :3], expected_slice, atol=1e-4)
