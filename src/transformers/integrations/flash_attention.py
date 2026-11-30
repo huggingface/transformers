@@ -62,7 +62,7 @@ def flash_attention_forward(
     value = value.transpose(1, 2)
 
     # MLA layers attending to their latents pass the rotated key as the key, the KV latent as the value and the weight
-    # of `kv_b_proj` (see `flash_attn_can_use_latents`)
+    # needed to expand the latents `kv_latent_weight` (see `flash_attn_can_use_latents` and `deepseek_v2` for details)
     qv = None
     if kv_latent_weight is not None:
         # Tensor parallelism shards `kv_b_proj` by heads, like the query: the local rows hold this rank's heads

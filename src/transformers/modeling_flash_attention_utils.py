@@ -326,12 +326,11 @@ def lazy_import_flash_attention(
 
 def flash_attn_can_use_latents(module: torch.nn.Module) -> bool:
     """
-    Returns True if the given module can use latents (as in MLA) for flash attention instead of expanding them. Whether
-    it should is up to the caller: latents cost ~3x the FLOPs per query-key pair but spare expanding every key, so they
-    pay off with fewer queries than keys (decode). This needs:
-        - a working kernel taking `qv` as an argument, with dims it takes: FA3 takes rotary dims up to 64 and latent ones
-          from 256 to 512, FA4 only 64 and 512, with a number of heads that divides 128 (it packs at most 128 query
-          heads per key head, in tiles of 128)
+    Returns True if the given module can use latents (as in MLA) for flash attention instead of expanding them. This
+    needs:
+        - a working kernel taking `qv` as an argument, with dims it takes: FA3 takes rotary dims up to 64 and latent
+          ones from 256 to 512, FA4 only 64 and 512, with a number of heads that divides 128 (it packs at most 128
+          query heads per key head, in tiles of 128)
         - no autograd, since the FA3 backward ignores `qv` and the FA4 one asserts
         - the weight of `kv_b_proj` itself: a plain linear layer in half precision, not offloaded (on the meta device)
     """
@@ -716,8 +715,8 @@ def _process_flash_attention_kwargs(
         cache_seqlens (`torch.Tensor`, *optional*):
             The number of cache tokens per sequence. Used by paged flash to know how much KV cache to read and write.
         qv (`torch.Tensor`, *optional*):
-            A second query part, scored against the values, with the value head dim. MLA layers attending to their
-            latents directly pass the query part that absorbs the key projection, see `flash_attn_can_use_latents`.
+            Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
+            with the head dimension of the values, scored against the values and added to the attention scores.
     Return:
         flash_kwargs (`dict`):
             A dict of kwargs that are requested and supported.
@@ -838,7 +837,8 @@ def _flash_attention_forward(
         attn_implementation (`str`, *optional*):
             The attention implementation to use. If None, will default to the one based on the environment.
         qv (`torch.Tensor`, *optional*):
-            A second query part with the value head dim, laid out like `query_states` and unpadded along with it. Not
+            Only used in MLA models when attention is computed on compressed KV latents: `qv` are extra query states
+            with the head dimension of the values, scored against the values and added to the attention scores. Not
             supported with a block table or packed position ids.
     """
     (
