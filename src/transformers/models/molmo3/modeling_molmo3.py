@@ -87,11 +87,11 @@ class Molmo3ModelOutputWithPast(MultimodalBaseModelOutputWithPast):
 @dataclass
 class Molmo3TextModelOutputWithPast(BaseModelOutputWithPast):
     r"""
-    pre_norm_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
+    pre_norm_last_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
         Output of the last decoder layer, before the final normalization.
     """
 
-    pre_norm_hidden_state: torch.FloatTensor | None = None
+    pre_norm_last_hidden_state: torch.FloatTensor | None = None
 
 
 @auto_docstring(
@@ -260,7 +260,6 @@ def eager_attention_forward(
     return attn_output, attn_weights
 
 
-@use_kernel_forward_from_hub("rotary_pos_emb")
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     """Applies Rotary Position Embedding to the query and key tensors.
 
@@ -863,7 +862,7 @@ class Molmo3TextModel(Molmo3PreTrainedModel):
         return Molmo3TextModelOutputWithPast(
             last_hidden_state=self.norm(hidden_states),
             cache=cache,
-            pre_norm_hidden_state=hidden_states,
+            pre_norm_last_hidden_state=hidden_states,
         )
 
 
@@ -1750,7 +1749,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
 
         grounding_queries = None
         if grounding_state is not None:
-            grounding_hidden_states = self.grounding.norm(outputs.pre_norm_hidden_state)
+            grounding_hidden_states = self.grounding.norm(outputs.pre_norm_last_hidden_state)
             if image_outputs is not None and input_ids is not None:
                 grounding_state.reset(
                     self.grounding.image_encoder(
