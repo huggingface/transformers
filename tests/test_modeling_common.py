@@ -2327,9 +2327,9 @@ class ModelTesterMixin(ExportTesterMixin):
                 outputs = model(**self._prepare_for_class(inputs_dict, model_class))
 
             for modality in model.input_modalities:
-                # most testers have no video pixels in inputs dict so we can't expect
-                # video outputs to be present, it is pure lottery :(
-                if modality not in ["text", "video"] and hasattr(model, f"get_{modality}_features"):
+                # if input dict has no value for given modality, the `modality_outputs`
+                # will be `None`. Checking the dataclass has such field is enough for now
+                if modality not in ["text"] and hasattr(model, f"get_{modality}_features"):
                     self.assertTrue(hasattr(outputs, f"{modality}_outputs"))
 
         if not self.has_attentions:
@@ -2344,15 +2344,15 @@ class ModelTesterMixin(ExportTesterMixin):
                 config.model_type == old_model
                 for old_model in ["blip-2", "instructblip", "instructblipvideo", "imagegpt", "phi4_multimodal", "git"]
             ):
-                continue
+                self.skipTest(reason="Model is too old to fix")
 
             # Skip if model is not generative multimodal
             if not config.sub_configs_defaults:
-                continue
+                self.skipTest(reason="Model is not multimodal")
 
             # No standard model output for seq2seq VLMs yet as they aren't popular
             if config.is_encoder_decoder or config.get_text_config(decoder=True).is_encoder_decoder:
-                continue
+                self.skipTest(reason="Model is encoder-decoder for which we don't have standards enforced")
 
             inputs_dict["output_hidden_states"] = True
             inputs_dict["output_attentions"] = True
