@@ -28,7 +28,11 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, ModelOutput
+from ...modeling_outputs import (
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import (
@@ -107,19 +111,16 @@ class GraniteSpeechPlusPreTrainedModel(PreTrainedModel):
             init.copy_(module.attention_dists, attention_dists)
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for Granite Speech outputs, with hidden states and attentions.
-    """
-)
+@auto_docstring
 @dataclass
-class GraniteSpeechPlusModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Projected audio hidden states.
-    """
-
-    audio_hidden_states: torch.Tensor | None = None
+class GraniteSpeechPlusModelOutputWithPast(MultimodalBaseModelOutputWithPast):
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.audio_outputs.pooler_output
 
 
 @auto_docstring(
@@ -237,17 +238,17 @@ class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel):
             llm_input_ids[is_audio_idx] = 0
             inputs_embeds = self.get_input_embeddings()(llm_input_ids)
 
-        audio_embeds = None
+        audio_outputs = None
         if input_features is not None:
             if input_features.dtype != self.dtype:
                 input_features = input_features.to(self.dtype)
             # Get the audio features from the encoder / projector
-            audio_embeds = self.get_audio_features(input_features, return_dict=True).pooler_output
+            audio_outputs = self.get_audio_features(input_features, return_dict=True)
 
             # Merge the audio features into the LLM embeddings
             inputs_embeds = self.get_merged_audio_embeddings(
                 input_ids=input_ids,
-                audio_features=audio_embeds,
+                audio_features=audio_outputs.pooler_output,
                 input_features_mask=input_features_mask,
             )
 
@@ -265,7 +266,7 @@ class GraniteSpeechPlusModel(GraniteSpeechPlusPreTrainedModel):
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=audio_embeds,
+            audio_outputs=audio_outputs,
         )
 
 
@@ -480,33 +481,16 @@ class GraniteSpeechPlusCTCEncoder(GraniteSpeechPlusPreTrainedModel):
         return BaseModelOutputWithPooling(last_hidden_state=hidden_states)
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for Granite Speech causal language model (or autoregressive) outputs.
-    """
-)
+@auto_docstring
 @dataclass
-class GraniteSpeechPlusCausalLMOutputWithPast(ModelOutput):
-    r"""
-    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss (for next-token prediction).
-    logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
-
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `cache` input) to speed up sequential decoding.
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Projected audio hidden states.
-    """
-
-    loss: torch.Tensor | None = None
-    logits: torch.Tensor | None = None
-    cache: Cache | None = None
-    hidden_states: tuple[torch.Tensor] | None = None
-    attentions: tuple[torch.Tensor] | None = None
-    audio_hidden_states: torch.Tensor | None = None
+class GraniteSpeechPlusCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.audio_outputs.pooler_output
 
 
 @auto_docstring(
@@ -599,7 +583,7 @@ class GraniteSpeechPlusForConditionalGeneration(GraniteSpeechPlusPreTrainedModel
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=outputs.audio_hidden_states,
+            audio_outputs=outputs.audio_outputs,
         )
 
     def generate(self, *args, **kwargs) -> torch.LongTensor:

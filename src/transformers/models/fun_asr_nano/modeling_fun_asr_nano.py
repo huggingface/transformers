@@ -30,10 +30,22 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, BaseModelOutputWithPooling, ModelOutput
+from ...modeling_outputs import (
+    BaseModelOutput,
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_available, torch_compilable_check
+from ...utils import (
+    TransformersKwargs,
+    auto_docstring,
+    can_return_tuple,
+    is_torch_available,
+    logging,
+    torch_compilable_check,
+)
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
@@ -43,6 +55,9 @@ from .configuration_fun_asr_nano import FunAsrNanoAdaptorConfig, FunAsrNanoConfi
 
 if is_torch_available():
     import torch
+
+
+logger = logging.get_logger(__name__)
 
 
 @auto_docstring
@@ -376,14 +391,16 @@ class FunAsrNanoMultiModalProjector(nn.Module):
         return hidden_states
 
 
+@auto_docstring
 @dataclass
-class FunAsrNanoModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Projected audio hidden states.
-    """
-
-    audio_hidden_states: torch.Tensor | None = None
+class FunAsrNanoModelOutputWithPast(MultimodalBaseModelOutputWithPast):
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.audio_outputs.pooler_output
 
 
 @auto_docstring(
@@ -489,17 +506,16 @@ class FunAsrNanoModel(FunAsrNanoPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        audio_embeds = None
+        audio_outputs = None
         if input_features is not None and input_ids is not None:
-            audio_embeds = self.get_audio_features(input_features, input_features_mask, return_dict=True).pooler_output
+            audio_outputs = self.get_audio_features(input_features, input_features_mask, return_dict=True)
+            audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, audio_features=audio_embeds
             )
-            inputs_embeds = inputs_embeds.masked_scatter(
-                special_audio_mask, audio_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-            )
+            inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_embeds)
 
         outputs = self.language_model(
             inputs_embeds=inputs_embeds,
@@ -510,39 +526,19 @@ class FunAsrNanoModel(FunAsrNanoPreTrainedModel):
             **kwargs,
         )
 
-        return FunAsrNanoModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            audio_hidden_states=audio_embeds,
-        )
+        return FunAsrNanoModelOutputWithPast(**outputs, audio_outputs=audio_outputs)
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for FunAsrNano causal language model (or autoregressive) outputs.
-    """
-)
+@auto_docstring
 @dataclass
-class FunAsrNanoCausalLMOutputWithPast(ModelOutput):
-    r"""
-    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss (for next-token prediction).
-    logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores of the language modeling head.
-    cache (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance.
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Hidden states of the audio encoder after projection.
-    """
-
-    loss: torch.Tensor | None = None
-    logits: torch.Tensor | None = None
-    cache: Cache | None = None
-    hidden_states: tuple[torch.Tensor] | None = None
-    attentions: tuple[torch.Tensor] | None = None
-    audio_hidden_states: torch.Tensor | None = None
+class FunAsrNanoCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.audio_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.audio_outputs.pooler_output
 
 
 @auto_docstring(
@@ -624,7 +620,7 @@ class FunAsrNanoForConditionalGeneration(FunAsrNanoPreTrainedModel, GenerationMi
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            audio_hidden_states=outputs.audio_hidden_states,
+            audio_outputs=outputs.audio_outputs,
         )
 
 
