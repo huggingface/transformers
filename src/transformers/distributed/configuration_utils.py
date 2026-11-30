@@ -204,10 +204,9 @@ class DistributedConfig:
         if self.sp_size > 1:
             if not is_torch_greater_or_equal("2.9"):
                 raise OSError("Sequence parallelism requires `torch>=2.9`.")
-            unsupported = [name for name in ("pp_size", "fsdp_size", "tp_size", "ep_size") if getattr(self, name) > 1]
-            if unsupported:
+            if self.pp_size * self.fsdp_size * self.tp_size * self.ep_size > 1:
                 raise ValueError(
-                    f"Sequence parallelism (`sp_size={self.sp_size}`) is not supported yet with `{unsupported[0]}`. "
+                    "Sequence parallelism is not supported yet with `pp_size`, `fsdp_size`, `tp_size`, or `ep_size`. "
                     "Use `DistributedConfig(sp_size=N)`."
                 )
 
