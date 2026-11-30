@@ -1008,6 +1008,44 @@ class CustomPipelineTest(unittest.TestCase):
         )
 
     @require_torch
+    def test_custom_pipeline_keeps_its_model_class(self):
+        import transformers.pipelines as pipelines_module
+
+        class FakeConfig:
+            custom_pipelines = {
+                "decision": {
+                    "impl": "custom_pipeline.CustomDecisionPipeline",
+                    "pt": ("AutoModelForCausalLM",),
+                }
+            }
+
+        class FakeDecisionModel:
+            pass
+
+        class StopModelLoad(Exception):
+            pass
+
+        with (
+            mock.patch.object(pipelines_module, "resolve_revision", return_value="fake-revision"),
+            mock.patch.object(
+                pipelines_module,
+                "MODEL_FOR_DECISION_MAPPING",
+                {FakeConfig: FakeDecisionModel},
+            ),
+            mock.patch.object(pipelines_module, "load_model", side_effect=StopModelLoad) as load_model,
+        ):
+            with self.assertRaises(StopModelLoad):
+                pipelines_module.pipeline(
+                    "decision",
+                    model="fake-model",
+                    config=FakeConfig(),
+                    pipeline_class=mock.Mock(),
+                    trust_remote_code=True,
+                )
+
+        self.assertEqual(load_model.call_args.kwargs["model_classes"], (transformers_module.AutoModelForCausalLM,))
+
+    @require_torch
     def test_cached_pipeline_has_minimum_calls_to_head(self):
         # Make sure we have cached the pipeline.
         _ = pipeline("text-classification", model="hf-internal-testing/tiny-random-bert")
