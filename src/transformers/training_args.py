@@ -2856,6 +2856,9 @@ class TrainingArguments:
                 str(self.fsdp_config["activation_checkpointing"]).lower()
             )
 
+        if "ignored_modules" in self.fsdp_config:
+            fsdp_plugin_args["ignored_modules"] = self.fsdp_config["ignored_modules"]
+
         if fsdp_version == 2:
             fsdp_plugin_args["reshard_after_forward"] = str_to_bool(
                 str(self.fsdp_config.get("reshard_after_forward", True)).lower()
