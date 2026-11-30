@@ -16,7 +16,7 @@ limitations under the License.
 ⚠️ Note that this file is in Markdown but contain specific syntax for our doc-builder (similar to MDX) that may not be rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-28.*
+*This model was contributed to Hugging Face Transformers on 2026-12-01.*
 
 
 # LoMa
@@ -43,9 +43,8 @@ The original code is available in the [LoMa repository](https://github.com/davno
 ## Usage examples
 
 ```python
-import requests
 import torch
-from PIL import Image
+from datasets import load_dataset
 
 from transformers import AutoImageProcessor, AutoModelForKeypointMatching
 
@@ -53,9 +52,8 @@ checkpoint = "Falcon7211/loma-b"
 image_processor = AutoImageProcessor.from_pretrained(checkpoint)
 model = AutoModelForKeypointMatching.from_pretrained(checkpoint, dtype="auto", device_map="auto").eval()
 
-url_0 = "https://raw.githubusercontent.com/magicleap/SuperGluePretrainedNetwork/refs/heads/master/assets/phototourism_sample_images/united_states_capitol_98169888_3347710852.jpg"
-url_1 = "https://raw.githubusercontent.com/magicleap/SuperGluePretrainedNetwork/refs/heads/master/assets/phototourism_sample_images/united_states_capitol_26757027_6717084061.jpg"
-images = [Image.open(requests.get(url, stream=True).raw).convert("RGB") for url in (url_0, url_1)]
+dataset = load_dataset("hf-internal-testing/image-matching-test-dataset", split="train")
+images = [dataset[0]["image"], dataset[1]["image"]]
 
 inputs = image_processor(images=images, return_tensors="pt").to(model.device)
 with torch.inference_mode():
