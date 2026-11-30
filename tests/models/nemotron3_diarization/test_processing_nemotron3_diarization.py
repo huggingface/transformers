@@ -182,3 +182,36 @@ class Nemotron3DiarizationProcessorTest(unittest.TestCase):
                 torch.testing.assert_close(
                     last.input_features[0], full.input_features[0, frame_idx:num_frames], atol=1e-4, rtol=1e-4
                 )
+
+    def test_conversion_keeps_checkpoint_mel_precision(self):
+        """
+        The `.nemo` checkpoint stores the mel filter bank and the STFT window in bfloat16, and NeMo computes the features
+        with these rounded constants: the converted feature extractor rounds its own constants to the same dtype.
+        """
+        from transformers.models.nemotron3_diarization.convert_nemotron3_diarization_to_hf import (
+            build_feature_extractor,
+        )
+
+        nemo_config = {
+            "preprocessor": {
+                "sample_rate": 16000,
+                "features": 128,
+                "window_stride": 0.01,
+                "window_size": 0.025,
+                "n_fft": 512,
+                "normalize": "NA",
+            }
+        }
+        audio = np.random.RandomState(0).randn(16000).astype(np.float32)
+        features = {}
+        for dtype in (torch.float32, torch.bfloat16):
+            state_dict = {
+                "preprocessor.featurizer.fb": torch.zeros(1, 128, 257, dtype=dtype),
+                "preprocessor.featurizer.window": torch.zeros(400, dtype=dtype),
+            }
+            feature_extractor = build_feature_extractor(nemo_config, state_dict)
+            self.assertEqual(feature_extractor.mel_filters_dtype, str(dtype).removeprefix("torch."))
+            features[dtype] = feature_extractor(audio, sampling_rate=16000)["input_features"]
+        self.assertFalse(
+            torch.equal(torch.as_tensor(features[torch.float32]), torch.as_tensor(features[torch.bfloat16]))
+        )

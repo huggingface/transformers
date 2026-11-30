@@ -146,10 +146,12 @@ def build_config(nemo_config: dict) -> Nemotron3DiarizationConfig:
     )
 
 
-def build_feature_extractor(nemo_config: dict) -> NemotronAsrStreamingFeatureExtractor:
+def build_feature_extractor(nemo_config: dict, state_dict: dict) -> NemotronAsrStreamingFeatureExtractor:
     """
     The NeMo mel front-end of this checkpoint is the one NemotronAsrStreaming already implements: un-normalized
-    log-mel features with a `center` switch for streaming chunks.
+    log-mel features with a `center` switch for streaming chunks. The checkpoint stores the mel filter bank and the
+    STFT window in a reduced precision and NeMo computes the features with those rounded constants: the extractor
+    rounds its own float32 constants the same way.
     """
     preprocessor = nemo_config["preprocessor"]
     sampling_rate = preprocessor["sample_rate"]
@@ -162,6 +164,7 @@ def build_feature_extractor(nemo_config: dict) -> NemotronAsrStreamingFeatureExt
         n_fft=preprocessor["n_fft"],
         win_length=int(round(preprocessor["window_size"] * sampling_rate)),
         preemphasis=preprocessor.get("preemph", 0.97),
+        mel_filters_dtype=str(state_dict["preprocessor.featurizer.fb"].dtype).removeprefix("torch."),
     )
 
 
@@ -179,7 +182,7 @@ def main(nemo_path: str | None, model_id: str, output_dir: str):
     model.load_state_dict(convert_state_dict(state_dict), strict=True)
     model.save_pretrained(output_dir)
     processor = Nemotron3DiarizationProcessor(
-        feature_extractor=build_feature_extractor(nemo_config),
+        feature_extractor=build_feature_extractor(nemo_config, state_dict),
         subsampling_factor=config.audio_config.subsampling_factor,
         # the model-card modes, written out so that the checkpoint is their source of truth
         streaming_modes=DEFAULT_STREAMING_MODES,
