@@ -201,11 +201,8 @@ class TransformersDeviceMesh:
     However, each node then holds a full copy of the expert group and efsdp is the number of copies, which is where FSDP happens for the experts
     i.e: 2 nodes x 8 GPUs -> efsdp = 16 / 8 = 2, one EP group per node, two copies, sharded over efsdp.
 
-    Sequence parallelism adds the `sp` axis, which splits each sequence instead of the batch. The ranks of an `sp`
-    group hold parts of the same batch, so FSDP2 shards over `fsdp` and `sp` together. That needs one mesh dim
-    covering both, `fsdp_sp`, which also has to be sliceable together with `dp_replicate` for HSDP. Torch is
-    deprecating slicing a flattened dim from the root mesh, so `fsdp_sp` is a dim of the root mesh, and `dense` is
-    built by unflattening it into `fsdp` and `sp`.
+    With sequence parallelism, each sp rank processes a slice of the sequence and produces partial weight gradients, so FSDP2 shards
+    and reduces across fsdp and sp together.
     """
 
     def __init__(self, dense_mesh: DeviceMesh, expert_mesh: DeviceMesh, fsdp_sp_mesh: DeviceMesh | None = None):
