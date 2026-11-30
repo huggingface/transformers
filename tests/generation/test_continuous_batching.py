@@ -3075,7 +3075,9 @@ def _tp_reset_prefix_cache_worker(rank: int, model_id: str, attn_implementation:
     sync_group = dist.new_group(backend="gloo")
     manager = model.init_continuous_batching(
         generation_config=GenerationConfig(do_sample=False, max_new_tokens=8),
-        continuous_batching_config=ContinuousBatchingConfig(page_size=32, cpu_group_timeout=120),
+        continuous_batching_config=ContinuousBatchingConfig(
+            page_size=32, auto_switch_to_flash=False, cpu_group_timeout=120
+        ),
     )
     manager.logit_processor.clear()
     manager.start()
@@ -3153,12 +3155,12 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
             skew_seconds=0.25,
         )
 
-    @require_flash_attn
     def test_continuous_batching_tp_reset_prefix_cache(self) -> None:
         """Test that a prefix cache reset asked by one rank is applied on every TP rank before the next requests are
         scheduled, so the ranks keep running the same forward passes."""
+        # sdpa, since flash paged attention needs pages of 256 tokens and the test uses pages of 32
         run_distributed(world_size=self.tp_size, backend="nccl")(_tp_reset_prefix_cache_worker)(
-            model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0", attn_implementation="flash_attention_2"
+            model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0", attn_implementation="sdpa"
         )
 
     @slow
