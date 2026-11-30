@@ -227,7 +227,8 @@ def _data_parallel_rank_and_group(model, distributed_config):
 
     if distributed_config.dp_size == 1:
         return dp_rank, [], 1
-    dims = ("dp_replicate", "fsdp_sp") if dp_replicate_size > 1 else "fsdp_sp"
+    fsdp_dim = "fsdp_sp" if distributed_config.sp_size > 1 else "fsdp"
+    dims = ("dp_replicate", fsdp_dim) if dp_replicate_size > 1 else fsdp_dim
     mesh = mesh_manager.get_mesh(dims)
     return dp_rank, [mesh.get_group(dim) for dim in mesh.mesh_dim_names], distributed_config.dp_size
 
@@ -424,7 +425,7 @@ def _test_save_load_distributed_checkpoint(rank, sp_size):
         dist.barrier()
 
 
-@unittest.skipUnless(is_torch_greater_or_equal("2.10"), "Sequence parallelism requires torch>=2.10")
+@unittest.skipUnless(is_torch_greater_or_equal("2.9"), "Sequence parallelism requires torch>=2.9")
 class TestSequenceParallelConfig(unittest.TestCase):
     def test_refuses_other_parallelisms(self):
         for other in ({"pp_size": 2}, {"tp_size": 2}, {"ep_size": 2}):
@@ -439,7 +440,7 @@ class TestSequenceParallelConfig(unittest.TestCase):
             model._resolve_parallel_plans(DistributedConfig(sp_size=2))
 
 
-@unittest.skipUnless(is_torch_greater_or_equal("2.10"), "Sequence parallelism requires torch>=2.10")
+@unittest.skipUnless(is_torch_greater_or_equal("2.9"), "Sequence parallelism requires torch>=2.9")
 class TestSequenceParallelPlan(unittest.TestCase):
     def test_resolves_the_default_plan(self):
         model = LlamaForCausalLM(_config())
@@ -483,8 +484,8 @@ class TestSequenceParallelModel(unittest.TestCase):
     def setUp(self):
         if torch._C._get_accelerator().type == "mps":
             self.skipTest("Distributed meshes are built on the default accelerator, which MPS cannot back")
-        if not is_torch_greater_or_equal("2.10"):
-            self.skipTest("Sequence parallelism requires torch>=2.10")
+        if not is_torch_greater_or_equal("2.9"):
+            self.skipTest("Sequence parallelism requires torch>=2.9")
 
     def test_matches_unsharded(self):
         for packed in (False, True):
