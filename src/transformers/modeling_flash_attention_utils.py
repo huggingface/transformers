@@ -157,7 +157,7 @@ _unpad_fn = None
 _process_flash_kwargs_fn = None
 _process_with_kvcache_kwargs_fn = None
 # whether the varlen function runs a `qv` input on this device. Unlike `supports_mapping`, MLA layers read it before
-# calling flash, at every forward (see `flash_attn_uses_latents`), so it is a global computed once at load time
+# calling flash, at every forward (see `flash_attn_can_use_latents`), so it is a global computed once at load time
 _flash_supports_qv = False
 # exceptions where hf API doesn't match the original flash attention API
 _hf_api_to_flash_mapping = {
@@ -326,10 +326,12 @@ def lazy_import_flash_attention(
 
 def flash_attn_can_use_latents(module: torch.nn.Module) -> bool:
     """
-    Returns True if the given module can and should use latents (as in MLA) for flash attention instead of expanding
-    them. This needs:
-        - fewer queries than keys (decode): latents cost ~3x the FLOPs per query-key pair but spare expanding every key
-        - a working kernel taking `qv` as an argument, with the right dimensions (check function for details)
+    Returns True if the given module can use latents (as in MLA) for flash attention instead of expanding them. Whether
+    it should is up to the caller: latents cost ~3x the FLOPs per query-key pair but spare expanding every key, so they
+    pay off with fewer queries than keys (decode). This needs:
+        - a working kernel taking `qv` as an argument, with dims it takes: FA3 takes rotary dims up to 64 and latent ones
+          from 256 to 512, FA4 only 64 and 512, with a number of heads that divides 128 (it packs at most 128 query
+          heads per key head, in tiles of 128)
         - no autograd, since the FA3 backward ignores `qv` and the FA4 one asserts
         - the weight of `kv_b_proj` itself: a plain linear layer in half precision, not offloaded (on the meta device)
     """
@@ -715,7 +717,7 @@ def _process_flash_attention_kwargs(
             The number of cache tokens per sequence. Used by paged flash to know how much KV cache to read and write.
         qv (`torch.Tensor`, *optional*):
             A second query part, scored against the values, with the value head dim. MLA layers attending to their
-            latents directly pass the query part that absorbs the key projection, see `flash_attn_uses_latents`.
+            latents directly pass the query part that absorbs the key projection, see `flash_attn_can_use_latents`.
     Return:
         flash_kwargs (`dict`):
             A dict of kwargs that are requested and supported.

@@ -462,11 +462,12 @@ class MistralLarge4TextAttention(GlmMoeDsaAttention):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         query_states = self.softmax_scaling(query_states, position_ids, head_dim_first=True)
 
-        kv_b_proj_weight = None
-        if flash_attn_can_use_latents(self, seq_length, k_rot.shape[2]):
-            key_states, value_states, kv_b_proj_weight = k_rot, k_pass, self.kv_b_proj.weight
+        # If there are more keys than queries, it's better to use KV latents directly (if it is supported)
+        key_length = k_rot.shape[2]
+        if seq_length < key_length and flash_attn_can_use_latents(self):
+            (key_states, value_states), kv_latent_weight = (k_rot, k_pass), self.kv_b_proj.weight
         else:
-            key_states, value_states = self.expand_kv(k_pass, k_rot)
+            (key_states, value_states), kv_latent_weight = self.expand_kv(k_pass, k_rot), None
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:
@@ -510,7 +511,7 @@ class MistralLarge4TextAttention(GlmMoeDsaAttention):
             scaling=self.scaling,
             indices=sparse_indices,  # consumed by flash_mla_with_kvcache; ignored by eager / SDPA
             position_ids=position_ids,
-            kv_b_proj_weight=kv_b_proj_weight,
+            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 

@@ -383,11 +383,12 @@ class BailingHybridAttention(nn.Module):
             kv_nope, k_rot = cache.update(kv_nope, k_rot, self.layer_idx, kwargs=kwargs)
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
-        kv_b_proj_weight = None
-        if flash_attn_can_use_latents(self, seq_length, k_rot.shape[2]):
-            key_states, value_states, kv_b_proj_weight = k_rot, kv_nope, self.kv_b_proj.weight
+        # If there are more keys than queries, it's better to use KV latents directly (if it is supported)
+        key_length = k_rot.shape[2]
+        if seq_length < key_length and flash_attn_can_use_latents(self):
+            (key_states, value_states), kv_latent_weight = (k_rot, kv_nope), self.kv_b_proj.weight
         else:
-            key_states, value_states = self.expand_kv(kv_nope, k_rot)
+            (key_states, value_states), kv_latent_weight = self.expand_kv(kv_nope, k_rot), None
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -400,7 +401,7 @@ class BailingHybridAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
-            kv_b_proj_weight=kv_b_proj_weight,
+            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 

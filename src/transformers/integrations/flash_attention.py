@@ -62,7 +62,7 @@ def flash_attention_forward(
     value = value.transpose(1, 2)
 
     # MLA layers attending to their latents pass the rotated key as the key, the KV latent as the value and the weight
-    # of `kv_b_proj` (see `flash_attn_uses_latents`)
+    # of `kv_b_proj` (see `flash_attn_can_use_latents`)
     qv = None
     if kv_latent_weight is not None:
         # Tensor parallelism shards `kv_b_proj` by heads, like the query: the local rows hold this rank's heads
@@ -111,7 +111,7 @@ def flash_attention_forward(
         **kwargs,
     )
 
-    # The output of MLA layers is still a latent per head, it still needs to be expanded to the original head dim
+    # The output of MLA layers is still a latent per head, which needs to be expanded to the original head dim
     if qv is not None:
         attn_output = torch.einsum("bshr,hvr->bshv", attn_output, value_weight)
     # If we padded the value, crop the output to the original head dim
