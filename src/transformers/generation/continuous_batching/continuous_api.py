@@ -1265,22 +1265,30 @@ class ContinuousBatchingManager:
         probe_config = deepcopy(self.continuous_batching_config)
         probe_config.cpu_offload_space = 0.0  # a CPU swap pool would fault the measurements
         probe_config.num_blocks = ModelRunner.infer_probe_num_blocks(probe_config)
-        probe = self._build_cache_and_batch_processor(cache_tensor_meta, probe_config)
+        try:
+            probe = self._build_cache_and_batch_processor(cache_tensor_meta, probe_config)
 
-        # The probe gives details about cache geometry
-        bytes_per_cache_token = probe.inputs_and_outputs.bytes_per_cache_token()
+            # The probe gives details about cache geometry
+            bytes_per_cache_token = probe.inputs_and_outputs.bytes_per_cache_token()
 
-        # And if memory tracking is available, we can measure static and transient memory usage
-        probe_static_bytes, pre_lm_head_peak, read_cost, lm_head_peak = None, 0.0, 0.0, 0.0
+            # And if memory tracking is available, we can measure static and transient memory usage
+            probe_static_bytes, pre_lm_head_peak, read_cost, lm_head_peak = None, 0.0, 0.0, 0.0
 
-        if memory_before_probe is not None:
-            # Static cost
-            memory_after_probe = pop_peak_memory(self.model.device)
-            if memory_after_probe is None:
-                raise RuntimeError(f"The peak of allocated memory stopped being tracked on {self.model.device}.")
-            probe_static_bytes = memory_after_probe[0] - memory_before_probe[0]
-            # Transient cost, measured by running a few forwards
-            pre_lm_head_peak, read_cost, lm_head_peak = probe.model_runner.measure_batch_activations(self.model)
+            if memory_before_probe is not None:
+                # Static cost
+                memory_after_probe = pop_peak_memory(self.model.device)
+                if memory_after_probe is None:
+                    raise RuntimeError(f"The peak of allocated memory stopped being tracked on {self.model.device}.")
+                probe_static_bytes = memory_after_probe[0] - memory_before_probe[0]
+                # Transient cost, measured by running a few forwards
+                pre_lm_head_peak, read_cost, lm_head_peak = probe.model_runner.measure_batch_activations(self.model)
+        # The probe is not bounded by `max_memory_percent`, so the device itself can run out of memory
+        except torch.OutOfMemoryError as error:
+            raise MemoryError(
+                f"Not enough memory for the sizing probe, which runs batches of {probe_config.max_batch_tokens} tokens "
+                f"on a cache of {probe_config.num_blocks * probe_config.page_size} tokens. Lower `max_batch_tokens` or "
+                "`max_requests_per_batch`, or set `num_blocks` to size the cache yourself and skip the probe."
+            ) from error
 
         # If CUDA graphs are on, we reserve the memory needed for activation in one go to avoid fragmentation
         scale = 1 + ModelRunner.graph_pool_slack if self.continuous_batching_config.cuda_graph_booleans[0] else 1
