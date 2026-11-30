@@ -640,32 +640,32 @@ def _best_experts_implementation(
     # Experts hit by tokens routed uniformly
     experts_hit = num_experts * (1 - (1 - top_k / num_experts) ** num_tokens)
     # `batched_mm` copies one expert per token and top-k slot and reads the copies back
-    batched_gpu_seconds = 3 * num_tokens * top_k * expert_bytes / bandwidth
-    grouped_gpu_seconds = experts_hit * expert_bytes / bandwidth
+    batched_gpu_latency = 3 * num_tokens * top_k * expert_bytes / bandwidth
+    grouped_gpu_latency = experts_hit * expert_bytes / bandwidth
 
     if compiling and not grouped_mm_syncs:
         # The graph may be replayed in a CUDA graph (`generate`'s compiled decoding): no host work left, and ~5 us per
         # kernel on the GPU, of which `batched_mm` launches 9 and `grouped_mm` 7
-        graph_kernel_seconds = 5e-6
-        batched_seconds = batched_gpu_seconds + 9 * graph_kernel_seconds
-        grouped_seconds = grouped_gpu_seconds + 7 * graph_kernel_seconds
+        graph_kernel_latency = 5e-6
+        batched_latency = batched_gpu_latency + 9 * graph_kernel_latency
+        grouped_latency = grouped_gpu_latency + 7 * graph_kernel_latency
     else:
         # In eager, a decoder layer launches ~64 kernels outside its experts, ~12 us each from Python (measured: 63-66,
         # and 9-16 us on six host CPUs). `batched_mm` adds 9 and never syncs, so its layer costs max(host, GPU) time.
         # `grouped_mm` adds 18 and its matmuls: 2 with a native kernel, else ~2.5 per expert hit from torch's C++ loop
         # (~7 us each) and a sync, which leaves the GPU idle while the host launches: host and GPU times add up.
-        kernels_outside_experts, kernel_seconds, cpp_kernel_seconds = 64, 12e-6, 7e-6
-        batched_host_seconds = (kernels_outside_experts + 9) * kernel_seconds
-        grouped_host_seconds = (kernels_outside_experts + 18) * kernel_seconds
-        batched_seconds = max(batched_host_seconds, batched_gpu_seconds)
+        kernels_outside_experts, kernel_launch_latency, cpp_kernel_launch_latency = 64, 12e-6, 7e-6
+        batched_launch_latency = (kernels_outside_experts + 9) * kernel_launch_latency
+        grouped_launch_latency = (kernels_outside_experts + 18) * kernel_launch_latency
+        batched_latency = max(batched_launch_latency, batched_gpu_latency)
         if grouped_mm_syncs:
-            grouped_matmul_seconds = 2.5 * experts_hit * cpp_kernel_seconds
-            grouped_seconds = grouped_host_seconds + grouped_matmul_seconds + grouped_gpu_seconds
+            grouped_matmul_launch_latency = 2.5 * experts_hit * cpp_kernel_launch_latency
+            grouped_latency = grouped_launch_latency + grouped_matmul_launch_latency + grouped_gpu_latency
         else:
-            grouped_matmul_seconds = 2 * kernel_seconds
-            grouped_seconds = max(grouped_host_seconds + grouped_matmul_seconds, grouped_gpu_seconds)
+            grouped_matmul_launch_latency = 2 * kernel_launch_latency
+            grouped_latency = max(grouped_launch_latency + grouped_matmul_launch_latency, grouped_gpu_latency)
 
-    return "batched_mm" if batched_seconds < grouped_seconds else "grouped_mm"
+    return "batched_mm" if batched_latency < grouped_latency else "grouped_mm"
 
 
 def _default_apply_gate(self, gate_up_out: torch.Tensor) -> torch.Tensor:
