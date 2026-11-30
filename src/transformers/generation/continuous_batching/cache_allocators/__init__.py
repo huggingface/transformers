@@ -1,5 +1,6 @@
 from .cache_allocator import CacheAllocator
 from .cache_pool import CachePool
+from .compressed_latents import MLACacheAllocator
 from .full_attention import FullAttentionCacheAllocator, RowSpec
 from .indexed_attention import IndexedAttentionCacheAllocator
 from .sliding_attention import SlidingAttentionCacheAllocator
@@ -16,6 +17,7 @@ LINEAR_ATTENTION = StateCacheAllocator.layer_type
 __all__ = [
     "FullAttentionCacheAllocator",
     "IndexedAttentionCacheAllocator",
+    "MLACacheAllocator",
     "RowSpec",
     "StateCacheAllocator",
     "StateSpec",
