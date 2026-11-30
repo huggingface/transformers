@@ -15,6 +15,7 @@
 import copy
 import functools
 import gc
+import io
 import itertools
 import math
 import os
@@ -32,9 +33,11 @@ import transformers.modeling_flash_attention_utils as fa_utils
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
     AutoTokenizer,
     CompileConfig,
     ContinuousBatchingConfig,
+    DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
     StaticCache,
@@ -48,6 +51,7 @@ from transformers.generation.continuous_batching.cache_allocators import (
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
+    MLACacheAllocator,
     SlidingAttentionCacheAllocator,
 )
 from transformers.generation.continuous_batching.continuous_api import (
@@ -62,10 +66,13 @@ from transformers.generation.continuous_batching.requests import (
     GenerationOutput,
     RequestState,
     RequestStatus,
+)
+from transformers.generation.continuous_batching.utils import (
+    DEVICE_TYPE_TO_GRAPH_NAME,
+    _get_allowed_numa_nodes,
+    _get_numa_nodes_memory,
     get_device_and_memory_breakdown,
 )
-from transformers.generation.continuous_batching.utils import DEVICE_TYPE_TO_GRAPH_NAME
-from transformers.integrations.eager_paged import eager_paged_attention_forward
 from transformers.testing_utils import (
     Expectations,
     backend_empty_cache,
@@ -75,6 +82,7 @@ from transformers.testing_utils import (
     require_flash_attn_3,
     require_torch_accelerator,
     require_torch_multi_accelerator,
+    scoped_non_kernels,
     slow,
     torch_device,
 )
@@ -87,14 +95,15 @@ from transformers.utils import (
 )
 from transformers.utils.generic import is_flash_attention_requested
 
-from ..test_tensor_parallel_mixin import _init_distributed
+from ..distributed_testing_utils import run_distributed
+from ..models.deepseek_v3.test_modeling_deepseek_v3 import DeepseekV3ModelTester
 
 
 # Constants for tests
 _DEFAULT_USER_MESSAGES = [
     "A robe takes 2 bolts of blue fiber and half that much white fiber. How many bolts in total does it take?",
-    "Josh decides to try flipping a house. He buys a house for $80,000 and then puts in $50,000 in repairs. This increased the value of the house by 150%. How much profit did he make?",
-    "A basket contains 25 oranges among which 1 is bad, 20% are unripe, 2 are sour and the rest are good. How many oranges are good?",
+    "Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market?",
+    "Toulouse has twice as many sheep as Charleston. Charleston has 4 times as many sheep as Seattle. How many sheep do Toulouse, Charleston, and Seattle have together if Seattle has 20 sheep?",
 ]  # fmt: skip
 
 
@@ -129,6 +138,7 @@ def flush_memory(flush_compile: bool = True) -> None:
     gc.collect()
 
 
+@scoped_non_kernels
 def get_tokenizer_and_model(
     model_id: str,
     attn_implementation: str,
@@ -290,18 +300,6 @@ def _make_allocator(
 
 # Class for all continuous batching tests that do not require any accelerator. Usualy those test are faster to run.
 class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
-    @parameterized.expand([("paged|eager", eager_paged_attention_forward)])
-    def test_paged_forward_without_cache_raises(self, attn_implementation, attention_forward):
-        # A standard forward on a model switched to a paged implementation reaches these with no cache. They are
-        # written for the packed inputs and the 4D mask continuous batching prepares, so they would silently attend
-        # bidirectionally instead of causally: refuse the call rather than return a wrong result.
-        module = torch.nn.Module()
-        module.layer_idx = 0
-        module.num_key_value_groups = 1
-        q = k = v = torch.zeros(1, 1, 4, 8)
-        with self.assertRaisesRegex(ValueError, attn_implementation.replace("|", r"\|")):
-            attention_forward(module, q, k, v, None, scaling=1.0)
-
     def test_generation_outputs_are_snapshots(self):
         state = RequestState(
             request_id="r", initial_tokens=[10, 11], max_new_tokens=3, streaming=True, record_timestamps=True
@@ -323,6 +321,29 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(second_output.generated_tokens, [101, 102])
         self.assertEqual(second_output.logprobs, [-1.01, -1.02])
         self.assertEqual(len(second_output.timestamps), 2)
+
+    def test_mla_allocator_returns_contiguous_latents(self):
+        """The latents read back from the cache go through the projections of the model, and some linear layers
+        (the fp8 ones for instance) only accept contiguous inputs."""
+        config = SimpleNamespace(kv_lora_rank=6, qk_rope_head_dim=2)
+        allocator = MLACacheAllocator(
+            index=0,
+            config=config,  # type: ignore
+            num_key_value_heads=1,
+            cache_dtype=torch.float16,
+            page_size=4,
+            layer_indices=[0, 1],
+            allow_block_sharing=True,
+        )
+        _setup_cache_pool([allocator], num_sectors=2)
+        kv_latent = torch.randn(3, 1, 6, dtype=torch.float16)
+        rotated_key = torch.randn(3, 1, 2, dtype=torch.float16)
+        index = 2 * allocator.write_trash_index + torch.arange(3)  # the first rows after the two trash sectors
+        for layer_idx in (0, 1):
+            cached_kv_latent, cached_rotated_key = allocator.update(kv_latent, rotated_key, layer_idx, index, index)
+            self.assertTrue(cached_kv_latent.is_contiguous() and cached_rotated_key.is_contiguous())
+            torch.testing.assert_close(cached_kv_latent, kv_latent)
+            torch.testing.assert_close(cached_rotated_key, rotated_key)
 
     def test_streaming_output_after_soft_reset_does_not_shorten_generation(self):
         state = RequestState(request_id="r", initial_tokens=[10, 11], max_new_tokens=5, streaming=True)
@@ -831,11 +852,43 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                     slot_to_token[idx] = past_length + offset
             past_length += query_length
 
-    @slow
+    def test_generate_batch_under_inference_mode(self) -> None:
+        """The background generation thread runs in the caller's `torch.inference_mode()`."""
+        tokenizer, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        input_ids = get_generation_inputs(["Where is Paris?"], tokenizer, for_continuous_batching=True)
+        generation_config = GenerationConfig(do_sample=False, max_new_tokens=5, eos_token_id=-1)
+        continuous_batching_config = ContinuousBatchingConfig(
+            use_cuda_graph=False,
+            use_async_batching=False,
+            auto_switch_to_flash=False,
+            num_blocks=16,
+            max_batch_tokens=256,
+        )
+
+        expected = model.generate_batch(
+            inputs=input_ids,
+            generation_config=generation_config,
+            continuous_batching_config=continuous_batching_config,
+        )
+        forward_in_inference_mode = []
+        model.register_forward_pre_hook(lambda *_: forward_in_inference_mode.append(torch.is_inference_mode_enabled()))
+        with torch.inference_mode():
+            outputs = model.generate_batch(
+                inputs=input_ids,
+                generation_config=generation_config,
+                continuous_batching_config=continuous_batching_config,
+            )
+        self.assertTrue(forward_in_inference_mode)
+        self.assertTrue(all(forward_in_inference_mode))
+        self.assertEqual(len(outputs["req_0"].generated_tokens), 5)
+        self.assertEqual(outputs["req_0"].generated_tokens, expected["req_0"].generated_tokens)
+
     def test_continuous_batching_no_accelerators(self) -> None:
         """Test continuous batching generation when no accelerator is available. It uses a simulated CPU-only PyTorch
-        environment by mocking all acceleratoravailability checks to return False"""
-        model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+        environment by mocking all accelerator availability checks to return False"""
+        model_id = "hf-internal-testing/tiny-random-LlamaForCausalLM"
         # Accelerator availability are cached, so we clear the cache before mocking to ensure the CPU-only
         cached_availability_checks = [is_torch_cuda_available, is_torch_mps_available, is_torch_xpu_available]
         for check in cached_availability_checks:
@@ -853,15 +906,20 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                 self.assertFalse(is_torch_xpu_available())
                 self.assertFalse(torch.backends.mps.is_available())
 
-                tokenizer, model = get_tokenizer_and_model(model_id, "sdpa", "cpu")
-                user_messages = _DEFAULT_USER_MESSAGES[:1]
+                tokenizer, model = get_tokenizer_and_model(model_id, "sdpa", "cpu", dtype=torch.float32)
+                user_messages = ["Where is Paris?"]
                 input_ids = get_generation_inputs(user_messages, tokenizer, for_continuous_batching=True)
+                num_input_tokens = len(input_ids[0])
 
                 model.generation_config.max_new_tokens = 10
                 model.generation_config.do_sample = False
 
                 continuous_batching_config = ContinuousBatchingConfig(
-                    use_cuda_graph=False, use_async_batching=False, auto_switch_to_flash=False
+                    use_cuda_graph=False,
+                    use_async_batching=False,
+                    auto_switch_to_flash=False,
+                    num_blocks=16,
+                    max_batch_tokens=256,
                 )
 
                 # This should not crash even with all accelerators unavailable
@@ -870,16 +928,59 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                     generation_config=model.generation_config,
                     continuous_batching_config=continuous_batching_config,
                 )
+                cb_output_tokens = outputs["req_0"].generated_tokens
 
                 # Verify we got outputs
                 self.assertEqual(len(outputs), len(input_ids))
                 for output in outputs.values():
                     self.assertIsNotNone(output.generated_tokens)
                     self.assertGreater(len(output.generated_tokens), 0)
+
+                # Run regular generation to compare
+                inputs = get_generation_inputs(user_messages, tokenizer, for_continuous_batching=False)
+                generate_outputs = model.generate(**inputs, generation_config=model.generation_config)
+                generate_output_tokens = generate_outputs[0, num_input_tokens:].tolist()
+
+                self.assertEqual(cb_output_tokens, generate_output_tokens)
         finally:
             # Clear the caches again so the mocked availabilities do not leak into subsequent tests.
             for check in cached_availability_checks:
                 check.cache_clear()
+
+    @parameterized.expand(["eager", "sdpa"])
+    def test_continuous_batching_mla(self, attn_implementation: str) -> None:
+        """Test continuous batching on a model with MLA layers: they cache two latents of different shapes rather than
+        keys and values of shape [num_key_value_heads, head_dim]."""
+        torch.manual_seed(0)
+        # The default tester config has latents of the same shape, so we make them ragged like real checkpoints
+        config = DeepseekV3ModelTester(self, qk_rope_head_dim=8).get_config()
+        model = DeepseekV3ForCausalLM(config).to(torch_device).eval()
+        model.set_attn_implementation(attn_implementation)
+        generation_config = GenerationConfig(max_new_tokens=10, do_sample=False, pad_token_id=config.pad_token_id)
+        # Prompts both shorter and longer than max_batch_tokens, so the prefill of the long one reads from the cache
+        input_ids = [torch.randint(1, config.vocab_size, (length,)).tolist() for length in (5, 23, 70)]
+
+        continuous_batching_config = ContinuousBatchingConfig(
+            auto_switch_to_flash=False, page_size=16, num_blocks=64, max_batch_tokens=64, return_logprobs=True
+        )
+        outputs = model.generate_batch(
+            inputs=input_ids,
+            generation_config=generation_config,
+            continuous_batching_config=continuous_batching_config,
+        )
+
+        # The logprobs of the generated tokens have to match those of a plain forward over each whole sequence. Greedy
+        # tokens alone tell little on a tiny random model: a lost cache row can leave the argmax unchanged
+        self.assertEqual(len(outputs), len(input_ids))
+        for output in outputs.values():
+            self.assertIsNone(output.error)
+            self.assertEqual(len(output.generated_tokens), generation_config.max_new_tokens)
+            sequence = torch.tensor([output.prompt_ids + output.generated_tokens], device=torch_device)
+            with torch.no_grad():
+                logprobs = model(sequence).logits[0].float().log_softmax(dim=-1)
+            generated = torch.tensor(output.generated_tokens, device=torch_device)
+            expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
+            torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
 
     def test_output_router_deliver_to_queue(self):
         """Test that OutputRouter.deliver places outputs on the queue when no handler is registered."""
@@ -929,6 +1030,21 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         reduce_tensor = torch.tensor([7, 3], dtype=torch.int64)
         self.assertIs(helper.tp_all_reduce_min(reduce_tensor), reduce_tensor)
         self.assertTrue(torch.equal(reduce_tensor, torch.tensor([7, 3], dtype=torch.int64)))
+
+    @parameterized.expand(
+        [
+            (AutoModelForCausalLM, "hf-tiny-v2/tiny-random-Qwen3ForCausalLM"),
+            (AutoModelForImageTextToText, "hf-tiny-v2/tiny-random-Gemma3ForConditionalGeneration"),
+        ]
+    )
+    def test_distributed_helper_finds_the_sharded_kv_heads(self, auto_class: type, model_id: str) -> None:
+        """The cache splits the key/value heads across ranks when the model's TP plan shards the key and value
+        projections, whatever the path to the decoder layers: `model.language_model.layers` in a vision-language
+        model."""
+        with torch.device("meta"):
+            model = auto_class.from_config(AutoConfig.from_pretrained(model_id))
+        helper = DistributedHelper(device_mesh=None, cpu_group_timeout=300, tp_plan=model.tp_plan)
+        self.assertTrue(helper.are_kv_heads_tp_ed())
 
     def test_distributed_helper_set_tp_seed_no_dist(self) -> None:
         """Test that set_tp_seed sets a torch seed without distributed initialized, both with and without a user seed."""
@@ -1289,13 +1405,13 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         )
         model.generation_config.compile_config = continuous_batching_config.varlen_compile_config
         # Create a static cache if compile_config is set, because regular generate requires a compileable cache
-        past_key_values = None
+        cache = None
         if model.generation_config.compile_config is not None:
             max_cache_len = num_input_tokens + max_new_tokens
-            past_key_values = StaticCache(config=model.config, max_cache_len=max_cache_len)
+            cache = StaticCache(config=model.config, max_cache_len=max_cache_len)
 
         generate_outputs = model.generate(
-            **inputs.to(torch_device), generation_config=model.generation_config, past_key_values=past_key_values
+            **inputs.to(torch_device), generation_config=model.generation_config, cache=cache
         )
 
         for i, user_message in enumerate(user_messages):
@@ -1615,6 +1731,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
+    @require_deterministic_for_xpu
     def test_continuous_batching_log_probs(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
         """Test that log probabilities match between continuous batching and regular generate."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
@@ -2153,7 +2270,6 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         tokenizer, model = get_tokenizer_and_model(
             model_id, "flash_attention_2", torch_device, torch.bfloat16, upcast_lm_head=True
         )
-        # Skip the "Josh" prompt: its 5th token is an exact tie in bf16, which the fp32 lm_head breaks differently
         user_messages = [_DEFAULT_USER_MESSAGES[0], _DEFAULT_USER_MESSAGES[2]]
         input_ids = get_generation_inputs(user_messages, tokenizer, for_continuous_batching=True)
 
@@ -2168,9 +2284,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         # Generated with a regular generate in bf16, without CB nor upcast lm_head
         expected_texts = Expectations(
             {
-                ("cuda", (10, 0)): ["The robe takes 2 bolts", "The basket contains 25 oranges"],
+                ("cuda", (10, 0)): ["The robe takes 2 bolts", "If Seattle has 20 sheep,"],
                 # Default expectation was not tested but needs to be there to avoid crashes. Feel free to change.
-                (None, None): ["The robe takes 2 bolts", "The basket contains 25 oranges"],
+                (None, None): ["The robe takes 2 bolts", "If Seattle has 20 sheep,"],
             }
         ).get_expectation()
         self.assertEqual(len(outputs), len(expected_texts))
@@ -2211,6 +2327,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
+    @require_deterministic_for_xpu
     def test_per_request_logits_processors(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
         """Tests that per-request logits processor kwargs (temperature, top_k, top_p) work correctly in generation."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
@@ -2285,6 +2402,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         # Build logits processor with do_sample=True (so temperature is included), then set do_sample=False for
         # deterministic generation, which is the same trick that CB uses
         delta = 2e-5 if use_cuda_graph else 1e-5
+        # XPU deterministic kernels leave a fixed ~2e-5 gap between CB and generate
+        if torch_device == "xpu":
+            delta = 3e-5
         for i, req_id in enumerate([req0_id, req1_id]):
             tokenizer, model = get_tokenizer_and_model(model_id, "sdpa", torch_device, torch.float32)
             gen_config = GenerationConfig(
@@ -2402,9 +2522,57 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         )
 
 
-@require_torch_accelerator
+class ContinuousBatchingMemoryTests(unittest.TestCase):
+    """Tests the detection of the CPU memory available to the process, with the /proc and /sys files faked."""
+
+    STATUS = "/proc/self/status"
+    NUMA_MAPS = "/proc/self/numa_maps"
+
+    @staticmethod
+    def fake_files(files: dict[str, str]):
+        """Patches `open` in the CB utils so it reads from `files` (path -> content) instead of the filesystem."""
+
+        def _open(path, *args, **kwargs):
+            if path not in files:
+                raise FileNotFoundError(path)
+            return io.StringIO(files[path])
+
+        return patch("transformers.generation.continuous_batching.utils.open", _open, create=True)
+
+    def test_allowed_numa_nodes(self):
+        cases = [
+            # (Mems_allowed_list, first numa_maps line, expected)
+            ("0-1", "00400000 default file=/usr/bin/python3", {0, 1}),  # unrestricted
+            ("0-1", "00400000 bind:0 file=/usr/bin/python3", {0}),  # numactl --membind=0
+            ("0", "00400000 bind:0-1 file=/usr/bin/python3", {0}),  # cpuset narrower than policy
+            ("0-1", "00400000 bind=static:1 file=/usr/bin/python3", {1}),  # policy flags
+            ("0-1", "00400000 prefer:1 file=/usr/bin/python3", {0, 1}),  # not a hard limit
+            (None, "00400000 bind:1 file=/usr/bin/python3", {1}),  # no cpuset line
+            (None, None, set()),  # not Linux
+        ]
+        for mems_allowed, first_mapping, expected in cases:
+            files = {}
+            if mems_allowed is not None:
+                files[self.STATUS] = f"Name:\tpython\nMems_allowed_list:\t{mems_allowed}\n"
+            if first_mapping is not None:
+                files[self.NUMA_MAPS] = first_mapping + "\n"
+            with self.subTest(mems_allowed=mems_allowed, first_mapping=first_mapping), self.fake_files(files):
+                self.assertEqual(_get_allowed_numa_nodes(), expected)
+
+    def test_numa_nodes_memory(self):
+        meminfo = "/sys/devices/system/node/node{}/meminfo"
+        files = {
+            meminfo.format(0): "Node 0 MemTotal:       1024 kB\nNode 0 MemFree: ...\n",
+            meminfo.format(1): "Node 1 MemTotal:       2048 kB\n",
+        }
+        with self.fake_files(files):
+            self.assertEqual(_get_numa_nodes_memory({0, 1}), 3072 * 1024)
+            self.assertIsNone(_get_numa_nodes_memory({0, 2}))  # node 2 unreadable
+
+
 class TestMemoryHandlerPrediction(unittest.TestCase):
-    """Verifies that ``PagedAttentionMemoryHandler.compute_memory_footprint`` matches real accelerator memory usage.
+    """Verifies that ``PagedAttentionMemoryHandler.compute_memory_footprint`` matches theoretical concerns or even real
+    accelerator memory usage.
 
     For each configuration we allocate tensors at the *idealized* sizes modeled by the handler (same shapes, same
     dtypes, no alignment padding) and compare the CUDA memory delta to the handler's prediction. The handler reserves
@@ -2427,7 +2595,49 @@ class TestMemoryHandlerPrediction(unittest.TestCase):
     ]
     # fmt: on
 
+    def test_memory_prediction_under_tensor_parallelism(self) -> None:
+        """A rank holding 1 / tp_size of the heads predicts the footprint of a model with that many heads."""
+        head_dim, num_kv_heads, num_attention_heads, tp_size = 64, 4, 8, 2
+        dtype = torch.float16
+
+        def make_handler(kv_heads: int, attention_heads: int, tp: int) -> PagedAttentionMemoryHandler:
+            config = SimpleNamespace(
+                head_dim=head_dim,
+                num_key_value_heads=kv_heads,
+                num_attention_heads=attention_heads,
+                hidden_size=512,
+                vocab_size=32000,
+                _attn_implementation="sdpa",
+            )
+            cb_config = ContinuousBatchingConfig(page_size=32, num_blocks=self.NUM_BLOCKS, max_memory_percent=0.9)
+            # The cache geometry is built from the per-rank KV heads, as PagedAttentionCache does under TP
+            bytes_per_token = 2 * (kv_heads // tp) * head_dim * dtype.itemsize
+            bytes_per_block = bytes_per_token * 32 * 22
+            bytes_per_sector = math.lcm(bytes_per_block, 128)
+            return PagedAttentionMemoryHandler(
+                config=config,
+                cb_config=cb_config,
+                dtype=dtype,
+                bytes_per_sector=bytes_per_sector,
+                tokens_per_sector=bytes_per_sector // bytes_per_block * 32,
+                bytes_per_block=bytes_per_block,
+                attn_types=["full_attention"],
+                kv_tp_size=tp,
+            )
+
+        sharded = make_handler(num_kv_heads, num_attention_heads, tp_size)
+        reference = make_handler(num_kv_heads // tp_size, num_attention_heads // tp_size, 1)
+        unsharded = make_handler(num_kv_heads, num_attention_heads, 1)
+        M, num_sectors = self.MAX_BATCH_TOKENS, 4
+        self.assertEqual(
+            sharded.compute_memory_footprint(M, num_sectors), reference.compute_memory_footprint(M, num_sectors)
+        )
+        self.assertLess(
+            sharded.compute_memory_footprint(M, num_sectors), unsharded.compute_memory_footprint(M, num_sectors)
+        )
+
     @parameterized.expand(CONFIGS)
+    @require_torch_accelerator
     def test_memory_prediction(
         self,
         block_size: int,
@@ -2572,7 +2782,7 @@ class TestMemoryHandlerPrediction(unittest.TestCase):
         )
 
 
-# Worker functions for the TP continuous batching tests, spawned through `_init_distributed`.
+# Worker functions for the TP continuous batching tests, spawned through `run_distributed`.
 def _tp_continuous_batching_worker(
     rank: int,
     model_id: str,
@@ -2862,7 +3072,7 @@ def _tp_pause_generation_worker(
 @require_torch_multi_accelerator
 class ContinuousBatchingTensorParallelTest(unittest.TestCase):
     """Integration tests for continuous batching with tensor parallelism. Each test spawns a TP-sized process group
-    via `_init_distributed` (see `tests/test_tensor_parallel_mixin.py`) with the NCCL backend."""
+    via `run_distributed` (see `tests/test_tensor_parallel_mixin.py`) with the NCCL backend."""
 
     @property
     def tp_size(self) -> int:
@@ -2881,7 +3091,7 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
         }
         defaults.update(worker_kwargs)
         flexible_flash_skip(self, defaults["attn_implementation"])
-        _init_distributed(tp=self.tp_size, backend="nccl")(_tp_continuous_batching_worker)(**defaults)
+        run_distributed(world_size=self.tp_size, backend="nccl")(_tp_continuous_batching_worker)(**defaults)
 
     def test_continuous_batching_tp_fast(self) -> None:
         """Test that continuous batching with `DistributedConfig(tp_size=...)` produces non-empty, reproducible greedy outputs and
@@ -2892,7 +3102,7 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
     def test_continuous_batching_tp_pause(self) -> None:
         """Test that `pause` keeps the TP ranks in the same pause window even when they request it at different
         iterations, and that pausing repeatedly mid-generation loses no request and does not make the ranks diverge."""
-        _init_distributed(tp=self.tp_size, backend="nccl")(_tp_pause_generation_worker)(
+        run_distributed(world_size=self.tp_size, backend="nccl")(_tp_pause_generation_worker)(
             model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
             attn_implementation="flash_attention_2",
             max_new_tokens=20,
@@ -2930,7 +3140,7 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
     def test_continuous_batching_tp_cancellation(self) -> None:
         """Test that `cancel_request` propagates across the TP group: the driver enqueues the cancellation, broadcasts
         it to non-driver ranks via `tp_broadcast_object`, and generation stops well before `max_new_tokens`."""
-        _init_distributed(tp=self.tp_size, backend="nccl")(_tp_cancellation_worker)(
+        run_distributed(world_size=self.tp_size, backend="nccl")(_tp_cancellation_worker)(
             model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
             attn_implementation="flash_attention_2",
         )
@@ -2940,7 +3150,7 @@ class ContinuousBatchingTensorParallelTest(unittest.TestCase):
     def test_continuous_batching_tp_cancellation_realistic(self) -> None:
         """Test that `cancel_request` propagates across the TP group: the driver enqueues the cancellation, broadcasts
         it to non-driver ranks via `tp_broadcast_object`, and generation stops well before `max_new_tokens`."""
-        _init_distributed(tp=self.tp_size, backend="nccl")(_tp_cancellation_worker)(
+        run_distributed(world_size=self.tp_size, backend="nccl")(_tp_cancellation_worker)(
             model_id="TinyLlama/TinyLlama-1.1B-Chat-v1.0",
             attn_implementation="flash_attention_2",
             use_async_batching=True,

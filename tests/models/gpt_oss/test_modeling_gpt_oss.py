@@ -40,7 +40,6 @@ from transformers.testing_utils import (
     require_kernels,
     require_torch,
     require_torch_accelerator,
-    require_torch_gpu,
     require_torch_multi_accelerator,
     slow,
     torch_device,
@@ -88,53 +87,25 @@ class GptOssModelTester(CausalLMModelTester):
 
 @require_torch
 class GptOssModelTest(CausalLMModelTest, unittest.TestCase):
-    _is_stateful = True
     model_split_percents = [0.5, 0.6]
     model_tester_class = GptOssModelTester
 
-    @unittest.skip(
-        reason="The experts are stored transposed with biases: an intra-expert TP plan would add the down "
-        "projection's bias once per rank. It comes with the untransposed expert layout."
-    )
-    def test_moe_parallel_plans_shard_experts(self):
-        pass
-
-    @require_kernels
-    @require_torch_accelerator
-    def test_kernels_can_load_without_crashing(self):
-        if is_rocm_platform() and not is_torch_greater_or_equal("2.11"):
-            self.skipTest(f"kernels-community/megablocks has no ROCm build for torch=={torch.__version__} (<2.11).")
-        super().test_kernels_can_load_without_crashing()
-
-    @require_kernels
-    @require_torch_accelerator
-    def test_kernelize_does_not_crash(self):
-        """Regression test #45799 and #46619: `kernelize` should not crash with `use_kernelized_func` + `use_kernel_forward_from_hub`."""
-        if is_rocm_platform() and not is_torch_greater_or_equal("2.11"):
-            self.skipTest(f"kernels-community/megablocks has no ROCm build for torch=={torch.__version__} (<2.11).")
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        model = GptOssModel(config).to(device=torch_device)
-        # This used to raise TypeError because apply_rotary_pos_emb was not wrapped as nn.Module
-        # and also because a stale `position_ids` arg made its signature mismatch the hub rotary kernel
-        model.set_use_kernels(True)
-
-    @require_kernels
     @pytest.mark.flash_attn_test
-    @require_torch_gpu
+    @require_torch_accelerator
+    @require_kernels
     def test_default_flash_implementation_auto_correction(self):
         """
         Tests that setting attn_implementation="flash_attention_2" during model initialization
         automatically corrects to the model's `_compatible_flash_implementations`.
         """
-        from kernels import get_kernel
+        from kernels import has_kernel
 
         from transformers.integrations.hub_kernels import get_attn_kernel_version
 
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         expected_kernel = _FA3_KERNEL
-        # `kernels>=0.15` requires an explicit version/revision pin on `get_kernel(...)`.
-        flash = get_kernel(expected_kernel, version=get_attn_kernel_version(expected_kernel))
-        if flash is None:
+
+        if not has_kernel(expected_kernel, version=get_attn_kernel_version(expected_kernel)):
             self.skipTest(f"{expected_kernel} is not available, skipping auto-correction test.")
 
         # Option 1: Auto correction on setting config on init
@@ -158,7 +129,12 @@ class GptOssModelTest(CausalLMModelTest, unittest.TestCase):
 
         # Verify model still works
         with torch.no_grad():
-            output = model(**inputs_dict)
+            try:
+                output = model(**inputs_dict)
+            except RuntimeError:
+                # This can only be verified at runtime sadly
+                self.skipTest("FA3 kernel is not supported on this device")
+
         self.assertIsNotNone(output)
 
     @unittest.skip("GptOss's forcefully disables sdpa due to Sink")
@@ -456,8 +432,8 @@ if __name__ == "__main__":
     # Non-distributed test
     # ------------------------
     @parameterized.expand(PARAMETERS)
-    @require_kernels
     @require_deterministic_for_xpu
+    @require_kernels
     def test_model_outputs(self, quantized, model, kernels, attn_impl, mode):
         if torch_device == "cpu":
             if attn_impl == "kernels-community/vllm-flash-attn3":

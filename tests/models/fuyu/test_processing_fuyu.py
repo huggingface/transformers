@@ -200,13 +200,35 @@ class FuyuProcessingTest(ProcessorTesterMixin, unittest.TestCase):
 
         image_token = getattr(self, "image_token", "")
         text = [f"This is an image {image_token}"] * len(image_inputs)
-        inputs = processor(
-            text=text, images=image_inputs, padding=True, return_mm_token_type_ids=True, return_tensors="pt"
-        )
+        # Fuyu only downscales to `size`, so the nested one is below the images' size
+        for kwargs in ({}, {"images_kwargs": {"size": {"height": 90, "width": 120}}}):
+            inputs = processor(
+                text=text,
+                images=image_inputs,
+                **kwargs,
+                padding=True,
+                return_text_replacement_offsets=True,
+                return_tensors="pt",
+            )
 
-        num_image_tokens_from_call = inputs.mm_token_type_ids.sum(-1).tolist()
-        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
+            num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
+            num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes, **kwargs)
+            self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
+
+    def test_legacy_processor_inputs(self):
+        """
+        Tests that `return_legacy_image_output` actually takes effect.
+        """
+        processor = self.get_processor()
+        text = self.prepare_text_inputs(batch_size=1, modalities="image")
+        image_inputs = self.prepare_images_inputs(batch_size=1)
+        inputs = processor(text=text, images=image_inputs, return_legacy_image_output=False, return_tensors="pt")
+        self.assertTrue("pixel_values" in inputs)
+        self.assertTrue("image_patches" not in inputs)
+
+        inputs = processor(text=text, images=image_inputs, return_legacy_image_output=True, return_tensors="pt")
+        self.assertTrue("pixel_values" not in inputs)
+        self.assertTrue("image_patches" in inputs)
 
 
 @require_torch
