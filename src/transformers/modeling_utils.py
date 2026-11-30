@@ -3594,52 +3594,51 @@ class PreTrainedModel(
             ):
                 os.remove(full_filename)
 
-        # Save the model
+        # Save the model. The files of a TP/FSDP-sharded model were already written by all ranks.
+        if save_on_this_rank and not is_sharded_model:
+            for shard_file, tensor_names in logging.tqdm(
+                state_dict_split.filename_to_tensors.items(), desc="Writing model shards"
+            ):
+                filename = os.path.join(save_directory, shard_file)
+                shard_state_dict = {}
+                for tensor_name in tensor_names:
+                    # Get the tensor, and remove it from state_dict to avoid keeping the ref
+                    tensor = state_dict.pop(tensor_name)
+
+                    # If the param was offloaded, we need to load it back from disk to resave it. It's a strange pattern,
+                    # but it would otherwise not be contained in the saved shard if we were to simply move the file
+                    # or something
+                    if is_offloaded and tensor.device.type == "meta":
+                        tensor = load_offloaded_parameter(model_to_save, tensor_name)
+
+                    # only do contiguous after it's permuted correctly in case of TP
+                    shard_state_dict[tensor_name] = tensor.contiguous()
+
+                # As explained above, for offloaded scenarios, weight format could not be reverted before due to meta weights,
+                # so do it now after they were loaded onto cpu. For one-weight-to-many operations, it may be an issue, but usually the shards
+                # contain all the necessary params, except if we are quite unlucky on the sharding. The failure surface is (very few models
+                # with one-weight-to-many + offloading to disk + unlucky sharding), so it will almost never happen
+                if is_offloaded and save_original_format and not _hf_peft_config_loaded:
+                    try:
+                        shard_state_dict = revert_weight_conversion(model_to_save, shard_state_dict)
+                        # Save the weight_map, since some names etc may have changed due to conversion compared to initial `state_dict_split`
+                        if state_dict_split.is_sharded:
+                            weight_map.update({k: os.path.basename(shard_file) for k in shard_state_dict.keys()})  # ty: ignore[unresolved-attribute]
+                    except Exception:
+                        raise RuntimeError(
+                            "We could not revert some weight conversions because of offlading, and several weights needed for a single "
+                            "conversion operation living in different shard files. Try reducing `max_shard_size` a bit, or worst case "
+                            "set `save_original_format=False`."
+                        )
+
+                # TODO: it would be very nice to do the writing concurrently, but safetensors never releases the GIL,
+                # so it's not possible for now....
+                # Write the shard to disk
+                safe_save_file(shard_state_dict, filename, metadata=metadata)
+                # Cleanup the data before next loop (important with offloading, so we don't blowup cpu RAM)
+                del shard_state_dict
+
         if save_on_this_rank:
-            # The files of a TP/FSDP-sharded model were already written by all ranks
-            if not is_sharded_model:
-                for shard_file, tensor_names in logging.tqdm(
-                    state_dict_split.filename_to_tensors.items(), desc="Writing model shards"
-                ):
-                    filename = os.path.join(save_directory, shard_file)
-                    shard_state_dict = {}
-                    for tensor_name in tensor_names:
-                        # Get the tensor, and remove it from state_dict to avoid keeping the ref
-                        tensor = state_dict.pop(tensor_name)
-
-                        # If the param was offloaded, we need to load it back from disk to resave it. It's a strange pattern,
-                        # but it would otherwise not be contained in the saved shard if we were to simply move the file
-                        # or something
-                        if is_offloaded and tensor.device.type == "meta":
-                            tensor = load_offloaded_parameter(model_to_save, tensor_name)
-
-                        # only do contiguous after it's permuted correctly in case of TP
-                        shard_state_dict[tensor_name] = tensor.contiguous()
-
-                    # As explained above, for offloaded scenarios, weight format could not be reverted before due to meta weights,
-                    # so do it now after they were loaded onto cpu. For one-weight-to-many operations, it may be an issue, but usually the shards
-                    # contain all the necessary params, except if we are quite unlucky on the sharding. The failure surface is (very few models
-                    # with one-weight-to-many + offloading to disk + unlucky sharding), so it will almost never happen
-                    if is_offloaded and save_original_format and not _hf_peft_config_loaded:
-                        try:
-                            shard_state_dict = revert_weight_conversion(model_to_save, shard_state_dict)
-                            # Save the weight_map, since some names etc may have changed due to conversion compared to initial `state_dict_split`
-                            if state_dict_split.is_sharded:
-                                weight_map.update({k: os.path.basename(shard_file) for k in shard_state_dict.keys()})  # ty: ignore[unresolved-attribute]
-                        except Exception:
-                            raise RuntimeError(
-                                "We could not revert some weight conversions because of offlading, and several weights needed for a single "
-                                "conversion operation living in different shard files. Try reducing `max_shard_size` a bit, or worst case "
-                                "set `save_original_format=False`."
-                            )
-
-                    # TODO: it would be very nice to do the writing concurrently, but safetensors never releases the GIL,
-                    # so it's not possible for now....
-                    # Write the shard to disk
-                    safe_save_file(shard_state_dict, filename, metadata=metadata)
-                    # Cleanup the data before next loop (important with offloading, so we don't blowup cpu RAM)
-                    del shard_state_dict
-
             index = None
             if state_dict_split.is_sharded:
                 index = {
