@@ -1092,6 +1092,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         self.is_recurrent_states_initialized = dict.fromkeys(range(number_of_states), False)
         self.has_previous_state = dict.fromkeys(range(number_of_states), False)
         self.conv_kernel_size = dict.fromkeys(range(number_of_states))
+        self.cumulative_length = 0
         self.device = None
         self.dtype = None
         self.record_past = False
@@ -1131,6 +1132,7 @@ class LinearAttentionCacheLayerMixin(ABC):
 
     def reset(self) -> None:
         """Resets the cache values while preserving the objects"""
+        self.cumulative_length = 0
         for i in range(self.number_of_states):
             if self.is_conv_states_initialized[i]:
                 self.conv_states[i].zero_()
@@ -1182,8 +1184,10 @@ class LinearAttentionCacheLayerMixin(ABC):
             raise RuntimeError(
                 "Linear attention layers can only be cropped by passing a negative int, to specify how many tokens to remove"
             )
+        tokens_to_remove = abs(tokens_to_remove)
+        # Update the length
+        self.cumulative_length -= tokens_to_remove
         for i in range(self.number_of_states):
-            tokens_to_remove = abs(tokens_to_remove)
             # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
             if tokens_to_remove == 0:
                 self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
@@ -1204,6 +1208,9 @@ class LinearAttentionCacheLayerMixin(ABC):
     def get_max_length(self) -> int:
         # LinearAttention layer have no sequence length dimension, so simply return -1 here
         return -1
+
+    def get_seq_length(self) -> int:
+        return self.cumulative_length
 
 
 class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
@@ -1257,6 +1264,10 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         # Lazy initialization
         if not self.is_conv_states_initialized[state_idx]:
             self.lazy_initialization(conv_states=conv_states, state_idx=state_idx, conv_kernel_size=conv_kernel_size)
+
+        # Add the current sequence length
+        if state_idx == 0:
+            self.cumulative_length += conv_states.shape[-1]
 
         # This is prefill, simply pad the conv_states if necessary
         if not self.has_previous_state[state_idx]:
@@ -1776,24 +1787,6 @@ class Cache:
         """Returns the sequence length of the cache for the given layer."""
         if layer_idx >= len(self.layers):
             return 0
-
-        # For alternating attention/linear attention  caches, `get_seq_length` needs to use attention layer idx when called with default layer_idx
-        if not isinstance(self.layers[layer_idx], CacheLayerMixin):
-            # If this is called with non-default arg, raise
-            if layer_idx != 0:
-                raise ValueError(
-                    f"You called `get_seq_length` on layer index {layer_idx}, but this layer is a {type(self.layers[layer_idx]).__name__} "
-                    "layer, which does not track sequence length."
-                )
-            try:
-                # Use the first attention layer
-                layer_idx = next(idx for idx in range(len(self)) if isinstance(self.layers[idx], CacheLayerMixin))
-            except StopIteration:
-                raise ValueError(
-                    "`get_seq_length` can only be called on Attention layers, and the current Cache seem to only contain "
-                    "LinearAttention layers."
-                )
-
         return self.layers[layer_idx].get_seq_length()
 
     def get_max_length(self, layer_idx: int | None = None) -> int:
