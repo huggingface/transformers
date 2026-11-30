@@ -2764,7 +2764,7 @@ def extract_weight_conversions_for_model(
 
     Looks up by class name first (enables task-head-specific overrides), then
     falls back to `model.config.model_type`.  Transforms are returned
-    unmodified; the caller sets `scope_prefix` on each transform for sub-module isolation.
+    unmodified; the caller sets `scopes` on each transform for sub-module isolation.
     """
     class_name = type(model).__name__
     model_type = model.config.model_type
@@ -2788,7 +2788,7 @@ def get_model_conversion_mapping(
 
     Each `PreTrainedModel` sub-module is looked up by class name then
     `model_type`.  Root transforms are applied globally; sub-module transforms
-    have their `scope_prefix` set so they only match keys under that prefix.  After any
+    have their `scopes` set so they only match keys under that prefix.  After any
     sub-module is processed, both its class name and `model_type` are marked
     seen to prevent `XForY` / `XModel` pairs from applying the same mapping
     twice via different lookup paths.
@@ -2851,14 +2851,13 @@ def get_model_conversion_mapping(
 
         is_root_model = module_name == ""
         if not is_root_model:
-            # Scope each transform so it only matches keys under this sub-module's prefix - but we still allow to
-            # arbitrary add/remove base_model_prefix to load ForXXX model from BaseModel and the opposite
-            # Note that we need 2 removeprefix calls here, as only one level of nesting would not have the ending dot to module_name
-            scope_prefix = module_name.removeprefix(model.base_model_prefix)
-            scope_prefix = scope_prefix.removeprefix(".")
+            # Scope each transform to this sub-module, under both prefixes a checkpoint may use for it
+            scope = f"{module_name.removeprefix(model.base_model_prefix).removeprefix('.')}."
+            if scope == ".":
+                continue
+            scopes = (f"{model.base_model_prefix}.{scope}", scope) if model.base_model_prefix else (scope,)
             for transform in conversions:
-                transform.scope_prefix = scope_prefix
-                transform.base_model_prefix = model.base_model_prefix
+                transform.scopes = scopes
         weight_conversions.extend(conversions)
 
         seen_identifiers[class_name].append(module_name)

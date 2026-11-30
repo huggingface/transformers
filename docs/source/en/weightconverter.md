@@ -92,7 +92,7 @@ experts.1.w3.weight  ─┘
 
 ### Composite models (e.g., vision-language)
 
-A `PreTrainedModel` may contain other `PreTrainedModel` sub-modules. Each sub-model can have its own conversion mapping, registered against either its class name or its `model_type`. When the parent model is loaded, [`get_model_conversion_mapping`] walks the sub-models in depth-first order, collects their mappings, and **automatically scopes** each transform to the path of its sub-module via `scope_prefix`.
+A `PreTrainedModel` may contain other `PreTrainedModel` sub-modules. Each sub-model can have its own conversion mapping, registered against either its class name or its `model_type`. When the parent model is loaded, [`get_model_conversion_mapping`] walks the sub-models in depth-first order, collects their mappings, and **automatically scopes** each transform to the path of its sub-module via `scopes`.
 
 ```
 Composite model:                              Per-submodel mappings (auto-scoped):
@@ -101,7 +101,7 @@ LlavaForConditionalGeneration
 └── language_model: LlamaForCausalLM   →     LlamaForCausalLM mapping  (scope="language_model")
 ```
 
-`scope_prefix` is the dotted path of the sub-module (`"vision_model"`, `"language_model.model"`, etc.). A scoped transform only fires on keys that start with `f"{scope_prefix}."`; the prefix is stripped before pattern matching and re-attached after substitution, so each sub-model's mapping is written *relative to the sub-model*, exactly as if it were the root.
+`scopes` is the tuple of key prefixes the transform may match, bound once when the mapping is built: the dotted path of the sub-module (`"vision_model."`, `"language_model.model."`, etc.), and the same path under the root's `base_model_prefix` (`"model.vision_model."`) since a checkpoint may or may not carry it. A scoped transform only fires on keys starting with one of these; the prefix is stripped before pattern matching and re-attached after substitution, so each sub-model's mapping is written *relative to the sub-model*, exactly as if it were the root.
 
 ## Architecture
 
@@ -126,7 +126,7 @@ The base class that handles pattern matching and tensor collection:
 
 - **Pattern compilation**: Source patterns are full regular expressions matched with `re.search()`. The `*` wildcard matches any indexable component and groups all matches together for batch operations.
 - **Capturing groups & backreferences**: Capturing groups in source patterns can be referenced as `\1`, `\2`, ... in target patterns to preserve substrings (e.g. layer indices) across the rename.
-- **Scoping**: `scope_prefix` (set automatically per sub-model by [`get_model_conversion_mapping`]) restricts the transform to keys under that path. The prefix is stripped before matching and re-attached after substitution.
+- **Scoping**: `scopes` (set automatically per sub-model by [`get_model_conversion_mapping`]) restricts the transform to keys under that path. The prefix is stripped before matching and re-attached after substitution.
 - **Key renaming**: `rename_source_key()` applies the regex (with scope handling) and returns `(renamed_key, source_pattern)` so the loader knows which converter, if any, claimed the key.
 - **Tensor collection**: `add_tensor()` accumulates resolved tensors (or `Future`s) under their `source_pattern` so that all tensors needed by a single conversion (e.g. all MoE expert weights) are batched together before the operation chain runs.
 - **Reversibility**: `reverse_transform()` swaps source ↔ target patterns and inverts each operation, so the same list reversed drives saving.
@@ -329,10 +329,10 @@ After Concatenate(dim=1):
 
 ### Pattern matching rules
 
-- Source patterns are full regexes evaluated with `re.search()`. `^` anchors to the start of the **scoped** key (after `scope_prefix` stripping).
+- Source patterns are full regexes evaluated with `re.search()`. `^` anchors to the start of the **scoped** key (after the scope prefix is stripped).
 - `*` is a per-index wildcard that collects all matching tensors under the same source pattern (preserving checkpoint order for correct concatenation).
 - Capturing groups in source patterns can be referenced as `\1`, `\2`, ... in target patterns to keep parts of the original key (e.g. layer indices).
-- Scoped transforms (`scope_prefix` set) only match keys that start with `f"{scope_prefix}."`.
+- Scoped transforms (`scopes` set) only match keys that start with one of those prefixes.
 
 ## Registering a conversion mapping
 
@@ -366,10 +366,10 @@ Custom code models are skipped before any lookup happens. A sub-model counts as 
 For each sub-model that clears the custom code filter:
 
 1. **Class-name lookup is tried first**, then `model_type`. If both are registered for the same module, the **class-name mapping wins** and the `model_type` one is ignored for that module — this lets a task head (e.g. `LlavaForConditionalGeneration`) override the shared `model_type` baseline (`"llava"`).
-2. The selected mapping has `scope_prefix` set to the sub-module's dotted path (`""` for the root).
+2. The selected mapping has `scopes` set to the sub-module's dotted path (`None` for the root).
 3. **Ancestor-based deduplication** decides whether to keep the mapping:
    - If an **ancestor** path has already claimed the same identifier (class name or `model_type`), the sub-module is **skipped** — the ancestor's unscoped or higher-scoped mapping already covers this subtree.
-   - If only a **sibling** has claimed it, the sub-module is **kept** with its own `scope_prefix`. Each sibling gets its own scoped mapping.
+   - If only a **sibling** has claimed it, the sub-module is **kept** with its own `scopes`. Each sibling gets its own scoped mapping.
 
 The class-name and `model_type` seen-lists are tracked separately, with one subtlety: when a module is matched **via its class name**, its `model_type` is *not* added to the seen-list. This is so that other modules sharing the same `model_type` but without a class-specific mapping (e.g. `DetrModel` under `DetrForSegmentation`) remain reachable through the `model_type` lookup.
 
@@ -629,7 +629,7 @@ DFS walk:
 
 1. Root `DetrForSegmentation` matches by class → segmentation renames added **unscoped**.
 2. `detr: DetrForObjectDetection` is not registered → no transforms added; DFS continues into it.
-3. `detr.model: DetrModel` matches by class → base transforms added with `scope_prefix="detr.model"`.
+3. `detr.model: DetrModel` matches by class → base transforms added with `scopes=("model.detr.model.", "detr.model.")`.
 
 This is why `DetrForObjectDetection` does not need its own mapping: the only registered mapping in its subtree (`DetrModel`) is automatically scoped to the right path.
 

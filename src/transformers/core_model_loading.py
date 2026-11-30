@@ -941,8 +941,7 @@ class WeightTransform:
         "_original_source_patterns",
         "_original_target_patterns",
         "_was_used",
-        "scope_prefix",
-        "base_model_prefix",
+        "scopes",
     )
 
     def __init__(self, source_patterns: str | list[str], target_patterns: str | list[str]):
@@ -961,10 +960,9 @@ class WeightTransform:
         # Flag to notice if the Transform was used
         self._was_used = False
 
-        # Optional scope_prefix/base_model_prefix. When used, the transform will only match and apply to keys containing
-        # either `base_model_prefix.scope_prefix.` or `scope_prefix.` prefixes
-        self.scope_prefix: str | None = None
-        self.base_model_prefix: str | None = None
+        # Optional scope bound at lookup time: the prefixes this transform may match, e.g.
+        # `("model.vision_tower.", "vision_tower.")`. `None` means it applies to the whole model.
+        self.scopes: tuple[str, ...] | None = None
 
         # We need to process a few exceptions here when instantiating the reverse mapping (i.e. the targets become
         # sources, and sources become targets). The issues lie in the sources usually, so here we need to check the
@@ -1036,56 +1034,35 @@ class WeightTransform:
         self.layer_targets[target_key].add(source_key)
 
     def _scoped_match(self, source_key: str) -> tuple[str | None, str, re.Match[str]] | None:
-        """
-        Strip `scope_prefix` (if any) from `source_key`, then match `compiled_sources` against the
-        remaining suffix.
-
-        Returns `(prefix_dot, key_to_match, match_object)` on match, else `None`. `prefix_dot` is
-        the prefix consumed from `source_key`: either `f"{scope_prefix}."` or that same string with
-        one `base_model_prefix` level stripped or prepended when the former didn't match.
-        `None` when `scope_prefix` is unset.
-        """
-        key_to_match = source_key
+        """Strip this transform's scope from `source_key`, then match `compiled_sources` against the rest."""
         prefix = None
-        if self.scope_prefix is not None:
-            scope_prefix = f"{self.scope_prefix}." if self.scope_prefix != "" else ""
-            base_model_prefix = f"{self.base_model_prefix}." if self.base_model_prefix != "" else ""
-            # First, try to match the longest sequence, i.e. base_model_prefix + scope_prefix
-            if source_key.startswith(base_model_prefix + scope_prefix):
-                prefix = base_model_prefix + scope_prefix
-            # Then, try to strip the base_model_prefix, in case we load a ForXXX model from BaseModel weights
-            elif source_key.startswith(scope_prefix):
-                prefix = scope_prefix
-            # In this case, no match is ever possible
-            else:
+        if self.scopes is not None:
+            prefix = next((bound for bound in self.scopes if source_key.startswith(bound)), None)
+            if prefix is None:
                 return None
-            key_to_match = source_key.removeprefix(prefix)
-
+        key_to_match = source_key.removeprefix(prefix) if prefix else source_key
         match_object = self.compiled_sources.search(key_to_match)
-        if match_object is None:
-            return None
-        return (prefix, key_to_match, match_object)
+        return None if match_object is None else (prefix, key_to_match, match_object)
 
     def rename_source_key(self, source_key: str) -> tuple[str, str | None]:
-        """
-        Return a tuple (renamed_key, source_pattern_producing_the_match).
-        Try renaming `source_key` according to the source and target patterns of the current WeightTransform.
-        In case of a one-to-many transform, i.e. we have several target patterns, the matching source pattern
-        will be replaced by the first of all the target patterns (they are then correctly expanded in the Operations).
-        """
+        """Return `(renamed_key, source_pattern_that_matched)`, or `(source_key, None)` if it does not match.
+        Subclasses only implement `_rename`, which sees the key with its scope already stripped."""
         matched = self._scoped_match(source_key)
         if matched is None:
             return source_key, None
+        renamed = self._rename(matched[1], matched[2])
+        if renamed is None:
+            return source_key, None
+        return (matched[0] or "") + renamed[0], renamed[1]
 
-        prefix_dot, key_to_match, match_object = matched
-
+    def _rename(self, key: str, match_object: re.Match[str]) -> tuple[str, str] | None:
+        """Return `(renamed_key, source_pattern_that_matched)` for a matched `key`, or `None` if the match must be
+        ignored. In case of a one-to-many transform, the matched source pattern is replaced by the first target one
+        (they are then correctly expanded in the Operations)."""
         # We have a match, so the Transform was used
         self._was_used = True
-
-        # Find the source that produced the match (it's the first group that matched, as the search stops after first branch match)
+        # The first group that matched is the one that produced the match (search stops after the first branch)
         matching_group_name = next(name for name, val in match_object.groupdict().items() if val is not None)
-        source_pattern_that_matched = self.source_patterns[int(matching_group_name[1:])]
-        # If we matched, we always replace with the first target pattern, in case we have several (one to many transform)
         replacement = self.target_patterns[0]
         # Allow capturing groups in patterns, i.e. to add a prefix to all keys (e.g. timm_wrapper, sam3)
         if r"\1" in replacement:
@@ -1093,10 +1070,8 @@ class WeightTransform:
             # inside that matched named group
             replaced_group_idx = self.compiled_sources.groupindex[matching_group_name] + 1
             replacement = replacement.replace(r"\1", match_object.group(replaced_group_idx))
-        renamed_key = key_to_match.replace(match_object.group(0), replacement, 1)
-        if prefix_dot is not None:
-            renamed_key = prefix_dot + renamed_key
-        return renamed_key, source_pattern_that_matched
+        renamed_key = key.replace(match_object.group(0), replacement, 1)
+        return renamed_key, self.source_patterns[int(matching_group_name[1:])]
 
     def reverse_transform(self) -> WeightTransform:
         """Reverse the current `WeightTransform` instance, to be able to save with the opposite weight transformations."""
@@ -1115,7 +1090,7 @@ class WeightTransform:
     def copy(self, source_patterns, target_patterns, **kwargs) -> WeightTransform:
         """A transform of the same type and scope, with new patterns and e.g. new `operations`."""
         copy = self.__class__(source_patterns=source_patterns, target_patterns=target_patterns, **kwargs)
-        copy.scope_prefix, copy.base_model_prefix = self.scope_prefix, self.base_model_prefix
+        copy.scopes = self.scopes
         return copy
 
     def materialize_tensors(self) -> dict[str, list[torch.Tensor]]:
@@ -1221,12 +1196,7 @@ class GroupWeightRename(WeightRenaming):
         super().__init__(source_patterns=source_patterns, target_patterns=target_patterns)
         self._active = None  # None = undecided; True = guard was seen
 
-    def rename_source_key(self, source_key: str) -> tuple[str, str | None]:
-        matched = self._scoped_match(source_key)
-        if matched is None:
-            return source_key, None
-
-        prefix_dot, key_to_match, match_object = matched
+    def _rename(self, key: str, match_object: re.Match[str]) -> tuple[str, str] | None:
         matching_group_name = next(name for name, val in match_object.groupdict().items() if val is not None)
         group_index = int(matching_group_name[1:])
 
@@ -1235,7 +1205,7 @@ class GroupWeightRename(WeightRenaming):
             self._active = True
         elif not self._active:
             # Dependent pattern matched before the guard was ever seen → skip
-            return source_key, None
+            return None
 
         self._was_used = True
         replacement = self.target_patterns[group_index]
@@ -1246,21 +1216,13 @@ class GroupWeightRename(WeightRenaming):
                 lambda m: match_object.group(group_start + int(m.group(1))),
                 replacement,
             )
-        renamed_key = key_to_match.replace(match_object.group(0), replacement, 1)
-        if prefix_dot is not None:
-            renamed_key = prefix_dot + renamed_key
-        return renamed_key, self.source_patterns[group_index]
+        return key.replace(match_object.group(0), replacement, 1), self.source_patterns[group_index]
 
     def reverse_transform(self) -> GroupWeightRename:
         # Swap source↔target then sort pairs by (new) source pattern so the guard
         # (lex-smallest) stays first, preserving the ordering contract.
         pairs = sorted(zip(self._original_target_patterns, self._original_source_patterns))
-        reversed_srcs = [p[0] for p in pairs]
-        reversed_tgts = [p[1] for p in pairs]
-        result = GroupWeightRename(source_patterns=reversed_srcs, target_patterns=reversed_tgts)
-        result.scope_prefix = self.scope_prefix
-        result.base_model_prefix = self.base_model_prefix
-        return result
+        return self.copy([p[0] for p in pairs], [p[1] for p in pairs])
 
 
 class Inkling2IndexOffsetWeightRename(WeightRenaming):
@@ -1275,20 +1237,12 @@ class Inkling2IndexOffsetWeightRename(WeightRenaming):
         self.offset = offset
         super().__init__(source_patterns=source_patterns, target_patterns=target_patterns)
 
-    def rename_source_key(self, source_key: str) -> tuple[str, str | None]:
-        matched = self._scoped_match(source_key)
-        if matched is None:
-            return source_key, None
-
-        prefix_dot, key_to_match, match_object = matched
+    def _rename(self, key: str, match_object: re.Match[str]) -> tuple[str, str]:
         self._was_used = True
         matching_group_name = next(name for name, val in match_object.groupdict().items() if val is not None)
         index = int(match_object.group(self.compiled_sources.groupindex[matching_group_name] + 1))
         replacement = self.target_patterns[0].replace(r"\1", str(index + self.offset))
-        renamed_key = key_to_match.replace(match_object.group(0), replacement, 1)
-        if prefix_dot is not None:
-            renamed_key = prefix_dot + renamed_key
-        return renamed_key, self.source_patterns[int(matching_group_name[1:])]
+        return key.replace(match_object.group(0), replacement, 1), self.source_patterns[int(matching_group_name[1:])]
 
     def reverse_transform(self) -> Inkling2IndexOffsetWeightRename:
         return self.copy(self._original_target_patterns, self._original_source_patterns, offset=-self.offset)
@@ -1336,8 +1290,7 @@ class PrefixChange(WeightRenaming):
         result = PrefixChange(
             prefix_to_add=self.prefix_to_remove, prefix_to_remove=self.prefix_to_add, model_prefix=self.model_prefix
         )
-        result.scope_prefix = self.scope_prefix
-        result.base_model_prefix = self.base_model_prefix
+        result.scopes = self.scopes
         return result
 
 
@@ -1356,14 +1309,14 @@ class LayerPairCollapse(WeightRenaming):
     def __init__(self):
         super().__init__(source_patterns=r"layers\.(\d+)", target_patterns=r"layers.\1")
 
-    def rename_source_key(self, source_key: str) -> tuple[str, str | None]:
-        if (match := self.pattern.search(source_key)) is None:
-            return source_key, None
+    def _rename(self, key: str, match_object: re.Match[str]) -> tuple[str, str] | None:
+        if (match := self.pattern.search(key)) is None:
+            return None
         self._was_used = True
         index, name = int(match[1]), match[2]
         name = {"attn_alpha": "lambda_1", "mlp_alpha": "lambda_2"}.get(name, ("self_attn", "mlp")[index % 2])
         renamed = f"layers.{index // 2}.{name}"
-        return source_key[: match.start()] + renamed + source_key[match.end() :], self.source_patterns[0]
+        return key[: match.start()] + renamed + key[match.end() :], self.source_patterns[0]
 
     def reverse_transform(self) -> WeightTransform:
         # TODO: save back to the two-block layout. Our names never match `pattern`, so saving keeps our layout
@@ -1672,7 +1625,7 @@ def rename_source_key(
     Rename a checkpoint key by first applying all `WeightRenaming`s, then at most one `WeightConverter`.
     This means that the `WeightConverter` must specify the final name for the key, but some `WeightRenaming`s can act on other
     parts of that key beforehand. If `reverse` is True, i.e. when reverting all the `WeightTransform`s, the opposite is performed
-    to be coherent and correctly respect the `scope_prefix` of all `WeightTransform`s: first try to match 1 `WeightConverter`, and only
+    to be coherent and correctly respect the `scopes` of all `WeightTransform`s: first try to match 1 `WeightConverter`, and only
     then try to apply all `WeightRenaming`s. Indeed, in reverse mode, all reverse transforms should be applied in the opposite order to
     be consistent.
     Note that we proceed in this way because there is no need for a Converter-then-Rename order because Converters act only on specific
@@ -1706,17 +1659,21 @@ def rename_source_key(
         renamed_key, converter_source_pattern = apply_converters(source_key, weight_converters)
         renamed_key = apply_renamings(renamed_key, weight_renamings)
 
-    # Check if we need to add or remove base_model_prefix if necessary (only during loading, not saving)
+    # A checkpoint may or may not carry the root's `base_model_prefix`
     if base_model_prefix is not None and meta_state_dict is not None:
-        if (
-            renamed_key.startswith(base_model_prefix)
-            and meta_state_dict.get(re.sub(f"^{base_model_prefix}.", "", renamed_key, count=1)) is not None
-        ):
-            renamed_key = re.sub(f"^{base_model_prefix}.", "", renamed_key, count=1)
-        elif meta_state_dict.get(f"{base_model_prefix}.{renamed_key}") is not None:
-            renamed_key = f"{base_model_prefix}.{renamed_key}"
+        renamed_key = match_model_prefix(renamed_key, base_model_prefix, meta_state_dict)
 
     return renamed_key, converter_source_pattern
+
+
+def match_model_prefix(key: str, base_model_prefix: str, model_keys: dict) -> str:
+    """Add or strip the root's `base_model_prefix` so that `key` matches `model_keys`, the model's own state dict."""
+    if key in model_keys:
+        return key
+    stripped = key.removeprefix(f"{base_model_prefix}.")
+    if stripped in model_keys:
+        return stripped
+    return f"{base_model_prefix}.{key}" if f"{base_model_prefix}.{key}" in model_keys else key
 
 
 def _add_unmatched_checkpoint_key(
@@ -1888,10 +1845,7 @@ def convert_and_load_state_dict_in_model(
             original_key, renamings, converters, base_model_prefix, meta_model_state_dict
         )
         if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
-            # Key should probably not have been renamed but we might need the `prefix` to be added.
-            renamed_key, source_pattern = rename_source_key(
-                original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
-            )
+            renamed_key, source_pattern = original_key, None
 
         # 2. finally, collect the tensor into the proper converter
         if renamed_key in meta_model_state_dict:
