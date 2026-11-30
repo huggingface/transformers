@@ -61,6 +61,8 @@ class VibeVoiceBaseModelOutputWithPast(MultimodalBaseModelOutputWithPast):
 @auto_docstring
 @dataclass
 class VibeVoiceCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    last_hidden_state: torch.Tensor | None = None
+
     @property
     def audio_features(self):
         logger.warning_once(
@@ -482,14 +484,14 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
         # trf-ignore: TRF041 config.diffusion_loss_weight
         if (
             acoustic_loss_mask is not None
-            and outputs.audio_features is not None
+            and outputs.audio_outputs.last_hidden_state is not None
             and self.config.diffusion_loss_weight > 0.0
         ):
             if noise_scheduler is None:
                 # use helper from VibeVoiceGenerationMixin
                 noise_scheduler = self._build_default_noise_scheduler(self.generation_config)
 
-            audio_features = outputs.audio_features
+            audio_features = outputs.audio_outputs.last_hidden_state
             condition_features = hidden_states[acoustic_loss_mask.to(hidden_states.device)].to(audio_features.device)
             diffusion_loss = self.compute_diffusion_loss(
                 self.model.diffusion_head,
@@ -509,6 +511,7 @@ class VibeVoiceForConditionalGeneration(VibeVoicePreTrainedModel, VibeVoiceGener
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            last_hidden_state=outputs.last_hidden_state,
             audio_outputs=outputs.audio_outputs,
         )
 

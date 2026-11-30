@@ -34,19 +34,13 @@ from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
-    MultimodalBaseModelOutputWithPast,
-    MultimodalCausalLMOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import (
-    TransformersKwargs,
-    auto_docstring,
-    can_return_tuple,
-    logging,
-    torch_compilable_check,
-)
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
@@ -65,7 +59,7 @@ logger = logging.get_logger(__name__)
 
 @auto_docstring
 @dataclass
-class Nemotron3_5TranscribeModelOutputWithPast(MultimodalBaseModelOutputWithPast):
+class Nemotron3_5TranscribeModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
     @property
     def audio_hidden_states(self):
         logger.warning_once(
@@ -75,13 +69,9 @@ class Nemotron3_5TranscribeModelOutputWithPast(MultimodalBaseModelOutputWithPast
         return self.audio_outputs.pooler_output
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for Nemotron3_5Transcribe causal language model (or autoregressive) outputs.
-    """
-)
+@auto_docstring
 @dataclass
-class Nemotron3_5TranscribeCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+class Nemotron3_5TranscribeCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
     @property
     def audio_hidden_states(self):
         logger.warning_once(

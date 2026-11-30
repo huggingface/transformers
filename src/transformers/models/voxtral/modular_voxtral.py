@@ -263,7 +263,7 @@ class VoxtralModel(VoxtralPreTrainedModel):
             **kwargs,
         )
 
-        return VoxtralModelOutputWithPast(**outputs, audio_outputs=audio_embeds)
+        return VoxtralModelOutputWithPast(**outputs, audio_outputs=audio_outputs)
 
 
 @auto_docstring(
