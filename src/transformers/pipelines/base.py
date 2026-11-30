@@ -98,7 +98,10 @@ def _pad(items, key, padding_value, padding_side):
             max_patches = max(item[key].shape[1] for item in items)
             padding = (0, 0) * (dim - 2)
             return torch.cat(
-                [torch.nn.functional.pad(item[key], padding + (0, max_patches - item[key].shape[1])) for item in items],
+                [
+                    torch.nn.functional.pad(item[key], padding + (0, max_patches - item[key].shape[1]))
+                    for item in items
+                ],
                 dim=0,
             )
         if key in ["pixel_values", "image"]:
