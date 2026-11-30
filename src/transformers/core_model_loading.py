@@ -956,8 +956,7 @@ class WeightTransform:
         # Flag to notice if the Transform was used
         self._was_used = False
 
-        # Optional key prefix this transform is restricted to, e.g. `"model.vision_tower."`. `None` means the
-        # whole model. Set by `get_model_conversion_mapping` for a sub-model, whose mapping is written relative to it.
+        # Key prefix this transform is restricted to, e.g. `"model.vision_tower."`. `None` means the whole model.
         self.scope: str | None = None
 
         # We need to process a few exceptions here when instantiating the reverse mapping (i.e. the targets become
@@ -1006,19 +1005,17 @@ class WeightTransform:
         branches = []
         # Longest first: a key is matched by the first branch, so `weight.absmax` must come before `weight`
         for i, source_pattern in sorted(enumerate(self.source_patterns), key=lambda item: -len(item[1])):
-            group_name = f"g{i}"
             pattern = source_pattern.replace("*.", r".*\.")
             # A pattern ends on a name boundary: `weight` matches `q_proj.weight`, not `q_proj.weight_scale_inv`.
             # One ending with `_` is the start of a name, e.g. `hc_` for `hc_fn`
             if re.search(r"[a-zA-Z0-9]$", pattern):
                 pattern += r"(?!\w)"
-            if self.scope is None:
-                branches.append(f"(?P<{group_name}>{pattern})")
-            else:
-                # The scope goes in the regex, so nothing is stripped from the key before matching: an anchored
-                # pattern starts right after it, an unanchored one floats anywhere under it
-                floating = "" if pattern.startswith("^") else "(?s:.*?)"
-                branches.append(f"^{re.escape(self.scope)}{floating}(?P<{group_name}>{pattern.removeprefix('^')})")
+            prefix = ""
+            if self.scope is not None:
+                # Anchored branches start right after the scope, unanchored ones float anywhere under it
+                prefix = f"^{re.escape(self.scope)}" + ("" if pattern.startswith("^") else "(?s:.*?)")
+                pattern = pattern.removeprefix("^")
+            branches.append(f"{prefix}(?P<g{i}>{pattern})")
         return re.compile("|".join(branches))
 
     def __repr__(self):
@@ -1034,7 +1031,7 @@ class WeightTransform:
             elif isinstance(value, str):
                 value = [value]
         object.__setattr__(self, name, value)
-        # The scope is part of the regex, so setting it once built recompiles the patterns under it
+        # The scope is part of the regex: recompile when it is set, but not while the transform is being built
         if name == "scope" and hasattr(self, "compiled_sources"):
             object.__setattr__(self, "compiled_sources", self._compile_sources())
 
@@ -1042,8 +1039,7 @@ class WeightTransform:
         self.collected_tensors[source_pattern].append(future)
 
     def rename_source_key(self, source_key: str) -> tuple[str, str | None]:
-        """Return `(renamed_key, source_pattern_that_matched)`, or `(source_key, None)` if it does not match.
-        Subclasses only implement `_rename`, which returns the replacement for the matched branch."""
+        """Return `(renamed_key, source_pattern)` if a branch matches, else `(source_key, None)`."""
         match_object = self.compiled_sources.search(source_key)
         if match_object is None:
             return source_key, None
@@ -1051,22 +1047,20 @@ class WeightTransform:
         replacement = self._rename(match_object, group_name)
         if replacement is None:
             return source_key, None
-        # Only the branch is replaced: the scope prefix, and whatever an unanchored pattern floated over, stay put
+        # The scope prefix, and whatever an unanchored branch floated over, are outside the branch and stay put
         pre, post = source_key[: match_object.start(group_name)], source_key[match_object.end(group_name) :]
         return pre + replacement + post, self.source_patterns[int(group_name[1:])]
 
     def _rename(self, match_object: re.Match[str], group_name: str) -> str | None:
-        """Return the replacement for the `group_name` branch of `match_object`, or `None` to ignore the match. In
-        case of a one-to-many transform, the matched source pattern is replaced by the first target one (they are
-        then correctly expanded in the Operations)."""
+        """Return the replacement for the matched branch, or `None` to ignore the match. The first target pattern is
+        the one used for a one-to-many transform; the Operations expand it."""
         # We have a match, so the Transform was used
         self._was_used = True
         return self._expand(match_object, group_name, self.target_patterns[0])
 
     def _expand(self, match_object: re.Match[str], group_name: str, replacement: str) -> str:
-        r"""Expand the `\N` backreferences of `replacement` against the groups captured inside the matched branch,
-        i.e. allow capturing groups in patterns, to add a prefix to all keys (e.g. timm_wrapper, sam3)."""
-        # The internal groups of a branch start right after its named group
+        r"""Expand the `\N` backreferences of `replacement` against the groups of the matched branch, which start
+        right after its named group (e.g. timm_wrapper, sam3 capture a prefix)."""
         group_start = self.compiled_sources.groupindex[group_name]
         return re.sub(r"\\(\d+)", lambda m: match_object.group(group_start + int(m.group(1))), replacement)
 
@@ -1235,10 +1229,7 @@ class Inkling2IndexOffsetWeightRename(WeightRenaming):
 
 
 class PrefixChange(WeightRenaming):
-    """
-    Special case of WeightRenaming, used to simplify adding/removing full parts of a weight name. The regexes
-    that are needed for such operations are complex, so this is a much easier API for such cases.
-    """
+    """Add or remove one path component, instead of writing that regex by hand. Patterns are relative to `scope`."""
 
     __slots__ = ("prefix_to_add", "prefix_to_remove")
 
@@ -1250,7 +1241,6 @@ class PrefixChange(WeightRenaming):
 
         self.prefix_to_add = prefix_to_add
         self.prefix_to_remove = prefix_to_remove
-        # The patterns are relative to `scope`, which the regex keeps outside of the match
         if prefix_to_add is not None:
             patterns = rf"^(?:(?!{prefix_to_add}\.))(.+)", rf"{prefix_to_add}.\1"
         else:
@@ -1690,6 +1680,7 @@ def convert_and_load_state_dict_in_model(
                 target_patterns=["q", "k","v"],
                 operations=[Chunk(dim=0, chunks=3)]),
                 collected_tensors={
+                    # the 1 checkpoint key this converter expands into q, k and v
                     "qkv": [Future]},
             ),
         ...

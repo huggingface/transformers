@@ -2833,15 +2833,7 @@ def get_model_conversion_mapping(
     hf_quantizer: HfQuantizer | None = None,
     add_legacy: bool = True,
 ) -> list[WeightTransform]:
-    """
-    Collect the ordered list of weight transforms for `model` (used during
-    loading and, when reversed, during saving).
-
-    Each `PreTrainedModel` sub-module is looked up by class name then
-    `model_type`.  Root transforms are applied globally; a sub-module's transforms
-    get their `scope` set to that sub-module's path, as its mapping is written
-    relative to itself.
-    """
+    """Collect the ordered weight transforms for `model`, scoping each sub-module's mapping to its own path."""
     from .modeling_utils import PreTrainedModel
 
     # note: this function is used in PEFT, so changing the API requires coordination
@@ -2873,8 +2865,7 @@ def get_model_conversion_mapping(
         if conversions is None:
             continue
 
-        # A sub-model's mapping is written relative to itself: scope it to its module path so it only ever sees
-        # the keys under that path. The root's mapping is already written in absolute keys, so it stays unscoped.
+        # A sub-model's mapping is relative to itself, the root's is absolute: scope the former, not the latter
         if module_name != "":
             for transform in conversions:
                 transform.scope = f"{module_name}."
