@@ -791,8 +791,7 @@ class TestKernelUtilities(TestCasePlus):
 class TestAttentionKernelRegistration(TestCasePlus):
     def setUp(self):
         super().setUp()
-        # Registering a kernel writes into the class-wide mappings (`register`), which `pop`/`del` on the instances
-        # do not touch: restore them after each test, so a kernel registered here does not leak into other tests
+        # Restore the global attention/mask mappings after each test so registered kernels don't leak into other tests
         for interface in (ALL_ATTENTION_FUNCTIONS, ALL_MASK_ATTENTION_FUNCTIONS):
             patcher = patch.dict(interface._global_mapping)
             patcher.start()
