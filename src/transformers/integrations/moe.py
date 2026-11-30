@@ -598,11 +598,11 @@ def get_best_experts_implementation(
     if weight.device.type != "cuda":
         return "grouped_mm"
 
-    training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
-    tracing = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
     compiling = is_torchdynamo_compiling()
     # A CUDA graph only captures eager code
     capturing = not compiling and is_cuda_stream_capturing()
+    training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
+    tracing = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
     return _best_experts_implementation(
         device=weight.device,
         dtype=weight.dtype,
@@ -610,10 +610,10 @@ def get_best_experts_implementation(
         down_shape=tuple(experts.down_proj.shape),
         num_tokens=hidden_states.shape[0],
         top_k=top_k_index.shape[-1],
-        training=training,
-        tracing=tracing,
         compiling=compiling,
         capturing=capturing,
+        training=training,
+        tracing=tracing,
     )
 
 
@@ -625,10 +625,10 @@ def _best_experts_implementation(
     down_shape: tuple[int, ...],
     num_tokens: int,
     top_k: int,
-    training: bool,
-    tracing: bool,
     compiling: bool,
     capturing: bool,
+    training: bool,
+    tracing: bool,
 ) -> Literal["batched_mm", "grouped_mm"]:
     # Without a native kernel (anything but Hopper and Blackwell datacenter GPUs in bf16), torch's grouped matmul syncs
     # with the host, which a CUDA graph can't capture. FP8 experts run a Triton kernel instead, which doesn't sync.
