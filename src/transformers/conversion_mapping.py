@@ -1104,7 +1104,7 @@ def _build_checkpoint_conversion_mapping():
             ),
         ],
         "Qwen2VLModel": [
-            PrefixChange(prefix_to_add="language_model", model_prefix="model"),
+            PrefixChange(prefix_to_add="language_model", scope="model."),
         ],
         "Qwen2VLForConditionalGeneration": [
             WeightRenaming(source_patterns=r"^visual", target_patterns="model.visual"),
@@ -1114,7 +1114,7 @@ def _build_checkpoint_conversion_mapping():
         ],
         "Qwen2_5OmniThinkerModel": [
             PrefixChange(prefix_to_remove="thinker"),
-            PrefixChange(prefix_to_add="language_model", model_prefix="model"),
+            PrefixChange(prefix_to_add="language_model", scope="model."),
         ],
         "Qwen2_5OmniThinkerForConditionalGeneration": [
             PrefixChange(prefix_to_remove="thinker"),
@@ -1291,8 +1291,8 @@ def _build_checkpoint_conversion_mapping():
                 ],
             ),
         ],
-        "colqwen2": [PrefixChange(prefix_to_remove="model", model_prefix="vlm")],
-        "shieldgemma2": [PrefixChange(prefix_to_add="model", model_prefix="model")],
+        "colqwen2": [PrefixChange(prefix_to_remove="model", scope="vlm.")],
+        "shieldgemma2": [PrefixChange(prefix_to_add="model", scope="model.")],
         "timm_wrapper": [PrefixChange(prefix_to_add="timm_model")],
         "pi0": [
             PrefixChange(prefix_to_remove="model"),
@@ -1371,8 +1371,8 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Split(dim=0)],
             ),
         ],
-        "qwen3_5_text": [PrefixChange(prefix_to_remove="language_model", model_prefix="model")],
-        "apertus1p5_text": [PrefixChange(prefix_to_remove="language_model", model_prefix="model")],
+        "qwen3_5_text": [PrefixChange(prefix_to_remove="language_model", scope="model.")],
+        "apertus1p5_text": [PrefixChange(prefix_to_remove="language_model", scope="model.")],
         "sam3_tracker": [
             WeightRenaming(
                 source_patterns=r"detector_model.vision_encoder.backbone.", target_patterns="vision_encoder.backbone."
@@ -1771,7 +1771,7 @@ def _build_checkpoint_conversion_mapping():
         "hyperclovax_vision_v2": [
             WeightRenaming(r"^model.language_model.lm_head", r"lm_head"),
             WeightRenaming(r"^model.vision_projector", r"model.projector"),
-            PrefixChange(prefix_to_remove="model", model_prefix="model.language_model"),
+            PrefixChange(prefix_to_remove="model", scope="model.language_model."),
         ],
         "nomic_bert": [
             WeightRenaming(r"encoder.layers", r"layers"),
@@ -2861,11 +2861,7 @@ def get_model_conversion_mapping(
 
         # Skip it if it's custom code and it was NOT registered by the user directly: it may have the same `model_type`/ClassName
         # as a native model inside the library, but it uses custom modeling so it should not share the conversions
-        if (
-            submodule.is_custom_code()
-            and class_name not in USER_REGISTERED_MAPPINGS
-            and model_type not in USER_REGISTERED_MAPPINGS
-        ):
+        if submodule.is_custom_code() and {class_name, model_type}.isdisjoint(USER_REGISTERED_MAPPINGS):
             continue
 
         # Class name takes priority — a class-specific mapping replaces the model_type one, e.g. `LlavaModel`
@@ -2881,7 +2877,7 @@ def get_model_conversion_mapping(
         # the keys under that path. The root's mapping is already written in absolute keys, so it stays unscoped.
         if module_name != "":
             for transform in conversions:
-                transform.bind_scope(f"{module_name}.")
+                transform.scope = f"{module_name}."
 
         weight_conversions.extend(conversions)
 

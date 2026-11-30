@@ -760,7 +760,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         }
 
         scoped_rename = WeightRenaming("^old_q", "q")
-        scoped_rename.bind_scope("vision_model.")
+        scoped_rename.scope = "vision_model."
 
         loading_info, _ = convert_and_load_state_dict_in_model(
             model,
@@ -803,7 +803,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         checkpoint = {"model.old_q.weight": val.clone()}
 
         scoped_rename = WeightRenaming("^old_q", "q")
-        scoped_rename.bind_scope("model.")
+        scoped_rename.scope = "model."
 
         loading_info, _ = convert_and_load_state_dict_in_model(
             model,
@@ -869,7 +869,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             operations=[Chunk(dim=0)],
         )
         # scopes mirrors what get_model_conversion_mapping sets for a submodel
-        qkv_converter.bind_scope("encoder.")
+        qkv_converter.scope = "encoder."
 
         weight_mapping = [
             WeightRenaming("^decoder", "encoder"),  # step 1: fix prefix
@@ -1571,7 +1571,7 @@ class TestConversionMapping(unittest.TestCase):
             f"model.layers.bad_name.{k.replace('model.layers.', '')}" if "model.layers." in k else k: v.clone()
             for k, v in model.state_dict().items()
         }
-        weight_mapping = [PrefixChange(prefix_to_remove="bad_name", model_prefix="model.layers")]
+        weight_mapping = [PrefixChange(prefix_to_remove="bad_name", scope="model.layers.")]
 
         loading_info, _ = convert_and_load_state_dict_in_model(
             model,
@@ -1628,7 +1628,7 @@ class TestConversionMapping(unittest.TestCase):
         model = DummyRoot(PreTrainedConfig(), with_mlp=False)
 
         bad_serialized_checkpoints = {k.replace(".layers.", "."): v.clone() for k, v in model.state_dict().items()}
-        weight_mapping = [PrefixChange(prefix_to_add="layers", model_prefix="model")]
+        weight_mapping = [PrefixChange(prefix_to_add="layers", scope="model.")]
 
         loading_info, _ = convert_and_load_state_dict_in_model(
             model,

@@ -144,11 +144,11 @@ WeightRenaming("LayerNorm.gamma", "LayerNorm.weight")
 WeightRenaming(".block_sparse_moe.", ".mlp.")
 ```
 
-[`PrefixChange`] is a higher-level wrapper around [`WeightRenaming`] for the common case of stripping or adding an entire path component. The optional `model_prefix` scopes the operation to keys under that namespace:
+[`PrefixChange`] is a higher-level wrapper around [`WeightRenaming`] for the common case of stripping or adding an entire path component. Its patterns are relative to `scope`, which the compiled regex keeps outside of the match, so the namespace is preserved:
 
 ```py
 # "model.layers.bad_prefix.weight" → "model.layers.weight"
-PrefixChange(prefix_to_remove="bad_prefix", model_prefix="model.layers")
+PrefixChange(prefix_to_remove="bad_prefix", scope="model.layers.")
 # "layers.0.weight" → "model.layers.0.weight"
 PrefixChange(prefix_to_add="model")
 ```

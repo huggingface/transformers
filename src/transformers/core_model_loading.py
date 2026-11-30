@@ -1021,11 +1021,6 @@ class WeightTransform:
                 branches.append(f"^{re.escape(self.scope)}{floating}(?P<{group_name}>{pattern.removeprefix('^')})")
         return re.compile("|".join(branches))
 
-    def bind_scope(self, scope: str) -> None:
-        """Restrict this transform to keys starting with `scope`, recompiling the patterns under it."""
-        self.scope = scope
-        self.compiled_sources = self._compile_sources()
-
     def __repr__(self):
         return f"{self.__class__.__name__}(source_patterns={self.source_patterns}, target_patterns={self.target_patterns})"
 
@@ -1039,6 +1034,9 @@ class WeightTransform:
             elif isinstance(value, str):
                 value = [value]
         object.__setattr__(self, name, value)
+        # The scope is part of the regex, so setting it once built recompiles the patterns under it
+        if name == "scope" and hasattr(self, "compiled_sources"):
+            object.__setattr__(self, "compiled_sources", self._compile_sources())
 
     def add_tensor(self, source_key: str, source_pattern: str, future: Future):
         self.collected_tensors[source_pattern].append(future)
@@ -1068,8 +1066,6 @@ class WeightTransform:
     def _expand(self, match_object: re.Match[str], group_name: str, replacement: str) -> str:
         r"""Expand the `\N` backreferences of `replacement` against the groups captured inside the matched branch,
         i.e. allow capturing groups in patterns, to add a prefix to all keys (e.g. timm_wrapper, sam3)."""
-        if not re.search(r"\\\d", replacement):
-            return replacement
         # The internal groups of a branch start right after its named group
         group_start = self.compiled_sources.groupindex[group_name]
         return re.sub(r"\\(\d+)", lambda m: match_object.group(group_start + int(m.group(1))), replacement)
@@ -1091,8 +1087,7 @@ class WeightTransform:
     def copy(self, source_patterns, target_patterns, **kwargs) -> WeightTransform:
         """A transform of the same type and scope, with new patterns and e.g. new `operations`."""
         copy = self.__class__(source_patterns=source_patterns, target_patterns=target_patterns, **kwargs)
-        if self.scope is not None:
-            copy.bind_scope(self.scope)
+        copy.scope = self.scope
         return copy
 
     def materialize_tensors(self) -> dict[str, list[torch.Tensor]]:
@@ -1245,31 +1240,23 @@ class PrefixChange(WeightRenaming):
     that are needed for such operations are complex, so this is a much easier API for such cases.
     """
 
-    __slots__ = (
-        "prefix_to_add",
-        "prefix_to_remove",
-        "model_prefix",
-    )
+    __slots__ = ("prefix_to_add", "prefix_to_remove")
 
     def __init__(
-        self, prefix_to_add: str | None = None, prefix_to_remove: str | None = None, model_prefix: str | None = None
+        self, prefix_to_add: str | None = None, prefix_to_remove: str | None = None, scope: str | None = None
     ):
         if (prefix_to_add is None) ^ (prefix_to_remove is not None):
             raise ValueError("You must provide only one of `prefix_to_add` and `prefix_to_remove`")
 
         self.prefix_to_add = prefix_to_add
         self.prefix_to_remove = prefix_to_remove
-        self.model_prefix = "" if model_prefix is None else model_prefix
-        prefix = rf"{self.model_prefix}\." if self.model_prefix != "" else ""
-
+        # The patterns are relative to `scope`, which the regex keeps outside of the match
         if prefix_to_add is not None:
-            super().__init__(
-                # We use a lookbehind to avoid adding the prefix if we detect that it's already present
-                source_patterns=rf"^{prefix}(?:(?!{prefix_to_add}\.))(.+)",
-                target_patterns=rf"{prefix}{prefix_to_add}\.\1",
-            )
+            patterns = rf"^(?:(?!{prefix_to_add}\.))(.+)", rf"{prefix_to_add}.\1"
         else:
-            super().__init__(source_patterns=rf"^{prefix}{prefix_to_remove}\.(.+)", target_patterns=rf"{prefix}\1")
+            patterns = rf"^{prefix_to_remove}\.(.+)", r"\1"
+        super().__init__(source_patterns=patterns[0], target_patterns=patterns[1])
+        self.scope = scope
 
     def reverse_transform(self) -> WeightTransform:
         """Reverse the current `WeightTransform` instance, to be able to save with the opposite weight transformations."""
@@ -1278,12 +1265,7 @@ class PrefixChange(WeightRenaming):
             raise ValueError("Cannot reverse the transform with TP or quantization")
 
         # Only one of the 2 can ever be used, so 1 is always None
-        result = PrefixChange(
-            prefix_to_add=self.prefix_to_remove, prefix_to_remove=self.prefix_to_add, model_prefix=self.model_prefix
-        )
-        if self.scope is not None:
-            result.bind_scope(self.scope)
-        return result
+        return PrefixChange(prefix_to_add=self.prefix_to_remove, prefix_to_remove=self.prefix_to_add, scope=self.scope)
 
 
 class LayerPairCollapse(WeightRenaming):
