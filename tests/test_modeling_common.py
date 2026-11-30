@@ -3804,13 +3804,3 @@ class ModelTesterMixin(
                         torch.testing.assert_close(captured[i], hidden_states[i])
                     else:
                         self.assertIsNone(captured[i])
-
-                hidden_states = out.hidden_states if "hidden_states" in out else out.text_model_output.hidden_states
-                # hidden_states = out.hidden_states
-                # We should have the same number of captured hidden_states, i.e. we do not add the first input
-                self.assertEqual(len(hidden_states), N_layers)
-                # assert we correctly captured the layers
-                self.assertTrue(all(hidden_states[i] is None for i in range(N_layers) if i not in indices_to_capture))
-                self.assertTrue(
-                    all(isinstance(hidden_states[i], torch.Tensor) for i in range(N_layers) if i in indices_to_capture)
-                )

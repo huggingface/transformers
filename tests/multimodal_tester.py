@@ -18,6 +18,7 @@ import torch
 
 from transformers import PreTrainedConfig
 
+from .generation.test_utils import GenerationTesterMixin
 from .model_tester_config import ModelTesterConfigMixin
 from .test_configuration_common import ConfigTester
 from .test_expert_parallel_mixin import ExpertParallelTesterMixin

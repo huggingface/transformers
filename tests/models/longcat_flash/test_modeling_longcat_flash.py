@@ -35,7 +35,6 @@ from transformers.testing_utils import (
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    _test_eager_matches_sdpa_inference,
     ids_tensor,
 )
 
@@ -196,7 +195,7 @@ class LongcatFlashModelTest(CausalLMModelTest, unittest.TestCase):
     def test_eager_matches_sdpa_inference(
         self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
     ):
-        _test_eager_matches_sdpa_inference(
+        self._test_eager_matches_sdpa_inference(
             self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
         )
 

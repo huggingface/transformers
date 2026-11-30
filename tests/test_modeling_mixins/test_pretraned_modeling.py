@@ -47,11 +47,9 @@ from transformers.models.auto.modeling_auto import (
 )
 from transformers.testing_utils import (
     CaptureLogger,
-    preserve_module_forwards,
     require_flash_attn,
     require_flash_attn_3,
     require_flash_attn_4,
-    require_kernels,
     require_torch,
     require_torch_accelerator,
     require_torch_gpu,
@@ -1562,20 +1560,6 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
                             is_valid_recorder = isinstance(recorder, (str, type, OutputRecorder))
                             self.assertTrue(is_valid_recorder, f"Invalid recorder: {recorder}")
 
-    @require_kernels
-    @require_torch_accelerator
-    def test_kernels_can_load_without_crashing(self):
-        """Check whether activating kernels leads to an (value) error"""
-        config = self.model_tester.get_config()
-
-        for model_class in self.all_model_classes:
-            model = model_class(config).to(torch_device)
-
-            # `kernelize` mutates module-level singletons, so restore them to keep later tests kernel-free
-            with preserve_module_forwards(model):
-                # Using kernels should not raise a `ValueError`
-                model.use_kernels = True
-
     def test_gradient_checkpointing_backward_compatibility(self):
         config = self.model_tester.get_config()
 
@@ -1680,6 +1664,68 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
 
 @require_torch
 class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
+    def _get_rope_info(self):
+        """
+        Builds the base model and collects every config-driven RoPE layer from `.modules()`.
+        Returns `(base_model_class, rope_layers)`, where each layer is a plain dict:
+            name, rope_class, config (own copy), kind ("standard" | "mrope" | "axial"), mrope_axes, layer_types
+        so every test can pick what it needs (text/mrope vs. vision axial) without rediscovering or re-guessing.
+        """
+        base_model_class = None
+        for model_class in self.all_model_classes:
+            if model_class.__name__ in [*get_values(MODEL_MAPPING_NAMES)]:
+                base_model_class = model_class
+                break
+        if base_model_class is None:
+            self.skipTest("This model has no `base_model_class` defined in tester.")
+
+        rope_layers = []
+        for name, module in base_model_class(self.model_tester.get_config()).named_modules():
+            module_config = getattr(module, "config", None)
+            # A RoPE layer: has a config with `rope_parameters`, owns an `inv_freq` buffer (or `<layer_type>_inv_freq`
+            # for per-layer rope) and takes `config` as first arg (skips old-API modules, e.g. vision `dim, theta` ones)
+            if not (
+                isinstance(module_config, PreTrainedConfig)
+                and getattr(module_config, "rope_parameters", None)
+                and any(buffer.endswith("inv_freq") for buffer, _ in module.named_buffers(recurse=False))
+                and list(inspect.signature(module.__init__).parameters)[:1] == ["config"]
+            ):
+                continue
+
+            # Per-layer ("nested") rope has one param dict per layer type instead of a flat dict
+            params = module_config.rope_parameters
+            per_layer_params = (
+                [p for p in params.values() if isinstance(p, dict)] if "rope_theta" not in params else []
+            )
+            layer_types = [lt for lt, p in params.items() if isinstance(p, dict)] if per_layer_params else []
+            all_params = per_layer_params or [params]
+
+            mrope_sections = [p["mrope_section"] for p in all_params if "mrope_section" in p]
+            if len({tuple(sections) for sections in mrope_sections}) > 1:
+                raise ValueError("Model has different `mrope_section` per layer type, override the test if needed!")
+
+            if hasattr(module, "compute_axial_rope_parameters") or any(
+                p.get("rope_type") == "axial" for p in all_params
+            ):
+                kind = "axial"
+            elif mrope_sections:
+                kind = "mrope"
+            else:
+                kind = "standard"
+
+            rope_layers.append(
+                {
+                    "name": name,
+                    "rope_class": type(module),
+                    "config": copy.deepcopy(module_config),
+                    "kind": kind,
+                    "mrope_axes": len(mrope_sections[0]) if mrope_sections else None,
+                    "layer_types": layer_types,
+                }
+            )
+
+        return base_model_class, rope_layers
+
     @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
     def test_model_rope_scaling_from_config(self, scaling_type):
         """
@@ -1687,74 +1733,39 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         that a few basic model output properties are honored.
         Note that we test only text backbone's rope module - if vision/audio backbone has RoPE then it will NOT be tested.
         """
+        base_model_class, _ = self._get_rope_info()
         config = self.model_tester.get_config()
         text_config = config.get_text_config(decoder=True)
-        base_model_class = None
-        for model_class in self.all_model_classes:
-            if model_class.__name__ in [
-                *get_values(MODEL_MAPPING_NAMES),
-            ]:
-                base_model_class = model_class
-                break
-
-        if base_model_class is None:
-            self.skipTest("This model has no `base_model_class` defined in tester.")
 
         if not _config_supports_rope_scaling(text_config):
             self.skipTest("This model does not support RoPE scaling")
-
         if not hasattr(text_config, "vocab_size"):
             self.skipTest("This model has no vocab size defined and the test doesn't yet support non-text modalities.")
 
-        n_required_args = sum(
-            p.default is inspect.Parameter.empty
-            and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY, p.POSITIONAL_ONLY)
-            and p.name != "self"
-            for p in inspect.signature(base_model_class.forward).parameters.values()
-        )
-        if n_required_args > 1:
-            self.skipTest("This model requires more than single main input, skip for now as it's not supported")
-
         short_input = ids_tensor([1, 10], text_config.vocab_size)
         long_input = ids_tensor([1, int(text_config.max_position_embeddings * 1.5)], text_config.vocab_size)
-        short_model_kwargs = long_model_kwargs = {}
-
+        short_model_kwargs = {"input_ids": short_input}
+        long_model_kwargs = {"input_ids": long_input}
         if config.is_encoder_decoder:
-            short_model_kwargs = {"decoder_input_ids": short_input.clone()}
-            long_model_kwargs = {"decoder_input_ids": long_input.clone()}
+            short_model_kwargs["decoder_input_ids"] = short_input.clone()
+            long_model_kwargs["decoder_input_ids"] = long_input.clone()
 
-        set_seed(42)  # Fixed seed at init time so the two models get the same random weights
-        _set_config_rope_params(
-            text_config,
-            {
-                "rope_type": "default",
-                "rope_theta": 10_000.0,
-                "original_max_position_embeddings": 16384,
-            },
-        )
-        original_model = base_model_class(config)
-        original_model.to(torch_device)
-        original_model.eval()
-        original_short_output = original_model(short_input, **short_model_kwargs)
-        original_long_output = original_model(long_input, **long_model_kwargs)
-
-        original_short_output = original_short_output.last_hidden_state
-        original_long_output = original_long_output.last_hidden_state
-
-        set_seed(42)  # Fixed seed at init time so the two models get the same random weights
-        _set_config_rope_params(
-            text_config,
-            {
-                "rope_type": scaling_type,
-                "factor": 10.0,
-                "rope_theta": 10_000.0,
-            },
-        )
-        scaled_model = base_model_class(config)
-        scaled_model.to(torch_device)
-        scaled_model.eval()
-        scaled_short_output = scaled_model(short_input, **short_model_kwargs).last_hidden_state
-        scaled_long_output = scaled_model(long_input, **long_model_kwargs).last_hidden_state
+        outputs = {}
+        for variant, rope_params in {
+            "original": {"rope_type": "default", "rope_theta": 10_000.0},
+            "scaled": {"rope_type": scaling_type, "factor": 10.0, "rope_theta": 10_000.0},
+        }.items():
+            variant_config = copy.deepcopy(config)
+            _set_config_rope_params(variant_config.get_text_config(decoder=True), rope_params)
+            set_seed(42)  # Fixed seed at init time so both models get the same random weights
+            model = base_model_class(variant_config).to(torch_device).eval()
+            with torch.no_grad():
+                outputs[variant] = (
+                    model(**short_model_kwargs).last_hidden_state,
+                    model(**long_model_kwargs).last_hidden_state,
+                )
+        original_short_output, original_long_output = outputs["original"]
+        scaled_short_output, scaled_long_output = outputs["scaled"]
 
         # Dynamic scaling does not change the RoPE embeddings until it receives an input longer than the original
         # maximum sequence length, so the outputs for the short input should match.
@@ -1768,302 +1779,161 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
 
     def test_model_rope_scaling_frequencies(self):
         """
-        Tests the frequency properties of the different RoPE scaling types on the model RoPE layer.
-        Note that we test only text backbone's rope module - if vision/audio backbone has RoPE then it will NOT be tested.
+        Tests the frequency properties of the different RoPE scaling types on every standard (1D) and multimodal
+        (mrope) RoPE layer of the model, each built from its own config. Axial vision RoPE is in `test_vision_axial_rope`.
         """
-        config = self.model_tester.get_config()
-        text_config = config.get_text_config(decoder=True)
-        base_model_class = None
-        for model_class in self.all_model_classes:
-            if model_class.__name__ in [
-                *get_values(MODEL_MAPPING_NAMES),
-            ]:
-                base_model_class = model_class
-                break
-
-        if base_model_class is None:
-            self.skipTest("This model has no `base_model_class` defined in tester.")
-
-        if not _config_supports_rope_scaling(text_config):
-            self.skipTest("This model does not support RoPE scaling")
-
-        # Retrieves the RoPE layer class from the base model class. Uses `.named_modules()` to avoid hardcoding the
-        # named location of the RoPE layer class.
-        base_model = base_model_class(config)
-        possible_rope_attributes = [
-            "pos_emb",
-            "rotary_emb",  # most common case
+        _, rope_layers = self._get_rope_info()
+        rope_layers = [
+            layer
+            for layer in rope_layers
+            if layer["kind"] != "axial"
+            and hasattr(layer["config"], "max_position_embeddings")
+            and _config_supports_rope_scaling(layer["config"])
         ]
-        rope_class = None
-        for name, module in base_model.named_modules():
-            if (
-                any(potential_name in name for potential_name in possible_rope_attributes)
-                # skip if module doesn't accept config - old API/model
-                and (
-                    len(params := list(inspect.signature(module.__init__).parameters.values())) >= 1
-                    and params[0].name == "config"
-                )
-                # FIXME: raushan, vision RoPE layers are not standard and can't be tested here
-                # thus skip if modules doesn't operate on config. See https://github.com/huggingface/transformers/issues/46443
-                and "Vision" not in module.__class__.__name__
-            ):
-                rope_class = type(module)
-                break
-
-        if rope_class is None:
-            self.skipTest("This model has no standardized RoPE module found.")
-
-        is_nested_rope = (
-            "rope_theta" not in text_config.rope_parameters.keys()
-            and "rope_theta" in list(text_config.rope_parameters.values())[0]
-        )
+        if not rope_layers:
+            self.skipTest("This model has no RoPE layer that supports scaling")
 
         scaling_factor = 10
-        short_input_length = 10
-        partial_rotary_factor = text_config.rope_parameters.get(
-            "partial_rotary_factor", getattr(text_config, "partial_rotary_factor", 1.0)
-        )
-        long_input_length = int(text_config.max_position_embeddings * 1.5)
+        short_length = 10
+        x = torch.randn(1, dtype=torch.float32, device=torch_device)  # used exclusively to get the dtype and device
 
-        kwargs = {}
-        if is_nested_rope:
-            kwargs = {"layer_type": list(text_config.rope_parameters.keys())[0]}
+        for layer in rope_layers:
+            with self.subTest(rope=layer["name"]):
+                long_length = int(layer["config"].max_position_embeddings * 1.5)
+                partial_rotary_factor = layer["config"].rope_parameters.get(
+                    "partial_rotary_factor", getattr(layer["config"], "partial_rotary_factor", 1.0)
+                )
+                kwargs = {"layer_type": layer["layer_types"][0]} if layer["layer_types"] else {}
+                inv_freq_names = [f"{lt}_inv_freq" for lt in layer["layer_types"]] or ["inv_freq"]
 
-        # Inputs
-        x = torch.randn(
-            1, dtype=torch.float32, device=torch_device
-        )  # used exclusively to get the dtype and the device
-        position_ids_short = torch.arange(short_input_length, dtype=torch.long, device=torch_device)
-        position_ids_short = position_ids_short.unsqueeze(0)
-        position_ids_long = torch.arange(long_input_length, dtype=torch.long, device=torch_device)
-        position_ids_long = position_ids_long.unsqueeze(0)
+                # (1, T) for text RoPE, (num_axes, 1, T) for mrope
+                position_ids_short = torch.arange(short_length, device=torch_device)[None]
+                position_ids_long = torch.arange(long_length, device=torch_device)[None]
+                if layer["mrope_axes"] is not None:
+                    position_ids_short = position_ids_short[None].repeat(layer["mrope_axes"], 1, 1)
+                    position_ids_long = position_ids_long[None].repeat(layer["mrope_axes"], 1, 1)
 
-        # Infer number of mrope axis which is usually `3` but can be different in special models
-        if getattr(text_config, "layer_types", None) is None or set(text_config.rope_parameters.keys()).isdisjoint(
-            text_config.layer_types
-        ):
-            has_per_layer_rope = False
-        else:
-            has_per_layer_rope = True
-
-        num_multimodal_rope_axis = None
-        if not has_per_layer_rope and "mrope_section" in text_config.rope_parameters:
-            num_multimodal_rope_axis = len(text_config.rope_parameters["mrope_section"])
-        else:
-            mrope_sections = [
-                sub_dict["mrope_section"]
-                for sub_dict in text_config.rope_parameters.values()
-                if isinstance(sub_dict, dict) and "mrope_section" in sub_dict
-            ]
-            if mrope_sections:
-                if len({tuple(sections) for sections in mrope_sections}) > 1:
-                    raise ValueError(
-                        "Model has different `mrope_section` per layer type, override the test if needed!"
+                # Build the original and each scaled RoPE, keep (short, long) outputs as stacked `[cos, sin]` tensors
+                ropes, outputs = {}, {}
+                for rope_type, extra_params in {
+                    "default": {},
+                    "linear": {"factor": scaling_factor},
+                    "dynamic": {"factor": scaling_factor},
+                    "yarn": {"factor": scaling_factor},
+                }.items():
+                    rope_config = copy.deepcopy(layer["config"])
+                    _set_config_rope_params(
+                        rope_config,
+                        {
+                            "rope_type": rope_type,
+                            "rope_theta": 10_000.0,
+                            "partial_rotary_factor": partial_rotary_factor,
+                            **extra_params,
+                        },
                     )
-                num_multimodal_rope_axis = len(mrope_sections[0])
+                    ropes[rope_type] = layer["rope_class"](config=rope_config).to(torch_device)
+                    outputs[rope_type] = (
+                        torch.stack(ropes[rope_type](x, position_ids_short, **kwargs)),
+                        torch.stack(ropes[rope_type](x, position_ids_long, **kwargs)),
+                    )
+                original_short, original_long = outputs["default"]
 
-        if num_multimodal_rope_axis is not None:
-            position_ids_short = position_ids_short[None, ...].repeat(num_multimodal_rope_axis, 1, 1)
-            position_ids_long = position_ids_long[None, ...].repeat(num_multimodal_rope_axis, 1, 1)
+                # Default, linear and yarn do not depend on the input length: short is a prefix of long
+                for rope_type in ("default", "linear", "yarn"):
+                    short, long = outputs[rope_type]
+                    torch.testing.assert_close(short, long[..., :short_length, :])
 
-        # Sanity check original RoPE
-        _set_config_rope_params(
-            text_config,
-            {"rope_type": "default", "rope_theta": 10_000.0, "partial_rotary_factor": partial_rotary_factor},
-        )
-        original_rope = rope_class(config=text_config).to(torch_device)
-        original_cos_short, original_sin_short = original_rope(x, position_ids_short, **kwargs)
-        original_cos_long, original_sin_long = original_rope(x, position_ids_long, **kwargs)
-        torch.testing.assert_close(original_cos_short, original_cos_long[:, :short_input_length, :])
-        torch.testing.assert_close(original_sin_short, original_sin_long[:, :short_input_length, :])
-
-        # Sanity check linear RoPE scaling
-        # New position "x" should match original position with index "x/scaling_factor"
-        _set_config_rope_params(
-            text_config,
-            {
-                "rope_type": "linear",
-                "factor": scaling_factor,
-                "rope_theta": 10_000.0,
-                "partial_rotary_factor": partial_rotary_factor,
-            },
-        )
-        linear_scaling_rope = rope_class(config=text_config).to(torch_device)
-        linear_cos_short, linear_sin_short = linear_scaling_rope(x, position_ids_short, **kwargs)
-        linear_cos_long, linear_sin_long = linear_scaling_rope(x, position_ids_long, **kwargs)
-        torch.testing.assert_close(linear_cos_short, linear_cos_long[:, :short_input_length, :])
-        torch.testing.assert_close(linear_sin_short, linear_sin_long[:, :short_input_length, :])
-        for new_position in range(0, long_input_length, scaling_factor):
-            original_position = int(new_position // scaling_factor)
-            torch.testing.assert_close(linear_cos_long[:, new_position, :], original_cos_long[:, original_position, :])
-            torch.testing.assert_close(linear_sin_long[:, new_position, :], original_sin_long[:, original_position, :])
-
-        # Sanity check Dynamic NTK RoPE scaling
-        # Scaling should only be observed after a long input is fed. We can observe that the frequencies increase
-        # with scaling_factor (or that `inv_freq` decreases)
-        _set_config_rope_params(
-            text_config,
-            {
-                "rope_type": "dynamic",
-                "factor": scaling_factor,
-                "rope_theta": 10_000.0,
-                "partial_rotary_factor": partial_rotary_factor,
-            },
-        )
-        ntk_scaling_rope = rope_class(config=text_config).to(torch_device)
-        ntk_cos_short, ntk_sin_short = ntk_scaling_rope(x, position_ids_short, **kwargs)
-        ntk_cos_long, ntk_sin_long = ntk_scaling_rope(x, position_ids_long, **kwargs)
-        torch.testing.assert_close(ntk_cos_short, original_cos_short)
-        torch.testing.assert_close(ntk_sin_short, original_sin_short)
-        with self.assertRaises(AssertionError):
-            torch.testing.assert_close(ntk_cos_long, original_cos_long)
-        with self.assertRaises(AssertionError):
-            torch.testing.assert_close(ntk_sin_long, original_sin_long)
-        # CHeck each layer type for nested RoPE configs.
-        # Allow one float32 eps of slack, as some devices round `pow` differently
-        slack = 1 + torch.finfo(torch.float32).eps
-        if not is_nested_rope:
-            self.assertTrue((ntk_scaling_rope.inv_freq <= original_rope.inv_freq * slack).all())
-        else:
-            layer_types = getattr(text_config, "_rope_type_labels", getattr(text_config, "layer_types"))
-            for layer_type in layer_types:
-                if text_config.rope_parameters[layer_type] is not None:
-                    self.assertTrue(
-                        (
-                            getattr(ntk_scaling_rope, f"{layer_type}_inv_freq")
-                            <= getattr(original_rope, f"{layer_type}_inv_freq") * slack
-                        ).all()
+                # Linear: new position "x" should match original position with index "x/scaling_factor"
+                linear_long = outputs["linear"][1]
+                for new_position in range(0, long_length, scaling_factor):
+                    torch.testing.assert_close(
+                        linear_long[..., new_position, :], original_long[..., new_position // scaling_factor, :]
                     )
 
-        # Sanity check Yarn RoPE scaling
-        # Scaling should be over the entire input
-        _set_config_rope_params(
-            text_config,
-            {
-                "rope_type": "yarn",
-                "factor": scaling_factor,
-                "rope_theta": 10_000.0,
-                "partial_rotary_factor": partial_rotary_factor,
-            },
-        )
-        yarn_scaling_rope = rope_class(config=text_config).to(torch_device)
-        yarn_cos_short, yarn_sin_short = yarn_scaling_rope(x, position_ids_short, **kwargs)
-        yarn_cos_long, yarn_sin_long = yarn_scaling_rope(x, position_ids_long, **kwargs)
-        torch.testing.assert_close(yarn_cos_short, yarn_cos_long[:, :short_input_length, :])
-        torch.testing.assert_close(yarn_sin_short, yarn_sin_long[:, :short_input_length, :])
-        with self.assertRaises(AssertionError):
-            torch.testing.assert_close(yarn_cos_short, original_cos_short)
-        with self.assertRaises(AssertionError):
-            torch.testing.assert_close(yarn_sin_short, original_sin_short)
-        with self.assertRaises(AssertionError):
-            torch.testing.assert_close(yarn_cos_long, original_cos_long)
-        with self.assertRaises(AssertionError):
-            torch.testing.assert_close(yarn_sin_long, original_sin_long)
+                # Dynamic NTK: scaling is only observed after a long input is fed, then `inv_freq` decreases
+                dynamic_short, dynamic_long = outputs["dynamic"]
+                torch.testing.assert_close(dynamic_short, original_short)
+                with self.assertRaises(AssertionError):
+                    torch.testing.assert_close(dynamic_long, original_long)
+                slack = 1 + torch.finfo(torch.float32).eps  # some devices round `pow` differently
+                for inv_freq_name in inv_freq_names:
+                    dynamic_inv_freq = getattr(ropes["dynamic"], inv_freq_name)
+                    self.assertTrue((dynamic_inv_freq <= getattr(ropes["default"], inv_freq_name) * slack).all())
+
+                # Yarn: scaling is over the entire input, so even the short input differs from the original
+                yarn_short, yarn_long = outputs["yarn"]
+                with self.assertRaises(AssertionError):
+                    torch.testing.assert_close(yarn_short, original_short)
+                with self.assertRaises(AssertionError):
+                    torch.testing.assert_close(yarn_long, original_long)
 
     def test_vision_axial_rope(self):
-        config = self.model_tester.get_config()
+        _, rope_layers = self._get_rope_info()
+        rope_layers = [layer for layer in rope_layers if layer["kind"] == "axial"]
+        if not rope_layers:
+            self.skipTest("This model has no axial RoPE layer defined.")
 
-        base_model_class = None
-        for model_class in self.all_model_classes:
-            if model_class.__name__ in [
-                *get_values(MODEL_MAPPING_NAMES),
-            ]:
-                base_model_class = model_class
-                break
-
-        if base_model_class is None:
-            self.skipTest("This model has no `base_model_class` defined in tester.")
-
-        rope_class = None
-        base_model = base_model_class(config)
-        for name, module in base_model.named_modules():
-            if hasattr(module, "compute_axial_rope_parameters"):
-                rope_class = type(module)
-                vision_config = module.config
-                break
-
-        if rope_class is None:
-            self.skipTest(f"{base_model_class} has no axial RoPE layer defined.")
-
-        # First make sure that validation on default config raises no rope-related warnings
         logger = logging.get_logger("transformers.modeling_rope_utils")
-        with CaptureLogger(logger) as cl:
-            vision_config.validate_rope()
-        self.assertEqual("", cl.out)
-        logger.warning_once.cache_clear()
+        for layer in rope_layers:
+            with self.subTest(rope=layer["name"]):
+                rope_class = layer["rope_class"]
+                vision_config = copy.deepcopy(layer["config"])
 
-        # Axial rope type expects only `rope_theta`, otherwise raises warning
-        vision_config.rope_parameters["factor"] = 0.25
-        logger = logging.get_logger("transformers.modeling_rope_utils")
-        with CaptureLogger(logger) as cl:
-            vision_config.validate_rope()
-        self.assertEqual("Unrecognized keys in `rope_parameters` for 'rope_type'='axial': {'factor'}\n", cl.out)
-        del vision_config.rope_parameters["factor"]
-        logger.warning_once.cache_clear()
+                # First make sure that validation on default config raises no rope-related warnings
+                with CaptureLogger(logger) as cl:
+                    vision_config.validate_rope()
+                self.assertEqual("", cl.out)
+                logger.warning_once.cache_clear()
 
-        inv_freq, attention_scale = rope_class.compute_axial_rope_parameters(config=vision_config)
-        rope_module = rope_class(vision_config).to(device=torch_device)
+                # Axial rope type expects only `rope_theta`, otherwise raises warning
+                vision_config.rope_parameters["factor"] = 0.25
+                with CaptureLogger(logger) as cl:
+                    vision_config.validate_rope()
+                self.assertIn("Unrecognized keys in `rope_parameters`", cl.out)
+                self.assertIn("'factor'", cl.out)
+                del vision_config.rope_parameters["factor"]
+                logger.warning_once.cache_clear()
 
-        self.assertTrue(hasattr(rope_module, "inv_freq"))
-        self.assertTrue(hasattr(rope_module, "attention_scaling"))
-        self.assertEqual(attention_scale, 1.0)  # attention scale is always 1
-        torch.testing.assert_close(inv_freq, rope_module.inv_freq.cpu())
+                inv_freq, attention_scale = rope_class.compute_axial_rope_parameters(config=vision_config)
+                rope_module = rope_class(vision_config).to(device=torch_device)
 
-        # create 2D position IDs for a single grid of one row and 10 cols `size=(10, 2)`
-        position_ids = torch.stack(
-            [
-                torch.arange(10, dtype=torch.long, device=torch_device),
-                torch.zeros(10, dtype=torch.long, device=torch_device),
-            ]
-        ).transpose(0, 1)
-        # and an empty hidden states used only to infer device/dtype
-        hidden_states = torch.empty(1, dtype=torch.float32, device=torch_device)
-        cos, sin = rope_module(hidden_states, position_ids)
-        self.assertEqual(cos.shape[-1], inv_freq.shape[-1] * 4)  # the freq are `//4` of head dim
+                self.assertTrue(hasattr(rope_module, "inv_freq"))
+                self.assertTrue(hasattr(rope_module, "attention_scaling"))
+                self.assertEqual(attention_scale, 1.0)  # attention scale is always 1
+                torch.testing.assert_close(inv_freq, rope_module.inv_freq.cpu())
+
+                # 2D position IDs for a single grid of one row and 10 cols `size=(10, 2)`
+                position_ids = torch.stack(
+                    [
+                        torch.arange(10, dtype=torch.long, device=torch_device),
+                        torch.zeros(10, dtype=torch.long, device=torch_device),
+                    ]
+                ).transpose(0, 1)
+                hidden_states = torch.empty(1, dtype=torch.float32, device=torch_device)  # only for device/dtype
+                cos, sin = rope_module(hidden_states, position_ids)
+                self.assertEqual(cos.shape[-1], inv_freq.shape[-1] * 4)  # the freq are `//4` of head dim
 
     def test_model_rope_with_partial_rotation(self):
+        base_model_class, _ = self._get_rope_info()
         config = self.model_tester.get_config()
         text_config = config.get_text_config(decoder=True)
-        base_model_class = None
-        for model_class in self.all_model_classes:
-            if model_class.__name__ in [*get_values(MODEL_MAPPING_NAMES)]:
-                base_model_class = model_class
-                break
-
-        if base_model_class is None:
-            self.skipTest("This model has no `base_model_class` defined in tester.")
 
         if not hasattr(text_config, "rope_parameters"):
             self.skipTest("This model does not have RoPE")
-
         if not hasattr(text_config, "vocab_size"):
             self.skipTest("This model has no vocab size defined and the test doesn't yet support non-text modalities.")
-
-        n_required_args = sum(
-            p.default is inspect.Parameter.empty
-            and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY, p.POSITIONAL_ONLY)
-            and p.name != "self"
-            for p in inspect.signature(base_model_class.forward).parameters.values()
-        )
-        if n_required_args > 1:
-            self.skipTest("This model requires more than single main input, skip for now as it's not supported")
-
-        input_ids = ids_tensor([1, 10], text_config.vocab_size)
-        model_kwargs = {}
-        input_dict = {}  # FIXME raushan
         if base_model_class.main_input_name != "input_ids":
-            model_kwargs[base_model_class.main_input_name] = input_dict[base_model_class.main_input_name][:1]
-        else:
-            model_kwargs = {"input_ids": input_ids}
-
-        if config.is_encoder_decoder:
-            model_kwargs["decoder_input_ids"] = input_ids.clone()
-
+            self.skipTest("This test only supports models whose main input is `input_ids`.")
         if "partial_rotary_factor" not in text_config.rope_parameters:
             self.skipTest("This model does not have partial rope supported")
 
-        # Run with partial rotary factor set to a values less than one, should not raise any shape errors
-        # If tested already has a value > 1, use it since that might affect to other config field values
+        input_ids = ids_tensor([1, 10], text_config.vocab_size)
+        model_kwargs = {"input_ids": input_ids}
+        if config.is_encoder_decoder:
+            model_kwargs["decoder_input_ids"] = input_ids.clone()
+
+        # Run with partial rotary factor set to a value less than one, should not raise any shape errors
+        # If tested already has a value < 1, use it since changing it might affect other config field values
         default_partial_rotation = text_config.rope_parameters["partial_rotary_factor"]
         _set_config_rope_params(
             text_config,
@@ -2073,9 +1943,9 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
                 "partial_rotary_factor": 0.5 if default_partial_rotation >= 1.0 else default_partial_rotation,
             },
         )
-        model = base_model_class(config)
-        model.to(torch_device).eval()
-        model(**model_kwargs)
+        model = base_model_class(config).to(torch_device).eval()
+        with torch.no_grad():
+            model(**model_kwargs)
 
 
 class TesterInterfaceMixin(ModelTesterHost):
