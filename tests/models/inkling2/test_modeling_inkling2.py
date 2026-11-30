@@ -15,6 +15,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers import (
     AutoProcessor,
     DataCollatorWithFlattening,
@@ -38,6 +40,7 @@ from transformers.testing_utils import (
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import (
+    TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
     floats_tensor,
 )
 from ...test_processing_common import url_to_local_path
@@ -90,6 +93,13 @@ class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip("Chained renames leave no intermediate key after the reverse mapping")
     def test_reverse_loading_mapping(self):
         pass
+
+    @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
+    def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
+        # batched_mm runs one matrix-vector product per token, whose float32 sums round differently in low precision
+        if dtype in ("fp16", "bf16"):
+            self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
+        self._test_eager_matches_batched_and_grouped_inference(name, dtype)
 
     @require_causal_conv1d
     @require_torch_accelerator
@@ -170,6 +180,13 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     @unittest.skip("Chained renames leave no intermediate key after the reverse mapping")
     def test_reverse_loading_mapping(self):
         pass
+
+    @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
+    def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
+        # batched_mm runs one matrix-vector product per token, whose float32 sums round differently in low precision
+        if dtype in ("fp16", "bf16"):
+            self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
+        self._test_eager_matches_batched_and_grouped_inference(name, dtype)
 
     @unittest.skip(
         "Inkling2Model does not support SDPA: text attention adds a relative position bias and a per-token sink"

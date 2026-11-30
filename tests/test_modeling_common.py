@@ -32,6 +32,8 @@ from pytest import mark
 
 from transformers import (
     BitsAndBytesConfig,
+    DynamicCache,
+    EncoderDecoderCache,
     PreTrainedModel,
     is_torch_available,
     set_seed,
@@ -989,6 +991,48 @@ class ModelTesterMixin(
     def test_training_gradient_checkpointing_use_reentrant_true(self):
         # Scenario - 3 with `use_reentrant=True` (old default behaviour, not recommended)
         self.check_training_gradient_checkpointing(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    @require_torch_accelerator
+    @require_kernels
+    def test_kernels_can_run_without_crashing_inference(self):
+        """
+        Check whether activating kernels and then running through some input leads to an (value) error (inference)
+        """
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+
+        for model_class in self.all_model_classes:
+            model = model_class(config).to(torch_device)
+            model.eval()
+            model.use_kernels = True
+
+            prepared_inputs = self._prepare_for_class(inputs, model_class)
+            prepared_inputs = {
+                k: v.to(torch_device) if isinstance(v, torch.Tensor) else v for k, v in prepared_inputs.items()
+            }
+
+            model(**prepared_inputs)
+
+    @require_torch_accelerator
+    @require_kernels
+    def test_kernels_can_run_without_crashing_training(self):
+        """
+        Check whether activating kernels and then running through some input leads to an (value) error (training)
+
+        # NOTE: We run the original `test_training` and modify to trigger kernelization after calling `.train`
+                (otherwise we need to override 100s of models manually).
+        """
+        original_train = PreTrainedModel.train
+
+        def train_with_kernels(model, mode=True):
+            result = original_train(model, mode)
+
+            if mode and not model.use_kernels:
+                model.use_kernels = True
+
+            return result
+
+        with patch.object(PreTrainedModel, "train", train_with_kernels):
+            self.test_training()
 
     def test_attention_outputs(self):
         if not self.has_attentions:
@@ -2360,6 +2404,107 @@ class ModelTesterMixin(
             name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels, rtols=rtols, atols=atols
         )
 
+    @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
+    def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
+        self._test_eager_matches_batched_and_grouped_inference(self, name, dtype)
+
+    def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
+        if not self.all_model_classes[0]._can_set_experts_implementation():
+            self.skipTest(f"{self.all_model_classes[0].__name__} does not support grouped_mm")
+
+        # convert shorthand name to torch.dtype
+        if dtype == "fp16":
+            dtype = torch.float16
+        elif dtype == "bf16":
+            dtype = torch.bfloat16
+        elif dtype == "fp32":
+            dtype = torch.float32
+
+        if not is_torch_fp16_available_on_device(torch_device) and dtype == torch.float16:
+            self.skipTest(f"float16 not supported on {torch_device} (on the specific device currently used)")
+
+        if not is_torch_bf16_available_on_device(torch_device) and dtype == torch.bfloat16:
+            self.skipTest(
+                f"bfloat16 not supported on {torch_device} (on the specific device currently used, e.g. Nvidia T4 GPU)"
+            )
+
+        for model_class in self.all_model_classes:
+            # Set seed for deterministic test - ensures reproducible model initialization and inputs
+            set_seed(42)
+            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            set_config_for_less_flaky_test(config)
+            model = model_class(config).eval().to(torch_device).to(dtype)
+            set_model_for_less_flaky_test(model)
+
+            # Reload to find any buffer misalignments after saving/loading
+            with tempfile.TemporaryDirectory() as tmpdirname:
+                model.save_pretrained(tmpdirname)
+                model = model_class.from_pretrained(tmpdirname).eval().to(torch_device).to(dtype)
+
+            inputs_dict = {k: v.to(dtype) if torch.is_floating_point(v) else v for k, v in inputs_dict.items()}
+            prepared_inputs = self._prepare_for_class(inputs_dict, model_class)
+
+            implementations = ["eager", "batched_mm", "grouped_mm"]
+            mocks = {
+                "batched_mm": Mock(wraps=batched_mm_experts_forward),
+                "grouped_mm": Mock(wraps=grouped_mm_experts_forward),
+            }
+
+            # sonicmoe and deepgemm do not yet support post-expert norms
+            has_post_expert_norm_attribute = any(
+                getattr(module, "has_post_expert_norm", False) for module in model.modules()
+            )
+
+            # `is_sonicmoe_loadable` checks for `kernels`, a Hopper+ GPU and the `nvidia-cutlass-dsl` / `apache-tvm-ffi`
+            # build dependencies, so the kernel is only exercised where it can actually be loaded
+            if dtype != torch.float32 and is_sonicmoe_loadable() and not has_post_expert_norm_attribute:
+                # we also need nvidia-cutlass-dsl and apache-tvm-ffi
+                mocks["sonicmoe"] = Mock(wraps=sonicmoe_experts_forward)
+                implementations.append("sonicmoe")
+
+            # `is_deepgemm_loadable` checks for kernels availibility and NVCC version
+            if dtype == torch.bfloat16 and is_deepgemm_loadable() and not has_post_expert_norm_attribute:
+                # DeepGEMM BF16 grouped forward requires Hopper+, a new-enough nvcc toolkit, and bf16 hidden states
+                mocks["deepgemm"] = Mock(wraps=deepgemm_bf16_experts_forward)
+                implementations.append("deepgemm")
+
+            outputs = {}
+            # This is needed because we call the functions through the interface's global mapping
+            with patch.dict("transformers.integrations.moe.ALL_EXPERTS_FUNCTIONS._global_mapping", mocks):
+                for impl in implementations:
+                    model.set_experts_implementation(impl)
+                    self.assertEqual(model.config._experts_implementation, impl)
+
+                    with torch.no_grad():
+                        output_tensors = []
+                        output = model(**prepared_inputs)
+                        if hasattr(output, "logits"):
+                            output_tensors.append(output.logits)
+                        if hasattr(output, "last_hidden_state"):
+                            output_tensors.append(output.last_hidden_state)
+                        if hasattr(output, "start_logits"):
+                            output_tensors.append(output.start_logits)
+                        if hasattr(output, "end_logits"):
+                            output_tensors.append(output.end_logits)
+                        outputs[impl] = output_tensors
+
+                    self.assertTrue(outputs[impl], f"No outputs from {impl} implementation")
+
+                    for name, mock in mocks.items():
+                        if name == impl:
+                            mock.assert_called()
+                        else:
+                            mock.assert_not_called()
+
+                        mock.reset_mock()
+
+            # all non-eager implementations must numerically match eager. The experts are computed in a different order,
+            # so half precision outputs can differ by a few rounding steps (1 step is ~1.2e-4 around 0.2 in fp16)
+            tol = {torch.float32: 1e-4, torch.float16: 1e-3, torch.bfloat16: 5e-3}[dtype]
+            eager_outputs = outputs.pop("eager")
+            for impl, impl_outputs in outputs.items():
+                torch.testing.assert_close(eager_outputs, impl_outputs, rtol=tol, atol=tol)
+
     def _test_eager_matches_sdpa_inference(
         self,
         name,
@@ -2738,103 +2883,6 @@ class ModelTesterMixin(
                         f"{rtol}"
                     )
 
-    @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
-    def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
-        if not self.all_model_classes[0]._can_set_experts_implementation():
-            self.skipTest(f"{self.all_model_classes[0].__name__} does not support grouped_mm")
-
-        # convert shorthand name to torch.dtype
-        if dtype == "fp16":
-            dtype = torch.float16
-        elif dtype == "bf16":
-            dtype = torch.bfloat16
-        elif dtype == "fp32":
-            dtype = torch.float32
-
-        if not is_torch_fp16_available_on_device(torch_device) and dtype == torch.float16:
-            self.skipTest(f"float16 not supported on {torch_device} (on the specific device currently used)")
-
-        if not is_torch_bf16_available_on_device(torch_device) and dtype == torch.bfloat16:
-            self.skipTest(
-                f"bfloat16 not supported on {torch_device} (on the specific device currently used, e.g. Nvidia T4 GPU)"
-            )
-
-        for model_class in self.all_model_classes:
-            # Set seed for deterministic test - ensures reproducible model initialization and inputs
-            set_seed(42)
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            set_config_for_less_flaky_test(config)
-            model = model_class(config).eval().to(torch_device).to(dtype)
-            set_model_for_less_flaky_test(model)
-
-            # Reload to find any buffer misalignments after saving/loading
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                model = model_class.from_pretrained(tmpdirname).eval().to(torch_device).to(dtype)
-
-            inputs_dict = {k: v.to(dtype) if torch.is_floating_point(v) else v for k, v in inputs_dict.items()}
-            prepared_inputs = self._prepare_for_class(inputs_dict, model_class)
-
-            implementations = ["eager", "batched_mm", "grouped_mm"]
-            mocks = {
-                "batched_mm": Mock(wraps=batched_mm_experts_forward),
-                "grouped_mm": Mock(wraps=grouped_mm_experts_forward),
-            }
-
-            # sonicmoe and deepgemm do not yet support post-expert norms
-            has_post_expert_norm_attribute = any(
-                getattr(module, "has_post_expert_norm", False) for module in model.modules()
-            )
-
-            # `is_sonicmoe_loadable` checks for `kernels`, a Hopper+ GPU and the `nvidia-cutlass-dsl` / `apache-tvm-ffi`
-            # build dependencies, so the kernel is only exercised where it can actually be loaded
-            if dtype != torch.float32 and is_sonicmoe_loadable() and not has_post_expert_norm_attribute:
-                # we also need nvidia-cutlass-dsl and apache-tvm-ffi
-                mocks["sonicmoe"] = Mock(wraps=sonicmoe_experts_forward)
-                implementations.append("sonicmoe")
-
-            # `is_deepgemm_loadable` checks for kernels availibility and NVCC version
-            if dtype == torch.bfloat16 and is_deepgemm_loadable() and not has_post_expert_norm_attribute:
-                # DeepGEMM BF16 grouped forward requires Hopper+, a new-enough nvcc toolkit, and bf16 hidden states
-                mocks["deepgemm"] = Mock(wraps=deepgemm_bf16_experts_forward)
-                implementations.append("deepgemm")
-
-            outputs = {}
-            # This is needed because we call the functions through the interface's global mapping
-            with patch.dict("transformers.integrations.moe.ALL_EXPERTS_FUNCTIONS._global_mapping", mocks):
-                for impl in implementations:
-                    model.set_experts_implementation(impl)
-                    self.assertEqual(model.config._experts_implementation, impl)
-
-                    with torch.no_grad():
-                        impl_outputs = model(**prepared_inputs)
-
-                        output_tensors = []
-                        if hasattr(impl_outputs, "logits"):
-                            output_tensors.append(impl_outputs.logits)
-                        if hasattr(impl_outputs, "last_hidden_state"):
-                            output_tensors.append(impl_outputs.last_hidden_state)
-                        if hasattr(impl_outputs, "start_logits"):
-                            output_tensors.append(impl_outputs.start_logits)
-                        if hasattr(impl_outputs, "end_logits"):
-                            output_tensors.append(impl_outputs.end_logits)
-                        outputs[impl] = output_tensors
-
-                    self.assertTrue(outputs[impl], f"No outputs from {impl} implementation")
-
-                    for name, mock in mocks.items():
-                        if name == impl:
-                            mock.assert_called()
-                        else:
-                            mock.assert_not_called()
-
-                        mock.reset_mock()
-
-            # all non-eager implementations must numerically match eager
-            eager_outputs = outputs.pop("eager")
-            for impl, impl_outputs in outputs.items():
-                torch.testing.assert_close(eager_outputs, impl_outputs, rtol=1e-4, atol=1e-4)
-
     @require_torch_accelerator
     @slow
     def test_sdpa_can_dispatch_on_flash(self):
@@ -3019,6 +3067,12 @@ class ModelTesterMixin(
 
                 dummy_input = inputs_dict[model.main_input_name]
                 dummy_attention_mask = inputs_dict.get("attention_mask", torch.ones_like(dummy_input))
+                # Some models need other inputs along the main one (e.g. audio codes for Moshi)
+                extra_inputs = {
+                    key: inputs_dict[key]
+                    for key in getattr(self, "additional_model_inputs", [])
+                    if key in inputs_dict and key != "attention_mask"
+                }
                 batch_size = dummy_attention_mask.shape[0]
 
                 is_padding_right = dummy_attention_mask[:, -1].sum().item() != batch_size
@@ -3052,9 +3106,9 @@ class ModelTesterMixin(
                         decoder_attention_mask=dummy_decoder_attention_mask,
                     )
                 else:
-                    _ = model(dummy_input)
+                    _ = model(dummy_input, **extra_inputs)
                     # with attention mask
-                    _ = model(dummy_input, attention_mask=dummy_attention_mask)
+                    _ = model(dummy_input, attention_mask=dummy_attention_mask, **extra_inputs)
 
     @require_flash_attn
     @require_torch_accelerator
@@ -3804,3 +3858,53 @@ class ModelTesterMixin(
                         torch.testing.assert_close(captured[i], hidden_states[i])
                     else:
                         self.assertIsNone(captured[i])
+
+    def test_bc_cache_name_forward(self):
+        """Test that BC is correctly handled in `forward` for the cache name."""
+
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+        for model_class in self.all_model_classes:
+            # Copy to avoid polluting between iterations
+            local_inputs_dict = copy.deepcopy(inputs_dict)
+            with self.subTest(model_class.__name__):
+                model = model_class(config).to(torch_device)
+                model.eval()
+
+                if "cache" not in inspect.signature(model.forward).parameters.keys():
+                    self.skipTest("Do not take a cache as input to forward")
+
+                if "use_cache" in inspect.signature(model.forward).parameters.keys():
+                    local_inputs_dict["use_cache"] = True
+                output = model(**local_inputs_dict)
+                if (
+                    not isinstance(output, ModelOutput)
+                    or "cache" not in output
+                    or type(output.cache) not in (DynamicCache, EncoderDecoderCache)
+                ):
+                    self.skipTest("Not returning cache or non standard Cache")
+
+                old_name = "cache_params" if all(output.cache.is_linear) else "past_key_values"
+                empty_cache = DynamicCache(config=config.get_text_config(decoder=True))
+                if isinstance(output.cache, EncoderDecoderCache):
+                    empty_cache = EncoderDecoderCache(empty_cache, copy.deepcopy(empty_cache))
+
+                local_inputs_dict[old_name] = copy.deepcopy(empty_cache)
+                # Make sure we raise the deprecation warning
+                with warnings.catch_warnings(record=True) as warning_list:
+                    output_old_name = model(**local_inputs_dict)
+                self.assertTrue(any(f"`{old_name}` is deprecated" in str(warn.message) for warn in warning_list))
+
+                local_inputs_dict.pop(old_name)
+                local_inputs_dict["cache"] = copy.deepcopy(empty_cache)
+                output_new_name = model(**local_inputs_dict)
+
+                self.assertTrue(output_old_name.cache is not None)
+                self.assertTrue(output_new_name.cache is not None)
+                # Usually the method to fully check the cache will exist, otherwise perform a very easy check to avoid
+                # duplicating code
+                if hasattr(self, "_check_caches_are_equal"):
+                    self._check_caches_are_equal(output_old_name.cache, output_new_name.cache)
+                else:
+                    self.assertEqual(output_old_name.cache.get_seq_length(), output_new_name.cache.get_seq_length())
+                    self.assertTrue(output_old_name.cache.get_seq_length() > 0)
