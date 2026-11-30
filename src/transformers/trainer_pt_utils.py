@@ -261,19 +261,19 @@ def is_attention_mask_causal(attention_mask):
         if seq_len <= 1:
             return True  # Single token or empty is always causal
 
-        # Take first batch and head (if 4D) for checking pattern
-        if attention_mask.dim() == 4:
-            mask = attention_mask[0, 0]  # First batch, first head
+        # Positions above the diagonal are future tokens and must be blocked in every batch element and head.
+        future = torch.ones(attention_mask.shape[-2:], dtype=torch.bool, device=attention_mask.device).triu(diagonal=1)
+
+        if attention_mask.is_floating_point():
+            # A float mask holding only 0/1 values (with at least one 1) is a binary keep-mask; anything else is
+            # additive, where 0 means "attend" and large negative values (e.g. -inf or dtype min) mean "blocked".
+            is_binary = torch.all((attention_mask == 0) | (attention_mask == 1)) and torch.any(attention_mask == 1)
+            blocked = attention_mask == 0 if is_binary else attention_mask < -1e4
         else:
-            mask = attention_mask[0]  # First batch
+            # Boolean / integer masks: True or 1 means "attend".
+            blocked = attention_mask == 0
 
-        # Check if upper triangular part is masked (should be 0 or very negative for causal)
-        upper_triangular = torch.triu(mask, diagonal=1)
-
-        # For causal masks, upper triangular should be 0 or very negative (like -inf)
-        # Use a reasonable threshold to handle float precision issues
-        is_causal = torch.all(upper_triangular <= 1e-6) or torch.all(upper_triangular < -1e4)
-        return is_causal.item() if isinstance(is_causal, torch.Tensor) else is_causal
+        return bool(torch.all(blocked[..., future]))
 
     # For unknown dimensions, be conservative and reject
     return False

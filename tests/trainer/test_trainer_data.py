@@ -52,6 +52,7 @@ from transformers.trainer_pt_utils import (
     LengthGroupedSampler,
     ShardSampler,
     get_parameter_names,
+    is_attention_mask_causal,
     numpy_pad_and_concatenate,
     torch_pad_and_concatenate,
 )
@@ -1059,6 +1060,42 @@ class TrainerDataUtilsTest(unittest.TestCase):
         self.assertEqual(len(arrays[2]), 2)
         self.assertEqual(arrays[2][0].shape, (8, 2, 3))
         self.assertEqual(arrays[2][1].shape, (8, 2))
+
+
+@require_torch
+class IsAttentionMaskCausalTest(unittest.TestCase):
+    def setUp(self):
+        self.causal = torch.ones(3, 3, dtype=torch.bool).tril()
+        self.full = torch.ones(3, 3, dtype=torch.bool)
+
+    def test_masks_without_a_future_pattern_are_causal(self):
+        self.assertTrue(is_attention_mask_causal(None))
+        self.assertTrue(is_attention_mask_causal(torch.ones(2, 5)))
+        self.assertTrue(is_attention_mask_causal(torch.ones(1, 1, 1, 1)))
+
+    def test_boolean_and_integer_masks(self):
+        self.assertTrue(is_attention_mask_causal(self.causal[None, None]))
+        self.assertTrue(is_attention_mask_causal(self.causal.long()[None]))
+        self.assertFalse(is_attention_mask_causal(self.full[None, None]))
+        self.assertFalse(is_attention_mask_causal(self.full.long()[None]))
+
+    def test_float_keep_masks(self):
+        self.assertTrue(is_attention_mask_causal(self.causal.float()[None, None]))
+        self.assertFalse(is_attention_mask_causal(self.full.float()[None, None]))
+
+    def test_additive_masks(self):
+        for dtype in (torch.float32, torch.bfloat16):
+            causal = torch.zeros(3, 3, dtype=dtype).masked_fill(~self.causal, torch.finfo(dtype).min)
+            self.assertTrue(is_attention_mask_causal(causal[None, None]))
+        causal_inf = torch.zeros(3, 3).masked_fill(~self.causal, float("-inf"))
+        self.assertTrue(is_attention_mask_causal(causal_inf[None, None]))
+        # An all-zero additive mask lets every token attend to the future
+        self.assertFalse(is_attention_mask_causal(torch.zeros(1, 1, 3, 3)))
+
+    def test_every_batch_element_and_head_is_checked(self):
+        self.assertFalse(is_attention_mask_causal(torch.stack([self.causal, self.full])[:, None]))
+        self.assertFalse(is_attention_mask_causal(torch.stack([self.causal, self.full])[None]))
+        self.assertFalse(is_attention_mask_causal(torch.stack([self.causal, self.full])))
 
 
 # ---------------------------------------------------------------------------
