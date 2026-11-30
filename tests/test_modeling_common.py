@@ -119,6 +119,7 @@ from transformers.utils import (
     GENERATION_CONFIG_NAME,
     SAFE_WEIGHTS_NAME,
     ModelOutput,
+    is_flash_attn_2_available,
     is_rocm_platform,
     is_torch_bf16_available_on_device,
     is_torch_fp16_available_on_device,
@@ -4603,9 +4604,7 @@ class ModelTesterMixin(ExportTesterMixin):
             for layer_attention in attentions_not_sliding:
                 self.assertFalse((layer_attention[:, :, ~sliding_mask] == 0).all().item())
 
-    @require_flash_attn
     @require_torch_accelerator
-    @mark.flash_attn_test
     @pytest.mark.torch_compile_test
     def test_model_forward_compile_fullgraph_with_data_dependent_inputs(self):
         """Given `get_data_dependent_inputs`, the whole forward compiles with `fullgraph=True` and matches eager."""
@@ -4621,6 +4620,8 @@ class ModelTesterMixin(ExportTesterMixin):
             # would make SDPA trace too.
             dtype = torch.float32
             if packed := get_packed_inputs_encoders(model):
+                if not is_flash_attn_2_available(kernels_fallback_ok=True):
+                    continue
                 dtype = torch.bfloat16
                 # Built in bf16 rather than cast, so the modules kept in fp32 (e.g. MoE routers) stay so
                 model = model_class._from_config(config, dtype=dtype).to(torch_device).eval()
@@ -4635,7 +4636,11 @@ class ModelTesterMixin(ExportTesterMixin):
                 else value
                 for name, value in self._prepare_for_class(inputs, model_class).items()
             }
-            inputs |= model.get_data_dependent_inputs(**inputs)
+            data_dependent_inputs = model.get_data_dependent_inputs(**inputs)
+            # Models computing none (text-only heads inheriting the getter) have nothing to keep out of the graph
+            if not data_dependent_inputs:
+                continue
+            inputs |= data_dependent_inputs
             torch.compiler.reset()
             with torch.no_grad():
                 expected = model(**copy.deepcopy(inputs))
