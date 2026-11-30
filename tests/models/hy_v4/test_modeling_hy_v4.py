@@ -17,7 +17,7 @@ import unittest
 
 import torch
 
-from transformers import is_torch_available
+from transformers import is_torch_available, set_seed
 from transformers.testing_utils import require_torch, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
@@ -32,40 +32,23 @@ class HYV4ModelTester(CausalLMModelTester):
         base_model_class = HYV4Model
         causal_lm_class = HYV4ForCausalLM
 
-    def __init__(
-        self,
-        parent,
-        n_routed_experts=8,
-        moe_intermediate_size=16,
-        num_experts_per_tok=2,
-        kv_lora_rank=8,
-        q_lora_rank=16,
-        qk_nope_head_dim=4,
-        qk_rope_head_dim=4,
-        v_head_dim=8,
-        num_hidden_layers=2,
-        mlp_layer_types=["dense", "sparse"],
-        indexer_types=["full", "shared"],
-        index_topk=8,
-        index_head_dim=8,
-        index_n_heads=4,
-        hc_mult=4,
-    ):
-        super().__init__(parent=parent, num_hidden_layers=num_hidden_layers)
-        self.n_routed_experts = n_routed_experts
-        self.moe_intermediate_size = moe_intermediate_size
-        self.num_experts_per_tok = num_experts_per_tok
-        self.kv_lora_rank = kv_lora_rank
-        self.q_lora_rank = q_lora_rank
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
-        self.mlp_layer_types = mlp_layer_types
-        self.indexer_types = indexer_types
-        self.index_topk = index_topk
-        self.index_head_dim = index_head_dim
-        self.index_n_heads = index_n_heads
-        self.hc_mult = hc_mult
+    small_config_overrides = {
+        "n_routed_experts": 8,
+        "moe_intermediate_size": 16,
+        "num_experts_per_tok": 2,
+        "kv_lora_rank": 8,
+        "q_lora_rank": 16,
+        "qk_nope_head_dim": 4,
+        "qk_rope_head_dim": 4,
+        "v_head_dim": 8,
+        "num_hidden_layers": 2,
+        "mlp_layer_types": ["dense", "sparse"],
+        "indexer_types": ["full", "shared"],
+        "index_topk": 8,
+        "index_head_dim": 8,
+        "index_n_heads": 4,
+        "hc_mult": 4,
+    }
 
 
 @require_torch
@@ -108,6 +91,25 @@ class HYV4ModelTest(CausalLMModelTest, unittest.TestCase):
                 [state.shape for state in iter_hidden_states],
                 expected_shapes,
             )
+
+    def test_interleaved_rotary(self):
+        """Regression test for the RoPE layout fixed in https://github.com/huggingface/transformers/pull/50589."""
+        from transformers.models.hy_v4.modeling_hy_v4 import apply_rotary_pos_emb_interleave
+
+        set_seed(42)
+        q = torch.randn(1, 2, 3, 4, dtype=torch.float32, device=torch_device)
+        k = torch.randn(1, 1, 3, 4, dtype=torch.float32, device=torch_device)
+        positions = torch.tensor([[0, 1, 7]], device=torch_device)
+        angles = positions[..., None] * torch.tensor([1.0, 0.01], device=torch_device)
+        emb = torch.cat((angles, angles), dim=-1)
+        q_rot, k_rot = apply_rotary_pos_emb_interleave(q, k, emb.cos(), emb.sin())
+
+        phase = torch.polar(torch.ones_like(angles), angles).unsqueeze(1)
+        for raw, rotated in ((q, q_rot), (k, k_rot)):
+            pairs = torch.view_as_complex(raw.reshape(*raw.shape[:-1], 2, 2))
+            reference = pairs * phase
+            expected = torch.cat((reference.real, reference.imag), dim=-1)
+            torch.testing.assert_close(rotated, expected)
 
     def test_hidden_states_output(self):
         """Override to account for the difference in MHC and the final state shapes"""
