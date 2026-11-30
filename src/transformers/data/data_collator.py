@@ -1019,10 +1019,8 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
         # Offset each row's word ids so they're unique across the batch
         global_ids = word_ids + np.arange(word_ids.shape[0])[:, None] * (word_ids.max() + 1)
 
-        # Collect the words that have at least one masked token
-        masked_word_ids = np.unique(global_ids[mask & valid_ids])
-
-        return np.isin(global_ids, masked_word_ids) & valid_ids
+        # A token is masked if any token in its word was masked. Special tokens are never masked.
+        return np.isin(global_ids, global_ids[mask & valid_ids]) & valid_ids
 
 
 def to_numpy(x) -> np.ndarray[Any]:
