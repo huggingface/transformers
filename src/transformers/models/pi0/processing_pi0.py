@@ -27,27 +27,23 @@ from ...image_utils import ImageInput, make_nested_list_of_images
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import AddedToken, PreTokenizedInput, TextInput
 from ...utils import auto_docstring, logging
+from ...utils.deprecation import deprecate_attr
 from ...utils.import_utils import requires
 
 
 logger = logging.get_logger(__name__)
 
 
-class PI0ProcessorKwargs(ProcessingKwargs, total=False):
-    _defaults = {
-        "text_kwargs": {
-            "padding": "max_length",
-            "max_length": 48,
-            "padding_side": "right",
-        },
-        "common_kwargs": {"return_tensors": "pt"},
-    }
-
-
 @auto_docstring
 @requires(backends=("vision", "torch"))
 class PI0Processor(ProcessorMixin):
-    valid_processor_kwargs = PI0ProcessorKwargs
+    text_kwargs = {
+        "padding": "max_length",
+        "max_length": 48,
+        "padding_side": "right",
+        "return_tensors": "pt",
+    }
+    state_in_prompt = False
 
     def __init__(
         self,
@@ -112,7 +108,7 @@ class PI0Processor(ProcessorMixin):
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,
         actions: list | np.ndarray | torch.Tensor | None = None,
         state: list | np.ndarray | torch.Tensor | None = None,
-        **kwargs: Unpack[PI0ProcessorKwargs],
+        **kwargs: Unpack[ProcessingKwargs],
     ) -> BatchFeature:
         r"""
         actions (`list | np.ndarray | torch.Tensor`, *optional*):
@@ -133,9 +129,7 @@ class PI0Processor(ProcessorMixin):
             - **state** -- Robot state compatible with model if `state` is not None
             - **actions** -- Label-actions compatible with training if `actions` is not None
         """
-        output_kwargs = self._merge_kwargs(
-            self.valid_processor_kwargs, tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs
-        )
+        output_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
 
         if text is None:
             logger.warning_once("You are using PI0 without a text prefix. The processor will use an empty prompt.")
@@ -154,14 +148,9 @@ class PI0Processor(ProcessorMixin):
         return_tensors = output_kwargs["text_kwargs"].pop("return_tensors", None)
         output_kwargs["images_kwargs"].pop("return_tensors", None)
 
-        prompt_strings = []
-        for sample, image_list in zip(text, batched_images):
-            sample = (
-                f"{self.image_token * self.image_seq_length * len(image_list)}{self.tokenizer.bos_token}{sample}\n"
-            )
-            prompt_strings.append(sample)
-
-        text_inputs = self.tokenizer(prompt_strings, **output_kwargs["text_kwargs"])
+        if state is not None:
+            state = self.normalize(torch.as_tensor(state, dtype=torch.float32), "state")
+        text_inputs = self.tokenizer(self.build_prompts(text, batched_images, state), **output_kwargs["text_kwargs"])
 
         # Here is the diff from PaliGemma. Ideally we'd create a new ImageProcessor if it were a VLM
         num_cameras = torch.tensor([len(sample_images) for sample_images in batched_images])
@@ -186,13 +175,21 @@ class PI0Processor(ProcessorMixin):
                 actions = F.pad(actions, (0, self.max_state_dim - actions.shape[-1]))
             model_inputs["actions"] = actions.view(-1, self.chunk_size, self.max_state_dim)
 
-        if state is not None:
-            state = self.normalize(torch.as_tensor(state, dtype=torch.float32), "state")
+        if state is not None and not self.state_in_prompt:
             if state.shape[-1] < self.max_state_dim:
                 state = F.pad(state, (0, self.max_state_dim - state.shape[-1]))
             model_inputs["state"] = state.view(-1, self.max_state_dim)
 
         return BatchFeature(data=model_inputs, tensor_type=return_tensors)
+
+    def build_prompts(
+        self, text: list[str], batched_images: list[list[ImageInput]], state: torch.Tensor | None
+    ) -> list[str]:
+        """Builds one prompt per sample: image tokens for each camera, then the task text."""
+        return [
+            f"{self.image_token * self.image_seq_length * len(image_list)}{self.tokenizer.bos_token}{sample}\n"
+            for sample, image_list in zip(text, batched_images)
+        ]
 
     def normalize(self, values: torch.Tensor, feature: str) -> torch.Tensor:
         """Normalizes `state` or `actions` with the dataset mean and standard deviation."""
@@ -208,5 +205,7 @@ class PI0Processor(ProcessorMixin):
     def model_input_names(self):
         return super().model_input_names + ["pixel_attention_mask"]
 
+
+__getattr__ = deprecate_attr(__name__, rename={"PI0ProcessorKwargs": (ProcessingKwargs, "5.29.0")})
 
 __all__ = ["PI0Processor"]

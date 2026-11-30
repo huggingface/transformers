@@ -27,8 +27,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ..auto import AutoModel
 from ..clip.modeling_clip import CLIPMLP
-from ..llama.modeling_llama import LlamaMLP
-from ..qwen2.modeling_qwen2 import Qwen2RMSNorm
+from ..llama.modeling_llama import LlamaMLP, LlamaRMSNorm
 from ..voxtral.modeling_voxtral import (
     VoxtralModel,
     VoxtralMultiModalProjector,
@@ -66,7 +65,7 @@ class VibeVoiceCausalLMOutputWithPast(BaseModelOutputWithPast):
     audio_features: torch.Tensor | None = None
 
 
-class VibeVoiceRMSNorm(Qwen2RMSNorm):
+class VibeVoiceRMSNorm(LlamaRMSNorm):
     pass
 
 
@@ -233,12 +232,14 @@ class VibeVoiceModel(VoxtralModel):
 
         # adjust padding mask according to tokenizer compression
         num_audio_tokens = torch.ceil(padding_mask.sum(dim=-1) / self.config.audio_config.hop_length).to(torch.int64)
-        padding_mask = torch.arange(num_audio_tokens.max(), device=num_audio_tokens.device) < num_audio_tokens[:, None]
+        positions = torch.arange(acoustic_features.shape[1], device=num_audio_tokens.device)
+        # Keeps a mask already on the CPU from syncing with the accelerator
+        padding_mask = (positions < num_audio_tokens[:, None]).cpu()
 
         pooler_output = self.multi_modal_projector(acoustic_features)
         return BaseModelOutputWithPooling(
-            last_hidden_state=acoustic_features[padding_mask.to(acoustic_features.device)],
-            pooler_output=pooler_output[padding_mask.to(pooler_output.device)],
+            last_hidden_state=acoustic_features[padding_mask],
+            pooler_output=pooler_output[padding_mask],
         )
 
     def forward(

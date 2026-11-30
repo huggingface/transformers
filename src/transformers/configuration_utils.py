@@ -403,6 +403,9 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
     base_model_pp_plan: ClassVar[dict[str, Sequence[list[str]]] | None] = None
     base_model_ep_plan: ClassVar[dict[str, Sequence[list[str]]] | None] = None
     _auto_class: ClassVar[str | None] = None
+    # EXPERIMENTAL: files of checkpoints that ship a decision head next to their weights, read with them
+    extra_files: ClassVar[tuple[str, ...]] = ()  # safetensors weights
+    extra_config_files: ClassVar[tuple[str, ...]] = ()  # json configs
 
     # Attributes set internally when saving and used to infer model
     # class for `Auto` mapping
@@ -493,10 +496,16 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         # HeterogeneousConfigMixin: `per_layer_config` should be applied last, as heterogeneity needs to have all of the other kwargs set
         per_layer_config = kwargs.pop("per_layer_config", None)
 
+        # Avoid deserializing problematic fields from hub configs - they should use the public field
+        ignored_keys = {
+            "_attn_implementation",
+            "_attn_implementation_internal",
+            "_experts_implementation",
+            "_experts_implementation_internal",
+        }
         # Additional attributes without default values
         for key, value in kwargs.items():
-            # Check this to avoid deserializing problematic fields from hub configs - they should use the public field
-            if key not in ("_attn_implementation_internal", "_experts_implementation_internal"):
+            if key not in ignored_keys:
                 try:
                     setattr(self, key, value)
                 except AttributeError as err:

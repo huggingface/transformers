@@ -50,7 +50,8 @@ class PI0ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @classmethod
     def _setup_test_attributes(cls, processor):
-        cls.image_token = processor.image_token
+        # Do not add `image_token` in inputs
+        pass
 
     @staticmethod
     def prepare_processor_dict():
@@ -125,4 +126,8 @@ class PI0ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @unittest.skip("PI0 doesn't need vLLM integration")
     def test_get_num_multimodal_tokens_matches_processor_call(self):
+        pass
+
+    @unittest.skip("PI0Processor requires images and can't be called with text only")
+    def test_processor_single_text_same_as_batched(self):
         pass
