@@ -177,7 +177,7 @@ class TransformersDeviceMesh:
 
         dense   : (pp, dp_replicate, fsdp, sp, tp)  attention, dense MLPs, embeddings, lm_heads
         expert  : (pp, dp_replicate, efsdp, ep)     experts
-        fsdp_sp : (pp, dp_replicate, fsdp_sp, tp)   FSDP2 when `sp > 1`, `dense` is a view of it
+        fsdp_sp : (pp, dp_replicate, fsdp_sp, tp)   FSDP2 when sp > 1
 
     Both views cover the same world, so pp * dp_replicate * fsdp * sp * tp == pp * dp_replicate * efsdp * ep.
     efsdp is not something you pick, it is whatever is left once ep is fixed. The relationship is as follow:
@@ -212,14 +212,12 @@ class TransformersDeviceMesh:
         self._unit_meshes: dict[int, DeviceMesh] = {}
 
     def get_mesh(self, dims: str | tuple[str, ...]) -> DeviceMesh:
-        """Select expert axes for `ep`/`efsdp`, the `fsdp_sp` root mesh when possible, otherwise dense axes."""
+        """Select expert axes for ep/efsdp, fsdp_sp mesh when sp > 1 (except split fsdp/sp), otherwise dense."""
         dims = (dims,) if isinstance(dims, str) else dims
         if "ep" in dims or "efsdp" in dims:
             return self._expert_mesh[dims]
-        if "fsdp_sp" in dims:
-            if self._fsdp_sp_mesh is not None:
-                return self._fsdp_sp_mesh[dims]
-            dims = tuple("fsdp" if dim == "fsdp_sp" else dim for dim in dims)
+        if self._fsdp_sp_mesh is not None and "fsdp" not in dims and "sp" not in dims:
+            return self._fsdp_sp_mesh[dims]
         return self._dense_mesh[dims]
 
     def get_unit_mesh(self, unit_number: int) -> DeviceMesh:
@@ -349,16 +347,16 @@ def initialize_distributed_mesh(
     device_map = _bind_local_device(device_type, int(os.environ.get("LOCAL_RANK", 0)))
 
     pp, dp_replicate, fsdp, sp, tp = mesh_shape
-    if sp > 1:
-        fsdp_sp_mesh = torch.distributed.init_device_mesh(
+    dense_mesh = torch.distributed.init_device_mesh(
+        device_type, mesh_shape, mesh_dim_names=("pp", "dp_replicate", "fsdp", "sp", "tp")
+    )
+    fsdp_sp_mesh = (
+        torch.distributed.init_device_mesh(
             device_type, (pp, dp_replicate, fsdp * sp, tp), mesh_dim_names=("pp", "dp_replicate", "fsdp_sp", "tp")
         )
-        dense_mesh = fsdp_sp_mesh._unflatten("fsdp_sp", (fsdp, sp), ("fsdp", "sp"))
-    else:
-        fsdp_sp_mesh = None
-        dense_mesh = torch.distributed.init_device_mesh(
-            device_type, mesh_shape, mesh_dim_names=("pp", "dp_replicate", "fsdp", "sp", "tp")
-        )
+        if sp > 1
+        else None
+    )
     expert_mesh = torch.distributed.init_device_mesh(
         device_type,
         (
