@@ -20,6 +20,19 @@ from ..utils import logging
 logger = logging.get_logger(__name__)
 
 
+def _logsumexp_reachable(stacked: torch.Tensor) -> torch.Tensor:
+    """`torch.logsumexp` over dim 0 that keeps gradients finite where every input is `-inf`.
+
+    The backward of `logsumexp` is NaN for an all `-inf` slice (unreachable lattice state), even though
+    the forward result is a well-defined `-inf`. Those slices are evaluated on zeros and masked out instead.
+    """
+    reachable = torch.isfinite(stacked).any(dim=0)
+    safe = torch.where(reachable.unsqueeze(0), stacked, torch.zeros_like(stacked))
+    return torch.where(
+        reachable, torch.logsumexp(safe, dim=0), torch.full_like(reachable, float("-inf"), dtype=stacked.dtype)
+    )
+
+
 def tdt_loss(
     token_logits: torch.Tensor,
     duration_logits: torch.Tensor,
@@ -131,7 +144,7 @@ def tdt_loss(
 
         if all_candidates:
             stacked = torch.stack(all_candidates, dim=0)
-            log_alpha[:, t_indices, u_indices] = torch.logsumexp(stacked, dim=0)
+            log_alpha[:, t_indices, u_indices] = _logsumexp_reachable(stacked)
 
     # Terminal probability: sum over blank arcs that reach (T, U) from (T-dur, U)
     batch_idx = torch.arange(batch_size, device=device)
@@ -151,7 +164,7 @@ def tdt_loss(
             + duration_log_probs[batch_idx, t_clamped, target_lengths, i]
         )
         combined = torch.stack([log_probs, terminal], dim=0)
-        log_probs = torch.where(valid, torch.logsumexp(combined, dim=0), log_probs)
+        log_probs = torch.where(valid, _logsumexp_reachable(combined), log_probs)
 
     losses = -log_probs
 

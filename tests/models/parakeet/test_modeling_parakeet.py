@@ -14,6 +14,7 @@
 """Testing suite for the PyTorch Parakeet model."""
 
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,6 +126,26 @@ class TDTLossTest(unittest.TestCase):
         self.assertFalse(torch.all(inputs["token_logits"].grad == 0))
         self.assertFalse(torch.all(inputs["duration_logits"].grad == 0))
 
+
+    def test_tdt_loss_gradients_finite_with_unreachable_states(self):
+        # durations without 1 leave lattice states unreachable; their logsumexp must not poison the gradients
+        token_logits = torch.zeros(1, 3, 2, 3, requires_grad=True)
+        duration_logits = torch.zeros(1, 3, 2, 3, requires_grad=True)
+        loss = tdt_loss(
+            token_logits,
+            duration_logits,
+            targets=torch.tensor([[1]]),
+            logit_lengths=torch.tensor([3]),
+            target_lengths=torch.tensor([1]),
+            blank_token_id=0,
+            durations=[0, 2, 3],
+            reduction="sum",
+        )
+        loss.backward()
+        # Only path: label with duration 0, then blank spanning 3 frames -> (1/3 * 1/3) ** 2
+        torch.testing.assert_close(loss, torch.tensor(4 * math.log(3.0)))
+        self.assertTrue(torch.isfinite(token_logits.grad).all())
+        self.assertTrue(torch.isfinite(duration_logits.grad).all())
 
 @require_torch
 @require_torchaudio
