@@ -152,8 +152,7 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
             if getattr(model.config, "distributed_config", None) is not None:
                 raise ValueError("NVFP4 weight-only loading does not support tensor or expert parallelism.")
             config = self.quantization_config.quantization_config
-            if config is None:
-                raise ValueError("NVFP4 weight-only loading requires a checkpoint quantization config.")
+            assert config is not None  # Validated by post_init in the quantizer constructor.
             self.nvfp4_modules = set()
             self.nvfp4_base_model_prefix = getattr(model, "base_model_prefix", "")
             fp32_pattern = None
