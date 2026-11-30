@@ -46,7 +46,7 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ...vision_utils import get_vision_interpolation_indices_and_weights, get_vision_position_ids
 from ..clip.modeling_clip import CLIPMLP
-from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4TopKRouter, DeepseekV4UnweightedRMSNorm
+from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4TopKRouter
 from ..inkling.configuration_inkling import InklingConfig, InklingTextConfig
 from ..inkling.modeling_inkling import (
     InklingAttention,
@@ -61,6 +61,7 @@ from ..inkling.modeling_inkling import (
     InklingTextModel,
 )
 from ..llama.modeling_llama import repeat_kv
+from ..llama4.modeling_llama4 import Llama4TextWeightlessRMSNorm
 from ..llava.modeling_llava import LlavaMultiModalProjector
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
@@ -261,14 +262,8 @@ class Inkling2RMSNorm(Olmo2RMSNorm):
     pass
 
 
-class Inkling2UnweightedRMSNorm(DeepseekV4UnweightedRMSNorm):
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.float()
-        hidden_states = hidden_states * torch.rsqrt(
-            hidden_states.square().mean(-1, keepdim=True) + self.variance_epsilon
-        )
-        return hidden_states.to(input_dtype)
+class Inkling2UnweightedRMSNorm(Llama4TextWeightlessRMSNorm):
+    pass
 
 
 class Inkling2L2Clip(nn.Module):

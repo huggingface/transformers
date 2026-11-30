@@ -64,18 +64,19 @@ from .configuration_inkling2_loop import Inkling2LoopConfig, Inkling2LoopTextCon
 logger = logging.get_logger(__name__)
 
 
-class Inkling2LoopUnweightedRMSNorm(nn.Module):
-    def __init__(self, eps: float = 1.0e-6):
+class Inkling2LoopUnweightedRMSNorm(torch.nn.Module):
+    def __init__(self, eps: float = 1e-6):
         super().__init__()
         self.variance_epsilon = eps
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.float()
-        hidden_states = hidden_states * torch.rsqrt(
-            hidden_states.square().mean(-1, keepdim=True) + self.variance_epsilon
-        )
-        return hidden_states.to(input_dtype)
+    def _norm(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
+
+    def forward(self, x):
+        return self._norm(x.float()).type_as(x)
+
+    def extra_repr(self):
+        return f"eps={self.variance_epsilon}"
 
 
 class Inkling2LoopMessageGate(nn.Module):
