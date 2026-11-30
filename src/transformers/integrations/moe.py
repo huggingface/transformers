@@ -633,14 +633,13 @@ def get_best_experts_implementation(
     # guard the graph on the cache
     compiling = is_torchdynamo_compiling()
     best = _best_experts_implementation.__wrapped__ if compiling else _best_experts_implementation
-    parameters = tuple((tuple(param.shape), param.dtype) for param in experts.parameters())
     # Only eager code runs while a CUDA graph captures
     capturing = not compiling and torch.cuda.is_current_stream_capturing()
     return best(
         weight.device,
         weight.dtype,
-        parameters,
-        experts.num_experts,
+        tuple(weight.shape),
+        tuple(experts.down_proj.shape),
         hidden_states.shape[0],
         top_k_index.shape[-1],
         compiling,
@@ -652,8 +651,8 @@ def get_best_experts_implementation(
 def _best_experts_implementation(
     device: torch.device,
     dtype: torch.dtype,
-    parameters: tuple[tuple[tuple[int, ...], torch.dtype], ...],
-    num_experts: int,
+    up_shape: tuple[int, ...],
+    down_shape: tuple[int, ...],
     num_tokens: int,
     top_k: int,
     compiling: bool,
@@ -668,7 +667,9 @@ def _best_experts_implementation(
     if grouped_mm_syncs and capturing:
         return "batched_mm"
     bandwidth = _memory_bandwidth(device)
-    expert_bytes = sum(math.prod(shape) * dtype.itemsize for shape, dtype in parameters) / num_experts
+    # The up (and gate) and down projections, of shapes `(num_experts, ...)`: biases and scales are negligible
+    num_experts = up_shape[0]
+    expert_bytes = (math.prod(up_shape) + math.prod(down_shape)) * dtype.itemsize / num_experts
     # Experts hit by `num_tokens` tokens routed uniformly
     experts_hit = num_experts * (1 - (1 - top_k / num_experts) ** num_tokens)
     batched_gpu = 3 * num_tokens * top_k * expert_bytes / bandwidth
