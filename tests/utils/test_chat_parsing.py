@@ -2287,6 +2287,18 @@ class TokenIdParsingTest(unittest.TestCase):
                     parser.feed([token_id])
                 self.assertEqual(parser.finalize()[0], expected)
 
+    def test_generation_decoded_without_prompt(self):
+        # Llama's decoder strips the space a sequence's first token starts with, so `▁Hello` streams as `Hello`
+        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer")
+        prompt = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
+        parser = ResponseParser(smollm_template, prefix=prompt, tokenizer=tokenizer)
+        events = [
+            event
+            for token_id in tokenizer.encode("Hello there", add_special_tokens=False)
+            for event in parser.feed([token_id])
+        ]
+        self.assertEqual([event["text"] for event in events if event["type"] == "region_chunk"], ["Hello", " there"])
+
     def test_spelled_out_control_tokens_stay_text(self):
         cases = [
             (

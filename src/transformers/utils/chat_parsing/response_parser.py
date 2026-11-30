@@ -178,7 +178,7 @@ class ResponseParser:
             self._decoder = TokenIdDecoder(tokenizer)
             if isinstance(prefix, str):
                 prefix = tokenizer.encode(prefix, add_special_tokens=False)
-            prefix = self._decoder.feed(to_py_obj(prefix)) + self._decoder.flush(end_of_stream=False)
+            prefix = self._decoder.feed(to_py_obj(prefix)) + self._decoder.flush()
         if prefix:
             self._consume_prefix(prefix)
 

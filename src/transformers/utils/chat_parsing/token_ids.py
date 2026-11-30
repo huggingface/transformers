@@ -97,12 +97,11 @@ class TokenIdDecoder:
                 new_text.append(self._defuse(decoded))
         return "".join(new_text)
 
-    def flush(self, end_of_stream: bool = True) -> str:
-        """Emit the text held back as a possible control-token spelling and, at the end of the stream, any
-        incomplete character too."""
-        text = ""
-        if end_of_stream and self._pending:
-            text, self._pending = self._backend.decode(self._pending, skip_special_tokens=False), []
+    def flush(self) -> str:
+        """Emit all the text held back, and decode the next ids as a new sequence, like `decode` does for a
+        generation without its prompt (e.g. without the space a Metaspace decoder strips at the start)."""
+        text = self._backend.decode(self._pending, skip_special_tokens=False) if self._pending else ""
+        self._stream, self._pending = DecodeStream(skip_special_tokens=False), []
         return self._defuse(text, final=True)
 
     def _defuse(self, text: str, final: bool = False) -> str:
