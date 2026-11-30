@@ -969,7 +969,7 @@ class CBGenerateRunner(GenerateRunner):
             )
         with self.lock:
             self.active_requests[request_id] = [stream, 0]
-        self.count_tokens(prompt=prompt_length(inputs))
+        self.count_tokens(prompt=num_prompt_tokens)
         self.manager.add_request(inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs)
 
     def cancel(self, request_id: int) -> None:

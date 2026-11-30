@@ -582,11 +582,13 @@ class ContinuousBatchProcessor:
                 # If the next token can't fit in the cache even if the request is alone, fail it. The current length
                 # counts the tokens in flight, so this check holds in async mode too.
                 elif not self.cache.can_hold_request(state.current_len() + 1):
+                    # TODO: in async mode, the token in flight may be an EOS or the last one allowed by max_new_tokens,
+                    # which would end the request instead
                     error = RuntimeError(
                         f"Request {state.request_id} filled the KV cache before its end or max_new_tokens: it needs "
                         f"{state.current_len() + 1} tokens, but the KV cache holds at most "
                         f"{self.cache.max_single_request_tokens} tokens for a single request."
-                    ) # TODO: in async mode, the token in flight may be an EOS, which would end the request instead
+                    )
                     self._handle_request_error(error, state)
                     self.scheduler.finish_request(state.request_id)
                     self.scheduler.block_new_requests = False
