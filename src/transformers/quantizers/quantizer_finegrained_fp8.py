@@ -205,13 +205,6 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
 
         return {"deserialize": Fp8Deserialize, "dequantize": Fp8Dequantize}
 
-    def get_weight_conversions(self):
-        # Quantized, the experts load through the model's converters: only the linears need ours
-        conversions = super().get_weight_conversions()
-        if self.quantization_config.dequantize:
-            return conversions
-        return [c for c in conversions if c._original_target_patterns == ["weight"]]
-
     # Exceptions, for checkpoints that don't store our names (not a pattern for new formats): DeepSeek-V4-Flash's
     # per-block `.scale`, Mistral Large 4's `.qscale_weight`, ModelOpt's names (and FP8 embeddings').
     # An expert's static `input_scale` is named after its weight: the experts' converter takes it along
