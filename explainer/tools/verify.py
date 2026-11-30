@@ -1,14 +1,17 @@
 """Check the explainer's JavaScript against this repository's GPT-2 implementation.
 
 Runs js/tokenizer.js + js/model.js in Node (tools/dump_js.mjs) and compares token ids,
-input embeddings, all 12 layer-0 attention maps and the attention output with
-GPT2Tokenizer / GPT2Model from src/transformers (eager attention).
+input embeddings, all 12 layer-0 attention maps, the attention output, the layer-0 MLP
+output and the output of block 1 with GPT2Tokenizer / GPT2Model from src/transformers
+(eager attention).
 
-Only the tensors that are needed are downloaded, with HTTP Range requests, so the
-548 MB checkpoint is never fetched in full.
+Only the tensors that are needed are downloaded, with HTTP Range requests, so by default
+the 548 MB checkpoint is never fetched in full. --full also checks the hidden states after
+all 12 blocks and the next-token logits against GPT2LMHeadModel; that downloads the whole
+checkpoint twice (once here, once in Node).
 
     pip install torch requests regex   # plus the usual transformers deps
-    python explainer/tools/verify.py   # needs Node >= 22 on PATH
+    python explainer/tools/verify.py [--full]   # needs Node >= 22 on PATH
 """
 
 import json
@@ -26,7 +29,7 @@ EXPLAINER = pathlib.Path(__file__).resolve().parents[1]
 REPO = EXPLAINER.parent
 sys.path.insert(0, str(REPO / "src"))
 
-from transformers import GPT2Config, GPT2Model, GPT2Tokenizer  # noqa: E402
+from transformers import GPT2Config, GPT2LMHeadModel, GPT2Model, GPT2Tokenizer  # noqa: E402
 
 
 URL = "https://huggingface.co/openai-community/gpt2/resolve/607a30d783dfa663caf39e06633721c8d4cfcd7e/model.safetensors"
@@ -44,6 +47,10 @@ TOKENIZER_CASES = [
 ]
 MODEL_CASES = ["Attention is all you need", "I saw the cat and the dog", "Кошка сидит на ковре"]
 TOLERANCE = 1e-4
+# Errors grow through 12 float32 blocks and the residual stream reaches norms of ~3,000,
+# so the deep checks are relative to each tensor's largest value.
+DEEP_REL_TOLERANCE = 1e-4
+FULL = "--full" in sys.argv
 
 session = requests.Session()
 
@@ -84,10 +91,19 @@ def main():
     model.load_state_dict(state, strict=False)
     captured = {}
     model.h[0].attn.register_forward_hook(lambda m, i, o: captured.__setitem__("attn", o[0]))
+    model.h[0].mlp.register_forward_hook(lambda m, i, o: captured.__setitem__("mlp", o))
+    model.h[0].register_forward_hook(lambda m, i, o: captured.__setitem__("block0", o[0]))
+
+    lm = None
+    if FULL:
+        lm = GPT2LMHeadModel(GPT2Config(attn_implementation="eager")).eval()
+        full_state = {f"transformer.{k}": tensor(k) for k in header if k != "__metadata__" and not k.endswith(".attn.bias")}
+        lm.load_state_dict(full_state, strict=False)
+        lm.tie_weights()
 
     js = json.loads(
         subprocess.run(
-            ["node", str(EXPLAINER / "tools/dump_js.mjs"), json.dumps({"tok": TOKENIZER_CASES, "model": MODEL_CASES})],
+            ["node", str(EXPLAINER / "tools/dump_js.mjs"), json.dumps({"tok": TOKENIZER_CASES, "model": MODEL_CASES, "full": FULL})],
             check=True, capture_output=True, text=True,
         ).stdout
     )
@@ -99,10 +115,30 @@ def main():
     for text, ids, got in zip(MODEL_CASES, model_ids, js["model"]):
         with torch.no_grad():
             out = model(torch.tensor([ids]), output_attentions=True, output_hidden_states=True)
-        ref = {"x": out.hidden_states[0][0], "probs": out.attentions[0][0], "attnOut": captured["attn"][0]}
+        ref = {
+            "x": out.hidden_states[0][0],
+            "probs": out.attentions[0][0],
+            "attnOut": captured["attn"][0],
+            "mlpOut": captured["mlp"][0],
+            "block0": captured["block0"][0],
+            "lean0": captured["block0"][0],
+        }
         errs = {k: float((torch.tensor(got[k]) - v).abs().max()) for k, v in ref.items()}
         ok &= got["ids"] == ids and max(errs.values()) < TOLERANCE
         print(f"{text!r:32} n={len(ids):2}  " + "  ".join(f"max|Δ {k}|={v:.1e}" for k, v in errs.items()))
+        if lm is not None:
+            with torch.no_grad():
+                deep = lm(torch.tensor([ids]), output_hidden_states=True)
+            # hidden_states[1..11] are block outputs; [12] has ln_f applied, so compare block 12 via the logits.
+            rel = []
+            for layer in range(11):
+                want = deep.hidden_states[layer + 1][0]
+                rel.append(float((torch.tensor(got["hidden"][layer]) - want).abs().max() / want.abs().max()))
+            want = deep.logits[0, -1]
+            rel_logits = float((torch.tensor(got["lastLogits"]) - want).abs().max() / want.abs().max())
+            same_top = int(torch.tensor(got["lastLogits"]).argmax()) == int(want.argmax())
+            ok &= max(rel) < DEEP_REL_TOLERANCE and rel_logits < DEEP_REL_TOLERANCE and same_top
+            print(f"{'':32}       blocks 1–11 max rel Δ={max(rel):.1e}  logits rel Δ={rel_logits:.1e}  same top token: {same_top}")
     print("OK" if ok else "MISMATCH")
     sys.exit(0 if ok else 1)
 

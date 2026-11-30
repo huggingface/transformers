@@ -662,3 +662,70 @@ textarea.corpus { width: 100%; }
 }
 @media (max-width: 640px) { .speed { margin-left: 0; } }
 .scatter.draggable .pt { touch-action: none; }
+
+/* ───────────── 5. MLP ───────────── */
+.gelu-svg { width: 100%; height: auto; display: block; }
+.gelu-svg .axis { stroke: var(--line-strong); }
+.gelu-svg .ax { font: 10.5px var(--mono); fill: var(--muted); }
+.gelu-svg .relu { fill: none; stroke: var(--muted); stroke-width: 1.4; stroke-dasharray: 4 3; }
+.gelu-svg .gelu { fill: none; stroke: var(--accent); stroke-width: 2; }
+.gelu-svg .dots circle { fill: rgb(var(--c-pos)); fill-opacity: .18; }
+.line-legend .sw-gelu { background: var(--accent); }
+.line-legend .sw-relu { background: repeating-linear-gradient(90deg, var(--muted) 0 4px, transparent 4px 7px); }
+.line-legend .sw-dot { background: rgb(var(--c-pos) / .5); border-radius: 50%; width: 9px !important; height: 9px !important; }
+.neuron-list { display: grid; gap: 6px; }
+.neuron { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 10px; align-items: center; }
+.neuron > .mono { font-size: 12.5px; color: var(--muted); text-align: right; }
+.nchip { font-size: 12.5px; padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line); color: #1c1b19; white-space: pre; }
+.nchip.light { color: #fff; }
+.nchip .ws { color: inherit; opacity: .55; }
+
+/* ───────────── 6. the stack ───────────── */
+.blk-svg { width: 100%; min-width: 560px; height: auto; display: block; }
+.blk-svg .flow { fill: none; stroke: var(--line-strong); stroke-width: 1.6; }
+.blk-svg marker path { fill: var(--line-strong); }
+.blk-svg .box { fill: var(--surface-2); stroke: var(--line-strong); }
+.blk-svg .box.attn { fill: var(--accent-soft); stroke: var(--accent); }
+.blk-svg .box.mlp { fill: var(--warn-soft); stroke: var(--v); }
+.blk-svg .box-t { font: 600 12.5px var(--font); fill: var(--ink); }
+.blk-svg .add { fill: var(--surface); stroke: var(--ink-2); stroke-width: 1.4; }
+.blk-svg .add-t { font: 600 16px var(--font); fill: var(--ink); }
+.blk-svg .norm-t { font: 11px var(--mono); fill: var(--muted); }
+.blk-svg .io-t { font: 600 13px var(--mono); fill: var(--ink); }
+.gate { border: 1px dashed var(--line-strong); border-radius: var(--radius); padding: 16px 18px; background: var(--surface-2); }
+.gate p { margin: 0 0 12px; color: var(--ink-2); font-size: 14.5px; max-width: 75ch; }
+.gate.compact { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px; }
+.gate.compact p { margin: 0; }
+.gate-progress { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; margin-bottom: 8px; }
+.gate-progress > span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+.gate-progress-text { font: 12.5px var(--mono); color: var(--muted); }
+.layers-grid { display: grid; gap: 3px; overflow-x: auto; padding-bottom: 4px; }
+.layer-row { display: grid; grid-template-columns: 34px repeat(12, minmax(34px, 1fr)); gap: 3px; align-items: center; min-width: 470px; }
+.layer-row.head-hdr span { font: 10.5px var(--mono); color: var(--muted); text-align: center; }
+.layer-lbl { font: 11px var(--mono); color: var(--muted); text-align: right; padding-right: 4px; }
+.mini-head { border-radius: 3px; outline: 1px solid var(--line); cursor: crosshair; }
+.mini-head canvas { display: block; width: 100%; aspect-ratio: 1; image-rendering: pixelated; border-radius: 3px; }
+.mini-head.ind { outline: 2px solid #f59e0b; outline-offset: 1px; }
+.vtok { display: inline-block; font-size: 13px; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line-strong); background: var(--surface); white-space: pre; max-width: 16em; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+.vtok.strong { color: #fff; border-color: transparent; }
+.vtok .ws { color: inherit; opacity: .55; }
+.lens-table td { vertical-align: middle; }
+.lens-table td:nth-child(2) { text-align: left; }
+.lens-cell { display: inline-flex; align-items: center; gap: 3px; margin-right: 6px; }
+.lens-cell small { font: 10.5px var(--mono); color: var(--muted); }
+.lens-bar { position: relative; min-width: 110px; height: 16px; background: var(--surface-2); border-radius: 3px; overflow: hidden; }
+.lens-bar i { position: absolute; inset: 0 auto 0 0; background: rgb(var(--c-seq) / .55); }
+.lens-bar span { position: relative; font: 11px/16px var(--mono); padding-left: 4px; color: var(--ink); }
+
+/* ───────────── 3.2 PCA ───────────── */
+.pca-svg { width: 100%; max-width: 460px; height: auto; display: block; }
+.pca-path { fill: none; stroke: var(--line-strong); stroke-width: 1.4; stroke-dasharray: 3 3; }
+.pca-svg marker path { fill: var(--muted); }
+.pca-arrow { stroke: var(--muted); stroke-width: 1.2; }
+.pca-e { stroke: var(--ink-2); stroke-width: 1.2; stroke-dasharray: 2 2; fill-opacity: .5; }
+.pca-x { stroke: var(--ink); stroke-width: 1.4; }
+.pca-t { font: 11px var(--mono); fill: var(--ink-2); }
+.line-legend .sw-e { width: 10px; height: 10px; background: var(--surface) !important; border: 1.5px dashed var(--ink-2); border-radius: 50%; }
+.line-legend .sw-x { width: 10px; height: 10px; background: var(--tok1) !important; border: 1.5px solid var(--ink); border-radius: 50%; }
+.vocab-table td:nth-child(2), .vocab-table th:nth-child(2) { text-align: left; }
+.sm-table th .vtok { text-transform: none; letter-spacing: 0; font-weight: 400; }

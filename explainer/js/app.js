@@ -1,13 +1,15 @@
 import { GPT2Tokenizer, PRETOKENIZE_ALTERNATIVES, pairPositions, vocabJsonKey } from "./tokenizer.js";
-import { RemoteSafetensors, loadStaticWeights, EmbeddingRows, POSITION_ROWS } from "./weights.js";
-import { CFG, forward, headProfile, cosine, sinusoidal, dot } from "./model.js";
+import { RemoteSafetensors, loadStaticWeights, EmbeddingRows, POSITION_ROWS, loadMlp0, loadFullModel, fullModelBytes, N_LAYER } from "./weights.js";
+import {
+  CFG, forward, headProfile, cosine, sinusoidal, dot, mlpForward, blockForward, finalNorm, logits, softmaxT, topK, gelu, D_FF,
+} from "./model.js";
 import { T } from "./i18n.js";
 import { initTraining, renderTraining } from "./training.js";
 import { initEmbeddingTraining, renderEmbeddingTraining, renderEmbInit } from "./embedding.js";
 import {
   h, s, fmt, pct, int, tokChip, tokText, tokTip, tokPlain, heatRows, heatImage, matrixGrid, cellSize, bars, lineChart,
   attentionLines, legend, seqLegend, robustScale, divergingRGB, sequentialRGB, showTip, hideTip, resetPalette,
-  fill, mono, stepper, player,
+  fill, mono, stepper, player, isDark,
 } from "./viz.js";
 
 const MAX_TOKENS = 48;
@@ -31,12 +33,20 @@ const state = {
   posView: "learned",
   scoreCell: null,
   computeMs: 0,
+  blockView: "pre",
+  temp: 1,
+  deep: null, // all 12 blocks, once the full model is loaded
 };
 let tokenizer = null;
 let st = null;
 let W = null;
 let emb = null;
 let weightsError = null;
+let M = null; // block-1 MLP weights
+let mlpError = null;
+let FULL = null; // { layers, lnfW, lnfB, wte }
+const full = { status: "idle", error: null, base: 0, total: 0 };
+let downloading = 0;
 let runId = 0;
 const bpePlayer = player();
 
@@ -83,12 +93,9 @@ async function loadWeights() {
   W = null;
   renderModelSections();
   setStatus("loading", T.downloadingWeights, 0);
-  st = new RemoteSafetensors(undefined, {
-    onProgress: (loaded, expected) => {
-      if (!W) setStatus("loading", T.weightsProgress((loaded / 1e6).toFixed(1), (expected / 1e6).toFixed(1)), expected ? loaded / expected : 0);
-    },
-  });
+  st = new RemoteSafetensors(undefined, { onProgress });
   emb = new EmbeddingRows(st);
+  downloading++;
   try {
     W = await loadStaticWeights(st);
   } catch (e) {
@@ -96,8 +103,132 @@ async function loadWeights() {
     setStatus("error", T.weightsError(e.message), null, true);
     renderModelSections();
     return;
+  } finally {
+    downloading--;
   }
   compute();
+  loadMlp();
+}
+
+const mb = (bytes) => (bytes / 1e6).toFixed(1);
+
+function onProgress(loaded, expected) {
+  if (downloading) setStatus("loading", T.weightsProgress(mb(loaded), mb(expected)), expected ? loaded / expected : 0);
+  if (full.status === "loading") {
+    const done = Math.max(0, loaded - full.base);
+    for (const el of document.querySelectorAll(".gate-progress > span")) el.style.width = `${Math.min(100, (done / full.total) * 100)}%`;
+    for (const el of document.querySelectorAll(".gate-progress-text")) el.textContent = T.gateLoading(mb(done), mb(full.total));
+  }
+}
+
+// The second half of block 1. Fetched after the attention weights so sections 1–4 appear first.
+async function loadMlp() {
+  if (M || !st) return M;
+  mlpError = null;
+  renderMlp();
+  downloading++;
+  try {
+    M = await loadMlp0(st);
+  } catch (e) {
+    mlpError = e;
+    renderMlp();
+    renderStack();
+    return null;
+  } finally {
+    downloading--;
+  }
+  if (state.res) state.res.mlp = mlpForward(state.res.resid, M);
+  readyStatus();
+  renderMlp();
+  renderStack();
+  return M;
+}
+
+// Opt-in: blocks 2–12, ln_f and the whole token-embedding matrix.
+async function loadFull() {
+  if (FULL || full.status === "loading") return;
+  full.status = "loading";
+  full.error = null;
+  try {
+    if (!M && !(await loadMlp())) throw mlpError || new Error("MLP weights missing");
+    full.base = st.loaded;
+    full.total = fullModelBytes(st);
+    renderStack();
+    renderOutput();
+    downloading++;
+    try {
+      FULL = await loadFullModel(st, W, M);
+    } finally {
+      downloading--;
+    }
+    full.status = "ready";
+  } catch (e) {
+    full.status = "error";
+    full.error = e;
+    readyStatus();
+    renderStack();
+    renderOutput();
+    return;
+  }
+  if (state.res) runDeep(runId);
+  else readyStatus();
+}
+
+function readyStatus() {
+  if (downloading) return;
+  const deep = state.deep ? T.deepStats(state.deep.ms.toFixed(0)) : "";
+  setStatus("ready", T.readyStats(mb(st.loaded), state.computeMs.toFixed(0)) + deep);
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+// All 12 blocks for every token, one block per tick so the page stays responsive.
+async function runDeep(id) {
+  const res = state.res;
+  state.deep = null;
+  const t0 = performance.now();
+  let x = res.x;
+  const hidden = [x];
+  const layers = [];
+  for (let l = 0; l < N_LAYER; l++) {
+    await tick();
+    if (id !== runId) return;
+    if (!downloading) setStatus("loading", T.runningLayer(l + 1), l / N_LAYER);
+    const b = blockForward(x, FULL.layers[l]);
+    layers.push(b);
+    x = b.out;
+    hidden.push(x);
+  }
+  if (id !== runId) return;
+  state.deep = { hidden, layers, lens: new Map(), pending: new Set(), ms: performance.now() - t0 };
+  readyStatus();
+  renderStack();
+  renderOutput();
+}
+
+// Logit lens + final prediction for one token: ln_f and W_Eᵀ applied to the stream after
+// every block (13 products with the 38.6 M-number matrix), computed on demand.
+async function ensureLens(i) {
+  const deep = state.deep;
+  if (!deep || deep.lens.has(i) || deep.pending.has(i)) return;
+  deep.pending.add(i);
+  const next = i + 1 < state.tokens.length ? state.tokens[i + 1].id : null;
+  const final = logits(finalNorm(deep.hidden[N_LAYER][i], FULL.lnfW, FULL.lnfB), FULL.wte);
+  const finalTop = topK(final, 1)[0];
+  const rows = [];
+  for (let l = 0; l <= N_LAYER; l++) {
+    await tick();
+    if (state.deep !== deep) return;
+    const z = l === N_LAYER ? final : logits(finalNorm(deep.hidden[l][i], FULL.lnfW, FULL.lnfB), FULL.wte);
+    const p = softmaxT(z);
+    const top = topK(p, 5);
+    rows.push({ top, p: top.map((v) => p[v]), pFinal: p[finalTop], pNext: next == null ? null : p[next] });
+  }
+  deep.pending.delete(i);
+  deep.lens.set(i, { rows, final, finalTop, next });
+  if (state.deep !== deep || state.focus !== i) return;
+  renderLens();
+  renderOutput();
 }
 
 function update(text) {
@@ -123,6 +254,7 @@ function update(text) {
   renderTokenization();
   renderTraining(enc);
   state.res = null;
+  state.deep = null;
   if (W) compute();
   else renderModelSections();
 }
@@ -151,9 +283,12 @@ async function compute() {
   weightsError = null;
   const t0 = performance.now();
   state.res = forward(rows, W);
+  if (M) state.res.mlp = mlpForward(state.res.resid, M);
   state.computeMs = performance.now() - t0;
-  setStatus("ready", T.readyStats((st.loaded / 1e6).toFixed(1), state.computeMs.toFixed(0)));
+  state.deep = null;
+  readyStatus();
   renderModelSections();
+  if (FULL) runDeep(id);
 }
 
 function setText(t) {
@@ -188,6 +323,9 @@ function renderModelSections() {
   renderEmbedding();
   renderPosition();
   renderAttention();
+  renderMlp();
+  renderStack();
+  renderOutput();
 }
 
 // ───────────── chrome: status, examples, hover, scroll spy, KaTeX ─────────────
@@ -707,6 +845,7 @@ function renderPosition() {
       scale: robustScale(res.x),
       describe: (r, d, v) => `${tokTip(toks[r])} · ${T.dim(d)}<br>e ${fmt(res.tokEmb[r][d], 4)} + p ${fmt(res.posEmb[r][d], 4)} = <b>${fmt(v, 4)}</b>`,
     }),
+    n >= 2 ? pcaPlot(res, toks) : null,
     dup
       ? h("div", { class: "callout" }, T.dup(tokChip(toks[dup[0]]), dup[0], dup[1], h("b", null, fmt(cosine(res.x[dup[0]], res.x[dup[1]]), 3))))
       : h("div", { class: "callout" },
@@ -760,13 +899,16 @@ function renderControls(profiles) {
 }
 
 function renderLN() {
-  const { res } = state;
+  const i = state.focus;
+  lnPanel($("viz-ln"), state.res.x[i], state.res.ln[i], W.lnW, W.lnB, "x");
+}
+
+// The three stages of one LayerNorm for the selected token: input, standardized, scaled + shifted.
+function lnPanel(box, x, L, gamma, beta, sym) {
   const i = state.focus;
   const t = state.tokens[i];
-  const L = res.ln[i];
-  const x = res.x[i];
   const describe = (_r, d) =>
-    T.lnTip(tokTip(t), d, fmt(x[d], 3), fmt(L.mean, 3), fmt(L.std, 3), fmt(L.norm[d], 3), fmt(W.lnW[d], 3), fmt(W.lnB[d], 3), fmt(L.out[d], 3));
+    T.lnTip(tokTip(t), d, fmt(x[d], 3), fmt(L.mean, 3), fmt(L.std, 3), fmt(L.norm[d], 3), fmt(gamma[d], 3), fmt(beta[d], 3), fmt(L.out[d], 3));
   const one = (vec, label) => {
     const sc = robustScale([vec]);
     return h("div", { style: { marginBottom: "10px" } },
@@ -774,11 +916,11 @@ function renderLN() {
       heatRows([vec], { scale: sc, rowHeight: 20, describe, axis: false }));
   };
   const range = (v) => `${T.range} ${fmt(Math.min(...v), 2)} … ${fmt(Math.max(...v), 2)}`;
-  fill($("viz-ln"),
+  fill(box,
     vizHead([T.selectedToken, tokChip(t)]),
-    one(x, h("span", null, "x", h("sub", null, "i"), ` · ${range(x)}`)),
-    one(L.norm, h("span", null, "(x", h("sub", null, "i"), " − μ) / σ", ` · ${T.meanStd}`)),
-    one(L.out, h("b", null, "x̂", h("sub", null, "i"), ` = γ ⊙ … + β · ${range(L.out)}`)),
+    one(x, h("span", null, sym, h("sub", null, "i"), ` · ${range(x)}`)),
+    one(L.norm, h("span", null, `(${sym}`, h("sub", null, "i"), " − μ) / σ", ` · ${T.meanStd}`)),
+    one(L.out, h("b", null, `${sym}\u0302`, h("sub", null, "i"), ` = γ ⊙ … + β · ${range(L.out)}`)),
     h("div", { class: "stats" },
       h("span", null, h("b", null, fmt(L.mean, 4)), T.mean),
       h("span", null, h("b", null, fmt(L.std, 4)), T.std),
@@ -1024,24 +1166,29 @@ function renderWeighted() {
   );
 }
 
+// An n × n attention map as a canvas, 1 px per cell; the masked triangle stays transparent.
+function attnCanvas(P, n) {
+  const cv = h("canvas", { width: n, height: n });
+  const ctx = cv.getContext("2d");
+  const img = ctx.createImageData(n, n);
+  for (let r = 0; r < n; r++) {
+    for (let j = 0; j <= r; j++) {
+      const c = sequentialRGB(P[r][j]);
+      img.data.set([c[0], c[1], c[2], 255], (r * n + j) * 4);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  cv.style.background = getComputedStyle(document.documentElement).getPropertyValue("--surface-2").trim();
+  return cv;
+}
+
 function renderHeads(profiles) {
   const { res } = state;
   const toks = state.tokens;
   const n = toks.length;
   const i = state.focus;
-  const maskedBg = getComputedStyle(document.documentElement).getPropertyValue("--surface-2").trim();
   const cards = res.heads.map((hd, k) => {
-    const cv = h("canvas", { width: n, height: n });
-    const ctx = cv.getContext("2d");
-    const img = ctx.createImageData(n, n);
-    for (let r = 0; r < n; r++) {
-      for (let j = 0; j < n; j++) {
-        const c = j > r ? null : sequentialRGB(hd.probs[r][j]);
-        img.data.set(c ? [c[0], c[1], c[2], 255] : [0, 0, 0, 0], (r * n + j) * 4);
-      }
-    }
-    ctx.putImageData(img, 0, 0);
-    cv.style.background = maskedBg;
+    const cv = attnCanvas(hd.probs, n);
     const p = profiles[k];
     const tip = T.headTip(k, T.headDesc[p.label], { self: pct(p.self, 0), prev: pct(p.prev, 0), first: pct(p.first, 0), other: pct(p.other, 0) });
     const card = h("button", { class: "head-card", type: "button", "aria-pressed": String(k === state.head), onclick: () => setHead(k) },
@@ -1108,4 +1255,610 @@ function renderProj() {
       describe: (r, d, v) => T.residTip(tokTip(toks[r]), d, fmt(res.x[r][d], 3), fmt(res.attnOut[r][d], 3), fmt(v, 3)),
     }),
   );
+}
+
+// ═════════════ 5. MLP ═════════════
+const MLP_IDS = ["viz-ln2", "viz-fc", "viz-gelu", "viz-mlp-proj"];
+
+function mlpPlaceholder(box) {
+  if (!state.res || weightsError) return placeholder(box);
+  box.replaceChildren();
+  if (mlpError) {
+    box.append(h("div", { class: "placeholder error" }, T.phError(mlpError.message),
+      h("button", { class: "btn", type: "button", onclick: () => loadMlp() }, T.retry)));
+  } else {
+    box.append(h("div", { class: "placeholder" }, h("span", { class: "spinner" }), T.mlpLoading));
+  }
+}
+
+function renderMlp() {
+  const mlp = state.res?.mlp;
+  if (!mlp) return MLP_IDS.forEach((id) => mlpPlaceholder($(id)));
+  const i = state.focus;
+  lnPanel($("viz-ln2"), state.res.resid[i], mlp.ln2[i], M.ln2W, M.ln2B, "h");
+  renderFc();
+  renderGelu();
+  renderMlpProj();
+}
+
+function renderFc() {
+  const { mlp } = state.res;
+  const toks = state.tokens;
+  const n = toks.length;
+  const i = state.focus;
+  const a = mlp.pre[i];
+  let pos = 0;
+  for (const v of a) if (v > 0) pos++;
+  const shape = (name, dims, sub) => h("div", { class: "shape" }, name, h("small", null, dims), sub ? h("small", null, sub) : null);
+  fill($("viz-fc"),
+    h("div", { class: "shapes" },
+      shape("Ĥ", `${n} × 768`),
+      h("span", { class: "op" }, "·"),
+      shape("W₁", "768 × 3072", "c_fc"),
+      h("span", { class: "op" }, "+ b₁ ="),
+      shape("A", `${n} × 3072`)),
+    vizHead(T.preActs(n), legend(robustScale(mlp.pre))),
+    heatRows(mlp.pre, {
+      labels: toks.map((t) => tokChip(t)),
+      scale: robustScale(mlp.pre),
+      rowHeight: n > 16 ? 8 : n > 10 ? 11 : 14,
+      describe: (r, k, v) => T.fcTip(tokTip(toks[r]), k, fmt(v, 3)),
+    }),
+    h("div", { class: "stats" },
+      h("span", null, h("b", null, int(pos)), T.positiveOf(tokChip(toks[i]))),
+      h("span", null, h("b", null, fmt(Math.max(...a), 2)), T.maxAct),
+      h("span", null, h("b", null, fmt(Math.min(...a), 2)), T.minAct)),
+  );
+}
+
+// GELU and ReLU curves with the selected token's 3,072 neurons as dots on the GELU curve.
+function geluPlot(a) {
+  const Wd = 560;
+  const Ht = 240;
+  const [x0, x1, y0, y1] = [-5, 5, -0.6, 5];
+  const px = (x) => 36 + ((x - x0) / (x1 - x0)) * (Wd - 46);
+  const py = (y) => 10 + (1 - (y - y0) / (y1 - y0)) * (Ht - 30);
+  const curve = (f) => Array.from({ length: 201 }, (_, k) => {
+    const x = x0 + (k / 200) * (x1 - x0);
+    return `${px(x).toFixed(1)},${py(Math.min(y1, f(x))).toFixed(1)}`;
+  }).join(" ");
+  const svg = s("svg", { class: "gelu-svg", viewBox: `0 0 ${Wd} ${Ht}`, role: "img", "aria-label": "GELU" });
+  svg.append(
+    s("line", { class: "axis", x1: px(x0), x2: px(x1), y1: py(0), y2: py(0) }),
+    s("line", { class: "axis", x1: px(0), x2: px(0), y1: py(y0), y2: py(y1) }),
+    ...[-4, -2, 2, 4].map((v) => s("text", { class: "ax", x: px(v), y: py(0) + 13, "text-anchor": "middle" }, fmt(v, 0))),
+    ...[2, 4].map((v) => s("text", { class: "ax", x: px(0) - 5, y: py(v) + 3, "text-anchor": "end" }, fmt(v, 0))),
+    s("polyline", { class: "relu", points: curve((x) => Math.max(0, x)) }),
+  );
+  const dots = s("g", { class: "dots" });
+  for (const v of a) {
+    const x = Math.max(x0, Math.min(x1, v));
+    dots.append(s("circle", { cx: px(x).toFixed(1), cy: py(Math.min(y1, gelu(x))).toFixed(1), r: 2.2 }));
+  }
+  svg.append(dots, s("polyline", { class: "gelu", points: curve(gelu) }));
+  svg.addEventListener("pointermove", (ev) => {
+    const r = svg.getBoundingClientRect();
+    const x = x0 + ((((ev.clientX - r.left) / r.width) * Wd - 36) / (Wd - 46)) * (x1 - x0);
+    if (x < x0 || x > x1) return hideTip();
+    showTip(T.geluTip(fmt(x, 2), fmt(gelu(x), 3), fmt(Math.max(0, x), 2)), ev);
+  });
+  svg.addEventListener("pointerleave", hideTip);
+  return svg;
+}
+
+function renderGelu() {
+  const { mlp } = state.res;
+  const toks = state.tokens;
+  const i = state.focus;
+  const a = mlp.pre[i];
+  const g = mlp.act[i];
+  let on = 0;
+  let dip = 0;
+  for (let k = 0; k < D_FF; k++) {
+    if (g[k] > 0.5) on++;
+    else if (a[k] < 0 && g[k] < -0.02) dip++;
+  }
+  const top = topK(g, 6);
+  const all = mlp.act;
+  const sc = robustScale(all);
+  fill($("viz-gelu"),
+    vizHead([T.neuronsOf, tokChip(toks[i])],
+      h("div", { class: "line-legend" },
+        h("span", null, h("i", { class: "sw-gelu" }), "GELU"),
+        h("span", null, h("i", { class: "sw-relu" }), "ReLU"),
+        h("span", null, h("i", { class: "sw-dot" }), T.oneNeuron))),
+    h("div", { class: "viz-row" },
+      h("div", { class: "grow", style: { maxWidth: "580px" } }, geluPlot(a)),
+      h("div", { style: { flex: "1 1 260px" } },
+        h("div", { class: "stats", style: { marginTop: 0, flexDirection: "column", gap: "6px" } },
+          h("span", null, h("b", null, int(on)), T.neuronsOn),
+          h("span", null, h("b", null, int(dip)), T.neuronsDip),
+          h("span", null, h("b", null, int(D_FF - on - dip)), T.neuronsOff)),
+        h("p", { class: "sub" }, T.geluSub))),
+    h("div", { class: "panel-title", style: { marginTop: "16px" } }, T.topNeurons),
+    h("div", { class: "neuron-list" },
+      top.map((k) => h("div", { class: "neuron" },
+        h("span", { class: "mono" }, T.neuron(k)),
+        h("div", { class: "tok-row tight" },
+          toks.map((t, r) => {
+            const v = all[r][k];
+            const c = divergingRGB(v, sc);
+            const chip = h("span", { class: `nchip${isDark(c) ? " light" : ""}`, "data-tok": r, style: { background: `rgb(${c[0] | 0} ${c[1] | 0} ${c[2] | 0})` } }, tokText(t.text));
+            chip.addEventListener("pointermove", (ev) => showTip(T.neuronTip(tokTip(t), k, fmt(mlp.pre[r][k], 3), fmt(v, 3)), ev));
+            chip.addEventListener("pointerleave", hideTip);
+            return chip;
+          }))))),
+    h("p", { class: "sub" }, T.topNeuronsSub),
+  );
+}
+
+function renderMlpProj() {
+  const { res } = state;
+  const { mlp } = res;
+  const toks = state.tokens;
+  const n = toks.length;
+  const i = state.focus;
+  const trio = [res.resid[i], mlp.out[i], mlp.block[i]];
+  const sc = robustScale(trio);
+  const [lh, lm, ly] = T.mlpLabels;
+  fill($("viz-mlp-proj"),
+    vizHead([T.selectedToken, tokChip(toks[i])], legend(sc)),
+    heatRows(trio, {
+      labels: [
+        h("span", null, lh, h("sub", null, i)),
+        h("span", null, lm, h("sub", null, i)),
+        h("b", null, ly, h("sub", null, i)),
+      ],
+      scale: sc,
+      rowHeight: 22,
+      describe: (_r, d) => T.mlpProjTip(d, fmt(trio[0][d], 3), fmt(trio[1][d], 3), fmt(trio[2][d], 3)),
+    }),
+    h("div", { class: "stats" },
+      h("span", null, h("b", null, fmt(norm(trio[0]), 2)), "‖h‖"),
+      h("span", null, h("b", null, fmt(norm(trio[1]), 2)), T.mlpNorm),
+      h("span", null, h("b", null, fmt(norm(trio[2]), 2)), "‖y‖")),
+    h("div", { class: "panel-title", style: { marginTop: "16px" } }, T.allY(n)),
+    heatRows(mlp.block, {
+      labels: toks.map((t) => tokChip(t)),
+      scale: robustScale(mlp.block),
+      describe: (r, d, v) => T.yTip(tokTip(toks[r]), d, fmt(res.resid[r][d], 3), fmt(mlp.out[r][d], 3), fmt(v, 3)),
+    }),
+  );
+}
+
+// ═════════════ 6. The stack ═════════════
+// compact: a one-line version for the later sections, so the long explanation appears once (6.2).
+function gate(box, compact = false) {
+  box.replaceChildren();
+  if (!state.res || weightsError) return placeholder(box);
+  if (FULL) {
+    box.append(h("div", { class: "placeholder" }, h("span", { class: "spinner" }), T.computingDeep));
+    return;
+  }
+  if (full.status === "loading") {
+    box.append(h("div", { class: "gate" },
+      h("div", { class: "gate-progress" }, h("span")),
+      h("div", { class: "gate-progress-text" }, T.gateLoading("0.0", mb(full.total)))));
+    return;
+  }
+  const bytes = st?.header ? fullModelBytes(st) : 4.7e8;
+  const lowMem = navigator.deviceMemory && navigator.deviceMemory < 4;
+  box.append(h("div", { class: `gate${compact ? " compact" : ""}` },
+    h("p", null, compact ? T.gateShort : T.gateText(mb(bytes))),
+    full.status === "error" ? h("p", { class: "placeholder error" }, T.phError(full.error.message)) : null,
+    lowMem ? h("p", { class: "sub" }, T.gateLowMem) : null,
+    h("button", { class: "btn primary", type: "button", onclick: () => loadFull() }, full.status === "error" ? T.retry : T.gateBtn(mb(bytes)))));
+}
+
+function renderStack() {
+  renderBlock();
+  renderStream();
+  const deep = state.deep;
+  if (!deep) return ["viz-layers", "viz-lens"].forEach((id) => gate($(id), true));
+  renderLayers();
+  renderLens();
+}
+
+function renderBlock() {
+  const box = $("viz-block");
+  const { res } = state;
+  if (!res) return placeholder(box);
+  const i = state.focus;
+  const pre = state.blockView === "pre";
+  const m = res.mlp;
+  const nv = (v) => (pre && v ? fmt(norm(v), 1) : "");
+  const btn = (key, label) =>
+    h("button", { type: "button", "aria-pressed": String(state.blockView === key), onclick: () => ((state.blockView = key), renderBlock()) }, label);
+  // Nodes along the stream (y = 44) and on the branch below (y = 118).
+  const SY = 44;
+  const BY = 118;
+  const nodes = pre
+    ? [
+        { x: 60, y: BY, label: "LN₁", v: res.ln[i].out },
+        { x: 170, y: BY, label: T.attnBox, v: res.attnOut[i], cls: "attn" },
+        { x: 250, y: SY, add: true, v: res.resid[i] },
+        { x: 340, y: BY, label: "LN₂", v: m?.ln2[i].out },
+        { x: 450, y: BY, label: "MLP", v: m?.out[i], cls: "mlp" },
+        { x: 530, y: SY, add: true, v: m?.block[i] },
+      ]
+    : [
+        { x: 120, y: BY, label: T.attnBox, cls: "attn" },
+        { x: 210, y: SY, add: true },
+        { x: 280, y: SY, label: "LN" },
+        { x: 410, y: BY, label: "FFN", cls: "mlp" },
+        { x: 500, y: SY, add: true },
+        { x: 570, y: SY, label: "LN" },
+      ];
+  const Wd = 640;
+  const svg = s("svg", { class: "blk-svg", viewBox: `0 0 ${Wd} 160`, role: "img", "aria-label": pre ? T.preLN : T.postLN });
+  svg.append(s("defs", null, s("marker", { id: "blk-arrow", viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 7, markerHeight: 7, orient: "auto" },
+    s("path", { d: "M0,0 L8,4 L0,8 z" }))));
+  const line = (pts) => svg.append(s("polyline", { class: "flow", points: pts.map((p) => p.join(",")).join(" "), "marker-end": "url(#blk-arrow)" }));
+  // the stream itself
+  const stops = [14, ...nodes.filter((n) => n.y === SY).map((n) => n.x), Wd - 20];
+  for (let k = 0; k + 1 < stops.length; k++) line([[stops[k] + (k ? 14 : 0), SY], [stops[k + 1] - 14, SY]]);
+  // branches: tap the stream, run the boxes, come back into the ⊕
+  const adds = nodes.filter((n) => n.add);
+  let prevStop = 14;
+  for (const add of adds) {
+    const branch = nodes.filter((n) => n.y === BY && n.x < add.x && n.x > prevStop);
+    const tap = branch[0].x - 44;
+    line([[tap, SY], [tap, BY], [branch[0].x - 36, BY]]);
+    for (let k = 0; k + 1 < branch.length; k++) line([[branch[k].x + 36, BY], [branch[k + 1].x - 36, BY]]);
+    line([[branch[branch.length - 1].x + 36, BY], [add.x, BY], [add.x, SY + 13]]);
+    prevStop = add.x;
+  }
+  for (const n of nodes) {
+    if (n.add) {
+      svg.append(s("circle", { class: "add", cx: n.x, cy: n.y, r: 12 }), s("text", { class: "add-t", x: n.x, y: n.y + 5, "text-anchor": "middle" }, "+"));
+    } else {
+      svg.append(s("rect", { class: `box ${n.cls || ""}`, x: n.x - 36, y: n.y - 15, width: 72, height: 30, rx: 7 }),
+        s("text", { class: "box-t", x: n.x, y: n.y + 4, "text-anchor": "middle" }, n.label));
+    }
+    const v = nv(n.v);
+    if (v) svg.append(s("text", { class: "norm-t", x: n.x, y: n.y + (n.add ? -18 : 30), "text-anchor": "middle" }, `‖·‖ ${v}`));
+  }
+  svg.append(
+    s("text", { class: "io-t", x: 4, y: SY - 12 }, pre ? `x  ${nv(res.x[i])}` : "x"),
+    s("text", { class: "io-t", x: Wd - 4, y: SY - 12, "text-anchor": "end" }, pre ? `y  ${nv(m?.block[i])}` : "y"),
+  );
+  const formula = pre
+    ? "h = x + \\mathrm{Attn}(\\mathrm{LN}_1(x)),\\quad y = h + \\mathrm{MLP}(\\mathrm{LN}_2(h))"
+    : "h = \\mathrm{LN}(x + \\mathrm{Attn}(x)),\\quad y = \\mathrm{LN}(h + \\mathrm{FFN}(h))";
+  fill(box,
+    vizHead(pre ? [T.selectedToken, tokChip(state.tokens[i])] : T.postLNTitle,
+      h("span", { class: "seg-toggle" }, btn("pre", T.preLN), btn("post", T.postLN))),
+    h("div", { class: "scroll-x" }, svg),
+    h("div", { class: "formula" }, tex(formula)),
+    h("p", { class: "sub" }, pre ? T.preLNSub : T.postLNSub),
+  );
+}
+
+function tex(src) {
+  const el = h("span", { class: "tex" }, src);
+  if (window.katex) {
+    try {
+      window.katex.render(src, el, { throwOnError: false, displayMode: true });
+    } catch {
+      /* plain-text fallback */
+    }
+  }
+  return el;
+}
+
+function renderStream() {
+  const box = $("viz-stream");
+  const { res } = state;
+  if (!res) return placeholder(box);
+  if (!res.mlp) return mlpPlaceholder(box);
+  const toks = state.tokens;
+  const n = toks.length;
+  const i = state.focus;
+  const deep = state.deep;
+  const others = (get) => {
+    const js = [];
+    for (let j = 1; j < n; j++) if (j !== i) js.push(norm(get(j)));
+    return js.length ? js.reduce((a, b) => a + b, 0) / js.length : 0;
+  };
+  if (!deep) {
+    const stages = [(j) => res.x[j], (j) => res.resid[j], (j) => res.mlp.block[j]];
+    fill(box,
+      h("div", { class: "panel-title" }, T.streamTitle, " · ", tokChip(toks[i])),
+      lineChart([
+        { label: T.normSel, values: stages.map((g) => norm(g(i))) },
+        ...(n > 2 ? [{ label: T.normOthers, values: stages.map(others) }] : []),
+      ], { positive: true, points: true, ticks: true, digits: 1, height: 150, xLabel: (k) => T.stage3[k], tipLabel: (k) => T.stage3[k] }),
+      h("div", { style: { marginTop: "14px" } }));
+    const g = h("div");
+    box.append(g);
+    gate(g);
+    return;
+  }
+  // 25 points: embedding, then after attention / after MLP of each block.
+  const states = [(j) => deep.hidden[0][j]];
+  for (let l = 0; l < N_LAYER; l++) states.push((j) => deep.layers[l].mid[j], (j) => deep.layers[l].out[j]);
+  const tip = (k) => (k === 0 ? T.lensEmb : T.afterSub(Math.ceil(k / 2), k % 2 === 1));
+  fill(box,
+    h("div", { class: "panel-title" }, T.streamTitle, " · ", tokChip(toks[i])),
+    lineChart([
+      { label: T.normSel, values: states.map((g) => norm(g(i))) },
+      ...(n > 2 ? [{ label: T.normOthers, values: states.map(others) }] : []),
+    ], { positive: true, digits: 1, height: 170, xLabel: (k) => (k === 0 ? T.lensEmb : T.blockN(N_LAYER)), tipLabel: tip, highlight: -1 }),
+    h("p", { class: "sub" }, T.streamSub),
+    h("div", { class: "panel-title", style: { marginTop: "16px" } }, T.updTitle, " · ", tokChip(toks[i])),
+    lineChart([
+      { label: T.updAttn, values: deep.layers.map((b) => norm(b.attnOut[i])) },
+      { label: T.updMlp, values: deep.layers.map((b) => norm(b.mlpOut[i])) },
+    ], { positive: true, points: true, ticks: true, digits: 1, height: 150, xLabel: (l) => String(l + 1), tipLabel: (l) => T.blockN(l + 1) }),
+    h("p", { class: "sub" }, T.updSub),
+  );
+}
+
+// Average attention from a repeated token to the token that followed its previous occurrence.
+function inductionScore(P, ids) {
+  let sum = 0;
+  let cnt = 0;
+  for (let i = 2; i < ids.length; i++) {
+    for (let k = i - 1; k >= 0; k--) {
+      if (ids[k] !== ids[i]) continue;
+      if (k + 1 < i) {
+        sum += P[i][k + 1];
+        cnt++;
+      }
+      break;
+    }
+  }
+  return { score: cnt ? sum / cnt : 0, cnt };
+}
+
+function renderLayers() {
+  const deep = state.deep;
+  const toks = state.tokens;
+  const n = toks.length;
+  const ids = toks.map((t) => t.id);
+  let best = null;
+  const rows = deep.layers.map((b, l) =>
+    h("div", { class: "layer-row" },
+      h("span", { class: "layer-lbl" }, T.layerN(l + 1)),
+      b.probs.map((P, hd) => {
+        const prof = headProfile(P);
+        const ind = inductionScore(P, ids);
+        const isInd = ind.cnt >= 2 && ind.score > 0.3;
+        if (ind.cnt >= 2 && (!best || ind.score > best.score)) best = { l, hd, score: ind.score };
+        const cv = attnCanvas(P, n);
+        const cell = h("div", { class: `mini-head${isInd ? " ind" : ""}` }, cv);
+        const tip = T.layersTip(l + 1, hd, isInd ? T.inductionDesc : T.headDesc[prof.label], ind.cnt ? pct(ind.score, 0) : null);
+        cell.addEventListener("pointermove", (ev) => showTip(tip, ev));
+        cell.addEventListener("pointerleave", hideTip);
+        return cell;
+      })));
+  fill($("viz-layers"),
+    h("div", { class: "layers-grid" },
+      h("div", { class: "layer-row head-hdr" }, h("span"), Array.from({ length: CFG.nHead }, (_, hd) => h("span", null, hd))),
+      rows),
+    h("p", { class: "sub" },
+      best ? T.inductionBest(best.l + 1, best.hd, pct(best.score, 0)) : T.noRepeat,
+      " ", T.layersSub),
+  );
+}
+
+// ───────────── vocabulary tokens (not part of the input) ─────────────
+function vocabText(id) {
+  return tokenizer.displayToken(tokenizer.decoder.get(id)).text;
+}
+function vocabChip(id, p = null) {
+  const style = p == null ? null : { background: `color-mix(in srgb, rgb(var(--c-seq)) ${Math.round(Math.min(1, p) * 70)}%, var(--surface))` };
+  return h("span", { class: `vtok${p != null && p > 0.45 ? " strong" : ""}`, style, title: `id ${id}` }, tokText(vocabText(id)));
+}
+
+function lensOrSpinner(box) {
+  const lens = state.deep.lens.get(state.focus);
+  if (lens) return lens;
+  ensureLens(state.focus);
+  fill(box, h("div", { class: "placeholder" }, h("span", { class: "spinner" }), T.computingLens));
+  return null;
+}
+
+function renderLens() {
+  const box = $("viz-lens");
+  const lens = lensOrSpinner(box);
+  if (!lens) return;
+  const toks = state.tokens;
+  const i = state.focus;
+  const tcol = lens.next != null ? T.lensActual(vocabChip(lens.next)) : T.lensFinal(vocabChip(lens.finalTop));
+  fill(box,
+    vizHead([T.lensFor, tokChip(toks[i]), T.lensPredicts]),
+    h("div", { class: "scroll-x" },
+      h("table", { class: "sm-table lens-table" },
+        h("thead", null, h("tr", null, h("th", null, T.lensAfter), h("th", null, T.lensTop5), h("th", null, tcol))),
+        h("tbody", null, lens.rows.map((r, l) =>
+          h("tr", null,
+            h("td", null, l === 0 ? T.lensEmb : T.blockN(l)),
+            h("td", null, h("div", { class: "tok-row tight" },
+              r.top.map((v, k) => h("span", { class: "lens-cell" }, vocabChip(v, r.p[k]), h("small", null, pct(r.p[k], 0)))))),
+            h("td", null, h("div", { class: "lens-bar" },
+              h("i", { style: { width: `${(lens.next != null ? r.pNext : r.pFinal) * 100}%` } }),
+              h("span", null, pct(lens.next != null ? r.pNext : r.pFinal, 1))))))))),
+    h("p", { class: "sub" }, lens.next != null ? T.lensSubActual : T.lensSubFinal),
+  );
+}
+
+// ═════════════ 7. Output ═════════════
+function renderOutput() {
+  const ids = ["viz-logits", "viz-sample"];
+  if (!state.deep) return ids.forEach((id) => gate($(id), true));
+  const lens = lensOrSpinner($("viz-logits"));
+  if (!lens) return fill($("viz-sample"), h("div", { class: "placeholder" }, h("span", { class: "spinner" }), T.computingLens));
+  renderLogits(lens);
+  renderSample(lens);
+}
+
+function renderLogits(lens) {
+  const toks = state.tokens;
+  const i = state.focus;
+  const z = lens.final;
+  const top = topK(z, 12);
+  let mean = 0;
+  for (const v of z) mean += v;
+  mean /= z.length;
+  const self = toks[i].id;
+  let rank = 1;
+  for (const v of z) if (v > z[self]) rank++;
+  const lo = Math.min(mean, ...top.map((v) => z[v]));
+  const hi = z[top[0]];
+  const shape = (name, dims, sub) => h("div", { class: "shape" }, name, h("small", null, dims), sub ? h("small", null, sub) : null);
+  fill($("viz-logits"),
+    h("div", { class: "shapes" },
+      shape(h("span", null, "x", h("sup", null, "(13)"), h("sub", null, i)), "768"),
+      h("span", { class: "op" }, "→ LN_f →"),
+      shape("·  W_Eᵀ", "768 × 50,257", "wte (tied)"),
+      h("span", { class: "op" }, "="),
+      shape("z", "50,257")),
+    vizHead([T.logitsFor, tokChip(toks[i])]),
+    h("table", { class: "sm-table vocab-table" },
+      h("thead", null, h("tr", null, T.logitCols.map((c) => h("th", null, c)))),
+      h("tbody", null, top.map((v, k) =>
+        h("tr", null,
+          h("td", null, k + 1),
+          h("td", null, vocabChip(v)),
+          h("td", null, v),
+          h("td", null, fmt(z[v], 2)),
+          h("td", { class: "barcell" }, h("div", { class: "wbar", style: { width: `${((z[v] - lo) / (hi - lo || 1)) * 100}%` } })))))),
+    h("div", { class: "stats" },
+      h("span", null, h("b", null, fmt(hi, 1)), T.maxLogit),
+      h("span", null, h("b", null, fmt(mean, 1)), T.meanLogit),
+      h("span", null, h("b", null, int(rank)), T.selfRank(tokChip(toks[i]), fmt(z[self], 1)))),
+    h("p", { class: "sub" }, T.logitsSub),
+  );
+}
+
+function appendToken(id) {
+  const bytes = tokenizer.tokenBytes(tokenizer.decoder.get(id));
+  const text = (input.value + new TextDecoder().decode(new Uint8Array(bytes))).slice(0, Number(input.maxLength) || 240);
+  setText(text);
+}
+
+function renderSample(lens) {
+  const toks = state.tokens;
+  const n = toks.length;
+  const i = state.focus;
+  const p = softmaxT(lens.final, state.temp);
+  const top = topK(p, 10);
+  let H = 0;
+  for (const v of p) if (v > 0) H -= v * Math.log2(v);
+  const slider = h("input", { type: "range", min: 0.1, max: 2, step: 0.05, value: state.temp, "aria-label": T.temperature });
+  slider.addEventListener("input", () => {
+    state.temp = Number(slider.value);
+    renderSample(lens);
+    $("viz-sample").querySelector("input[type=range]")?.focus();
+  });
+  const sample = () => {
+    let r = Math.random();
+    for (let v = 0; v < p.length; v++) {
+      r -= p[v];
+      if (r <= 0) return appendToken(v);
+    }
+    appendToken(top[0]);
+  };
+  const isLast = i === n - 1 && !state.truncated;
+  let actual = null;
+  if (lens.next != null) {
+    let rank = 1;
+    for (const v of p) if (v > p[lens.next]) rank++;
+    actual = h("div", { class: "callout" }, T.actualNext(tokChip(toks[i + 1]), h("b", null, pct(p[lens.next], 1)), int(rank)));
+  }
+  fill($("viz-sample"),
+    h("div", { class: "bpe-controls" },
+      h("label", { class: "toggle" }, T.temperature, " ", h("b", { class: "mono" }, `T = ${state.temp.toFixed(2)}`)), slider,
+      h("span", { class: "sub", style: { margin: 0 } }, T.entropy(fmt(H, 2)))),
+    vizHead([T.probsFor, tokChip(toks[i])]),
+    h("table", { class: "sm-table vocab-table" },
+      h("thead", null, h("tr", null, T.probCols.map((c) => h("th", null, c)))),
+      h("tbody", null, top.map((v, k) =>
+        h("tr", null,
+          h("td", null, k + 1),
+          h("td", null, vocabChip(v)),
+          h("td", null, pct(p[v], 2)),
+          h("td", { class: "barcell" }, h("div", { class: "wbar", style: { width: `${p[v] * 100}%` } })))))),
+    isLast
+      ? h("div", { class: "bpe-controls", style: { marginTop: "12px" } },
+          h("button", { class: "btn primary", type: "button", onclick: () => appendToken(top[0]) }, T.btnGreedy(vocabText(top[0]))),
+          h("button", { class: "btn", type: "button", onclick: sample }, T.btnSample))
+      : actual,
+    h("p", { class: "sub" }, state.truncated ? T.truncatedNote(MAX_TOKENS) : isLast ? T.sampleSub : T.onlyLast),
+  );
+}
+
+// ───────────── 3.2: token vs. token + position, projected onto a plane (PCA) ─────────────
+// Top-2 principal components of the 2n vectors {e_i, x_i}, by power iteration.
+function pca2(vecs) {
+  const m = vecs.length;
+  const mean = new Float64Array(D);
+  for (const v of vecs) for (let d = 0; d < D; d++) mean[d] += v[d] / m;
+  const X = vecs.map((v) => Float64Array.from(v, (a, d) => a - mean[d]));
+  let total = 0;
+  for (const r of X) total += dot(r, r);
+  const comps = [];
+  const vars = [];
+  for (let c = 0; c < 2; c++) {
+    let u = Float64Array.from({ length: D }, (_, d) => Math.sin(d * 12.9898 + c * 78.233));
+    for (let it = 0; it < 80; it++) {
+      const next = new Float64Array(D);
+      for (const r of X) {
+        const a = dot(r, u);
+        for (let d = 0; d < D; d++) next[d] += a * r[d];
+      }
+      for (const p of comps) {
+        const a = dot(next, p);
+        for (let d = 0; d < D; d++) next[d] -= a * p[d];
+      }
+      const len = Math.sqrt(dot(next, next)) || 1;
+      u = next.map((v) => v / len);
+    }
+    comps.push(u);
+    vars.push(X.reduce((s2, r) => s2 + dot(r, u) ** 2, 0) / (total || 1));
+  }
+  return { pts: X.map((r) => [dot(r, comps[0]), dot(r, comps[1])]), explained: vars[0] + vars[1] };
+}
+
+// One scatter panel: the vectors projected onto their own top-2 principal components.
+function pcaPanel(vecs, toks, { path = false, tip }) {
+  const n = vecs.length;
+  const { pts, explained } = pca2(vecs);
+  const Wd = 340;
+  const Ht = 250;
+  const pad = 18;
+  let [xmin, xmax, ymin, ymax] = [Infinity, -Infinity, Infinity, -Infinity];
+  for (const [a, b] of pts) {
+    xmin = Math.min(xmin, a); xmax = Math.max(xmax, a);
+    ymin = Math.min(ymin, b); ymax = Math.max(ymax, b);
+  }
+  const px = (a) => pad + ((a - xmin) / (xmax - xmin || 1)) * (Wd - 2 * pad - 70);
+  const py = (b) => pad + (1 - (b - ymin) / (ymax - ymin || 1)) * (Ht - 2 * pad);
+  const svg = s("svg", { class: "pca-svg", viewBox: `0 0 ${Wd} ${Ht}`, role: "img", "aria-label": T.pcaTitle });
+  if (path) svg.append(s("polyline", { class: "pca-path", points: pts.map(([a, b]) => `${px(a).toFixed(1)},${py(b).toFixed(1)}`).join(" ") }));
+  for (let i = 0; i < n; i++) {
+    const [a, b] = pts[i];
+    const g = s("g", { "data-tok": i });
+    g.append(
+      s("circle", { class: "pca-x", cx: px(a), cy: py(b), r: 5.5, style: `fill: var(--tok${i % 10})` }),
+      s("text", { class: "pca-t", x: px(a) + 8, y: py(b) + 4 }, `${tokPlain(toks[i].text).slice(0, 12)}${path ? ` @${i}` : ""}`),
+    );
+    g.addEventListener("pointermove", (ev) => showTip(tip(i), ev));
+    g.addEventListener("pointerleave", hideTip);
+    svg.append(g);
+  }
+  return { svg, explained };
+}
+
+function pcaPlot(res, toks) {
+  const tip = (i) => T.pcaTip(tokTip(toks[i]), i, fmt(cosine(res.tokEmb[i], res.x[i]), 3));
+  const e = pcaPanel(res.tokEmb, toks, { tip });
+  const x = pcaPanel(res.x, toks, { path: true, tip });
+  return h("div", { style: { marginTop: "18px" } },
+    h("div", { class: "panel-title" }, T.pcaTitle),
+    h("div", { class: "viz-row" },
+      h("div", { class: "grow" }, h("div", { class: "sub", style: { margin: "0 0 4px" } }, T.pcaE, ` · ${pct(e.explained, 0)}`), e.svg),
+      h("div", { class: "grow" }, h("div", { class: "sub", style: { margin: "0 0 4px" } }, T.pcaX, ` · ${pct(x.explained, 0)}`), x.svg)),
+    h("p", { class: "sub" }, T.pcaSub));
 }

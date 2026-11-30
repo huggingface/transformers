@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Эмбеддинги и внимание</title>
-  <meta name="description" content="Введите предложение и проследите его путь через GPT-2: токенизация, эмбеддинги токенов, позиционное кодирование и механизм самовнимания — всё считается прямо в браузере на настоящих весах.">
+  <title>GPT-2 шаг за шагом: от текста к следующему токену</title>
+  <meta name="description" content="Введите предложение и проследите его путь через GPT-2: токенизация, эмбеддинги, позиционное кодирование, самовнимание, MLP, все 12 блоков и предсказание следующего токена — всё считается прямо в браузере на настоящих весах.">
   <meta name="color-scheme" content="light dark">
   <link rel="alternate" hreflang="en" href="https://d2718281828nis.github.io/ML-Transformers/">
   <link rel="alternate" hreflang="ru" href="https://d2718281828nis.github.io/ML-Transformers/ru/">
@@ -49,6 +49,12 @@
     <a href="#wpe">W<sub>P</sub></a><a href="#sum">e + p</a>
     <span class="arrow">→</span>
     <a href="#ln">LayerNorm</a><a href="#qkv">Q K V</a><a href="#scores">q·k</a><a href="#mask">÷√d · маска</a><a href="#softmax">softmax</a><a href="#weighted">Σ a·v</a><a href="#heads">12 голов</a><a href="#proj">W<sub>O</sub> + x</a>
+    <span class="arrow">→</span>
+    <a href="#ln2">LN<sub>2</sub></a><a href="#fc">W<sub>1</sub></a><a href="#gelu">GELU</a><a href="#mlp-proj">W<sub>2</sub> + h</a>
+    <span class="arrow">→</span>
+    <a href="#block">блок</a><a href="#stream">×12</a><a href="#layers">все головы</a><a href="#lens">линза</a>
+    <span class="arrow">→</span>
+    <a href="#logits">логиты</a><a href="#sample">выбор</a>
   </nav>
 </header>
 
@@ -56,10 +62,11 @@
 
 <section class="hero">
   <p class="kicker">GPT-2 small · настоящие веса · вычисления в вашем браузере</p>
-  <h1>От текста к вниманию</h1>
+  <h1>От текста к следующему токену</h1>
   <p class="lede">
     Любая языковая модель начинает одинаково: режет текст на токены, превращает каждый токен в вектор,
-    помечает его позицией и даёт векторам «посмотреть» друг на друга с помощью <em>механизма самовнимания</em> (self-attention).
+    помечает его позицией, даёт векторам «посмотреть» друг на друга с помощью <em>механизма самовнимания</em> (self-attention),
+    обрабатывает каждый небольшой нейросетью, повторяет это двенадцать раз и в конце оценивает каждый возможный следующий токен.
     Введите предложение вверху и проследите его путь через все эти шаги. Каждое число на этой странице получено из настоящих
     весов GPT-2 (small): они скачиваются по кусочкам с Hugging Face Hub и перемножаются прямо здесь.
   </p>
@@ -67,9 +74,8 @@
   <ul class="howto">
     <li><b>Наведите</b> на любой токен — он подсветится по всей странице. <b>Нажмите</b> на токен, чтобы выбрать его: подробные схемы показывают выбранный токен.</li>
     <li>Векторы нарисованы полосками цветных клеток: <span class="swatch neg"></span> отрицательные, <span class="swatch zero"></span> около нуля, <span class="swatch pos"></span> положительные. Наведите на полоску, чтобы увидеть точные числа.</li>
-    <li>Эта страница подробно разбирает начало конвейера, который показывает
-      <a href="https://poloclub.github.io/transformer-explainer/" target="_blank" rel="noopener">Transformer Explainer</a>.
-      После шага внимания можно продолжить там.</li>
+    <li>Разделам 1–5 (первый блок) нужно около 30 МБ, они скачиваются автоматически. Разделы 6 и 7 прогоняют <b>всю модель</b>: одна кнопка
+      скачивает остальные ~470 МБ, и браузер сохраняет их для следующих визитов.</li>
     <li>Модель GPT-2 обучалась на английских текстах, поэтому по умолчанию примеры на английском. Русский текст тоже работает — посмотрите, на сколько токенов он распадается.</li>
   </ul>
 </section>
@@ -350,6 +356,13 @@
       (<a href="https://arxiv.org/abs/1706.03762" target="_blank" rel="noopener">Vaswani et al., 2017</a>) вместо этого использовалась фиксированная формула:
       каждая пара измерений — синусоида/косинусоида со своей длиной волны, поэтому каждая позиция получает уникальный, плавно меняющийся «отпечаток».
       Ниже можно переключаться между двумя вариантами.</p>
+    <details class="aside"><summary>А в новых моделях: вращательные эмбеддинги (RoPE)</summary>
+      Большинство моделей после 2022 года (LLaMA, Mistral, Qwen и другие) вообще не прибавляют вектор позиции. Вместо этого <b>RoPE</b>
+      (<a href="https://arxiv.org/abs/2104.09864" target="_blank" rel="noopener">Su et al., 2021</a>) <em>поворачивает</em> каждую пару измерений
+      запроса и ключа на угол, пропорциональный позиции, с теми же длинами волн, что и в синусоидальной таблице. Скалярное произведение повёрнутых запроса и ключа
+      (шаг 4.3) тогда зависит только от расстояния между токенами: внимание видит относительные позиции напрямую, а к остаточному потоку ничего не прибавляется.
+      <div class="formula"><span class="tex" data-tex="\begin{pmatrix} q'_{2k} \\ q'_{2k+1} \end{pmatrix} = \begin{pmatrix} \cos m\theta_k & -\sin m\theta_k \\ \sin m\theta_k & \cos m\theta_k \end{pmatrix} \begin{pmatrix} q_{2k} \\ q_{2k+1} \end{pmatrix},\qquad \theta_k = 10000^{-2k/d}">q' = R(mθ_k) q</span></div>
+    </details>
     <div class="formula"><span class="tex" data-tex="p_i = W_P[\,i\,] \;\in\mathbb{R}^{768} \qquad\text{или}\qquad PE_{(pos,\,2k)} = \sin\!\Big(\frac{pos}{10000^{2k/768}}\Big),\;\; PE_{(pos,\,2k+1)} = \cos\!\Big(\frac{pos}{10000^{2k/768}}\Big)">p_i = W_P[i]</span></div>
     <div class="viz" id="viz-wpe"></div>
   </article>
@@ -357,7 +370,8 @@
   <article class="step" id="sum">
     <h3><span class="step-num">3.2</span> Складываем: токен + позиция <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L819-L821">код</a></h3>
     <p>Вход первого блока Трансформера — это <b>поэлементная сумма</b> двух векторов. Это по-прежнему 768 чисел на токен, без конкатенации.
-      Одно и то же слово на двух разных позициях теперь имеет два разных вектора.</p>
+      Одно и то же слово на двух разных позициях теперь имеет два разных вектора. Карта внизу проецирует их на плоскость и показывает,
+      насколько вектор позиции сдвигает каждый токен.</p>
     <div class="formula"><span class="tex" data-tex="x_i = e_i + p_i = W_E[\,\mathrm{id}_i\,] + W_P[\,i\,],\qquad X \in \mathbb{R}^{n\times 768}">x_i = e_i + p_i</span></div>
     <div class="viz" id="viz-sum"></div>
   </article>
@@ -455,14 +469,139 @@
   </article>
 </section>
 
+<!-- ───────────────────────── 5. MLP ───────────────────────── -->
+<section class="stage" id="s-mlp">
+  <header class="stage-head">
+    <span class="stage-num">5</span>
+    <div>
+      <h2>Полносвязная сеть (MLP) <small>блок 1 из 12</small></h2>
+      <p>Внимание переносило информацию <em>между</em> токенами. Вторая половина блока работает с каждым токеном <b>по отдельности</b>:
+        одна и та же небольшая двухслойная сеть с одними и теми же весами применяется к каждой позиции отдельно. Она расширяет вектор до 3072 чисел,
+        пропускает их через нелинейность и сжимает обратно до 768. В этих двух матрицах 4,7 млн из 7,1 млн параметров блока,
+        и считается, что именно в них хранится значительная часть «знаний» модели.</p>
+      <div class="formula"><span class="tex" data-tex="\mathrm{MLP}(h) = \mathrm{GELU}\big(\mathrm{LN}_2(h)\,W_1 + b_1\big)\,W_2 + b_2,\qquad y = h + \mathrm{MLP}(h)">MLP(h) = GELU(LN₂(h) W₁ + b₁) W₂ + b₂</span></div>
+    </div>
+  </header>
+
+  <article class="step" id="ln2">
+    <h3><span class="step-num">5.1</span> Снова нормализация (LayerNorm 2) <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L440">код</a></h3>
+    <p>На входе <span class="tex" data-tex="h_i">h_i</span> — вектор токена после внимания (шаг 4.8). Он нормализуется так же, как на шаге 4.1,
+      но со своими обученными <span class="tex" data-tex="\gamma_2">γ₂</span> и <span class="tex" data-tex="\beta_2">β₂</span>.
+      Каждый подслой GPT-2 читает нормализованную копию остаточного потока и записывает свой результат обратно без нормализации.</p>
+    <div class="viz" id="viz-ln2"></div>
+  </article>
+
+  <article class="step" id="fc">
+    <h3><span class="step-num">5.2</span> Расширение до 3072 измерений <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L368">код</a></h3>
+    <p>Матрица 768 × 3072 (<code>c_fc</code>) превращает каждый нормализованный вектор в 3072 числа — в четыре раза больше. Каждое выходное число —
+      это <em>нейрон</em>: взвешенная сумма всех 768 входов, проверяющая вектор на один определённый паттерн. Матрица одна и та же для всех токенов.</p>
+    <div class="formula"><span class="tex" data-tex="a_i = \hat{h}_i\,W_1 + b_1 \;\in\mathbb{R}^{3072},\qquad W_1 \in \mathbb{R}^{768\times 3072}">a_i = ĥ_i W₁ + b₁</span></div>
+    <div class="viz" id="viz-fc"></div>
+  </article>
+
+  <article class="step" id="gelu">
+    <h3><span class="step-num">5.3</span> GELU: мягкий выключатель <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L369">код</a></h3>
+    <p>Без нелинейности две матрицы схлопнулись бы в одну, и MLP мог бы вычислять только линейные функции.
+      GPT-2 использует <b>GELU</b>: большие положительные входы проходят почти без изменений, большие отрицательные выключаются, а около нуля функция плавно
+      изгибается (с небольшим провалом ниже нуля, в отличие от ReLU). Ниже каждая точка — один из 3072 нейронов выбранного токена: по горизонтали вход, по вертикали выход.</p>
+    <div class="formula"><span class="tex" data-tex="\mathrm{GELU}(a) = a\,\Phi(a) \approx \tfrac{1}{2}\,a\Big(1 + \tanh\!\big[\sqrt{2/\pi}\,(a + 0.044715\,a^3)\big]\Big)">GELU(a) ≈ ½ a (1 + tanh[√(2/π)(a + 0.044715 a³)])</span></div>
+    <div class="viz" id="viz-gelu"></div>
+  </article>
+
+  <article class="step" id="mlp-proj">
+    <h3><span class="step-num">5.4</span> Обратно к 768 и сложение с остаточным потоком <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L370">код</a> <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L443">остаток</a></h3>
+    <p>Матрица 3072 × 768 (<code>c_proj</code>) возвращает активации к ширине модели. Её можно читать как список из 3072 векторов «записи»:
+      каждый сработавший нейрон добавляет свою строку, умноженную на свою активацию. Как и у внимания, результат <b>прибавляется</b> к вектору токена.
+      Получившийся <span class="tex" data-tex="y_i">y_i</span> — выход блока 1 и вход блока 2.</p>
+    <div class="formula"><span class="tex" data-tex="y_i = h_i + \mathrm{GELU}(a_i)\,W_2 + b_2 = h_i + \sum_{k=1}^{3072} \mathrm{GELU}(a_{i,k})\,W_2[k] + b_2">y_i = h_i + GELU(a_i) W₂ + b₂</span></div>
+    <div class="viz" id="viz-mlp-proj"></div>
+    <p class="note">Выход MLP для токена зависит только от его собственного <span class="tex" data-tex="h_i">h_i</span>. Если изменить слова <em>перед</em> ним,
+      выход MLP изменится лишь потому, что внимание передаст ему другой <span class="tex" data-tex="h_i">h_i</span>.</p>
+  </article>
+</section>
+
+<!-- ───────────────────────── 6. Стек блоков ───────────────────────── -->
+<section class="stage" id="s-stack">
+  <header class="stage-head">
+    <span class="stage-num">6</span>
+    <div>
+      <h2>Весь блок, двенадцать раз</h2>
+      <p>Шаги 4 и 5 вместе — это один <em>блок трансформера</em>. В GPT-2 small их <b>12</b>, у каждого свои веса.
+        Каждый блок читает векторы токенов, вычисляет одно обновление вниманием и другое — MLP, и прибавляет оба обратно.
+        Вектор, который проходит через все блоки, называют <em>остаточным потоком</em> (residual stream).</p>
+      <div class="formula"><span class="tex" data-tex="h^{(\ell)} = x^{(\ell)} + \mathrm{Attn}\big(\mathrm{LN}_1(x^{(\ell)})\big),\qquad x^{(\ell+1)} = h^{(\ell)} + \mathrm{MLP}\big(\mathrm{LN}_2(h^{(\ell)})\big),\qquad \ell = 1,\dots,12">x⁽ˡ⁺¹⁾ = h⁽ˡ⁾ + MLP(LN₂(h⁽ˡ⁾))</span></div>
+    </div>
+  </header>
+
+  <article class="step" id="block">
+    <h3><span class="step-num">6.1</span> Один блок целиком <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L391-L443">код</a></h3>
+    <p>GPT-2 нормализует <em>перед</em> каждым подслоем, а основной путь оставляет без нормализации («pre-LN»). Исходный трансформер 2017 года
+      нормализовал <em>после</em> каждого сложения («post-LN», блоки «Add &amp; Norm» на многих схемах). Pre-LN устойчивее обучается в глубоких сетях,
+      и его используют почти все современные модели. Переключите, чтобы сравнить; числа — длины ‖·‖ вектора выбранного токена.</p>
+    <div class="viz" id="viz-block"></div>
+  </article>
+
+  <article class="step" id="stream">
+    <h3><span class="step-num">6.2</span> Остаточный поток растёт от слоя к слою <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L893">код</a></h3>
+    <p>Каждый подслой только <em>прибавляет</em> к потоку, поэтому вектор одного токена можно проследить через всю модель и увидеть, насколько каждый подслой его меняет.
+      Блок 1 считается на уже загруженных весах. Остальным 11 блокам нужна остальная модель.</p>
+    <div class="viz" id="viz-stream"></div>
+  </article>
+
+  <article class="step" id="layers">
+    <h3><span class="step-num">6.3</span> Внимание во всех слоях</h3>
+    <p>144 карты внимания: 12 голов в каждом из 12 слоёв. В поздних слоях появляются более специализированные головы. Одна из известных — <em>индукционная голова</em>:
+      если текущий токен уже встречался, она смотрит на токен, который шёл <em>после</em> него в прошлый раз, и так модель продолжает повторяющийся паттерн.
+      Попробуйте повторённое предложение: <span class="example-link" data-example="The cat sat on the mat. The cat sat on the mat.">The cat sat on the mat. The cat sat on the mat.</span></p>
+    <div class="viz" id="viz-layers"></div>
+  </article>
+
+  <article class="step" id="lens">
+    <h3><span class="step-num">6.4</span> Что модель угадывает после каждого слоя? (logit lens)</h3>
+    <p>Шаг выхода (7) можно применить к остаточному потоку после <em>любого</em> блока, а не только последнего. Эта «логит-линза» показывает,
+      как складываются лучшие догадки о следующем токене: ранние слои часто просто повторяют текущий токен, а итоговый ответ появляется в поздних блоках.</p>
+    <div class="viz" id="viz-lens"></div>
+  </article>
+</section>
+
+<!-- ───────────────────────── 7. Выход ───────────────────────── -->
+<section class="stage" id="s-output">
+  <header class="stage-head">
+    <span class="stage-num">7</span>
+    <div>
+      <h2>Выход: следующий токен</h2>
+      <p>После блока 12 вектор каждого токена — это догадка о том, что идёт <em>дальше</em>. Последний LayerNorm и одно матричное произведение превращают его в оценку
+        для каждого из 50 257 токенов словаря, а softmax превращает оценки в вероятности. Генерация текста — это выбор одного токена, дописывание его и новый прогон
+        всей модели.</p>
+      <div class="formula"><span class="tex" data-tex="z = \mathrm{LN}_f\big(x^{(13)}_n\big)\,W_E^{\top} \in \mathbb{R}^{50257},\qquad p(\text{след.} = v) = \mathrm{softmax}(z / T)_v">z = LN_f(x_n) W_Eᵀ, p = softmax(z/T)</span></div>
+    </div>
+  </header>
+
+  <article class="step" id="logits">
+    <h3><span class="step-num">7.1</span> Оценка каждого токена словаря <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L948">ln_f</a> <a class="code" target="_blank" rel="noopener" data-code="modeling_gpt2.py#L1083">lm_head</a></h3>
+    <p>Выходная матрица не новая: GPT-2 повторно использует <b>матрицу эмбеддингов токенов</b> <span class="tex" data-tex="W_E">W_E</span> из шага 2
+      (<a href="#emb-signal">связывание весов</a>). Оценка токена <i>v</i> — скалярное произведение итогового вектора на строку <i>v</i> матрицы
+      <span class="tex" data-tex="W_E">W_E</span>, поэтому модель предсказывает токены, чьи эмбеддинги направлены так же, как её итоговый вектор.
+      Нажмите на любой токен вверху, чтобы увидеть его предсказание для следующего за ним токена.</p>
+    <div class="viz" id="viz-logits"></div>
+  </article>
+
+  <article class="step" id="sample">
+    <h3><span class="step-num">7.2</span> Температура и сэмплирование</h3>
+    <p>Деление оценок на <b>температуру</b> <span class="tex" data-tex="T">T</span> перед softmax меняет уверенность модели:
+      <span class="tex" data-tex="T < 1">T &lt; 1</span> заостряет распределение к лучшему токену, <span class="tex" data-tex="T > 1">T &gt; 1</span> сглаживает его.
+      Всегда брать лучший токен — это <em>жадное декодирование</em>. Случайный выбор по распределению — <em>сэмплирование</em>.</p>
+    <div class="viz" id="viz-sample"></div>
+  </article>
+</section>
+
 <section class="stage next" id="s-next">
   <header class="stage-head">
     <span class="stage-num">→</span>
     <div>
-      <h2>Что дальше</h2>
-      <p>Векторы <span class="tex" data-tex="h_i">h_i</span> проходят через второй LayerNorm и MLP (768 → 3 072 → 768), а затем ещё через
-        <b>11 таких же блоков</b>. В конце вектор из последнего блока сравнивается со всеми 50 257 эмбеддингами токенов, чтобы оценить каждый
-        возможный следующий токен. Эту часть, вместе с температурой и сэмплированием, показывает
+      <h2>Что осталось за кадром</h2>
+      <p>Dropout (при работе модели он выключен и эти числа не меняет), кэш ключей и значений, который ускоряет генерацию,
+        и приёмы декодирования вроде top-k и nucleus (top-p) сэмплирования. Обзор той же модели на более высоком уровне —
         <a href="https://poloclub.github.io/transformer-explainer/" target="_blank" rel="noopener">Transformer Explainer</a>.</p>
     </div>
   </header>
@@ -472,9 +611,9 @@
 
 <footer class="footer">
   <p>Веса: <a href="https://huggingface.co/openai-community/gpt2" target="_blank" rel="noopener">openai-community/gpt2</a> (MIT), зафиксированная ревизия
-    <code>607a30d</code>. Они скачиваются HTTP Range-запросами: около 10 МБ из 548 МБ файла <code>model.safetensors</code>, а затем кэшируются в браузере.
+    <code>607a30d</code>. Они скачиваются HTTP Range-запросами: около 30 МБ из 548 МБ файла <code>model.safetensors</code> для блока 1, остальное — только если загрузить всю модель; всё кэшируется в браузере.
     Вычисления в <code>js/model.js</code> сверены с <code>GPT2Model</code> из <code>src/transformers</code> этого репозитория
-    (наибольшее расхождение весов внимания меньше 1e-6; см. <code>tools/verify.py</code>).</p>
+    (наибольшее расхождение весов внимания меньше 1e-6; все 12 блоков и логиты совпадают с <code>GPT2LMHeadModel</code> с относительной точностью 1e-5; см. <code>tools/verify.py</code>).</p>
   <p>Исходный код: <a id="source-link" href="https://github.com/D2718281828nis/ML-Transformers/tree/main/explainer" target="_blank" rel="noopener">explainer/</a> в
     D2718281828nis/ML-Transformers. Вдохновлено проектом <a href="https://poloclub.github.io/transformer-explainer/" target="_blank" rel="noopener">Transformer Explainer</a>
     (Cho et al., Georgia Tech).</p>

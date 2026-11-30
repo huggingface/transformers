@@ -4,7 +4,8 @@
 // a JSON header with each tensor's byte offsets, then raw little-endian float32
 // data. HTTP Range requests let us download just the rows we use: one 3 KB row of
 // the token-embedding table per token, the first 128 positional rows, and the
-// layer-0 attention weights (~10 MB in total).
+// layer-0 attention weights (~10 MB in total), then the layer-0 MLP (~19 MB).
+// The full model (all 12 blocks + the whole wte for the output) is opt-in.
 
 export const MODEL_REPO = "openai-community/gpt2";
 export const MODEL_REVISION = "607a30d783dfa663caf39e06633721c8d4cfcd7e";
@@ -188,4 +189,52 @@ export class EmbeddingRows {
     await Promise.all(ids.map((id) => this.pending.get(id)).filter(Boolean));
     return ids.map((id) => this.rows.get(id));
   }
+}
+
+// The second half of block 1 (LayerNorm 2 + MLP), ~19 MB. Loaded after the attention
+// weights so the first sections appear quickly.
+const MLP_NAMES = ["ln_2.weight", "ln_2.bias", "mlp.c_fc.weight", "mlp.c_fc.bias", "mlp.c_proj.weight", "mlp.c_proj.bias"];
+const MLP_KEYS = ["ln2W", "ln2B", "fcW", "fcB", "fc2W", "fc2B"];
+const ATTN_NAMES = ["ln_1.weight", "ln_1.bias", "attn.c_attn.weight", "attn.c_attn.bias", "attn.c_proj.weight", "attn.c_proj.bias"];
+const ATTN_KEYS = ["ln1W", "ln1B", "attnW", "attnB", "projW", "projB"];
+
+async function loadNamed(st, prefix, names, keys) {
+  st.expect(names.reduce((s, n) => s + st.tensorBytes(prefix + n), 0));
+  const arrs = await Promise.all(names.map((n) => st.tensor(prefix + n)));
+  return Object.fromEntries(keys.map((k, i) => [k, arrs[i]]));
+}
+
+export async function loadMlp0(st) {
+  await st.init();
+  return loadNamed(st, "h.0.", MLP_NAMES, MLP_KEYS);
+}
+
+export const N_LAYER = 12;
+
+// Bytes the full model still needs once block 1 is loaded: blocks 2–12, ln_f and all of wte.
+export function fullModelBytes(st) {
+  let b = st.tensorBytes("wte.weight") + st.tensorBytes("ln_f.weight") + st.tensorBytes("ln_f.bias");
+  for (let l = 1; l < N_LAYER; l++) for (const n of [...ATTN_NAMES, ...MLP_NAMES]) b += st.tensorBytes(`h.${l}.${n}`);
+  return b;
+}
+
+// Every block, the final LayerNorm and the whole token-embedding matrix (≈ 470 MB on top of
+// block 1). Block 1 is reused from what the page already holds. Layers load one at a time
+// so memory and the progress bar grow steadily.
+export async function loadFullModel(st, W, M) {
+  await st.init();
+  st.expect(fullModelBytes(st));
+  const layers = [{
+    ln1W: W.lnW, ln1B: W.lnB, attnW: W.attnW, attnB: W.attnB, projW: W.projW, projB: W.projB, ...M,
+  }];
+  for (let l = 1; l < N_LAYER; l++) {
+    const prefix = `h.${l}.`;
+    const [a, m] = await Promise.all([
+      Promise.all(ATTN_NAMES.map((n) => st.tensor(prefix + n))),
+      Promise.all(MLP_NAMES.map((n) => st.tensor(prefix + n))),
+    ]);
+    layers.push(Object.fromEntries([...ATTN_KEYS.map((k, i) => [k, a[i]]), ...MLP_KEYS.map((k, i) => [k, m[i]])]));
+  }
+  const [lnfW, lnfB, wte] = await Promise.all([st.tensor("ln_f.weight"), st.tensor("ln_f.bias"), st.tensor("wte.weight")]);
+  return { layers, lnfW, lnfB, wte };
 }
