@@ -595,7 +595,6 @@ class MobileViTPreTrainedModel(PreTrainedModel):
     supports_activation_checkpointing = True
     _no_split_modules = ["MobileViTLayer"]
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
         """Initialize the weights"""
         super()._init_weights(module)

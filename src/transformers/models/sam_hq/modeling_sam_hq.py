@@ -439,11 +439,10 @@ class SamHQPreTrainedModel(PreTrainedModel):
     base_model_prefix = "sam_hq"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    _no_split_modules = ["SamHQVisionLayer"]
+    _no_split_modules = ["SamHQVisionLayer", "SamHQTwoWayAttentionBlock"]
     supports_activation_checkpointing = True
     _supports_sdpa = True
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module):
         super()._init_weights(module)
         if isinstance(module, SamHQVisionAttention):

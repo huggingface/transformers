@@ -74,8 +74,16 @@ from transformers.utils import is_executorch_available
 EXPORT_SKIPS: dict[str, dict[str, str]] = {
     # Every backend, every variant.
     "all": {
+        "Llama4Model": ("Not supported for an old model, too much work if we refactor it like qwen."),
+        "Llama4ForConditionalGeneration": (
+            "Not supported for an old model, too much work if we refactor it like qwen."
+        ),
         "HunYuanVLModel": ("Dynamically pools image embeddings based on THW and has packed attention."),
         "HunYuanVLForConditionalGeneration": (
+            "Dynamically pools image embeddings based on THW and has packed attention."
+        ),
+        "HYV4VLModel": ("Dynamically pools image embeddings based on THW and has packed attention."),
+        "HYV4VLForConditionalGeneration": (
             "Dynamically pools image embeddings based on THW and has packed attention."
         ),
         "VideoMAEForPreTraining": (
@@ -305,6 +313,11 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "computation stays symbolic under dynamic so ORT can't pre-validate it. The other "
             "three Reformer-local-attn ONNX variants pass."
         ),
+        "MiniCPM5MoeForCausalLM": (
+            "ONNX Runtime rejects the exported `com.microsoft.GroupQueryAttention` "
+            "node with `InvalidGraph` under static-shape generation, "
+            "with both dynamic and static KV caches."
+        ),
     },
     # ONNX, dynamic-shape only.
     "onnx.dynamic": {
@@ -474,6 +487,14 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
         "BigBirdForTokenClassification": "Same `timeout` failure as `BigBirdModel`.",
         "MaskFormerModel": "Shifted-window (Swin) backbone exceeds the 1000s test timeout under dynamic shapes.",
         "MaskFormerForInstanceSegmentation": "Same `timeout` as `MaskFormerModel`.",
+        "SwinModel": "Shifted-window attention exceeds the 1000s test timeout under dynamic shapes.",
+        "SwinBackbone": "Same `timeout` as `SwinModel`.",
+        "SwinForImageClassification": "Same `timeout` as `SwinModel`.",
+        "SwinForMaskedImageModeling": "Same `timeout` as `SwinModel`.",
+        "Swinv2Model": "Same `timeout` as `SwinModel`.",
+        "Swinv2Backbone": "Same `timeout` as `SwinModel`.",
+        "Swinv2ForImageClassification": "Same `timeout` as `SwinModel`.",
+        "Swinv2ForMaskedImageModeling": "Same `timeout` as `SwinModel`.",
         "Mask2FormerModel": "Deformable-attention pixel decoder exceeds the 1000s test timeout under dynamic shapes.",
         "Mask2FormerForUniversalSegmentation": "Same `timeout` as `Mask2FormerModel`.",
         "GroundingDinoModel": "Deformable-attention encoder exceeds the 1000s test timeout under dynamic shapes.",

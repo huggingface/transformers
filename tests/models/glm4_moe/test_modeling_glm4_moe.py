@@ -42,27 +42,18 @@ class Glm4MoeModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = Glm4MoeModel
 
-    def __init__(
-        self,
-        parent,
-        n_routed_experts=8,
-        n_shared_experts=1,
-        n_group=1,
-        topk_group=1,
-        num_experts_per_tok=8,
-    ):
-        super().__init__(parent=parent, num_experts_per_tok=num_experts_per_tok)
-        self.n_routed_experts = n_routed_experts
-        self.n_shared_experts = n_shared_experts
-        self.n_group = n_group
-        self.topk_group = topk_group
+    small_config_overrides = {
+        "n_routed_experts": 8,
+        "n_shared_experts": 1,
+        "n_group": 1,
+        "topk_group": 1,
+        "num_experts_per_tok": 8,
+    }
 
 
 @require_torch
 class Glm4MoeModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = Glm4MoeModelTester
-    # used in `test_torch_compile_for_training`. Skip as "Dynamic control flow in MoE"
-    _torch_compile_train_cls = None
     model_split_percents = [0.5, 0.85, 0.9]  # it tries to offload everything with the default value
 
 

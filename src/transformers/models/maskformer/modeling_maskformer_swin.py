@@ -679,7 +679,6 @@ class MaskFormerSwinPreTrainedModel(PreTrainedModel):
     supports_activation_checkpointing = True
     _no_split_modules = ["MaskFormerSwinStage"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
