@@ -22,8 +22,13 @@ from unittest.mock import patch
 
 from parameterized import parameterized
 
-from transformers.testing_utils import require_torch, require_torch_greater_or_equal
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, is_torch_available, is_torch_distributed_available
+from transformers.testing_utils import require_peft, require_torch, require_torch_greater_or_equal
+from transformers.utils import (
+    ADAPTER_SAFE_WEIGHTS_NAME,
+    SAFE_WEIGHTS_INDEX_NAME,
+    is_torch_available,
+    is_torch_distributed_available,
+)
 
 
 if is_torch_available():
@@ -128,6 +133,25 @@ def _test_save_conversion_across_files(rank, directory):
         ]
         # Files small enough to split q, k and v if the split were planned before reverting the conversion.
         model.save_pretrained(f"{directory}/saved", max_shard_size="1KB")
+
+
+def _test_save_adapter(rank, directory, source_config):
+    from peft import LoraConfig
+    from torch.distributed.tensor import DTensor
+
+    with _distributed_context(rank, directory):
+        model = LlamaForCausalLM.from_pretrained(
+            f"{directory}/seed", distributed_config=DistributedConfig(**source_config)
+        )
+        model.add_adapter(LoraConfig(r=4, target_modules=["q_proj", "v_proj"], init_lora_weights=False))
+        model.save_pretrained(f"{directory}/saved")
+        # The full adapter weights, gathered by every rank since `full_tensor` is a collective.
+        expected = {
+            name: tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+            for name, tensor in model.get_adapter_state_dict().items()
+        }
+        if rank == 0:
+            torch.save(expected, f"{directory}/expected.pt")
 
 
 def _test_save_for_consolidation(rank, directory):
@@ -318,6 +342,20 @@ class DistributedUtilsTest(unittest.TestCase):
                     saved[f"{prefix}.qkv_proj.weight"],
                     torch.cat([expected[f"{prefix}.{name}_proj.weight"] for name in "qkv"]),
                 )
+
+    @parameterized.expand(PARALLEL_CONFIGS.items())
+    @require_peft
+    def test_save_adapter(self, _, source_config):
+        # Only the adapter weights are saved, gathered by all ranks.
+        with tempfile.TemporaryDirectory() as directory:
+            LlamaForCausalLM(self.config).save_pretrained(f"{directory}/seed")
+            mp.spawn(_test_save_adapter, args=(directory, source_config), nprocs=4, join=True)
+
+            saved = load_file(f"{directory}/saved/{ADAPTER_SAFE_WEIGHTS_NAME}")
+            expected = torch.load(f"{directory}/expected.pt")
+            torch.testing.assert_close(
+                saved, {f"base_model.model.{name}": tensor for name, tensor in expected.items()}
+            )
 
     @parameterized.expand(PARALLEL_CONFIGS.items())
     def test_save_one_file_per_rank(self, _, source_config):
