@@ -2503,14 +2503,13 @@ class GenerationMixin(ContinuousMixin):
         model_forward: Callable,
         generation_config: GenerationConfig,
     ):
-        # Decode steps feed the experts only their new tokens, `num_tokens` of them, where 'batched_mm' can beat
-        # 'grouped_mm' by launching fewer kernels, at the cost of copying the selected experts' weights: we switch when
-        # that pays off for these experts on this device, see `batched_mm_is_faster_for_decode`.
-        # The MoE may live in a submodel (e.g. a VLM's `text_config`), not the top-level config, so we look at the
-        # implementation of every (sub)config and let `set_experts_implementation` recurse the switch back and forth.
+        # On a decode step's `num_tokens` tokens, 'batched_mm' can beat 'grouped_mm' by launching fewer kernels, at the
+        # cost of copying the selected experts' weights, see `batched_mm_is_faster_for_decode`.
         # `get_compiled_call` compiles with the default config when the user gave none
         compile_config = generation_config.compile_config or self._default_compile_config()
         compile_mode = None if model_forward == self.__call__ else compile_config.mode
+        # The MoE may live in a submodel (e.g. a VLM's `text_config`), not the top-level config, so we look at the
+        # implementation of every (sub)config and let `set_experts_implementation` recurse the switch back and forth.
         original_experts_implementation = self.get_experts_implementation()
         switch = "grouped_mm" in original_experts_implementation.values() and batched_mm_is_faster_for_decode(
             self, num_tokens, compile_mode
