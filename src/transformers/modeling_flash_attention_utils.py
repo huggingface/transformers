@@ -473,8 +473,7 @@ def _upad_input(
         indices_q = cu_seqlens_q[:-1]
         query_layer = query_layer.squeeze(1)
     elif not is_causal:  # encoder-decoder case
-        # Non-causal attention with a different number of queries and keys, e.g. cross-attention: the mask is over the
-        # keys and says nothing about the queries, so keep them all (padded queries only produce outputs nobody reads).
+        # Mask does not tell how long queries actually are: so we keep them all
         query_layer = query_layer.reshape(batch_size * query_length, *query_layer.shape[2:])
         indices_q = torch.arange(batch_size * query_length, device=query_layer.device)
         cu_seqlens_q = torch.arange(
