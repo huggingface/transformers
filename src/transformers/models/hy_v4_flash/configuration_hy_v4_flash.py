@@ -205,16 +205,22 @@ class HYV4FlashTextConfig(PreTrainedConfig):
         else:
             self.layer_types = remap_legacy_layer_types(list(self.layer_types))
 
-        # Normalize the published checkpoint's SWA aliases into the shared per-layer configuration.
+        # Normalize the published checkpoint's SWA aliases into the shared per-layer configuration,
+        # passing only fields that differ from the base indexed-attention config.
+        swa_num_heads = kwargs.pop("swa_num_attention_heads", 64)
         sliding_config = {
-            "num_attention_heads": kwargs.pop("swa_num_attention_heads", 64),
-            "qk_nope_head_dim": kwargs.pop("swa_qk_nope_head_dim", self.qk_nope_head_dim),
-            "qk_rope_head_dim": kwargs.pop("swa_qk_rope_head_dim", self.qk_rope_head_dim),
-            "v_head_dim": kwargs.pop("swa_v_head_dim", self.v_head_dim),
+            "num_attention_heads": swa_num_heads,
+            "num_key_value_heads": swa_num_heads,
         }
-        sliding_config["num_key_value_heads"] = sliding_config["num_attention_heads"]
-        sliding_config["qk_head_dim"] = sliding_config["qk_nope_head_dim"] + sliding_config["qk_rope_head_dim"]
-        sliding_config["head_dim"] = sliding_config["qk_rope_head_dim"]
+        for name in ("qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"):
+            if (value := kwargs.pop(f"swa_{name}", None)) is not None and value != getattr(self, name):
+                sliding_config[name] = value
+        if "qk_nope_head_dim" in sliding_config or "qk_rope_head_dim" in sliding_config:
+            sliding_config["qk_head_dim"] = sliding_config.get(
+                "qk_nope_head_dim", self.qk_nope_head_dim
+            ) + sliding_config.get("qk_rope_head_dim", self.qk_rope_head_dim)
+        if "qk_rope_head_dim" in sliding_config:
+            sliding_config["head_dim"] = sliding_config["qk_rope_head_dim"]
         kwargs.pop("swa_qk_head_dim", None)
         kwargs.setdefault(
             "per_layer_config",

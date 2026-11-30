@@ -30,15 +30,15 @@ from ...modeling_outputs import (
     MoeModelOutputWithPast,
     MultimodalMoeBaseModelOutputWithPast,
 )
-from ...modeling_rope_utils import dynamic_rope_update
+from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import maybe_autocast
 from ..auto import AutoConfig, AutoModel
+from ..cohere_compass.modeling_cohere_compass import CohereCompassRotaryEmbedding
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3Attention
-from ..gemma4.modeling_gemma4 import Gemma4TextRotaryEmbedding
 from ..hy_v4.modeling_hy_v4 import (
     HYV4MLP,
     HYV4DecoderLayer,
@@ -203,16 +203,22 @@ class HYV4FlashTextConfig(HYV4VLTextConfig):
         else:
             self.layer_types = remap_legacy_layer_types(list(self.layer_types))
 
-        # Normalize the published checkpoint's SWA aliases into the shared per-layer configuration.
+        # Normalize the published checkpoint's SWA aliases into the shared per-layer configuration,
+        # passing only fields that differ from the base indexed-attention config.
+        swa_num_heads = kwargs.pop("swa_num_attention_heads", 64)
         sliding_config = {
-            "num_attention_heads": kwargs.pop("swa_num_attention_heads", 64),
-            "qk_nope_head_dim": kwargs.pop("swa_qk_nope_head_dim", self.qk_nope_head_dim),
-            "qk_rope_head_dim": kwargs.pop("swa_qk_rope_head_dim", self.qk_rope_head_dim),
-            "v_head_dim": kwargs.pop("swa_v_head_dim", self.v_head_dim),
+            "num_attention_heads": swa_num_heads,
+            "num_key_value_heads": swa_num_heads,
         }
-        sliding_config["num_key_value_heads"] = sliding_config["num_attention_heads"]
-        sliding_config["qk_head_dim"] = sliding_config["qk_nope_head_dim"] + sliding_config["qk_rope_head_dim"]
-        sliding_config["head_dim"] = sliding_config["qk_rope_head_dim"]
+        for name in ("qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"):
+            if (value := kwargs.pop(f"swa_{name}", None)) is not None and value != getattr(self, name):
+                sliding_config[name] = value
+        if "qk_nope_head_dim" in sliding_config or "qk_rope_head_dim" in sliding_config:
+            sliding_config["qk_head_dim"] = sliding_config.get(
+                "qk_nope_head_dim", self.qk_nope_head_dim
+            ) + sliding_config.get("qk_rope_head_dim", self.qk_rope_head_dim)
+        if "qk_rope_head_dim" in sliding_config:
+            sliding_config["head_dim"] = sliding_config["qk_rope_head_dim"]
         kwargs.pop("swa_qk_head_dim", None)
         kwargs.setdefault(
             "per_layer_config",
@@ -328,39 +334,21 @@ class HYV4FlashRMSNorm(HYV4RMSNorm):
     pass
 
 
-class HYV4FlashRotaryEmbedding(Gemma4TextRotaryEmbedding):
-    """Per-layer-type RoPE inherited from Gemma4, extended with Qwen3-VL's interleaved 3D M-RoPE."""
-
-    def __init__(self, config: HYV4FlashTextConfig, device=None):
-        super().__init__(config, device=device)
-        # Key difference: store per-layer-type `mrope_section` for 3D time/height/width interleaving.
-        self.mrope_section = {
-            layer_type: config.rope_parameters[layer_type]["mrope_section"] for layer_type in self.layer_types
-        }
-
+class HYV4FlashRotaryEmbedding(CohereCompassRotaryEmbedding):
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type: str):
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
 
-        # Key difference: compute frequencies for 3D (time, height, width) positions and interleave the three planes.
+        # Key difference: `position_ids` is already 3D `[3, batch, seq]` and `cos`/`sin` stay in fp32
+        # to match `apply_rotary_pos_emb`, which performs the rotation in fp32.
         freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * attention_scaling
         sin = freqs.sin() * attention_scaling
 
         cos = self.recomposition_frequencies(cos, layer_type)
         sin = self.recomposition_frequencies(sin, layer_type)
-        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
-
-    def recomposition_frequencies(self, freq, layer_type: str):
-        """Interleave the time, height and width planes into the layout the rotary slice expects."""
-        mrope_section = self.mrope_section[layer_type]
-        freqs_thw = freq[0]  # the time plane is overwritten in place with the height and width ones
-        for dim, offset in enumerate((1, 2), start=1):
-            length = mrope_section[dim] * 3
-            idx = slice(offset, length, 3)
-            freqs_thw[..., idx] = freq[dim][..., idx]
-        return torch.cat((freqs_thw, freqs_thw), dim=-1)
+        return cos, sin
 
 
 class HYV4FlashMLP(HYV4MLP):
@@ -387,11 +375,6 @@ class HYV4FlashMoE(HYV4MoE):
 
     def __init__(self, config: HYV4FlashTextConfig):
         super().__init__(config)
-        self.experts = HYV4FlashExperts(config)
-        self.shared_experts = HYV4FlashMLP(
-            config=config,
-            intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
-        )
         self.pre_expert_proj = nn.Linear(config.hidden_size, config.moe_hidden_size, bias=False)
         self.post_expert_proj = nn.Linear(config.moe_hidden_size, config.hidden_size, bias=False)
         self.combine_output_norm = HYV4FlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -445,9 +428,6 @@ class HYV4FlashCompressedIndexer(nn.Module):
         self.key_gate_projection = nn.Linear(self.head_dim, self.head_dim, bias=False, dtype=torch.float32)
         self.key_norm = HYV4FlashRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.intra_group_ape = nn.Parameter(torch.empty(self.index_kpool, self.head_dim, dtype=torch.float32))
-        # The indexer scores with the same rotary phases as the indexed layers, but at the group starts
-        # rather than at every token, so it keeps its own table instead of reusing the backbone's.
-        self.rotary_emb = HYV4FlashRotaryEmbedding(config)
 
     def pool_groups(self, token_keys: torch.Tensor) -> torch.Tensor:
         """Pool `[batch, tokens, head_dim]` token keys into `[batch, groups, head_dim]` group keys."""
@@ -471,8 +451,8 @@ class HYV4FlashCompressedIndexer(nn.Module):
         hidden_states: torch.Tensor,
         q_resid: torch.Tensor,
         attention_mask: torch.Tensor,
-        position_ids: torch.Tensor,
-        indexer_position_ids: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        group_position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
         cache: Cache | None,
         kv_length: int,
     ) -> torch.Tensor:
@@ -501,19 +481,18 @@ class HYV4FlashCompressedIndexer(nn.Module):
         # Groups follow token slots rather than positions, which the vision spans make non-contiguous.
         query_slots = torch.arange(seq_length, device=hidden_states.device) + (cached_length - seq_length)
         query_group_index = (query_slots // ratio).expand(batch_size, -1)
-        # A group carries the rotary phase of its first token; positions are `[3, batch, tokens]`.
-        group_position_ids = indexer_position_ids[..., : num_groups * ratio : ratio]
 
         # Flipped RoPE position (trailing `qk_rope_head_dim` channels rotated, as in HYV4Indexer).
-        # Queries and group keys live on different position grids so each is rotated with its own cos/sin.
+        # Queries reuse the backbone's indexed-attention cos/sin; group keys use the group-start cos/sin
+        # computed once per forward in `HYV4FlashTextModel`.
         nope_dim = self.head_dim - self.qk_rope_head_dim
         query = self.query_projection(q_resid).view(batch_size, seq_length, self.n_heads, self.head_dim)
-        query_cos, query_sin = self.rotary_emb(query, position_ids, layer_type="indexed_attention")
+        query_cos, query_sin = position_embeddings
         q_pass, q_rot = torch.split(query, [nope_dim, self.qk_rope_head_dim], dim=-1)
         q_rot, _ = apply_rotary_pos_emb(q_rot, q_rot, query_cos, query_sin, unsqueeze_dim=2)
         query = torch.cat((q_pass, q_rot), dim=-1)
 
-        group_cos, group_sin = self.rotary_emb(group_keys, group_position_ids, layer_type="indexed_attention")
+        group_cos, group_sin = group_position_embeddings
         k_pass, k_rot = torch.split(group_keys.unsqueeze(2), [nope_dim, self.qk_rope_head_dim], dim=-1)
         k_rot, _ = apply_rotary_pos_emb(k_rot, k_rot, group_cos, group_sin, unsqueeze_dim=2)
         keys = torch.cat((k_pass, k_rot), dim=-1).squeeze(2)
@@ -572,7 +551,7 @@ class HYV4FlashAttention(DeepseekV3Attention):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
-        indexer_position_ids: torch.Tensor | None = None,
+        indexer_group_position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch_size, seq_length = hidden_states.shape[:-1]
@@ -599,13 +578,12 @@ class HYV4FlashAttention(DeepseekV3Attention):
         key_states, value_states = self.expand_kv(k_pass, k_rot)
 
         if self.compressed_indexer is not None:
-            position_ids = kwargs["position_ids"]
             attention_mask = self.compressed_indexer(
                 hidden_states,
                 q_resid,
                 attention_mask,
-                position_ids,
-                indexer_position_ids if indexer_position_ids is not None else position_ids,
+                position_embeddings,
+                indexer_group_position_embeddings,
                 cache,
                 key_states.shape[2],
             )
@@ -812,7 +790,7 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         cache: Cache | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        indexer_position_ids: torch.Tensor | None = None,
+        indexer_group_position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         ngram_tokens: torch.Tensor | None = None,
         engram_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -834,7 +812,7 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
             cache=cache,
             use_cache=use_cache,
             position_embeddings=position_embeddings,
-            indexer_position_ids=indexer_position_ids,
+            indexer_group_position_embeddings=indexer_group_position_embeddings,
             **kwargs,
         )
         hidden_states = self.post_self_attn_layernorm(hidden_states)
@@ -899,8 +877,13 @@ class HYV4FlashPreTrainedModel(HYV4PreTrainedModel):
         elif isinstance(module, HYV4FlashEngramEmbedding):
             init.copy_(module.offsets, module.head_offsets())
         elif isinstance(module, HYV4FlashRotaryEmbedding):
-            for layer_type, rope_init_fn in module.rope_init_fns.items():
-                inv_freq, _ = rope_init_fn(module.config.per_layer_config[layer_type], layer_type=layer_type)
+            for layer_type, rope_type in module.rope_type.items():
+                rope_init_fn = (
+                    module.compute_default_rope_parameters
+                    if rope_type == "default"
+                    else ROPE_INIT_FUNCTIONS[rope_type]
+                )
+                inv_freq, _ = rope_init_fn(module.config, layer_type=layer_type)
                 init.copy_(getattr(module, f"{layer_type}_inv_freq"), inv_freq)
                 init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), inv_freq)
 
@@ -1024,6 +1007,15 @@ class HYV4FlashTextModel(HYV4VLTextModel):
             layer_type: self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=layer_type)
             for layer_type in self.rotary_emb.layer_types
         }
+        indexer_group_position_embeddings = None
+        if "indexed_attention" in self.config.layer_types and indexer_position_ids.shape[-1] > self.config.index_topk:
+            # A group carries the rotary phase of its first token; compute once for all indexed layers.
+            ratio = self.config.index_kpool
+            num_groups = indexer_position_ids.shape[-1] // ratio
+            group_position_ids = indexer_position_ids[..., : num_groups * ratio : ratio]
+            indexer_group_position_embeddings = self.rotary_emb(
+                inputs_embeds, position_ids=group_position_ids, layer_type="indexed_attention"
+            )
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
@@ -1035,7 +1027,7 @@ class HYV4FlashTextModel(HYV4VLTextModel):
                 position_ids=position_ids,
                 cache=cache,
                 use_cache=use_cache,
-                indexer_position_ids=indexer_position_ids,
+                indexer_group_position_embeddings=indexer_group_position_embeddings,
                 ngram_tokens=ngram_tokens,
                 engram_mask=engram_mask,
                 **kwargs,

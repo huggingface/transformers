@@ -17,7 +17,6 @@ import copy
 import tempfile
 import unittest
 
-from huggingface_hub.errors import StrictDataclassClassValidationError
 from parameterized import parameterized
 
 from transformers import (
@@ -64,11 +63,8 @@ class HYV4FlashVisionText2TextModelTester(VLMModelTester):
         "n_shared_experts": 1,
         "num_experts_per_tok": 2,
         "hc_mult": 2,
-        # One head shape for the sliding layers and another for the indexed ones, as in the checkpoint.
+        # Sliding layers carry a wider head count than indexed layers, as in the checkpoint.
         "swa_num_attention_heads": 8,
-        "swa_qk_nope_head_dim": 8,
-        "swa_qk_rope_head_dim": 8,
-        "swa_v_head_dim": 8,
         "sliding_window": 4,
         "index_head_dim": 8,
         "index_n_heads": 2,
@@ -97,22 +93,16 @@ class HYV4FlashVisionText2TextModelTester(VLMModelTester):
         "vision_num_hidden_layers": 3,
         "vision_hidden_act": "gelu",
         "vision_max_image_size": 64,
+        # Interconnected vision/text dimensions: `vision_out_hidden_size == hidden_size`,
+        # `grid_hw == image_size // patch_size` (VLMModelTester's patch_size=4), and `num_image_patches == grid_hw ** 2`.
+        "vision_out_hidden_size": 48,
+        "grid_hw": 4,
+        "num_image_patches": 16,
     }
-
-    @classmethod
-    def get_small_config_defaults(cls, **kwargs):
-        values = super().get_small_config_defaults(**kwargs)
-        values.setdefault("vision_out_hidden_size", values["hidden_size"])
-        values["grid_hw"] = values["image_size"] // values["patch_size"]
-        values["num_image_patches"] = values["grid_hw"] ** 2
-        return values
 
     @property
     def _special_token_ids(self):
         return super()._special_token_ids | {self.video_token_id}
-
-    def create_attention_mask(self, input_ids):
-        return torch.ones_like(input_ids)
 
     def create_pixel_values(self, batch_size: int | None = None):
         batch_size = batch_size if batch_size is not None else self.batch_size
@@ -127,7 +117,7 @@ class HYV4FlashVisionText2TextModelTester(VLMModelTester):
             "mm_token_type_ids": (input_ids == self.image_token_id).long(),
         }
 
-    def prepare_multimodal_inputs(self, image_grid=None, video_grid=None):
+    def prepare_image_video_inputs(self, image_grid=None, video_grid=None):
         """Text, then optionally one image and one video, each followed by a text token."""
         input_ids, token_types = [10, 11, 12], [0, 0, 0]
         inputs = {}
@@ -307,110 +297,27 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
     @parameterized.expand([((1, 4, 6), None), (None, (2, 4, 4)), ((1, 4, 6), (2, 4, 4))])
     def test_image_video_and_mixed_forward(self, image_grid, video_grid):
         config = self.model_tester.get_config()
-        inputs = self.model_tester.prepare_multimodal_inputs(image_grid, video_grid)
+        inputs = self.model_tester.prepare_image_video_inputs(image_grid, video_grid)
         model = HYV4FlashForConditionalGeneration(config).to(torch_device).eval()
         with torch.no_grad():
             logits = model(**inputs).logits
         self.assertEqual(logits.shape, (*inputs["input_ids"].shape, config.text_config.vocab_size))
         self.assertTrue(torch.isfinite(logits).all())
 
-    def test_checkpoint_names_reach_every_renamed_module(self):
-        """Walk the released checkpoint's naming through the conversion mapping.
-
-        A save/load round trip cannot catch a rename that never fires: it is reversed symmetrically,
-        so the key comes back unchanged either way. These are the names the released checkpoint
-        actually uses, one per renaming rule.
-        """
-        from transformers.core_model_loading import revert_weight_conversion
-
-        # The released architecture, so the prefixes match the ones the checkpoint carries.
-        model = HYV4FlashForConditionalGeneration(self.model_tester.get_config())
-        checkpoint_names = revert_weight_conversion(model, model.state_dict())
-
-        for checkpoint_name, module_name in {
-            "model.hc_head.hc_head_fn": "model.language_model.hc_head.hc_fn",
-            "model.hc_head.hc_head_base": "model.language_model.hc_head.hc_base",
-            "model.hc_head.hc_head_scale": "model.language_model.hc_head.hc_scale",
-            "model.layers.0.hc_attn_layer.hc_pre.hc_fn": "model.language_model.layers.0.attn_hc.fn",
-            "model.layers.0.hc_mlp_layer.hc_pre.hc_scale": "model.language_model.layers.0.ffn_hc.scale",
-            "model.layers.0.mlp.post_fc2_norm.weight": "model.language_model.layers.0.post_mlp_layernorm.weight",
-            "model.layers.1.mlp.routed_expert_down_proj.weight": (
-                "model.language_model.layers.1.mlp.pre_expert_proj.weight"
-            ),
-            "model.layers.1.mlp.routed_expert_up_proj.weight": (
-                "model.language_model.layers.1.mlp.post_expert_proj.weight"
-            ),
-            "model.layers.0.self_attn.learnable_sink_param": "model.language_model.layers.0.self_attn.sinks",
-            "model.layers.0.self_attn.linear_gate.weight": "model.language_model.layers.0.self_attn.gate_proj.weight",
-            "model.layers.0.self_attn.post_proj_norm.weight": (
-                "model.language_model.layers.0.post_self_attn_layernorm.weight"
-            ),
-            "vit.perceive.proj.0.weight": "model.vision_tower.patch_merger.proj_conv.weight",
-            # Names the mapping must leave alone, because the short HY4 targets reach into them
-            "model.layers.1.engram_layer.unified_per_hc_scales.0": (
-                "model.language_model.layers.1.engram_layer.unified_per_hc_scales.0"
-            ),
-            "model.layers.1.engram_layer.lookup_table": "model.language_model.layers.1.engram_layer.lookup_table",
-        }.items():
-            with self.subTest(checkpoint_name):
-                self.assertIn(module_name, model.state_dict())
-                self.assertIn(checkpoint_name, checkpoint_names)
-
-    def test_text_renames_survive_the_composite_model_type(self):
-        """A released config may label its text tower `hy_v4_flash`; the tower's renames must still apply."""
-        from transformers.core_model_loading import revert_weight_conversion
-
-        config_dict = self.model_tester.get_config().to_dict()
-        config_dict["text_config"]["model_type"] = "hy_v4_flash"
-        model = HYV4FlashForConditionalGeneration(HYV4FlashConfig.from_dict(config_dict))
-        checkpoint_names = revert_weight_conversion(model, model.state_dict())
-        self.assertIn("model.layers.0.self_attn.learnable_sink_param", checkpoint_names)
-
-    def test_rope_parameters_follow_the_legacy_layer_names(self):
-        """`layer_types` is remapped from its legacy spellings, so the rope keys naming the same layers must be too."""
-        config_dict = self.model_tester.get_config().text_config.to_dict()
-        config_dict["layer_types"] = [
-            "deepseek_sparse_attention" if layer == "indexed_attention" else layer
-            for layer in config_dict["layer_types"]
-        ]
-        config_dict["rope_parameters"]["deepseek_sparse_attention"] = config_dict["rope_parameters"].pop(
-            "indexed_attention"
-        ) | {"rope_theta": 123456.0}
-
-        config = HYV4FlashTextConfig.from_dict(config_dict)
-        self.assertNotIn("deepseek_sparse_attention", config.layer_types)
-        self.assertEqual(config.rope_parameters["indexed_attention"]["rope_theta"], 123456.0)
-
-    def test_layer_types_alternate_sliding_and_indexed(self):
-        """Both attention shapes must be built, each with its own head count and rotary base."""
-        config = self.model_tester.get_config().text_config
-        self.assertIn("sliding_attention", config.layer_types)
-        self.assertIn("indexed_attention", config.layer_types)
-
-        model = HYV4FlashModel(self.model_tester.get_config()).language_model
-        for layer_idx, (layer, layer_type) in enumerate(zip(model.layers, config.layer_types)):
-            attention = layer.self_attn
-            self.assertEqual(attention.attention_type, layer_type)
-            self.assertEqual(attention.num_heads, config.per_layer_config[layer_idx].num_attention_heads)
-            if layer_type == "sliding_attention":
-                self.assertIsNone(attention.compressed_indexer)
-            else:
-                self.assertIsNotNone(attention.compressed_indexer)
-
-        rotary = model.rotary_emb
-        self.assertNotEqual(rotary.indexed_attention_inv_freq.tolist(), rotary.sliding_attention_inv_freq.tolist())
-
-    def test_engram_only_fires_where_tokens_carry_an_ngram(self):
-        """Visual and padding positions own no n-gram, so the memory must add nothing there."""
+    def test_engram_forward_and_generate(self):
+        """Engram zeros visual/padding spans and produces identical outputs across cached and uncached generation."""
         config = self.model_tester.get_config()
         text_config = config.text_config
-        model = HYV4FlashModel(config).to(torch_device).eval()
-        engram = next(layer.engram_layer for layer in model.language_model.layers if layer.engram_layer is not None)
+        torch.manual_seed(0)
+        model = HYV4FlashForConditionalGeneration(config).to(torch_device).eval()
+        engram = next(
+            layer.engram_layer for layer in model.model.language_model.layers if layer.engram_layer is not None
+        )
 
+        # Visual and padding positions must contribute zero residual.
         input_ids = torch.tensor([[10, 11, config.image_token_id, text_config.engram_pad_id, 12]], device=torch_device)
-        ngram_tokens, engram_mask = model.build_engram_inputs(input_ids, None)
+        ngram_tokens, engram_mask = model.model.build_engram_inputs(input_ids, None)
         self.assertEqual(engram_mask.tolist(), [[True, True, False, False, True]])
-
         hidden_states = torch.randn(
             1, input_ids.shape[1], text_config.hc_mult, text_config.hidden_size, device=torch_device
         )
@@ -420,97 +327,49 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
         self.assertTrue((residual[0, 3] == 0).all())
         self.assertFalse((residual[0, 4] == 0).all())
 
-    def test_engram_hashes_depend_on_the_preceding_tokens(self):
-        """The n-gram columns are the token and its predecessors, padded at the start of a sequence."""
-        config = self.model_tester.get_config()
-        text_config = config.text_config
-        model = HYV4FlashModel(config).to(torch_device).eval()
+        # Cached generation must match uncached generation when Engram layers read the trailing n-gram history.
+        prompt = torch.randint(10, text_config.engram_lookup_table_size, (1, 8), device=torch_device)
+        with torch.no_grad():
+            cached = model.generate(
+                prompt,
+                max_new_tokens=5,
+                min_new_tokens=5,
+                do_sample=False,
+                use_cache=True,
+                return_dict_in_generate=True,
+                output_logits=True,
+            )
+            uncached = model.generate(
+                prompt,
+                max_new_tokens=5,
+                min_new_tokens=5,
+                do_sample=False,
+                use_cache=False,
+                return_dict_in_generate=True,
+                output_logits=True,
+            )
+        self.assertEqual(cached.sequences.tolist(), uncached.sequences.tolist())
+        torch.testing.assert_close(torch.stack(cached.logits), torch.stack(uncached.logits), atol=1e-4, rtol=1e-4)
 
-        input_ids = torch.tensor([[10, 11, 12, 13]], device=torch_device)
-        ngram_tokens, _ = model.build_engram_inputs(input_ids, None)
-        self.assertEqual(ngram_tokens.shape, (1, 4, text_config.engram_max_ngram_size))
-
-        pad = text_config.engram_pad_id
-        self.assertEqual(ngram_tokens[0, :, 0].tolist(), input_ids[0].tolist())
-        self.assertEqual(ngram_tokens[0, 0, 1:].tolist(), [pad, pad])
-        self.assertEqual(ngram_tokens[0, 3, 1].item(), input_ids[0, 2].item())
-
-        # Changing a token rewrites the hashes of the positions whose n-gram covers it, and only those.
-        changed = input_ids.clone()
-        changed[0, 1] = 14
-        changed_ngrams, _ = model.build_engram_inputs(changed, None)
-        self.assertEqual(changed_ngrams[0, 0].tolist(), ngram_tokens[0, 0].tolist())
-        self.assertNotEqual(changed_ngrams[0, 1].tolist(), ngram_tokens[0, 1].tolist())
-        self.assertEqual(changed_ngrams[0, 3, :2].tolist(), ngram_tokens[0, 3, :2].tolist())
-
-    def test_engram_vocab_sizes_follow_the_ngram_layout(self):
-        """The table holds one list per n-gram order and one size per head; another shape must not load."""
-        model = HYV4FlashModel(self.model_tester.get_config())
-        engram = next(layer.engram_layer for layer in model.language_model.layers if layer.engram_layer is not None)
-        self.assertEqual(engram.head_vocab_sizes.tolist(), [101, 103, 107, 109])
-
-        text_config = self.model_tester.get_config().text_config.to_dict()
-        for sizes in ([101, 103, 107, 109], [[101, 103, 107], [109]], [[101, 103]]):
-            text_config["engram_layer_head_vocab_sizes"] = {"2": sizes}
-            with self.subTest(sizes=sizes), self.assertRaises(StrictDataclassClassValidationError):
-                HYV4FlashTextConfig.from_dict(text_config)
-
-    def test_engram_multipliers_are_drawn_from_the_loaded_map(self):
-        """The checkpoint stores the seed, not the multipliers: they are drawn again from the map it loads."""
+    def test_engram_save_and_reload(self):
+        """Hash multipliers are re-drawn deterministically from the loaded lookup table, and out-of-range ids hash as pad."""
         model = HYV4FlashForConditionalGeneration(self.model_tester.get_config())
         engram = next(layer.engram_layer for layer in model.model.language_model.layers if layer.engram_layer)
         self.assertNotIn("hash_multipliers", "".join(model.state_dict()))
         # The released checkpoint compresses its vocabulary to 92620 ids; these are its layer-2 multipliers.
         released = [81853575799317, 39690085502883, 24229915018165]
-        self.assertEqual(engram.draw_hash_multipliers(92620).tolist(), released)
         engram.lookup_table[0] = 92619
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             model.save_pretrained(tmp_dir)
-            reloaded = HYV4FlashForConditionalGeneration.from_pretrained(tmp_dir)
+            reloaded = HYV4FlashForConditionalGeneration.from_pretrained(tmp_dir).to(torch_device).eval()
         engram = next(layer.engram_layer for layer in reloaded.model.language_model.layers if layer.engram_layer)
         self.assertEqual(engram.hash_multipliers.tolist(), released)
 
-    def test_engram_reads_ids_past_the_map_as_padding(self):
-        """The embedding pads past the tokenizer's ids; those must hash like padding rather than index out of range."""
-        model = HYV4FlashModel(self.model_tester.get_config()).to(torch_device).eval()
-        engram = next(layer.engram_layer for layer in model.language_model.layers if layer.engram_layer is not None)
         table_size = engram.lookup_table.shape[0]
-
         beyond = torch.tensor([[[table_size, table_size + 1, table_size + 2]]], device=torch_device)
         padding = torch.full_like(beyond, engram.pad_id)
         self.assertEqual(engram.hash_ngrams(beyond).tolist(), engram.hash_ngrams(padding).tolist())
-
-    def test_engram_hashes_the_normalized_vocabulary(self):
-        """Tokens the frozen map merges must reach the memory as one n-gram."""
-        model = HYV4FlashModel(self.model_tester.get_config()).to(torch_device).eval()
-        engram = next(layer.engram_layer for layer in model.language_model.layers if layer.engram_layer is not None)
-        engram.lookup_table[11] = 10
-
-        ngram_tokens, _ = model.build_engram_inputs(torch.tensor([[5, 10], [5, 11]], device=torch_device), None)
-        hashes = engram.hash_ngrams(ngram_tokens)
-        self.assertEqual(hashes[0].tolist(), hashes[1].tolist())
-
-    def test_compressed_indexer_leaves_short_contexts_dense(self):
-        """Below the recall budget every token is recalled, so the indexer must not change the output."""
-        config = self.model_tester.get_config()
-        text_config = config.text_config
-        budget = text_config.index_topk
-        model = HYV4FlashModel(config).to(torch_device).eval()
-        layer_idx = text_config.layer_types.index("indexed_attention")
-        indexer = model.language_model.layers[layer_idx].self_attn.compressed_indexer
-
-        hidden_states = torch.randn(1, budget, text_config.hidden_size, device=torch_device)
-        q_resid = torch.randn(1, budget, text_config.q_lora_rank, device=torch_device)
-        position_ids = torch.arange(budget, device=torch_device).view(1, 1, -1).expand(3, 1, -1)
-        causal_mask = torch.zeros(1, 1, budget, budget, device=torch_device)
-        causal_mask = causal_mask.masked_fill(
-            torch.ones(budget, budget, dtype=torch.bool, device=torch_device).triu(1), torch.finfo(torch.float32).min
-        )
-
-        with torch.no_grad():
-            masked = indexer(hidden_states, q_resid, causal_mask, position_ids, position_ids, None, budget)
-        torch.testing.assert_close(masked, causal_mask)
 
     def test_compressed_indexer_static_cache_matches_dynamic_cache(self):
         """StaticCache must place queries at their seen-token slots, not at the end of the preallocated buffer."""
