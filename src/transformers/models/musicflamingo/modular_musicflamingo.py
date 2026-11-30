@@ -366,7 +366,7 @@ class MusicFlamingoModel(AudioFlamingo3Model):
                 audio_token_mask = input_ids == self.config.audio_token_id
             else:
                 audio_token_embed = self.get_input_embeddings()(
-                    torch.tensor(self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
+                    torch.full((), self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
                 )
                 audio_token_mask = (inputs_embeds == audio_token_embed).all(-1)
             audio_embeds = self.get_audio_features(
