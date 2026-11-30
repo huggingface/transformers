@@ -433,7 +433,7 @@ def mamba2_scan_forward(
     A = -torch.exp(module.A_log.float())
 
     # Recurrent form
-    if recurrent_state is not None and seq_len == 1:
+    if recurrent_state is not None and seq_len == 1 and not cache.is_recording_past(module.layer_idx):
         hidden_states = hidden_states.view(batch_size, module.num_heads, module.head_dim)
         dt = dt.transpose(1, 2).expand(-1, -1, module.head_dim)
         A = A[:, None, None].expand(-1, module.head_dim, module.ssm_state_size)

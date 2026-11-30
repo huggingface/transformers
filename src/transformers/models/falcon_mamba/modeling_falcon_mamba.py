@@ -365,7 +365,7 @@ def mamba_scan_forward(
     seq_len = hidden_states.shape[-1]
 
     # Recurrent form
-    if recurrent_state is not None and seq_len == 1:
+    if recurrent_state is not None and seq_len == 1 and not cache.is_recording_past(module.layer_idx):
         # Will update the recurrent state in-place
         return mamba_selective_state_update(
             recurrent_state,
