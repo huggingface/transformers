@@ -2500,7 +2500,7 @@ class GenerationMixin(ContinuousMixin):
     def _optimize_model_for_decode(self: "GenerativePreTrainedModel"):
         # On non-CPU devices, 'batched_mm' can trade off a bit of memory (by duplicating selected experts weights)
         # for much better speed during decoding, especially for smaller inputs. On CPU, grouped_mm is usually better,
-        # and so is it on MPS with torch>=2.15, the first release with an MPS grouped_mm kernel.
+        # and so is it on MPS with torch>=2.15 (native grouped_mm kernel).
         # The MoE may live in a submodel (e.g. a VLM's `text_config`), not the top-level config, so we look at the
         # implementation of every (sub)config and let `set_experts_implementation` recurse the switch back and forth.
         original_experts_implementation = self.get_experts_implementation()
