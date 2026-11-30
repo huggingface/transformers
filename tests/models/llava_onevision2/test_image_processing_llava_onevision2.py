@@ -78,3 +78,13 @@ class LlavaOnevision2ImageProcessorTest(ImageProcessingTestMixin, unittest.TestC
         outputs = pil(image, return_tensors="pt")
         self.assertEqual(outputs.image_grid_thw.tolist(), [[1, 4, 4]])
         torch.testing.assert_close(outputs.pixel_values, torchvision(image, return_tensors="pt").pixel_values)
+
+    def test_patch_count_respects_size_override(self):
+        image = np.zeros((8, 8, 3), dtype=np.uint8)
+        size = {"shortest_edge": 16, "longest_edge": 16}
+        for backend, image_processing_class in self.image_processing_classes.items():
+            with self.subTest(backend=backend):
+                processor = image_processing_class(**self.image_processor_dict)
+                output = processor(image, size=size, return_tensors="pt")
+                num_patches = processor.get_number_of_image_patches(8, 8, {"size": size})
+                self.assertEqual(num_patches, output.pixel_values.shape[0])

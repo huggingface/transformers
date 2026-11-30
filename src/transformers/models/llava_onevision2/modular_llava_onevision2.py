@@ -35,7 +35,7 @@ from ..llava.modeling_llava import (
     LlavaPreTrainedModel,
 )
 from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionAttention
-from ..qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+from ..qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil, smart_resize
 from ..qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
 from ..siglip.modeling_siglip import SiglipMLP
 from .configuration_llava_onevision2 import LlavaOnevision2Config, LlavaOnevision2VisionConfig
@@ -49,12 +49,30 @@ class LlavaOnevision2CausalLMOutputWithPast(LlavaCausalLMOutputWithPast):
     pass
 
 
+def _get_number_of_image_patches(processor, height: int, width: int, images_kwargs: dict | None) -> int:
+    kwargs = {"size": processor.size, "patch_size": processor.patch_size, "merge_size": processor.merge_size}
+    kwargs.update(images_kwargs or {})
+    kwargs = processor._standardize_kwargs(**kwargs)
+    size = kwargs["size"]
+    patch_size = kwargs["patch_size"]
+    height, width = smart_resize(
+        height, width, patch_size * kwargs["merge_size"], min_pixels=size.shortest_edge, max_pixels=size.longest_edge
+    )
+    return (height // patch_size) * (width // patch_size)
+
+
 class LlavaOnevision2ImageProcessor(Qwen2VLImageProcessor):
     temporal_patch_size = 1
+
+    def get_number_of_image_patches(self, height: int, width: int, images_kwargs: dict | None = None) -> int:
+        return _get_number_of_image_patches(self, height, width, images_kwargs)
 
 
 class LlavaOnevision2ImageProcessorPil(Qwen2VLImageProcessorPil):
     temporal_patch_size = 1
+
+    def get_number_of_image_patches(self, height: int, width: int, images_kwargs: dict | None = None) -> int:
+        return _get_number_of_image_patches(self, height, width, images_kwargs)
 
 
 def rotate_half(x):

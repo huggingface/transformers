@@ -81,6 +81,18 @@ def smart_resize(
     return h_bar, w_bar
 
 
+def _get_number_of_image_patches(processor, height: int, width: int, images_kwargs: dict | None) -> int:
+    kwargs = {"size": processor.size, "patch_size": processor.patch_size, "merge_size": processor.merge_size}
+    kwargs.update(images_kwargs or {})
+    kwargs = processor._standardize_kwargs(**kwargs)
+    size = kwargs["size"]
+    patch_size = kwargs["patch_size"]
+    height, width = smart_resize(
+        height, width, patch_size * kwargs["merge_size"], min_pixels=size.shortest_edge, max_pixels=size.longest_edge
+    )
+    return (height // patch_size) * (width // patch_size)
+
+
 @auto_docstring
 class LlavaOnevision2ImageProcessorPil(PilBackend):
     do_resize = True
@@ -271,18 +283,7 @@ class LlavaOnevision2ImageProcessorPil(PilBackend):
         Returns:
             `int`: Number of image patches per image.
         """
-        images_kwargs = images_kwargs or {}
-        min_pixels = images_kwargs["min_pixels"] if "min_pixels" in images_kwargs else self.size["shortest_edge"]
-        max_pixels = images_kwargs["max_pixels"] if "max_pixels" in images_kwargs else self.size["longest_edge"]
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        merge_size = images_kwargs.get("merge_size", self.merge_size)
-
-        factor = patch_size * merge_size
-        resized_height, resized_width = smart_resize(
-            height, width, factor, min_pixels=min_pixels, max_pixels=max_pixels
-        )
-        grid_h, grid_w = resized_height // patch_size, resized_width // patch_size
-        return grid_h * grid_w
+        return _get_number_of_image_patches(self, height, width, images_kwargs)
 
 
 __all__ = ["LlavaOnevision2ImageProcessorPil"]
