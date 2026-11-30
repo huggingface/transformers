@@ -215,7 +215,7 @@ class TransformersDeviceMesh:
         self._unit_meshes: dict[int, DeviceMesh] = {}
 
     def get_mesh(self, dims: str | tuple[str, ...]) -> DeviceMesh:
-        """Select expert axes for `ep`/`efsdp`, the `fsdp_sp` mesh for `fsdp_sp` (falling back to `fsdp`), otherwise dense axes."""
+        """Select expert axes for `ep`/`efsdp`, the `fsdp_sp` root mesh when possible, otherwise dense axes."""
         dims = (dims,) if isinstance(dims, str) else dims
         if "ep" in dims or "efsdp" in dims:
             return self._expert_mesh[dims]
