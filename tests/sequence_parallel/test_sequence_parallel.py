@@ -238,24 +238,17 @@ def _data_parallel_rank_and_group(model, distributed_config):
     """
     mesh_manager = model._mesh_manager
     fsdp_size, dp_replicate_size = distributed_config.fsdp_size, distributed_config.dp_replicate_size
-    sp_size = distributed_config.sp_size
     dp_rank = 0
     if dp_replicate_size > 1:
         dp_rank = mesh_manager.get_mesh("dp_replicate").get_local_rank() * fsdp_size
     if fsdp_size > 1:
         dp_rank += mesh_manager.get_mesh("fsdp").get_local_rank()
 
-    group_size = dp_replicate_size * fsdp_size
-    if distributed_config.sp_size > 1:
-        fsdp_dim = "fsdp_sp" if fsdp_size > 1 else "sp"
-        dims = ("dp_replicate", fsdp_dim) if dp_replicate_size > 1 else fsdp_dim
-        mesh = mesh_manager.get_mesh(dims)
-        return dp_rank, [mesh.get_group(dim) for dim in mesh.mesh_dim_names], group_size * sp_size
-
-    if group_size == 1:
+    if distributed_config.dp_size == 1:
         return dp_rank, [], 1
-    mesh = mesh_manager.get_mesh("dp_replicate" if dp_replicate_size > 1 else "fsdp")
-    return dp_rank, [mesh.get_group(dim) for dim in mesh.mesh_dim_names], group_size
+    dims = ("dp_replicate", "fsdp_sp") if dp_replicate_size > 1 else "fsdp_sp"
+    mesh = mesh_manager.get_mesh(dims)
+    return dp_rank, [mesh.get_group(dim) for dim in mesh.mesh_dim_names], distributed_config.dp_size
 
 
 def _average_over_group(tensor, groups, group_size):
@@ -450,7 +443,7 @@ def _test_save_load_distributed_checkpoint(rank, sp_size):
         dist.barrier()
 
 
-@unittest.skipUnless(is_torch_greater_or_equal("2.9"), "Sequence parallelism requires torch>=2.9")
+@unittest.skipUnless(is_torch_greater_or_equal("2.10"), "Sequence parallelism requires torch>=2.10")
 class TestSequenceParallelConfig(unittest.TestCase):
     def test_refuses_other_parallelisms(self):
         for other in ({"pp_size": 2}, {"tp_size": 2}, {"ep_size": 2}):
@@ -465,7 +458,7 @@ class TestSequenceParallelConfig(unittest.TestCase):
             model._resolve_parallel_plans(DistributedConfig(sp_size=2))
 
 
-@unittest.skipUnless(is_torch_greater_or_equal("2.9"), "Sequence parallelism requires torch>=2.9")
+@unittest.skipUnless(is_torch_greater_or_equal("2.10"), "Sequence parallelism requires torch>=2.10")
 class TestSequenceParallelPlan(unittest.TestCase):
     def test_resolves_the_default_plan(self):
         model = LlamaForCausalLM(_config())
@@ -508,15 +501,14 @@ class TestSequenceParallelModel(unittest.TestCase):
     def setUp(self):
         if torch._C._get_accelerator().type == "mps":
             self.skipTest("Distributed meshes are built on the default accelerator, which MPS cannot back")
-        if not is_torch_greater_or_equal("2.9"):
-            self.skipTest("Sequence parallelism requires torch>=2.9")
+        if not is_torch_greater_or_equal("2.10"):
+            self.skipTest("Sequence parallelism requires torch>=2.10")
 
     def test_matches_unsharded(self):
         for packed in (False, True):
             with self.subTest(packed=packed):
                 run_distributed(world_size=2, backend="gloo")(_test_matches_unsharded)(2, 1, 1, packed)
 
-    @unittest.skipUnless(is_torch_greater_or_equal("2.10"), "Sequence parallelism with FSDP2 requires torch>=2.10")
     def test_matches_unsharded_with_fsdp(self):
         run_distributed(world_size=4, backend="gloo")(_test_matches_unsharded)(2, 2, 1, False)
 
