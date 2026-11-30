@@ -2748,6 +2748,20 @@ def _build_checkpoint_conversion_mapping():
         *inkling2_loop_experts,
     ] + inkling2_text
 
+    # A `PreTrainedModel` that is its own root's base model (`XModel` under `XForY`) is never scoped: its transforms
+    # are the root's, unscoped. So they are baked into the `XForY` entry here rather than emitted a second time there.
+    mapping["vit"] = mapping["ViTModel"].copy()
+    mapping["DetrForObjectDetection"] = mapping["DetrModel"].copy()
+    # `LlavaModel`'s `^language_model.model` applies to the keys the `llava` entry has just prefixed: unscoped, the
+    # anchors must carry that prefix (and the bare form, for a `BaseModel` checkpoint loaded into a `ForXXX` one).
+    llava_model_renames = [
+        WeightRenaming(r"^model\.language_model\.model", "model.language_model"),
+        WeightRenaming(r"^language_model\.model", "language_model"),
+    ]
+    mapping["llava"] = mapping["llava"] + llava_model_renames
+    mapping["llava_next"] = mapping["llava_next"] + llava_model_renames
+    mapping["mllama"] = mapping["mllama"] + llava_model_renames
+
     for model_type, base_pattern in _MODEL_TO_CONVERSION_PATTERN.items():
         if model_type in mapping:
             continue
