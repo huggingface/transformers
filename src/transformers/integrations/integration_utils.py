@@ -1851,6 +1851,10 @@ class ClearMLCallback(TrainerCallback):
         ClearML task name.
     - **CLEARML_LOG_MODEL** (`bool`, *optional*, defaults to `False`):
         Whether to log models as artifacts during training.
+    - **CLEARML_LOG_SEPARATE_PLOTS** (`bool`, *optional*, defaults to `False`):
+        Whether to log each scalar metric to its own plot (using the metric name as the plot `title` and
+        `"train"`/`"eval"`/`"test"` as the `series`) instead of grouping all metrics under `"train"`, `"eval"`, and
+        `"test"` plots.
     """
 
     log_suffix = ""
@@ -1883,6 +1887,7 @@ class ClearMLCallback(TrainerCallback):
         self._clearml_task = None
 
         self._log_model = False
+        self._log_separate_plots = False
         self._checkpoints_saved = []
 
     def setup(self, args, state, model, processing_class, **kwargs):
@@ -1897,6 +1902,7 @@ class ClearMLCallback(TrainerCallback):
         )
         if state.is_world_process_zero:
             logger.info("Automatic ClearML logging enabled.")
+            self._log_separate_plots = os.getenv("CLEARML_LOG_SEPARATE_PLOTS", "FALSE").upper() in ENV_VARS_TRUE_VALUES
             if self._clearml_task is None:
                 if ClearMLCallback._should_close_on_train_end is None:
                     if not self._clearml.Task.running_locally() or self._clearml.Task.current_task():
@@ -2022,24 +2028,27 @@ class ClearMLCallback(TrainerCallback):
                         self._clearml_task.get_logger().report_single_value(
                             name=k + ClearMLCallback.log_suffix, value=v
                         )
-                    elif k.startswith(eval_prefix):
-                        self._clearml_task.get_logger().report_scalar(
-                            title="eval" + ClearMLCallback.log_suffix,
-                            series=k[eval_prefix_len:],
-                            value=v,
-                            iteration=state.global_step,
-                        )
-                    elif k.startswith(test_prefix):
-                        self._clearml_task.get_logger().report_scalar(
-                            title="test" + ClearMLCallback.log_suffix,
-                            series=k[test_prefix_len:],
-                            value=v,
-                            iteration=state.global_step,
-                        )
                     else:
+                        if k.startswith(eval_prefix):
+                            split = "eval"
+                            metric_name = k[eval_prefix_len:]
+                        elif k.startswith(test_prefix):
+                            split = "test"
+                            metric_name = k[test_prefix_len:]
+                        else:
+                            split = "train"
+                            metric_name = k
+
+                        if self._log_separate_plots:
+                            title = metric_name + ClearMLCallback.log_suffix
+                            series = split
+                        else:
+                            title = split + ClearMLCallback.log_suffix
+                            series = metric_name
+
                         self._clearml_task.get_logger().report_scalar(
-                            title="train" + ClearMLCallback.log_suffix,
-                            series=k,
+                            title=title,
+                            series=series,
                             value=v,
                             iteration=state.global_step,
                         )

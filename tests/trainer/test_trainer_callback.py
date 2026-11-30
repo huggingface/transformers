@@ -27,6 +27,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -42,7 +43,12 @@ from transformers import (
     TrainingArguments,
     is_torch_available,
 )
-from transformers.integrations.integration_utils import KubeflowCallback, SwanLabCallback, TrackioCallback
+from transformers.integrations.integration_utils import (
+    ClearMLCallback,
+    KubeflowCallback,
+    SwanLabCallback,
+    TrackioCallback,
+)
 from transformers.testing_utils import require_ipython, require_torch
 from transformers.trainer_callback import CallbackHandler, ExportableState, TrainerControl
 
@@ -806,6 +812,161 @@ class SwanLabCallbackTest(unittest.TestCase):
         init_kwargs = fake_swanlab.init.call_args.kwargs
         self.assertEqual(init_kwargs["id"], "run-123")
         self.assertEqual(init_kwargs["resume"], "must")
+
+
+class ClearMLCallbackTest(unittest.TestCase):
+    def setUp(self):
+        self._saved_class_state = (
+            ClearMLCallback.log_suffix,
+            ClearMLCallback._train_run_counter,
+            ClearMLCallback._model_connect_counter,
+            ClearMLCallback._task_created_in_callback,
+            ClearMLCallback._should_close_on_train_end,
+        )
+        ClearMLCallback.log_suffix = ""
+        ClearMLCallback._train_run_counter = 0
+        ClearMLCallback._model_connect_counter = 0
+        ClearMLCallback._task_created_in_callback = False
+        ClearMLCallback._should_close_on_train_end = None
+
+    def tearDown(self):
+        (
+            ClearMLCallback.log_suffix,
+            ClearMLCallback._train_run_counter,
+            ClearMLCallback._model_connect_counter,
+            ClearMLCallback._task_created_in_callback,
+            ClearMLCallback._should_close_on_train_end,
+        ) = self._saved_class_state
+
+    def _create_callback(self):
+        fake_logger = Mock()
+        fake_task = Mock()
+        fake_task.get_logger.return_value = fake_logger
+        fake_clearml = Mock()
+        fake_clearml.Task.running_locally.return_value = True
+        fake_clearml.Task.current_task.return_value = None
+        fake_clearml.Task.init.return_value = fake_task
+        fake_clearml.utilities.proxy_object.flatten_dictionary.return_value = {}
+
+        with patch("transformers.integrations.integration_utils.is_clearml_available", return_value=True):
+            with patch.dict("sys.modules", {"clearml": fake_clearml}):
+                callback = ClearMLCallback()
+        return callback, fake_clearml, fake_logger
+
+    @staticmethod
+    def _create_args():
+        @dataclass
+        class DummyArgs:
+            output_dir: str = "tmp"
+
+        return DummyArgs()
+
+    @staticmethod
+    def _create_state(global_step=10, is_world_process_zero=True):
+        return SimpleNamespace(is_world_process_zero=is_world_process_zero, global_step=global_step)
+
+    @staticmethod
+    def _create_model():
+        return SimpleNamespace(config=None)
+
+    def test_on_log_groups_scalars_by_split_by_default(self):
+        callback, _, fake_logger = self._create_callback()
+        args = self._create_args()
+        state = self._create_state(global_step=10)
+        control = Mock()
+        model = self._create_model()
+        logs = {
+            "loss": 0.5,
+            "learning_rate": 1e-4,
+            "eval_loss": 0.4,
+            "eval_runtime": 1.2,
+            "test_accuracy": 0.9,
+            "train_loss": 0.45,
+            "epoch": 1.0,
+        }
+
+        with patch.dict(os.environ, {}, clear=True):
+            callback.on_log(args, state, control, model=model, logs=logs)
+
+        self.assertEqual(
+            fake_logger.report_scalar.call_args_list,
+            [
+                call(title="train", series="loss", value=0.5, iteration=10),
+                call(title="train", series="learning_rate", value=1e-4, iteration=10),
+                call(title="eval", series="loss", value=0.4, iteration=10),
+                call(title="eval", series="runtime", value=1.2, iteration=10),
+                call(title="test", series="accuracy", value=0.9, iteration=10),
+            ],
+        )
+        self.assertEqual(
+            fake_logger.report_single_value.call_args_list,
+            [
+                call(name="train_loss", value=0.45),
+                call(name="epoch", value=1.0),
+            ],
+        )
+
+    def test_on_log_separate_plots_when_env_var_enabled(self):
+        callback, _, fake_logger = self._create_callback()
+        args = self._create_args()
+        state = self._create_state(global_step=10)
+        control = Mock()
+        model = self._create_model()
+        logs = {
+            "loss": 0.5,
+            "learning_rate": 1e-4,
+            "eval_loss": 0.4,
+            "eval_runtime": 1.2,
+            "test_accuracy": 0.9,
+            "train_loss": 0.45,
+            "epoch": 1.0,
+        }
+
+        with patch.dict(os.environ, {"CLEARML_LOG_SEPARATE_PLOTS": "true"}, clear=True):
+            callback.on_log(args, state, control, model=model, logs=logs)
+
+        self.assertEqual(
+            fake_logger.report_scalar.call_args_list,
+            [
+                call(title="loss", series="train", value=0.5, iteration=10),
+                call(title="learning_rate", series="train", value=1e-4, iteration=10),
+                call(title="loss", series="eval", value=0.4, iteration=10),
+                call(title="runtime", series="eval", value=1.2, iteration=10),
+                call(title="accuracy", series="test", value=0.9, iteration=10),
+            ],
+        )
+        self.assertEqual(
+            fake_logger.report_single_value.call_args_list,
+            [
+                call(name="train_loss", value=0.45),
+                call(name="epoch", value=1.0),
+            ],
+        )
+
+    def test_on_log_separate_plots_with_log_suffix(self):
+        callback_1, fake_clearml, fake_logger = self._create_callback()
+        fake_clearml.Task.current_task.return_value = fake_clearml.Task.init.return_value
+        with patch("transformers.integrations.integration_utils.is_clearml_available", return_value=True):
+            with patch.dict("sys.modules", {"clearml": fake_clearml}):
+                callback_2 = ClearMLCallback()
+
+        args = self._create_args()
+        state = self._create_state(global_step=5)
+        control = Mock()
+        model = self._create_model()
+
+        with patch.dict(os.environ, {"CLEARML_LOG_SEPARATE_PLOTS": "1"}, clear=True):
+            callback_1.setup(args, state, model, processing_class=None)
+            callback_2.on_log(args, state, control, model=model, logs={"loss": 0.3, "eval_runtime": 2.0})
+
+        self.assertEqual(ClearMLCallback.log_suffix, "_2")
+        self.assertEqual(
+            fake_logger.report_scalar.call_args_list,
+            [
+                call(title="loss_2", series="train", value=0.3, iteration=5),
+                call(title="runtime_2", series="eval", value=2.0, iteration=5),
+            ],
+        )
 
 
 class TrackioCallbackTest(unittest.TestCase):
