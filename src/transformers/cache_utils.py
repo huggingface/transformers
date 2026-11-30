@@ -1165,7 +1165,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         """
         self.record_past = True
         self.recurrent_states_to_keep = recurrent_states_to_keep
-        self.recurrent_states_history = {}
+        self.recurrent_states_history = dict.fromkeys(range(self.number_of_states), [])
 
     def crop(self, tokens_to_remove: int):
         """
@@ -1309,7 +1309,8 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
             # In the history, we keep the current one + the new one, otherwise we cannot roll back all the tokens if needed
             # Note that we need to clone since the recurrent state will be updated in-place
             history = [self.recurrent_states[state_idx].clone()] + history
-            self.recurrent_states_history[state_idx] = history
+            # Note that we extend instead of assigning, as some assisted decoding methods may call several `forward` in a row before `crop`
+            self.recurrent_states_history[state_idx].extend(history)
 
         # Note that we copy instead of assigning, to preserve the static address for cudagraphs
         self.recurrent_states[state_idx].copy_(last_state)
