@@ -1129,7 +1129,7 @@ class ContinuousBatchingManager:
                     torch.cuda.set_device(self.model.device)
 
                 # Start the generation loop
-                batch_processor = self._create_batch_processor()
+                batch_processor = self._get_batch_processor()
                 self.batch_processor = batch_processor  # register the batch processor for main thread access
                 self.current_batch = 0
 

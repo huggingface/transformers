@@ -360,7 +360,7 @@ class ModelRunner:
                 use_decode_fast_path=use_decode_fast_path,
             )
 
-            # Actual warmup, which happens in a try-finally block to ensure blocks are freed even if the warmup fails
+            # Actual warmup, in a try-except block since a failed warmup only degrades performance
             start = time.perf_counter()
             try:
                 self.inputs_and_outputs.prepare_batch_tensors(
@@ -388,16 +388,9 @@ class ModelRunner:
                     self.inputs_and_outputs.compute_stream.synchronize()
                 duration = time.perf_counter() - start
                 logger.debug(f"Warmup completed in {duration:.2f}s")
-
-            # Exception handling
             except Exception as e:
                 duration = 0.0
                 logger.warning(f"Failed to warm up: {e}.\nGraph pool may fragment and OOM under load.")
-
-            # In any case, free the blocks allocated for the fake warmup requests
-            finally:
-                for fs in future_states:
-                    self.cache.free_blocks(fs.state.request_id)
         return duration
 
     @torch.no_grad()
