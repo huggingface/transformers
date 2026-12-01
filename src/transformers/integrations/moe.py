@@ -22,13 +22,11 @@ from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import (
     is_cuda_stream_capturing,
-    is_jit_tracing,
+    is_exporting,
     is_torch_available,
-    is_torch_fx_proxy,
     is_torch_greater_or_equal,
     is_torch_less_or_equal,
     is_torchdynamo_compiling,
-    is_torchdynamo_exporting,
 )
 from .deepgemm import deepgemm_bf16_experts_forward
 from .sonicmoe import sonicmoe_experts_forward
@@ -601,7 +599,7 @@ def get_best_experts_implementation(
     # A CUDA graph only captures eager code
     capturing = not compiling and is_cuda_stream_capturing()
     training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
-    tracing = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
+    tracing = is_exporting(hidden_states)
     return _best_experts_implementation(
         device=weight.device,
         dtype=weight.dtype,

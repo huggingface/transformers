@@ -1962,6 +1962,12 @@ def is_tracing(tensor=None) -> bool:
     return _is_tracing
 
 
+def is_exporting(tensor=None) -> bool:
+    """Checks whether we are tracing a graph for export: `torch.export`, `torch.jit` or `torch.fx`. Unlike
+    [`is_tracing`], not when compiling or capturing a CUDA graph"""
+    return is_torchdynamo_exporting() or is_jit_tracing() or (tensor is not None and is_torch_fx_proxy(tensor))
+
+
 def torch_compilable_check(cond: Any, msg: str | Callable[[], str], error_type: type[Exception] = ValueError) -> None:
     """
     Combines the functionalities of `torch._check`, `torch._check_with` and `torch._check_tensor_all_with` to provide a
