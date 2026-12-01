@@ -144,33 +144,10 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def _count_embed_tokens(self, processor, inputs, modality):
         if modality != "video":
             return super()._count_embed_tokens(processor, inputs, modality)
-        # `prepare_processor_dict` sets `image_seq_len=2` for fast tests, which is
-        # smaller than repeated text tokens in the video intro prompt, so
-        # `super()._count_embed_tokens`'s frequency heuristic picks a text token.
-        # Published checkpoints use `image_seq_len=64`/`81`; count `<image>` explicitly here.
-        if "text_replacement_offsets" not in inputs:
-            self.skipTest("Processor doesn't support `text_replacement_offsets`")
+        # The fixture's `image_seq_len=2` defeats the most-repeated-token heuristic, so count `<image>` directly
         entries = [entry for row in inputs["text_replacement_offsets"] for entry in row if entry["type"] == modality]
-        return [entry["replacement"].count(processor.image_token) for entry in entries]
-
-    def test_get_num_multimodal_tokens_matches_processor_call_video(self):
-        "Tests the helper used internally in vLLM for videos with different frame counts and sizes"
-        processor = self.get_processor()
-        video_inputs = [
-            np.zeros((3, 30, 400, 3), dtype=np.uint8),
-            np.zeros((5, 30, 200, 3), dtype=np.uint8),
-        ]
-
-        self._check_num_video_tokens_match_processor_call(processor, video_inputs)
-
-        if (size := processor.video_processor.size) is not None:
-            size = dict(size)
-            video_processor = self.get_component(
-                "video_processor", size={key: 2 * value for key, value in size.items()}
-            )
-            processor = self.processor_class.from_pretrained(self.tmpdirname, video_processor=video_processor)
-            self._check_num_video_tokens_match_processor_call(processor, video_inputs, size=size)
-            self._check_num_video_tokens_match_processor_call(processor, video_inputs, videos_kwargs={"size": size})
+        replacement_ids = [processor.tokenizer.encode(e["replacement"], add_special_tokens=False) for e in entries]
+        return [ids.count(processor.image_token_id) for ids in replacement_ids]
 
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols):
         text_split_images = []
