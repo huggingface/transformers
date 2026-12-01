@@ -1043,6 +1043,34 @@ class NopConfig(PreTrainedConfig):
             self.assertIs(result, mock_tokenizer)
 
     @require_tokenizers
+    def test_respects_explicit_tokenizers_backend_for_model_in_incorrect_hub_list(self):
+        """Regression test for #51574: explicit TokenizersBackend in tokenizer_config.json must not be
+        overridden by MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS."""
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+        corpus = ["olá mundo, isto é um teste", "def f(x):\n    return x + 1\n", "print(x)"] * 50
+        tok = Tokenizer(models.BPE(byte_fallback=True, unk_token="<unk>"))
+        tok.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="never", split=False)
+        tok.decoder = decoders.Sequence([decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()])
+        tok.train_from_iterator(
+            corpus,
+            trainers.BpeTrainer(vocab_size=300, special_tokens=["<unk>", "<s>", "</s>"]),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            tok.save(str(tmp_path / "tokenizer.json"))
+            (tmp_path / "tokenizer_config.json").write_text(
+                json.dumps({"tokenizer_class": "TokenizersBackend", "unk_token": "<unk>"})
+            )
+            (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe_text"}))
+
+            auto_tok = AutoTokenizer.from_pretrained(tmp_path)
+            self.assertIs(type(auto_tok), TokenizersBackend)
+            text = "olá mundo\nprint(x)\n"
+            self.assertEqual(auto_tok.decode(auto_tok.encode(text, add_special_tokens=False)), text)
+
+    @require_tokenizers
     @parameterized.expand([p for p in MODEL_IDS_TO_TOKENIZERS_BACKEND if "*" not in p])
     def test_roundtrip_models_without_tokenizer_class(self, repo_id):
         text = "This is a test 😊 I was born in 92000, and this is falsé."

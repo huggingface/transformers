@@ -883,11 +883,16 @@ class AutoTokenizer:
                 "MistralCommonBackend",
             ):
                 # If the hub class is known incorrect for this model type, use the registered class; otherwise trust the hub.
+                # However, if the checkpoint explicitly declares TokenizersBackend / PreTrainedTokenizerFast, respect it
+                # so its tokenizer.json pipeline is not overwritten by a hardcoded registered tokenizer class.
                 class_name = (
                     registered_class_name
                     if (
-                        config_model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
-                        or config_model_name in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+                        _hub_class.removesuffix("Fast") not in ("TokenizersBackend", "PreTrainedTokenizer")
+                        and (
+                            config_model_type in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+                            or config_model_name in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+                        )
                     )
                     else _hub_class
                 )
