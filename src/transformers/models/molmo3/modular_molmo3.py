@@ -52,6 +52,7 @@ from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
 from ...utils import (
+    ModelOutput,
     TensorType,
     TransformersKwargs,
     auto_docstring,
@@ -93,7 +94,12 @@ from ..olmo2.modeling_olmo2 import (
     rotate_half,
 )
 from ..swin2sr.modeling_swin2sr import UpsampleOneStep
-from .generation_molmo3 import Molmo3GenerationMixin, Molmo3GroundingImageEncoderOutput, Molmo3GroundingState
+from .generation_molmo3 import (
+    Molmo3GenerationMixin,
+    Molmo3GroundingImageEncoderOutput,
+    Molmo3GroundingState,
+    is_patch_token,
+)
 
 
 logger = logging.get_logger(__name__)
@@ -255,20 +261,42 @@ class Molmo3Config(Molmo2Config):
         super().__post_init__(**kwargs)
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for Molmo3 outputs, with hidden states and attentions.
+@dataclass
+class Molmo3GroundingModelOutput(ModelOutput):
+    r"""
+    queries (`tuple[torch.Tensor, ...]`):
+        Pooled patch query, subpatch query, location logits and mask query for the last input position.
+    current_ids (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+        The final token ID in each input sequence, for which the grounding head computed the queries.
+    image_encoder_output (`Molmo3GroundingImageEncoderOutput`, *optional*):
+        Image features for grounding, computed during multimodal prefill.
     """
-)
+
+    queries: tuple[torch.Tensor, ...]
+    current_ids: torch.LongTensor | None = None
+    image_encoder_output: Molmo3GroundingImageEncoderOutput | None = None
+
+
+@auto_docstring(custom_intro="Base class for Molmo3 outputs, with hidden states and attentions.")
 @dataclass
 class Molmo3ModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     r"""
-    grounding_queries (`tuple(torch.FloatTensor)`, *optional*):
-        The output of [`Molmo3GroundingHead`] at the last position, returned when a `grounding_state` is passed: the
-        pooled patch query, subpatch query, location logits and mask query of the token just fed.
+    grounding_outputs (`Molmo3GroundingModelOutput`, *optional*):
+        Outputs of the grounding module when a `grounding_state` is passed.
     """
 
-    grounding_queries: tuple[torch.FloatTensor, ...] | None = None
+    grounding_outputs: Molmo3GroundingModelOutput | None = None
+
+
+@auto_docstring(custom_intro="Outputs of the Molmo3 language modeling and grounding heads.")
+@dataclass
+class Molmo3CausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    r"""
+    grounding_outputs (`Molmo3GroundingModelOutput`, *optional*):
+        Outputs of the grounding module when a `grounding_state` is passed.
+    """
+
+    grounding_outputs: Molmo3GroundingModelOutput | None = None
 
 
 @auto_docstring(
@@ -632,15 +660,6 @@ class Molmo3MaskAffinity(UpsampleOneStep):
         return super().forward(x)
 
 
-def is_patch_token(input_ids: torch.Tensor, config: Molmo3Config) -> torch.Tensor:
-    """Whether each token is a patch token: `<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`."""
-    return (
-        (input_ids == config.point_patch_id)
-        | (input_ids == config.center_patch_id)
-        | (input_ids == config.corresponding_patch_id)
-    )
-
-
 class Molmo3GroundingEmbedding(nn.Module):
     """Feeds the selection of each grounding token back into the embedding of the token that follows it."""
 
@@ -835,7 +854,7 @@ class Molmo3GroundingHead(nn.Module):
 class Molmo3Grounding(nn.Module):
     """The grounding head: it selects image regions at the grounding tokens, and feeds each selection back into the
     embedding of the next token. `embedding` runs before the language model, `image_encoder` once after the prefill,
-    and `decode_grounding_step` uses the queries from `head` and the cached image features to resolve the current
+    and generation uses the queries from `head` and the cached image features to resolve the current
     token. [`Molmo3GroundingLogitsProcessor`] then constrains the next token from the resolved selections."""
 
     def __init__(self, config: Molmo3Config):
@@ -852,6 +871,37 @@ class Molmo3Grounding(nn.Module):
 
         # The 8 neighbours each mask location diffuses with
         self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.LongTensor | None,
+        image_features: torch.Tensor | None,
+        patch_features: torch.Tensor | None,
+        token_pooling: torch.Tensor | None,
+        subpatch_features: torch.Tensor | None,
+        pooled_patch_offsets: torch.Tensor | None,
+    ) -> Molmo3GroundingModelOutput:
+        hidden_states = self.norm(hidden_states)
+
+        image_encoder_output = None
+        if patch_features is not None and input_ids is not None:
+            image_encoder_output = self.image_encoder(
+                input_ids,
+                hidden_states,
+                image_features,
+                patch_features,
+                token_pooling,
+                subpatch_features,
+                pooled_patch_offsets,
+            )
+        queries = self.head(hidden_states[:, -1])
+
+        return Molmo3GroundingModelOutput(
+            queries=queries,
+            current_ids=input_ids[:, -1] if input_ids is not None else None,
+            image_encoder_output=image_encoder_output,
+        )
 
     def get_subpatch_features(
         self, patch_features: torch.Tensor, token_pooling: torch.Tensor, is_image_token: torch.BoolTensor
@@ -1031,66 +1081,6 @@ class Molmo3Grounding(nn.Module):
         grounding_indices[is_location, 2] = location_logits[is_location].float().argmax(-1)
         return grounding_indices, end_of_list_probs
 
-    def update_state(
-        self,
-        state: Molmo3GroundingState,
-        current_ids: torch.Tensor,
-        grounding_indices: torch.Tensor,
-        end_of_list_probs: torch.Tensor,
-        mask_scores: dict[int, torch.Tensor],
-    ) -> None:
-        """Commit this step's selections and append completed points and masks to their sequence outputs."""
-        config = self.config
-        pooled_patch_index, subpatch_index, location = grounding_indices.unbind(-1)
-        is_patch = is_patch_token(current_ids, config)
-        is_point_patch = current_ids == config.point_patch_id
-        is_center_patch = current_ids == config.center_patch_id
-        is_subpatch = current_ids == config.point_subpatch_id
-        rotates = is_patch & ~is_center_patch
-
-        state.last_patch_ids = torch.where(is_patch, current_ids, state.last_patch_ids)
-        state.pooled_patch_resolved = torch.where(is_patch, pooled_patch_index >= 0, state.pooled_patch_resolved)
-        state.pooled_patch_index = torch.where(is_patch, pooled_patch_index.clamp(min=0), state.pooled_patch_index)
-        state.rotate_by = torch.where(rotates, state.pooled_patch_index, state.rotate_by)
-        state.point_list_started = torch.where(is_point_patch, state.pooled_patch_resolved, state.point_list_started)
-        state.subpatch_index = torch.where(is_subpatch, subpatch_index, state.subpatch_index)
-        state.last_ids = current_ids
-        # A forced subpatch after end-of-list is remembered above but has no embedding.
-        state.last_grounding_indices = grounding_indices.masked_fill(pooled_patch_index[:, None] < 0, -1)
-
-        probability_batch_indices = (end_of_list_probs != -1).nonzero(as_tuple=True)[0]
-        for batch_idx, probability in zip(
-            probability_batch_indices.tolist(), end_of_list_probs[probability_batch_indices].tolist()
-        ):
-            if state.grounding[batch_idx].grounding_end_prob is None:
-                state.grounding[batch_idx].grounding_end_prob = probability
-        point_batch_indices = (location >= 0).nonzero(as_tuple=True)[0]
-        for batch_idx, point in zip(point_batch_indices.tolist(), grounding_indices[point_batch_indices].tolist()):
-            state.grounding[batch_idx].point_indices.append(tuple(point))
-        for batch_idx, scores in mask_scores.items():
-            state.grounding[batch_idx].mask_indices.append(int(state.pooled_patch_index[batch_idx]))
-            state.grounding[batch_idx].mask_scores.append(scores)
-
-    @torch.no_grad()
-    def decode_grounding_step(
-        self,
-        current_ids: torch.LongTensor,
-        grounding_queries: tuple[torch.Tensor, ...],
-        state: Molmo3GroundingState,
-    ) -> None:
-        """Resolve the current ids and record their selections in `state`, which
-        [`Molmo3GroundingLogitsProcessor`] reads to constrain the next token."""
-        grounding_indices, end_of_list_probs = self.compute_grounding_indices(current_ids, grounding_queries, state)
-        mask_queries = grounding_queries[-1]
-        is_seg_mask = current_ids == self.config.seg_mask_id
-        mask_batch_indices = is_seg_mask.nonzero(as_tuple=True)[0]
-        mask_scores = {
-            batch_idx: self.mask_scores(mask_queries[batch_idx], batch_idx, state).cpu()
-            for batch_idx in mask_batch_indices.tolist()
-        }
-
-        self.update_state(state, current_ids, grounding_indices, end_of_list_probs, mask_scores)
-
 
 def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.LongTensor:
     """Contiguous runs of image (1) or video (2) tokens attend to each other bidirectionally, and a video starts a new
@@ -1241,7 +1231,7 @@ class Molmo3Model(Molmo2Model):
             of the prompt. Each selection is added to the embedding of the token after it.
         grounding_state (`Molmo3GroundingState`, *optional*):
             The pointing and segmentation state of a generation, created by [`~Molmo3ForConditionalGeneration.generate`].
-            Reset at prefill with the image side of the grounding head, and updated in place at every forward pass.
+            The forward pass returns the grounding image features at prefill and the queries for the last token.
         """
         # Both may be given: inputs_embeds are used as they are, and input_ids locate the image and grounding
         # tokens, which the grounding head needs
@@ -1272,14 +1262,15 @@ class Molmo3Model(Molmo2Model):
                 "bidirectionally. The processor returns them."
             )
 
-        image_features = token_pooling = subpatch_features = pooled_patch_offsets = None
+        image_features = patch_features = token_pooling = subpatch_features = pooled_patch_offsets = None
         if image_outputs is not None:
             image_features = torch.cat(image_outputs.pooler_output, dim=0).to(inputs_embeds.device)
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_features)
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features.to(inputs_embeds.dtype))
             if grounding_indices is not None or grounding_state is not None:
+                patch_features = image_outputs.patch_features.to(inputs_embeds.device)
                 token_pooling, subpatch_features, pooled_patch_offsets = self.grounding.get_subpatch_features(
-                    image_outputs.patch_features.to(inputs_embeds.device),
+                    patch_features,
                     image_outputs.token_pooling.to(inputs_embeds.device),
                     special_image_mask[..., 0],
                 )
@@ -1289,11 +1280,9 @@ class Molmo3Model(Molmo2Model):
         if subpatch_features is not None and grounding_indices is not None:
             previous_ids = F.pad(input_ids[:, :-1], [1, 0], value=-1)
             previous_grounding_indices = F.pad(grounding_indices[:, :-1], [0, 0, 1, 0], value=-1)
-        elif (
-            image_outputs is None and grounding_state is not None and grounding_state.image_encoder_output is not None
-        ):
-            previous_ids = grounding_state.last_ids[:, None]
-            previous_grounding_indices = grounding_state.last_grounding_indices[:, None]
+        elif image_outputs is None and grounding_state is not None and grounding_state.previous_ids is not None:
+            previous_ids = grounding_state.previous_ids[:, None]
+            previous_grounding_indices = grounding_state.previous_grounding_indices[:, None]
             image_encoder_output = grounding_state.image_encoder_output
             image_features = image_encoder_output.pooled_patch_features
             subpatch_features = image_encoder_output.subpatch_features
@@ -1335,22 +1324,17 @@ class Molmo3Model(Molmo2Model):
             **kwargs,
         )
 
-        grounding_queries = None
+        grounding_outputs = None
         if grounding_state is not None:
-            grounding_hidden_states = self.grounding.norm(outputs.pre_norm_last_hidden_state)
-            if image_outputs is not None and input_ids is not None:
-                grounding_state.reset(
-                    self.grounding.image_encoder(
-                        input_ids,
-                        grounding_hidden_states,
-                        image_features,
-                        image_outputs.patch_features.to(inputs_embeds.device),
-                        token_pooling,
-                        subpatch_features,
-                        pooled_patch_offsets,
-                    )
-                )
-            grounding_queries = self.grounding.head(grounding_hidden_states[:, -1])
+            grounding_outputs = self.grounding(
+                outputs.pre_norm_last_hidden_state,
+                input_ids=input_ids,
+                image_features=image_features,
+                patch_features=patch_features,
+                token_pooling=token_pooling,
+                subpatch_features=subpatch_features,
+                pooled_patch_offsets=pooled_patch_offsets,
+            )
 
         return Molmo3ModelOutputWithPast(
             last_hidden_state=outputs.last_hidden_state,
@@ -1358,7 +1342,7 @@ class Molmo3Model(Molmo2Model):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             image_outputs=mm_encoder_outputs.get("image"),
-            grounding_queries=grounding_queries,
+            grounding_outputs=grounding_outputs,
         )
 
 
@@ -1426,7 +1410,7 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
         mm_encoder_outputs: dict[str, Molmo3ImageFeaturesOutput] | None = None,
         grounding_state: Molmo3GroundingState | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalCausalLMOutputWithPast:
+    ) -> tuple | Molmo3CausalLMOutputWithPast:
         r"""
         image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the image crops or video frames.
@@ -1436,9 +1420,9 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
             of the prompt. Each selection is added to the embedding of the token after it.
         grounding_state (`Molmo3GroundingState`, *optional*):
             The pointing and segmentation state of a generation, created by [`~Molmo3ForConditionalGeneration.generate`].
-            Reset at prefill with the image side of the grounding head, and updated in place at every forward pass
-            with the selection of the last token. [`Molmo3GroundingLogitsProcessor`] reads it to constrain the next
-            token. The returned logits are not constrained.
+            The forward pass returns the grounding image features at prefill and the queries for the last token.
+            In a manual decoding loop, call `model.update_grounding_state(outputs, grounding_state)` before
+            applying logits processors or feeding the next token. `generate` does this automatically.
 
         Example:
 
@@ -1482,20 +1466,18 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
         hidden_states = slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
-        if grounding_state is not None and grounding_state.image_encoder_output is not None and input_ids is not None:
-            self.model.grounding.decode_grounding_step(input_ids[:, -1], outputs.grounding_queries, grounding_state)
-
         loss = None
         if labels is not None:
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.vocab_size, **kwargs)
 
-        return MultimodalCausalLMOutputWithPast(
+        return Molmo3CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             image_outputs=outputs.image_outputs,
+            grounding_outputs=outputs.grounding_outputs,
         )
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")

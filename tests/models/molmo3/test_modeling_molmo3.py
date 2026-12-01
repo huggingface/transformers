@@ -422,17 +422,28 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         static = model.generate(**inputs_dict, cache_implementation="static", **generation_kwargs)
         torch.testing.assert_close(torch.stack(static.scores), torch.stack(dynamic.scores))
 
-    # TODO: check if needed
     def test_generate_returns_grounding(self):
-        """`generate` with images returns one grounding per sequence; it records the pointing selections."""
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        """Generation resolves one point per sequence as it decodes the subpatch and location tokens."""
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
         model = Molmo3ForConditionalGeneration(config).to(torch_device).eval()
-        with torch.no_grad():
-            out = model.generate(**inputs_dict, max_new_tokens=5, do_sample=False, return_dict_in_generate=True)
-        self.assertEqual(len(out.grounding), inputs_dict["input_ids"].shape[0])
-        for grounding in out.grounding:
-            self.assertIsInstance(grounding.point_indices, list)
-            self.assertIsInstance(grounding.mask_indices, list)
+        input_ids = inputs["input_ids"]
+        input_ids[:, -1] = config.center_patch_id
+        continuation = [config.point_subpatch_id, config.point_loc_id, config.text_config.eos_token_id]
+
+        def allowed_tokens(batch_idx, sequence):
+            return [continuation[sequence.shape[0] - input_ids.shape[1]]]
+
+        output = model.generate(
+            **inputs,
+            max_new_tokens=3,
+            do_sample=False,
+            prefix_allowed_tokens_fn=allowed_tokens,
+            return_dict_in_generate=True,
+        )
+        self.assertEqual(len(output.grounding), input_ids.shape[0])
+        for grounding in output.grounding:
+            self.assertEqual(len(grounding.point_indices), 1)
+            self.assertEqual(grounding.mask_indices, [])
 
     def test_grounding_mixed_batch(self):
         """Decode a center point, a mask and an empty point list side by side."""
@@ -454,8 +465,13 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             state = Molmo3GroundingState()
             logits_processor = Molmo3GroundingLogitsProcessor(config, state, device=input_ids.device)
             output = model(**inputs, use_cache=True, grounding_state=state)
+            self.assertIsNone(state.previous_ids)
+            self.assertIsNone(state.image_encoder_output)
+            self.assertIsNotNone(output.grounding_outputs.image_encoder_output)
+            model.update_grounding_state(output, state)
+            self.assertIs(state.image_encoder_output, output.grounding_outputs.image_encoder_output)
             scores = logits_processor(input_ids, output.logits[:, -1])
-            self.assertEqual(state.last_grounding_indices.tolist(), [[3, -1, -1], [5, -1, -1], [-1, -1, -1]])
+            self.assertEqual(state.previous_grounding_indices.tolist(), [[3, -1, -1], [5, -1, -1], [-1, -1, -1]])
             self.assertEqual([g.grounding_end_prob for g in state.grounding], [None, 0.5, 1.0])
             self.assertEqual(state.rotate_by.tolist(), [0, 5, 0])
             self.assertEqual(scores[:2, config.text_config.eos_token_id].tolist(), [-torch.inf, -torch.inf])
@@ -466,9 +482,11 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                 [[config.point_subpatch_id], [config.seg_mask_id], [config.point_subpatch_id]]
             )
             output = model(input_ids=input_ids, cache=output.cache, grounding_state=state)
+            self.assertIsNone(output.grounding_outputs.image_encoder_output)
+            model.update_grounding_state(output, state)
             scores = logits_processor(input_ids, output.logits[:, -1])
-            self.assertEqual(state.last_grounding_indices[0].tolist(), [3, state.subpatch_index[0].item(), -1])
-            self.assertEqual(state.last_grounding_indices[1:].tolist(), [[-1, -1, -1], [-1, -1, -1]])
+            self.assertEqual(state.previous_grounding_indices[0].tolist(), [3, state.subpatch_index[0].item(), -1])
+            self.assertEqual(state.previous_grounding_indices[1:].tolist(), [[-1, -1, -1], [-1, -1, -1]])
             self.assertEqual(scores[[0, 2]].softmax(-1)[:, config.point_loc_id].tolist(), [1.0, 1.0])
             self.assertEqual([g.mask_indices for g in state.grounding], [[], [5], []])
             self.assertEqual(len(state.grounding[1].mask_scores), 1)
@@ -477,8 +495,9 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
                 [[config.point_loc_id], [config.point_patch_id], [config.text_config.eos_token_id]]
             )
             output = model(input_ids=input_ids, cache=output.cache, grounding_state=state)
+            model.update_grounding_state(output, state)
             scores = logits_processor(input_ids, output.logits[:, -1])
-            self.assertEqual(state.grounding[0].point_indices, [tuple(state.last_grounding_indices[0].tolist())])
+            self.assertEqual(state.grounding[0].point_indices, [tuple(state.previous_grounding_indices[0].tolist())])
             self.assertEqual(state.grounding[1].point_indices, [])
             self.assertEqual(state.grounding[2].point_indices, [])
             self.assertEqual(scores[0, config.center_patch_id].item(), -torch.inf)
