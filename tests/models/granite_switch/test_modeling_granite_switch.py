@@ -16,6 +16,8 @@
 import tempfile
 import unittest
 
+from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
+
 from transformers import is_torch_available
 from transformers.testing_utils import (
     Expectations,
@@ -77,6 +79,8 @@ if is_torch_available():
 # routing tests can write a readable prompt.
 ADAPTER_TOKEN_IDS = [95, 96]
 ADAPTER_SUBSTITUTE_TOKEN_IDS = [10, 11]
+# Label words of the probe slots in the probe tests: three single-token labels.
+PROBE_LABEL_TOKEN_IDS = [20, 21, 22]
 
 
 class GraniteSwitchModelTester(CausalLMModelTester):
@@ -171,7 +175,13 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
 
         # Without adapters there is no switch, so nothing is counted.
         config_dict = {**on_disk, "num_adapters": 0, "num_hidden_layers": num_decoder_layers}
-        for key in ("adapter_token_ids", "adapter_substitute_token_ids", "adapter_names", "adapter_ranks"):
+        for key in (
+            "adapter_token_ids",
+            "adapter_substitute_token_ids",
+            "adapter_names",
+            "adapter_ranks",
+            "adapter_kinds",
+        ):
             config_dict[key] = None
         config_dict.update(lora_target_modules=None, layer_types=None)
         plain = GraniteSwitchConfig(**config_dict)
@@ -493,6 +503,281 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
             dual_stream_logits = dual_stream_model(**inputs).logits
             single_stream_logits = single_stream_model(**inputs).logits
         torch.testing.assert_close(dual_stream_logits, single_stream_logits, rtol=0, atol=0)
+
+    def _probe_config(self, adapter_kinds, probe_read_layers=None, dual_stream=False):
+        tester = GraniteSwitchModelTester(self, dual_stream=dual_stream)
+        config, _ = tester.prepare_config_and_inputs_for_common()
+        config_dict = config.to_dict()
+        config_dict["adapter_kinds"] = adapter_kinds
+        config_dict["probe_label_token_ids"] = [
+            PROBE_LABEL_TOKEN_IDS if kind == "probe" else None for kind in adapter_kinds
+        ]
+        config_dict["probe_read_layers"] = probe_read_layers
+        return type(config)(**config_dict)
+
+    def _build_probe_model(self, adapter_kinds, probe_read_layers=None, dual_stream=False):
+        """
+        A causal LM whose slots are `adapter_kinds`, with random probe heads so verdicts differ, and random adapter
+        banks, including the probe slots' rows, so a probe token that ran an adapter would show.
+        """
+        model = GraniteSwitchForCausalLM(self._probe_config(adapter_kinds, probe_read_layers, dual_stream))
+        torch.manual_seed(0)
+        with torch.no_grad():
+            model.model.probe_head.weight.normal_()
+            model.model.probe_head.bias.normal_()
+            for name, parameter in model.named_parameters():
+                if ("_adapters." in name or "cross_stream" in name) and name.endswith("down_proj"):
+                    parameter.normal_(std=0.5)
+        return model.to(torch_device).eval()
+
+    def _as_base(self, model, input_ids):
+        """`input_ids` with every control token exchanged, so the whole sequence runs on the base model."""
+        switch = model.model.switch
+        return route_control_tokens(input_ids, switch.control_token_ids, switch.substitute_token_ids)[1]
+
+    def _assert_only_labels_survive(self, row_logits):
+        floor = torch.finfo(row_logits.dtype).min
+        is_label = torch.zeros(row_logits.shape[-1], dtype=torch.bool, device=row_logits.device)
+        is_label[PROBE_LABEL_TOKEN_IDS] = True
+        self.assertTrue(torch.all(row_logits[~is_label] == floor))
+        self.assertTrue(torch.all(row_logits[is_label] > floor))
+
+    def test_probe_head_is_built_only_with_a_probe_slot(self):
+        """A checkpoint of LoRA slots alone carries no probe head."""
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        self.assertEqual(config.adapter_kinds, ["lora", "lora"])
+        self.assertIsNone(GraniteSwitchModel(config).probe_head)
+
+        probe_head = self._build_probe_model(["lora", "probe"]).model.probe_head
+        self.assertEqual(probe_head.weight.shape, (2, 3, config.hidden_size))
+        self.assertEqual(probe_head.is_probe_slot.tolist(), [False, False, True])
+        self.assertEqual(probe_head.control_token_ids.tolist(), [ADAPTER_TOKEN_IDS[1]])
+
+    def test_probe_tokens_run_the_base_model(self):
+        """A token routed to a probe slot runs the base model, though the probe slot has adapter rows in the banks."""
+        model = self._build_probe_model(["lora", "probe"])
+        lora_token, probe_token = ADAPTER_TOKEN_IDS
+        switch = model.model.switch
+        adapter_indices, _ = route_control_tokens(
+            torch.tensor([[5, lora_token, 7, probe_token, 9]], device=torch_device),
+            switch.control_token_ids,
+            switch.substitute_token_ids,
+        )
+        lora_indices, probe_indices = model.model.probe_head.split_indices(adapter_indices)
+        self.assertEqual(lora_indices.tolist(), [[0, 1, 1, 0, 0]])
+        self.assertEqual(probe_indices.tolist(), [[0, 0, 0, 2, 2]])
+
+        input_ids = torch.tensor([[5, 7, 8, probe_token]], device=torch_device)
+        with torch.no_grad():
+            probed = model.model(input_ids=input_ids).last_hidden_state
+            base = model.model(input_ids=self._as_base(model, input_ids)).last_hidden_state
+        torch.testing.assert_close(probed, base, rtol=0, atol=0)
+
+    def test_probe_verdict_is_written_at_the_label_token_ids(self):
+        """The control token's logits hold the head's scores at the label ids and nothing else."""
+        for dual_stream in (False, True):
+            with self.subTest(dual_stream=dual_stream):
+                model = self._build_probe_model(["lora", "probe"], dual_stream=dual_stream)
+                input_ids = torch.tensor([[5, 7, 8, ADAPTER_TOKEN_IDS[1]]], device=torch_device)
+                with torch.no_grad():
+                    model_outputs = model.model(input_ids=input_ids)
+                    logits = model(input_ids=input_ids).logits
+
+                self.assertEqual(model_outputs.probe_indices.tolist(), [[0, 0, 0, 2]])
+                # On Shadow Residual the head reads the adapter stream, the one the LM head reads.
+                expected_scores = model.model.probe_head(
+                    model_outputs.last_hidden_state[0, -1:], torch.tensor([2], device=torch_device)
+                )
+                torch.testing.assert_close(logits[0, -1, PROBE_LABEL_TOKEN_IDS], expected_scores[0])
+                self._assert_only_labels_survive(logits[0, -1])
+                # Every other position is an ordinary language-model row.
+                self.assertTrue(torch.all(logits[0, :-1] > torch.finfo(logits.dtype).min))
+
+    def test_request_without_a_probe_token_is_untouched(self):
+        """Without a probe control token nothing is scored, on a checkpoint that has probe slots."""
+        model = self._build_probe_model(["lora", "probe"])
+        input_ids = torch.tensor([[5, ADAPTER_TOKEN_IDS[0], 7, 8]], device=torch_device)
+        with torch.no_grad():
+            model_outputs = model.model(input_ids=input_ids)
+            logits = model(input_ids=input_ids).logits
+        self.assertIsNone(model_outputs.probe_logits)
+        self.assertIsNone(model_outputs.probe_indices)
+        self.assertTrue(torch.all(logits > torch.finfo(logits.dtype).min))
+
+    def test_mixed_batch_rewrites_only_the_probe_row(self):
+        """Probe and generation requests share a batch; only the probe row's last logits change."""
+        model = self._build_probe_model(["lora", "probe"])
+        lora_token, probe_token = ADAPTER_TOKEN_IDS
+        input_ids = torch.tensor([[5, 7, 8, probe_token], [5, lora_token, 7, 8]], device=torch_device)
+        with torch.no_grad():
+            logits = model(input_ids=input_ids).logits
+            probe_logits = model(input_ids=input_ids[:1]).logits
+            generation_logits = model(input_ids=input_ids[1:]).logits
+        torch.testing.assert_close(logits[0, -1], probe_logits[0, -1], rtol=1e-5, atol=1e-5)
+        self._assert_only_labels_survive(logits[0, -1])
+        torch.testing.assert_close(logits[1], generation_logits[0], rtol=1e-5, atol=1e-5)
+
+    def test_probe_token_that_is_not_last_raises(self):
+        """The verdict replaces the control token's logits, so nothing may follow that token."""
+        model = self._build_probe_model(["lora", "probe"])
+        input_ids = torch.tensor([[5, ADAPTER_TOKEN_IDS[1], 7, 8]], device=torch_device)
+        with self.assertRaisesRegex(ValueError, "must be the last token"):
+            model(input_ids=input_ids)
+
+    def test_probe_token_before_right_padding_is_the_last_token(self):
+        """Padding does not count as following the control token, and the verdict stays at it."""
+        model = self._build_probe_model(["lora", "probe"])
+        input_ids = torch.tensor([[5, 7, ADAPTER_TOKEN_IDS[1], 0]], device=torch_device)
+        attention_mask = torch.tensor([[1, 1, 1, 0]], device=torch_device)
+        with torch.no_grad():
+            logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+        self._assert_only_labels_survive(logits[0, 2])
+        self.assertTrue(torch.all(logits[0, 3] > torch.finfo(logits.dtype).min))
+
+    def test_probe_verdict_survives_logits_to_keep(self):
+        """Generation keeps only the last position, which is exactly where the verdict is."""
+        model = self._build_probe_model(["lora", "probe"])
+        input_ids = torch.tensor([[5, 7, 8, ADAPTER_TOKEN_IDS[1]]], device=torch_device)
+        with torch.no_grad():
+            all_logits = model(input_ids=input_ids).logits
+            last_logits = model(input_ids=input_ids, logits_to_keep=1).logits
+        torch.testing.assert_close(last_logits[:, -1], all_logits[:, -1])
+        with self.assertRaisesRegex(ValueError, "logits_to_keep"):
+            model(input_ids=input_ids, logits_to_keep=torch.tensor([0, 1], device=torch_device))
+
+    def test_probe_reads_its_configured_layer(self):
+        """Each slot is scored on its own read layer: a decoder layer's output, or the final norm."""
+        model = self._build_probe_model(["probe", "probe"], probe_read_layers=[None, 0])
+        first_token, second_token = ADAPTER_TOKEN_IDS
+        input_ids = torch.tensor([[5, 7, first_token], [5, 7, second_token]], device=torch_device)
+        with torch.no_grad():
+            outputs = model.model(input_ids=input_ids, output_hidden_states=True)
+
+        probe_head = model.model.probe_head
+        final_read = probe_head(outputs.last_hidden_state[:1, -1], torch.tensor([1], device=torch_device))
+        # `hidden_states[0]` is the embedding output, so layer 0's output is entry 1.
+        layer_read = probe_head(outputs.hidden_states[1][1:, -1], torch.tensor([2], device=torch_device))
+        torch.testing.assert_close(outputs.probe_logits[:1, -1], final_read)
+        torch.testing.assert_close(outputs.probe_logits[1:, -1], layer_read)
+        self.assertTrue(torch.all(outputs.probe_logits[:, :-1] == 0))
+
+        final_read_of_second = probe_head(outputs.last_hidden_state[1:, -1], torch.tensor([2], device=torch_device))
+        self.assertFalse(torch.allclose(layer_read, final_read_of_second))
+
+    def test_probe_generates_a_label_word_then_decodes_as_the_base_model(self):
+        """The verdict is the first generated token, and decoding carries on from the cache on the base model."""
+        for dual_stream in (False, True):
+            with self.subTest(dual_stream=dual_stream):
+                model = self._build_probe_model(["lora", "probe"], dual_stream=dual_stream)
+                input_ids = torch.tensor([[5, 7, 8, ADAPTER_TOKEN_IDS[1]]], device=torch_device)
+                generated = model.generate(input_ids, max_new_tokens=4, do_sample=False, pad_token_id=0)
+                self.assertEqual(generated.shape, (1, 8))
+                self.assertIn(generated[0, 4].item(), PROBE_LABEL_TOKEN_IDS)
+
+                # The cache still routes the tokens after the verdict to the probe slot, which runs the base model,
+                # and nothing is scored there.
+                with torch.no_grad():
+                    cache = DynamicCache(config=model.config)
+                    model(input_ids, cache=cache)
+                    step = model.model(input_ids=generated[:, 4:], cache=cache)
+                    base = model.model(input_ids=self._as_base(model, generated)).last_hidden_state
+                self.assertIsNone(step.probe_indices)
+                self.assertEqual(cache.layers[0].get_switch_state().last().tolist(), [2])
+                torch.testing.assert_close(step.last_hidden_state, base[:, 4:], rtol=1e-4, atol=1e-4)
+
+    def test_probe_request_after_a_lora_turn_on_the_cache(self):
+        """A probe can close a conversation that ran an adapter: the verdict is read on the cached history."""
+        model = self._build_probe_model(["lora", "probe"], dual_stream=True)
+        lora_token, probe_token = ADAPTER_TOKEN_IDS
+        first_turn = torch.tensor([[5, lora_token, 7, 8, 9]], device=torch_device)
+        probe_turn = torch.tensor([[12, probe_token]], device=torch_device)
+        with torch.no_grad():
+            cache = DynamicCache(config=model.config)
+            model(first_turn, cache=cache)
+            step_logits = model(probe_turn, cache=cache).logits
+            full_logits = model(torch.cat([first_turn, probe_turn], 1)).logits
+        self._assert_only_labels_survive(step_logits[0, -1])
+        torch.testing.assert_close(step_logits, full_logits[:, -2:], rtol=1e-4, atol=1e-4)
+
+    def test_probe_static_cache_decode_compiles_without_graph_breaks_or_recompiles(self):
+        """A probe checkpoint's decode step is one graph too, whether or not the step holds a probe's control token."""
+        model = self._build_probe_model(["lora", "probe"], dual_stream=True)
+        lora_token, probe_token = ADAPTER_TOKEN_IDS
+        # A LoRA switch, then a probe request in the decode, its label word, and decoding on past it.
+        input_ids = torch.tensor([[5, 7, 8, 9, lora_token, 12, probe_token, 20, 13, 14]], device=torch_device)
+        prefill_length = 4
+        torch._dynamo.reset()
+        compiled = torch.compile(model, fullgraph=True, backend="eager")
+        logits = {}
+        with torch.no_grad():
+            for name, step_model in (("eager", model), ("compiled", compiled)):
+                cache = StaticCache(config=model.config, max_cache_len=input_ids.shape[1] + 4)
+                steps = [model(input_ids[:, :prefill_length], cache=cache).logits]
+                with torch._dynamo.config.patch(error_on_recompile=True):
+                    for position in range(prefill_length, input_ids.shape[1]):
+                        step = step_model(
+                            input_ids[:, position : position + 1],
+                            position_ids=torch.tensor([[position]], device=torch_device),
+                            cache=cache,
+                        )
+                        steps.append(step.logits)
+                logits[name] = torch.cat(steps, 1)
+        torch._dynamo.reset()
+        torch.testing.assert_close(logits["compiled"], logits["eager"], rtol=1e-4, atol=1e-4)
+        probe_position = input_ids[0].tolist().index(probe_token)
+        self._assert_only_labels_survive(logits["compiled"][0, probe_position])
+        self.assertTrue(torch.all(logits["compiled"][0, probe_position + 1 :] > torch.finfo(torch.float32).min))
+
+    def test_probe_checkpoint_round_trips(self):
+        """A Shadow Residual checkpoint with probes saves and reloads with its heads, so a reload scores identically."""
+        model = self._build_probe_model(["lora", "probe"], probe_read_layers=[None, 0], dual_stream=True)
+        input_ids = torch.tensor([[5, 7, 8, ADAPTER_TOKEN_IDS[1]]], device=torch_device)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir)
+            reloaded = GraniteSwitchForCausalLM.from_pretrained(tmp_dir).to(torch_device).eval()
+        self.assertEqual(reloaded.config.adapter_kinds, ["lora", "probe"])
+        self.assertEqual(reloaded.config.probe_read_layers, [None, 0])
+        self.assertTrue(reloaded.config.dual_stream)
+        with torch.no_grad():
+            torch.testing.assert_close(reloaded(input_ids=input_ids).logits, model(input_ids=input_ids).logits)
+
+    def test_probe_checkpoint_with_the_reference_kind_table_loads_cleanly(self):
+        """The reference implementation saves its probe-slot table as `switch.adapter_kind_lut`; it is config-derived."""
+        model = self._build_probe_model(["lora", "probe"])
+        state_dict = dict(model.state_dict())
+        state_dict["model.switch.adapter_kind_lut"] = torch.tensor([False, False, True])
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir, state_dict=state_dict)
+            reloaded, loading_info = GraniteSwitchForCausalLM.from_pretrained(tmp_dir, output_loading_info=True)
+        self.assertEqual(set(loading_info["unexpected_keys"]), set())
+        self.assertEqual(set(loading_info["missing_keys"]), set())
+        torch.testing.assert_close(reloaded.model.probe_head.weight, model.model.probe_head.weight.cpu())
+
+    def test_probe_config_validation(self):
+        """A probe slot that is not fully described is a load-time error, not wrong routing."""
+        config_dict = self._probe_config(["lora", "probe"]).to_dict()
+        num_hidden_layers = self.model_tester.num_hidden_layers
+
+        invalid_overrides = [
+            {"probe_label_token_ids": None},
+            {"probe_label_token_ids": [PROBE_LABEL_TOKEN_IDS, PROBE_LABEL_TOKEN_IDS]},
+            {"probe_label_token_ids": [None, []]},
+            {"probe_label_token_ids": [None, [-1, 20]]},
+            {"adapter_kinds": ["lora"]},
+            {"adapter_kinds": ["lora", "classifier"]},
+            {"probe_read_layers": [0, None]},
+            {"probe_read_layers": [None, num_hidden_layers]},
+        ]
+        for overrides in invalid_overrides:
+            with self.subTest(overrides=overrides), self.assertRaises(StrictDataclassClassValidationError):
+                GraniteSwitchConfig(**{**config_dict, **overrides})
+
+        # `bool` is an `int` subclass, but the field's strict typing already rejects `True` as a layer.
+        with self.assertRaises(StrictDataclassFieldValidationError):
+            GraniteSwitchConfig(**{**config_dict, "probe_read_layers": [None, True]})
+
+        # The last decoder layer is a valid read layer: the switch's layer slots are not decoder layers.
+        GraniteSwitchConfig(**{**config_dict, "probe_read_layers": [None, num_hidden_layers - 1]})
 
 
 @slow
