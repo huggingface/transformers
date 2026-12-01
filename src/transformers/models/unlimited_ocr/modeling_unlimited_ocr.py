@@ -60,7 +60,7 @@ from ...utils import (
     torch_int,
 )
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_unlimited_ocr import (
     UnlimitedOcrConfig,
@@ -1701,7 +1701,8 @@ def create_reference_sliding_window_causal_mask(
         attention_mask=attention_mask,
         cache=cache,
         position_ids=position_ids,
-        or_mask_function=prefill_mask_function,
+        # Flash Attention attends to the whole cache, which only keeps the prefill and the last window of states
+        or_mask_function=or_mask_function if is_flash_attention_requested(config) else prefill_mask_function,
         and_mask_function=and_mask_function,
         block_sequence_ids=block_sequence_ids,
         layer_idx=layer_idx,

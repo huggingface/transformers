@@ -53,7 +53,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_lo
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
 from .configuration_gemma3 import Gemma3Config, Gemma3TextConfig
@@ -517,7 +517,8 @@ class Gemma3TextModel(Gemma3PreTrainedModel):
             }
             sliding_mask_kwargs = mask_kwargs.copy()
 
-            if self.config.use_bidirectional_attention:
+            # Flash Attention already runs non-causal, with the same symmetric window on sliding layers
+            if self.config.use_bidirectional_attention and not is_flash_attention_requested(self.config):
                 mask_kwargs["or_mask_function"] = lambda *args: torch.tensor(True, dtype=torch.bool)
                 sliding_mask_kwargs["or_mask_function"] = _bidirectional_window_overlay(self.config.sliding_window)
 

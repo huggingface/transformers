@@ -764,6 +764,19 @@ def find_packed_sequence_indices(position_ids: torch.Tensor) -> torch.Tensor | N
     return packed_sequence_mask
 
 
+def _raise_if_flash_attention_drops_overlays(config: PreTrainedConfig, *overlays: Callable | torch.Tensor | None):
+    """
+    Raise if Flash Attention is requested with a mask overlay: Flash Attention only receives the padding mask, so it
+    would silently ignore it (see https://github.com/huggingface/transformers/issues/51561).
+    """
+    if is_flash_attention_requested(config) and any(overlay is not None for overlay in overlays):
+        raise ValueError(
+            "Flash Attention cannot handle mask overlays (`or_mask_function`, `and_mask_function` or `block_sequence_ids`), "
+            "so the attention pattern cannot be respected. You should use another `attn_implementation` when instantiating "
+            "the model"
+        )
+
+
 def _preprocess_mask_arguments(
     config: PreTrainedConfig,
     inputs_embeds: torch.Tensor,
@@ -961,6 +974,7 @@ def create_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     batch_size, dtype, device = inputs_embeds.shape[0], inputs_embeds.dtype, inputs_embeds.device
     mask_factory_function = causal_mask_function
@@ -1074,6 +1088,7 @@ def create_bidirectional_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function)
 
     embeds = encoder_hidden_states if encoder_hidden_states is not None else inputs_embeds
     batch_size, dtype = embeds.shape[0], embeds.dtype
@@ -1206,6 +1221,7 @@ def create_sliding_window_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     sliding_window = getattr(config, "sliding_window", None)
     if sliding_window is None:
@@ -1326,6 +1342,7 @@ def create_bidirectional_sliding_window_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function)
 
     sliding_window = getattr(config, "sliding_window", None)
     if sliding_window is None:
@@ -1442,6 +1459,7 @@ def create_chunked_causal_mask(
     )
     if early_exit:
         return attention_mask
+    _raise_if_flash_attention_drops_overlays(config, or_mask_function, and_mask_function, block_sequence_ids)
 
     chunk_size = getattr(config, "attention_chunk_size", None)
     if chunk_size is None:
