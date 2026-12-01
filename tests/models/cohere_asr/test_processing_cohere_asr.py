@@ -16,12 +16,13 @@ import unittest
 
 import numpy as np
 
-from transformers import AutoProcessor, is_torch_available
-from transformers.testing_utils import require_torch
+from transformers import PreTrainedTokenizerFast, is_torch_available
+from transformers.models.cohere_asr.processing_cohere_asr import LANGUAGES
+from transformers.testing_utils import require_tokenizers, require_torch
 
 
 if is_torch_available():
-    from transformers import CohereAsrProcessor
+    from transformers import CohereAsrFeatureExtractor, CohereAsrProcessor
 
 
 def get_prompt(language: str, punctuation: bool = True) -> list[str]:
@@ -39,13 +40,25 @@ def get_prompt(language: str, punctuation: bool = True) -> list[str]:
     ]
 
 
+def get_tokenizer() -> PreTrainedTokenizerFast:
+    # tiny word-level tokenizer holding the prompt tokens, as the checkpoint repo is gated
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    prompt = get_prompt("en") + [f"<|{language}|>" for language in LANGUAGES] + ["<|nopnc|>"]
+    vocab = {token: i for i, token in enumerate(dict.fromkeys(prompt + ["<unk>", "<pad>", "hello", "world"]))}
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.add_special_tokens([token for token in vocab if token.startswith("<|")])
+    return PreTrainedTokenizerFast(tokenizer_object=tokenizer, unk_token="<unk>", pad_token="<pad>")
+
+
+@require_tokenizers
 @require_torch
 class CohereAsrProcessorTest(unittest.TestCase):
-    checkpoint = "CohereLabs/cohere-transcribe-03-2026"
-
     @classmethod
     def setUpClass(cls):
-        cls.processor = AutoProcessor.from_pretrained(cls.checkpoint)
+        # NOTE: dummy processor since model is gated
+        cls.processor = CohereAsrProcessor(CohereAsrFeatureExtractor(), get_tokenizer())
         cls.audio = np.zeros(16000, dtype=np.float32)
 
     def tokens(self, ids):
