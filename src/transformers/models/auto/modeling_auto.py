@@ -533,6 +533,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("qwen4_exp", "Qwen4ExpModel"),
         ("qwen4_exp_text", "Qwen4ExpTextModel"),
         ("qwen4_exp_vision", "Qwen4ExpVisionModel"),
+        ("qwen_audio_jev", "QwenAudioJevForAudioDecision"),
         ("radio", "RadioModel"),
         ("recurrent_gemma", "RecurrentGemmaModel"),
         ("reformer", "ReformerModel"),
@@ -2201,6 +2202,7 @@ MODEL_FOR_DECISION_MAPPING_NAMES = OrderedDict(
         ("qwen3_5", "JevForDecision"),
         ("qwen3_5_moe", "JevForDecision"),
         ("qwen3_5_text", "JevForDecision"),
+        ("qwen_audio_jev", "QwenAudioJevForAudioDecision"),
     ]
 )
 
