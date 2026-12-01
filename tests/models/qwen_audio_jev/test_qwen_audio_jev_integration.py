@@ -9,10 +9,11 @@ import numpy as np
 import torch
 
 from transformers import AutoModelForDecision, AutoProcessor
-from transformers.testing_utils import require_torch_gpu, slow
+from transformers.testing_utils import require_av, require_torch_gpu, slow
 
 
 @slow
+@require_av
 @require_torch_gpu
 class QwenAudioJevIntegrationTest(unittest.TestCase):
     @torch.inference_mode()

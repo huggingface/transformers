@@ -11,8 +11,10 @@ BF16 weights occupy about 1.85 GB on disk, versus about 69.7 GB for the full mod
 Allow additional device memory for activations; disk size is not a VRAM guarantee.
 
 Use a complete local checkpoint with its aligned tokenizer, mel_filters.npz and
-safetensors. This processor reads local audio files with FFmpeg on PATH; it
-does not upload audio. The following example requires a BF16-capable CUDA GPU,
+safetensors. Install the optional PyAV audio decoder (`pip install av`).
+The processor decodes the first audio stream in a local file to 16 kHz mono;
+it does not launch a subprocess or open playlists, remote links, or secondary files.
+PCM WAV is a suitable first input. The following example requires a BF16-capable CUDA GPU,
 an absolute JEV_CHECKPOINT directory, and JEV_AUDIO pointing to a readable local
 clip. It does not fetch weights or execute checkpoint-provided Python code.
 
