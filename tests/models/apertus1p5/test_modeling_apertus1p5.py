@@ -138,29 +138,14 @@ class Apertus1p5Vision2TextModelTest(Apertus1p5ModelTestMixin, VLMModelTest, uni
         )
         torch.testing.assert_close(outputs.loss, expected_loss)
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip("The vision tokenizer does not record intermediate outputs")
-    def test_multimodal_outputs_are_returned(self):
+    def test_get_features_attentions(self, modality):
         pass
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip("The vision tokenizer does not record intermediate outputs")
-    def test_get_image_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The vision tokenizer does not record intermediate outputs")
-    def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("The tester has no audio in input dict")
-    def test_get_audio_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The tester has no audio in input dict")
-    def test_get_audio_features_attentions(self):
-        pass
-
-    @parameterized.expand([True, False, None])
-    @unittest.skip("The tester has no audio in input dict")
-    def test_get_audio_features_output(self, return_dict: bool | None):
+    def test_get_features_hidden_states(self, modality):
         pass
 
 
@@ -241,29 +226,14 @@ class Apertus1p5Audio2TextModelTest(Apertus1p5ModelTestMixin, ALMModelTest, unit
     def test_multimodal_outputs_are_returned(self):
         pass
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip("The audio tokenizer does not record intermediate outputs")
-    def test_get_audio_features_hidden_states(self):
+    def test_get_features_attentions(self, modality):
         pass
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip("The audio tokenizer does not record intermediate outputs")
-    def test_get_audio_features_attentions(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_attentions(self):
-        pass
-
-    @parameterized.expand([True, False, None])
-    @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_output(self, return_dict: bool | None):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_pooler_output(self):
+    def test_get_features_hidden_states(self, modality):
         pass
 
     @unittest.skip("The tester has no image in input dict")

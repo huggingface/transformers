@@ -491,10 +491,12 @@ class AlignModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
             self.assertDictEqual(config.text_config.to_dict(), text_config.to_dict())
 
     def _features_get_expected_num_attentions(self, modality, model_tester=None):
-        return sum(
-            math.ceil(self.model_tester.vision_model_tester.depth_coefficient * repeat)
-            for repeat in self.model_tester.vision_model_tester.num_block_repeats
-        )
+        if modality != "text":
+            return sum(
+                math.ceil(self.model_tester.vision_model_tester.depth_coefficient * repeat)
+                for repeat in self.model_tester.vision_model_tester.num_block_repeats
+            )
+        return super()._features_get_expected_num_attentions(modality, model_tester=model_tester)
 
     @slow
     def test_model_from_pretrained(self):

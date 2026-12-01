@@ -3391,10 +3391,10 @@ class ModelTesterMixin(
 
     def _check_image_features_shape(self, model_class, config, inputs_dict, outputs):
         last_hidden_state_shape = outputs.last_hidden_state.shape
-        batch_size = (
-            inputs_dict["pixel_values"].shape[0]
-            if "pixel_values" in inputs_dict
-            else inputs_dict["pixel_values_images"].shape[0]
+        batch_size = next(
+            inputs_dict[key].shape[0]
+            for key in ("pixel_values", "pixel_values_images", "flattened_patches")
+            if key in inputs_dict
         )
         self.assertEqual(
             last_hidden_state_shape[0],
@@ -3636,23 +3636,29 @@ class ModelTesterMixin(
         and should NEVER be skipped unless your model override beam-search expansion on `generate()`
         """
         for model_class in self.all_model_classes:
-            if not hasattr(model_class, f"get_{modality}_features"):
+            if not hasattr(model_class, f"get_{modality}_features") or model_class.__name__ not in get_values(
+                MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
+            ):
                 continue
-            if model_class.__name__ not in get_values(MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES):
-                continue
+
             config, inputs_dict = self._features_prepare_config_and_inputs(modality)
+            if len(inputs_dict) == 0:
+                self.skipTest(f"We didn't find any inputs for {modality}!")
+
             model = model_class(config).eval().to(torch_device)
             with torch.no_grad():
                 pooler_output = getattr(model, f"get_{modality}_features")(
                     **inputs_dict, return_dict=True
                 ).pooler_output
+
             if pooler_output is None:
                 continue
-            bs = self.model_tester.batch_size
+
+            batch_size = self.model_tester.batch_size
             self.assertEqual(
                 len(pooler_output),
-                bs,
-                f"`pooler_output` should have one entry per sample: {len(pooler_output)} != {bs}",
+                batch_size,
+                f"`pooler_output` should have one entry per sample: {len(pooler_output)} != {batch_size}",
             )
             self.assertEqual(
                 pooler_output[0].ndim,

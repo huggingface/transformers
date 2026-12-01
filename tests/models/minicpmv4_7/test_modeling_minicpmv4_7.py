@@ -255,7 +255,7 @@ class MiniCPMV4_7ModelTest(VLMModelTest, unittest.TestCase):
                 "pixel_values_videos": inputs_dict["pixel_values"],
                 "target_sizes_videos": inputs_dict["target_sizes"],
             }
-        return inputs_dict
+        return config, inputs_dict
 
     @unittest.skip(
         reason="NaViT packs all images into a single tensor (batch dim=1); "

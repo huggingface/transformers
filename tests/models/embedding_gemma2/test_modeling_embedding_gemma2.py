@@ -394,8 +394,8 @@ class EmbeddingGemma2ModelTest(ModelTesterMixin, unittest.TestCase):
                 "num_frames_per_video": num_frames_per_video,
             }
         else:
-            inputs = super()._features_prepare_config_and_inputs(modality)
-        return inputs
+            config, inputs = super()._features_prepare_config_and_inputs(modality)
+        return config, inputs
 
     @parameterized.expand([True, False, None])
     def test_get_image_features_output(self, return_dict: bool | None):

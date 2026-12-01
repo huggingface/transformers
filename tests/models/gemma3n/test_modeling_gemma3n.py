@@ -810,7 +810,6 @@ class Gemma3nVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unitt
         }
 
         self._test_eager_matches_sdpa_inference(
-            self,
             name,
             dtype,
             padding_side,

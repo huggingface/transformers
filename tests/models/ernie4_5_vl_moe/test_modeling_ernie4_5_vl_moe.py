@@ -129,6 +129,9 @@ class Ernie4_5_VLMoeModelTest(VLMModelTest, unittest.TestCase):
         but that method only prepared image inputs, i.e. where the temporal dimension in grid_thw is 1.
         This override prepares proper video inputs with 12 frames.
         """
+        if modality != "video":
+            return super()._features_prepare_config_and_inputs(modality)
+
         config = self.model_tester.get_config()
         patch_size = config.vision_config.patch_size
         batch_size = self.model_tester.batch_size

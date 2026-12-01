@@ -29,7 +29,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ... import test_modeling_common
+from ...test_modeling_mixins import test_pretraned_modeling
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -118,7 +118,7 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
             ]
 
         with patch.object(
-            test_modeling_common,
+            test_pretraned_modeling,
             "get_model_conversion_mapping",
             get_model_conversion_mapping_without_fp8_scale,
         ):

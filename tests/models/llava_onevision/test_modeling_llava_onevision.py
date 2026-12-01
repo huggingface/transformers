@@ -299,6 +299,9 @@ class LlavaOnevisionForConditionalGenerationModelTest(ModelTesterMixin, Generati
         The superclass method will rename "pixel_values" to "pixel_values_videos" automatically, but LlavaOnevision's
         `get_video_features` uses "pixel_values" as input, so we need to override the inputs accordingly.
         """
+        if modality != "video":
+            return super()._features_prepare_config_and_inputs(modality=modality)
+
         pixel_values_videos = floats_tensor(
             [
                 self.model_tester.batch_size,

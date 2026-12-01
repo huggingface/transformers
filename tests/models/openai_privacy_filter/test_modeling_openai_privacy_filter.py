@@ -193,7 +193,7 @@ class OpenAIPrivacyFilterModelTest(
     def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
         if dtype == "bf16":
             self.skipTest("Bf16 may cause biggers fluctuations when used in combination with float casting")
-        super().test_eager_matches_batched_and_grouped_inference(name, dtype)
+        self._test_eager_matches_batched_and_grouped_inference(name, dtype)
 
 
 @slow

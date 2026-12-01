@@ -208,7 +208,7 @@ class MiniMaxM3VLModelTest(VLMModelTest, unittest.TestCase):
         # tolerance. This is precision noise, not a logic mismatch (fp32 matches exactly).
         if dtype in ("fp16", "bf16"):
             self.skipTest("Low-precision float casting fluctuations across expert kernels exceed the 1e-4 tolerance")
-        super().test_eager_matches_batched_and_grouped_inference(name, dtype)
+        self._test_eager_matches_batched_and_grouped_inference(name, dtype)
 
     @unittest.skip(
         reason=(
