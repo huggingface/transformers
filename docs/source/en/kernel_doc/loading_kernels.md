@@ -54,6 +54,7 @@ PyTorch.
 | Rotary embeddings | `kernels-community/rotary` | `kernels-community/aiter-rope` | `kernels-community/rotary` |
 | Causal LM loss | `kernels-community/liger-kernels` | — | — |
 | Deformable attention | `kernels-community/deformable-detr` | `kernels-community/deformable-detr` | — |
+| Inkling 2 dynamic short conv | `kernels-community/dynamic-conv1d` | `kernels-community/dynamic-conv1d` | `kernels-community/dynamic-conv1d` |
 
 The table is not exhaustive. Models can register additional layers and functions, and some mappings are available only
 for specific execution modes.
