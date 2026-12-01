@@ -75,10 +75,6 @@ class GemmaQuantizer(HfQuantizer):
                 plan[name] = "replicate"
 
     def param_needs_quantization(self, model: "PreTrainedModel", param_name: str, **kwargs) -> bool:
-        # `QuantizedEmbedding` initializes `embedding_scale` with placeholder shape `(num_embeddings, 1)`,
-        # while pre-quantized checkpoints may store block-wise scales of shape `(num_embeddings, num_scales)`
-        # (e.g. per-layer embeddings with one scale per layer). Returning True here allows
-        # `set_param_for_module` to accept the checkpoint's scale shape without flagging a size mismatch.
         return param_name.endswith(".embedding_scale")
 
     @property
