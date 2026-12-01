@@ -2516,6 +2516,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                 attn_implementation="sdpa",
             )
 
+
 class ContinuousBatchingMemoryTests(unittest.TestCase):
     """Tests the detection of the CPU memory available to the process, with the /proc and /sys files faked."""
 
