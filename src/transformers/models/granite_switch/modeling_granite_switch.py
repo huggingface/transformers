@@ -255,6 +255,13 @@ class GraniteSwitchStaticLayer(StaticLayer):
                 getattr(self.switch_state, field.name).zero_()
             self.switch_state_length.zero_()
 
+    def crop(self, tokens_to_remove: int) -> None:
+        # Like the K/V, the buffers stay as they are and only the length rewinds, in place for the static address;
+        # the next update overwrites the stale positions.
+        super().crop(tokens_to_remove)
+        if self.switch_state is not None:
+            self.switch_state_length.sub_(abs(tokens_to_remove))
+
     def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
         super().reorder_cache(beam_idx)
         if self.switch_state is not None:
@@ -736,7 +743,6 @@ class GraniteSwitchRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -1199,7 +1205,8 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
 @auto_docstring
 class GraniteSwitchForCausalLM(GraniteSwitchPreTrainedModel, GenerationMixin):
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
-    _tp_plan = {"lm_head": "colwise_gather_output"}
+    # No TP plan, as the base model has none: sharding the tied head alone, over a replicated embedding, would gather
+    # `tp x vocab` logits.
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
     _fsdp_plan = {"lm_head": "keep_full_weight"}
 

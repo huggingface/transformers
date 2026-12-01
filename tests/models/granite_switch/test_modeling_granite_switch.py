@@ -13,8 +13,10 @@
 # limitations under the License.
 """Testing suite for the PyTorch Granite Switch model."""
 
+import itertools
 import tempfile
 import unittest
+from unittest import mock
 
 from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
 
@@ -115,6 +117,14 @@ class GraniteSwitchModelTester(CausalLMModelTester):
             kwargs["layer_types"] = ["full_attention"] * SWITCH_LAYER_SLOTS + self.layer_types
         return self.config_class(**kwargs)
 
+    def prepare_config_and_inputs(self):
+        # The common tests treat `input_ids` and their embeddings as interchangeable, which holds only without
+        # control tokens: embeddings carry no routing. Random ids hit a control token, so they are replaced.
+        config, input_ids, *rest = super().prepare_config_and_inputs()
+        for control_token_id in ADAPTER_TOKEN_IDS:
+            input_ids = torch.where(input_ids == control_token_id, torch.ones_like(input_ids), input_ids)
+        return config, input_ids, *rest
+
 
 @require_torch
 class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
@@ -133,6 +143,17 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip("The model has no tensor- or expert-parallel plan, so neither shards the adapter banks")
     def test_moe_parallel_plans_shard_experts(self):
         pass
+
+    def test_generate_continue_from_inputs_embeds(self):
+        # The continuation re-feeds the generated tokens as embeddings, which carry no routing, so a generated
+        # control token would switch the uninterrupted run and not the continued one.
+        generate = GraniteSwitchForCausalLM.generate
+        with mock.patch.object(
+            GraniteSwitchForCausalLM,
+            "generate",
+            lambda model, *args, **kwargs: generate(model, *args, suppress_tokens=ADAPTER_TOKEN_IDS, **kwargs),
+        ):
+            super().test_generate_continue_from_inputs_embeds()
 
     def test_reverse_loading_mapping(self):
         # The mapping covers both layouts, and only a Shadow Residual checkpoint has `cross_stream`,
@@ -357,15 +378,23 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         model = self._live_model()
         first, second = ADAPTER_TOKEN_IDS
         input_ids = torch.tensor([[5, first, 7, 8, second, 9, 12, first, 13, 14]], device=torch_device)
+        # The static cache is exactly as long as the sequence, so a state length that did not rewind would overflow.
+        caches = {
+            "dynamic": lambda config: DynamicCache(config=config),
+            "static": lambda config: StaticCache(config=config, max_cache_len=input_ids.shape[1]),
+        }
         with torch.no_grad():
             full = model(input_ids).logits
-            for tokens_to_remove in (1, 3, 6):
-                with self.subTest(tokens_to_remove=tokens_to_remove):
-                    cache = DynamicCache(config=model.config)
+            for (cache_name, make_cache), tokens_to_remove in itertools.product(caches.items(), (1, 3, 6)):
+                with self.subTest(cache=cache_name, tokens_to_remove=tokens_to_remove):
+                    cache = make_cache(model.config)
                     model(input_ids, cache=cache)
                     cache.crop(-tokens_to_remove)
                     kept = input_ids.shape[1] - tokens_to_remove
-                    self.assertEqual(cache.layers[0].get_switch_state().adapter_index.shape[1], kept)
+                    if cache_name == "dynamic":
+                        self.assertEqual(cache.layers[0].get_switch_state().adapter_index.shape[1], kept)
+                    else:
+                        self.assertEqual(cache.layers[0].switch_state_length.item(), kept)
                     tail = model(input_ids[:, kept:], cache=cache).logits
                     torch.testing.assert_close(tail, full[:, kept:], rtol=1e-4, atol=1e-4)
 

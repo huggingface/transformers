@@ -104,7 +104,6 @@ class GraniteSwitchConfig(PreTrainedConfig):
     ```"""
 
     model_type = "granite_switch"
-    keys_to_ignore_at_inference = ["cache"]
 
     # The parent's plans shard its expert bank, which this model does not have.
     base_model_tp_plan = None
