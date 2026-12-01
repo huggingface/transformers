@@ -980,30 +980,36 @@ class Molmo3GroundingEmbedding(nn.Module):
             pooled_patch_offsets (`torch.Tensor` of shape `(batch_size,)`):
                 Index in `image_features` of the first pooled patch of each sequence.
         """
-        # TODO: should we only return the embeddings to add and calculate input_embeds + grounding_embeds outside this module?
-        config = self.config
+        pooled_patch_mask, subpatch_mask, location_mask = self.get_grounding_masks(
+            previous_ids, previous_grounding_indices
+        )
         pooled_patch_index, subpatch_index, location = previous_grounding_indices.unbind(-1)
-        is_selected = pooled_patch_index >= 0
-        is_patch = is_patch_token(previous_ids, config)
-        is_subpatch = previous_ids == config.point_subpatch_id
-        is_location = previous_ids == config.point_loc_id
         inputs_embeds = inputs_embeds.clone()
 
-        batch_idx, seq_idx = (is_patch & is_selected).nonzero(as_tuple=True)
+        batch_idx, seq_idx = pooled_patch_mask.nonzero(as_tuple=True)
         features = image_features[pooled_patch_offsets[batch_idx] + pooled_patch_index[batch_idx, seq_idx]]
         inputs_embeds[batch_idx, seq_idx] += features.to(inputs_embeds.dtype)
 
-        batch_idx, seq_idx = (is_subpatch & is_selected).nonzero(as_tuple=True)
+        batch_idx, seq_idx = subpatch_mask.nonzero(as_tuple=True)
         features = subpatch_features[
             batch_idx, pooled_patch_index[batch_idx, seq_idx], subpatch_index[batch_idx, seq_idx]
         ]
         inputs_embeds[batch_idx, seq_idx] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
 
-        batch_idx, seq_idx = (is_location & (location >= 0)).nonzero(as_tuple=True)
-        inputs_embeds[batch_idx, seq_idx] += self.location_embedding(location[batch_idx, seq_idx]).to(
-            inputs_embeds.dtype
-        )
+        batch_idx, seq_idx = location_mask.nonzero(as_tuple=True)
+        features = self.location_embedding(location[batch_idx, seq_idx])
+        inputs_embeds[batch_idx, seq_idx] += features.to(inputs_embeds.dtype)
         return inputs_embeds
+
+    def get_grounding_masks(
+        self, previous_ids: torch.Tensor, previous_grounding_indices: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        pooled_patch_index, _, location = previous_grounding_indices.unbind(-1)
+        is_selected = pooled_patch_index >= 0
+        pooled_patch_mask = is_patch_token(previous_ids, self.config) & is_selected
+        subpatch_mask = (previous_ids == self.config.point_subpatch_id) & is_selected
+        location_mask = (previous_ids == self.config.point_loc_id) & (location >= 0)
+        return pooled_patch_mask, subpatch_mask, location_mask
 
 
 def apply_grounding_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
