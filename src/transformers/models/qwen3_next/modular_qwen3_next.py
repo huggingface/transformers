@@ -816,7 +816,6 @@ class Qwen3NextForCausalLM(MixtralForCausalLM):
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeCausalLMOutputWithPast:
@@ -845,7 +844,6 @@ class Qwen3NextForCausalLM(MixtralForCausalLM):
             inputs_embeds=inputs_embeds,
             labels=labels,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             logits_to_keep=logits_to_keep,
             **kwargs,
         )
