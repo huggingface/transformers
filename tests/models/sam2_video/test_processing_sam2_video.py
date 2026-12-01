@@ -14,6 +14,7 @@
 import unittest
 
 import numpy as np
+from parameterized import parameterized
 
 from transformers.testing_utils import (
     require_torch,
@@ -100,6 +101,22 @@ class Sam2VideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         for label in input_feat_extract.labels:
             self.assertEqual(label.shape, (256, 256))
+
+    @parameterized.expand([("points",), ("mask",)])
+    def test_separate_prompts_keep_both_objects_pending(self, second_prompt):
+        processor = self.get_processor()
+        session = processor.init_video_session()
+        points = {"input_points": [[[[8, 8]]]], "input_labels": [[[1]]], "original_size": (16, 16)}
+        processor.add_inputs_to_inference_session(session, frame_idx=0, obj_ids=1, **points)
+
+        if second_prompt == "mask":
+            second_inputs = {"input_masks": torch.ones((16, 16), dtype=torch.bool)}
+        else:
+            second_inputs = {**points, "input_points": [[[[4, 4]]]]}
+        processor.add_inputs_to_inference_session(session, frame_idx=0, obj_ids=2, **second_inputs)
+        processor.add_inputs_to_inference_session(session, frame_idx=0, obj_ids=1, **points)
+
+        self.assertEqual(session.obj_with_new_inputs, [1, 2])
 
     @require_torch
     def test_post_process_masks(self):
