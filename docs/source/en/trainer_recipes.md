@@ -25,7 +25,7 @@ Each recipe below demonstrates a specific [`Trainer`] feature: custom loss funct
 
 Pass [`~Trainer#compute_loss_func`] to [`Trainer`] to replace the default loss function. The function runs *after* the forward pass and only defines how loss is computed from the outputs. To modify the forward pass itself, [subclass](./trainer_customize#compute-loss) [`~Trainer.compute_loss`] instead.
 
-The custom loss function must have the following signature. The example below is for a causal language model.
+The custom loss function must accept `outputs`, `labels`, and `num_items_in_batch`. The example below computes the loss for a causal language model.
 
 ```py
 import torch.nn.functional as F
