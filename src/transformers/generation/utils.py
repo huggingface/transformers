@@ -3998,8 +3998,9 @@ class GenerationMixin(ContinuousMixin):
             model_kwargs=model_kwargs,
         )
 
-        # Make sure we can record past on the cache
-        cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
+        # The verification forward starts with tokens that are kept (the prompt, then the last accepted token), so
+        # rejecting all the candidates restores a state from inside that forward: record one more state than drafted
+        cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens + 1)
 
         # init values
         do_sample = generation_config.do_sample
