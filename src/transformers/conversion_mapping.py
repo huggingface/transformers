@@ -1140,21 +1140,13 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"(?<![a-z_])subpatch_loc_k\.w_out\.",
                 target_patterns="grounding.image_encoder.subpatch_location_k_mlp.down_proj.",
             ),
-            WeightConverter(
-                source_patterns="subpatch_loc_k.w_in1.weight",
-                target_patterns=[
-                    "grounding.image_encoder.subpatch_location_k_mlp.subpatch_up_proj.weight",
-                    "grounding.image_encoder.subpatch_location_k_mlp.subpatch_gate_proj.weight",
-                ],
-                operations=[Chunk(dim=0)],
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])subpatch_loc_k\.w_in1\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.subpatch_gate_up_proj.",
             ),
-            WeightConverter(
-                source_patterns="subpatch_loc_k.w_in2.weight",
-                target_patterns=[
-                    "grounding.image_encoder.subpatch_location_k_mlp.pooled_patch_up_proj.weight",
-                    "grounding.image_encoder.subpatch_location_k_mlp.pooled_patch_gate_proj.weight",
-                ],
-                operations=[Chunk(dim=0)],
+            WeightRenaming(
+                source_patterns=r"(?<![a-z_])subpatch_loc_k\.w_in2\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.pooled_patch_gate_up_proj.",
             ),
             # Grounding: the queries
             WeightRenaming(

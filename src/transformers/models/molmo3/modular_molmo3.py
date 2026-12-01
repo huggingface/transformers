@@ -573,14 +573,12 @@ class Molmo3GroundingKeyMLP(nn.Module):
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.pooled_patch_gate_proj = nn.Linear(
-            config.text_config.hidden_size, 2 * config.subpatch_hidden_size, bias=False
+        self.pooled_patch_gate_up_proj = nn.Linear(
+            config.text_config.hidden_size, 4 * config.subpatch_hidden_size, bias=False
         )
-        self.subpatch_gate_proj = nn.Linear(config.subpatch_hidden_size, 2 * config.subpatch_hidden_size, bias=False)
-        self.pooled_patch_up_proj = nn.Linear(
-            config.text_config.hidden_size, 2 * config.subpatch_hidden_size, bias=False
+        self.subpatch_gate_up_proj = nn.Linear(
+            config.subpatch_hidden_size, 4 * config.subpatch_hidden_size, bias=False
         )
-        self.subpatch_up_proj = nn.Linear(config.subpatch_hidden_size, 2 * config.subpatch_hidden_size, bias=False)
         self.act_fn = ACT2FN["silu"]
         # The keys of the subpatches, then those of the locations within them
         self.down_proj = nn.Linear(
@@ -589,8 +587,10 @@ class Molmo3GroundingKeyMLP(nn.Module):
         )
 
     def forward(self, pooled_patch_hidden_states: torch.Tensor, subpatch_features: torch.Tensor) -> torch.Tensor:
-        gate = self.pooled_patch_gate_proj(pooled_patch_hidden_states) + self.subpatch_gate_proj(subpatch_features)
-        up = self.pooled_patch_up_proj(pooled_patch_hidden_states) + self.subpatch_up_proj(subpatch_features)
+        gate_up = self.pooled_patch_gate_up_proj(pooled_patch_hidden_states) + self.subpatch_gate_up_proj(
+            subpatch_features
+        )
+        up, gate = gate_up.chunk(2, dim=-1)
         return self.down_proj(self.act_fn(gate) * up)
 
 
