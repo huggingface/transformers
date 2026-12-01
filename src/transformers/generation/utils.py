@@ -498,7 +498,7 @@ class DeferredStopCheck(StopCheck):
         for *_, copy_done in self.slots:
             copy_done.synchronize()
         steps_to_undo = 1 if self.stop_reported else 0
-        if self.streamer is not None and not steps_to_undo and not self.last_streamed:
+        if self.streamer is not None and not steps_to_undo and self.counter != 1:
             _, tokens_cpu, _ = self.slots[1]
             self.streamer.put(tokens_cpu.clone())
         if self.cache is not None:
