@@ -187,7 +187,7 @@ class Sam3Loss(nn.Module):
             1 - target_classes
         ) * (prob**self.ce_gamma)
 
-        if outputs.get("presence_logits") is not None and self.weight_dict["loss_presence"] > 0:
+        if self.weight_dict["loss_presence"] > 0:
             keep_loss = torch.tensor(
                 [len(t["boxes"]) > 0 for t in targets], dtype=loss_bce.dtype, device=loss_bce.device
             ).unsqueeze(-1)
@@ -198,9 +198,6 @@ class Sam3Loss(nn.Module):
 
     def loss_presence(self, outputs, targets, indices, num_boxes):
         """Compute focal presence loss indicating whether any target exists in each image."""
-        if outputs.get("presence_logits") is None:
-            return {"loss_presence": torch.tensor(0.0, device=outputs["logits"].device)}
-
         presence_logits = outputs["presence_logits"].reshape(-1, 1)
         presence_targets = torch.tensor(
             [len(t["boxes"]) > 0 for t in targets],
@@ -244,10 +241,7 @@ class Sam3Loss(nn.Module):
 
     def loss_masks(self, outputs, targets, indices, num_boxes):
         """Compute focal loss and dice loss for masks."""
-        src_masks = outputs.get("pred_masks")
-        if src_masks is None:
-            zero = torch.tensor(0.0, device=outputs["logits"].device, dtype=outputs["logits"].dtype)
-            return {"loss_mask": zero, "loss_dice": zero}
+        src_masks = outputs["pred_masks"]
 
         zero = src_masks.sum(dtype=torch.float32) * 0.0
         loss_mask = zero
@@ -379,9 +373,8 @@ def Sam3ForObjectDetectionLoss(
         "presence_logits": presence_logits,
     }
     auxiliary_outputs = None
-    if config.auxiliary_loss and outputs_class is not None and outputs_coord is not None:
-        aux_presence = outputs_presence[:-1] if outputs_presence is not None else None
-        auxiliary_outputs = _set_aux_loss(outputs_class[:-1], outputs_coord[:-1], aux_presence)
+    if config.auxiliary_loss:
+        auxiliary_outputs = _set_aux_loss(outputs_class[:-1], outputs_coord[:-1], outputs_presence[:-1])
         outputs_loss["auxiliary_outputs"] = auxiliary_outputs
 
     loss_dict = criterion(outputs_loss, labels)

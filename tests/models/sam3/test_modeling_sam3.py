@@ -299,7 +299,7 @@ class Sam3ModelTester:
             centers = torch.rand(num_boxes, 2, device=torch_device) * 0.6 + 0.2
             sizes = torch.rand(num_boxes, 2, device=torch_device) * 0.3 + 0.1
             boxes = torch.cat([centers, sizes], dim=-1)
-            # SAM3 mask decoder outputs masks at 1/4 of the input image resolution (stride 4)
+            # Any target mask spatial size works since the loss resizes predictions to match
             masks = (
                 torch.rand(num_boxes, self.image_size // 4, self.image_size // 4, device=torch_device) > 0.5
             ).float()
