@@ -60,8 +60,7 @@ from ...utils import (
     torch_compilable_check,
 )
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
-from ...utils.output_capturing import capture_outputs
+from ...utils.generic import no_inherit_decorator
 from ...video_utils import VideoInput, VideoMetadata
 from ..llama.modeling_llama import LlamaDecoderLayer
 from ..molmo2.configuration_molmo2 import (
@@ -419,9 +418,6 @@ class Molmo3Adapter(Molmo2Adapter):
 
         self.positional_embeddings = Molmo3PoolingPositionEmbedding(config)
 
-    @merge_with_config_defaults
-    @capture_outputs
-    @auto_docstring
     def forward(
         self,
         image_features: torch.Tensor,
@@ -485,10 +481,6 @@ class Molmo3TextModel(Molmo2TextModel):
         del self.rotary_emb_unscaled
         del self.rope_types
 
-    @merge_with_config_defaults
-    @capture_outputs
-    @auto_docstring
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
