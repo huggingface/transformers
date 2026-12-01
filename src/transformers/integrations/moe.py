@@ -115,7 +115,8 @@ def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 
     The sum uses reshape + sum rather than `index_add_`, which is non-deterministic on CUDA (atomicAdd) and accumulates
     in the output's low-precision dtype; reshape + sum accumulates in float32. Routers often return float32 weights,
     which would promote the whole (num_tokens * num_top_k, hidden_dim) product to float32, and its gradients with it,
-    so the sum runs in chunks of tokens: the same float32 sums, with only one chunk of them alive at a time.
+    so when gradients are needed the sum runs in chunks of tokens: the same float32 sums, with only one chunk of them
+    alive at a time.
 
     Args:
         rows (`torch.Tensor`): Expert outputs of shape (num_tokens, num_top_k, hidden_dim), in token order.
@@ -127,7 +128,7 @@ def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 
     num_top_k, hidden_dim = rows.shape[1:]
     itemsize = torch.promote_types(rows.dtype, weights.dtype).itemsize
     chunk = max(1, chunk_bytes // (num_top_k * hidden_dim * itemsize))
-    if torch.compiler.is_compiling() or rows.shape[0] <= chunk:
+    if torch.compiler.is_compiling() or not (rows.requires_grad or weights.requires_grad) or rows.shape[0] <= chunk:
         return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
     return torch.cat(
         [(r * w.unsqueeze(-1)).sum(dim=1).to(rows.dtype) for r, w in zip(rows.split(chunk), weights.split(chunk))]
