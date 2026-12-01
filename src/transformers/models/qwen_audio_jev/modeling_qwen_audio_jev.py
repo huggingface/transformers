@@ -1,4 +1,18 @@
-# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.txt.
+# Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Decision-model portions adapted from QwenAudio/Qwen-Audio-Jev (MIT); see LICENSE-Jev.txt.
 """HF-native frozen Qwen-Audio-3.1-Jev and Qwen-Audio-3.1-Jev-Tiny models."""
 
 from dataclasses import dataclass
@@ -7,11 +21,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from transformers import PreTrainedModel
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
-from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextModel
-from transformers.utils import ModelOutput
-
+from ...modeling_utils import PreTrainedModel
+from ...utils import ModelOutput
+from ..qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet, Qwen3_5TextModel, apply_mask_to_padding_states, l2norm
+from ..qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextModel, Qwen3_5MoeTopKRouter
 from .audio_jev import JevAudioAdaptor, JevAudioEncoder, JevTinyAudioEncoder
 from .configuration_qwen_audio_jev import QwenAudioJevConfig
 
@@ -28,6 +41,106 @@ class JevGatedRMSNorm(nn.Module):
         value = x.float()
         value = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + self.eps)
         return (value * self.weight.float() * F.silu(gate.float())).to(x.dtype)
+
+
+def _jev_chunk_delta(query, key, value, decay, beta):
+    """Inference-only torch fallback from Qwen3.5 in Transformers 5.3.0, used by the Jev checkpoints."""
+    chunk = 64
+    dtype = query.dtype
+    batch, length, heads, value_dim = value.shape
+    repeat = heads // key.shape[2]
+    if repeat > 1:
+        query = query.repeat_interleave(repeat, dim=2)
+        key = key.repeat_interleave(repeat, dim=2)
+    # The released model normalizes in projection dtype before the FP32 state updates.
+    query, key, value, decay, beta = (
+        x.transpose(1, 2).contiguous().float() for x in (l2norm(query), l2norm(key), value, decay, beta)
+    )
+    pad = (-length) % chunk
+    query, key, value = (F.pad(x, (0, 0, 0, pad)) for x in (query, key, value))
+    decay, beta = (F.pad(x, (0, pad)) for x in (decay, beta))
+    query = query * (key.shape[-1] ** -0.5)
+    key_beta, value_beta = key * beta.unsqueeze(-1), value * beta.unsqueeze(-1)
+    query, key, value_beta, key_beta = (
+        x.reshape(batch, heads, -1, chunk, x.shape[-1]) for x in (query, key, value_beta, key_beta)
+    )
+    decay = decay.reshape(batch, heads, -1, chunk).cumsum(-1)
+    pairwise = (decay.unsqueeze(-1) - decay.unsqueeze(-2)).tril().exp().tril()
+    upper = torch.ones(chunk, chunk, device=query.device, dtype=torch.bool).triu()
+    transform = -((key_beta @ key.transpose(-1, -2)) * pairwise).masked_fill(upper, 0)
+    # Explicit row substitution preserves the reference reduction order at BF16 rounding boundaries.
+    for i in range(1, chunk):
+        row = transform[..., i, :i].clone()
+        transform[..., i, :i] = row + (row.unsqueeze(-1) * transform[..., :i, :i]).sum(-2)
+    transform = transform + torch.eye(chunk, dtype=query.dtype, device=query.device)
+    values = transform @ value_beta
+    keys = transform @ (key_beta * decay.exp().unsqueeze(-1))
+    state = key.new_zeros(batch, heads, key.shape[-1], value_dim)
+    outputs = []
+    future = upper.triu(1)
+    for i in range(query.size(2)):
+        q, k, g = query[:, :, i], key[:, :, i], decay[:, :, i]
+        attn = (q @ k.transpose(-1, -2) * pairwise[:, :, i]).masked_fill(future, 0)
+        update = values[:, :, i] - keys[:, :, i] @ state
+        outputs.append((q * g.exp().unsqueeze(-1)) @ state + attn @ update)
+        state = (
+            state * g[..., -1, None, None].exp()
+            + (k * (g[..., -1:] - g).exp().unsqueeze(-1)).transpose(-1, -2) @ update
+        )
+    return torch.cat(outputs, dim=2)[:, :, :length].transpose(1, 2).contiguous().to(dtype)
+
+
+class JevGatedDeltaNet(Qwen3_5GatedDeltaNet):
+    """Jev consumes whole decision prefixes, including for its streaming markers; it never uses a decoder cache."""
+
+    def __init__(self, config, layer_idx):
+        super().__init__(config, layer_idx)
+        self.norm = JevGatedRMSNorm(self.head_v_dim, config.rms_norm_eps)
+
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
+        if cache is not None:
+            raise ValueError("Jev decision inference does not use a decoder cache")
+        x = apply_mask_to_padding_states(hidden_states, attention_mask)
+        batch, length, _ = x.shape
+        qkv = self.in_proj_qkv(x).transpose(1, 2)
+        qkv = F.silu(self.conv1d(qkv)[:, :, :length]).transpose(1, 2)
+        q, k, v = qkv.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        q, k = (t.reshape(batch, length, -1, self.head_k_dim) for t in (q, k))
+        v = v.reshape(batch, length, -1, self.head_v_dim)
+        decay = -self.A_log.float().exp() * F.softplus(self.in_proj_a(x).float() + self.dt_bias)
+        out = _jev_chunk_delta(q, k, v, decay, self.in_proj_b(x).sigmoid())
+        out = self.norm(out.reshape(-1, self.head_v_dim), self.in_proj_z(x).reshape(-1, self.head_v_dim))
+        return self.out_proj(out.reshape(batch, length, -1))
+
+
+class JevTopKRouter(Qwen3_5MoeTopKRouter):
+    def forward(self, hidden_states):
+        logits = F.linear(hidden_states.reshape(-1, self.hidden_dim), self.weight)
+        probs = logits.softmax(dim=-1, dtype=torch.float32)
+        weights, indices = probs.topk(self.top_k, dim=-1)
+        return probs, weights / weights.sum(dim=-1, keepdim=True), indices
+
+
+class JevRoutedExperts(nn.Module):
+    """Group the released experts by token and accumulate in FP32 in the original top-k order."""
+
+    def __init__(self, experts):
+        super().__init__()
+        self.gate_up_proj = experts.gate_up_proj
+        self.down_proj = experts.down_proj
+        self.act_fn = experts.act_fn
+
+    def forward(self, hidden_states, indices, weights):
+        num_tokens, top_k = indices.shape
+        ids, order = indices.flatten().sort()
+        offsets = ids.bincount(minlength=self.down_proj.size(0)).cumsum(0, dtype=torch.int32)
+        grouped = hidden_states[order // top_k]
+        # The reference fallback supports uneven (and empty) groups on pre-SM90 GPUs.
+        grouped_mm = torch.ops.transformers.grouped_mm_fallback
+        gate, up = grouped_mm(grouped, self.gate_up_proj.transpose(1, 2), offsets).chunk(2, dim=-1)
+        out = grouped_mm(self.act_fn(gate) * up, self.down_proj.transpose(1, 2), offsets)
+        weighted = out * weights.flatten()[order, None]
+        return weighted[order.argsort()].view(num_tokens, top_k, -1).sum(1).to(hidden_states.dtype)
 
 
 class JevDecisionHeads(nn.Module):
@@ -47,7 +160,7 @@ class JevModelOutput(ModelOutput):
 
 
 class QwenAudioJevForAudioDecision(PreTrainedModel):
-    config_class = QwenAudioJevConfig
+    config: QwenAudioJevConfig
     base_model_prefix = "language_model"
     _no_split_modules = [
         "Qwen3_5MoeDecoderLayer",
@@ -68,11 +181,12 @@ class QwenAudioJevForAudioDecision(PreTrainedModel):
             self.language_model = nn.Module()
             self.language_model.model = Qwen3_5MoeTextModel(config.text_config)
             self.audio_encoder = JevAudioEncoder(config.audio_config)
-        for layer in self._decoder.layers:
+        for index, layer in enumerate(self._decoder.layers):
             if hasattr(layer, "linear_attn"):
-                layer.linear_attn.norm = JevGatedRMSNorm(
-                    config.text_config.linear_value_head_dim, config.text_config.rms_norm_eps
-                )
+                layer.linear_attn = JevGatedDeltaNet(config.text_config, index)
+            if config.variant == "base":
+                layer.mlp.gate = JevTopKRouter(config.text_config)
+                layer.mlp.experts = JevRoutedExperts(layer.mlp.experts)
         self.audio_adaptor = JevAudioAdaptor(config.audio_config, config.hidden_size)
         self.jev_decision_head = JevDecisionHeads(config)
         self.post_init()
@@ -82,8 +196,6 @@ class QwenAudioJevForAudioDecision(PreTrainedModel):
         wants_info = kwargs.pop("output_loading_info", False)
         # Match the reference runtime without fetching optional Hub kernels.
         kwargs.setdefault("use_kernels", False)
-        # The reference MoE routes tokens per expert, including uneven or empty groups.
-        kwargs.setdefault("experts_implementation", "eager")
         mapping = kwargs.get("device_map")
         if mapping is not None:
             devices = set(mapping.values()) if isinstance(mapping, dict) else {mapping}

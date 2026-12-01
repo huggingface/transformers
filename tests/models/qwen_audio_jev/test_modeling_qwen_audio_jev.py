@@ -3,10 +3,15 @@ import unittest
 
 import torch
 
-from transformers import AutoConfig, AutoModel, AutoModelForDecision
+from tests.test_modeling_common import ModelTesterMixin
+from transformers import AutoConfig, AutoModel, AutoModelForDecision, QwenAudioJevForAudioDecision
 
 
 class QwenAudioJevTest(unittest.TestCase):
+    all_model_classes = (QwenAudioJevForAudioDecision,)
+    # Jev is a frozen, single-question decision model, not a trainable causal LM.
+    test_model_main_input_name = ModelTesterMixin.test_model_main_input_name
+
     def config(self, variant):
         return AutoConfig.for_model(
             "qwen_audio_jev",
@@ -46,6 +51,62 @@ class QwenAudioJevTest(unittest.TestCase):
         )
 
     @torch.inference_mode()
+    def test_grouped_linear_attention_chunk_boundary(self):
+        config = self.config("tiny")
+        config.text_config.linear_num_value_heads = 4
+        block = AutoModel.from_config(config)._decoder.layers[0].linear_attn.bfloat16().eval()
+        for param in block.parameters():
+            x = torch.arange(param.numel()).reshape(param.shape)
+            param.copy_(((x * 11 + 3) % 29 - 14) / 13)
+        x = torch.arange(67 * 16).reshape(1, 67, 16)
+        x = (((x * 7 + 1) % 37 - 18) / 17).bfloat16()
+        # Official BF16 torch fallback, grouped heads, both sides of its 64-token boundary.
+        expected = torch.tensor(
+            [
+                [1.2734375, 1.140625, 0.7265625, 0.490234375],
+                [0.380859375, 0.2353515625, -0.16015625, -0.455078125],
+                [0.333984375, 0.97265625, 1.5625, 2.328125],
+                [0.032958984375, 0.625, 1.1328125, 1.25],
+                [-0.640625, -0.6953125, -0.267578125, 0.279296875],
+            ]
+        )
+        torch.testing.assert_close(block(x)[0, [0, 62, 63, 64, 66], :4].float(), expected, rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_expert_weights_keep_softmax_precision(self):
+        config = self.config("base")
+        config.text_config.num_experts_per_tok = 2
+        router = AutoModel.from_config(config)._decoder.layers[0].mlp.gate.bfloat16()
+        router.weight.zero_()
+        router.weight[1, 0] = 0.5
+        inputs = torch.ones(1, 16, dtype=torch.bfloat16)
+        _, weights, selected = router(inputs)
+        expected = torch.tensor([[0.5, 0.0]]).softmax(-1)
+        self.assertEqual(selected.tolist(), [[1, 0]])
+        torch.testing.assert_close(weights, expected)
+
+    @torch.inference_mode()
+    def test_routed_experts_uneven_and_empty_groups(self):
+        config = self.config("base")
+        config.text_config.num_experts = 4
+        experts = AutoModel.from_config(config)._decoder.layers[0].mlp.experts.bfloat16().eval()
+        for weight in experts.parameters():
+            values = torch.arange(weight.numel()).reshape_as(weight)
+            weight.copy_(((values * 13 + 1) % 47 - 23) / 29)
+        tokens = ((torch.arange(48).view(3, 16) % 17 - 8) / 11).bfloat16()
+        indices = torch.tensor([[2, 0], [0, 3], [0, 2]])
+        weights = torch.tensor([[0.59, 0.41], [0.51, 0.49], [0.66, 0.34]])
+        expected = []
+        for token, ids, routing in zip(tokens, indices, weights):
+            contributions = []
+            for expert_id, probability in zip(ids, routing):
+                gate, up = (token @ experts.gate_up_proj[expert_id].T).chunk(2)
+                out = (torch.nn.functional.silu(gate) * up) @ experts.down_proj[expert_id].T
+                contributions.append(out.float() * probability)
+            expected.append(torch.stack(contributions).sum(0))
+        torch.testing.assert_close(experts(tokens, indices, weights), torch.stack(expected).bfloat16(), rtol=0, atol=0)
+
+    @torch.inference_mode()
     def test_auto_roundtrip(self):
         for variant in ("base", "tiny"):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as path:
@@ -61,6 +122,7 @@ class QwenAudioJevTest(unittest.TestCase):
                 before = model(**args)
                 model.save_pretrained(path)
                 loaded = AutoModelForDecision.from_pretrained(path, local_files_only=True, trust_remote_code=False)
+                self.assertIsInstance(loaded, self.all_model_classes)
                 after = loaded(**args)
                 for key, width in (("choice_logits", 64), ("score_logits", 10)):
                     self.assertEqual(after[key].shape, (1, width))

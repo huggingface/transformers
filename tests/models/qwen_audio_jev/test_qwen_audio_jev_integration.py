@@ -21,7 +21,7 @@ class QwenAudioJevIntegrationTest(unittest.TestCase):
         if not torch.cuda.is_bf16_supported():
             self.skipTest("The reference path uses BF16")
         repo = "FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny"
-        revision = "b79d29e675438737f2d1864c0c3c9b0e1f4b16cb"
+        revision = "63057b786f90c0faf5a98ffaa285e05c9bb76a5d"
         processor = AutoProcessor.from_pretrained(repo, revision=revision, trust_remote_code=False)
         model = AutoModelForDecision.from_pretrained(
             repo,
@@ -41,4 +41,5 @@ class QwenAudioJevIntegrationTest(unittest.TestCase):
             inputs = processor({"audio": str(path), "task": "noul", "question": "Is human speech present?"})
             logits = model(**inputs.to("cuda:0")).noul_logits
         self.assertEqual(tuple(logits.shape), (1,))
-        self.assertTrue(torch.isfinite(logits).all().item())
+        # Official BF16/SDPA reference on an L20Z; allow two BF16 ULPs across CUDA devices.
+        torch.testing.assert_close(logits.float().cpu(), torch.tensor([-3.375]), rtol=0, atol=0.03125)
