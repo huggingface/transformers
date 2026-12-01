@@ -1,3 +1,17 @@
+# Copyright 2026 The Qwen Team and the HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
 # Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.txt.
 """Pack an unlabeled audio request with the HF checkpoint tokenizer and mel resources."""
 
@@ -9,20 +23,30 @@ from pathlib import Path
 
 import torch
 
-from transformers import AutoTokenizer
-from transformers.feature_extraction_utils import BatchFeature
-from transformers.processing_utils import ProcessorMixin
-from transformers.utils.hub import cached_file
-
-from .protocol import bundle_for, normalize_request
-from .tokenization_jev import decision_token_id
+from ...feature_extraction_utils import BatchFeature
+from ...processing_utils import ProcessorMixin
+from ...utils import auto_docstring
+from ...utils.hub import cached_file
+from ..auto.tokenization_auto import AutoTokenizer
+from .protocol import bundle_for, decision_token_id, normalize_request
 
 
 AUDIO_MARKER = re.compile(r"<\|FUNAUDIO:([^|]+)\|>")
 
 
+@auto_docstring
 class QwenAudioJevProcessor(ProcessorMixin):
     def __init__(self, tokenizer, mel_filters_path, max_length=2048, *, audio_downsample=8, window_size=6000):
+        r"""
+        mel_filters_path (`str` or `Path`):
+            Local path to the checkpoint's mel filter bank.
+        max_length (`int`, *optional*, defaults to 2048):
+            Maximum packed prefix length, including audio placeholders.
+        audio_downsample (`int`, *optional*, defaults to 8):
+            Number of mel frames per decoder audio token within a window.
+        window_size (`int`, *optional*, defaults to 6000):
+            Maximum number of mel frames per acoustic encoder window.
+        """
         self.tokenizer = tokenizer
         self.decision_token_id = decision_token_id(tokenizer)
         self.mel_filters_path = Path(mel_filters_path).resolve()
@@ -89,7 +113,17 @@ class QwenAudioJevProcessor(ProcessorMixin):
         windows, tail = divmod(frames, self.window_size)
         return windows * ((self.window_size + rate - 1) // rate) + (tail + rate - 1) // rate
 
+    @auto_docstring
     def __call__(self, request, *, base_dir=None, return_tensors="pt"):
+        r"""
+        request (`dict`, `str` or `Path`):
+            An offline decision request or the local path to its JSON representation.
+        base_dir (`str` or `Path`, *optional*):
+            Directory for resolving relative audio paths in an in-memory request.
+
+        Returns:
+            [`BatchFeature`]: Token IDs, audio features and positions for one decision.
+        """
         if return_tensors != "pt":
             raise ValueError("QwenAudioJevProcessor returns PyTorch tensors")
         if isinstance(request, (str, Path)):

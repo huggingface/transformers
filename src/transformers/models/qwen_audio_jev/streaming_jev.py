@@ -3,17 +3,16 @@
 
 import torch
 
-from transformers.feature_extraction_utils import BatchFeature
-
+from ...feature_extraction_utils import BatchFeature
 from .protocol import (
     STREAMING_DECISION_TOKEN,
     _prompt_bundle,
     bundle_for,
+    decision_token_id,
     normalize_request,
     score_values_for,
     stream_step_for,
 )
-from .tokenization_jev import decision_token_id
 
 
 SAMPLE_RATE = 16000

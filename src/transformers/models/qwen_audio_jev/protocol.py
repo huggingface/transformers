@@ -15,6 +15,17 @@ DECISION_TOKEN = "<decide>"
 STREAMING_DECISION_TOKEN = "<decide_streaming>"
 
 
+def decision_token_id(tokenizer, token=DECISION_TOKEN):
+    encoded = tokenizer(token, add_special_tokens=False)["input_ids"]
+    marker = tokenizer.get_vocab().get(token)
+    if marker is None or encoded != [marker] or marker == tokenizer.unk_token_id:
+        raise ValueError(
+            f"The checkpoint tokenizer must encode {token} as one trained token; "
+            "use the tokenizer supplied with the aligned Jev checkpoint"
+        )
+    return marker
+
+
 def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 

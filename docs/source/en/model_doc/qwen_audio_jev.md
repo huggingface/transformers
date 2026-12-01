@@ -1,5 +1,7 @@
 # Qwen-Audio-Jev
 
+*This model was contributed to Hugging Face Transformers on 2026-12-01.*
+
 Qwen-Audio-Jev makes decisions about audio, not transcripts. Base uses a
 mixture-of-experts text decoder; Tiny uses a dense decoder. Both support choice
 among named options, a binary probability (Noul), and ordered scores. Only Tiny
@@ -43,3 +45,17 @@ and softmax on the active score levels of score_logits. For Tiny streaming use
 streaming_inputs from the model's streaming_jev module; it returns packed inputs
 and the original sample count. Each step covers 2560 mono samples at 16 kHz;
 the final partial step is rejected unless padding is explicitly enabled.
+
+## QwenAudioJevConfig
+
+[[autodoc]] QwenAudioJevConfig
+
+## QwenAudioJevProcessor
+
+[[autodoc]] QwenAudioJevProcessor
+    - __call__
+
+## QwenAudioJevForAudioDecision
+
+[[autodoc]] QwenAudioJevForAudioDecision
+    - forward

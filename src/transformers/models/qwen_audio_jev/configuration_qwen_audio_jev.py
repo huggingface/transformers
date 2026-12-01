@@ -1,9 +1,25 @@
+# Copyright 2026 The Qwen Team and the HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
 # Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.txt.
 """HF configuration for the complete audio encoder, backbone and decision heads."""
 
-from transformers import PreTrainedConfig
-from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+from huggingface_hub.dataclasses import strict
+
+from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...utils import auto_docstring
+from ..auto.configuration_auto import AutoConfig
 
 
 TINY_TEXT_CONFIG = {
@@ -47,27 +63,39 @@ TINY_AUDIO_CONFIG = {
 }
 
 
+@auto_docstring(checkpoint="FunAudioLLM/Qwen-Audio-3.1-Jev")
+@strict
 class QwenAudioJevConfig(PreTrainedConfig):
-    model_type = "qwen_audio_jev"
-    sub_configs = {"text_config": Qwen3_5MoeTextConfig}
+    r"""
+    audio_config (`dict`, *optional*):
+        Parameters of the acoustic encoder and audio-to-text adaptor.
+    variant (`str`, *optional*, defaults to `"base"`):
+        Selects the mixture-of-experts decoder (`"base"`) or the dense decoder (`"tiny"`).
+    max_choice_options (`int`, *optional*, defaults to 64):
+        Width of the choice head. Only the logits corresponding to the supplied options are used.
+    max_score_levels (`int`, *optional*, defaults to 10):
+        Width of the ordinal-score head.
+    """
 
-    def __init__(
-        self, text_config=None, audio_config=None, max_choice_options=64, max_score_levels=10, variant="base", **kwargs
-    ):
-        kwargs.pop("tie_word_embeddings", None)
-        super().__init__(tie_word_embeddings=False, **kwargs)
-        variant = {"qwen-audio-3.1-jev": "base", "qwen-audio-3.1-jev-tiny": "tiny"}.get(variant, variant)
+    model_type = "qwen_audio_jev"
+    sub_configs_defaults = {"text_config": SubConfigSpec(AutoConfig, model_type="qwen3_5_moe_text")}
+
+    text_config: PreTrainedConfig | dict | None = None
+    audio_config: dict | None = None
+    max_choice_options: int = 64
+    max_score_levels: int = 10
+    variant: str = "base"
+    tie_word_embeddings: bool = False
+
+    def __post_init__(self, **kwargs):
+        text_config = self.text_config
+        variant = {"qwen-audio-3.1-jev": "base", "qwen-audio-3.1-jev-tiny": "tiny"}.get(self.variant, self.variant)
         if variant not in ("base", "tiny"):
             raise ValueError("Unsupported Jev variant: " + str(variant))
         self.variant = variant
-        text_class = Qwen3_5MoeTextConfig if variant == "base" else Qwen3_5TextConfig
-        if (
-            isinstance(text_config, dict)
-            and text_config.get("model_type", text_class.model_type) != text_class.model_type
-        ):
-            raise ValueError(f"Incompatible language model configuration for Jev {variant}")
+        model_type = "qwen3_5_moe_text" if variant == "base" else "qwen3_5_text"
         if isinstance(text_config, PreTrainedConfig):
-            if not isinstance(text_config, text_class):
+            if text_config.model_type != model_type:
                 raise ValueError(f"Incompatible language model configuration for Jev {variant}")
             self.text_config = text_config
         else:
@@ -83,7 +111,10 @@ class QwenAudioJevConfig(PreTrainedConfig):
                     },
                 }
             )
-            self.text_config = text_class(**(dict(defaults) if text_config is None else text_config))
+            params = dict(defaults if text_config is None else text_config)
+            if params.pop("model_type", model_type) != model_type:
+                raise ValueError(f"Incompatible language model configuration for Jev {variant}")
+            self.text_config = AutoConfig.for_model(model_type, **params)
         self.text_config.use_cache = False
         self.audio_config = {
             "input_size": 128,
@@ -100,13 +131,12 @@ class QwenAudioJevConfig(PreTrainedConfig):
             "bin_threshold": 200,
             "max_windows_per_batch": 48,
             **(TINY_AUDIO_CONFIG if variant == "tiny" else {}),
-            **(audio_config or {}),
+            **(self.audio_config or {}),
         }
-        self.max_choice_options = max_choice_options
-        self.max_score_levels = max_score_levels
         self.hidden_size = self.text_config.hidden_size
-        if not 2 <= max_choice_options <= 64 or not 2 <= max_score_levels <= 10:
+        if not 2 <= self.max_choice_options <= 64 or not 2 <= self.max_score_levels <= 10:
             raise ValueError("Unsupported Jev decision-head dimensions")
+        super().__post_init__(**kwargs)
 
 
 __all__ = ["QwenAudioJevConfig"]

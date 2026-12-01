@@ -22,9 +22,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from ...modeling_utils import PreTrainedModel
-from ...utils import ModelOutput
-from ..qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet, Qwen3_5TextModel, apply_mask_to_padding_states, l2norm
-from ..qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTextModel, Qwen3_5MoeTopKRouter
+from ...utils import ModelOutput, auto_docstring
+from ..auto.modeling_auto import AutoModel
 from .audio_jev import JevAudioAdaptor, JevAudioEncoder, JevTinyAudioEncoder
 from .configuration_qwen_audio_jev import QwenAudioJevConfig
 
@@ -52,7 +51,11 @@ def _jev_chunk_delta(query, key, value, decay, beta):
     if repeat > 1:
         query = query.repeat_interleave(repeat, dim=2)
         key = key.repeat_interleave(repeat, dim=2)
+
     # The released model normalizes in projection dtype before the FP32 state updates.
+    def l2norm(x):
+        return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + 1e-6)
+
     query, key, value, decay, beta = (
         x.transpose(1, 2).contiguous().float() for x in (l2norm(query), l2norm(key), value, decay, beta)
     )
@@ -90,17 +93,27 @@ def _jev_chunk_delta(query, key, value, decay, beta):
     return torch.cat(outputs, dim=2)[:, :, :length].transpose(1, 2).contiguous().to(dtype)
 
 
-class JevGatedDeltaNet(Qwen3_5GatedDeltaNet):
+class JevGatedDeltaNet(nn.Module):
     """Jev consumes whole decision prefixes, including for its streaming markers; it never uses a decoder cache."""
 
-    def __init__(self, config, layer_idx):
-        super().__init__(config, layer_idx)
-        self.norm = JevGatedRMSNorm(self.head_v_dim, config.rms_norm_eps)
+    def __init__(self, block, eps):
+        super().__init__()
+        self.head_k_dim, self.head_v_dim = block.head_k_dim, block.head_v_dim
+        self.key_dim, self.value_dim = block.key_dim, block.value_dim
+        self.in_proj_qkv, self.in_proj_z = block.in_proj_qkv, block.in_proj_z
+        self.in_proj_a, self.in_proj_b = block.in_proj_a, block.in_proj_b
+        self.conv1d, self.out_proj = block.conv1d, block.out_proj
+        self.A_log, self.dt_bias = block.A_log, block.dt_bias
+        self.norm = JevGatedRMSNorm(self.head_v_dim, eps)
 
     def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if cache is not None:
             raise ValueError("Jev decision inference does not use a decoder cache")
-        x = apply_mask_to_padding_states(hidden_states, attention_mask)
+        x = (
+            hidden_states
+            if attention_mask is None
+            else (hidden_states * attention_mask[:, :, None]).to(hidden_states.dtype)
+        )
         batch, length, _ = x.shape
         qkv = self.in_proj_qkv(x).transpose(1, 2)
         qkv = F.silu(self.conv1d(qkv)[:, :, :length]).transpose(1, 2)
@@ -113,7 +126,11 @@ class JevGatedDeltaNet(Qwen3_5GatedDeltaNet):
         return self.out_proj(out.reshape(batch, length, -1))
 
 
-class JevTopKRouter(Qwen3_5MoeTopKRouter):
+class JevTopKRouter(nn.Module):
+    def __init__(self, router):
+        super().__init__()
+        self.top_k, self.hidden_dim, self.weight = router.top_k, router.hidden_dim, router.weight
+
     def forward(self, hidden_states):
         logits = F.linear(hidden_states.reshape(-1, self.hidden_dim), self.weight)
         probs = logits.softmax(dim=-1, dtype=torch.float32)
@@ -151,41 +168,48 @@ class JevDecisionHeads(nn.Module):
         self.score = nn.Linear(config.hidden_size, config.max_score_levels)
 
 
+@auto_docstring(custom_intro="Raw decisions at the requested positions in the audio prefix.")
 @dataclass
 class JevModelOutput(ModelOutput):
+    r"""
+    choice_logits (`torch.FloatTensor`):
+        Unnormalized scores over choice options.
+    noul_logits (`torch.FloatTensor`):
+        Binary proposition logits before sigmoid.
+    score_logits (`torch.FloatTensor`):
+        Unnormalized scores over ordered levels.
+    decision_state (`torch.FloatTensor`):
+        Decoder hidden states used by all three decision heads.
+    """
+
     choice_logits: torch.Tensor | None = None
     noul_logits: torch.Tensor | None = None
     score_logits: torch.Tensor | None = None
     decision_state: torch.Tensor | None = None
 
 
+@auto_docstring(custom_intro="Frozen Jev audio decision model with choice, binary and ordinal heads.")
 class QwenAudioJevForAudioDecision(PreTrainedModel):
     config: QwenAudioJevConfig
     base_model_prefix = "language_model"
-    _no_split_modules = [
-        "Qwen3_5MoeDecoderLayer",
-        "Qwen3_5DecoderLayer",
-        "Qwen3DecoderLayer",
-        "AudioEncoderLayer",
-        "AudioAdaptorLayer",
-    ]
+    _no_split_modules = ["JevGatedDeltaNet", "JevRoutedExperts"]
     _supports_sdpa = True
 
-    def __init__(self, config):
+    def __init__(self, config: QwenAudioJevConfig):
         super().__init__(config)
         if config.variant == "tiny":
-            self.language_model = Qwen3_5TextModel(config.text_config)
+            self.language_model = AutoModel.from_config(config.text_config)
             self.audio_encoder = JevTinyAudioEncoder(config.audio_config)
         else:
             # Preserve the MoE checkpoint key prefix without constructing an AR head.
             self.language_model = nn.Module()
-            self.language_model.model = Qwen3_5MoeTextModel(config.text_config)
+            self.language_model.model = AutoModel.from_config(config.text_config)
             self.audio_encoder = JevAudioEncoder(config.audio_config)
-        for index, layer in enumerate(self._decoder.layers):
+        for layer in self._decoder.layers:
             if hasattr(layer, "linear_attn"):
-                layer.linear_attn = JevGatedDeltaNet(config.text_config, index)
+                layer.linear_attn = JevGatedDeltaNet(layer.linear_attn, config.text_config.rms_norm_eps)
             if config.variant == "base":
-                layer.mlp.gate = JevTopKRouter(config.text_config)
+                layer.mlp.gate = JevTopKRouter(layer.mlp.gate)
                 layer.mlp.experts = JevRoutedExperts(layer.mlp.experts)
         self.audio_adaptor = JevAudioAdaptor(config.audio_config, config.hidden_size)
         self.jev_decision_head = JevDecisionHeads(config)
@@ -253,6 +277,7 @@ class QwenAudioJevForAudioDecision(PreTrainedModel):
             torch.cat([outputs[key] for key in sorted(outputs) if key[0] == index]) for index in range(len(speech))
         ]
 
+    @auto_docstring
     def forward(
         self,
         input_ids,
@@ -264,7 +289,19 @@ class QwenAudioJevForAudioDecision(PreTrainedModel):
         position_ids=None,
         decision_positions=None,
         **kwargs,
-    ):
+    ) -> JevModelOutput:
+        r"""
+        speech (`list[torch.Tensor]`):
+            One tensor of shape `(frames, mel_bins)` per packed audio attachment.
+        feature_beg (`list[int]`):
+            Starting token index of each audio span.
+        fake_token_len (`list[int]`):
+            Number of audio placeholder tokens in each span.
+        decision_position (`int`, *optional*):
+            Token index of a single offline decision.
+        decision_positions (`list[int]`, *optional*):
+            Increasing decision marker indices for Tiny streaming, instead of `decision_position`.
+        """
         if self.training or torch.is_grad_enabled():
             raise RuntimeError("Jev inference requires eval() and disabled gradients")
         if kwargs or input_ids.ndim != 2 or input_ids.shape[0] != 1:
