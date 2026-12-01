@@ -110,7 +110,12 @@ def _batched_linear(
 
 
 def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 2**28) -> torch.Tensor:
-    """Sum each token's expert outputs weighted by their routing weights, in chunks of tokens.
+    """Sum each token's expert outputs weighted by their routing weights.
+
+    The sum uses reshape + sum rather than `index_add_`, which is non-deterministic on CUDA (atomicAdd) and accumulates
+    in the output's low-precision dtype; reshape + sum accumulates in float32. Routers often return float32 weights,
+    which would promote the whole (num_tokens * num_top_k, hidden_dim) product to float32, and its gradients with it,
+    so the sum runs in chunks of tokens: the same float32 sums, with only one chunk of them alive at a time.
 
     Args:
         rows (`torch.Tensor`): Expert outputs of shape (num_tokens, num_top_k, hidden_dim), in token order.
@@ -119,8 +124,6 @@ def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 
     Returns:
         `torch.Tensor`: Output of shape (num_tokens, hidden_dim), in the dtype of `rows`.
     """
-    # Routers often return float32 weights, which would promote the whole (S, hidden_dim) product to float32 (and
-    # its gradients with it). Chunking keeps the same float32 sums while only one chunk of them is alive at a time.
     num_top_k, hidden_dim = rows.shape[1:]
     itemsize = torch.promote_types(rows.dtype, weights.dtype).itemsize
     chunk = max(1, chunk_bytes // (num_top_k * hidden_dim * itemsize))
@@ -195,10 +198,6 @@ def batched_mm_experts_forward(
         # Zero weights already drop these from the output; the mask keeps them out of the router gradient.
         sample_weights = sample_weights.masked_fill(sentinel_mask, 0.0)
 
-    # Accumulate results using deterministic reshape+sum instead of index_add_
-    # index_add_ with duplicate indices is non-deterministic on CUDA due to atomicAdd
-    # index_add_ accumulates in-place using the dtype of the output tensor (fp16/bf16)
-    # reshape+sum accumulates in fp32 which is more stable for low precision training/inference.
     final_hidden_states = _weighted_sum(
         proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
     )
@@ -550,10 +549,6 @@ def grouped_mm_experts_forward(
         inv_perm[perm] = torch.arange(perm.size(0), device=device)
         proj_out = proj_out[inv_perm]  # (S, hidden_dim)
 
-    # Accumulate results using deterministic reshape+sum instead of index_add_
-    # index_add_ with duplicate indices is non-deterministic on CUDA due to atomicAdd
-    # index_add_ accumulates in-place using the dtype of the output tensor (fp16/bf16)
-    # reshape+sum accumulates in fp32 which is more stable for low precision training/inference.
     final_hidden_states = _weighted_sum(
         proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
     )
