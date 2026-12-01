@@ -19,7 +19,6 @@ import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
 
-from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPastAndCrossAttentions, Seq2SeqLMOutput
@@ -30,7 +29,6 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..m2m_100.configuration_m2m_100 import M2M100Config
 from ..m2m_100.modeling_m2m_100 import (
-    M2M100Attention,
     M2M100Decoder,
     M2M100DecoderLayer,
     M2M100Encoder,
@@ -69,8 +67,9 @@ class IndicTrans2Config(M2M100Config):
     ```"""
 
     model_type = "indictrans2"
-    # Differs from M2M100: `hidden_size` is a real field, so it is no longer an alias of `d_model`.
+    # M2M100 declares `d_model` and aliases `hidden_size` onto it; IndicTrans2 does the reverse (as PP-DocLayoutV4).
     attribute_map = {
+        "d_model": "hidden_size",
         "num_attention_heads": "encoder_attention_heads",
         "num_hidden_layers": "encoder_layers",
     }
@@ -91,7 +90,7 @@ class IndicTrans2Config(M2M100Config):
     dropout: float | int = 0.2
     attention_dropout: float | int = 0.0
     layernorm_embedding: bool = True
-    # This removes the inherited `d_model` field rather than declaring one (same as PP-DocLayoutV4).
+    # This removes the inherited `d_model` field rather than declaring one; it stays readable as an alias.
     d_model = AttributeError()  # trf-ignore: TRF023
     # Every released checkpoint scales the embeddings by sqrt(hidden_size), so the switch is removed.
     scale_embedding = AttributeError()
@@ -105,63 +104,12 @@ class IndicTrans2SinusoidalPositionalEmbedding(M2M100SinusoidalPositionalEmbeddi
     pass
 
 
-class IndicTrans2Attention(M2M100Attention):
+class IndicTrans2EncoderLayer(M2M100EncoderLayer):
     pass
 
 
-class IndicTrans2EncoderLayer(M2M100EncoderLayer):
-    # Differs from M2M100 only by reading `config.hidden_size` instead of `config.d_model`.
-    def __init__(self, config: IndicTrans2Config):
-        nn.Module.__init__(self)
-        self.embed_dim = config.hidden_size
-
-        self.self_attn = IndicTrans2Attention(
-            embed_dim=self.embed_dim,
-            num_heads=config.encoder_attention_heads,
-            dropout=config.attention_dropout,
-            config=config,
-        )
-        self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.dropout = config.dropout
-        self.activation_fn = ACT2FN[config.activation_function]
-        self.activation_dropout = config.activation_dropout
-        self.fc1 = nn.Linear(self.embed_dim, config.encoder_ffn_dim)
-        self.fc2 = nn.Linear(config.encoder_ffn_dim, self.embed_dim)
-        self.final_layer_norm = nn.LayerNorm(self.embed_dim)
-
-
 class IndicTrans2DecoderLayer(M2M100DecoderLayer):
-    # Differs from M2M100 only by reading `config.hidden_size` instead of `config.d_model`.
-    def __init__(self, config: IndicTrans2Config, layer_idx: int | None = None):
-        nn.Module.__init__(self)
-        self.embed_dim = config.hidden_size
-
-        self.self_attn = IndicTrans2Attention(
-            embed_dim=self.embed_dim,
-            num_heads=config.decoder_attention_heads,
-            dropout=config.attention_dropout,
-            is_decoder=True,
-            is_causal=True,
-            config=config,
-            layer_idx=layer_idx,
-        )
-        self.dropout = config.dropout
-        self.activation_fn = ACT2FN[config.activation_function]
-        self.activation_dropout = config.activation_dropout
-
-        self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.encoder_attn = IndicTrans2Attention(
-            self.embed_dim,
-            config.decoder_attention_heads,
-            dropout=config.attention_dropout,
-            is_decoder=True,
-            config=config,
-            layer_idx=layer_idx,
-        )
-        self.encoder_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.fc1 = nn.Linear(self.embed_dim, config.decoder_ffn_dim)
-        self.fc2 = nn.Linear(config.decoder_ffn_dim, self.embed_dim)
-        self.final_layer_norm = nn.LayerNorm(self.embed_dim)
+    pass
 
 
 class IndicTrans2PreTrainedModel(M2M100PreTrainedModel):
@@ -389,12 +337,8 @@ class IndicTrans2ForConditionalGeneration(M2M100ForConditionalGeneration):
     _tied_weights_keys = {"lm_head.weight": "model.decoder.embed_tokens.weight"}
 
     def __init__(self, config: IndicTrans2Config):
-        IndicTrans2PreTrainedModel.__init__(self, config)
-        self.model = IndicTrans2Model(config)
+        super().__init__(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-
-        # Initialize weights and apply final processing
-        self.post_init()
 
     # Differs from M2M100 only in the docstring example.
     def forward(
@@ -402,18 +346,6 @@ class IndicTrans2ForConditionalGeneration(M2M100ForConditionalGeneration):
         **super_kwargs,
     ) -> tuple[torch.Tensor] | Seq2SeqLMOutput:
         r"""
-        decoder_input_ids (`torch.LongTensor` of shape `(batch_size, target_sequence_length)`, *optional*):
-            Indices of decoder input sequence tokens in the target vocabulary.
-
-            [What are decoder input IDs?](../glossary#decoder-input-ids)
-
-            IndicTrans2 uses the `eos_token_id` as the starting token for `decoder_input_ids` generation. If
-            `cache` is used, optionally only the last `decoder_input_ids` have to be input (see
-            `cache`).
-        decoder_attention_mask (`torch.LongTensor` of shape `(batch_size, target_sequence_length)`, *optional*):
-            Default behavior: generate a tensor that ignores pad tokens in `decoder_input_ids`. Causal mask will also
-            be used by default.
-
         Example Translation:
 
         ```python

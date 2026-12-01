@@ -314,7 +314,7 @@ class IndicTrans2Attention(nn.Module):
 class IndicTrans2EncoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: IndicTrans2Config):
         super().__init__()
-        self.embed_dim = config.hidden_size
+        self.embed_dim = config.d_model
 
         self.self_attn = IndicTrans2Attention(
             embed_dim=self.embed_dim,
@@ -370,7 +370,7 @@ class IndicTrans2EncoderLayer(GradientCheckpointingLayer):
 class IndicTrans2DecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: IndicTrans2Config, layer_idx: int | None = None):
         super().__init__()
-        self.embed_dim = config.hidden_size
+        self.embed_dim = config.d_model
 
         self.self_attn = IndicTrans2Attention(
             embed_dim=self.embed_dim,
@@ -841,18 +841,6 @@ class IndicTrans2ForConditionalGeneration(IndicTrans2PreTrainedModel, Generation
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor] | Seq2SeqLMOutput:
         r"""
-        decoder_input_ids (`torch.LongTensor` of shape `(batch_size, target_sequence_length)`, *optional*):
-            Indices of decoder input sequence tokens in the target vocabulary.
-
-            [What are decoder input IDs?](../glossary#decoder-input-ids)
-
-            IndicTrans2 uses the `eos_token_id` as the starting token for `decoder_input_ids` generation. If
-            `cache` is used, optionally only the last `decoder_input_ids` have to be input (see
-            `cache`).
-        decoder_attention_mask (`torch.LongTensor` of shape `(batch_size, target_sequence_length)`, *optional*):
-            Default behavior: generate a tensor that ignores pad tokens in `decoder_input_ids`. Causal mask will also
-            be used by default.
-
         Example Translation:
 
         ```python

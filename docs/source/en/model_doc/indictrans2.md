@@ -15,12 +15,12 @@ rendered properly in your Markdown viewer.
 -->
 *This model was published in HF papers on 2023-05-25 and contributed to Hugging Face Transformers on 2026-11-28.*
 
-# IndicTrans2
-
 <div class="flex flex-wrap space-x-1">
 <img alt="FlashAttention" src="https://img.shields.io/badge/%E2%9A%A1%EF%B8%8E%20FlashAttention-eae0c8?style=flat">
 <img alt="SDPA" src="https://img.shields.io/badge/SDPA-DE3412?style=flat&logo=pytorch&logoColor=white">
 </div>
+
+# IndicTrans2
 
 ## Overview
 
@@ -36,7 +36,7 @@ IndicTrans2 translates between English and the 22 scheduled languages of India. 
 
 This model was contributed by [SeanPeppers](https://huggingface.co/SeanPeppers). The original code can be found [here](https://github.com/AI4Bharat/IndicTrans2).
 
-## Usage example
+## Usage
 
 The Hub repositories above still hold the original remote-code checkpoints, so convert one first; the script writes the model and tokenizer files.
 

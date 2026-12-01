@@ -36,25 +36,6 @@ if is_torch_available():
     from transformers.models.indictrans2.modeling_indictrans2 import IndicTrans2Decoder, IndicTrans2Encoder
 
 
-def prepare_indictrans2_inputs_dict(
-    config,
-    input_ids,
-    decoder_input_ids,
-    attention_mask=None,
-    decoder_attention_mask=None,
-):
-    if attention_mask is None:
-        attention_mask = input_ids.ne(config.pad_token_id)
-    if decoder_attention_mask is None:
-        decoder_attention_mask = decoder_input_ids.ne(config.pad_token_id)
-    return {
-        "input_ids": input_ids,
-        "decoder_input_ids": decoder_input_ids,
-        "attention_mask": attention_mask,
-        "decoder_attention_mask": decoder_attention_mask,
-    }
-
-
 class IndicTrans2ModelTester(ModelTesterConfigMixin):
     defaults = {}
 
@@ -96,9 +77,13 @@ class IndicTrans2ModelTester(ModelTesterConfigMixin):
         input_ids = input_ids.clamp(self.pad_token_id + 1)
         decoder_input_ids = decoder_input_ids.clamp(self.pad_token_id + 1)
 
-        config = self.get_config()
-        inputs_dict = prepare_indictrans2_inputs_dict(config, input_ids, decoder_input_ids)
-        return config, inputs_dict
+        inputs_dict = {
+            "input_ids": input_ids,
+            "decoder_input_ids": decoder_input_ids,
+            "attention_mask": input_ids.ne(self.pad_token_id),
+            "decoder_attention_mask": decoder_input_ids.ne(self.pad_token_id),
+        }
+        return self.get_config(), inputs_dict
 
     def get_config(self):
         return IndicTrans2Config(
@@ -315,27 +300,8 @@ class IndicTrans2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
         config_and_inputs = self.model_tester.prepare_config_and_inputs_for_common()
         self.model_tester.check_encoder_decoder_model_standalone(*config_and_inputs)
 
-    def test_inputs_embeds(self):
-        # The common test embeds decoder ids with the encoder table, which is a different vocabulary here.
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        for model_class in self.all_model_classes:
-            model = model_class(config)
-            model.to(torch_device)
-            model.eval()
-
-            inputs = copy.deepcopy(self._prepare_for_class(inputs_dict, model_class))
-            encoder_input_ids = inputs.pop("input_ids")
-            decoder_input_ids = inputs.pop("decoder_input_ids")
-
-            inputs["inputs_embeds"] = model.get_input_embeddings()(encoder_input_ids)
-            inputs["decoder_inputs_embeds"] = model.get_decoder().get_input_embeddings()(decoder_input_ids)
-
-            with torch.no_grad():
-                model(**inputs)[0]
-
     def test_inputs_embeds_matches_input_ids(self):
-        # Same reason as `test_inputs_embeds`: each side is embedded with its own table.
+        # The common test embeds decoder ids with the encoder table; here each side has its own vocabulary.
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
         for model_class in self.all_model_classes:

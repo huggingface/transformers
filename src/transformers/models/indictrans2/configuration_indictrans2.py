@@ -49,8 +49,9 @@ class IndicTrans2Config(PreTrainedConfig):
     ```"""
 
     model_type = "indictrans2"
-    # Differs from M2M100: `hidden_size` is a real field, so it is no longer an alias of `d_model`.
+    # M2M100 declares `d_model` and aliases `hidden_size` onto it; IndicTrans2 does the reverse (as PP-DocLayoutV4).
     attribute_map = {
+        "d_model": "hidden_size",
         "num_attention_heads": "encoder_attention_heads",
         "num_hidden_layers": "encoder_layers",
     }
