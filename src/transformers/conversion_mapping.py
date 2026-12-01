@@ -1131,6 +1131,7 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"(?<![a-z_])build_(subpatch|location)_embeddings\.",
                 target_patterns=r"grounding.embedding.\1_embedding.",
             ),
+            WeightRenaming(source_patterns=r"(?<![a-z_])grounding\.embedding\.", target_patterns="grounding_embed."),
             # Grounding: the image side
             WeightRenaming(source_patterns=r"(?<![a-z_])x_norm\.", target_patterns="grounding.norm."),
             WeightRenaming(
