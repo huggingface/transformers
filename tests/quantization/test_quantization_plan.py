@@ -157,6 +157,27 @@ class QuantizationPlanTest(unittest.TestCase):
         self.assertTrue(plan.param_needs_quantization(model, "model.layers.0.mlp.up_proj.weight"))
         self.assertFalse(plan.param_needs_quantization(model, "model.layers.0.self_attn.q_proj.weight"))
 
+    def test_plan_patterns_are_module_boundaries(self):
+        # `experts` must not name `shared_experts`, and a `.` in a pattern is a module boundary, not any char
+        plan = AutoHfQuantizer.from_plan(
+            {
+                "experts": FineGrainedFP8Config(scale_fmt="ue8m0"),
+                "layers.1": FineGrainedFP8Config(weight_block_size=[32, 32]),
+                "*": FineGrainedFP8Config(scale_fmt="float"),
+            },
+            None,
+            pre_quantized=False,
+        )
+        with torch.device("meta"):
+            model = DeepseekV4ForCausalLM(DeepseekV4Config(**TINY_DEEPSEEK))
+        plan.map_module_to_quantizer(model)
+        experts, layer_1, fallback = plan.quantizers["experts"], plan.quantizers["layers.1"], plan.quantizers["*"]
+        self.assertIs(plan.get_quantizer("model.layers.0.mlp.experts"), experts)
+        self.assertIs(plan.get_quantizer("model.layers.0.mlp.shared_experts"), fallback)
+        self.assertIs(plan.get_quantizer("model.layers.1.mlp.up_proj"), layer_1)
+        self.assertIsNot(plan.get_quantizer("model.layersa1"), layer_1)  # `.` is not any-char
+        self.assertIsNot(plan.get_quantizer("model.layers.11.mlp.up_proj"), layer_1)
+
     def plan_from_config(self, quantization_config):
         config = DeepseekV4Config(**TINY_DEEPSEEK, quantization_config=dict(quantization_config))
         with patch.object(MixQuantizationQuantizer, "validate_environment"):

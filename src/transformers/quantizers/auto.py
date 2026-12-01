@@ -453,13 +453,19 @@ class MixQuantizationQuantizer(HfQuantizer):
 
     def compile_matcher(self):
         """
-        `self.patterns` as one regex, the first matching pattern wins. In `*P.*`, the dot after `P` is a module
-        boundary: `mlp.gate` doesn't name `mlp.gate_proj`, nor `layers.1` `layers.11`.
+        `self.patterns` as one regex, the first matching pattern wins. In `*P.*`, the dots around `P` are module
+        boundaries: `mlp.gate` doesn't name `mlp.gate_proj`, nor `layers.1` `layers.11`, nor `experts` `shared_experts`.
         """
         groups = []
         for i, (glob, _) in enumerate(self.patterns):
-            name = glob[1:].removesuffix(".*").replace("*", ".*")
-            groups.append(f"(?P<p{i}>.*(?:{name})\\..*)")
+            name = glob[1:].removesuffix(".*")
+            if not name:  # the `*` fallback, everything else below only refines it
+                groups.append(f"(?P<p{i}>.*)")
+                continue
+            # `*` is the plan's only wildcard, the rest of the pattern is the module's own name: its dots are
+            # boundaries rather than any-char, and it starts on one so `experts` can't name `shared_experts`
+            literal = "".join(r".*" if part == "*" else re.escape(part) for part in re.split(r"(\*)", name))
+            groups.append(f"(?P<p{i}>.*(?<![^.])(?:{literal})\\..*)")
         self.matcher = re.compile("|".join(groups))
 
     def get_quantizer(self, name):
