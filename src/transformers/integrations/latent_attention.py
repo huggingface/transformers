@@ -88,11 +88,11 @@ def use_latents_for_attention(
     expanded_dims = module.qk_nope_head_dim + module.v_head_dim
     return (
         _implem_can_use_latents(attn_implementation, module.qk_rope_head_dim, module.kv_lora_rank, module.num_heads)
-        and _latents_can_save_flops(query_length, key_length, max_length_k, module.kv_lora_rank, expanded_dims)
+        and not torch.is_grad_enabled()  # no autograd: the FA3 backward ignores `qv` and the FA4 one asserts
         and isinstance(module.kv_b_proj, torch.nn.Linear)  # projection layer must be a linear layer
         and module.kv_b_proj.weight.dtype in (torch.float16, torch.bfloat16)  # weight must be in half precision
         and module.kv_b_proj.weight.device.type != "meta"  # weight must not be offloaded (on the meta device)
-        and not torch.is_grad_enabled()  # no autograd: the FA3 backward ignores `qv` and the FA4 one asserts
+        and _latents_can_save_flops(query_length, key_length, max_length_k, module.kv_lora_rank, expanded_dims)
     )
 
 
