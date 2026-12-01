@@ -62,17 +62,16 @@ class GraniteDoclingImageProcessorKwargs(ImagesKwargs, total=False):
     dense_max_aspect (`float`, *optional*, defaults to 0.0):
         Width/height ratio a page may not exceed to get `dense_max_patches`, which keeps strips such as single
         formula lines on `max_patches`. 0 means no upper bound.
-    fine_route (`bool` or `"auto"`, *optional*, defaults to `False`):
+    fine_route (`bool`, *optional*, defaults to `False`):
         Whether the pages take the fine connector path, which yields four times as many image tokens per tile.
-        Returned as `tile_fine_mask`, one value per sample. With `"auto"`, the density router of the model chooses
-        the path of each page during `generate` (returned as `auto_fine_route`, one value per sample).
+        Returned as `tile_fine_mask`, one value per sample.
     """
 
     crop_to_patches: bool
     min_patches: int
     max_patches: int
 
-    fine_route: bool | str
+    fine_route: bool
     dense_max_patches: int
     dense_max_scale: float
     dense_min_aspect: float
@@ -116,15 +115,6 @@ def get_optimal_tiled_canvas(
                 best_grid = grid
 
     return best_grid
-
-
-def fine_route_key(fine_route: bool | str) -> str | None:
-    """The model input that carries `fine_route`: `tile_fine_mask`, `auto_fine_route` (`"auto"`) or none."""
-    if isinstance(fine_route, str):
-        if fine_route != "auto":
-            raise ValueError(f'`fine_route` must be `True`, `False` or `"auto"`, got {fine_route!r}.')
-        return "auto_fine_route"
-    return "tile_fine_mask" if fine_route else None
 
 
 @lru_cache(maxsize=10)
@@ -245,8 +235,7 @@ def get_page_tile_grid(
     Splits a page into 512x512 tiles on the grid that best matches its aspect ratio (`crop_to_patches`, at most
     `max_patches` tiles and 16 per side), adds a thumbnail of the whole page when there is more than one tile, and
     pads the samples of a batch to the same number of tiles. `pixel_attention_mask` marks the real tiles.
-    `fine_route=True` marks the samples for the fine connector path (`tile_fine_mask`, one value per sample), and
-    `fine_route="auto"` leaves the path of each sample to the density router of the model (`auto_fine_route`).
+    `fine_route=True` marks the samples for the fine connector path (`tile_fine_mask`, one value per sample).
     """
 )
 class GraniteDoclingImageProcessor(TorchvisionBackend):
@@ -353,7 +342,7 @@ class GraniteDoclingImageProcessor(TorchvisionBackend):
         crop_to_patches: bool = True,
         min_patches: int = 1,
         max_patches: int = 32,
-        fine_route: bool | str = False,
+        fine_route: bool = False,
         dense_max_patches: int = 0,
         dense_max_scale: float = 0.0,
         dense_min_aspect: float = 0.0,
@@ -404,9 +393,8 @@ class GraniteDoclingImageProcessor(TorchvisionBackend):
                 [torch.ones(len(tiles), dtype=torch.bool) for tiles in sample_tiles], batch_first=True
             ),
         }
-        route_key = fine_route_key(fine_route)
-        if route_key is not None:
-            data[route_key] = torch.ones(len(sample_tiles), dtype=torch.bool)
+        if fine_route:
+            data["tile_fine_mask"] = torch.ones(len(sample_tiles), dtype=torch.bool)
         # The tile grids are lists of different lengths, only the processor reads them to build the prompt
         data["rows"] = [[grid[0] for grid in sample] for sample in grids]
         data["cols"] = [[grid[1] for grid in sample] for sample in grids]
