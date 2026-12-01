@@ -95,8 +95,9 @@ class FalconModelTest(CausalLMModelTest, unittest.TestCase):
         falcon = falcon.eval()
 
         with torch.no_grad():
-            # output_attentions=True dispatches to eager path
-            falcon_output_eager = falcon(input_ids, output_attentions=True)[0]
+            falcon.set_attn_implementation("eager")
+            falcon_output_eager = falcon(input_ids)[0]
+            falcon.set_attn_implementation("sdpa")
             falcon_output_sdpa = falcon(input_ids)[0]
 
         torch.testing.assert_close(falcon_output_eager, falcon_output_sdpa, rtol=1e-3, atol=1e-3)

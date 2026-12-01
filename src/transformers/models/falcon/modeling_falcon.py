@@ -26,7 +26,6 @@ from ...activations import get_activation
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...masking_utils import create_causal_mask
-from ...modeling_flash_attention_utils import flash_attn_supports_top_left_mask, is_flash_attn_available
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
@@ -39,18 +38,14 @@ from ...modeling_rope_utils import (
     ROPE_INIT_FUNCTIONS,
     dynamic_rope_update,
 )
-from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
+from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...utils import (
     auto_docstring,
     logging,
 )
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import is_flash_attention_requested
 from .configuration_falcon import FalconConfig
 
-
-if is_flash_attn_available(kernels_fallback_ok=True):
-    from ...modeling_flash_attention_utils import _flash_attention_forward
 
 logger = logging.get_logger(__name__)
 
@@ -197,6 +192,48 @@ def dropout_add(x: torch.Tensor, residual: torch.Tensor, prob: float, training: 
     return out
 
 
+# Copied from transformers.models.llama.modeling_llama.repeat_kv
+def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """
+    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
+    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
+    """
+    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
+    if n_rep == 1:
+        return hidden_states
+    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
+    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
+
+
+def eager_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs,
+):
+    key_states = repeat_kv(key, module.num_key_value_groups)
+    value_states = repeat_kv(value, module.num_key_value_groups)
+
+    attn_weights = torch.matmul(query, key_states.transpose(2, 3))
+    # `float16` has a minimum value of -65504.0, whereas `bfloat16` and `float32` have a minimum value of `-3.4e+38`
+    if attn_weights.dtype in (torch.float16, torch.bfloat16):
+        attn_weights = attn_weights.to(torch.float32)
+    attn_weights = attn_weights * scaling
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+    attn_output = torch.matmul(attn_weights, value_states)
+    attn_output = attn_output.transpose(1, 2).contiguous()
+
+    return attn_output, attn_weights
+
+
 class FalconAttention(nn.Module):
     def __init__(self, config: FalconConfig, layer_idx=None):
         super().__init__()
@@ -237,8 +274,11 @@ class FalconAttention(nn.Module):
         self.new_decoder_architecture = config.new_decoder_architecture
         self.multi_query = config.multi_query
         self.dense = FalconLinear(self.hidden_size, self.hidden_size, bias=config.bias)
-        self.attention_dropout = nn.Dropout(config.attention_dropout)
+        self.attention_dropout = config.attention_dropout
         self.num_kv_heads = config.num_kv_heads if (self.new_decoder_architecture or not self.multi_query) else 1
+        # `_split_heads` already broadcasts K/V to every head for the new decoder architecture
+        self.num_key_value_groups = 1 if self.new_decoder_architecture else self.num_heads // self.num_kv_heads
+        self.scaling = self.inv_norm_factor
 
     def _split_heads(self, fused_qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
@@ -274,7 +314,7 @@ class FalconAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None,
         position_ids: torch.LongTensor | None = None,
         layer_past: Cache | None = None,
         use_cache: bool = False,
@@ -301,133 +341,23 @@ class FalconAttention(nn.Module):
         if layer_past is not None:
             key_layer, value_layer = layer_past.update(key_layer, value_layer, self.layer_idx)
 
-        if self.config._attn_implementation == "sdpa" and not output_attentions:
-            # We dispatch to SDPA's Flash Attention or Efficient kernels via this if statement instead of an
-            # inline conditional assignment to support both torch.compile's `dynamic=True` and `fullgraph=True`
-            # The query_length > 1 is necessary to match with a bidirectional attention mask we do not have
-            # a causal pattern in those cases.
-            is_causal = self.is_causal and attention_mask is None and query_length > 1
-            attn_output = torch.nn.functional.scaled_dot_product_attention(
-                query_layer,
-                key_layer,
-                value_layer,
-                attn_mask=attention_mask,
-                dropout_p=self.attention_dropout.p if self.training else 0.0,
-                is_causal=is_causal,
-            )
-            attention_probs = None
-        else:
-            attention_scores = query_layer @ key_layer.transpose(-1, -2)
-            # `float16` has a minimum value of -65504.0, whereas `bfloat16` and `float32` have a minimum value of `-3.4e+38`
-            if attention_scores.dtype in (torch.float16, torch.bfloat16):
-                attention_scores = attention_scores.to(torch.float32)
-            attention_scores = attention_scores * self.inv_norm_factor
-            attention_probs = F.softmax(attention_scores + attention_mask, dim=-1, dtype=hidden_states.dtype)
-            attention_probs = self.attention_dropout(attention_probs)
-            attn_output = attention_probs @ value_layer
-
-        attn_output = attn_output.transpose(1, 2).reshape(batch_size, query_length, self.num_heads * self.head_dim)
-        attn_output = self.dense(attn_output)
-
-        return attn_output, attention_probs
-
-
-class FalconFlashAttention2(FalconAttention):
-    """
-    Falcon flash attention module. This module inherits from `FalconAttention` as the weights of the module stays
-    untouched. The only required change would be on the forward pass where it needs to correctly call the public API of
-    flash attention and deal with padding tokens in case the input contains any of them.
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        # TODO: Should be removed once Flash Attention for RoCm is bumped to 2.1.
-        # flash_attn<2.1 generates top-left aligned causal mask, while what is needed here is bottom-right alignment, that was made default for flash_attn>=2.1. This attribute is used to handle this difference. Reference: https://github.com/Dao-AILab/flash-attention/releases/tag/v2.1.0.
-        # Beware that with flash_attn<2.1, using q_seqlen != k_seqlen (except for the case q_seqlen == 1) produces a wrong mask (top-left).
-        self._flash_attn_uses_top_left_mask = flash_attn_supports_top_left_mask()
-
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
-        position_ids: torch.LongTensor | None = None,
-        layer_past: Cache | None = None,
-        use_cache: bool = False,
-        output_attentions: bool = False,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        **kwargs,
-    ):
-        fused_qkv = self.query_key_value(hidden_states)  # [batch_size, seq_length, 3 x hidden_size]
-        num_kv_heads = self.num_heads if self.new_decoder_architecture else self.num_kv_heads
-        # 3 x [batch_size, seq_length, num_heads, head_dim]
-        (query_layer, key_layer, value_layer) = self._split_heads(fused_qkv)
-
-        batch_size, query_length, _, _ = query_layer.shape
-
-        query_layer = query_layer.transpose(1, 2).reshape(batch_size, self.num_heads, query_length, self.head_dim)
-        key_layer = key_layer.transpose(1, 2).reshape(batch_size, num_kv_heads, query_length, self.head_dim)
-        value_layer = value_layer.transpose(1, 2).reshape(batch_size, num_kv_heads, query_length, self.head_dim)
-
-        if not self.config.alibi:
-            cos, sin = position_embeddings
-            query_layer, key_layer = apply_rotary_pos_emb(query_layer, key_layer, cos, sin)
-
-        if layer_past is not None:
-            key_layer, value_layer = layer_past.update(key_layer, value_layer, self.layer_idx)
-
-        # TODO: These transpose are quite inefficient but Flash Attention requires the layout [batch_size, sequence_length, num_heads, head_dim]. We would need to refactor the KV cache
-        # to be able to avoid many of these transpose/reshape/view.
-        query_layer = query_layer.transpose(1, 2)
-        key_layer = key_layer.transpose(1, 2)
-        value_layer = value_layer.transpose(1, 2)
-
-        if self.config.alibi:
-            raise ValueError("`alibi` is not supported when `use_flash_attn` is True")
-
-        attn_dropout = self.config.attention_dropout if self.training else 0.0
-
-        # In PEFT, usually we cast the layer norms in float32 for training stability reasons
-        # therefore the input hidden states gets silently casted in float32. Hence, we need
-        # cast them back in float16 just to be sure everything works as expected.
-        input_dtype = query_layer.dtype
-        device_type = query_layer.device.type
-        if input_dtype == torch.float32:
-            if torch.is_autocast_enabled(device_type):
-                target_dtype = torch.get_autocast_dtype(device_type)
-            # Handle the case where the model is quantized
-            elif hasattr(self.config, "_is_quantized"):
-                target_dtype = self.config.dtype
-            else:
-                target_dtype = self.query_key_value.weight.dtype
-
-            logger.warning_once(
-                f"The input hidden states seems to be silently casted in float32, this might be related to"
-                f" the fact you have upcasted embedding or layer norm layers in float32. We will cast back the input in"
-                f" {target_dtype}."
-            )
-
-            query_layer = query_layer.to(target_dtype)
-            key_layer = key_layer.to(target_dtype)
-            value_layer = value_layer.to(target_dtype)
-
-        attn_output = _flash_attention_forward(
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
             query_layer,
             key_layer,
             value_layer,
             attention_mask,
-            query_length,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
             position_ids=position_ids,
-            dropout=attn_dropout,
-            is_causal=self.is_causal,
-            use_top_left_mask=self._flash_attn_uses_top_left_mask,
+            **kwargs,
         )
 
-        attn_weights = attn_output.reshape(batch_size, query_length, self.num_heads * self.head_dim)
-        attn_output = self.dense(attn_weights)
-
-        if not output_attentions:
-            attn_weights = None
+        attn_output = attn_output.reshape(batch_size, query_length, -1).contiguous()
+        attn_output = self.dense(attn_output)
 
         return attn_output, attn_weights
 
@@ -448,23 +378,13 @@ class FalconMLP(nn.Module):
         return x
 
 
-FALCON_ATTENTION_CLASSES = {
-    "eager": FalconAttention,
-    "sdpa": FalconAttention,  # FalconAttention originally implemented both a forward with & without SDPA
-    "flash_attention_2": FalconFlashAttention2,
-}
-
-
 class FalconDecoderLayer(GradientCheckpointingLayer):
     def __init__(self, config: FalconConfig, layer_idx=None):
         super().__init__()
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
 
-        attn_implementation = (
-            "flash_attention_2" if is_flash_attention_requested(config) else config._attn_implementation
-        )
-        self.self_attention = FALCON_ATTENTION_CLASSES[attn_implementation](config, layer_idx)
+        self.self_attention = FalconAttention(config, layer_idx)
         self.mlp = FalconMLP(config)
         self.hidden_dropout = config.hidden_dropout
         self.config = config
@@ -678,6 +598,12 @@ class FalconModel(FalconPreTrainedModel):
             allow_is_causal_skip=False,
         )
         if alibi is not None:
+            if not isinstance(causal_mask, torch.Tensor) or causal_mask.ndim != 4:
+                raise ValueError(
+                    "ALiBi Falcon models add the position bias to a 4D attention mask, but attn_implementation="
+                    f"{self.config._attn_implementation!r} produced {type(causal_mask).__name__}. "
+                    "Use attn_implementation='eager' or 'sdpa'."
+                )
             min_dtype = torch.finfo(inputs_embeds.dtype).min
 
             # Only using non-bool mask for alibi
