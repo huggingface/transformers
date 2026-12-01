@@ -311,7 +311,7 @@ class MasaForObjectTracking(MasaPreTrainedModel):
         >>> import torch
         >>> from transformers import MasaForObjectTracking
 
-        >>> model = MasaForObjectTracking.from_pretrained("dereksiyuanli/masa")
+        >>> model = MasaForObjectTracking.from_pretrained("omkar334/masa-r50")
         >>> pixel_values = torch.randn(1, 3, 640, 640)
         >>> boxes = [torch.tensor([[10.0, 20.0, 200.0, 300.0]])]
         >>> outputs = model(pixel_values=pixel_values, boxes=boxes)

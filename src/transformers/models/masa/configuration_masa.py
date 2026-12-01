@@ -20,7 +20,7 @@ from ...utils import auto_docstring
 from ..auto.configuration_auto import AutoConfig
 
 
-@auto_docstring(checkpoint="dereksiyuanli/masa")
+@auto_docstring(checkpoint="omkar334/masa-r50")
 @strict
 class MasaConfig(PreTrainedConfig):
     r"""
