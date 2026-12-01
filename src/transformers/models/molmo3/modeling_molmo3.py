@@ -918,6 +918,15 @@ class Molmo3MaskAffinity(nn.Module):
         return x
 
 
+def is_patch_token(input_ids: torch.Tensor, config: Molmo3Config) -> torch.Tensor:
+    """Whether each token is a patch token: `<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`."""
+    return (
+        (input_ids == config.point_patch_id)
+        | (input_ids == config.center_patch_id)
+        | (input_ids == config.corresponding_patch_id)
+    )
+
+
 class Molmo3GroundingEmbedding(nn.Module):
     """Feeds the selection of each grounding token back into the embedding of the token that follows it."""
 
@@ -927,7 +936,6 @@ class Molmo3GroundingEmbedding(nn.Module):
         hidden_size = config.text_config.hidden_size
         self.subpatch_embedding = nn.Linear(config.subpatch_hidden_size, hidden_size)
         self.location_embedding = nn.Embedding(config.subpatch_location_size**2, hidden_size)
-        self.patch_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
 
     def forward(
         self,
@@ -976,7 +984,7 @@ class Molmo3GroundingEmbedding(nn.Module):
         config = self.config
         pooled_patch_index, subpatch_index, location = previous_grounding_indices.unbind(-1)
         is_selected = pooled_patch_index >= 0
-        is_patch = torch.isin(previous_ids, torch.tensor(self.patch_token_ids, device=previous_ids.device))
+        is_patch = is_patch_token(previous_ids, config)
         is_subpatch = previous_ids == config.point_subpatch_id
         is_location = previous_ids == config.point_loc_id
         inputs_embeds = inputs_embeds.clone()
@@ -1011,6 +1019,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.config = config
+        self.num_subpatch_locations = config.subpatch_location_size**2
         self.pooled_patch_k_proj = nn.Linear(config.text_config.hidden_size, config.point_query_dims[0])
         self.rotary_emb = Molmo3GroundingRotaryEmbedding(config)
         self.subpatch_conv = Molmo3SubpatchConv(config)
@@ -1034,7 +1043,6 @@ class Molmo3GroundingImageEncoder(nn.Module):
         config = self.config
         batch_size, num_pooled_patches, num_subpatches = token_pooling.shape
         _, subpatch_dim, location_dim = config.point_query_dims
-        num_locations = config.subpatch_location_size**2
         is_high_res = input_ids == config.image_patch_id
         is_image = is_high_res | (input_ids == config.image_low_res_id)
         is_pooled_patch = (token_pooling >= 0).any(-1)
@@ -1065,7 +1073,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
             pooled_patch_hidden_states[:, :, None],
             subpatch_features + conv_features.to(subpatch_features.dtype),
         )
-        subpatch_keys, location_keys = keys.split([subpatch_dim, location_dim * num_locations], dim=-1)
+        subpatch_keys, location_keys = keys.split([subpatch_dim, location_dim * self.num_subpatch_locations], dim=-1)
         diffusion_weights = self.mask_affinity(patch_features)
 
         return Molmo3GroundingCache(
@@ -1073,7 +1081,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
             pointable_mask=pointable_mask,
             subpatch_keys=subpatch_keys,
             location_keys=location_keys.reshape(
-                batch_size, num_pooled_patches, num_subpatches, num_locations, location_dim
+                batch_size, num_pooled_patches, num_subpatches, self.num_subpatch_locations, location_dim
             ),
             subpatch_features=subpatch_features,
             pooled_patch_features=image_features,
@@ -1148,14 +1156,6 @@ class Molmo3Grounding(nn.Module):
         subpatch_features = self.subpatch_proj(subpatch_features)
         pooled_patch_offsets = F.pad(pooled_patch_counts.cumsum(0)[:-1], [1, 0])
         return token_pooling, subpatch_features, pooled_patch_offsets
-
-    def is_patch_token(self, tokens: torch.Tensor) -> torch.Tensor:
-        config = self.config
-        return (
-            (tokens == config.point_patch_id)
-            | (tokens == config.center_patch_id)
-            | (tokens == config.corresponding_patch_id)
-        )
 
     def pooled_patch_logits(
         self, queries: torch.Tensor, batch_indices: torch.Tensor, state: Molmo3GroundingState
@@ -1269,7 +1269,7 @@ class Molmo3Grounding(nn.Module):
         grounding_indices = current_ids.new_full((current_ids.shape[0], 3), -1, dtype=torch.long)
         end_of_list_probs = torch.full(current_ids.shape, -1.0, device=current_ids.device, dtype=torch.float32)
 
-        patch_batch_indices = self.is_patch_token(current_ids).nonzero(as_tuple=True)[0]
+        patch_batch_indices = is_patch_token(current_ids, config).nonzero(as_tuple=True)[0]
         if patch_batch_indices.numel():
             patch_ids = current_ids[patch_batch_indices]
             patch_logits = self.pooled_patch_logits(patch_queries[patch_batch_indices], patch_batch_indices, state)
@@ -1322,7 +1322,7 @@ class Molmo3Grounding(nn.Module):
         """Commit this step's selections and append completed points and masks to their sequence outputs."""
         config = self.config
         pooled_patch_index, subpatch_index, location = grounding_indices.unbind(-1)
-        is_patch = self.is_patch_token(current_ids)
+        is_patch = is_patch_token(current_ids, config)
         is_point_patch = current_ids == config.point_patch_id
         is_center_patch = current_ids == config.center_patch_id
         is_subpatch = current_ids == config.point_subpatch_id

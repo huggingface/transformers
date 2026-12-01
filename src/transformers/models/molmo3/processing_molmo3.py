@@ -107,11 +107,11 @@ class Molmo3Processor(ProcessorMixin):
         self.point_location_token = tokenizer.point_location_token
         self.center_patch_token = tokenizer.center_patch_token
         self.segmentation_mask_token = tokenizer.segmentation_mask_token
-        self.point_patch_token_id = tokenizer.point_patch_token_id
+        self.patch_token_ids = torch.tensor(
+            [tokenizer.point_patch_token_id, tokenizer.center_patch_token_id, tokenizer.corresponding_patch_token_id]
+        )
         self.point_subpatch_token_id = tokenizer.point_subpatch_token_id
         self.point_location_token_id = tokenizer.point_location_token_id
-        self.center_patch_token_id = tokenizer.center_patch_token_id
-        self.corresponding_patch_token_id = tokenizer.corresponding_patch_token_id
         self.segmentation_mask_token_id = tokenizer.segmentation_mask_token_id
 
         # Patterns to parse the grounding tags of generated answers. Each tag pattern captures the tag name, its
@@ -369,9 +369,6 @@ class Molmo3Processor(ProcessorMixin):
         self, input_ids, grounding: list[list[dict]], layouts: list[list[dict]]
     ) -> "torch.Tensor":
         """The grounding selection at each prompt token, with indices local to its sequence."""
-        patch_token_ids = torch.tensor(
-            [self.point_patch_token_id, self.center_patch_token_id, self.corresponding_patch_token_id]
-        )
         subpatch_id = self.point_subpatch_token_id
         location_id = self.point_location_token_id
         mask_id = self.segmentation_mask_token_id
@@ -381,7 +378,7 @@ class Molmo3Processor(ProcessorMixin):
             point_indices, mask_indices = self._get_point_and_mask_indices(sample_grounding, sample_layouts)
             ids = torch.as_tensor(ids)
             next_ids = F.pad(ids[1:], [0, 1], value=-1)
-            is_patch = torch.isin(ids, patch_token_ids)
+            is_patch = torch.isin(ids, self.patch_token_ids)
             is_point = is_patch & (next_ids == subpatch_id)
             is_mask = is_patch & (next_ids == mask_id)
             is_subpatch = ids == subpatch_id
