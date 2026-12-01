@@ -324,7 +324,7 @@ class DeepseekV3ModelTest(
 
         # Aux function to run the model with or without attention from latents
         def decode_logits(model, input_ids, use_latents):
-            gate = "transformers.models.deepseek_v3.modeling_deepseek_v3.flash_attn_can_use_latents"
+            gate = "transformers.integrations.latent_attention.use_latents_for_attention"
             cache = model(input_ids[:, :-2], use_cache=True).cache
             with patch(gate, lambda *args, **kwargs: use_latents):
                 return model(input_ids[:, -2:], cache=cache).logits
