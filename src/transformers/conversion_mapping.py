@@ -171,6 +171,48 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"^backbone\.", "model."),
             WeightRenaming(r"\.embeddings\.", ".embed_tokens."),
         ],
+        # Ergo checkpoints are in the layout its training framework exports for serving
+        "ergo": [
+            WeightRenaming(r"^tok_embeddings\.", "model.embed_tokens."),
+            WeightRenaming(r"^norm\.", "model.norm."),
+            WeightRenaming(r"^output\.", "lm_head."),
+            WeightRenaming(r"^layers\.", "model.layers."),
+            WeightRenaming(r"\.attention_norm\.", ".input_layernorm."),
+            WeightRenaming(r"\.post_attention_norm\.", ".post_attention_layernorm."),
+            WeightRenaming(r"\.ffn_norm\.", ".pre_feedforward_layernorm."),
+            WeightRenaming(r"\.post_ffn_norm\.", ".post_feedforward_layernorm."),
+            WeightRenaming(r"\.post_attention_residual\.scale", ".attention_residual_gate.weight"),
+            WeightRenaming(r"\.post_ffn_residual\.scale", ".feedforward_residual_gate.weight"),
+            WeightRenaming(r"\.attention\.wqkv\.", ".self_attn.qkv_proj."),
+            WeightRenaming(r"\.attention\.wo\.", ".self_attn.o_proj."),
+            WeightRenaming(r"\.attention\.q_norm\.", ".self_attn.q_norm."),
+            WeightRenaming(r"\.attention\.k_norm\.", ".self_attn.k_norm."),
+            # The MLP of the leading dense layers
+            WeightRenaming(r"\.feed_forward\.up\.", ".mlp.up_proj."),
+            WeightRenaming(r"\.feed_forward\.down\.", ".mlp.down_proj."),
+            # The router's weight is stored as (hidden_size, num_experts)
+            WeightConverter(
+                source_patterns=r"feed_forward\.gate_kernel",
+                target_patterns="mlp.gate.linear.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightRenaming(r"\.feed_forward\.router_bias", ".mlp.gate.e_score_correction_bias"),
+            WeightRenaming(r"\.feed_forward\.up_proj", ".mlp.experts.up_proj"),
+            WeightRenaming(r"\.feed_forward\.down_proj", ".mlp.experts.down_proj"),
+            WeightRenaming(r"\.feed_forward\.expert_output_norm\.scale", ".mlp.experts.post_expert_norm.weight"),
+            # The shared expert's weights are stored as (in_features, out_features)
+            WeightConverter(
+                source_patterns=r"feed_forward\.shared_up_proj",
+                target_patterns="mlp.shared_experts.up_proj.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightConverter(
+                source_patterns=r"feed_forward\.shared_down_proj",
+                target_patterns="mlp.shared_experts.down_proj.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightRenaming(r"\.feed_forward\.shared_expert_output_norm\.scale", ".mlp.shared_experts.norm.weight"),
+        ],
         "hy_v4": [
             # General HC prefix which is dropped
             WeightRenaming(r"\.hc_pre\.hc_", ".hc_"),
