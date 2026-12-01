@@ -1328,17 +1328,24 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_generate_continue_from_cache(self):
         # Tests that we can continue generating from past key values, returned from a previous `generate` call
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt", "mllama"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
             # Set seed for deterministic test - ensures reproducible model initialization and inputs
             set_seed(42)
             config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
 
+            if config.model_type.replace("-", "_") in [
+                "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                "mllama",  # Won't fix: old model with unique inputs/caches/other
+                "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                "reformer",  # does not support Cache classes
+                "rwkv",  # does not support Cache classes
+            ]:
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or cache format")
+
             if not hasattr(config.get_text_config(), "use_cache"):
                 self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
+
+            if not inputs.get("use_cache", True):
+                self.skipTest(reason=f"{model_class.__name__} sets use_cache=False in its input preparation")
 
             # Let's make it always:
             # 1. use cache (for obvious reasons)
@@ -1506,22 +1513,25 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_generate_continue_from_inputs_embeds(self):
         """Tests that we can continue generation from `inputs_embeds` and past key values returned from a previous `generate` call."""
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+
+            if config.model_type.replace("-", "_") in [
+                "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                "reformer",  # does not support Cache classes
+                "rwkv",  # does not support Cache classes
+            ]:
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or cache format")
+
+            if not hasattr(config.get_text_config(), "use_cache"):
+                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
+            if config.is_encoder_decoder:
+                self.skipTest(reason="This model is encoder-decoder")
+            if not inputs_dict.get("use_cache", True):
+                self.skipTest(reason=f"{model_class.__name__} sets use_cache=False in its input preparation")
 
             if "token_type_ids" in inputs_dict:
                 del inputs_dict["token_type_ids"]
-
-            if config.is_encoder_decoder:
-                self.skipTest(reason="This model is encoder-decoder")
-            # TODO (joao, raushan): the correct line below is `if not hasattr(config.get_text_config(), "use_cache")`,
-            # but it breaks a few models. Fix and then apply `has_similar_generate_outputs` pattern
-            if not hasattr(config, "use_cache"):
-                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
 
             model = model_class(config).to(torch_device).eval()
 
