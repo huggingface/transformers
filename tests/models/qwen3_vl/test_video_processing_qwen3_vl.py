@@ -18,7 +18,7 @@ import numpy as np
 
 from transformers.image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD
 from transformers.testing_utils import require_torch, require_vision
-from transformers.utils import is_torch_available, is_torchvision_available, is_vision_available
+from transformers.utils import is_torch_available, is_torchvision_available, is_vision_available, logging
 
 from ...test_video_processing_common import VideoProcessingTestMixin, prepare_video_inputs
 
@@ -351,8 +351,8 @@ class Qwen3VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
         video = [np.random.randint(0, 256, (frame_size, frame_size, 3), dtype=np.uint8) for _ in range(num_frames)]
         return video_processing(video, return_tensors="pt")[self.input_name]
 
-    def _expected_capped_seq_len(self, num_frames, frame_size, size):
-        frame_cap = 768 * 32 * 32
+    def _expected_capped_seq_len(self, num_frames, frame_size, size, max_video_tokens=768):
+        frame_cap = max_video_tokens * 32 * 32
         pixels_per_frame = max(min(frame_cap, size["longest_edge"] // num_frames), int(size["shortest_edge"] * 1.05))
         expected_height, expected_width = smart_resize(
             num_frames,
@@ -406,10 +406,18 @@ class Qwen3VLVideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
             self.assertEqual(capped_out.shape[0], self._expected_capped_seq_len(4, 1024, size))
             self.assertLess(capped_out.shape[0], default_out.shape[0])
 
-    def test_cap_pixels_per_frame_unset_warns_and_false_is_silent(self):
-        from transformers.utils import logging as transformers_logging
+            video_kwargs = {"cap_pixels_per_frame": True, "max_video_tokens": 24}
+            expected = self._expected_capped_seq_len(4, 1024, size, max_video_tokens=24)
+            self.assertLess(expected, capped_out.shape[0])
+            with self.subTest(path="preprocess"):
+                smaller_cap_out = video_processing(video, return_tensors="pt", **video_kwargs)[self.input_name]
+                self.assertEqual(smaller_cap_out.shape[0], expected)
+            with self.subTest(path="estimate"):
+                patches = video_processing.get_num_of_video_patches(4, 1024, 1024, video_kwargs)
+                self.assertEqual(patches, expected)
 
-        logger = transformers_logging.get_logger("transformers.models.qwen3_vl.video_processing_qwen3_vl")
+    def test_cap_pixels_per_frame_unset_warns_and_false_is_silent(self):
+        logger = logging.get_logger("transformers.models.qwen3_vl.video_processing_qwen3_vl")
         size = {"longest_edge": 64 * 32 * 32, "shortest_edge": 32 * 32}
         for video_processing_class in self.video_processor_list:
             logger.warning_once.cache_clear()
