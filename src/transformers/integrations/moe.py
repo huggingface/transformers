@@ -109,6 +109,16 @@ def _batched_linear(
     return out
 
 
+def _unsort(rows: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
+    """Undo the sort `perm` of `rows` along their first dimension. A gather is faster, but its backward sorts and
+    accumulates, while `index_copy_`'s is a gather."""
+    if torch.is_grad_enabled() and rows.requires_grad:
+        return torch.empty_like(rows).index_copy_(0, perm, rows)
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(perm.size(0), device=perm.device)
+    return rows[inv_perm]
+
+
 def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 2**28) -> torch.Tensor:
     """Sum each token's expert outputs weighted by their routing weights.
 
@@ -125,9 +135,8 @@ def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 
     Returns:
         `torch.Tensor`: Output of shape (num_tokens, hidden_dim), in the dtype of `rows`.
     """
-    training = torch.is_grad_enabled() and (rows.requires_grad or weights.requires_grad)
     # Compiled, the product fuses into the sum: no float32 rows to bound
-    if not training or is_torchdynamo_compiling():
+    if not (torch.is_grad_enabled() and (rows.requires_grad or weights.requires_grad)) or is_torchdynamo_compiling():
         return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
     chunk = max(1, chunk_bytes // (rows[0].numel() * torch.promote_types(rows.dtype, weights.dtype).itemsize))
     return torch.cat(
@@ -542,13 +551,8 @@ def grouped_mm_experts_forward(
     if self.has_post_expert_norm:
         proj_out = self.post_expert_norm(proj_out)
 
-    # Restore original order: a gather is faster, but its backward sorts and accumulates, while index_copy_'s is a gather
-    if proj_out.requires_grad:
-        proj_out = torch.empty_like(proj_out).index_copy_(0, perm, proj_out)  # (S, hidden_dim)
-    else:
-        inv_perm = torch.empty_like(perm)
-        inv_perm[perm] = torch.arange(perm.size(0), device=device)
-        proj_out = proj_out[inv_perm]  # (S, hidden_dim)
+    # Restore original order
+    proj_out = _unsort(proj_out, perm)  # (S, hidden_dim)
 
     final_hidden_states = _weighted_sum(
         proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
