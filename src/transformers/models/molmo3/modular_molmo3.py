@@ -266,14 +266,14 @@ class Molmo3GroundingModelOutput(ModelOutput):
     r"""
     queries (`tuple[torch.Tensor, ...]`):
         Pooled patch query, subpatch query, location logits and mask query for the last input position.
-    current_ids (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+    last_input_ids (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
         The final token ID in each input sequence, for which the grounding head computed the queries.
     image_encoder_output (`Molmo3GroundingImageEncoderOutput`, *optional*):
         Image features for grounding, computed during multimodal prefill.
     """
 
     queries: tuple[torch.Tensor, ...]
-    current_ids: torch.LongTensor | None = None
+    last_input_ids: torch.LongTensor | None = None
     image_encoder_output: Molmo3GroundingImageEncoderOutput | None = None
 
 
@@ -852,7 +852,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
             subpatch_features=subpatch_features,
             pooled_patch_features=image_features,
             pooled_patch_offsets=pooled_patch_offsets,
-            pooled_patch_positions=pooled_patch_positions,
+            pooled_patch_position_embeddings=(cos, sin),
             token_pooling=token_pooling,
             diffusion_weights=diffusion_weights,
         )
@@ -889,15 +889,9 @@ class Molmo3Grounding(nn.Module):
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.config = config
         self.norm = Molmo3RMSNorm(config.text_config.hidden_size, eps=config.text_config.rms_norm_eps)
         self.image_encoder = Molmo3GroundingImageEncoder(config)
         self.head = Molmo3GroundingHead(config)
-
-        # Logit of the choices that are ruled out. Finite, so that a center can still choose a patch when all are masked.
-        self.masked_logit_value = -1e6
-        # The 8 neighbours each mask location diffuses with
-        self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
     def forward(
         self,
@@ -926,9 +920,36 @@ class Molmo3Grounding(nn.Module):
 
         return Molmo3GroundingModelOutput(
             queries=queries,
-            current_ids=input_ids[:, -1] if input_ids is not None else None,
+            last_input_ids=input_ids[:, -1] if input_ids is not None else None,
             image_encoder_output=image_encoder_output,
         )
+
+
+class Molmo3GroundingDecoder(nn.Module):
+    """Resolves grounding queries against the cached image features at each generation step."""
+
+    def __init__(self, config: Molmo3Config):
+        super().__init__()
+        self.config = config
+        # Logit of the choices that are ruled out. Finite, so that a center can still choose a patch when all are masked.
+        self.masked_logit_value = -1e6
+        # The 8 neighbours each mask location diffuses with
+        self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+
+    def forward(
+        self,
+        last_input_ids: torch.Tensor,
+        grounding_queries: tuple[torch.Tensor, ...],
+        state: Molmo3GroundingState,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[int, torch.Tensor]]:
+        grounding_indices, end_of_list_probs = self.compute_grounding_indices(last_input_ids, grounding_queries, state)
+        mask_queries = grounding_queries[-1]
+        mask_batch_indices = (last_input_ids == self.config.seg_mask_id).nonzero(as_tuple=True)[0]
+        mask_scores = {
+            batch_idx: self.mask_scores(mask_queries[batch_idx], batch_idx, state).cpu()
+            for batch_idx in mask_batch_indices.tolist()
+        }
+        return grounding_indices, end_of_list_probs, mask_scores
 
     def mask_scores(
         self,
@@ -941,11 +962,9 @@ class Molmo3Grounding(nn.Module):
         config = self.config
         image_encoder_output = grounding_state.image_encoder_output
         pooled_patch_query, subpatch_query, location_query = query.float().split(config.point_query_dims, dim=-1)
-        position_ids = image_encoder_output.pooled_patch_positions[
-            batch_idx, grounding_state.pooled_patch_index[batch_idx]
-        ]
-        cos, sin = self.image_encoder.rotary_emb(pooled_patch_query, position_ids)
-        pooled_patch_query = apply_grounding_rotary_pos_emb(pooled_patch_query, cos, sin)
+        cos, sin = image_encoder_output.pooled_patch_position_embeddings
+        index = (batch_idx, grounding_state.pooled_patch_index[batch_idx])
+        pooled_patch_query = apply_grounding_rotary_pos_emb(pooled_patch_query, cos[index], sin[index])
         pooled_patch_keys = image_encoder_output.pooled_patch_keys[batch_idx]
         subpatch_keys = image_encoder_output.subpatch_keys[batch_idx]
         location_keys = image_encoder_output.location_keys[batch_idx]
@@ -1006,7 +1025,7 @@ class Molmo3Grounding(nn.Module):
 
     def compute_grounding_indices(
         self,
-        current_ids: torch.Tensor,
+        last_input_ids: torch.Tensor,
         grounding_queries: tuple[torch.Tensor, ...],
         state: Molmo3GroundingState,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1017,12 +1036,12 @@ class Molmo3Grounding(nn.Module):
         """
         config = self.config
         patch_queries, subpatch_queries, location_logits, _ = grounding_queries
-        grounding_indices = current_ids.new_full((current_ids.shape[0], 3), -1, dtype=torch.long)
-        end_of_list_probs = torch.full(current_ids.shape, -1.0, device=current_ids.device, dtype=torch.float32)
+        grounding_indices = last_input_ids.new_full((last_input_ids.shape[0], 3), -1, dtype=torch.long)
+        end_of_list_probs = torch.full(last_input_ids.shape, -1.0, device=last_input_ids.device, dtype=torch.float32)
 
-        patch_batch_indices = is_patch_token(current_ids, config).nonzero(as_tuple=True)[0]
+        patch_batch_indices = is_patch_token(last_input_ids, config).nonzero(as_tuple=True)[0]
         if patch_batch_indices.numel():
-            patch_ids = current_ids[patch_batch_indices]
+            patch_ids = last_input_ids[patch_batch_indices]
             patch_logits = self.pooled_patch_logits(patch_queries[patch_batch_indices], patch_batch_indices, state)
             end_of_list_index = patch_logits.shape[-1] - 1
             patch_end_probs = patch_logits.softmax(-1, dtype=torch.float32)[:, end_of_list_index]
@@ -1043,7 +1062,7 @@ class Molmo3Grounding(nn.Module):
                 patch_indices == end_of_list_index, -1, patch_indices
             )
 
-        is_subpatch = current_ids == config.point_subpatch_id
+        is_subpatch = last_input_ids == config.point_subpatch_id
         subpatch_batch_indices = is_subpatch.nonzero(as_tuple=True)[0]
         if subpatch_batch_indices.numel():
             subpatch_logits = self.subpatch_logits(
@@ -1056,7 +1075,7 @@ class Molmo3Grounding(nn.Module):
             )
             grounding_indices[subpatch_batch_indices, 1] = subpatch_indices
 
-        is_location = current_ids == config.point_loc_id
+        is_location = last_input_ids == config.point_loc_id
         grounding_indices[is_location, 0] = state.pooled_patch_index[is_location]
         grounding_indices[is_location, 1] = state.subpatch_index[is_location]
         grounding_indices[is_location, 2] = location_logits[is_location].float().argmax(-1)
@@ -1068,9 +1087,9 @@ class Molmo3Grounding(nn.Module):
         """One logit per pooled patch and a final end-of-list logit for each sequence of `batch_indices`, whose
         current token is a patch token."""
         image_encoder_output = state.image_encoder_output
-        position_ids = image_encoder_output.pooled_patch_positions[batch_indices, state.rotate_by[batch_indices]]
-        cos, sin = self.image_encoder.rotary_emb(queries, position_ids)
-        queries = apply_grounding_rotary_pos_emb(queries, cos, sin)
+        cos, sin = image_encoder_output.pooled_patch_position_embeddings
+        index = (batch_indices, state.rotate_by[batch_indices])
+        queries = apply_grounding_rotary_pos_emb(queries, cos[index], sin[index])
         keys = image_encoder_output.pooled_patch_keys[batch_indices]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
         logits = logits / math.sqrt(keys.shape[-1])
@@ -1116,6 +1135,7 @@ class Molmo3Model(Molmo2Model):
         self.grounding_subpatch_proj = Molmo3GroundingSubpatchProjector(config)
         self.grounding_embed = Molmo3GroundingEmbedding(config)
         self.grounding = Molmo3Grounding(config)
+        self.grounding_decoder = Molmo3GroundingDecoder(config)
         self.post_init()
 
     @can_return_tuple
@@ -1294,12 +1314,12 @@ class Molmo3Model(Molmo2Model):
                     pooled_patch_offsets,
                     is_prefill=True,
                 )
-        elif grounding_state is not None and grounding_state.previous_ids is not None:
+        elif grounding_state is not None and grounding_state.last_input_ids is not None:
             image_encoder_output = grounding_state.image_encoder_output
             inputs_embeds = self.grounding_embed(
                 inputs_embeds,
-                grounding_state.previous_ids[:, None],
-                grounding_state.previous_grounding_indices[:, None],
+                grounding_state.last_input_ids[:, None],
+                grounding_state.last_grounding_indices[:, None],
                 image_encoder_output.pooled_patch_features,
                 image_encoder_output.subpatch_features,
                 image_encoder_output.pooled_patch_offsets,
