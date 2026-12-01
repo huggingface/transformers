@@ -74,6 +74,10 @@ from transformers.utils import is_executorch_available
 EXPORT_SKIPS: dict[str, dict[str, str]] = {
     # Every backend, every variant.
     "all": {
+        "Llama4Model": ("Not supported for an old model, too much work if we refactor it like qwen."),
+        "Llama4ForConditionalGeneration": (
+            "Not supported for an old model, too much work if we refactor it like qwen."
+        ),
         "HunYuanVLModel": ("Dynamically pools image embeddings based on THW and has packed attention."),
         "HunYuanVLForConditionalGeneration": (
             "Dynamically pools image embeddings based on THW and has packed attention."
@@ -308,6 +312,11 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "length under static decode (prefill+1 token, seq=17 vs chunked axis of 16). The same "
             "computation stays symbolic under dynamic so ORT can't pre-validate it. The other "
             "three Reformer-local-attn ONNX variants pass."
+        ),
+        "MiniCPM5MoeForCausalLM": (
+            "ONNX Runtime rejects the exported `com.microsoft.GroupQueryAttention` "
+            "node with `InvalidGraph` under static-shape generation, "
+            "with both dynamic and static KV caches."
         ),
     },
     # ONNX, dynamic-shape only.
