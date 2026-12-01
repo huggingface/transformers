@@ -35,8 +35,8 @@ from ...vision_utils import get_max_seqlen, get_vision_attention_seqlens, get_vi
 from ..auto import AutoConfig, AutoModel
 from ..lfm2.modeling_lfm2 import Lfm2DecoderLayer
 from ..lfm2_vl.modeling_lfm2_vl import Lfm2VlPreTrainedModel
-from ..lfm3.modeling_lfm3 import Lfm3MLP, Lfm3RMSNorm
-from ..llama.modeling_llama import eager_attention_forward
+from ..lfm3.modeling_lfm3 import Lfm3MLP
+from ..llama.modeling_llama import LlamaRMSNorm, eager_attention_forward
 from ..qwen2_vl.modeling_qwen2_vl import (
     Qwen2VisionTransformerPretrainedModel,
     Qwen2VLForConditionalGeneration,
@@ -105,7 +105,7 @@ class Lfm3VlConfig(PreTrainedConfig):
     tie_word_embeddings: bool = True
 
 
-class Lfm3VlVisionRMSNorm(Lfm3RMSNorm):
+class Lfm3VlVisionRMSNorm(LlamaRMSNorm):
     pass
 
 
