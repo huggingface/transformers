@@ -383,24 +383,6 @@ class FalconMambaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
             dict_inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
             check_equivalence(model, tuple_inputs, dict_inputs, {"output_hidden_states": True})
 
-    @unittest.skip(
-        "`mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token as it cannot accept a previous state"
-    )
-    def test_recurrent_layers_mask_padding_on_continued_forward(self):
-        pass
-
-    @unittest.skip(
-        "`mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token as it cannot accept a previous state"
-    )
-    def test_generate_continue_from_cache(self):
-        pass
-
-    @unittest.skip(
-        "`mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token as it cannot accept a previous state"
-    )
-    def test_generate_continue_from_inputs_embeds(self):
-        pass
-
 
 @require_torch
 @require_torch_accelerator

@@ -493,24 +493,6 @@ class JambaModelTest(
                 # with attention mask
                 _ = model(dummy_input, attention_mask=dummy_attention_mask)
 
-    @unittest.skip(
-        "`mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token as it cannot accept a previous state"
-    )
-    def test_recurrent_layers_mask_padding_on_continued_forward(self):
-        pass
-
-    @unittest.skip(
-        "`mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token as it cannot accept a previous state"
-    )
-    def test_generate_continue_from_cache(self):
-        pass
-
-    @unittest.skip(
-        "`mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token as it cannot accept a previous state"
-    )
-    def test_generate_continue_from_inputs_embeds(self):
-        pass
-
 
 @require_torch
 @slow

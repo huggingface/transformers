@@ -1332,12 +1332,18 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             set_seed(42)
             config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
 
-            if config.model_type in [
-                "imagegpt",  # Won't fix: old model with unique inputs/caches/other
-                "mllama",  # Won't fix: old model with unique inputs/caches/other
-                "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
-            ]:
-                self.skipTest(reason=f"{model_class.__name__} has either old inputs or cache format")
+            if (
+                config.model_type
+                in [
+                    "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                    "mllama",  # Won't fix: old model with unique inputs/caches/other
+                    "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or bad cache format")
 
             if not hasattr(config.get_text_config(), "use_cache"):
                 self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
@@ -1462,6 +1468,19 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
         for model_class in self.all_generative_model_classes:
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+            if (
+                config.model_type
+                in [
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(
+                    reason=f"{model_class.__name__} uses mamba scan which cannot restart from previous state correctly"
+                )
+
             layer_types = set(getattr(config.get_text_config(), "layer_types", None) or ())
             if not (layer_types & recurrent_layer_types):
                 self.skipTest(reason=f"{model_class.__name__} declares no recurrent layer types")
@@ -1518,11 +1537,17 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         for model_class in self.all_generative_model_classes:
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
 
-            if config.model_type in [
-                "imagegpt",  # Won't fix: old model with unique inputs/caches/other
-                "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
-            ]:
-                self.skipTest(reason=f"{model_class.__name__} has either old inputs or cache format")
+            if (
+                config.model_type
+                in [
+                    "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                    "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or bad cache format")
 
             if not hasattr(config.get_text_config(), "use_cache"):
                 self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
