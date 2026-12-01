@@ -1360,8 +1360,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             def rename_layer(self, key):
                 return key
 
-            def update_weight_transform(self, transform, model, name):
-                if name.endswith("down_proj.weight"):
+            def weight_converter(self, transform, model, param_name):
+                if param_name.endswith("down_proj.weight"):
                     transform.quantization_operation = QuantizeOp()
                 return transform
 

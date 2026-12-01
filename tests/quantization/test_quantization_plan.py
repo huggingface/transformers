@@ -29,6 +29,7 @@ from transformers import (
     NVFP4Config,
 )
 from transformers.conversion_mapping import get_model_conversion_mapping
+from transformers.core_model_loading import WeightConverter
 from transformers.quantizers.auto import (
     AutoHfQuantizer,
     MixQuantizationQuantizer,
@@ -177,6 +178,26 @@ class QuantizationPlanTest(unittest.TestCase):
         self.assertIs(plan.get_quantizer("model.layers.1.mlp.up_proj"), layer_1)
         self.assertIsNot(plan.get_quantizer("model.layersa1"), layer_1)  # `.` is not any-char
         self.assertIsNot(plan.get_quantizer("model.layers.11.mlp.up_proj"), layer_1)
+
+    def test_only_a_dequantizing_layer_folds_its_scales(self):
+        # A mixed plan: the format of `layers.0` dequantizes, so its experts' weight also collects its scale; every
+        # other layer keeps its scale as a param of its own, so its converter is left untouched
+        plan = AutoHfQuantizer.from_plan(
+            {"layers.0.mlp.experts": FineGrainedFP8Config(dequantize=True), "*": NVFP4Config()},
+            None,
+            pre_quantized=True,
+        )
+        with torch.device("meta"):
+            model = DeepseekV4ForCausalLM(DeepseekV4Config(**TINY_DEEPSEEK))
+        plan.map_module_to_quantizer(model, get_model_conversion_mapping(model))
+        converters = [
+            converter for converter in get_model_conversion_mapping(model) if isinstance(converter, WeightConverter)
+        ]
+        experts = next(c for c in converters if "gate_up_proj" in c._original_target_patterns[0])
+        dequantizing = plan.weight_converter(experts, model, "model.layers.0.mlp.experts.gate_up_proj")
+        self.assertTrue(any(source.endswith("weight_scale_inv") for source in dequantizing.source_patterns))
+        untouched = plan.weight_converter(experts, model, "model.layers.1.mlp.experts.gate_up_proj")
+        self.assertEqual(untouched.source_patterns, experts.source_patterns)
 
     def plan_from_config(self, quantization_config):
         config = DeepseekV4Config(**TINY_DEEPSEEK, quantization_config=dict(quantization_config))

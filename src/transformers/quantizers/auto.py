@@ -476,42 +476,53 @@ class MixQuantizationQuantizer(HfQuantizer):
         return self.patterns[int(match.lastgroup[1:])][1] if match else None
 
     def update_weight_conversions(self, weight_conversions, model):
+        """Rename a plan written in the checkpoint's module names, and add each format's own converters, for the params
+        that no model converter matches (a serialized companion is one of them, e.g. `…q_proj.weight_scale_inv`)."""
+        self.map_module_to_quantizer(model, weight_conversions)
+        general = [converter for quantizer in self.all_quantizers for converter in quantizer.get_weight_conversions()]
+        return [*weight_conversions, *general]
+
+    def weight_converter(self, transform, model, param_name):
         """
-        We need to add conversion operations like MergeModulelist, etc for scales. We do this by creating a copy of the operation.
-        This is required because of the way the weight converter groups together checkpoint weights. Scales must be separated
-        from the weights.
+        `transform`, with the ops and sources of the format of `param_name`'s module:
 
-        E.g. the experts' converter merging `gate_proj` and `up_proj` into `gate_up_proj` (FP8):
-
-            mlp.experts.3.gate_proj.weight            -> mlp.experts.gate_up_proj            MergeModulelist, Concatenate,
-            mlp.experts.3.up_proj.weight              ->                                      then Fp8Deserialize
-            mlp.experts.3.gate_proj.weight_scale_inv  -> mlp.experts.gate_up_proj_scale_inv  same ops, its own target
-            mlp.experts.3.up_proj.weight_scale_inv    ->
-
-        Conversely, when we need to dequantize, we need to make sure these ops (like MergeModulelist) also match the scales.
-        That's because dequantization runs first. It's not the most optimized but its simple for now, and we cannot go from
-        two separate groups to 1 group in the weight converter.
+            model converter, dequantize    its sources also collect the serialized companions, so one load op reads
+                                           the weight and its scale together (`.experts.*.w1.weight_scale_inv`)
+            model converter, no dequantize its sources, the load op after the model's ops
+            on the fly                     a quantize op, sets `quantization_operation`
+            no quantizer                   `transform` unchanged (`{"…": None}`, a skipped module, or nothing matched)
         """
         from ..core_model_loading import WeightConverter
 
-        self.map_module_to_quantizer(model, weight_conversions)
-        names = []
-        for quantizer in self.all_quantizers:
-            # If we are not dequantizing, we need to create COPY converters that apply on the scales
-            if getattr(quantizer.quantization_config, "dequantize", False):
-                names += [*quantizer.serialized_names["weight"], *quantizer.checkpoint_renames.values()]
+        quantizer = self.get_quantizer(param_name)
+        if quantizer is None:
+            return transform
 
-        if names:
-            for i, converter in enumerate(weight_conversions):
-                sources = converter._original_source_patterns
-                if isinstance(converter, WeightConverter) and all(s.endswith(".weight") for s in sources):
-                    sources = [source.removesuffix("weight") + name for source in sources for name in names]
-                    weight_conversions[i] = converter.copy(
-                        sources, converter._original_target_patterns, operations=converter.operations
-                    )
+        # TODO: The on-the-fly quantization will move to the load operations in #50386
+        if not quantizer.pre_quantized:
+            if quantizer.param_needs_quantization(model, param_name):
+                transform.quantization_operation = quantizer.get_quantize_ops()
+            return transform
 
-        general = [converter for quantizer in self.all_quantizers for converter in quantizer.get_weight_conversions()]
-        return [*weight_conversions, *general]
+        operation = quantizer.get_load_operation()
+        if operation is None or not isinstance(transform, WeightConverter):
+            return transform  # e.g. a merged expert bias: not one of the format's tensors
+        param = transform._original_source_patterns[0].rpartition(".")[2]
+        names = quantizer.serialized_names.get(param)
+        if names is None:
+            return transform
+        sources = transform._original_source_patterns
+        # A dequantize reads the scales before the model's own ops (a merge needs dequantized experts), a deserialize
+        # unpacks the merged tensor after them
+        dequantize = getattr(quantizer.quantization_config, "dequantize", False)
+        if dequantize and sources != names:  # the format's own converter already collects them all
+            sources = [source.removesuffix(param) + name for source in sources for name in names]
+        operations = (
+            [operation(quantizer), *transform.operations]
+            if dequantize
+            else [*transform.operations, operation(quantizer)]
+        )
+        return transform.copy(sources, transform._original_target_patterns, operations=operations)
 
     def rename_layer(self, key):
         """
@@ -522,34 +533,6 @@ class MixQuantizationQuantizer(HfQuantizer):
         renamer, ours = self.renamers.get(self.get_quantizer(key), (None, None))
         match = renamer.fullmatch(key) if renamer else None
         return key if match is None else f"{key.rpartition('.')[0]}.{ours[int(match.lastgroup[1:])]}"
-
-    def update_weight_transform(self, transform, model, name):
-        """
-        This is where we modify what happens to the tensor before / after the `MergeModulelist`, `Concatenate` etc.
-        All weights will go through quantization operation if they are mapped in the quantization_plan!
-        """
-        from ..core_model_loading import WeightConverter
-
-        quantizer = self.get_quantizer(name)
-        if quantizer is None:
-            return transform
-
-        # TODO: The on-the-fly quantization will move to the load operations in #50386
-        if not quantizer.pre_quantized:
-            if quantizer.param_needs_quantization(model, name):
-                transform.quantization_operation = quantizer.get_quantize_ops()
-            return transform
-
-        operation = quantizer.get_load_operation()
-        tensors = {tensor for names in quantizer.serialized_names.values() for tensor in names}
-        if operation is None or not isinstance(transform, WeightConverter) or name.rpartition(".")[2] not in tensors:
-            return transform  # e.g. a merged expert bias: not one of the format's tensors
-
-        # Dequantized, the scales fold into the weight before the model's ops
-        load, ops = operation(quantizer), transform.operations
-        dequantize = getattr(quantizer.quantization_config, "dequantize", False)
-        transform.operations = [load, *ops] if dequantize else [*ops, load]
-        return transform
 
     def param_needs_quantization(self, model, param_name, **kwargs):
         quantizer = self.get_quantizer(param_name)

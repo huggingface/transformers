@@ -1922,11 +1922,11 @@ def convert_and_load_state_dict_in_model(
             if hf_quantizer is not None and renamed_key not in param_name_to_load:
                 # TODO: checking if it needs the renamed key or not would allow skipping it on the fly (per convert not per key!)
                 # This is probably a bit costly, and not ideal in terms of understanding.
-                new_converter = hf_quantizer.update_weight_transform(new_converter, model, renamed_key)
+                new_converter = hf_quantizer.weight_converter(new_converter, model, renamed_key)
             mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 
             # 3. Handle dtype casting
-            needs_quantization = mapping.quantization_operation is not None  # set by `update_weight_transform`
+            needs_quantization = mapping.quantization_operation is not None  # set by `weight_converter`
             _dtype = dtype
             if dtype_plan and (matched := dtype_policy_alt.search(renamed_key)):
                 _dtype = dtype_plan[dtype_policy_by_group_name[matched.lastgroup]]
