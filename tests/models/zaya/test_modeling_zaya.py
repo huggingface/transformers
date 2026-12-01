@@ -260,6 +260,7 @@ class ZayaModelTest(CausalLMModelTest, unittest.TestCase):
             ).view(2, config.num_key_value_heads * config.head_dim // 2),
             0,
         )
+        cache.update(torch.rand(2, 2, 2, 2, device=torch_device), torch.rand(2, 2, 2, 2, device=torch_device), 0)
         self.assertEqual(
             cache.layers[0].recurrent_states[0].shape[-1], config.num_key_value_heads * config.head_dim // 2
         )
