@@ -449,10 +449,10 @@ class ModelRunner:
                 if self.supports_logits_to_keep(model):
                     batch_data["logits_to_keep"] = batch_data["logits_indices"]  # ty:ignore[invalid-key]
 
-                # The inputs are written on the default stream, so the forward on the compute stream must wait for them
+                # The forward always runs on the default stream rather than on the probe's compute stream because that
+                # slows down downstream generation
                 synchronize_device(device)
-                with stream_context(self.inputs_and_outputs.compute_stream):
-                    self._forward_process_and_sample(model, batch_data, *self.inputs_and_outputs.get_cb_kwargs())
+                self._forward_process_and_sample(model, batch_data, *self.inputs_and_outputs.get_cb_kwargs())
                 synchronize_device(device)
                 _, final_peak = read_memory(device)  # peak since the LM head started, or since the step started
 
