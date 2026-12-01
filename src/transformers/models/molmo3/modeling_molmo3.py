@@ -46,7 +46,7 @@ from ...modeling_outputs import (
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check, torch_int
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
@@ -892,24 +892,17 @@ class Molmo3SubpatchConv(nn.Module):
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """`(num_patch_grids, grid * grid, input_size)` -> `(num_patch_grids, grid * grid, output_size)`."""
         num_patch_grids, num_patches, hidden_size = features.shape
-        grid = math.isqrt(num_patches)
+        grid = torch_int(num_patches**0.5)
         x = features.reshape(num_patch_grids, grid, grid, hidden_size).permute(0, 3, 1, 2)
         x = self.conv(F.gelu(self.proj(x)))
         return x.permute(0, 2, 3, 1).reshape(num_patch_grids, num_patches, -1)
 
 
-# The 8 neighbours each mask location diffuses with
-MASK_EDGES = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
-
-
 class Molmo3MaskAffinity(nn.Module):
     """Per-location edge weights used to diffuse the mask logits, predicted from the image alone."""
 
-    def __init__(self, config: Molmo3Config):
+    def __init__(self, scale, in_channels, out_channels):
         super().__init__()
-        scale = config.subpatch_location_size
-        in_channels = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
-        out_channels = len(MASK_EDGES)
 
         self.conv = nn.Conv2d(in_channels, (scale**2) * out_channels, 3, 1, 1)
         self.pixel_shuffle = nn.PixelShuffle(scale)
@@ -917,7 +910,7 @@ class Molmo3MaskAffinity(nn.Module):
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """`(num_patch_grids, grid * grid, input_size)` -> `(num_patch_grids, 8, grid * upscale, grid * upscale)`."""
         num_patch_grids, num_patches, hidden_size = features.shape
-        grid = math.isqrt(num_patches)
+        grid = torch_int(num_patches**0.5)
         x = features.reshape(num_patch_grids, grid, grid, hidden_size).permute(0, 3, 1, 2)
         x = self.conv(x)
         x = self.pixel_shuffle(x)
@@ -934,6 +927,7 @@ class Molmo3GroundingEmbedding(nn.Module):
         hidden_size = config.text_config.hidden_size
         self.subpatch_embedding = nn.Linear(config.subpatch_hidden_size, hidden_size)
         self.location_embedding = nn.Embedding(config.subpatch_location_size**2, hidden_size)
+        self.patch_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
 
     def forward(
         self,
@@ -980,10 +974,9 @@ class Molmo3GroundingEmbedding(nn.Module):
         """
         # TODO: should we only return the embeddings to add and calculate input_embeds + grounding_embeds outside this module?
         config = self.config
-        patch_token_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
         pooled_patch_index, subpatch_index, location = previous_grounding_indices.unbind(-1)
         is_selected = pooled_patch_index >= 0
-        is_patch = torch.isin(previous_ids, torch.tensor(patch_token_ids, device=previous_ids.device))
+        is_patch = torch.isin(previous_ids, torch.tensor(self.patch_token_ids, device=previous_ids.device))
         is_subpatch = previous_ids == config.point_subpatch_id
         is_location = previous_ids == config.point_loc_id
         inputs_embeds = inputs_embeds.clone()
@@ -1022,7 +1015,11 @@ class Molmo3GroundingImageEncoder(nn.Module):
         self.rotary_emb = Molmo3GroundingRotaryEmbedding(config)
         self.subpatch_conv = Molmo3SubpatchConv(config)
         self.subpatch_location_k_mlp = Molmo3GroundingKeyMLP(config)
-        self.mask_affinity = Molmo3MaskAffinity(config)
+        self.mask_affinity = Molmo3MaskAffinity(
+            scale=config.subpatch_location_size,
+            in_channels=config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
+            out_channels=8,  # number of mask edges
+        )
 
     def forward(
         self,
@@ -1129,6 +1126,9 @@ class Molmo3Grounding(nn.Module):
         self.image_encoder = Molmo3GroundingImageEncoder(config)
         self.head = Molmo3GroundingHead(config)
 
+        # The 8 neighbours each mask location diffuses with
+        self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+
     def get_subpatch_features(
         self, patch_features: torch.Tensor, token_pooling: torch.Tensor, is_image_token: torch.BoolTensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1210,7 +1210,7 @@ class Molmo3Grounding(nn.Module):
     ) -> torch.Tensor:
         """Diffuse one sequence's mask logits on each grid of mask locations, then return them in pooling order."""
         num_locations = mask_logits.shape[-1]
-        locations_per_side = math.isqrt(num_locations)
+        locations_per_side = torch_int(num_locations**0.5)
         patches_per_side = grounding_cache.diffusion_weights.shape[-1] // locations_per_side
         patches_per_grid = patches_per_side**2
 
@@ -1241,11 +1241,11 @@ class Molmo3Grounding(nn.Module):
     ) -> torch.Tensor:
         """Update the logit at each mask location using the weighted differences from its eight neighbors on the same grid."""
         height, width = mask_grid_logits.shape[-2:]
-        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / len(MASK_EDGES)
+        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / len(self.mask_edges)
         for _ in range(self.config.mask_diffusion_steps):
             padded_logits = F.pad(mask_grid_logits, (1, 1, 1, 1), mode="replicate")
             logit_update = torch.zeros_like(mask_grid_logits)
-            for edge_index, (row_offset, col_offset) in enumerate(MASK_EDGES):
+            for edge_index, (row_offset, col_offset) in enumerate(self.mask_edges):
                 row_start, col_start = 1 + row_offset, 1 + col_offset
                 neighbor_logits = padded_logits[..., row_start : row_start + height, col_start : col_start + width]
                 edge_weight = neighbor_weights[:, edge_index : edge_index + 1]
