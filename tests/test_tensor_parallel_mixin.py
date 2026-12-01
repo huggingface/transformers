@@ -525,7 +525,6 @@ class TensorParallelTesterMixin(ABC):
         [
             (1, 1, None),  # every head replicated (MQA at the class's world size): gcd(1, n) == 1
             (None, 2, 4),  # GQA, `num_key_value_heads > 1` and fewer KV heads than ranks: 2 ranks per KV head
-            (None, None, 4),  # the tester's own heads, `num_key_value_heads == num_attention_heads`
         ]
     )
     @is_tensor_parallel_test

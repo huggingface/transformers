@@ -26,7 +26,7 @@ from multiprocessing.connection import wait
 
 from transformers import set_seed
 from transformers.distributed.utils import get_distributed_backend
-from transformers.testing_utils import cleanup, is_torch_available
+from transformers.testing_utils import cleanup, is_torch_available, mockenv
 
 
 if is_torch_available():
@@ -132,7 +132,10 @@ class WorkerGroup:
             process = ctx.Process(
                 target=_worker_main, args=(rank, world_size, self.store.port, backend, worker_pipe), daemon=True
             )
-            process.start()
+            # One intra-op thread per rank: with several ranks per pytest worker, each grabbing every core starves
+            # the node (and gets the shard killed). Inherited by the spawned child, so the pool is sized at import.
+            with mockenv(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"):
+                process.start()
             # the worker now holds the only copy of its end, so `pipe` reads EOF once the worker dies
             worker_pipe.close()
             self.pipes.append(pipe)
