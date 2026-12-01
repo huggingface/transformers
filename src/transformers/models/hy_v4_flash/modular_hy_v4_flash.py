@@ -39,6 +39,7 @@ from ...utils.generic import maybe_autocast
 from ..auto import AutoConfig, AutoModel
 from ..cohere_compass.modeling_cohere_compass import CohereCompassRotaryEmbedding
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3Attention
+from ..ernie4_5.modeling_ernie4_5 import apply_rotary_pos_emb
 from ..hy_v4.modeling_hy_v4 import (
     HYV4MLP,
     HYV4DecoderLayer,
@@ -52,7 +53,6 @@ from ..hy_v4_vl.modeling_hy_v4_vl import (
     HYV4VLForConditionalGeneration,
     HYV4VLModel,
     HYV4VLTextModel,
-    apply_rotary_pos_emb,
 )
 from ..hy_v4_vl.processing_hy_v4_vl import HYV4VLProcessor
 from ..mimo_v2_flash.modeling_mimo_v2_flash import eager_attention_forward
