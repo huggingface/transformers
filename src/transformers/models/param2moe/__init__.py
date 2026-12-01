@@ -25,7 +25,6 @@ from ...utils.import_utils import define_import_structure
 
 if TYPE_CHECKING:
     from .configuration_param2moe import *
-    from .modeling_param2moe import *
 else:
     import sys
 
