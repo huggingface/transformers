@@ -2327,7 +2327,7 @@ class ModelTesterMixin(ExportTesterMixin):
                 outputs = model(**self._prepare_for_class(inputs_dict, model_class))
 
             for modality in model.input_modalities:
-                # if input dict has no value for given modality, the `modality_outputs`
+                # FIXME: if input dict has no value for given modality, the `modality_outputs`
                 # will be `None`. Checking the dataclass has such field is enough for now
                 if modality not in ["text"] and hasattr(model, f"get_{modality}_features"):
                     self.assertTrue(hasattr(outputs, f"{modality}_outputs"))
