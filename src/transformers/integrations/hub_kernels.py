@@ -181,7 +181,7 @@ if is_kernels_available():
         # FLA: linear attn modules
         add_kernels_community_layers(
             "fla",
-            version=2,
+            version=3,
             entries=[
                 (
                     "chunk_gated_delta_rule",
@@ -201,7 +201,7 @@ if is_kernels_available():
         )
 
         # XPU `chunk_kda` bwd relies on unsupported Intel 2D block-read intrinsics
-        kda = build_kernels_community_layer("fla", layer_name="chunk_kimi_delta_attention", version=2)
+        kda = build_kernels_community_layer("fla", layer_name="chunk_kimi_delta_attention", version=3)
         _KERNEL_MAPPING["chunk_kda"] = {
             **for_devices_and_modes(("cuda", "rocm"), (Mode.TRAINING, Mode.INFERENCE), kda),
             **for_devices_and_modes(("xpu",), (Mode.INFERENCE,), kda),
@@ -257,13 +257,10 @@ if is_kernels_available():
         }
 
         # Deformable Attention
-        _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {
-            "cuda": build_kernels_community_layer(
-                "deformable-detr",
-                layer_name="MultiScaleDeformableAttention",
-                version=2,
-            ),
-        }
+        deformable_attn = build_kernels_community_layer(
+            "deformable-detr", layer_name="MultiScaleDeformableAttention", version=2
+        )
+        _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {"cuda": deformable_attn, "rocm": deformable_attn}
 
         # Update every kernel for compile compatibility
         for devices in _KERNEL_MAPPING.values():
