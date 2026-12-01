@@ -2321,6 +2321,11 @@ def _build_checkpoint_conversion_mapping():
 
     mapping["kimi_k25"] += mapping["qwen2_moe"].copy()
 
+    mapping["minicpm5_moe"] = mapping["qwen2_moe"].copy()
+    mapping["minicpm5_moe"].append(
+        WeightRenaming(source_patterns="self_attn.q_proj", target_patterns="self_attn.q_gate_proj")
+    )
+
     # The pp_doclayout_v4-specific reading order renames are defined in the mapping literal above; it also
     # inherits the shared RT-DETR renames, like its PP-DocLayoutV2/V3 siblings.
     mapping["pp_doclayout_v4"] += mapping["rt_detr"].copy()
@@ -2362,6 +2367,8 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.self_attn\.key_layernorm\.", ".self_attn.k_norm."),
         WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
     ]
+    # Param2Moe checkpoints use the same original names as SarvamMoE
+    mapping["param2moe"] = mapping["sarvam_moe"].copy()
 
     mapping["ernie4_5_moe"] = mapping["qwen2_moe"].copy()
     mapping["ernie4_5_moe"] += [
