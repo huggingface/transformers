@@ -64,6 +64,17 @@ def _implem_can_use_latents(
     return False
 
 
+def _weight_is_valid(weight: torch.Tensor) -> bool:
+    """Returns True if the given weight is usable for latent attention."""
+    # Strip DTensor wrapping if it's there. This is expensive if gradient is enabled, so the caller checks grad first.
+    weight = weight.to_local() if is_dtensor(weight) else weight
+    return (
+        type(weight) in (torch.Tensor, torch.nn.Parameter)  # weight must not be a (quantized) tensor subclass
+        and weight.dtype in (torch.float16, torch.bfloat16)  # weight must be in half precision
+        and weight.device.type != "meta"  # weight must not be offloaded (on the meta device)
+    )
+
+
 def use_latents_for_attention(
     module: torch.nn.Module, query_length: int, key_length: int, max_length_k: int | None = None, **kwargs
 ) -> bool:
@@ -90,8 +101,7 @@ def use_latents_for_attention(
         _implem_can_use_latents(attn_implementation, module.qk_rope_head_dim, module.kv_lora_rank, module.num_heads)
         and not torch.is_grad_enabled()  # no autograd: the FA3 backward ignores `qv` and the FA4 one asserts
         and isinstance(module.kv_b_proj, torch.nn.Linear)  # projection layer must be a linear layer
-        and module.kv_b_proj.weight.dtype in (torch.float16, torch.bfloat16)  # weight must be in half precision
-        and module.kv_b_proj.weight.device.type != "meta"  # weight must not be offloaded (on the meta device)
+        and _weight_is_valid(module.kv_b_proj.weight)  # plain half-precision weight, not quantized nor offloaded
         and _latents_can_save_flops(query_length, key_length, max_length_k, module.kv_lora_rank, expanded_dims)
     )
 
