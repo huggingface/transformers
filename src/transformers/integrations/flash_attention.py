@@ -1,9 +1,9 @@
 import torch
 
-from ..integrations.latent_attention import precompute_mla_tensors
 from ..modeling_flash_attention_utils import _flash_attention_forward, flash_attn_supports_top_left_mask
 from ..utils import logging
 from ..utils.generic import is_flash_attention_requested
+from .latent_attention import precompute_mla_tensors
 
 
 logger = logging.get_logger(__name__)

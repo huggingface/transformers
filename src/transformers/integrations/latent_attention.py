@@ -22,26 +22,29 @@ from torch import nn
 from ..distributed.utils import is_dtensor
 from ..modeling_flash_attention_utils import lazy_import_flash_attention
 from ..utils.generic import is_flash_attention_requested
+from ..utils.import_utils import _make_compile_constant
 
 
 def _latents_can_save_flops(
     query_length: int, key_length: int, max_length_k: int | None, kv_lora_rank: int, expanded_dim: int
 ) -> bool:
-    """Returns True if using latents would save FLOPs compared to expanding the latents."""
+    """Returns True if using latents would save FLOPs compared to expanding the latents: latents save expanding the
+    cached keys but cost `2 * kv_lora_rank - expanded_dim` more FLOPs per (query, key) pair."""
     extra_flops = query_length * (max_length_k or key_length) * (2 * kv_lora_rank - expanded_dim)
     saved_flops = (key_length - query_length) * kv_lora_rank * expanded_dim
     return extra_flops < saved_flops
 
 
 @lru_cache
+@_make_compile_constant
 def _implem_can_use_latents(
     attn_implementation: str,
     qk_rope_head_dim: int,
     kv_lora_rank: int,
     num_heads: int,
 ) -> bool:
-    """Returns True if the current implem supports MLA on the current hardware with the given shapes. This function only
-    contains the "cheap" checks that can be cached."""
+    """Returns True if the attention implementation supports latents on this hardware with these dims. Only static
+    checks, so the result is cached."""
 
     # Check that attention on latents is supported for the current hardware, implementation and shapes
     major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
@@ -86,13 +89,13 @@ def use_latents_for_attention(
         and isinstance(module.kv_b_proj, torch.nn.Linear)  # projection layer must be a linear layer
         and module.kv_b_proj.weight.dtype in (torch.float16, torch.bfloat16)  # weight must be in half precision
         and module.kv_b_proj.weight.device.type != "meta"  # weight must not be offloaded (on the meta device)
-        and not torch.is_grad_enabled()  # gradient cannot be enabled, since the kernel ignores `qv`
+        and not torch.is_grad_enabled()  # no autograd: the FA3 backward ignores `qv` and the FA4 one asserts
     )
 
 
 def conditional_kv_expansion(func):
-    """A decorator around the KV expansion functions that choose to expand the latents or not based on the attention
-    implementation, the state of torch and the module, and the shapes of the input."""
+    """A decorator around KV expansion functions that chooses whether or not to expand the latents, based on the
+    attention implementation, the state of torch and the module, and the shapes of the input."""
 
     @wraps(func)
     def wrapper(
