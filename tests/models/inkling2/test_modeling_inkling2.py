@@ -63,6 +63,7 @@ if is_torch_available():
     from transformers.models.inkling2.modeling_inkling2 import (
         Inkling2RelativeBias,
         Inkling2RelativeDistance,
+        find_first_full_attention_index,
         get_relative_distance,
     )
 
@@ -126,17 +127,17 @@ class Inkling2RelativeBiasTest(unittest.TestCase):
 
     def test_relative_distance_follows_the_cache_offsets(self):
         config = Inkling2TextModelTester(self).get_config()
-        model = Inkling2ForCausalLM(config).eval()
-        input_ids = ids_tensor([1, 6], config.vocab_size)
+        model = Inkling2ForCausalLM(config).to(torch_device).eval()
+        input_ids = ids_tensor([1, 6], config.vocab_size).to(torch_device)
         with torch.no_grad():
             cache = model(input_ids=input_ids, use_cache=True).cache
-        inputs_embeds = torch.zeros(1, 2, config.hidden_size)
+        inputs_embeds = torch.zeros(1, 2, config.hidden_size, device=torch_device)
         for is_sliding in (False, True):
             distance = get_relative_distance(inputs_embeds, cache, is_sliding=is_sliding)
-            layer_idx = cache.is_sliding.index(True) if is_sliding else 0
+            layer_idx = cache.is_sliding.index(True) if is_sliding else find_first_full_attention_index(cache)
             kv_length, kv_offset = cache.get_mask_sizes(2, layer_idx)
-            q_positions = torch.arange(2) + cache.get_query_offset(layer_idx)
-            kv_positions = torch.arange(kv_length) + kv_offset
+            q_positions = torch.arange(2, device=torch_device) + cache.get_query_offset(layer_idx)
+            kv_positions = torch.arange(kv_length, device=torch_device) + kv_offset
             torch.testing.assert_close(distance.to_dense(), q_positions[:, None] - kv_positions[None, :])
 
 
