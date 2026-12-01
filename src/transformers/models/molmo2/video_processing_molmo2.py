@@ -188,19 +188,18 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
             metadata.duration = metadata.total_num_frames / metadata.fps
 
         total = metadata.total_num_frames
+        num_frames = num_frames if num_frames is not None else self.num_frames
         if fps is not None:
-            target_num_frames = int(metadata.duration * fps)
+            target_num_frames = max(min(int(metadata.duration * fps), total), 1)
+            indices = np.arange(target_num_frames) * total // target_num_frames
+        elif max_fps is None or total / metadata.fps > (num_frames - 1) / max_fps:
+            # `num_frames` from first to last for a long video
+            indices = np.linspace(0, total - 1, min(num_frames, total)).astype(int)
         else:
-            # Like the allenai Hub processor's `sample_frames`: every `metadata.fps / max_fps`-th frame plus the last,
-            # or `num_frames` from first to last for a longer video. Unlike it, below `max_fps` frames don't repeat.
-            num_frames = num_frames if num_frames is not None else self.num_frames
-            if total / metadata.fps > (num_frames - 1) / max_fps:
-                return np.linspace(0, total - 1, min(num_frames, total)).astype(int)
+            # Every `metadata.fps / max_fps`-th frame plus the last, without repeats
             indices = np.arange(0, total - 1, metadata.fps / max_fps)
-            return np.unique(np.append(indices, total - 1).round().astype(int))
-
-        target_num_frames = max(min(target_num_frames, metadata.total_num_frames), 1)
-        return torch.arange(0, total, total / target_num_frames).int()
+            indices = np.unique(np.append(indices, total - 1).round().astype(int))
+        return indices
 
     def _build_video_patches(
         self,
