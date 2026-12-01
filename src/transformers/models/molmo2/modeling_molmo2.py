@@ -740,7 +740,7 @@ class Molmo2Model(Molmo2PreTrainedModel):
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
-        image_num_crops: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         image_shape = None
@@ -760,13 +760,19 @@ class Molmo2Model(Molmo2PreTrainedModel):
         if image_shape is not None:
             image_features = image_features.reshape(*image_shape, -1)
         split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
-        patches_per_image = image_num_crops * pixel_values.shape[-2]
-        offsets = (patches_per_image.cumsum(0) - patches_per_image).repeat_interleave(
-            split_sizes, output_size=image_token_pooling.shape[0]
-        )
-        image_token_pooling = torch.where(
-            image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
-        )
+        if image_grids.shape[0] > 1:
+            if image_num_crops is None:
+                raise ValueError(
+                    "`image_num_crops` is required for more than one image, because each image's `image_token_pooling` "
+                    "indexes only that image's patches."
+                )
+            patches_per_image = image_num_crops * pixel_values.shape[-2]
+            offsets = (patches_per_image.cumsum(0) - patches_per_image).repeat_interleave(
+                split_sizes, output_size=image_token_pooling.shape[0]
+            )
+            image_token_pooling = torch.where(
+                image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
+            )
         pooled_features = self.multi_modal_projector(image_features, image_token_pooling).last_hidden_state
         image_outputs.pooler_output = torch.split(pooled_features, split_sizes.tolist())
         return image_outputs
@@ -930,7 +936,7 @@ class Molmo2ForConditionalGeneration(Molmo2PreTrainedModel, GenerationMixin):
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
-        image_num_crops: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         return self.model.get_image_features(pixel_values, image_token_pooling, image_grids, image_num_crops, **kwargs)

@@ -2106,8 +2106,8 @@ class ModelArgs:
 
     image_num_crops = {
         "description": """
-    Number of crops per image, low-resolution view included. Can be obtained using [`AutoProcessor`]. See
-    [`ProcessorMixin.__call__`] for details.
+    Number of crops per image, low-resolution view included. Required for more than one image. Can be obtained using
+    [`AutoProcessor`]. See [`ProcessorMixin.__call__`] for details.
     """,
         "shape": "of shape `(num_images,)`",
     }

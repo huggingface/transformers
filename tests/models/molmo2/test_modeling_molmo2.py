@@ -269,8 +269,9 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
                 inputs["pixel_values"][-1:],
                 inputs["image_token_pooling"][-num_image_tokens:],
                 inputs["image_grids"][-1:],
-                inputs["image_num_crops"][-1:],
             ).pooler_output
+            with self.assertRaisesRegex(ValueError, "image_num_crops"):
+                model.get_image_features(inputs["pixel_values"], inputs["image_token_pooling"], inputs["image_grids"])
         # The tiny model's pooled features are around 1e-8, so the default absolute tolerance would accept anything
         torch.testing.assert_close(together[-1], alone[0], rtol=1e-4, atol=1e-12)
 
