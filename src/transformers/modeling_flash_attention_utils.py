@@ -33,7 +33,6 @@ from .utils import (
     is_torch_xpu_available,
     logging,
 )
-from .utils.generic import is_flash_attention_requested
 from .utils.import_utils import _package_distribution_mapping, is_tracing
 
 
@@ -156,9 +155,6 @@ _unpad_fn = None
 # function that processes kwargs, generalized to handle any supported kwarg within the function
 _process_flash_kwargs_fn = None
 _process_with_kvcache_kwargs_fn = None
-# whether the varlen function runs a `qv` input on this device. Unlike `supports_mapping`, MLA layers read it before
-# calling flash, at every forward (see `flash_attn_can_use_latents`), so it is a global computed once at load time
-_flash_supports_qv = False
 # exceptions where hf API doesn't match the original flash attention API
 _hf_api_to_flash_mapping = {
     "dropout": "dropout_p",
@@ -286,7 +282,7 @@ def lazy_import_flash_attention(
         raise ValueError("Could not find any flash attn implementation based on your environment.")
 
     global _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn
-    global _process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn, _flash_supports_qv
+    global _process_flash_kwargs_fn, _process_with_kvcache_kwargs_fn
     if implementation is not None and _loaded_implementation != implementation:
         _flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn = _lazy_imports(
             implementation, attention_wrapper, allow_all_kernels=allow_all_kernels
@@ -307,16 +303,6 @@ def lazy_import_flash_attention(
         _process_with_kvcache_kwargs_fn = (
             _lazy_define_process_function(_flash_with_kvcache_fn) if _flash_with_kvcache_fn is not None else dict
         )
-        # Kernels only run `qv` on one architecture: FA3 on Hopper, FA4 on Blackwell
-        is_fa3 = is_flash_attention_requested(requested_attention_implementation=implementation, version=3)
-        if torch.cuda.is_available():
-            _flash_supports_qv = (
-                _flash_varlen_fn is not None
-                and "qv" in inspect.signature(_flash_varlen_fn).parameters
-                and torch.cuda.get_device_capability()[0] in ((9,) if is_fa3 else (10, 11))
-            )
-        else:
-            _flash_supports_qv = False
 
     return (
         (_flash_fn, _flash_varlen_fn, _flash_with_kvcache_fn, _pad_fn, _unpad_fn),

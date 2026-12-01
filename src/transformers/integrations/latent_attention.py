@@ -13,12 +13,14 @@
 # limitations under the License.
 """Various helpers to handle MLA and DSA input preparation"""
 
+import inspect
 from functools import lru_cache, wraps
 
 import torch
 from torch import nn
 
 from ..distributed.utils import is_dtensor
+from ..modeling_flash_attention_utils import lazy_import_flash_attention
 from ..utils.generic import is_flash_attention_requested
 
 
@@ -43,18 +45,19 @@ def _implem_can_use_latents(
 
     # Check that attention on latents is supported for the current hardware, implementation and shapes
     major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
-
     if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
         version_ok = major == 9
         shape_ok = qk_rope_head_dim <= 64 and 256 <= kv_lora_rank <= 512
-        return version_ok and shape_ok
-
     elif is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
         version_ok = major in (10, 11)
         shape_ok = qk_rope_head_dim == 64 and kv_lora_rank == 512 and 128 % num_heads == 0
-        return version_ok and shape_ok
+    else:
+        return False
 
-    # If we reach this point, the implementation is not supported
+    # If the version and the shape are compatible, the final check is that the loaded kernel takes `qv` as an input
+    if version_ok and shape_ok:
+        flash_varlen_fn = lazy_import_flash_attention(attn_implementation)[0][1]
+        return (flash_varlen_fn is not None) and ("qv" in inspect.signature(flash_varlen_fn).parameters)
     return False
 
 
@@ -104,8 +107,8 @@ def conditional_kv_expansion(func):
 def precompute_mla_tensors(
     module: torch.nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """If the latents are not expanded, precomputes the tensors needed the attention to be performed on the latent KV:
-        - keep only the non rotated part of the query
+    """If the latents are not expanded, precomputes the tensors needed to perform the attention on the latent KV:
+        - keep only the rotated part of the query
         - compute the `qv` tensor, which attends to the KV latents
         - extract the value half of the `kv_b_proj` weight, to expand the attention output
     If the latents are already expanded, returns the query as it is, with `qv` and the value weight set to None.
