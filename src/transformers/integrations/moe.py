@@ -588,11 +588,10 @@ def get_best_experts_implementation(
     experts: torch.nn.Module, hidden_states: torch.Tensor, top_k_index: torch.Tensor
 ) -> Literal["batched_mm", "grouped_mm"]:
     """
-    The faster of `batched_mm` and `grouped_mm` on these tokens. `grouped_mm` reads each expert hit once, while
-    `batched_mm` copies one expert per token and top-k slot: it only wins when its fewer kernel launches outweigh the
-    copies, i.e. for few tokens and small experts. `grouped_mm` is kept off CUDA, with gradients, and when traced for
-    any token count (`torch.export`, `torch.jit`, `torch.fx`), unless a CUDA graph is capturing and `grouped_mm` would
-    sync, which only `batched_mm` survives.
+    The faster of `batched_mm` and `grouped_mm` on these tokens:
+    - `batched_mm` for few tokens and small experts, where its fewer kernel launches outweigh its expert copies
+    - `grouped_mm` with gradients
+    - `grouped_mm` when traced (`torch.export`, `torch.jit`, `torch.fx`)
     """
     weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
     if weight.device.type != "cuda":
