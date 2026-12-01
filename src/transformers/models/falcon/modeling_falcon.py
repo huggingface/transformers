@@ -276,8 +276,7 @@ class FalconAttention(nn.Module):
         self.dense = FalconLinear(self.hidden_size, self.hidden_size, bias=config.bias)
         self.attention_dropout = config.attention_dropout
         self.num_kv_heads = config.num_kv_heads if (self.new_decoder_architecture or not self.multi_query) else 1
-        # `_split_heads` already broadcasts K/V to every head for the new decoder architecture
-        self.num_key_value_groups = 1 if self.new_decoder_architecture else self.num_heads // self.num_kv_heads
+        self.num_key_value_groups = self.num_heads // self.num_kv_heads
         self.scaling = self.inv_norm_factor
 
     def _split_heads(self, fused_qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -288,19 +287,15 @@ class FalconAttention(nn.Module):
             fused_qkv (`torch.tensor`): [batch_size, seq_length, num_heads * 3 * head_dim]
 
         Returns:
-            query: [batch_size, seq_length, num_heads, head_dim] key: [batch_size, seq_length, num_heads, head_dim]
-            value: [batch_size, seq_length, num_heads, head_dim]
+            query: [batch_size, seq_length, num_heads, head_dim] key: [batch_size, seq_length, num_kv_heads, head_dim]
+            value: [batch_size, seq_length, num_kv_heads, head_dim]
         """
         if self.new_decoder_architecture:
             batch, seq_len, _ = fused_qkv.shape
             qkv = fused_qkv.view(batch, seq_len, -1, self.num_heads // self.num_kv_heads + 2, self.head_dim)
-            query = qkv[:, :, :, :-2]
-            key = qkv[:, :, :, [-2]]
-            value = qkv[:, :, :, [-1]]
-            key = torch.broadcast_to(key, query.shape)
-            value = torch.broadcast_to(value, query.shape)
-
-            query, key, value = [x.flatten(2, 3) for x in (query, key, value)]
+            query = qkv[:, :, :, :-2].flatten(2, 3)
+            key = qkv[:, :, :, -2]
+            value = qkv[:, :, :, -1]
             return query, key, value
         elif not self.multi_query:
             batch_size, seq_length, three_times_hidden_size = fused_qkv.shape
@@ -323,15 +318,14 @@ class FalconAttention(nn.Module):
         **kwargs,
     ):
         fused_qkv = self.query_key_value(hidden_states)  # [batch_size, seq_length, 3 x hidden_size]
-        num_kv_heads = self.num_heads if self.new_decoder_architecture else self.num_kv_heads
         # 3 x [batch_size, seq_length, num_heads, head_dim]
         (query_layer, key_layer, value_layer) = self._split_heads(fused_qkv)
 
         batch_size, query_length, _, _ = query_layer.shape
 
         query_layer = query_layer.transpose(1, 2).reshape(batch_size, self.num_heads, query_length, self.head_dim)
-        key_layer = key_layer.transpose(1, 2).reshape(batch_size, num_kv_heads, query_length, self.head_dim)
-        value_layer = value_layer.transpose(1, 2).reshape(batch_size, num_kv_heads, query_length, self.head_dim)
+        key_layer = key_layer.transpose(1, 2).reshape(batch_size, self.num_kv_heads, query_length, self.head_dim)
+        value_layer = value_layer.transpose(1, 2).reshape(batch_size, self.num_kv_heads, query_length, self.head_dim)
 
         # ALiBi models get their position bias through `attention_mask` (see `FalconModel.forward`)
         if not self.config.alibi:
