@@ -1332,12 +1332,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             set_seed(42)
             config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
 
-            if config.model_type.replace("-", "_") in [
+            if config.model_type in [
                 "imagegpt",  # Won't fix: old model with unique inputs/caches/other
                 "mllama",  # Won't fix: old model with unique inputs/caches/other
                 "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
-                "reformer",  # does not support Cache classes
-                "rwkv",  # does not support Cache classes
             ]:
                 self.skipTest(reason=f"{model_class.__name__} has either old inputs or cache format")
 
@@ -1377,6 +1375,11 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             model = model_class(config).to(torch_device)
             model.eval()
+
+            # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
+            outputs = model(**inputs)
+            if "cache" not in outputs:
+                self.skipTest(reason="This model doesn't return a `cache`")
 
             generate_kwargs = {
                 "pad_token_id": -1,
@@ -1515,11 +1518,9 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         for model_class in self.all_generative_model_classes:
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
 
-            if config.model_type.replace("-", "_") in [
+            if config.model_type in [
                 "imagegpt",  # Won't fix: old model with unique inputs/caches/other
                 "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
-                "reformer",  # does not support Cache classes
-                "rwkv",  # does not support Cache classes
             ]:
                 self.skipTest(reason=f"{model_class.__name__} has either old inputs or cache format")
 
@@ -1537,6 +1538,11 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             if "inputs_embeds" not in inspect.signature(model.prepare_inputs_for_generation).parameters:
                 self.skipTest(reason="This model does not support `inputs_embeds` in generation")
+
+            # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
+            outputs = model(**inputs_dict)
+            if "cache" not in outputs:
+                self.skipTest(reason="This model doesn't return a `cache`")
 
             input_ids = inputs_dict.pop("input_ids")
 
