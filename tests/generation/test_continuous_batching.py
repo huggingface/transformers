@@ -1495,10 +1495,13 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             (False, True),  # same, even with auto switch on: stay on SDPA
             (True, False),  # flash-capable model on a non-flash impl, but auto switch off: stay on SDPA
             (True, True),  # flash-capable model on a non-flash impl, with auto switch on: switch to flash
+            (True, True, torch.float32),  # same, but flash does not support float32: stay on SDPA
         ]
     )
     @slow
-    def test_switch_to_cb_friendly_attn(self, supports_flash_attn: bool, auto_switch_to_flash: bool) -> None:
+    def test_switch_to_cb_friendly_attn(
+        self, supports_flash_attn: bool, auto_switch_to_flash: bool, dtype: torch.dtype = torch.bfloat16
+    ) -> None:
         """Continuous batching switches to a paged (ideally flash) attention and restores the original on stop."""
 
         flash_available = is_flash_attn_2_available(kernels_fallback_ok=True)
@@ -1508,7 +1511,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
         # Retrieve the model
         model_id = "Qwen/Qwen2.5-0.5B-Instruct"
-        _, model = get_tokenizer_and_model(model_id, "sdpa", torch_device, torch.bfloat16)
+        _, model = get_tokenizer_and_model(model_id, "sdpa", torch_device, dtype)
 
         model._supports_flash_attn = supports_flash_attn
         original_attn_impl = model.config._attn_implementation
@@ -1519,7 +1522,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         manager = model.init_continuous_batching(continuous_batching_config=cb_config)
         final_attn_impl = model.config._attn_implementation
 
-        if supports_flash_attn and auto_switch_to_flash:
+        if supports_flash_attn and auto_switch_to_flash and dtype != torch.float32:
             self.assertTrue(is_flash_attention_requested(requested_attention_implementation=final_attn_impl))
         else:
             self.assertEqual(final_attn_impl, "sdpa")
