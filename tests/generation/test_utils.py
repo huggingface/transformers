@@ -4204,6 +4204,33 @@ class GenerationIntegrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             outputs = bart_model.generate(input_ids, generation_config=GenerationConfig(do_sample=False))
 
+    def test_mixed_decoder_start_token_raises(self):
+        from transformers import T5Config, T5ForConditionalGeneration
+
+        model = T5ForConditionalGeneration(
+            T5Config(
+                vocab_size=32,
+                d_model=32,
+                d_kv=8,
+                d_ff=64,
+                num_layers=1,
+                num_decoder_layers=1,
+                num_heads=4,
+                decoder_start_token_id=0,
+                pad_token_id=0,
+                eos_token_id=1,
+            )
+        ).to(torch_device)
+        encoder_input_ids = torch.tensor([[2, 3, 4], [5, 6, 7]], device=torch_device)
+        mixed_decoder_input_ids = torch.tensor([[0, 14, 15], [16, 17, 18]], device=torch_device)
+
+        with self.assertRaises(ValueError):
+            model.generate(
+                input_ids=encoder_input_ids,
+                decoder_input_ids=mixed_decoder_input_ids,
+                max_new_tokens=1,
+            )
+
     def test_logits_processor_not_inplace(self):
         article = "Today a dragon flew over Paris."
         model = AutoModelForCausalLM.from_pretrained("hf-internal-testing/tiny-random-gpt2").to(torch_device)

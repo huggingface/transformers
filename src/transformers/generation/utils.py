@@ -1115,16 +1115,24 @@ class GenerationMixin(ContinuousMixin):
         elif self.config.model_type == "whisper":
             pass
         # user input but doesn't start with decoder_start_token_id -> prepend decoder_start_token_id (and adjust
-        # decoder_attention_mask if provided)
-        elif (decoder_input_ids[:, 0] != decoder_start_token_id[:, 0]).all().item():
-            decoder_input_ids = torch.cat([decoder_start_token_id, decoder_input_ids], dim=-1)
-            if "decoder_attention_mask" in model_kwargs:
-                decoder_attention_mask = model_kwargs["decoder_attention_mask"]
-                decoder_attention_mask = torch.cat(
-                    (torch.ones_like(decoder_attention_mask)[:, :1], decoder_attention_mask),
-                    dim=-1,
+        # decoder_attention_mask if provided). Mixed presence across a batch would silently skip prepending.
+        else:
+            missing_start = decoder_input_ids[:, 0] != decoder_start_token_id[:, 0]
+            if missing_start.all().item():
+                decoder_input_ids = torch.cat([decoder_start_token_id, decoder_input_ids], dim=-1)
+                if "decoder_attention_mask" in model_kwargs:
+                    decoder_attention_mask = model_kwargs["decoder_attention_mask"]
+                    decoder_attention_mask = torch.cat(
+                        (torch.ones_like(decoder_attention_mask)[:, :1], decoder_attention_mask),
+                        dim=-1,
+                    )
+                    model_kwargs["decoder_attention_mask"] = decoder_attention_mask
+            elif missing_start.any().item():
+                raise ValueError(
+                    "`decoder_input_ids` mixes sequences that start with `decoder_start_token_id` and sequences that "
+                    "do not. Please ensure either all or none of the sequences in the batch start with "
+                    "`decoder_start_token_id`."
                 )
-                model_kwargs["decoder_attention_mask"] = decoder_attention_mask
 
         return decoder_input_ids, model_kwargs
 
