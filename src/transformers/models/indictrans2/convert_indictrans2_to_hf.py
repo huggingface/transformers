@@ -60,6 +60,8 @@ ORIGINAL_REVISIONS = {
     "ai4bharat/indictrans2-indic-en-dist-200M": "d66a2122ad6d28184f3dc3797b652bd80ae3f65f",
     "ai4bharat/indictrans2-en-indic-1B": "89cd0007fd7b9e0693a2fd4404d187e07dac79fd",
 }
+# Tokenizer languages saved with each direction; users override them with `src_lang`/`tgt_lang`.
+DEFAULT_LANGUAGES = {"en-indic": ("eng_Latn", "hin_Deva"), "indic-en": ("hin_Deva", "eng_Latn")}
 
 COPIED_KEYS = (
     "activation_dropout",
@@ -119,6 +121,9 @@ def convert_config(original: dict) -> IndicTrans2Config:
     unknown = set(original) - known
     if unknown:
         raise ValueError(f"Unknown keys in the original config, refusing to drop them silently: {sorted(unknown)}")
+    missing = ({key for pair in MERGED_KEYS.values() for key in pair} | set(RENAMED_KEYS)) - set(original)
+    if missing:
+        raise ValueError(f"The original config lacks keys the conversion needs: {sorted(missing)}")
 
     for key, value in REQUIRED_VALUES.items():
         if original.get(key, value) != value:
@@ -171,7 +176,24 @@ def write_model(src_root: Path, dst_root: Path) -> IndicTrans2ForConditionalGene
     return model
 
 
-def write_tokenizer(src_root: Path, dst_root: Path) -> None:
+def default_languages(name: str) -> tuple[str, str]:
+    for direction, languages in DEFAULT_LANGUAGES.items():
+        if direction in name:
+            return languages
+    raise ValueError(f"Cannot tell the translation direction of {name}; pass --src_lang and --tgt_lang")
+
+
+def prepare_destination(src_root: Path, dst_root: Path, overwrite: bool) -> None:
+    if src_root == dst_root or src_root.is_relative_to(dst_root) or dst_root.is_relative_to(src_root):
+        raise ValueError(f"--dst_dir {dst_root} must not overlap the original checkpoint {src_root}")
+    if dst_root.exists() and any(dst_root.iterdir()):
+        if not overwrite:
+            raise FileExistsError(f"{dst_root} already exists and is not empty. Pass --overwrite to replace it.")
+        logger.info("Removing existing destination directory: %s", dst_root)
+        shutil.rmtree(dst_root)
+
+
+def write_tokenizer(src_root: Path, dst_root: Path, src_lang: str, tgt_lang: str) -> None:
     with open(src_root / "tokenizer_config.json", encoding="utf-8") as f:
         original = json.load(f)
     tokenizer = IndicTrans2Tokenizer(
@@ -179,6 +201,8 @@ def write_tokenizer(src_root: Path, dst_root: Path) -> None:
         target_spm_file=str(src_root / "model.TGT"),
         source_dict_file=str(src_root / "dict.SRC.json"),
         target_dict_file=str(src_root / "dict.TGT.json"),
+        src_lang=src_lang,
+        tgt_lang=tgt_lang,
         model_max_length=original["model_max_length"],
         clean_up_tokenization_spaces=original["clean_up_tokenization_spaces"],
     )
@@ -194,6 +218,9 @@ def main() -> None:
     parser.add_argument("--revision", default=None, help="Hub revision; defaults to the one in ORIGINAL_REVISIONS")
     parser.add_argument("--src_dir", default=None, help="Local copy of an original repository (instead of --model_id)")
     parser.add_argument("--dst_dir", required=True, help="Destination directory for the converted checkpoint")
+    parser.add_argument("--overwrite", action="store_true", help="Replace a non-empty --dst_dir")
+    parser.add_argument("--src_lang", default=None, help="Default source language of the tokenizer, e.g. eng_Latn")
+    parser.add_argument("--tgt_lang", default=None, help="Default target language of the tokenizer, e.g. hin_Deva")
     parser.add_argument("--push_to_hub", default=None, help="Hub repository to push the converted checkpoint to")
     args = parser.parse_args()
 
@@ -214,19 +241,21 @@ def main() -> None:
                     "dict.TGT.json",
                 ],
             )
-        )
+        ).resolve()
     elif args.src_dir:
         src_root = Path(args.src_dir).resolve()
     else:
         raise ValueError("Either --model_id or --src_dir must be provided")
 
+    src_lang, tgt_lang = args.src_lang, args.tgt_lang
+    if src_lang is None or tgt_lang is None:
+        default_src_lang, default_tgt_lang = default_languages(args.model_id or src_root.name)
+        src_lang, tgt_lang = src_lang or default_src_lang, tgt_lang or default_tgt_lang
     dst_root = Path(args.dst_dir).resolve()
-    if dst_root.exists():
-        logger.info("Removing existing destination directory: %s", dst_root)
-        shutil.rmtree(dst_root)
+    prepare_destination(src_root, dst_root, args.overwrite)
 
     model = write_model(src_root, dst_root)
-    write_tokenizer(src_root, dst_root)
+    write_tokenizer(src_root, dst_root, src_lang, tgt_lang)
 
     # Reload to check the checkpoint round-trips without remote code.
     IndicTrans2ForConditionalGeneration.from_pretrained(dst_root)

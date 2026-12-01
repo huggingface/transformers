@@ -44,9 +44,9 @@ class IndicTrans2Tokenizer(SentencePieceBackend):
     IndicTrans2 has a source and a target side, each with its own SentencePiece model and its own fairseq dictionary.
     Text is split into pieces by the SentencePiece model and every piece is mapped to an id through the dictionary;
     pieces missing from the dictionary become `unk_token`. Source sequences have the form
-    `[src_lang, tgt_lang, *pieces, eos]` and are padded on the left. Targets (`text_target`) use the target model and
-    dictionary, have the form `[*pieces, eos]` and are padded on the right. `decode` always uses the target
-    dictionary, since generated ids are target ids.
+    `[src_lang, tgt_lang, *pieces, eos]`. Targets (`text_target`) use the target model and dictionary and have the form
+    `[*pieces, eos]`. `decode` and `convert_ids_to_tokens` always use the target dictionary, since generated ids are
+    target ids.
 
     The language tags (for example `eng_Latn` or `hin_Deva`) are plain entries of the source dictionary, not special
     tokens. Text normalization, transliteration and placeholder handling are done outside the tokenizer by
@@ -92,7 +92,6 @@ class IndicTrans2Tokenizer(SentencePieceBackend):
 
     vocab_files_names = VOCAB_FILES_NAMES
     model_input_names = ["input_ids", "attention_mask"]
-    padding_side = "left"
 
     def __init__(
         self,
@@ -114,14 +113,12 @@ class IndicTrans2Tokenizer(SentencePieceBackend):
         self.target_dict_file = target_dict_file
         self.source_encoder = load_json(source_dict_file)
         self.target_encoder = load_json(target_dict_file)
-        self.source_decoder = {v: k for k, v in self.source_encoder.items()}
         self.target_decoder = {v: k for k, v in self.target_encoder.items()}
         self.target_sp_model = spm.SentencePieceProcessor(**(sp_model_kwargs or {}))
         self.target_sp_model.Load(target_spm_file)
         self._src_lang = src_lang
         self._tgt_lang = tgt_lang
         self.current_encoder = self.source_encoder
-        self.current_decoder = self.source_decoder
 
         if sp_model_kwargs is not None:
             kwargs["sp_model_kwargs"] = sp_model_kwargs
@@ -147,6 +144,7 @@ class IndicTrans2Tokenizer(SentencePieceBackend):
 
     @src_lang.setter
     def src_lang(self, new_src_lang: str) -> None:
+        self.get_lang_id(new_src_lang)
         self._src_lang = new_src_lang
         self._switch_to_input_mode()
 
@@ -156,6 +154,7 @@ class IndicTrans2Tokenizer(SentencePieceBackend):
 
     @tgt_lang.setter
     def tgt_lang(self, new_tgt_lang: str) -> None:
+        self.get_lang_id(new_tgt_lang)
         self._tgt_lang = new_tgt_lang
         self._switch_to_input_mode()
 
@@ -173,7 +172,15 @@ class IndicTrans2Tokenizer(SentencePieceBackend):
 
     def _add_tokens(self, new_tokens: list[str] | list[AddedToken], special_tokens: bool = False) -> int:
         # `SentencePieceBackend._add_tokens` takes ids from the SentencePiece model, but ids here come from the
-        # dictionaries, so use the vocabulary-based lookup of the Python backend.
+        # dictionaries, so use the vocabulary-based lookup of the Python backend. That lookup numbers new tokens from
+        # the source size, which are real target ids when the target dictionary is larger, and decode reads target ids.
+        vocab = self.get_vocab()
+        new_tokens_list = [str(token) for token in new_tokens if str(token) and str(token) not in vocab]
+        if new_tokens_list and len(self.target_encoder) > len(vocab):
+            raise ValueError(
+                f"Cannot add {new_tokens_list}: their ids would start at {len(vocab)}, which belong to the target "
+                f"dictionary ({len(self.target_encoder)} entries). The model cannot resize its embeddings either."
+            )
         return PreTrainedTokenizer._add_tokens(self, new_tokens, special_tokens=special_tokens)
 
     def _tokenize(self, text: str, **kwargs) -> list[str]:
@@ -183,41 +190,19 @@ class IndicTrans2Tokenizer(SentencePieceBackend):
         return self.current_encoder.get(token, self.unk_token_id)
 
     def _convert_id_to_token(self, index: int) -> str:
-        return self.current_decoder.get(index, self.unk_token)
-
-    def _decode(self, token_ids, **kwargs) -> str:
-        self._switch_to_target_mode()
-        try:
-            return super()._decode(token_ids, **kwargs)
-        finally:
-            self._switch_to_input_mode()
+        return self.target_decoder.get(index, self.unk_token)
 
     def _switch_to_input_mode(self) -> None:
         self.current_sp_model = self.sp_model
         self.current_encoder = self.source_encoder
-        self.current_decoder = self.source_decoder
         self.prefix_tokens = [self.get_lang_id(self.src_lang), self.get_lang_id(self.tgt_lang)]
         self.suffix_tokens = [self.eos_token_id]
-        self.padding_side = self.__dict__.pop("_source_padding_side", self.padding_side)
 
     def _switch_to_target_mode(self) -> None:
         self.current_sp_model = self.target_sp_model
         self.current_encoder = self.target_encoder
-        self.current_decoder = self.target_decoder
         self.prefix_tokens = []
         self.suffix_tokens = [self.eos_token_id]
-        # Labels are padded on the right whatever the source padding side is.
-        if "_source_padding_side" not in self.__dict__:
-            self._source_padding_side = self.padding_side
-        self.padding_side = "right"
-
-    def _build_translation_inputs(self, raw_inputs, src_lang: str | None, tgt_lang: str | None, **extra_kwargs):
-        """Used by the translation pipeline to prepare inputs for `generate`."""
-        if src_lang is None or tgt_lang is None:
-            raise ValueError("Translation requires a `src_lang` and a `tgt_lang` for this model")
-        self._src_lang = src_lang
-        self.tgt_lang = tgt_lang
-        return self(raw_inputs, add_special_tokens=True, **extra_kwargs)
 
     def save_vocabulary(self, save_directory: str, filename_prefix: str | None = None) -> tuple[str, ...]:
         if not os.path.isdir(save_directory):

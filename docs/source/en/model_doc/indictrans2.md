@@ -38,13 +38,22 @@ This model was contributed by [SeanPeppers](https://huggingface.co/SeanPeppers).
 
 ## Usage example
 
+The Hub repositories above still hold the original remote-code checkpoints, so convert one first; the script writes the model and tokenizer files.
+
+<!-- TODO: load the Hub ids directly once the converted files are merged into the ai4bharat repositories, and drop the conversion step. -->
+
+```bash
+python src/transformers/models/indictrans2/convert_indictrans2_to_hf.py \
+  --model_id ai4bharat/indictrans2-en-indic-dist-200M --dst_dir indictrans2-en-indic-dist-200M
+```
+
 [`IndicTrans2Tokenizer`] adds the language tags itself, so pass the text through AI4Bharat's `IndicProcessor` from [IndicTransToolkit](https://github.com/VarunGumma/IndicTransToolkit) with `is_target=True`, which skips the tag prefix, and give the languages to the tokenizer.
 
 ```python
 from IndicTransToolkit.processor import IndicProcessor
 from transformers import AutoTokenizer, IndicTrans2ForConditionalGeneration
 
-checkpoint = "ai4bharat/indictrans2-en-indic-dist-200M"
+checkpoint = "indictrans2-en-indic-dist-200M"  # the converted checkpoint
 tokenizer = AutoTokenizer.from_pretrained(checkpoint, src_lang="eng_Latn", tgt_lang="hin_Deva")
 model = IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint)
 processor = IndicProcessor(inference=True)
@@ -61,10 +70,11 @@ print(translations)  # ['नमस्कार।', 'जब मैं छोट�
 
 ## Usage tips
 
-- The Hub repositories above still hold the original remote-code checkpoints. Convert them with `src/transformers/models/indictrans2/convert_indictrans2_to_hf.py` before loading them with the classes on this page; the script also writes the tokenizer files.
+- The conversion script saves `src_lang`/`tgt_lang` defaults that match the checkpoint's direction (`eng_Latn` to `hin_Deva` for en-indic, `hin_Deva` to `eng_Latn` for indic-en); pass `--src_lang`/`--tgt_lang` to change them.
 - Call `preprocess_batch` before every `postprocess_batch`: postprocessing pops the entity placeholders (URLs, emails, numbers) that preprocessing queued and waits for them otherwise.
-- The tokenizer builds `[src_lang, tgt_lang, *tokens, </s>]` and pads on the left, as the original tokenizer did. Set `src_lang` and `tgt_lang` on the tokenizer to change direction or target language. The tags are ordinary source tokens, not special tokens.
-- `text_target` uses the target SentencePiece model and dictionary and pads `labels` on the right. `decode` always uses the target dictionary, because generated ids are target ids.
+- The tokenizer builds `[src_lang, tgt_lang, *tokens, </s>]` and pads on the right; the original tokenizer padded on the left, which gives the same outputs because the encoder positions skip padding. Set `src_lang` and `tgt_lang` on the tokenizer to change direction or target language. The tags are ordinary source tokens, not special tokens.
+- `text_target` uses the target SentencePiece model and dictionary. `decode` and `convert_ids_to_tokens` always use the target dictionary, because generated ids are target ids.
+- New tokens cannot be added when their ids would fall inside the target dictionary (en-indic checkpoints), since source and target ids share one range.
 - The converted generation config uses the authors' decoding settings, `num_beams=5` and `max_length=256`.
 - The encoder vocabulary (`encoder_vocab_size`) and the decoder vocabulary (`vocab_size`) are separate tables, so [`~PreTrainedModel.resize_token_embeddings`] is not supported.
 - The distilled checkpoints tie the output projection to the decoder embeddings (`tie_word_embeddings=True`); the 1B checkpoints do not and have no embedding layer norm (`layernorm_embedding=False`).

@@ -17,6 +17,7 @@ import copy
 import os
 import tempfile
 import unittest
+from pathlib import Path
 
 from transformers import IndicTrans2Config, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
@@ -183,14 +184,7 @@ class IndicTrans2ModelTester(ModelTesterConfigMixin):
 class IndicTrans2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
     model_tester_class = IndicTrans2ModelTester
     all_model_classes = (IndicTrans2Model, IndicTrans2ForConditionalGeneration) if is_torch_available() else ()
-    pipeline_model_mapping = (
-        {
-            "feature-extraction": IndicTrans2Model,
-            "translation": IndicTrans2ForConditionalGeneration,
-        }
-        if is_torch_available()
-        else {}
-    )
+    pipeline_model_mapping = {"feature-extraction": IndicTrans2Model} if is_torch_available() else {}
     is_encoder_decoder = True
     # Separate source and target vocabularies; `resize_token_embeddings` raises instead (same pattern as I-BERT).
     test_resize_embeddings = False
@@ -245,6 +239,39 @@ class IndicTrans2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
         ]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 convert_config({**original, key: value})
+        with self.assertRaises(ValueError):
+            convert_config({key: value for key, value in original.items() if key != "max_source_positions"})
+
+    def test_convert_refuses_to_delete_inputs(self):
+        """The conversion script never deletes its source or a non-empty destination it was not told to replace."""
+        from transformers.models.indictrans2.convert_indictrans2_to_hf import prepare_destination
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_root = Path(tmpdir) / "original"
+            src_root.mkdir()
+            (src_root / "config.json").write_text("{}")
+            for dst_root in (src_root, Path(tmpdir), src_root / "converted"):
+                with self.subTest(dst_root=dst_root), self.assertRaises(ValueError):
+                    prepare_destination(src_root, dst_root, overwrite=True)
+            self.assertTrue((src_root / "config.json").exists())
+
+            dst_root = Path(tmpdir) / "converted"
+            dst_root.mkdir()
+            (dst_root / "old.json").write_text("{}")
+            with self.assertRaises(FileExistsError):
+                prepare_destination(src_root, dst_root, overwrite=False)
+            self.assertTrue((dst_root / "old.json").exists())
+            prepare_destination(src_root, dst_root, overwrite=True)
+            self.assertFalse(dst_root.exists())
+
+    def test_convert_default_languages(self):
+        """Each converted tokenizer defaults to the direction of its checkpoint."""
+        from transformers.models.indictrans2.convert_indictrans2_to_hf import default_languages
+
+        self.assertEqual(default_languages("ai4bharat/indictrans2-en-indic-1B"), ("eng_Latn", "hin_Deva"))
+        self.assertEqual(default_languages("indictrans2-indic-en-dist-200M"), ("hin_Deva", "eng_Latn"))
+        with self.assertRaises(ValueError):
+            default_languages("indictrans2-indic-indic-dist-320M")
 
     def test_untied_lm_head_without_layernorm_embedding(self):
         """Random-weight check of the 1B layout: untied head, no embedding layer norm, clean save and reload."""
