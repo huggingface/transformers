@@ -251,16 +251,6 @@ class Molmo3Config(Molmo2Config):
 
 @auto_docstring(
     custom_intro="""
-    Base class for Molmo3 causal language model (or autoregressive) outputs.
-    """
-)
-@dataclass
-class Molmo3CausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
-    pass
-
-
-@auto_docstring(
-    custom_intro="""
     Base class for Molmo3 outputs, with hidden states and attentions.
     """
 )
@@ -1397,7 +1387,7 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
         mm_encoder_outputs: dict[str, Molmo3ImageFeaturesOutput] | None = None,
         grounding_state: Molmo3GroundingState | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | Molmo3CausalLMOutputWithPast:
+    ) -> tuple | MultimodalCausalLMOutputWithPast:
         r"""
         image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the image crops or video frames.
@@ -1460,7 +1450,7 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
         if labels is not None:
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.vocab_size, **kwargs)
 
-        return Molmo3CausalLMOutputWithPast(
+        return MultimodalCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
