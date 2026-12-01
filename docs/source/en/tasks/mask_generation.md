@@ -126,9 +126,8 @@ processor = SamProcessor.from_pretrained("facebook/sam-vit-base")
 ```
 
 To do point prompting, pass the input point to the processor, then take the processor output
-and pass it to the model for inference. To post-process the model output, pass the outputs together with the
-`original_sizes` and `reshaped_input_sizes` taken from the processor's initial output. We need to pass these
-since the processor resizes the image, and the output needs to be extrapolated.
+and pass it to the model for inference. To post-process the model output, pass the outputs along with
+`original_sizes` and `reshaped_input_sizes` from the processor output. These are needed because the processor resizes the image, and the output needs to be extrapolated.
 
 ```python
 input_points = [[[2592, 1728]]] # point location of the bee
