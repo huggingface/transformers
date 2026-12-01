@@ -429,11 +429,11 @@ def _upad_input(
             Boolean or int tensor of shape (batch_size, sequence_length), 1 means valid and 0 means not valid.
         query_length (`int`):
             Target length.
+        unpad_input_func:
+            The function to use for unpadding the input tensors.
         is_causal (`bool`, *optional*, defaults to `True`):
             Whether the attention is causal. For non-causal attention whose queries are not the last `query_length`
             positions of the keys (e.g. cross-attention over padded keys), every query is kept.
-        unpad_input_func:
-            The function to use for unpadding the input tensors.
 
     Return:
         query_layer (`torch.Tensor`):
