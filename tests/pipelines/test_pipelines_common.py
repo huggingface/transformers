@@ -1174,3 +1174,71 @@ class DynamicPipelineTester(unittest.TestCase):
         self.assertListEqual(
             nested_simplify([{"label": results["label"], "score": results["score"]}]), nested_simplify(new_results)
         )
+
+
+class CustomDecisionPipelineTest(unittest.TestCase):
+    def test_custom_decision_pipeline_preserves_model_classes_and_code_revision(self) -> None:
+        import sys
+        from unittest.mock import MagicMock, patch
+
+        from transformers.configuration_utils import PretrainedConfig
+        from transformers.pipelines import base as pipe_base
+        from transformers.pipelines import pipeline
+
+        pipe_mod = sys.modules["transformers.pipelines"]
+
+        config = PretrainedConfig()
+        config.custom_pipelines = {
+            "decision": {
+                "impl": "custom_pkg.CustomDecisionPipeline",
+                "pt": ("CustomDecisionModel",),
+            }
+        }
+
+        targeted_task = {
+            "impl": "custom_pkg.CustomDecisionPipeline",
+            "pt": ("CustomDecisionModel",),
+        }
+
+        captured: dict[str, object] = {}
+
+        def fake_load_model(model, model_classes=None, config=None, task=None, **hub_kwargs):
+            captured["model"] = model
+            captured["model_classes"] = model_classes
+            captured["task"] = task
+            captured["code_revision"] = hub_kwargs.get("code_revision")
+            return MagicMock()
+
+        fake_pipe_instance = MagicMock()
+        fake_pipeline_class = MagicMock(return_value=fake_pipe_instance)
+
+        with (
+            patch.object(PretrainedConfig, "from_pretrained", return_value=config),
+            patch.object(pipe_mod, "get_task", return_value="decision"),
+            # Bypass clean_custom_task so we don't need the fake class to exist on `transformers`
+            patch.object(pipe_mod, "clean_custom_task", return_value=(targeted_task, {})),
+            patch.object(pipe_base, "load_model", side_effect=fake_load_model),
+            patch.object(pipe_mod, "load_model", side_effect=fake_load_model, create=True),
+            # pipelines/__init__.py does `from ..dynamic_module_utils import get_class_from_dynamic_module`,
+            # so the name is bound in the pipelines module namespace - patch it there, not at the source.
+            patch.object(pipe_mod, "get_class_from_dynamic_module", return_value=fake_pipeline_class),
+            # Short-circuit the component resolvers so the fake model id doesn't hit the Hub for a tokenizer.
+            patch.object(pipe_mod, "_resolve_tokenizer", return_value=None),
+            patch.object(pipe_mod, "_resolve_image_processor", return_value=None),
+            patch.object(pipe_mod, "_resolve_video_processor", return_value=None),
+            patch.object(pipe_mod, "_resolve_feature_extractor", return_value=None),
+            patch.object(pipe_mod, "_resolve_processor", return_value=None),
+        ):
+            pipe = pipeline(
+                "decision",
+                model="dummy/custom-decision-repo",
+                config=config,
+                trust_remote_code=True,
+                code_revision="rev-123",
+            )
+
+        self.assertIs(pipe, fake_pipe_instance)
+        # Custom task must keep its own pt tuple, not be overridden by MODEL_FOR_DECISION_MAPPING
+        self.assertEqual(captured["model_classes"], ("CustomDecisionModel",))
+        # code_revision must survive for custom pipelines (only the built-in decision path pops it)
+        self.assertEqual(captured["code_revision"], "rev-123")

@@ -1130,7 +1130,7 @@ def pipeline(
     if isinstance(model, str):
         model_classes = targeted_task["pt"]
         # A decision model reading the checkpoint, which builds its config from the files of the checkpoint itself
-        if task == "decision" and type(config) in MODEL_FOR_DECISION_MAPPING:
+        if task == "decision" and task not in custom_tasks and type(config) in MODEL_FOR_DECISION_MAPPING:
             model_classes = (MODEL_FOR_DECISION_MAPPING[type(config)],)
             hub_kwargs.pop("code_revision", None)  # for remote code, which only the auto classes read
         model = load_model(
