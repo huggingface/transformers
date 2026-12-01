@@ -20,8 +20,14 @@ import unittest
 
 from huggingface_hub.errors import StrictDataclassClassValidationError
 
-from transformers import is_torch_available
-from transformers.testing_utils import require_torch, torch_device
+from transformers import DataCollatorWithFlattening, is_torch_available
+from transformers.testing_utils import (
+    require_causal_conv1d,
+    require_flash_linear_attention,
+    require_torch,
+    require_torch_gpu,
+    torch_device,
+)
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_modeling_common import floats_tensor
@@ -246,6 +252,41 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
 
         for actual in outputs:
             torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    @require_causal_conv1d
+    @require_flash_linear_attention
+    @require_torch_gpu
+    def test_padding_free_matches_padded(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        config._attn_implementation = "sdpa"
+        model = Qwen4ExpForCausalLM(config).to(torch_device).eval()
+        with torch.no_grad():
+            model.model.layers[0].ple.norm_conv.weight.fill_(1)
+            model.model.layers[0].ple.conv1d.weight.normal_(mean=0.0, std=0.2)
+
+        data_collator = DataCollatorWithFlattening(
+            return_tensors="pt", return_seq_idx=True, return_flash_attn_kwargs=True
+        )
+        pad = config.pad_token_id
+        padded_input_ids = torch.tensor([[pad, 11, 12, 13, 14, 15], [pad, pad, 21, 22, 23, 24]], device=torch_device)
+        attention_mask = torch.tensor([[0, 1, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1]], device=torch_device)
+        position_ids = ((attention_mask == 1).long().cumsum(dim=1) - 1) * (attention_mask == 1).long()
+        padding_free_batch = data_collator([{"input_ids": [11, 12, 13, 14, 15]}, {"input_ids": [21, 22, 23, 24]}])
+        padding_free_batch = {
+            key: value.to(torch_device) if torch.is_tensor(value) else value
+            for key, value in padding_free_batch.items()
+        }
+
+        with torch.no_grad():
+            res_padded = model(
+                input_ids=padded_input_ids, attention_mask=attention_mask, position_ids=position_ids, use_cache=False
+            )
+            res_padfree = model(**padding_free_batch, use_cache=False)
+
+        torch.testing.assert_close(
+            res_padded.logits[attention_mask.bool()], res_padfree.logits[0], atol=1e-5, rtol=1e-5
+        )
 
     def test_all_layer_types_cached_forward_match_full_forward(self):
         torch.manual_seed(0)
