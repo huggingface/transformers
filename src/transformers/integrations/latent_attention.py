@@ -70,6 +70,7 @@ def use_latents_for_attention(
     """
     Returns True if the given module should use latents (as in MLA) for flash attention instead of expanding them. The
     module should use latents if all these conditions are met:
+        - it is an MLA layer that can attend to its latents (`is_mla`, False for DSA layers)
         - it costs fewer FLOPs to use latents than expanding the latents (e.g. few queries for a lot of keys)
         - a compatible attention implementation, with appropriate dims: FA3 takes rotary dims up to 64 and latent ones
           from 256 to 512, FA4 only 64 and 512, with a number of heads that divides 128 (it packs at most 128 query
@@ -81,6 +82,8 @@ def use_latents_for_attention(
     attn_implementation = module.config._attn_implementation  # type: ignore
     if attn_implementation == "vllm_mla":
         return True
+    if not getattr(module, "is_mla", False):
+        return False
 
     expanded_dims = module.qk_nope_head_dim + module.v_head_dim
     return (
@@ -128,7 +131,7 @@ def precompute_mla_tensors(
     kv_weight = kv_weight.view(query.shape[2], -1, value.shape[-1])  # [heads, qk_nope + v head dims, kv_lora_rank]
 
     # Split the weight and the query in RoPE and non-RoPE parts
-    key_weight, value_weight = kv_weight[:, :module.qk_nope_head_dim], kv_weight[:, module.qk_nope_head_dim:]
-    query_nope, query = query[..., :module.qk_nope_head_dim], query[..., module.qk_nope_head_dim:]
+    key_weight, value_weight = kv_weight[:, : module.qk_nope_head_dim], kv_weight[:, module.qk_nope_head_dim :]
+    query_nope, query = query[..., : module.qk_nope_head_dim], query[..., module.qk_nope_head_dim :]
     qv = torch.einsum("bshn,hnr->bshr", query_nope, key_weight)
     return query, qv, value_weight

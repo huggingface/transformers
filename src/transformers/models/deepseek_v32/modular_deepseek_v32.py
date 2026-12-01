@@ -32,7 +32,7 @@ from huggingface_hub.dataclasses import strict
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...masking_utils import create_causal_mask
-from ...modeling_flash_attention_utils import FlashAttentionKwargs, flash_attn_can_use_latents
+from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
@@ -275,6 +275,7 @@ class DeepseekV32Attention(AXK1Attention):
 
     def __init__(self, config: DeepseekV32Config, layer_idx: int):
         super().__init__(config, layer_idx)
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.indexer = DeepseekV32Indexer(config, layer_idx)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -308,12 +309,7 @@ class DeepseekV32Attention(AXK1Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        # Use the KV latents directly when it is supported and cheaper than expanding them, e.g. when decoding
-        key_length = k_rot.shape[2]
-        if flash_attn_can_use_latents(self, seq_length, key_length, **kwargs):
-            (key_states, value_states), kv_latent_weight = (k_rot, k_pass), self.kv_b_proj.weight
-        else:
-            (key_states, value_states), kv_latent_weight = self.expand_kv(k_pass, k_rot), None
+        key_states, value_states = self.expand_kv(seq_length, k_pass, k_rot, **kwargs)
 
         # The indexer scores against a 3D `[B, S, T]` mask; the attention mask is 4D `[B, 1, S, T]`.
         topk_indices = self.indexer(
@@ -353,7 +349,6 @@ class DeepseekV32Attention(AXK1Attention):
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
             indices=sparse_indices,
-            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 

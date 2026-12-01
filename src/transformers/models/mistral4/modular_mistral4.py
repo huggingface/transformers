@@ -19,7 +19,7 @@ from torch import nn
 
 from ... import initialization as init
 from ...cache_utils import Cache
-from ...modeling_flash_attention_utils import FlashAttentionKwargs, flash_attn_can_use_latents
+from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GenericForSequenceClassification, GenericForTokenClassification
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -148,12 +148,7 @@ class Mistral4Attention(DeepseekV3Attention):
             self.config.rope_parameters.get("original_max_position_embeddings"),
         ).to(query_states.dtype)
 
-        # Use the KV latents directly when it is supported and cheaper than expanding them, e.g. when decoding
-        key_length = k_rot.shape[2]
-        if flash_attn_can_use_latents(self, seq_length, key_length, **kwargs):
-            (key_states, value_states), kv_latent_weight = (k_rot, k_pass), self.kv_b_proj.weight
-        else:
-            (key_states, value_states), kv_latent_weight = self.expand_kv(k_pass, k_rot), None
+        key_states, value_states = self.expand_kv(seq_length, k_pass, k_rot, **kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -168,7 +163,6 @@ class Mistral4Attention(DeepseekV3Attention):
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
             position_ids=position_ids,
-            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 

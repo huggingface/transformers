@@ -31,8 +31,8 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
+from ...integrations.latent_attention import conditional_kv_expansion
 from ...masking_utils import create_causal_mask
-from ...modeling_flash_attention_utils import flash_attn_can_use_latents
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
@@ -338,6 +338,7 @@ class MistralLarge4TextAttention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.kv_a_proj_with_mqa = (
             nn.Linear(self.hidden_size, config.kv_lora_rank + self.qk_rope_head_dim, bias=config.attention_bias)
             if not self.is_kv_shared_layer
@@ -366,6 +367,7 @@ class MistralLarge4TextAttention(nn.Module):
         self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.qk_head_dim, bias=False)
         self.softmax_scaling = MistralLarge4TextSoftmaxScaling(self.num_heads)
 
+    @conditional_kv_expansion
     def expand_kv(self, kv_nope: torch.Tensor, k_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Expands the compressed latents into key and value states. Args:
             - kv_nope: key + value without positional encoding, shape [batch_size, 1, seqlen, self.kv_lora_rank]
@@ -433,12 +435,7 @@ class MistralLarge4TextAttention(nn.Module):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         query_states = self.softmax_scaling(query_states, position_ids, head_dim_first=True)
 
-        # Use the KV latents directly when it is supported and cheaper than expanding them, e.g. when decoding
-        key_length = k_rot.shape[2]
-        if flash_attn_can_use_latents(self, seq_length, key_length, **kwargs):
-            (key_states, value_states), kv_latent_weight = (k_rot, k_pass), self.kv_b_proj.weight
-        else:
-            (key_states, value_states), kv_latent_weight = self.expand_kv(k_pass, k_rot), None
+        key_states, value_states = self.expand_kv(seq_length, k_pass, k_rot, **kwargs)
 
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:
@@ -482,7 +479,6 @@ class MistralLarge4TextAttention(nn.Module):
             scaling=self.scaling,
             indices=sparse_indices,  # consumed by flash_mla_with_kvcache; ignored by eager / SDPA
             position_ids=position_ids,
-            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 
