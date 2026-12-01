@@ -399,8 +399,11 @@ def mamba_scan_forward(
     )
     # Cannot be more than the number of tokens
     num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
-    # Since we want the last num_intermediate_recurrent_states, we need to artifically remove them from the chunks, and split the inputs
-    effective_sequence_length = seq_len - num_intermediate_recurrent_states
+    # Since `mamba_selective_scan` does not accept an initial state, if we already have a cached recurrent state
+    # we must run the full sequence sequentially so we don't lose the previous state.
+    num_sequential_tokens = seq_len if recurrent_state is not None else num_intermediate_recurrent_states
+    # Since we want the last num_intermediate_recurrent_states, we need to artificially remove them from the chunks, and split the inputs
+    effective_sequence_length = seq_len - num_sequential_tokens
     chunked_hidden_states, sequential_hidden_states = torch.tensor_split(
         hidden_states, [effective_sequence_length], dim=2
     )
@@ -414,8 +417,6 @@ def mamba_scan_forward(
     # First, perform the fast scan computation (if we don't need only sequential). We need this check as `mamba_selective_scan` cannot handle
     # 0-elements (i.e. empty) tensors correctly
     if chunked_hidden_states.numel() > 0:
-        # TODO Cyril: since `mamba_selective_scan` does not take the past state, it is WRONG if the cache is not empty. This is a very
-        # long standing issue, maybe only do sequential
         scan_output = mamba_selective_scan(
             chunked_hidden_states,
             chunked_time_step,
@@ -436,12 +437,18 @@ def mamba_scan_forward(
         # Collect it
         all_outputs.append(scan_output)
 
-    # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
+    # If we need to return intermediate recurrent states (or continue from a cached state), we now do it sequentially
     intermediate_recurrent_states = []
     last_recurrent_state = (
-        last_scan_recurrent_state if last_scan_recurrent_state is not None else A.new_zeros(B.shape[0], *A.shape)
+        last_scan_recurrent_state.clone()
+        if last_scan_recurrent_state is not None
+        else A.new_zeros(B.shape[0], *A.shape)
     )
-    for i in range(num_intermediate_recurrent_states):
+    # Record the state right before the last `num_intermediate_recurrent_states` tokens so `crop` can roll back all of them
+    first_state_to_record = num_sequential_tokens - num_intermediate_recurrent_states
+    if num_intermediate_recurrent_states > 0 and first_state_to_record == 0:
+        intermediate_recurrent_states.append(last_recurrent_state.clone())
+    for i in range(num_sequential_tokens):
         local_output = mamba_selective_state_update(
             last_recurrent_state,
             sequential_hidden_states[..., i],
@@ -457,14 +464,15 @@ def mamba_scan_forward(
         # Combine them
         all_outputs.append(local_output)
         # Note that we need to copy here to store it, since it's updated in-place
-        intermediate_recurrent_states.append(last_recurrent_state.clone())
+        if num_intermediate_recurrent_states > 0 and i + 1 >= first_state_to_record:
+            intermediate_recurrent_states.append(last_recurrent_state.clone())
 
     # Cat all outputs
     scan_output = torch.cat(all_outputs, dim=2)
 
-    # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
+    # In case we needed intermediate states, we return them, otherwise the last computed state
     last_recurrent_state = (
-        intermediate_recurrent_states if len(intermediate_recurrent_states) > 0 else last_scan_recurrent_state
+        intermediate_recurrent_states if len(intermediate_recurrent_states) > 0 else last_recurrent_state
     )
     if cache is not None:
         cache.update_recurrent_state(last_recurrent_state, module.layer_idx)

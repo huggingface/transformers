@@ -700,6 +700,9 @@ def mamba2_scan_forward(
     last_recurrent_state = (
         last_scan_recurrent_state if last_scan_recurrent_state is not None else A.new_zeros(B.shape[0], *A.shape)
     )
+    if num_intermediate_recurrent_states > 0:
+        # Save the state right after the chunked scan (before the sequential steps) so `crop` can roll back all of them
+        intermediate_recurrent_states.append(last_recurrent_state.clone())
     for i in range(num_intermediate_recurrent_states):
         local_output = mamba2_selective_state_update(
             last_recurrent_state,

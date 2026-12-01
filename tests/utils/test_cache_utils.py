@@ -2611,3 +2611,45 @@ class CacheCroppingTests(unittest.TestCase):
         self.assertEqual(kv_length, sliding_window)
         self.assertEqual(returned_keys.shape[-2], kv_length)
         self.assertEqual(returned_keys[0, 0, :, 0].tolist(), [2.0, 3.0, 4.0, 5.0])
+
+    def test_linear_attention_crop_recurrent_state(self):
+        """Test that `crop` restores the exact recurrent state when rolling back all recorded tokens."""
+        layer = LinearAttentionLayer(number_of_states=2)
+        layer.activate_past_recording(recurrent_states_to_keep=3)
+
+        # Prefill with chunked + 3 sequential tokens: list is [s_after_chunk, s_c1, s_c2, s_c3]
+        conv = torch.rand(1, 4, 10)
+        layer.update_conv_state(conv, state_idx=0, conv_kernel_size=4)
+        layer.update_conv_state(conv, state_idx=1, conv_kernel_size=4)
+
+        states_0 = [torch.full((1, 4, 2), float(v)) for v in (10, 11, 12, 13)]
+        states_1 = [torch.full((1, 4, 2), float(v)) for v in (20, 21, 22, 23)]
+        layer.update_recurrent_state(states_0, state_idx=0)
+        layer.update_recurrent_state(states_1, state_idx=1)
+
+        # Rolling back all 3 sequential tokens must restore the post-chunk state (10 and 20), not zeros,
+        # and each state_idx must keep its own independent history.
+        layer.crop(-3)
+        self.assertTrue((layer.recurrent_states[0] == states_0[0]).all())
+        self.assertTrue((layer.recurrent_states[1] == states_1[0]).all())
+
+        # Subsequent round with 1 accepted + 3 candidates, all 3 rejected -> must restore state after accepted token (30)
+        layer.update_conv_state(torch.rand(1, 4, 4), state_idx=0, conv_kernel_size=4)
+        layer.update_conv_state(torch.rand(1, 4, 4), state_idx=1, conv_kernel_size=4)
+        next_states_0 = [torch.full((1, 4, 2), float(v)) for v in (30, 31, 32, 33)]
+        next_states_1 = [torch.full((1, 4, 2), float(v)) for v in (40, 41, 42, 43)]
+        layer.update_recurrent_state(next_states_0, state_idx=0)
+        layer.update_recurrent_state(next_states_1, state_idx=1)
+        layer.crop(-3)
+        self.assertTrue((layer.recurrent_states[0] == next_states_0[0]).all())
+        self.assertTrue((layer.recurrent_states[1] == next_states_1[0]).all())
+
+        # Consecutive single-token Tensor updates followed by crop(-2)
+        for v in (50, 51, 52):
+            layer.update_conv_state(torch.rand(1, 4, 1), state_idx=0, conv_kernel_size=4)
+            layer.update_conv_state(torch.rand(1, 4, 1), state_idx=1, conv_kernel_size=4)
+            layer.update_recurrent_state(torch.full((1, 4, 2), float(v)), state_idx=0)
+            layer.update_recurrent_state(torch.full((1, 4, 2), float(v + 10)), state_idx=1)
+        layer.crop(-2)
+        self.assertTrue((layer.recurrent_states[0] == 50.0).all())
+        self.assertTrue((layer.recurrent_states[1] == 60.0).all())

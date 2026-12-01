@@ -562,6 +562,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
             last_recurrent_state = chunked_last_recurrent_state
+            if num_intermediate_recurrent_states > 0 and last_recurrent_state is not None:
+                intermediate_recurrent_states.append(last_recurrent_state.clone())
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
                     sequential_query[:, i : i + 1, ...],

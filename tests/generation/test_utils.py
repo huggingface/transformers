@@ -6021,6 +6021,52 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(torch.equal(greedy, assisted))
 
+    @parameterized.expand(["qwen3_5", "mamba", "mamba2"])
+    def test_prompt_lookup_decoding_with_recurrent_target_model(self, model_type: str):
+        """
+        Regression test for rolling back recurrent states when all prompt-lookup candidates are rejected
+        (both on the initial prefill round and on subsequent decoding rounds).
+        """
+        torch.manual_seed(0)
+        if model_type == "qwen3_5":
+            config = Qwen3_5TextConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                head_dim=8,
+                linear_num_key_heads=2,
+                linear_num_value_heads=2,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+                linear_conv_kernel_dim=4,
+                layer_types=["linear_attention", "full_attention"],
+            )
+            model = Qwen3_5ForCausalLM(config).to(torch_device).eval()
+        elif model_type == "mamba":
+            config = MambaConfig(vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2)
+            model = MambaForCausalLM(config).to(torch_device).eval()
+        else:
+            config = Mamba2Config(
+                vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+            )
+            model = Mamba2ForCausalLM(config).to(torch_device).eval()
+
+        # Repeated n-gram [1, 2] guarantees prompt lookup drafts 3 candidates on the first round, which a random model rejects
+        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 1, 2]], device=torch_device)
+        greedy = model.generate(
+            input_ids, max_new_tokens=8, do_sample=False, return_dict_in_generate=True, output_scores=True
+        )
+        lookup = model.generate(
+            input_ids,
+            max_new_tokens=8,
+            do_sample=False,
+            prompt_lookup_num_tokens=3,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+        assert_similar_generate_outputs(greedy, lookup, atol=1e-5, rtol=1e-5)
+
 
 @require_torch
 class TokenHealingTestCase(unittest.TestCase):

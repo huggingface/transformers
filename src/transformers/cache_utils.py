@@ -1165,7 +1165,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         """
         self.record_past = True
         self.recurrent_states_to_keep = recurrent_states_to_keep
-        self.recurrent_states_history = dict.fromkeys(range(self.number_of_states), [])
+        self.recurrent_states_history = {i: [] for i in range(self.number_of_states)}
 
     def crop(self, tokens_to_remove: int):
         """
@@ -1300,17 +1300,18 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
             self.lazy_initialization(recurrent_states=recurrent_states, state_idx=state_idx)
 
         # It can either be a Tensor or a list, independently of `record_past`
-        history, last_state = [], recurrent_states
-        if not isinstance(recurrent_states, torch.Tensor):
-            history, last_state = recurrent_states[:-1], recurrent_states[-1]
-
-        # In this case, save the history
-        if self.record_past:
-            # In the history, we keep the current one + the new one, otherwise we cannot roll back all the tokens if needed
-            # Note that we need to clone since the recurrent state will be updated in-place
-            history = [self.recurrent_states[state_idx].clone()] + history
-            # Note that we extend instead of assigning, as some assisted decoding methods may call several `forward` in a row before `crop`
-            self.recurrent_states_history[state_idx].extend(history)
+        if isinstance(recurrent_states, torch.Tensor):
+            last_state = recurrent_states
+            if self.record_past:
+                # Note that we need to clone since the recurrent state will be updated in-place
+                self.recurrent_states_history[state_idx].append(self.recurrent_states[state_idx].clone())
+        else:
+            last_state = recurrent_states[-1]
+            if self.record_past:
+                # When a list is provided, it starts with the state right before the `N` sequential tokens and ends
+                # with the final state, so `recurrent_states[:-1]` already holds all `N` rollback states.
+                # Note that we extend instead of assigning, as some assisted decoding methods may call several `forward` in a row before `crop`
+                self.recurrent_states_history[state_idx].extend(recurrent_states[:-1])
 
         # Note that we copy instead of assigning, to preserve the static address for cudagraphs
         self.recurrent_states[state_idx].copy_(last_state)
