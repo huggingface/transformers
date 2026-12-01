@@ -324,43 +324,6 @@ def lazy_import_flash_attention(
     )
 
 
-def flash_attn_can_use_latents(
-    module: torch.nn.Module, query_length: int, key_length: int, max_length_k: int | None = None, **kwargs
-) -> bool:
-    """
-    Returns True if the given module can use latents (as in MLA) for flash attention instead of expanding them. This
-    needs:
-        - a working kernel taking `qv` as an argument, with dims it takes: FA3 takes rotary dims up to 64 and latent
-          ones from 256 to 512, FA4 only 64 and 512, with a number of heads that divides 128 (it packs at most 128
-          query heads per key head, in tiles of 128)
-        - fewer FLOPs than expanding the latents, i.e. a few queries per sequence attending to a lot of cached keys
-        - no autograd, since the FA3 backward ignores `qv` and the FA4 one asserts
-        - the weight of `kv_b_proj` itself: a plain linear layer in half precision, not offloaded (on the meta device)
-    """
-    # Stop early if the attention implementation is not flash
-    if not is_flash_attention_requested(module.config):
-        return False
-    lazy_import_flash_attention(module.config._attn_implementation)  # type: ignore <- the config is on the module
-    # Check if the dimensions are supported by the flash attention kernel
-    if is_flash_attention_requested(module.config, version=3):
-        supports_dims = module.qk_rope_head_dim <= 64 and 256 <= module.kv_lora_rank <= 512
-    else:
-        supports_dims = module.qk_rope_head_dim == 64 and module.kv_lora_rank == 512 and 128 % module.num_heads == 0
-    # Latents save expanding the cached keys but cost `2 * kv_lora_rank - expanded_dim` more per (query, key) pair.
-    expanded_dim = module.qk_nope_head_dim + module.v_head_dim
-    extra_flops = query_length * (max_length_k or key_length) * (2 * module.kv_lora_rank - expanded_dim)
-    saved_flops = (key_length - query_length) * module.kv_lora_rank * expanded_dim
-    return (
-        _flash_supports_qv
-        and supports_dims
-        and extra_flops < saved_flops
-        and not torch.is_grad_enabled()
-        and isinstance(module.kv_b_proj, torch.nn.Linear)
-        and module.kv_b_proj.weight.dtype in (torch.float16, torch.bfloat16)
-        and module.kv_b_proj.weight.device.type != "meta"
-    )
-
-
 def _index_first_axis(tensor, indices):
     """
     A local implementation of the PyTorch indexing operation `tensor[indices]` on the first axis,

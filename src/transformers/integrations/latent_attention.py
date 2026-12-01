@@ -1,0 +1,140 @@
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Various helpers to handle MLA and DSA input preparation"""
+
+from functools import lru_cache, wraps
+
+import torch
+from torch import nn
+
+from ..distributed.utils import is_dtensor
+from ..utils.generic import is_flash_attention_requested
+
+
+@lru_cache
+def _cached_attn_can_use_latents(
+    attn_implementation: str,
+    query_length: int,
+    key_length: int,
+    max_length_k: int | None,
+    qk_rope_head_dim: int,
+    kv_lora_rank: int,
+    num_heads: int,
+    expanded_dim: int,
+) -> bool:
+    """Returns True if the current implem supports MLA on the current hardware with the given shapes. This function only
+    contains the "cheap" checks that can be cached."""
+
+    # Stop early if using latents would not save FLOPs: using latents saves expanding the cached keys but for each QK
+    # pair, it costs `2 * kv_lora_rank - expanded_dim` more FLOPs than expanding the latents.
+    extra_flops = query_length * (max_length_k or key_length) * (2 * kv_lora_rank - expanded_dim)
+    saved_flops = (key_length - query_length) * kv_lora_rank * expanded_dim
+    if extra_flops >= saved_flops:
+        return False
+
+    # Check that attention on latents is supported for the current hardware, implementation and shapes
+    major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
+        version_ok = major == 9
+        shape_ok = qk_rope_head_dim <= 64 and 256 <= kv_lora_rank <= 512
+        return version_ok and shape_ok
+
+    elif is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
+        version_ok = major in (10, 11)
+        shape_ok = qk_rope_head_dim == 64 and kv_lora_rank == 512 and 128 % num_heads == 0
+        return version_ok and shape_ok
+
+    # If we reach this point, the implementation is not supported
+    return False
+
+
+def use_latents_for_attention(
+    module: torch.nn.Module, query_length: int, key_length: int, max_length_k: int | None = None, **kwargs
+) -> bool:
+    """
+    Returns True if the given module should use latents (as in MLA) for flash attention instead of expanding them. The
+    module should use latents if all these conditions are met:
+        - it costs fewer FLOPs to use latents than expanding the latents (e.g. few queries for a lot of keys)
+        - a compatible attention implementation, with appropriate dims: FA3 takes rotary dims up to 64 and latent ones
+          from 256 to 512, FA4 only 64 and 512, with a number of heads that divides 128 (it packs at most 128 query
+          heads per key head, in tiles of 128)
+        - no autograd, since the FA3 backward ignores `qv` and the FA4 one asserts
+        - the weight of `kv_b_proj` itself: a plain linear layer in half precision, not offloaded (on the meta device)
+    """
+    # Special case: if the implementation is vLLM's MLA, we never expand the latent and leave the choice to vLLM
+    attn_implementation = module.config._attn_implementation  # type: ignore
+    if attn_implementation == "vllm_mla":
+        return True
+
+    cached_checks_ok = _cached_attn_can_use_latents(
+        attn_implementation,
+        query_length,
+        key_length,
+        max_length_k,
+        module.qk_rope_head_dim,
+        module.kv_lora_rank,
+        module.num_heads,
+        module.qk_nope_head_dim + module.v_head_dim,
+    )
+
+    return (
+        cached_checks_ok
+        and isinstance(module.kv_b_proj, torch.nn.Linear)  # projection layer must be a linear layer
+        and module.kv_b_proj.weight.dtype in (torch.float16, torch.bfloat16)  # weight must be in half precision
+        and module.kv_b_proj.weight.device.type != "meta"  # weight must not be offloaded (on the meta device)
+        and not torch.is_grad_enabled()  # gradient cannot be enabled, since the kernel ignores `qv`
+    )
+
+
+def conditional_kv_expansion(func):
+    """A decorator around the KV expansion functions that choose to expand the latents or not based on the attention
+    implementation, the state of torch and the module, and the shapes of the input."""
+
+    @wraps(func)
+    def wrapper(
+        self: nn.Module, query_length: int, kv_nope: torch.Tensor, k_rot: torch.Tensor, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        use_latents = use_latents_for_attention(self, query_length, kv_nope.shape[-2], **kwargs)
+        return (k_rot, kv_nope) if use_latents else func(self, kv_nope, k_rot)
+
+    return wrapper
+
+
+def precompute_mla_tensors(
+    module: torch.nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """If the latents are no expanded, this pre-computes a `qv` tensor that will be used in the attention. Otherwise,
+    `qv` is None and this is a no-op. The latents expansion is checked through shape information.
+    """
+    batch_size, seq_length = query.shape[:2]
+
+    # The shape check should never fail because `kv_lora_rank` must be greater than `head_dim` for MLA to make sense
+    kv_nope_shape = (batch_size, seq_length, 1, module.kv_lora_rank)
+    k_rot_shape = (batch_size, seq_length, 1, module.qk_rope_head_dim)
+    is_expanded = key.shape == k_rot_shape and value.shape == kv_nope_shape
+    if is_expanded:
+        return None
+
+    # Retrieve the local weight of the `kv_b_proj` layer and reshape it
+    kv_weight: torch.Tensor = module.kv_b_proj.weight  # type: ignore
+    if is_dtensor(kv_weight):
+        kv_weight = kv_weight.to_local()
+    kv_weight = kv_weight.view(query.shape[2], -1, value.shape[-1])  # [heads, qk_nope + v head dims, kv_lora_rank]
+
+    # Split the weight and the query in RoPE and non-RoPE parts
+    key_weight, value_weight = kv_weight[:, :module.qk_nope_head_dim], kv_weight[:, module.qk_nope_head_dim:]
+    query_nope, query = query[..., :module.qk_nope_head_dim], query[..., module.qk_nope_head_dim:]
+    qv = torch.einsum("bshn,hnr->bshr", query_nope, key_weight)
+    return qv, value_weight

@@ -1,6 +1,6 @@
 import torch
 
-from ..distributed.utils import is_dtensor
+from ..integrations.latent_attention import precompute_mla_tensors
 from ..modeling_flash_attention_utils import _flash_attention_forward, flash_attn_supports_top_left_mask
 from ..utils import logging
 from ..utils.generic import is_flash_attention_requested
@@ -37,7 +37,6 @@ def flash_attention_forward(
     softcap: float | None = None,
     is_causal: bool | None = None,
     s_aux: torch.Tensor | None = None,  # alias: learnable attention sink
-    kv_latent_weight: torch.Tensor | None = None,  # passed only when using latents (MLA)
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     if kwargs.get("output_attentions", False):
@@ -61,18 +60,11 @@ def flash_attention_forward(
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
 
-    # MLA layers attending to their latents pass the rotated key as the key, the KV latent as the value and the weight
-    # needed to expand the latents `kv_latent_weight` (see `flash_attn_can_use_latents` and `deepseek_v2` for details)
-    qv = None
-    if kv_latent_weight is not None:
-        # Tensor parallelism shards `kv_b_proj` by heads, like the query: the local rows hold this rank's heads
-        kv_weight = kv_latent_weight.to_local() if is_dtensor(kv_latent_weight) else kv_latent_weight
-        qk_nope_head_dim = query.shape[-1] - key.shape[-1]
-        kv_weight = kv_weight.view(query.shape[2], -1, value.shape[-1])  # [heads, qk_nope + v head dims, kv_lora_rank]
-        # Split the weight and the query in RoPE and non-RoPE parts
-        key_weight, value_weight = kv_weight[:, :qk_nope_head_dim], kv_weight[:, qk_nope_head_dim:]
-        query_nope, query = query[..., :qk_nope_head_dim], query[..., qk_nope_head_dim:]
-        qv = torch.einsum("bshn,hnr->bshr", query_nope, key_weight)
+    # If the module is an MLA layer, precompute the `qv` tensor if the latents are not expanded
+    if getattr(module, "is_mla", False):
+        qv, value_weight = precompute_mla_tensors(module, query, key, value)
+    else:
+        qv, value_weight = None, None
 
     # FA2 and FA3 (outside a few shapes) require the query and value to share a head dim, so pad `value` up to the query
     # head dim. FA4 takes these shapes as they are.
@@ -112,7 +104,7 @@ def flash_attention_forward(
     )
 
     # The output of MLA layers is still a latent per head, which needs to be expanded to the original head dim
-    if qv is not None:
+    if value_weight is not None:
         attn_output = torch.einsum("bshr,hvr->bshv", attn_output, value_weight)
     # If we padded the value, crop the output to the original head dim
     elif pad_value:

@@ -250,6 +250,7 @@ class DeepseekV2Attention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = True
 
         self.q_proj = (
             None
@@ -340,12 +341,7 @@ class DeepseekV2Attention(nn.Module):
 
         query_states = torch.cat((q_nope, q_pe), dim=-1)
 
-        # Use the KV latents directly when it is supported and cheaper than expanding them, e.g. when decoding
-        key_length = k_pe.shape[2]
-        if flash_attn_can_use_latents(self, seq_length, key_length, **kwargs):
-            (key_states, value_states), kv_latent_weight = (k_pe, k_nope), self.kv_b_proj.weight
-        else:
-            (key_states, value_states), kv_latent_weight = self.expand_kv(k_nope, k_pe), None
+        key_states, value_states = self.expand_kv(k_nope, k_pe)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -359,7 +355,6 @@ class DeepseekV2Attention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
-            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 
