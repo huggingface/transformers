@@ -635,7 +635,6 @@ class FlintForCausalLM(FlintPreTrainedModel, GenerationMixin):
         >>> outputs = model.generate(**inputs.to(model.device), max_new_tokens=32)
         >>> print(tokenizer.decode(outputs[0][inputs["input_ids"].shape[-1] :], skip_special_tokens=True))
         ```"""
-
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
