@@ -87,8 +87,7 @@ from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, caus
 from ..minimax_m3_vl.modeling_minimax_m3_vl import MiniMaxM3VLExperts
 from ..mixtral.modeling_mixtral import load_balancing_loss_func
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
-from ..qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNormGated
-from ..qwen3_next.modeling_qwen3_next import apply_mask_to_padding_states
+from ..qwen3_next.modeling_qwen3_next import Qwen3NextRMSNormGated, apply_mask_to_padding_states
 
 
 logger = logging.get_logger(__name__)
@@ -410,7 +409,7 @@ class Glm5NextTextForgetGate(nn.Module):
 
 
 @use_kernel_forward_from_hub("RMSNormGated")
-class Glm5NextTextRMSNormGated(Qwen3_5RMSNormGated):
+class Glm5NextTextRMSNormGated(Qwen3NextRMSNormGated):
     def __init__(self, hidden_size, eps=1e-6, **kwargs):
         super().__init__(hidden_size, eps, kwargs)
         self.activation = "sigmoid"
