@@ -22,26 +22,24 @@ from ..distributed.utils import is_dtensor
 from ..utils.generic import is_flash_attention_requested
 
 
+def _latents_can_save_flops(
+    query_length: int, key_length: int, max_length_k: int | None, kv_lora_rank: int, expanded_dim: int
+) -> bool:
+    """Returns True if using latents would save FLOPs compared to expanding the latents."""
+    extra_flops = query_length * (max_length_k or key_length) * (2 * kv_lora_rank - expanded_dim)
+    saved_flops = (key_length - query_length) * kv_lora_rank * expanded_dim
+    return extra_flops < saved_flops
+
+
 @lru_cache
-def _cached_attn_can_use_latents(
+def _implem_can_use_latents(
     attn_implementation: str,
-    query_length: int,
-    key_length: int,
-    max_length_k: int | None,
     qk_rope_head_dim: int,
     kv_lora_rank: int,
     num_heads: int,
-    expanded_dim: int,
 ) -> bool:
     """Returns True if the current implem supports MLA on the current hardware with the given shapes. This function only
     contains the "cheap" checks that can be cached."""
-
-    # Stop early if using latents would not save FLOPs: using latents saves expanding the cached keys but for each QK
-    # pair, it costs `2 * kv_lora_rank - expanded_dim` more FLOPs than expanding the latents.
-    extra_flops = query_length * (max_length_k or key_length) * (2 * kv_lora_rank - expanded_dim)
-    saved_flops = (key_length - query_length) * kv_lora_rank * expanded_dim
-    if extra_flops >= saved_flops:
-        return False
 
     # Check that attention on latents is supported for the current hardware, implementation and shapes
     major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
@@ -78,19 +76,10 @@ def use_latents_for_attention(
     if attn_implementation == "vllm_mla":
         return True
 
-    cached_checks_ok = _cached_attn_can_use_latents(
-        attn_implementation,
-        query_length,
-        key_length,
-        max_length_k,
-        module.qk_rope_head_dim,
-        module.kv_lora_rank,
-        module.num_heads,
-        module.qk_nope_head_dim + module.v_head_dim,
-    )
-
+    expanded_dims = module.qk_nope_head_dim + module.v_head_dim
     return (
-        cached_checks_ok
+        _implem_can_use_latents(attn_implementation, module.qk_rope_head_dim, module.kv_lora_rank, module.num_heads)
+        and _latents_can_save_flops(query_length, key_length, max_length_k, module.kv_lora_rank, expanded_dims)
         and isinstance(module.kv_b_proj, torch.nn.Linear)  # projection layer must be a linear layer
         and module.kv_b_proj.weight.dtype in (torch.float16, torch.bfloat16)  # weight must be in half precision
         and module.kv_b_proj.weight.device.type != "meta"  # weight must not be offloaded (on the meta device)
