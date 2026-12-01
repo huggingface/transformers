@@ -631,6 +631,8 @@
         title: ELECTRA
       - local: model_doc/encoder-decoder
         title: Encoder Decoder Models
+      - local: model_doc/ergo
+        title: Ergo
       - local: model_doc/ernie
         title: ERNIE
       - local: model_doc/ernie4_5

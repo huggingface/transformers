@@ -195,6 +195,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("encoder-decoder", "EncoderDecoderConfig"),
         ("eomt", "EomtConfig"),
         ("eomt_dinov3", "EomtDinov3Config"),
+        ("ergo", "ErgoConfig"),
         ("ernie", "ErnieConfig"),
         ("ernie4_5", "Ernie4_5Config"),
         ("ernie4_5_moe", "Ernie4_5_MoeConfig"),
