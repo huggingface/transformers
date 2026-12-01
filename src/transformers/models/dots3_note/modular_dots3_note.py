@@ -791,7 +791,7 @@ class Dots3NoteAudioModel(Dots3NoteAudioPreTrainedModel):
     def __init__(self, config: Dots3NoteAudioConfig):
         super().__init__(config)
         self.conv_stem = Dots3NoteAudioConvStem(config)
-        self.rotary_embedding = Dots3NoteAudioRotaryEmbedding(config)
+        self.rotary_emb = Dots3NoteAudioRotaryEmbedding(config)
         self.layers = nn.ModuleList([Dots3NoteAudioLayer(config) for _ in range(config.num_hidden_layers)])
         self.layer_norm = Dots3NoteRMSNorm(config.hidden_size)
         self.adapter = Dots3NoteAudioAdapter(config)
@@ -815,7 +815,7 @@ class Dots3NoteAudioModel(Dots3NoteAudioPreTrainedModel):
             raise ValueError("input_features and chunk_sample_lengths must contain the same number of audio chunks")
         inputs_embeds, padding_mask = self.conv_stem(input_features, chunk_sample_lengths)
         position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device)[None, :]
-        position_embeddings = self.rotary_embedding(inputs_embeds, position_ids)
+        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         hidden_states = F.dropout(inputs_embeds, p=self.dropout, training=self.training)
         attention_mask = create_bidirectional_mask(self.config, hidden_states, padding_mask)
         for layer in self.layers:
