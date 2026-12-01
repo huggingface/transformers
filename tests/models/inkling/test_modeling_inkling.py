@@ -128,8 +128,8 @@ class InklingTextModelTests(CausalLMModelTest, unittest.TestCase):
     @require_torch_bf16
     def test_sdpa_padded_float32_model_under_bfloat16_autocast(self):
         config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
-        config._attn_implementation = "sdpa"
         model = InklingForCausalLM(config).to(torch_device)
+        model.set_attn_implementation("sdpa")
         attention_mask = torch.ones_like(input_ids)
         attention_mask[0, :2] = 0
         with torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
