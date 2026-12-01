@@ -49,6 +49,7 @@ class FalconModelTester(CausalLMModelTester):
         "new_decoder_architecture": True,
         "hidden_size": 64,
         "num_attention_heads": 4,
+        "num_kv_heads": 2,
     }
 
 
