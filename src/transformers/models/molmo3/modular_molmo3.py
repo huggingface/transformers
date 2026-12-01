@@ -210,6 +210,9 @@ class Molmo3Config(Molmo2Config):
         `{"rope_type": "default", "rope_theta": 50000.0}` when not provided.
     patch_position_embedding_size (`int`, *optional*, defaults to 512):
         Size of the sinusoidal embedding of each of the (time, row, column) coordinates of a ViT patch.
+    patch_position_rope_parameters (`RopeParameters` or `dict`, *optional*):
+        Parameters of the sinusoidal embedding of the (time, row, column) coordinates of a ViT patch,
+        `{"rope_type": "default", "rope_theta": 10000.0}` when not provided.
     """
 
     model_type = "molmo3"
@@ -239,12 +242,15 @@ class Molmo3Config(Molmo2Config):
     mask_diffusion_steps: int = 2
     grounding_rope_parameters: RopeParameters | dict | None = None
     patch_position_embedding_size: int = 512
+    patch_position_rope_parameters: RopeParameters | dict | None = None
 
     def __post_init__(self, **kwargs):
         if self.point_query_dims is None:
             self.point_query_dims = [512, 512, 32]
         if self.grounding_rope_parameters is None:
             self.grounding_rope_parameters = {"rope_type": "default", "rope_theta": 50000.0}
+        if self.patch_position_rope_parameters is None:
+            self.patch_position_rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
         super().__post_init__(**kwargs)
 
 
@@ -336,6 +342,32 @@ class Molmo3GroundingRotaryEmbedding(Olmo2RotaryEmbedding):
         """
         base = config.grounding_rope_parameters["rope_theta"]
         dim = config.point_query_dims[0]
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+        return inv_freq, attention_factor
+
+
+class Molmo3VisionPatchPositionRotaryEmbedding(Olmo2RotaryEmbedding):
+    def __init__(self, config: Molmo3Config):
+        super().__init__(config)
+        self.rope_type = self.config.patch_position_rope_parameters["rope_type"]
+        del self.max_seq_len_cached
+        del self.original_max_seq_len
+
+    @staticmethod
+    def compute_default_rope_parameters(config: Molmo3Config, **kwargs) -> tuple[torch.Tensor, float]:
+        """
+        Computes the inverse frequencies according to the original RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        base = config.patch_position_rope_parameters["rope_theta"]
+        dim = config.patch_position_embedding_size
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
@@ -461,16 +493,17 @@ class Molmo3PatchPositionEmbedding(nn.Module):
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.embedding_size = config.patch_position_embedding_size
-        vision_feature_size = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
-        self.proj = nn.Linear(3 * self.embedding_size, vision_feature_size)
+        self.rotary_emb = Molmo3VisionPatchPositionRotaryEmbedding(config)
+        self.proj = nn.Linear(
+            3 * config.patch_position_embedding_size,
+            config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
+        )
 
     def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        half = torch.arange(0, self.embedding_size, 2, device=position_ids.device, dtype=torch.float)
-        inv_freq = torch.exp(half * (-math.log(10000.0) / self.embedding_size))
-        angles = position_ids.float()[..., None] * inv_freq
-        # sin and cos interleaved
-        embedding = torch.stack([angles.sin(), angles.cos()], -1).flatten(-2)
+        cos, sin = self.rotary_emb(self.proj.weight, position_ids)
+        # The tables repeat each frequency twice, keep one copy and interleave sin and cos
+        half = cos.shape[-1] // 2
+        embedding = torch.stack([sin[..., :half], cos[..., :half]], -1).flatten(-2)
         return self.proj(embedding.flatten(-2).to(self.proj.weight.dtype))
 
 

@@ -203,6 +203,9 @@ class Molmo3Config(PreTrainedConfig):
         `{"rope_type": "default", "rope_theta": 50000.0}` when not provided.
     patch_position_embedding_size (`int`, *optional*, defaults to 512):
         Size of the sinusoidal embedding of each of the (time, row, column) coordinates of a ViT patch.
+    patch_position_rope_parameters (`RopeParameters` or `dict`, *optional*):
+        Parameters of the sinusoidal embedding of the (time, row, column) coordinates of a ViT patch,
+        `{"rope_type": "default", "rope_theta": 10000.0}` when not provided.
     """
 
     model_type = "molmo3"
@@ -244,12 +247,15 @@ class Molmo3Config(PreTrainedConfig):
     mask_diffusion_steps: int = 2
     grounding_rope_parameters: RopeParameters | dict | None = None
     patch_position_embedding_size: int = 512
+    patch_position_rope_parameters: RopeParameters | dict | None = None
 
     def __post_init__(self, **kwargs):
         if self.point_query_dims is None:
             self.point_query_dims = [512, 512, 32]
         if self.grounding_rope_parameters is None:
             self.grounding_rope_parameters = {"rope_type": "default", "rope_theta": 50000.0}
+        if self.patch_position_rope_parameters is None:
+            self.patch_position_rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
         # Checkpoints serialized before the rename store the vision sub-config under `vit_config`.
         legacy_vision_config = kwargs.pop("vit_config", None)
         if self.vision_config is None and legacy_vision_config is not None:

@@ -214,6 +214,47 @@ class Molmo3GroundingRotaryEmbedding(nn.Module):
         return cos, sin
 
 
+class Molmo3VisionPatchPositionRotaryEmbedding(nn.Module):
+    def __init__(self, config: Molmo3Config):
+        super().__init__()
+
+        self.config = config
+        self.rope_type = self.config.patch_position_rope_parameters["rope_type"]
+        rope_init_fn: Callable = self.compute_default_rope_parameters
+        if self.rope_type != "default":
+            rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type]
+        inv_freq, self.attention_scaling = rope_init_fn(self.config)
+
+        self.inv_freq = nn.Buffer(inv_freq, persistent=False)
+        self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
+
+    @staticmethod
+    def compute_default_rope_parameters(config: Molmo3Config, **kwargs) -> tuple[torch.Tensor, float]:
+        """
+        Computes the inverse frequencies according to the original RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        base = config.patch_position_rope_parameters["rope_theta"]
+        dim = config.patch_position_embedding_size
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+        return inv_freq, attention_factor
+
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
+    def forward(self, x, position_ids):
+        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * self.attention_scaling
+        sin = emb.sin() * self.attention_scaling
+        return cos, sin
+
+
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     """
     This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
@@ -714,16 +755,17 @@ class Molmo3PatchPositionEmbedding(nn.Module):
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.embedding_size = config.patch_position_embedding_size
-        vision_feature_size = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
-        self.proj = nn.Linear(3 * self.embedding_size, vision_feature_size)
+        self.rotary_emb = Molmo3VisionPatchPositionRotaryEmbedding(config)
+        self.proj = nn.Linear(
+            3 * config.patch_position_embedding_size,
+            config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
+        )
 
     def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        half = torch.arange(0, self.embedding_size, 2, device=position_ids.device, dtype=torch.float)
-        inv_freq = torch.exp(half * (-math.log(10000.0) / self.embedding_size))
-        angles = position_ids.float()[..., None] * inv_freq
-        # sin and cos interleaved
-        embedding = torch.stack([angles.sin(), angles.cos()], -1).flatten(-2)
+        cos, sin = self.rotary_emb(self.proj.weight, position_ids)
+        # The tables repeat each frequency twice, keep one copy and interleave sin and cos
+        half = cos.shape[-1] // 2
+        embedding = torch.stack([sin[..., :half], cos[..., :half]], -1).flatten(-2)
         return self.proj(embedding.flatten(-2).to(self.proj.weight.dtype))
 
 
