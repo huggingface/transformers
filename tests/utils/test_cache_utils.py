@@ -54,6 +54,7 @@ if is_torch_available():
         CTRLConfig,
         CTRLLMHeadModel,
         DynamicCache,
+        EncoderDecoderCache,
         Ernie4_5_VLMoeConfig,
         Ernie4_5_VLMoeForConditionalGeneration,
         Gemma2Config,
@@ -2564,6 +2565,27 @@ class CacheCroppingTests(unittest.TestCase):
             layer.update(torch.rand(*self.attention_shape), torch.rand(*self.attention_shape))
             with self.assertRaises(RuntimeError):
                 layer.crop(3)
+
+    def test_crop_encoder_decoder_cache_with_static_layers(self):
+        """Test that `EncoderDecoderCache.crop` works with static layers, as `is_croppable` advertises"""
+        keys = torch.rand(*self.attention_shape)
+        values = torch.rand(*self.attention_shape)
+        self_attention_cache = Cache(layers=[StaticLayer(max_cache_len=self.seq_len)])
+        cache = EncoderDecoderCache(self_attention_cache, Cache(layers=[StaticLayer(max_cache_len=self.seq_len)]))
+        self.assertTrue(cache.is_croppable)
+
+        self_attention_cache.update(keys, values, layer_idx=0)
+        cache.crop(-3)
+        self.assertEqual(cache.get_seq_length(), self.seq_len - 3)
+
+    def test_crop_encoder_decoder_cache_raises_when_not_croppable(self):
+        """Test that `EncoderDecoderCache.crop` raises when its self-attention layers cannot be cropped"""
+        # The window slides, so the evicted states cannot be recovered by `crop`
+        self_attention_cache = Cache(layers=[StaticSlidingWindowLayer(max_cache_len=20, sliding_window=10)])
+        cache = EncoderDecoderCache(self_attention_cache, Cache(layers=[StaticLayer(max_cache_len=20)]))
+        self.assertFalse(cache.is_croppable)
+        with self.assertRaises(TypeError):
+            cache.crop(-1)
 
     def test_update_with_recording_returns_advertised_kv_width(self):
         """Test that with past recording activated, `update` returns exactly the states advertised by `get_mask_sizes`"""

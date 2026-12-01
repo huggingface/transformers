@@ -2392,7 +2392,10 @@ class EncoderDecoderCache(Cache):
         """
         Remove `tokens_to_remove` tokens from the current cache layer.
         """
-        self.check_dynamic_cache(self.crop.__name__)
+        if not self.is_croppable:
+            raise TypeError(
+                f"`crop` is not supported for {self.self_attention_cache}, as some of its layers cannot be cropped"
+            )
         self.self_attention_cache.crop(tokens_to_remove)
 
     def batch_repeat_interleave(self, repeats: int):
