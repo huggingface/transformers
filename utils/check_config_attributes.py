@@ -344,6 +344,7 @@ SPECIAL_CASES_TO_ALLOW = {
     "SarvamMLAConfig": True,
     # Use the GLM-4-MoE implementation, which the auto mappings point to
     "SarvamMoEConfig": True,
+    "Param2MoeConfig": True,
 }
 
 # Common and important attributes, even if they do not always appear in the modeling files (can be a regex pattern)
