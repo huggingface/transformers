@@ -114,18 +114,17 @@ def conditional_kv_expansion(func):
 
 def precompute_mla_tensors(
     module: torch.nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """If the latents are no expanded, this pre-computes a `qv` tensor that will be used in the attention. Otherwise,
-    `qv` is None and this is a no-op. The latents expansion is checked through shape information.
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """If the latents are not expanded, precomputes the tensors needed the attention to be performed on the latent KV:
+        - keep only the non rotated part of the query
+        - compute the `qv` tensor, which attends to the KV latents
+        - extract the value half of the `kv_b_proj` weight, to expand the attention output
+    If the latents are already expanded, returns the query as it is, with `qv` and the value weight set to None.
     """
-    batch_size, seq_length = query.shape[:2]
-
-    # The shape check should never fail because `kv_lora_rank` must be greater than `head_dim` for MLA to make sense
-    kv_nope_shape = (batch_size, seq_length, 1, module.kv_lora_rank)
-    k_rot_shape = (batch_size, seq_length, 1, module.qk_rope_head_dim)
-    is_expanded = key.shape == k_rot_shape and value.shape == kv_nope_shape
+    # Expanded keys have non-rotary dims on top of the rotary ones, so only the latents match these head dims
+    is_expanded = key.shape[-1] != module.qk_rope_head_dim or value.shape[-1] != module.kv_lora_rank
     if is_expanded:
-        return None
+        return query, None, None
 
     # Retrieve the local weight of the `kv_b_proj` layer and reshape it
     kv_weight: torch.Tensor = module.kv_b_proj.weight  # type: ignore
@@ -137,4 +136,4 @@ def precompute_mla_tensors(
     key_weight, value_weight = kv_weight[:, :module.qk_nope_head_dim], kv_weight[:, module.qk_nope_head_dim:]
     query_nope, query = query[..., :module.qk_nope_head_dim], query[..., module.qk_nope_head_dim:]
     qv = torch.einsum("bshn,hnr->bshr", query_nope, key_weight)
-    return qv, value_weight
+    return query, qv, value_weight

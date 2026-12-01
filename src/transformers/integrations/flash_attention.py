@@ -60,9 +60,9 @@ def flash_attention_forward(
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
 
-    # If the module is an MLA layer, precompute the `qv` tensor if the latents are not expanded
+    # If the module is an MLA layer and if the latents are not expanded, some tensors need to be precomputed
     if getattr(module, "is_mla", False):
-        qv, value_weight = precompute_mla_tensors(module, query, key, value)
+        query, qv, value_weight = precompute_mla_tensors(module, query, key, value)
     else:
         qv, value_weight = None, None
 
