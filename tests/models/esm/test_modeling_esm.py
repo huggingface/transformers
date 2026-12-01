@@ -182,8 +182,6 @@ class EsmModelTester(ModelTesterConfigMixin):
 class EsmModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     model_tester_class = EsmModelTester
 
-    
-
     all_model_classes = (
         (
             EsmForMaskedLM,

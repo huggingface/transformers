@@ -223,7 +223,7 @@ class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
     test_inputs_embeds = False
 
     test_resize_embeddings = True
-    
+
     has_attentions = False
 
     def setUp(self):

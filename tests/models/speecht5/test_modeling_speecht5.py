@@ -1616,7 +1616,7 @@ class SpeechT5HifiGanTest(ModelTesterMixin, unittest.TestCase):
     all_model_classes = (SpeechT5HifiGan,) if is_torch_available() else ()
 
     test_resize_embeddings = False
-    
+
     test_missing_keys = False
 
     has_attentions = False

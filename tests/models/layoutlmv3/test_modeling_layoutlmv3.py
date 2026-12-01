@@ -258,8 +258,6 @@ class LayoutLMv3ModelTester(ModelTesterConfigMixin):
 class LayoutLMv3ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     model_tester_class = LayoutLMv3ModelTester
 
-    
-
     all_model_classes = (
         (
             LayoutLMv3Model,

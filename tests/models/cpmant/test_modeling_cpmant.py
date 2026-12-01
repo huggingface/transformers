@@ -129,7 +129,7 @@ class CpmAntModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     )
 
     test_missing_keys = False
-    
+
     test_resize_embeddings = False
 
     def setUp(self):

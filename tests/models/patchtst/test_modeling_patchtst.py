@@ -164,7 +164,7 @@ class PatchTSTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase
     test_inputs_embeds = False
 
     test_resize_embeddings = True
-    
+
     has_attentions = True
 
     def setUp(self):

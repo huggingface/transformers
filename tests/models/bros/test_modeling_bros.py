@@ -270,8 +270,6 @@ class BrosModelTester:
 
 @require_torch
 class BrosModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
-    
-
     all_model_classes = (
         (
             BrosForTokenClassification,
