@@ -1635,11 +1635,13 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             attn_implementation="sdpa",
         )
 
+    @parameterized.expand([(False,), (True,)])
     @with_flush_memory
-    def test_memory_footprint_respects_max_memory_percent(self) -> None:
+    def test_memory_footprint_respects_max_memory_percent(self, use_cuda_graph: bool) -> None:
         """Runs a short batched generation with an auto-inferred cache size and checks that the real peak memory the
         cache, IOs and activations add on top of the model stays within the configured max_memory_percent of the free
-        device memory (within a tolerance, to account for allocator rounding and the spare cache blocks)."""
+        device memory (within a tolerance, to account for allocator rounding and the spare cache blocks). With CUDA
+        graphs, this includes the block reserved for the graph pool."""
         if not (torch.cuda.is_available() or is_torch_xpu_available()):
             self.skipTest("Peak memory tracking requires CUDA or XPU")
         accelerator = torch.cuda if torch.cuda.is_available() else torch.xpu
@@ -1654,7 +1656,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         model.generation_config.do_sample = False
         cb_config = ContinuousBatchingConfig(
             max_memory_percent=max_memory_percent,
-            use_cuda_graph=False,
+            use_cuda_graph=use_cuda_graph,
             use_async_batching=False,
             auto_switch_to_flash=False,
         )
