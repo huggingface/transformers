@@ -2043,7 +2043,9 @@ class PreTrainedModel(
                         id(submodule.config), (None, None, requested_implementation)
                     )
                     # Check the module can use correctly, otherwise we raise an error if requested attention can't be set for submodule
-                    sub_implementation = submodule.get_correct_attn_implementation(sub_implementation)
+                    sub_implementation = submodule._check_and_adjust_attn_implementation(
+                        sub_implementation, is_init_check=False, allow_all_kernels=allow_all_kernels
+                    )
                     submodule.config._attn_implementation_internal = sub_implementation
 
                 # Still add it as "changed" even if it was skipped, as we would otherwise try to set it in the dark afterwards
