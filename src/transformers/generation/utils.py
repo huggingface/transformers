@@ -3982,6 +3982,11 @@ class GenerationMixin(ContinuousMixin):
         cache = model_kwargs.get("cache")
         if cache is None:
             raise RuntimeError("Assisted decoding requires a cache")
+        # Raise early if we cannot `crop` the Cache
+        if not cache.is_croppable:
+            raise ValueError(
+                "Assisted decoding requires a cache that can be cropped to restore the states after draft verification"
+            )
 
         # Same tensor the stopping criteria are built from
         eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
@@ -4097,13 +4102,6 @@ class GenerationMixin(ContinuousMixin):
             else:
                 with self._optimize_model_for_decode():
                     outputs = model_forward(**model_inputs)
-
-            # Some layers (e.g. linear attention, which cannot roll back a recurrent state), only know whether they can `crop` after they
-            # have been properly initialized, so check it only now after prefill and before first `crop`
-            if is_first_iteration and not outputs.cache.is_croppable:
-                raise ValueError(
-                    "Assisted decoding requires a cache that can be cropped to restore the states after draft verification"
-                )
 
             # 2.3. Process the new logits
             # .float() is needed to retain precision for later logits manipulations
