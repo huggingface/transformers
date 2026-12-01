@@ -890,12 +890,12 @@ class Molmo3Grounding(nn.Module):
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.config = config
-        # Logit of the choices that are ruled out. Finite, so that a center can still choose a patch when all are masked.
-        self.masked_logit_value = -1e6
         self.norm = Molmo3RMSNorm(config.text_config.hidden_size, eps=config.text_config.rms_norm_eps)
         self.image_encoder = Molmo3GroundingImageEncoder(config)
         self.head = Molmo3GroundingHead(config)
 
+        # Logit of the choices that are ruled out. Finite, so that a center can still choose a patch when all are masked.
+        self.masked_logit_value = -1e6
         # The 8 neighbours each mask location diffuses with
         self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
@@ -929,32 +929,6 @@ class Molmo3Grounding(nn.Module):
             current_ids=input_ids[:, -1] if input_ids is not None else None,
             image_encoder_output=image_encoder_output,
         )
-
-    def pooled_patch_logits(
-        self, queries: torch.Tensor, batch_indices: torch.Tensor, state: Molmo3GroundingState
-    ) -> torch.Tensor:
-        """One logit per pooled patch and a final end-of-list logit for each sequence of `batch_indices`, whose
-        current token is a patch token."""
-        image_encoder_output = state.image_encoder_output
-        position_ids = image_encoder_output.pooled_patch_positions[batch_indices, state.rotate_by[batch_indices]]
-        cos, sin = self.image_encoder.rotary_emb(queries, position_ids)
-        queries = apply_grounding_rotary_pos_emb(queries, cos, sin)
-        keys = image_encoder_output.pooled_patch_keys[batch_indices]
-        logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
-        logits = logits / math.sqrt(keys.shape[-1])
-        logits = torch.where(
-            image_encoder_output.pointable_mask[batch_indices].any(-1), logits, self.masked_logit_value
-        )
-        return F.pad(logits, [0, 1])
-
-    def subpatch_logits(
-        self, queries: torch.Tensor, batch_indices: torch.Tensor, state: Molmo3GroundingState
-    ) -> torch.Tensor:
-        """One logit per subpatch of the selected pooled patch for each sequence of `batch_indices`, whose current
-        token is `<|POINT_SUBPATCH|>`."""
-        keys = state.image_encoder_output.subpatch_keys[batch_indices, state.pooled_patch_index[batch_indices]]
-        logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
-        return logits / math.sqrt(keys.shape[-1])
 
     def mask_scores(
         self,
@@ -1087,6 +1061,32 @@ class Molmo3Grounding(nn.Module):
         grounding_indices[is_location, 1] = state.subpatch_index[is_location]
         grounding_indices[is_location, 2] = location_logits[is_location].float().argmax(-1)
         return grounding_indices, end_of_list_probs
+
+    def pooled_patch_logits(
+        self, queries: torch.Tensor, batch_indices: torch.Tensor, state: Molmo3GroundingState
+    ) -> torch.Tensor:
+        """One logit per pooled patch and a final end-of-list logit for each sequence of `batch_indices`, whose
+        current token is a patch token."""
+        image_encoder_output = state.image_encoder_output
+        position_ids = image_encoder_output.pooled_patch_positions[batch_indices, state.rotate_by[batch_indices]]
+        cos, sin = self.image_encoder.rotary_emb(queries, position_ids)
+        queries = apply_grounding_rotary_pos_emb(queries, cos, sin)
+        keys = image_encoder_output.pooled_patch_keys[batch_indices]
+        logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
+        logits = logits / math.sqrt(keys.shape[-1])
+        logits = torch.where(
+            image_encoder_output.pointable_mask[batch_indices].any(-1), logits, self.masked_logit_value
+        )
+        return F.pad(logits, [0, 1])
+
+    def subpatch_logits(
+        self, queries: torch.Tensor, batch_indices: torch.Tensor, state: Molmo3GroundingState
+    ) -> torch.Tensor:
+        """One logit per subpatch of the selected pooled patch for each sequence of `batch_indices`, whose current
+        token is `<|POINT_SUBPATCH|>`."""
+        keys = state.image_encoder_output.subpatch_keys[batch_indices, state.pooled_patch_index[batch_indices]]
+        logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
+        return logits / math.sqrt(keys.shape[-1])
 
 
 def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.LongTensor:
