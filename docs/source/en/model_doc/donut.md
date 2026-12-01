@@ -33,7 +33,6 @@ The examples below demonstrate how to perform document understanding tasks using
 
 ```python
 # pip install datasets
-from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -87,6 +86,7 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 # pip install datasets torchao
 from datasets import load_dataset
 
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoModelForImageTextToText, AutoProcessor, TorchAoConfig
 
 

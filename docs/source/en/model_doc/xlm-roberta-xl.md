@@ -36,7 +36,6 @@ The example below demonstrates how to predict the `<mask>` token with [`Pipeline
 <hfoption id="Pipeline">
 
 ```python
-from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -88,6 +87,7 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 ```python
 import torch
 
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoModelForMaskedLM, AutoTokenizer, TorchAoConfig
 
 

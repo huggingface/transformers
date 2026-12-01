@@ -31,7 +31,6 @@ import supervision as sv
 import torch
 from PIL import Image
 
-from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoProcessor, RTDetrForObjectDetection, VitPoseForPoseEstimation
 
 
@@ -112,6 +111,7 @@ import requests
 import torch
 from PIL import Image
 
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoProcessor, RTDetrForObjectDetection, TorchAoConfig, VitPoseForPoseEstimation
 
 

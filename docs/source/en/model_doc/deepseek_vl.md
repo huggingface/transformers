@@ -37,7 +37,6 @@ The example below demonstrates how to generate text based on an image with [`Pip
 <hfoption id="Pipeline">
 
 ```python
-from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -123,6 +122,7 @@ Quantization reduces the memory burden of large models by representing the weigh
 The example below uses [torchao](../quantization/torchao) to only quantize the weights to int4.
 
 ```python
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import DeepseekVLForConditionalGeneration, TorchAoConfig
 
 

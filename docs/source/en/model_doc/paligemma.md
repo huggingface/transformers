@@ -38,7 +38,6 @@ The example below demonstrates how to generate text based on an image with [`Pip
 <hfoption id="Pipeline">
 
 ```python
-from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -93,6 +92,7 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 import requests
 from PIL import Image
 
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoProcessor, PaliGemmaForConditionalGeneration, TorchAoConfig
 
 
@@ -146,6 +146,7 @@ visualizer("<img> What is in this image?")
     import torch
     import requests
     from PIL import Image
+    from torchao.quantization import Int4WeightOnlyConfig
     from transformers import TorchAoConfig, AutoProcessor, PaliGemmaForConditionalGeneration
 
     model = PaliGemmaForConditionalGeneration.from_pretrained("google/paligemma-3b-ft-nlvr2-448", device_map="auto")

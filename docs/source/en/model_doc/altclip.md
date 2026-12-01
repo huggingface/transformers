@@ -33,7 +33,6 @@ The examples below demonstrate how to calculate similarity scores between an ima
 import requests
 from PIL import Image
 
-from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AltCLIPModel, AltCLIPProcessor
 
 
@@ -66,6 +65,7 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 import requests
 from PIL import Image
 
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AltCLIPModel, AltCLIPProcessor, TorchAoConfig
 
 

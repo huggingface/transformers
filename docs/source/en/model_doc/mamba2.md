@@ -34,7 +34,6 @@ The example below demonstrates how to generate text with [`Pipeline`], [`AutoMod
 <hfoption id="Pipeline">
 
 ```python
-from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -69,6 +68,7 @@ Quantization reduces the memory burden of large models by representing the weigh
 The example below uses [torchao](../quantization/torchao) to only quantize the weights to 4-bit integers.
 
 ```python
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
 
 

@@ -37,7 +37,6 @@ The example below demonstrates how to generate text with [`Pipeline`], [`AutoMod
 <hfoption id="Pipeline">
 
 ```python
-from torchao.quantization import Int4WeightOnlyConfig
 from transformers import pipeline
 
 
@@ -82,6 +81,7 @@ The example below uses [torchao](../quantization/torchao) to only quantize the w
 
 ```python
 #pip install torchao
+from torchao.quantization import Int4WeightOnlyConfig
 from transformers import AutoModelForCausalLM, AutoTokenizer, TorchAoConfig
 
 
