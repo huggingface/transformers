@@ -54,16 +54,16 @@ class DoryL2Norm(torch.nn.Module):
 
     def __init__(self, eps: float = 1e-6):
         super().__init__()
-        self.eps = eps
+        self.variance_epsilon = eps
 
     def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + self.eps)
+        return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + self.variance_epsilon)
 
     def forward(self, x):
         return self._norm(x.float()).type_as(x)
 
     def extra_repr(self):
-        return f"eps={self.eps}"
+        return f"eps={self.variance_epsilon}"
 
 
 class DoryRotaryEmbedding(nn.Module):
@@ -531,6 +531,7 @@ class DoryModel(DoryPreTrainedModel):
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 position_embeddings=position_embeddings[decoder_layer.attention_type],
+                position_ids=position_ids,
                 cache=cache,
                 **kwargs,
             )
@@ -548,6 +549,7 @@ class DoryModel(DoryPreTrainedModel):
                     hidden_states,
                     attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                     position_embeddings=position_embeddings[decoder_layer.attention_type],
+                    position_ids=position_ids,
                     cache=cache,
                     cache_offset=cache_offset,
                     **kwargs,
@@ -559,6 +561,7 @@ class DoryModel(DoryPreTrainedModel):
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 position_embeddings=position_embeddings[decoder_layer.attention_type],
+                position_ids=position_ids,
                 cache=cache,
                 **kwargs,
             )

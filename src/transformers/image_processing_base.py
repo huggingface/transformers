@@ -388,7 +388,8 @@ class ImageProcessingMixin(PushToHubMixin):
         image_processor_dict = image_processor_dict.copy()
         return_unused_kwargs = kwargs.pop("return_unused_kwargs", False)
         use_kernels = kwargs.pop("use_kernels", None)
-        image_processor_dict.update({k: v for k, v in kwargs.items() if k in cls.valid_kwargs.__annotations__})
+        valid_keys = cls.valid_kwargs.__annotations__.keys()
+        image_processor_dict.update({k: kwargs.pop(k) for k in list(kwargs) if k in valid_keys})
         if use_kernels is not None:
             image_processor_dict["use_kernels"] = use_kernels
         image_processor = cls(**image_processor_dict)

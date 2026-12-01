@@ -208,6 +208,7 @@ def resize_normalize_patchify_videos_with_kernel(
     temporal_patch_size,
     merge_size,
     cap_pixels_per_frame,
+    max_video_tokens,
     return_tensors,
     **kwargs,
 ):
@@ -226,6 +227,7 @@ def resize_normalize_patchify_videos_with_kernel(
             factor=patch_size * merge_size,
             temporal_factor=temporal_patch_size,
             cap_pixels_per_frame=cap_pixels_per_frame,
+            max_video_tokens=max_video_tokens,
         )
         for video in videos
     ]

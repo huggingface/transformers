@@ -127,10 +127,14 @@ HUB_PROCESSING_KERNELS = "transformers.integrations.hub_processing_kernels"
 
 @contextmanager
 def loaded_kernel(kernel):
-    """Serve `kernel` as the loaded Hub kernel, and accept CPU tensors as the kernel device."""
-    with patch(f"{HUB_PROCESSING_KERNELS}.lazy_load_kernel", return_value=kernel):
-        with patch(f"{HUB_PROCESSING_KERNELS}._KERNEL_DEVICE_TYPE", "cpu"):
-            yield
+    """Serve `kernel` as the loaded Hub kernel, `None` as a failed load, and accept CPU tensors as CUDA tensors."""
+    with patch.multiple(
+        HUB_PROCESSING_KERNELS,
+        _CV_UTILS=kernel,
+        lazy_load_kernel=MagicMock(return_value=None),
+        get_device_type=MagicMock(return_value="cuda"),
+    ):
+        yield
 
 
 class ReferenceConnectedComponentsKernel:
@@ -149,9 +153,6 @@ class TestProcessingKernels(TestCasePlus):
 
     def setUp(self):
         super().setUp()
-        kernels_available = patch("transformers.image_processing_utils.is_kernels_available", return_value=True)
-        kernels_available.start()
-        self.addCleanup(kernels_available.stop)
         # One 8x8 object with a 2x2 hole, and a 1 pixel island away from it.
         self.mask_logits = torch.full((1, 1, 16, 16), -1.0)
         self.mask_logits[..., 2:10, 2:10] = 1.0
@@ -169,13 +170,18 @@ class TestProcessingKernels(TestCasePlus):
         with loaded_kernel(None):
             self.assertIsNone(load_cv_utils_kernel(torch.device("cpu")))
 
-    def test_use_kernels_needs_kernels(self):
-        with patch("transformers.image_processing_utils.is_kernels_available", return_value=False):
-            with self.assertRaisesRegex(ValueError, "Kernels are not available"):
-                ViTImageProcessor(use_kernels=True)
-            with self.assertRaisesRegex(ValueError, "Kernels are not available"):
-                Qwen2VLVideoProcessor(use_kernels=True)
-            ViTImageProcessor(use_kernels=False)
+    def test_load_cv_utils_kernel_checks_the_kernel_functions(self):
+        with loaded_kernel(None):
+            with patch(
+                f"{HUB_PROCESSING_KERNELS}.lazy_load_kernel", return_value=SimpleNamespace(upsample_argmax=None)
+            ):
+                with self.assertRaisesRegex(ImportError, "resize_normalize, resize_normalize_patchify"):
+                    load_cv_utils_kernel(torch.device("cpu"))
+            kernel = MagicMock()
+            with patch(f"{HUB_PROCESSING_KERNELS}.lazy_load_kernel", return_value=kernel) as lazy_load:
+                self.assertIs(load_cv_utils_kernel(torch.device("cpu")), kernel)
+                self.assertIs(load_cv_utils_kernel(torch.device("cpu")), kernel)
+            lazy_load.assert_called_once()
 
     def test_sam2_finds_holes_and_sprinkles_on_the_input_masks(self):
         # A 3x3 ring around a 1 pixel hole: like upstream SAM 2, the hole is filled and the ring is a sprinkle.
@@ -208,9 +214,7 @@ class TestProcessingKernels(TestCasePlus):
 
     def test_kernel_can_resize(self):
         image = torch.zeros(3, 4, 4, dtype=torch.uint8)
-        self.assertFalse(kernel_can_resize([image, image], PILImageResampling.BICUBIC))
-        with patch(f"{HUB_PROCESSING_KERNELS}._KERNEL_DEVICE_TYPE", "cpu"):
-            self.assertTrue(kernel_can_resize([image, image], PILImageResampling.BICUBIC))
+        self.assertTrue(kernel_can_resize([image, image], PILImageResampling.BICUBIC))
 
     @parameterized.expand(
         [
@@ -225,8 +229,7 @@ class TestProcessingKernels(TestCasePlus):
         ]
     )
     def test_kernel_cannot_resize(self, name, inputs, resample):
-        with patch(f"{HUB_PROCESSING_KERNELS}._KERNEL_DEVICE_TYPE", "cpu"):
-            self.assertFalse(kernel_can_resize(inputs, resample))
+        self.assertFalse(kernel_can_resize(inputs, resample))
 
     def test_semantic_segmentation_calls_the_upsample_argmax_kernel(self):
         kernel = MagicMock()
@@ -424,7 +427,7 @@ class TestConnectedComponentsKernel(TestCasePlus):
         areas = kernel.connected_component_areas(regions)
         torch.testing.assert_close(areas.to(torch.int32).cpu(), connected_component_areas_reference(regions.cpu()))
         filled = processor.post_process_masks([masks], [(63, 65)], max_hole_area=8, max_sprinkle_area=8)[0]
-        with patch(f"{HUB_PROCESSING_KERNELS}.lazy_load_kernel", return_value=ReferenceConnectedComponentsKernel()):
+        with patch(f"{HUB_PROCESSING_KERNELS}._CV_UTILS", ReferenceConnectedComponentsKernel()):
             expected = processor.post_process_masks([masks], [(63, 65)], max_hole_area=8, max_sprinkle_area=8)[0]
         self.assertTrue(torch.equal(filled, expected))
 
