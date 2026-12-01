@@ -952,15 +952,41 @@ class Molmo3MaskAffinity(nn.Module):
         return x
 
 
+class Molmo3GroundingSubpatchProjector(nn.Module):
+    def __init__(self, config: Molmo3Config):
+        super().__init__()
+        vision_feature_size = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
+        self.proj = nn.Linear(vision_feature_size, config.subpatch_hidden_size)
+
+    def forward(
+        self, patch_features: torch.Tensor, token_pooling: torch.Tensor, is_image_token: torch.BoolTensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The pooled patches of each sequence, padded to the same number: their `token_pooling` of shape
+        `(batch_size, num_pooled_patches, num_subpatches)`, the features of their subpatches, and the index in the image
+        features of the first pooled patch of each sequence."""
+        pooled_patch_counts = is_image_token.sum(-1)
+        is_pooled_patch = (
+            torch.arange(int(pooled_patch_counts.max()), device=pooled_patch_counts.device)
+            < pooled_patch_counts[:, None]
+        )
+        token_pooling = token_pooling.new_full((*is_pooled_patch.shape, token_pooling.shape[-1]), -1).masked_scatter(
+            is_pooled_patch[..., None], token_pooling
+        )
+        subpatch_features = patch_features.reshape(-1, patch_features.shape[-1])[token_pooling.clamp(min=0)]
+        subpatch_features = subpatch_features * (token_pooling >= 0)[..., None].to(patch_features.dtype)
+        subpatch_features = self.proj(subpatch_features)
+        pooled_patch_offsets = F.pad(pooled_patch_counts.cumsum(0)[:-1], [1, 0])
+        return token_pooling, subpatch_features, pooled_patch_offsets
+
+
 class Molmo3GroundingEmbedding(nn.Module):
     """Feeds the selection of each grounding token back into the embedding of the token that follows it."""
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.config = config
-        hidden_size = config.text_config.hidden_size
-        self.subpatch_embedding = nn.Linear(config.subpatch_hidden_size, hidden_size)
-        self.location_embedding = nn.Embedding(config.subpatch_location_size**2, hidden_size)
+        self.subpatch_embedding = nn.Linear(config.subpatch_hidden_size, config.text_config.hidden_size)
+        self.location_embedding = nn.Embedding(config.subpatch_location_size**2, config.text_config.hidden_size)
 
     def forward(
         self,
@@ -1161,8 +1187,6 @@ class Molmo3Grounding(nn.Module):
         self.config = config
         # Logit of the choices that are ruled out. Finite, so that a center can still choose a patch when all are masked.
         self.masked_logit_value = -1e6
-        vision_feature_size = config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer)
-        self.subpatch_proj = nn.Linear(vision_feature_size, config.subpatch_hidden_size)
         self.embedding = Molmo3GroundingEmbedding(config)
         self.norm = Molmo3RMSNorm(config.text_config.hidden_size, eps=config.text_config.rms_norm_eps)
         self.image_encoder = Molmo3GroundingImageEncoder(config)
@@ -1201,26 +1225,6 @@ class Molmo3Grounding(nn.Module):
             current_ids=input_ids[:, -1] if input_ids is not None else None,
             image_encoder_output=image_encoder_output,
         )
-
-    def get_subpatch_features(
-        self, patch_features: torch.Tensor, token_pooling: torch.Tensor, is_image_token: torch.BoolTensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """The pooled patches of each sequence, padded to the same number: their `token_pooling` of shape
-        `(batch_size, num_pooled_patches, num_subpatches)`, the features of their subpatches, and the index in the image
-        features of the first pooled patch of each sequence."""
-        pooled_patch_counts = is_image_token.sum(-1)
-        is_pooled_patch = (
-            torch.arange(int(pooled_patch_counts.max()), device=pooled_patch_counts.device)
-            < pooled_patch_counts[:, None]
-        )
-        token_pooling = token_pooling.new_full((*is_pooled_patch.shape, token_pooling.shape[-1]), -1).masked_scatter(
-            is_pooled_patch[..., None], token_pooling
-        )
-        subpatch_features = patch_features.reshape(-1, patch_features.shape[-1])[token_pooling.clamp(min=0)]
-        subpatch_features = subpatch_features * (token_pooling >= 0)[..., None].to(patch_features.dtype)
-        subpatch_features = self.subpatch_proj(subpatch_features)
-        pooled_patch_offsets = F.pad(pooled_patch_counts.cumsum(0)[:-1], [1, 0])
-        return token_pooling, subpatch_features, pooled_patch_offsets
 
     def pooled_patch_logits(
         self, queries: torch.Tensor, batch_indices: torch.Tensor, state: Molmo3GroundingState
@@ -1409,6 +1413,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
         self.patch_position_embedding = Molmo3PatchPositionEmbedding(config)
         self.multi_modal_projector = Molmo3Adapter(config.adapter_config)
         self.language_model = Molmo3TextModel(config.text_config)
+        self.grounding_subpatch_proj = Molmo3GroundingSubpatchProjector(config)
         self.grounding = Molmo3Grounding(config)
         self.post_init()
 
@@ -1548,7 +1553,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features.to(inputs_embeds.dtype))
             if grounding_indices is not None or grounding_state is not None:
                 patch_features = image_outputs.patch_features.to(inputs_embeds.device)
-                token_pooling, subpatch_features, pooled_patch_offsets = self.grounding.get_subpatch_features(
+                token_pooling, subpatch_features, pooled_patch_offsets = self.grounding_subpatch_proj(
                     patch_features,
                     image_outputs.token_pooling.to(inputs_embeds.device),
                     special_image_mask[..., 0],

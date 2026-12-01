@@ -1124,6 +1124,10 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"(?<![a-z_])subpatch_hidden\.", target_patterns="grounding.subpatch_proj."
             ),
             WeightRenaming(
+                source_patterns=r"(?<![a-z_])grounding\.subpatch_proj\.",
+                target_patterns="grounding_subpatch_proj.proj.",
+            ),
+            WeightRenaming(
                 source_patterns=r"(?<![a-z_])build_(subpatch|location)_embeddings\.",
                 target_patterns=r"grounding.embedding.\1_embedding.",
             ),
