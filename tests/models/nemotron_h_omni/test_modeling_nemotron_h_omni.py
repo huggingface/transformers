@@ -275,7 +275,7 @@ class NemotronHOmniModelTestMixin:
                 tester.batch_size, tester.feat_seq_length, dtype=torch.long, device=torch_device
             )
             inputs = {"input_features": input_features, "input_features_mask": input_features_mask}
-        return inputs
+        return config, inputs
 
     def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return TINY_VISION_LAYERS if modality != "audio" else TINY_AUDIO_LAYERS
