@@ -1213,6 +1213,14 @@ class LinearAttentionCacheLayerMixin(ABC):
     def get_seq_length(self) -> int:
         return self.cumulative_length_linear
 
+    def increase_count(self, state_idx: int):
+        """
+        Since the conv states are sometimes updated in-place without any call to the cache, we need this helper to keep the token
+        count correct.
+        """
+        if state_idx == 0:
+            self.cumulative_length_linear.add_(1)
+
 
 class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
     def lazy_initialization(
@@ -1934,6 +1942,13 @@ class Cache:
             getattr(self.layers[i], "recurrent_states_to_keep", 0) if self.is_recording_past(i) else 0
             for i in range(len(self.layers))
         )
+
+    def increase_count(self, layer_idx: int, state_idx: int):
+        """
+        Since the conv states are sometimes updated in-place without any call to the cache, we need this helper to keep the token
+        count correct.
+        """
+        self.layers[layer_idx].increase_count(state_idx)
 
     @property
     def batch_size(self) -> int:
