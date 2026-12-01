@@ -55,9 +55,9 @@ class GraniteSwitchConfig(PreTrainedConfig):
         Layer type of each decoder layer, all `"full_attention"` by default. With adapters, the value in
         `config.json` starts with one entry per switch slot, like `num_hidden_layers`.
     num_adapters (`int`, *optional*, defaults to 0):
-        Number of embedded LoRA adapters. Adapter index 0 is the base model.
+        Number of adapter slots. Each slot holds a LoRA adapter or a probe head. Adapter index 0 is the base model.
     adapter_token_ids (`list[int]`, *optional*):
-        Control token of each adapter: `adapter_token_ids[i]` selects adapter `i + 1`. Required when
+        Control token of each slot: `adapter_token_ids[i]` selects adapter `i + 1`. Required when
         `num_adapters > 0`.
     adapter_substitute_token_ids (`list[int]`, *optional*):
         Token ids that replace the control tokens before the embedding lookup. Same length as
@@ -71,6 +71,13 @@ class GraniteSwitchConfig(PreTrainedConfig):
     lora_target_modules (`list[str]`, *optional*):
         Projections that carry LoRA weights, from `qkv_proj`, `o_proj`, `shared_input_linear` and
         `shared_output_linear`. Defaults to all four.
+    adapter_kinds (`list[str]`, *optional*):
+        What each slot holds, `"lora"` (the default) or `"probe"`.
+    probe_label_token_ids (`list[list[int] | None]`, *optional*):
+        Token ids of each probe's labels, in the order of the head's outputs, and `None` for LoRA slots.
+        Required when any slot is a probe.
+    probe_read_layers (`list[int | None]`, *optional*):
+        Zero-based decoder layer each probe reads. `None` reads the final normalized hidden state.
     dual_stream (`bool`, *optional*, defaults to `False`):
         Whether the adapters are Shadow Residual adapters, which run a frozen base stream next to the
         adapter stream.
@@ -140,6 +147,10 @@ class GraniteSwitchConfig(PreTrainedConfig):
     adapter_ranks: list[int] | None = None
     lora_target_modules: list[str] | None = None
 
+    adapter_kinds: list[str] | None = None
+    probe_label_token_ids: list[list[int] | None] | None = None
+    probe_read_layers: list[int | None] | None = None
+
     dual_stream: bool = False
     cross_stream_rank: int | None = None
     # Some bases set `head_dim != hidden_size // num_attention_heads`, and the fused `qkv_proj`
@@ -186,6 +197,9 @@ class GraniteSwitchConfig(PreTrainedConfig):
             self.lora_target_modules = (
                 ["qkv_proj", "o_proj", "shared_input_linear", "shared_output_linear"] if self.num_adapters > 0 else []
             )
+
+        if self.adapter_kinds is None:
+            self.adapter_kinds = ["lora"] * self.num_adapters
 
         # The hybrid parent's `__post_init__` resolves mamba geometry from fields this config
         # retires, so skip it and delegate straight to the base implementation.
@@ -283,6 +297,56 @@ class GraniteSwitchConfig(PreTrainedConfig):
                 f"`num_hidden_layers` ({self.num_hidden_layers}) must be equal to the number of `layer_types` "
                 f"({len(self.layer_types)})"
             )
+
+    def validate_probes(self):
+        """Part of `@strict`-powered validation. Checks the probe slots are fully described."""
+        if len(self.adapter_kinds) != self.num_adapters:
+            raise ValueError(
+                f"adapter_kinds length ({len(self.adapter_kinds)}) must equal num_adapters ({self.num_adapters})."
+            )
+        invalid_kinds = [kind for kind in self.adapter_kinds if kind not in ("lora", "probe")]
+        if invalid_kinds:
+            raise ValueError(f"adapter_kinds values must be 'lora' or 'probe'; got invalid entries {invalid_kinds}")
+
+        if self.probe_label_token_ids is None:
+            if "probe" in self.adapter_kinds:
+                raise ValueError(
+                    "adapter_kinds declares a probe slot but probe_label_token_ids is unset. A probe reports "
+                    "its verdict as a label word, so the token id of every label is required."
+                )
+        else:
+            if len(self.probe_label_token_ids) != self.num_adapters:
+                raise ValueError(
+                    f"probe_label_token_ids length ({len(self.probe_label_token_ids)}) must equal num_adapters "
+                    f"({self.num_adapters}); it is indexed by adapter slot, with None on the LoRA slots."
+                )
+            for slot, (kind, label_ids) in enumerate(zip(self.adapter_kinds, self.probe_label_token_ids)):
+                if kind == "probe":
+                    if not label_ids:
+                        raise ValueError(f"probe slot {slot} must declare its label token ids; got {label_ids!r}.")
+                    if any(token_id < 0 for token_id in label_ids):
+                        raise ValueError(
+                            f"probe_label_token_ids[{slot}] must all be >= 0 (real token ids); got {label_ids}"
+                        )
+                elif label_ids:
+                    raise ValueError(f"LoRA slot {slot} must have no label token ids; got {label_ids!r}.")
+
+        if self.probe_read_layers is not None:
+            if len(self.probe_read_layers) != self.num_adapters:
+                raise ValueError(
+                    f"probe_read_layers length ({len(self.probe_read_layers)}) must equal num_adapters "
+                    f"({self.num_adapters})."
+                )
+            for slot, (kind, layer) in enumerate(zip(self.adapter_kinds, self.probe_read_layers)):
+                if layer is None:
+                    continue
+                if kind != "probe":
+                    raise ValueError(f"LoRA slot {slot} must have no read layer; got {layer!r}.")
+                if not 0 <= layer < self.num_hidden_layers:
+                    raise ValueError(
+                        f"probe_read_layers[{slot}] = {layer!r} must be an int in 0..{self.num_hidden_layers - 1}; "
+                        "leave it None to read the final normalized hidden state."
+                    )
 
     def validate_shadow_residual(self):
         """Part of `@strict`-powered validation. Checks the Shadow Residual fields agree."""

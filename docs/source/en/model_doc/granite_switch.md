@@ -41,6 +41,10 @@ never sees it.
 **Shadow Residual.** With `dual_stream=True`, each layer runs a frozen base stream and an adapter stream that share
 all weights, connected by a low-rank `cross_stream` projection that is zero at initialization.
 
+**Probes.** An adapter slot marked `"probe"` in `adapter_kinds` holds a linear classifier on a hidden state instead
+of a LoRA adapter. When a request ends with a probe's control token, the next generated token is the probe's label,
+chosen from `probe_label_token_ids`.
+
 ## Usage
 
 The chat template places the control tokens. Pass `adapter_name` to select an adapter, or leave it out to use the
@@ -74,6 +78,7 @@ print(tokenizer.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_t
 - Use left padding for batched generation. See [Padding side](../llm_tutorial#padding-side).
 - With `inputs_embeds`, pass the token ids as `switch_input_ids` to keep routing. Without them every token uses the
   base model.
+- A probe's control token must be the last non-padding token of its sequence.
 - With adapters, `num_hidden_layers` in `config.json` includes two layer slots that vLLM's router uses (42 for a
   40-layer model). They are removed on load and added back on save.
 - `torch.compile` with `fullgraph=True` is not supported.
