@@ -1176,6 +1176,73 @@ class DynamicPipelineTester(unittest.TestCase):
         )
 
 
+class BuiltinDecisionPipelineTest(unittest.TestCase):
+    def test_builtin_decision_pipeline_overrides_model_classes_and_pops_code_revision(self) -> None:
+        import sys
+        from unittest.mock import MagicMock, patch
+
+        from transformers.configuration_utils import PretrainedConfig
+        from transformers.pipelines import base as pipe_base
+        from transformers.pipelines import pipeline
+
+        pipe_mod = sys.modules["transformers.pipelines"]
+
+        # No custom_pipelines -> built-in decision path
+        config = PretrainedConfig()
+
+        # Use a real config type so `type(config) in MODEL_FOR_DECISION_MAPPING` hits.
+        # Pull a representative entry from the mapping itself.
+        decision_config_type = next(iter(pipe_mod.MODEL_FOR_DECISION_MAPPING))
+        config.__class__ = decision_config_type
+        config.custom_pipelines = {}
+
+        expected_model_class = pipe_mod.MODEL_FOR_DECISION_MAPPING[decision_config_type]
+
+        targeted_task = {
+            "impl": "transformers.pipelines.decision.DecisionPipeline",
+            "pt": ("AutoModelForDecision", "AutoModelForImageTextToText", "AutoModelForCausalLM"),
+        }
+
+        captured: dict[str, object] = {}
+
+        def fake_load_model(model, model_classes=None, config=None, task=None, **hub_kwargs):
+            captured["model"] = model
+            captured["model_classes"] = model_classes
+            captured["task"] = task
+            captured["code_revision_present"] = "code_revision" in hub_kwargs
+            captured["code_revision"] = hub_kwargs.get("code_revision")
+            return MagicMock()
+
+        fake_pipe_instance = MagicMock()
+        fake_pipeline_class = MagicMock(return_value=fake_pipe_instance)
+
+        with (
+            patch.object(PretrainedConfig, "from_pretrained", return_value=config),
+            patch.object(pipe_mod, "check_task", return_value=("decision", targeted_task, {})),
+            patch.object(pipe_base, "load_model", side_effect=fake_load_model),
+            patch.object(pipe_mod, "load_model", side_effect=fake_load_model, create=True),
+            patch.object(pipe_mod, "_resolve_impl", return_value=fake_pipeline_class),
+            patch.object(pipe_mod, "_resolve_tokenizer", return_value=None),
+            patch.object(pipe_mod, "_resolve_image_processor", return_value=None),
+            patch.object(pipe_mod, "_resolve_video_processor", return_value=None),
+            patch.object(pipe_mod, "_resolve_feature_extractor", return_value=None),
+            patch.object(pipe_mod, "_resolve_processor", return_value=None),
+        ):
+            pipe = pipeline(
+                "decision",
+                model="dummy/builtin-decision-repo",
+                config=config,
+                code_revision="rev-123",
+            )
+
+        self.assertIs(pipe, fake_pipe_instance)
+        # Built-in path must override with the mapped class, not targeted_task["pt"]
+        self.assertEqual(captured["model_classes"], (expected_model_class,))
+        # And code_revision must be popped so the auto classes resolve the revision themselves
+        self.assertFalse(captured["code_revision_present"])
+        self.assertIsNone(captured["code_revision"])
+
+
 class CustomDecisionPipelineTest(unittest.TestCase):
     def test_custom_decision_pipeline_preserves_model_classes_and_code_revision(self) -> None:
         import sys
