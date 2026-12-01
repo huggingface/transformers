@@ -2447,7 +2447,7 @@ class GenerationMixin(ContinuousMixin):
 
         cache = model_kwargs.get("cache")
         # Base logic
-        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu"] or bool(
+        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu", "mps"] or bool(
             generation_config.compile_config is not None and generation_config.compile_config._compile_all_devices
         )
         # Note: for some models that only use linear attention (e.g. Mamba), even a DynamicCache is compilable since all
