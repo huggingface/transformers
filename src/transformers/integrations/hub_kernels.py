@@ -119,7 +119,7 @@ if is_kernels_available():
     from kernels import use_kernelized_func as _kernels_use_kernelized_func
 
     def use_kernelized_func(module_names: list[Callable] | Callable):
-        if isinstance(module_names, Callable):
+        if not isinstance(module_names, (list, tuple)):
             module_names = [module_names]
         return _kernels_use_kernelized_func(*module_names)
 
