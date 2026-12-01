@@ -1053,9 +1053,12 @@ class Molmo3GroundingImageEncoder(nn.Module):
         is_image = is_high_res | (input_ids == config.image_low_res_id)
         is_pooled_patch = (token_pooling >= 0).any(-1)
 
-        # low-res tokens are never pointed at, so only the high-res count matters
+        # Pooled patch rotary positions based on the index of the high-res image tokens in the sequence
+        # as each image token results in one pooled patch token.
+        # E.g. image tokens [low, low, high, high, low, high] -> positions [0, 0, 0, 1, 1, 2]
         pooled_patch_positions = torch.zeros_like(is_pooled_patch, dtype=torch.long)
         pooled_patch_positions[is_pooled_patch] = (is_high_res.cumsum(-1) - 1).clamp(min=0)[is_image]
+
         pooled_patch_hidden_states = hidden_states.new_zeros(batch_size, num_pooled_patches, hidden_states.shape[-1])
         pooled_patch_hidden_states[is_pooled_patch] = hidden_states[is_image]
 
