@@ -1477,17 +1477,6 @@ class Molmo2TextModel(LlamaModel):
         )
 
 
-def offset_token_pooling(
-    token_pooling: torch.Tensor, patches_per_item: torch.Tensor, tokens_per_item: torch.Tensor
-) -> torch.Tensor:
-    """Turn each item's `token_pooling` rows, which index that item's own patches, into indices into the patches of
-    all items."""
-    offsets = (patches_per_item.cumsum(0) - patches_per_item).repeat_interleave(
-        tokens_per_item, output_size=token_pooling.shape[0]
-    )
-    return torch.where(token_pooling >= 0, token_pooling + offsets[:, None], token_pooling)
-
-
 @auto_docstring(
     custom_intro="""
     The Molmo2 model which consists of a vision backbone, a pooling adapter and a language model, without a language
@@ -1537,8 +1526,12 @@ class Molmo2Model(LlavaModel):
         if image_shape is not None:
             image_features = image_features.reshape(*image_shape, -1)
         split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
-        image_token_pooling = offset_token_pooling(
-            image_token_pooling, image_num_crops * pixel_values.shape[-2], split_sizes
+        patches_per_image = image_num_crops * pixel_values.shape[-2]
+        offsets = (patches_per_image.cumsum(0) - patches_per_image).repeat_interleave(
+            split_sizes, output_size=image_token_pooling.shape[0]
+        )
+        image_token_pooling = torch.where(
+            image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
         )
         pooled_features = self.multi_modal_projector(image_features, image_token_pooling).last_hidden_state
         image_outputs.pooler_output = torch.split(pooled_features, split_sizes.tolist())
