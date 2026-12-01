@@ -13,7 +13,9 @@
 # limitations under the License.
 """Granite Switch: a Granite model that carries its LoRA adapters and routes them per token."""
 
+from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 import torch
@@ -21,8 +23,8 @@ from huggingface_hub.dataclasses import strict
 from torch import nn
 
 from ... import initialization as init
-from ...cache_utils import Cache, DynamicCache
-from ...configuration_utils import PreTrainedConfig
+from ...cache_utils import Cache, DynamicCache, DynamicLayer, StaticLayer
+from ...configuration_utils import ALLOWED_ATTN_LAYER_TYPES, PreTrainedConfig
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
 from ...masking_utils import create_causal_mask
@@ -33,6 +35,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
+from ...utils.import_utils import is_torchdynamo_compiling
 from ...utils.output_capturing import capture_outputs
 from ..granitemoehybrid.configuration_granitemoehybrid import GraniteMoeHybridConfig
 from ..granitemoehybrid.modeling_granitemoehybrid import (
@@ -49,6 +52,12 @@ from ..granitemoehybrid.modeling_granitemoehybrid import (
 # all-`"linear_attention"` (mamba), which would size the per-layer cache wrongly, so the value
 # is pinned here instead. It must be a key of the dynamic-cache layer-type mapping.
 ATTENTION_LAYER_TYPE = "full_attention"
+
+# The first decoder layer's cache also keeps the switch state of every cached position, so a decode
+# step routes from that state instead of replaying the sequence. This in-memory layer type is what
+# makes `DynamicCache` and `StaticCache` build that layer; on disk it is written as a plain
+# attention layer, so the checkpoint is unchanged.
+SWITCH_STATE_LAYER_TYPE = "granite_switch_attention"
 
 # Layer slots that a checkpoint with adapters counts in its on-disk `num_hidden_layers` and
 # `layer_types` on top of the decoder layers. vLLM routes with two attention heads that it gives
@@ -204,6 +213,8 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
 
         if self.layer_types is None:
             self.layer_types = [ATTENTION_LAYER_TYPE] * self.num_hidden_layers
+        if self.num_adapters > 0:
+            self.layer_types = [SWITCH_STATE_LAYER_TYPE] + list(self.layer_types[1:])
 
         if self.shared_intermediate_size is None:
             self.shared_intermediate_size = self.intermediate_size
@@ -225,8 +236,22 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
         # Serialize the counts `__post_init__` converted from, so a reload converts them once more.
         if self.num_adapters > 0:
             output["num_hidden_layers"] = self.num_hidden_layers + SWITCH_LAYER_SLOTS
-            output["layer_types"] = [ATTENTION_LAYER_TYPE] * SWITCH_LAYER_SLOTS + output["layer_types"]
+            decoder_layer_types = [ATTENTION_LAYER_TYPE] + output["layer_types"][1:]
+            output["layer_types"] = [ATTENTION_LAYER_TYPE] * SWITCH_LAYER_SLOTS + decoder_layer_types
         return output
+
+    def validate_layer_type(self):
+        """Part of `@strict`-powered validation. Also admits the switch-state layer type of the first layer."""
+        if self.layer_types is None:
+            return
+        allowed = (*ALLOWED_ATTN_LAYER_TYPES, SWITCH_STATE_LAYER_TYPE)
+        if not all(layer_type in allowed for layer_type in self.layer_types):
+            raise ValueError(f"The `layer_types` entries must be in {allowed} but got {self.layer_types}")
+        if len(self.layer_types) != self.num_hidden_layers:
+            raise ValueError(
+                f"`num_hidden_layers` ({self.num_hidden_layers}) must be equal to the number of `layer_types` "
+                f"({len(self.layer_types)})"
+            )
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Checks the adapter population is self-consistent."""
@@ -294,11 +319,15 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
 
 
 def route_control_tokens(
-    input_ids: torch.Tensor, control_token_ids: torch.Tensor, substitute_token_ids: torch.Tensor
+    input_ids: torch.Tensor,
+    control_token_ids: torch.Tensor,
+    substitute_token_ids: torch.Tensor,
+    carry: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Latest control token wins: every position gets the adapter of the last control token at or before it,
-    and `0` (base model) before the first one. Control tokens are then swapped for their substitute ids,
+    Latest control token wins: every position gets the adapter of the last control token at or before it.
+    Positions before the chunk's first control token keep `carry`, the adapter active before the chunk, or
+    `0` (base model) at the start of a sequence. Control tokens are then swapped for their substitute ids,
     so the decoder never embeds them.
 
         input_ids:        Tell me <|answerability|> x  y  <|uncertainty|> z
@@ -309,9 +338,196 @@ def route_control_tokens(
     control_index = is_control.long().argmax(-1)
     positions = torch.arange(input_ids.shape[-1], device=input_ids.device)
     last_control = torch.where(has_control, positions, -1).cummax(-1).values
-    adapter_indices = torch.where(last_control >= 0, control_index.gather(-1, last_control.clamp(min=0)) + 1, 0)
+    no_control_yet = 0 if carry is None else carry[:, None]
+    adapter_indices = torch.where(
+        last_control >= 0, control_index.gather(-1, last_control.clamp(min=0)) + 1, no_control_yet
+    )
     input_ids = torch.where(has_control, substitute_token_ids[control_index], input_ids)
     return adapter_indices, input_ids
+
+
+@dataclass
+class GraniteSwitchState:
+    """
+    Per-position switch state, saved in the cache. Every field is `[batch_size, seq_len, ...]`, so the cache
+    applies crop, beam reorder, batch select and batch repeat to every field without knowing what it means.
+    """
+
+    # The adapter each cached position ran on, `0` for the base model. The only field latest-wins routing needs.
+    adapter_index: torch.Tensor
+
+    def last(self) -> torch.Tensor:
+        """The carry for the next chunk: the adapter of the last cached position, `[batch_size]`."""
+        return self.adapter_index[:, -1].long()
+
+
+def map_switch_state(state: GraniteSwitchState, function: Callable[[torch.Tensor], torch.Tensor]):
+    """Apply `function` to every field of `state`, which is how the cache treats it like the K/V."""
+    return replace(state, **{field.name: function(getattr(state, field.name)) for field in fields(state)})
+
+
+class GraniteSwitchInference(nn.Module, ABC):
+    """Given the switch state so far and the current token(s), decide the adapter of each token."""
+
+    @abstractmethod
+    def forward(
+        self, input_ids: torch.Tensor, state: GraniteSwitchState | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, GraniteSwitchState]:
+        """
+        Args:
+            input_ids (`torch.Tensor` of shape `(batch_size, seq_len)`):
+                The current token(s): the whole prompt in prefill, one token in decode.
+            state (`GraniteSwitchState`, *optional*):
+                The state of the already-cached positions, or `None` at the start of a sequence.
+
+        Returns:
+            `adapter_indices` (`[batch_size, seq_len]`, `0` for the base model), `input_ids` with control tokens
+            swapped for their substitute ids, and the `GraniteSwitchState` of these positions, which the cache
+            appends. Running a chunk at once must give the same outputs and state as running it token by token.
+        """
+
+
+class GraniteSwitchCummaxInference(GraniteSwitchInference):
+    """Latest-wins routing. The state is just the adapter of each position."""
+
+    def __init__(self, config: GraniteSwitchConfig):
+        super().__init__()
+        self.control_token_ids = nn.Buffer(torch.tensor(config.adapter_token_ids), persistent=False)
+        self.substitute_token_ids = nn.Buffer(torch.tensor(config.adapter_substitute_token_ids), persistent=False)
+
+    def forward(self, input_ids, state=None):
+        # Under `device_map` offloading the buffers stay where the root module was placed, which need not be
+        # where the ids arrive.
+        device = input_ids.device
+        carry = None if state is None else state.last().to(device)
+        adapter_indices, input_ids = route_control_tokens(
+            input_ids, self.control_token_ids.to(device), self.substitute_token_ids.to(device), carry
+        )
+        return adapter_indices, input_ids, GraniteSwitchState(adapter_index=adapter_indices.to(torch.int16))
+
+
+class GraniteSwitchDynamicLayer(DynamicLayer):
+    """
+    A `DynamicLayer` that also keeps the `GraniteSwitchState` of every cached position. It knows nothing about
+    routing: each cache operation applies to every state field the same way it applies to the K/V.
+    """
+
+    _layer_type = SWITCH_STATE_LAYER_TYPE
+
+    def __init__(self, **kwargs):
+        super().__init__()
+        self.switch_state: GraniteSwitchState | None = None
+
+    def update_switch_state(self, new_state: GraniteSwitchState) -> None:
+        """Append the state of the new positions."""
+        if self.switch_state is None:
+            self.switch_state = new_state
+        else:
+            self.switch_state = replace(
+                new_state,
+                **{
+                    field.name: torch.cat([getattr(self.switch_state, field.name), getattr(new_state, field.name)], 1)
+                    for field in fields(new_state)
+                },
+            )
+
+    def get_switch_state(self) -> GraniteSwitchState | None:
+        """The state of the cached positions, or `None` when nothing is cached."""
+        return self.switch_state
+
+    def reset(self) -> None:
+        super().reset()
+        self.switch_state = None
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        super().reorder_cache(beam_idx)
+        if self.switch_state is not None:
+            self.switch_state = map_switch_state(
+                self.switch_state, lambda field: field.index_select(0, beam_idx.to(field.device))
+            )
+
+    def crop(self, tokens_to_remove: int) -> None:
+        super().crop(tokens_to_remove)
+        if tokens_to_remove != 0 and self.switch_state is not None:
+            self.switch_state = map_switch_state(self.switch_state, lambda field: field[:, : -abs(tokens_to_remove)])
+
+    def batch_repeat_interleave(self, repeats: int) -> None:
+        super().batch_repeat_interleave(repeats)
+        if self.switch_state is not None:
+            self.switch_state = map_switch_state(self.switch_state, lambda field: field.repeat_interleave(repeats, 0))
+
+    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        super().batch_select_indices(indices)
+        if self.switch_state is not None:
+            self.switch_state = map_switch_state(self.switch_state, lambda field: field[indices, ...])
+
+
+class GraniteSwitchStaticLayer(StaticLayer):
+    """
+    A `StaticLayer` that also keeps the `GraniteSwitchState` of every cached position, in buffers preallocated to
+    `max_cache_len` and written in place, so a compiled decode step can be captured in a CUDA graph.
+    """
+
+    _layer_type = SWITCH_STATE_LAYER_TYPE
+
+    def __init__(self, max_cache_len: int, **kwargs):
+        super().__init__(max_cache_len=max_cache_len)
+        self.switch_state: GraniteSwitchState | None = None
+        # A tensor, like `cumulative_length`, so writing at it does not recompile.
+        self.switch_state_length = torch.tensor(0, dtype=torch.long)
+
+    def lazy_initialization_switch_state(self, new_state: GraniteSwitchState) -> None:
+        self.switch_state = map_switch_state(
+            new_state,
+            lambda field: torch.zeros(
+                (field.shape[0], self.max_cache_len, *field.shape[2:]), dtype=field.dtype, device=field.device
+            ),
+        )
+        self.switch_state_length = self.switch_state_length.to(new_state.adapter_index.device)
+        # Prefill is never compiled, and that is where this runs, as for the K/V.
+        if not is_torchdynamo_compiling():
+            for field in fields(self.switch_state):
+                torch._dynamo.mark_static_address(getattr(self.switch_state, field.name))
+            torch._dynamo.mark_static_address(self.switch_state_length)
+
+    def update_switch_state(self, new_state: GraniteSwitchState) -> None:
+        """Write the state of the new positions in place, after the cached ones."""
+        if self.switch_state is None:
+            self.lazy_initialization_switch_state(new_state)
+        seq_len = new_state.adapter_index.shape[1]
+        positions = torch.arange(seq_len, device=self.switch_state_length.device) + self.switch_state_length
+        self.switch_state_length.add_(seq_len)
+        for field in fields(new_state):
+            getattr(self.switch_state, field.name).index_copy_(1, positions, getattr(new_state, field.name))
+
+    def get_switch_state(self) -> GraniteSwitchState | None:
+        """
+        The state of the last cached position only, `[batch_size, 1, ...]`, because the buffers have a fixed
+        length and slicing them to the cached length would change shape every step. That is all `last()` reads.
+        An empty cache, including one that was reset, gives all zeros, which is the base model.
+        """
+        if self.switch_state is None:
+            return None
+        last_position = (self.switch_state_length - 1).clamp(min=0).view(1)
+        has_state = self.switch_state_length > 0
+        return map_switch_state(
+            self.switch_state,
+            lambda field: torch.where(has_state, field.index_select(1, last_position), torch.zeros_like(field[:, :1])),
+        )
+
+    def reset(self) -> None:
+        super().reset()
+        if self.switch_state is not None:
+            for field in fields(self.switch_state):
+                getattr(self.switch_state, field.name).zero_()
+            self.switch_state_length.zero_()
+
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        super().reorder_cache(beam_idx)
+        if self.switch_state is not None:
+            self.switch_state = map_switch_state(
+                self.switch_state, lambda field: field.index_select(0, beam_idx.to(field.device))
+            )
 
 
 def apply_adapters(
@@ -765,9 +981,7 @@ class GraniteSwitchPreTrainedModel(PreTrainedModel):
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
-    # Generation hands routing the whole sequence so far as `switch_input_ids`, which grows by one
-    # token a step, so a compiled forward would recompile on every step.
-    _can_compile_fullgraph = False
+    _can_compile_fullgraph = True
     _supports_attention_backend = True
     # Both decoder layers are listed because they are siblings, not parent and child: a recorder on
     # one does not match the other, and a Shadow Residual model would silently record no hidden
@@ -790,7 +1004,7 @@ class GraniteSwitchPreTrainedModel(PreTrainedModel):
             # A zero `down_proj` is what makes a fresh adapter the identity.
             init.kaiming_uniform_(module.up_proj, a=5**0.5)
             init.zeros_(module.down_proj)
-        elif isinstance(module, GraniteSwitchModel) and module.control_token_ids is not None:
+        elif isinstance(module, GraniteSwitchCummaxInference):
             init.copy_(module.control_token_ids, torch.tensor(self.config.adapter_token_ids))
             init.copy_(module.substitute_token_ids, torch.tensor(self.config.adapter_substitute_token_ids))
 
@@ -805,12 +1019,7 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
         self.embedding_multiplier = config.embedding_multiplier
 
         # CODEPATH: with `num_adapters == 0` there is nothing to route, and the model is plain Granite.
-        if config.num_adapters > 0:
-            self.control_token_ids = nn.Buffer(torch.tensor(config.adapter_token_ids), persistent=False)
-            self.substitute_token_ids = nn.Buffer(torch.tensor(config.adapter_substitute_token_ids), persistent=False)
-        else:
-            self.control_token_ids = None
-            self.substitute_token_ids = None
+        self.switch = GraniteSwitchCummaxInference(config) if config.num_adapters > 0 else None
 
         # One kind of layer for the whole checkpoint: Shadow Residual adapters and plain LoRA or
         # aLoRA adapters are never composed together.
@@ -842,15 +1051,8 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
         cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         use_cache: bool | None = None,
-        switch_input_ids: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPast:
-        r"""
-        switch_input_ids (`torch.LongTensor` of shape `(batch_size, total_sequence_length)`, *optional*):
-            The full sequence from position 0, used only to route tokens to adapters. Defaults to
-            `input_ids`. During generation, `prepare_inputs_for_generation` fills it in, because a single
-            decode token cannot tell which control tokens came before it.
-        """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -868,48 +1070,63 @@ class GraniteSwitchModel(GraniteSwitchPreTrainedModel):
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(past_seen_tokens, past_seen_tokens + seq_length, device=device).unsqueeze(0)
 
-        # Mask creation reads the embedding tensor only for batch size, query length and dtype, and
-        # nothing is embedded yet -- routing may rewrite `input_ids` -- so a stub stands in.
-        mask_shape_proxy = (
-            inputs_embeds
-            if inputs_embeds is not None
-            else torch.empty(batch_size, seq_length, 1, device=device, dtype=self.dtype)
-        )
-        causal_mask = create_causal_mask(
-            config=self.config,
-            inputs_embeds=mask_shape_proxy,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
+        # `generate` hands over the masks it built per layer type; every layer here is full causal
+        # attention, so they are all the same mask.
+        if isinstance(attention_mask, dict):
+            causal_mask = next(iter(attention_mask.values()))
+        else:
+            # Mask creation reads the embedding tensor only for batch size, query length and dtype, and
+            # nothing is embedded yet -- routing may rewrite `input_ids` -- so a stub stands in.
+            mask_shape_proxy = (
+                inputs_embeds
+                if inputs_embeds is not None
+                else torch.empty(batch_size, seq_length, 1, device=device, dtype=self.dtype)
+            )
+            causal_mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=mask_shape_proxy,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
 
-        # Routing runs over the whole sequence and only its tail is kept, because a decode step's
-        # adapter is decided by the control tokens that came before it. The length test rules out
-        # an `inputs_embeds` prefill, for which generation keeps an empty `input_ids`.
-        routing_input_ids = switch_input_ids if switch_input_ids is not None else input_ids
-        if routing_input_ids is not None and routing_input_ids.shape[1] < seq_length:
-            routing_input_ids = None
+        # A decode step's adapter is decided by the control tokens before it, which only the cache
+        # still remembers: the first layer's cache keeps the switch state of every cached position,
+        # and routing continues from it.
+        # CODEPATH: `None` without a cache, where routing starts from the base model.
+        switch_cache_layer = None
+        if self.switch is not None and cache is not None:
+            switch_cache_layer = cache.layers[0] if len(cache.layers) > 0 else None
+            if not hasattr(switch_cache_layer, "update_switch_state"):
+                raise ValueError(
+                    "Granite Switch keeps its routing state in the cache, so the cache must be built from the "
+                    "model config, e.g. `DynamicCache(config=model.config)` or `StaticCache(config=model.config, "
+                    f"max_cache_len=...)`; got a {type(cache).__name__} whose first layer is a "
+                    f"{type(switch_cache_layer).__name__}."
+                )
 
         # Routing also returns `input_ids` with every control token rewritten to its substitute id,
         # so the decoder embeds once and needs no token-exchange awareness of its own.
-        # CODEPATH: `None` means base for every token, which is what an unroutable call gets.
+        # CODEPATH: `None` means base for every token, which is what an `inputs_embeds` call gets: it
+        # has no ids to route.
         adapter_routing = None
-        if self.control_token_ids is not None and routing_input_ids is not None:
-            # Under `device_map` offloading the model's own buffers stay where the root module was
-            # placed, which need not be where the ids arrive.
-            device = routing_input_ids.device
-            adapter_indices, exchanged_input_ids = route_control_tokens(
-                routing_input_ids, self.control_token_ids.to(device), self.substitute_token_ids.to(device)
-            )
-            adapter_indices = adapter_indices[:, -seq_length:]
+        if self.switch is not None and input_ids is not None:
+            state = switch_cache_layer.get_switch_state() if switch_cache_layer is not None else None
+            adapter_indices, input_ids, new_state = self.switch(input_ids, state)
             # Each adapter is an expert, and a token takes the one its control token picked. A token on the base
             # model takes expert 0 at weight 0, so it adds nothing.
             adapter_routing = (
                 (adapter_indices - 1).clamp(min=0).reshape(-1, 1),
                 (adapter_indices > 0).to(self.dtype).reshape(-1, 1),
             )
-            if input_ids is not None:
-                input_ids = exchanged_input_ids[:, -seq_length:]
+        elif switch_cache_layer is not None:
+            # Unrouted positions ran on the base model, and are recorded as such so the state stays
+            # aligned with the K/V.
+            new_state = GraniteSwitchState(
+                adapter_index=torch.zeros(batch_size, seq_length, dtype=torch.int16, device=device)
+            )
+        if switch_cache_layer is not None:
+            switch_cache_layer.update_switch_state(new_state)
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -977,14 +1194,9 @@ class GraniteSwitchForCausalLM(GraniteSwitchPreTrainedModel, GenerationMixin):
         inputs_embeds: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
-        switch_input_ids: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | CausalLMOutputWithPast:
         r"""
-        switch_input_ids (`torch.LongTensor` of shape `(batch_size, total_sequence_length)`, *optional*):
-            The full sequence from position 0, used only to route tokens to adapters. See
-            [`GraniteSwitchModel.forward`].
-
         Example:
 
         ```python
@@ -1015,7 +1227,6 @@ class GraniteSwitchForCausalLM(GraniteSwitchPreTrainedModel, GenerationMixin):
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
-            switch_input_ids=switch_input_ids,
             **kwargs,
         )
 
@@ -1033,22 +1244,6 @@ class GraniteSwitchForCausalLM(GraniteSwitchPreTrainedModel, GenerationMixin):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
         )
-
-    def prepare_inputs_for_generation(self, input_ids, **kwargs):
-        """Route on the whole sequence while the decoder gets only the new tokens.
-
-        The base implementation slices `input_ids` down to what the cache has not seen, which is
-        exactly right for the decoder and useless for routing: a decode step's single token says
-        nothing about which control tokens preceded it. The untrimmed sequence is passed alongside
-        it instead, and the model keeps the tail of the routing it computes.
-
-        Generation owns `input_ids`, so this needs no state of its own and a reordered beam or a
-        cropped sequence arrives already corrected.
-        """
-        model_inputs = super().prepare_inputs_for_generation(input_ids, **kwargs)
-        if self.config.num_adapters > 0:
-            model_inputs["switch_input_ids"] = input_ids
-        return model_inputs
 
 
 __all__ = [
