@@ -107,7 +107,8 @@ RUN python3 -m pip install --no-cache-dir git+https://github.com/huggingface/opt
 RUN python3 -m pip install --no-cache-dir onnxscript onnxruntime-gpu
 
 # For OpenVINO export tests (nncf for the OpenVINO quantization tests)
-RUN python3 -m pip install --no-cache-dir openvino nncf
+# Pinned: openvino 2026.5.0 (released 2026-11-30) breaks many `test_openvino_export*` tests (e.g. `OpConversionFailure` on `aten.tensor_split.indices`)
+RUN python3 -m pip install --no-cache-dir "openvino==2026.4.1" nncf
 
 # For video model testing
 RUN python3 -m pip install --no-cache-dir av
