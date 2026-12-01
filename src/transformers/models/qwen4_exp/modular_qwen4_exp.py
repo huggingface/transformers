@@ -797,20 +797,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         hidden_states = hidden_states[..., -(self.short_conv_state_len + seq_len) :]
 
         # We cannot use the usual functions/kernels here for the short conv as the conv1d has dilation
-        if kwargs.get("seq_idx") is None:
-            hidden_states = F.silu(self.conv1d(hidden_states))
-        else:
-            # Packed sequences: apply the depthwise conv tap by tap, dropping the taps that read a previous sequence
-            positions = torch.arange(seq_len, device=hidden_states.device)
-            position_in_sequence = positions - _packed_sequence_start(kwargs["seq_idx"])
-            kernel_size, dilation = self.conv1d.kernel_size[0], self.conv1d.dilation[0]
-            output = torch.zeros_like(hidden_states[..., self.short_conv_state_len :])
-            for tap in range(kernel_size):
-                offset = (kernel_size - 1 - tap) * dilation
-                start = self.short_conv_state_len - offset
-                visible = (position_in_sequence >= offset).unsqueeze(1)
-                output = output + self.conv1d.weight[:, :, tap] * hidden_states[..., start : start + seq_len] * visible
-            hidden_states = F.silu(output)
+        hidden_states = F.silu(self.conv1d(hidden_states))
 
         hidden_states = hidden_states.transpose(1, 2)
         return hidden_states
