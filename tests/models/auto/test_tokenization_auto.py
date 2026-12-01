@@ -184,22 +184,25 @@ class AutoTokenizerTest(unittest.TestCase):
         with pytest.raises(ValueError):
             AutoTokenizer.from_pretrained("./", tokenizer_type="xxx")
 
-    @require_tokenizers
-    @require_sentencepiece
     @parameterized.expand(
         [
-            ("sentencepiece", "google/umt5-small", "spiece.model"),
-            ("tiktoken", "NousResearch/Llama-3.2-1B", "original/tokenizer.model"),
-            ("tekken", "mistralai/Ministral-8B-Instruct-2410", "tekken.json"),
+            ("sentencepiece", "google/umt5-small", "", "spiece.model"),
+            ("sentencepiece", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", "tokenizer", "spiece.model"),
+            ("tiktoken", "NousResearch/Llama-3.2-1B", "", "original/tokenizer.model"),
+            ("tekken", "mistralai/Ministral-8B-Instruct-2410", "", "tekken.json"),
         ]
     )
-    def test_convert_from(self, convert_from, repo_id, vocab_file):
+    @slow
+    @require_tokenizers
+    @require_sentencepiece
+    def test_convert_from(self, convert_from, repo_id, subfolder, vocab_file):
         # The checkpoint has both a vocabulary file and a `tokenizer.json`: by default, `tokenizer.json` is loaded
-        default_tokenizer = TokenizersBackend.from_pretrained(repo_id)
+        default_tokenizer = TokenizersBackend.from_pretrained(repo_id, subfolder=subfolder)
         self.assertEqual(default_tokenizer.files_loaded, ["tokenizer.json"])
 
-        # With `convert_from`, it's converted from the vocabulary file and `tokenizer.json` is ignored
-        tokenizer = TokenizersBackend.from_pretrained(repo_id, convert_from=convert_from)
+        # With `convert_from`, a `TokenizersBackend` is converted from the vocabulary file and `tokenizer.json` is ignored
+        tokenizer = AutoTokenizer.from_pretrained(repo_id, subfolder=subfolder, convert_from=convert_from)
+        self.assertIsInstance(tokenizer, TokenizersBackend)
         self.assertTrue(tokenizer.vocab_file.endswith(vocab_file))
         self.assertEqual(tokenizer.files_loaded, [os.path.basename(vocab_file)])
 

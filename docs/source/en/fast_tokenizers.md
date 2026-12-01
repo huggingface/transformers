@@ -285,7 +285,7 @@ Some checkpoints ship a `tokenizer.json` that doesn't match their original vocab
 | `"tiktoken"`      | `tiktoken.model` or `tokenizer.model` |
 | `"tekken"`        | `tekken.json`                         |
 
-Set `add_eos_token=True` if the checkpoint appends an end-of-sequence token, because that setting only lives in `tokenizer.json`.
+Set `add_bos_token=True` and/or `add_eos_token=True` if the checkpoint adds these tokens, because these settings only live in `tokenizer.json`.
 
 ```py
 from transformers import TokenizersBackend

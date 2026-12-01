@@ -118,7 +118,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         if convert_from is None:
             if "tokenizer_file" not in vocab_files or vocab_files["tokenizer_file"] in repo_files:
                 return vocab_files
-            # Fallback to tekken or tiktoken file when `tokenizer.json`` file exists
+            # Fall back to a tekken or tiktoken file when there's no `tokenizer.json`
             pattern = f"{cls.convert_from_patterns['tekken']}|{cls.convert_from_patterns['tiktoken']}"
         else:
             if convert_from not in cls.convert_from_patterns:
@@ -131,7 +131,7 @@ class TokenizersBackend(PreTrainedTokenizerBase):
 
         matches = [file for file in repo_files if re.fullmatch(pattern, os.path.basename(file))]
         if matches:
-            # Prioritize fields at the root of the checkpoint, then subfolders
+            # Prioritize files at the root of the checkpoint, then subfolders
             vocab_files["vocab_file"] = min(matches, key=lambda file: file.count("/"))
         elif convert_from is not None:
             raise OSError(f"Can't find a {convert_from} vocabulary file in the checkpoint.")

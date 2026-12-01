@@ -1719,13 +1719,16 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                     vocab_files[f"chat_template_{template}"] = f"{CHAT_TEMPLATE_DIR}/{template}.jinja"
 
         remote_files = []
+        local_dir = os.path.join(pretrained_model_name_or_path, subfolder or "")
         if not is_local and not local_files_only:
             try:
                 remote_files = hf_api().list_repo_files(pretrained_model_name_or_path, revision=revision)
+                prefix = f"{subfolder}/" if subfolder else ""
+                remote_files = [file.removeprefix(prefix) for file in remote_files if file.startswith(prefix)]
             except Exception:
                 remote_files = []
-        elif pretrained_model_name_or_path and os.path.isdir(pretrained_model_name_or_path):
-            remote_files = os.listdir(pretrained_model_name_or_path)
+        elif os.path.isdir(local_dir):
+            remote_files = os.listdir(local_dir)
         vocab_files = cls._find_vocab_file(vocab_files, remote_files, kwargs.pop("convert_from", None))
 
         resolved_vocab_files = {}
