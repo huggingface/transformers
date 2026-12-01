@@ -451,6 +451,57 @@ class Inkling2LoopShortConvolution(nn.Module):
         return hidden_states.to(dtype=input_dtype)
 
 
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_update")
+def dynamic_causal_conv1d_update(
+    hidden_states: torch.Tensor,
+    conv_state: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+) -> torch.Tensor:
+    """
+    One decode step of `dynamic_causal_conv1d_fn`. `hidden_states` (`[batch, channels]`) is the token, `conv_state`
+    (`[batch, channels, state_len]`, `state_len >= kernel_size - 1`) holds the inputs before it and is shifted by one in
+    place, `dynamic_weights` is `[batch, num_heads, kernel_size]`. Returns `[batch, channels]` in float32.
+    """
+    batch_size, channels = hidden_states.shape
+    num_heads, kernel_size = dynamic_weights.shape[-2:]
+    context = torch.cat([conv_state, hidden_states[..., None].to(conv_state.dtype)], dim=-1)
+    conv_state.copy_(context[..., -conv_state.shape[-1] :])
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+    # window[..., lag] is the token `lag` steps back
+    window = context[..., -kernel_size:].flip(-1).float().view(batch_size, num_heads, -1, kernel_size)
+    return (window * weights).sum(-1).view(batch_size, channels)
+
+
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_fn")
+def dynamic_causal_conv1d_fn(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    seq_idx: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Causal conv whose taps are `static_weight` (`[kernel_size, channels]`) plus `dynamic_weights` (`[batch, seq_len,
+    num_heads, kernel_size]`), shared within each head. `hidden_states` (`[batch, channels, history + seq_len]`) holds
+    the inputs before the tokens (e.g. a conv state), then the tokens. `seq_idx` (`[batch, seq_len]`) keeps packed
+    sequences apart, the history counting as the first token's sequence. Returns `[batch, seq_len, channels]` in
+    float32.
+    """
+    batch_size, channels = hidden_states.shape[:2]
+    seq_len, num_heads, kernel_size = dynamic_weights.shape[1:]
+    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+    context = F.pad(hidden_states, (kernel_size - 1, 0))[..., -(seq_len + kernel_size - 1) :]
+    # windows[..., lag] is the token `lag` steps back
+    windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+    windows = windows.reshape(*weights.shape)
+    if seq_idx is not None:
+        seq_idx = seq_idx.to(windows.device)
+        context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
+        window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
+        windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
+    return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
+
+
 @use_kernel_forward_from_hub("dynamic_causal_conv1d_forward")
 def dynamic_causal_conv1d_forward(
     hidden_states: torch.Tensor,
@@ -463,27 +514,25 @@ def dynamic_causal_conv1d_forward(
 ) -> torch.Tensor:
     """
     Causal conv whose taps are `static_weight` (`[kernel_size, channels]`) plus `dynamic_weights` (`[batch, seq_len,
-    num_heads, kernel_size]`), shared within each head.
+    num_heads, kernel_size]`), shared within each head, reading and updating its conv state in `cache`. Single-token
+    decoding goes through `dynamic_causal_conv1d_update`, everything else through `dynamic_causal_conv1d_fn`.
     """
-    batch_size, seq_len, channels = hidden_states.shape
-    num_heads, kernel_size = dynamic_weights.shape[-2:]
-    weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+    seq_len = hidden_states.shape[1]
+    kernel_size = dynamic_weights.shape[-1]
+    conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx) if cache is not None else None
+
+    # Single-token cached decode: the per-step kernel updates the conv state in place
+    if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        out = dynamic_causal_conv1d_update(hidden_states[:, 0], conv_state, static_weight, dynamic_weights[:, 0])
+        return out[:, None]
+
     context = hidden_states.transpose(1, 2)
     if cache is not None:
         context = cache.update_conv_state(context, layer_idx, state_idx=state_idx, conv_kernel_size=kernel_size)
-    context = F.pad(context, (kernel_size - 1, 0))[..., -(seq_len + kernel_size - 1) :]
-    # windows[..., lag] is the token `lag` steps back
-    windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
-    windows = windows.reshape(*weights.shape)
-    if (seq_idx := kwargs.get("seq_idx")) is not None:
-        seq_idx = seq_idx.to(windows.device)
-        context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
-        window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
-        windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
-    return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
+    return dynamic_causal_conv1d_fn(context, static_weight, dynamic_weights, seq_idx=kwargs.get("seq_idx"))
 
 
-@use_kernelized_func(dynamic_causal_conv1d_forward)
+@use_kernelized_func([dynamic_causal_conv1d_update, dynamic_causal_conv1d_forward, dynamic_causal_conv1d_fn])
 class Inkling2LoopDynamicShortConvolution(nn.Module):
     """
     Short causal convolution whose taps are the sum of static per-channel weights and per-token weights projected from

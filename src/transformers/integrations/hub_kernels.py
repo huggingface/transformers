@@ -494,6 +494,9 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
         "dynamic_causal_conv1d_forward",
         "relative_position_bias_forward",
         "get_relative_distance",
+        # Inkling 2 dynamic conv, not on the Hub yet
+        "dynamic_causal_conv1d_fn",
+        "dynamic_causal_conv1d_update",
     }
 )
 def kernelize(
