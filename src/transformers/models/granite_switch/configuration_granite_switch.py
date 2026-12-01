@@ -21,7 +21,7 @@ from typing import Any
 
 from huggingface_hub.dataclasses import strict
 
-from ...configuration_utils import PreTrainedConfig
+from ...configuration_utils import ALLOWED_ATTN_LAYER_TYPES, PreTrainedConfig
 from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
@@ -30,6 +30,12 @@ from ...utils import auto_docstring
 # all-`"linear_attention"` (mamba), which would size the per-layer cache wrongly, so the value
 # is pinned here instead. It must be a key of the dynamic-cache layer-type mapping.
 ATTENTION_LAYER_TYPE = "full_attention"
+
+# The first decoder layer's cache also keeps the switch state of every cached position, so a decode
+# step routes from that state instead of replaying the sequence. This in-memory layer type is what
+# makes `DynamicCache` and `StaticCache` build that layer; on disk it is written as a plain
+# attention layer, so the checkpoint is unchanged.
+SWITCH_STATE_LAYER_TYPE = "granite_switch_attention"
 
 # Layer slots that a checkpoint with adapters counts in its on-disk `num_hidden_layers` and
 # `layer_types` on top of the decoder layers. vLLM routes with two attention heads that it gives
@@ -167,6 +173,8 @@ class GraniteSwitchConfig(PreTrainedConfig):
 
         if self.layer_types is None:
             self.layer_types = [ATTENTION_LAYER_TYPE] * self.num_hidden_layers
+        if self.num_adapters > 0:
+            self.layer_types = [SWITCH_STATE_LAYER_TYPE] + list(self.layer_types[1:])
 
         if self.shared_intermediate_size is None:
             self.shared_intermediate_size = self.intermediate_size
@@ -259,8 +267,22 @@ class GraniteSwitchConfig(PreTrainedConfig):
         # Serialize the counts `__post_init__` converted from, so a reload converts them once more.
         if self.num_adapters > 0:
             output["num_hidden_layers"] = self.num_hidden_layers + SWITCH_LAYER_SLOTS
-            output["layer_types"] = [ATTENTION_LAYER_TYPE] * SWITCH_LAYER_SLOTS + output["layer_types"]
+            decoder_layer_types = [ATTENTION_LAYER_TYPE] + output["layer_types"][1:]
+            output["layer_types"] = [ATTENTION_LAYER_TYPE] * SWITCH_LAYER_SLOTS + decoder_layer_types
         return output
+
+    def validate_layer_type(self):
+        """Part of `@strict`-powered validation. Also admits the switch-state layer type of the first layer."""
+        if self.layer_types is None:
+            return
+        allowed = (*ALLOWED_ATTN_LAYER_TYPES, SWITCH_STATE_LAYER_TYPE)
+        if not all(layer_type in allowed for layer_type in self.layer_types):
+            raise ValueError(f"The `layer_types` entries must be in {allowed} but got {self.layer_types}")
+        if len(self.layer_types) != self.num_hidden_layers:
+            raise ValueError(
+                f"`num_hidden_layers` ({self.num_hidden_layers}) must be equal to the number of `layer_types` "
+                f"({len(self.layer_types)})"
+            )
 
     def validate_shadow_residual(self):
         """Part of `@strict`-powered validation. Checks the Shadow Residual fields agree."""
