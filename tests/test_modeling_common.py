@@ -5119,11 +5119,26 @@ class ModelTesterMixin(ExportTesterMixin):
         config_to_set.moe_layer_start_index = 1  # same as above but for Ernie 4.5...
         config_to_set.mlp_only_layers = [0]  # same but for qwens
 
+        configs_to_test = [config]
+        for variant in getattr(self.model_tester, "tp_plan_config_variants", ()):
+            variant_config = copy.deepcopy(config)
+            for key, value in variant.items():
+                target = variant_config if hasattr(variant_config, key) else variant_config.get_text_config()
+                setattr(target, key, value)
+            configs_to_test.append(variant_config)
+
         for model_class in self.all_model_classes:
-            model = model_class(copy.deepcopy(config))
-            param_names = {name for name, _ in model.named_parameters()} | {name for name, _ in model.named_buffers()}
-            module_names = {name for name, _ in model.named_modules()}
-            tp_plan = model.tp_plan
+            param_names = set()
+            module_names = set()
+            tp_plan = {}
+            for cfg in configs_to_test:
+                model = model_class(copy.deepcopy(cfg))
+                param_names |= {name for name, _ in model.named_parameters()} | {
+                    name for name, _ in model.named_buffers()
+                }
+                module_names |= {name for name, _ in model.named_modules()}
+                tp_plan.update(model.tp_plan)
+
             # Make sure the plan is not empty
             self.assertTrue(
                 len(tp_plan) > 0,

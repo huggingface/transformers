@@ -38,6 +38,7 @@ class MiniCPM3ModelTester(CausalLMModelTester):
         "qk_rope_head_dim": 64,
         "v_head_dim": 64,
     }
+    tp_plan_config_variants = [{"q_lora_rank": None}]
 
 
 @require_torch
@@ -47,15 +48,6 @@ class MiniCPM3ModelTest(CausalLMModelTest, unittest.TestCase):
 
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = MiniCPM3ForCausalLM if is_torch_available() else None
-
-    def test_tp_plan_matches_params(self):
-        """Need to overwrite as the plan contains keys that are valid but depend on some configs flags and cannot
-        be valid all at the same time"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        if config.q_lora_rank is not None:
-            config.base_model_tp_plan.pop("layers.*.self_attn.q_proj")
-        super().test_tp_plan_matches_params()
-        config.base_model_tp_plan.update({"layers.*.self_attn.q_proj": "colwise"})
 
     @unittest.skip(
         reason="MiniCPM3 uses MLA so the query/key and value head dims differ, which flash can't dispatch on"

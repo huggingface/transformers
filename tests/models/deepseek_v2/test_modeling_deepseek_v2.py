@@ -51,6 +51,7 @@ class DeepseekV2ModelTester(CausalLMModelTester):
         "qk_nope_head_dim": 64,
         "qk_rope_head_dim": 64,
     }
+    tp_plan_config_variants = [{"q_lora_rank": None}]
 
 
 @require_torch
@@ -117,17 +118,6 @@ class DeepseekV2ModelTest(CausalLMModelTest, unittest.TestCase):
             torch.testing.assert_close(yarn_freqs_cis_short, original_freqs_cis_short)
         with self.assertRaises(AssertionError):
             torch.testing.assert_close(yarn_freqs_cis_long, original_freqs_cis_long)
-
-    def test_tp_plan_matches_params(self):
-        """Need to overwrite as the plan contains keys that are valid but depend on some configs flags and cannot
-        be valid all at the same time"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        # The key is valid but not always used based on the flag
-        if config.q_lora_rank is not None:
-            config.base_model_tp_plan.pop("layers.*.self_attn.q_proj")
-        super().test_tp_plan_matches_params()
-        # Put them back in class attribute
-        config.base_model_tp_plan.update({"layers.*.self_attn.q_proj": "colwise"})
 
     @unittest.skip(reason="Matches roughly ~70%, allow harder tolerance / investigate")
     def test_tp_generation_quantized(self):

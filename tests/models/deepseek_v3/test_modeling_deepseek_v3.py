@@ -52,6 +52,7 @@ class DeepseekV3ModelTester(ModelTesterConfigMixin):
         causal_lm_class = DeepseekV3ForCausalLM
 
     defaults = {}
+    tp_plan_config_variants = [{"q_lora_rank": None}]
 
     small_config_overrides = {
         "batch_size": 13,
@@ -224,17 +225,6 @@ class DeepseekV3ModelTest(
     def setUp(self):
         self.model_tester = DeepseekV3ModelTester(self)
         self.config_tester = ConfigTester(self, config_class=DeepseekV3Config, hidden_size=32)
-
-    def test_tp_plan_matches_params(self):
-        """Need to overwrite as the plan contains keys that are valid but depend on some configs flags and cannot
-        be valid all at the same time"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        # The key is valid but not always used based on the flag
-        if config.q_lora_rank is not None:
-            config.base_model_tp_plan.pop("layers.*.self_attn.q_proj")
-        super().test_tp_plan_matches_params()
-        # Put them back in class attribute
-        config.base_model_tp_plan.update({"layers.*.self_attn.q_proj": "colwise"})
 
     @parameterized.expand([("random",), ("same",)])
     @unittest.skip("DeepseekV3 is not compatible with assisted decoding")

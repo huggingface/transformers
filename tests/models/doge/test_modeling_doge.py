@@ -44,6 +44,7 @@ if is_torch_available():
 
 class DogeModelTester(ModelTesterConfigMixin):
     defaults = {}
+    tp_plan_config_variants = [{"is_moe": True}]
     small_config_overrides = {
         "batch_size": 8,
         "seq_length": 16,
@@ -372,23 +373,6 @@ class DogeModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
     def test_sdpa_decoder_is_causal(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_sdpa_decoder_is_causal(*config_and_inputs)
-
-    def test_tp_plan_matches_params(self):
-        """Need to overwrite as the plan contains keys that are valid but depend on some configs flags and cannot
-        be valid all at the same time"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        # They are valid but not always used, depending on config.is_moe flag (the modules are not the same in both cases)
-        problematic_keys = {
-            "layers.*.mlp.router_gate": "colwise_gather_output",
-            "layers.*.mlp.down_embed": "rowwise_split_input",
-            "layers.*.mlp.up_embed": "rowwise_split_input",
-        }
-        if not config.is_moe:
-            for key in problematic_keys:
-                config.base_model_tp_plan.pop(key)
-        super().test_tp_plan_matches_params()
-        # Put them back in class attribute
-        config.base_model_tp_plan.update(problematic_keys)
 
 
 @require_torch_accelerator
