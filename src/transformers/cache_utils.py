@@ -1092,7 +1092,8 @@ class LinearAttentionCacheLayerMixin(ABC):
         self.is_recurrent_states_initialized = dict.fromkeys(range(number_of_states), False)
         self.has_previous_state = dict.fromkeys(range(number_of_states), False)
         self.conv_kernel_size = dict.fromkeys(range(number_of_states))
-        self.cumulative_length = 0
+        # We name it differently than attention cache so that hybrid linear+full attention layers do not collide on it
+        self.cumulative_length_linear = torch.tensor(0, dtype=int)
         self.device = None
         self.dtype = None
         self.record_past = False
@@ -1132,7 +1133,7 @@ class LinearAttentionCacheLayerMixin(ABC):
 
     def reset(self) -> None:
         """Resets the cache values while preserving the objects"""
-        self.cumulative_length = 0
+        self.cumulative_length_linear.zero_()
         for i in range(self.number_of_states):
             if self.is_conv_states_initialized[i]:
                 self.conv_states[i].zero_()
@@ -1186,7 +1187,7 @@ class LinearAttentionCacheLayerMixin(ABC):
             )
         tokens_to_remove = abs(tokens_to_remove)
         # Update the length
-        self.cumulative_length -= tokens_to_remove
+        self.cumulative_length_linear.sub_(tokens_to_remove)
         for i in range(self.number_of_states):
             # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
             if tokens_to_remove == 0:
@@ -1210,7 +1211,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         return -1
 
     def get_seq_length(self) -> int:
-        return self.cumulative_length
+        return self.cumulative_length_linear
 
 
 class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
@@ -1224,6 +1225,10 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         if conv_states is not None:
             if self.device is None:
                 self.dtype, self.device = conv_states.dtype, conv_states.device
+                # Move to the same device
+                self.cumulative_length_linear = self.cumulative_length_linear.to(self.device)
+                if not is_torchdynamo_compiling():
+                    torch._dynamo.mark_static_address(self.cumulative_length_linear)
             # Even if prefill is larger/shorter than the conv_size, the tensor is usually either padded or truncated, except if
             # self.record_past is true and conv_kernel_size is provided explicitly
             conv_kernel_size = conv_states.shape[-1] if conv_kernel_size is None else conv_kernel_size
@@ -1267,7 +1272,7 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
 
         # Add the current sequence length
         if state_idx == 0:
-            self.cumulative_length += conv_states.shape[-1]
+            self.cumulative_length_linear.add_(conv_states.shape[-1])
 
         # This is prefill, simply pad the conv_states if necessary
         if not self.has_previous_state[state_idx]:
