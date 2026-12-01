@@ -47,8 +47,6 @@ class ErgoModelTester(CausalLMModelTester):
 @require_torch
 class ErgoModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = ErgoModelTester
-    # used in `test_torch_compile_for_training`. Skip as "Dynamic control flow in MoE"
-    _torch_compile_train_cls = None
     model_split_percents = [0.5, 0.85, 0.9]  # it tries to offload everything with the default value
 
     @unittest.skip("Ergo introduced its forward API with the `cache` argument.")

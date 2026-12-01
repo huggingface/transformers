@@ -28,6 +28,7 @@ from transformers.testing_utils import get_tests_dir, require_sentencepiece, req
 REFERENCE_PROMPTS = os.path.join(get_tests_dir(), "fixtures", "ergo", "chat_format.json")
 
 
+@unittest.skip(reason="Unskip after release, not public")
 @require_tokenizers
 class ErgoTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
     from_pretrained_id = "Amazon-FMR/Ergo"

@@ -32,8 +32,6 @@ class ErgoConfig(PreTrainedConfig):
         Dimension of the MLP in the first `num_dense_blocks` layers, which have no experts.
     num_dense_blocks (`int`, *optional*, defaults to 1):
         Number of leading layers with a dense MLP instead of a mixture of experts.
-    mlp_layer_types (`list[str]`, *optional*):
-        MLP type for each layer. Defaults to `"dense"` for the first `num_dense_blocks` layers and `"sparse"` thereafter.
     shared_intermediate_size (`int`, *optional*, defaults to 8192):
         Dimension of the shared expert, which every token goes through on top of its routed experts.
     moe_routed_scaling_factor (`float`, *optional*, defaults to `8**0.5`):
@@ -44,6 +42,8 @@ class ErgoConfig(PreTrainedConfig):
     global_attention_scale (`float`, *optional*):
         Factor the attention logits of the layers that attend to the whole context are multiplied by. Checkpoints
         whose context was extended after pretraining set it.
+    mlp_layer_types (`list[str]`, *optional*):
+        MLP type for each layer. Defaults to `"dense"` for the first `num_dense_blocks` layers and `"sparse"` thereafter.
 
     Example:
 

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and limitations 
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-25.*
+*This model was contributed to Hugging Face Transformers on 2026-12-01.*
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
         <img alt="FlashAttention" src="https://img.shields.io/badge/%E2%9A%A1%EF%B8%8E%20FlashAttention-eae0c8?style=flat">
