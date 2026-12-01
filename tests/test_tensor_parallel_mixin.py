@@ -575,8 +575,14 @@ class TensorParallelTesterMixin(ABC):
         with tempfile.TemporaryDirectory() as tmp_dir:
             set_seed(42)
             model_class(config).save_pretrained(tmp_dir, save_original_format=True)
-            for impl in (_test_tp_forward_impl, _test_tp_backward_impl):
-                run_distributed(world_size=world_size)(impl)(tmp_dir, model_class, atol, rtol, tp_plan)
+            impls = (_test_tp_forward_impl, _test_tp_backward_impl)
+            for i, impl in enumerate(impls):
+                # A world size only this test uses is not kept alive between models: every rank holds a torch process,
+                # and 8 pytest workers each keeping a 4-rank group alive is what ran the shard out of memory.
+                keep_alive = world_size == self.tensor_parallel_size or i < len(impls) - 1
+                run_distributed(world_size=world_size, keep_alive=keep_alive)(impl)(
+                    tmp_dir, model_class, atol, rtol, tp_plan
+                )
 
     @is_tensor_parallel_test
     def test_tp_generation(self):
