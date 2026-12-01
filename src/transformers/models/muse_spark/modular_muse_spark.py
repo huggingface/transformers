@@ -40,6 +40,7 @@ from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWith
 from ..auto import AutoModel
 from ..clip.modeling_clip import CLIPMLP
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3Experts
+from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..minimax_m2.modeling_minimax_m2 import MiniMaxM2TopKRouter
 from ..muse_glimmer.configuration_muse_glimmer import MuseGlimmerConfig, MuseGlimmerTextConfig, MuseGlimmerVisionConfig
 from ..muse_glimmer.modeling_muse_glimmer import (
@@ -48,7 +49,6 @@ from ..muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerPreTrainedModel,
     MuseGlimmerRMSNorm,
     MuseGlimmerTextAttention,
-    MuseGlimmerTextCenteredRMSNorm,
     MuseGlimmerTextDecoderLayer,
     MuseGlimmerTextMLP,
     MuseGlimmerTextModel,
@@ -287,7 +287,7 @@ class MuseSparkRMSNorm(MuseGlimmerRMSNorm):
     pass
 
 
-class MuseSparkTextCenteredRMSNorm(MuseGlimmerTextCenteredRMSNorm):
+class MuseSparkTextCenteredRMSNorm(GemmaRMSNorm):
     def forward(self, x):
         output = self._norm(x.float())
         # (x * w).to(bfloat16) instead of x.to(bfloat16) * w
@@ -296,7 +296,7 @@ class MuseSparkTextCenteredRMSNorm(MuseGlimmerTextCenteredRMSNorm):
         return output.type_as(x)
 
 
-class MuseSparkTextInputScaledRMSNorm(MuseGlimmerTextCenteredRMSNorm):
+class MuseSparkTextInputScaledRMSNorm(GemmaRMSNorm):
     def forward(self, x):
         # Different order from MuseSparkTextCenteredRMSNorm: first scale, then normalize.
         output = x.float() * (1.0 + self.weight).float()
