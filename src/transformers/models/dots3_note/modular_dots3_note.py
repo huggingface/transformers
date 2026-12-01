@@ -76,16 +76,17 @@ from ..diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaTextRotaryE
 from ..evolla.modeling_evolla import EvollaFeedForward
 from ..glm_image.modeling_glm_image import GlmImageVisionPatchEmbed
 from ..glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaIndexer, apply_rotary_pos_emb_interleave
-from ..glm_ocr.modeling_glm_ocr import GlmOcrVisionAttention, GlmOcrVisionRotaryEmbedding
+from ..glm_ocr.modeling_glm_ocr import GlmOcrVisionAttention
 from ..glmasr.configuration_glmasr import GlmAsrEncoderConfig
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
 from ..hy_v3.modeling_hy_v3 import HYV3TopKRouter
 from ..inkling.modeling_inkling import InklingModel
 from ..llama.modeling_llama import LlamaMLP
 from ..mimo_v2_flash.modeling_mimo_v2_flash import MiMoV2FlashMoE
 from ..nemotron.modeling_nemotron import NemotronAttention
 from ..nemotron_asr_streaming.modeling_nemotron_asr_streaming import _mask_subsampled_frames
-from ..phi.modeling_phi import PhiRotaryEmbedding
 from ..phi3.modeling_phi3 import Phi3DecoderLayer, Phi3MLP, Phi3PreTrainedModel
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import (
     PatchMerger,
     Qwen2VisionTransformerPretrainedModel,
@@ -706,7 +707,7 @@ class Dots3NoteForCausalLM(Dots3NotePreTrainedModel, DeepseekV32ForCausalLM):
 
 
 # Audio encoder and adapter
-class Dots3NoteAudioRotaryEmbedding(PhiRotaryEmbedding):
+class Dots3NoteAudioRotaryEmbedding(GPTNeoXRotaryEmbedding):
     pass
 
 
@@ -840,7 +841,7 @@ class Dots3NoteAudioAdapter(EvollaFeedForward):
 
 
 # Vision encoder and adapter
-class Dots3NoteVisionRotaryEmbedding(GlmOcrVisionRotaryEmbedding):
+class Dots3NoteVisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     pass
 
 

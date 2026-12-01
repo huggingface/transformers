@@ -67,7 +67,7 @@ class DoryL2Norm(torch.nn.Module):
 
 
 class DoryRotaryEmbedding(nn.Module):
-    def __init__(self, config: DoryConfig, device=None):
+    def __init__(self, config: DoryConfig):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -90,7 +90,7 @@ class DoryRotaryEmbedding(nn.Module):
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: DoryConfig, device=None, layer_type: str | None = None, **kwargs
+        config: DoryConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
