@@ -316,7 +316,8 @@ class ErgoExpertProjections(nn.Module):
         return final_hidden_states
 
 
-class ErgoExperts(ErgoExpertProjections):
+# The backend decorator replaces the projection forward. Keep per-route normalization outside that dispatch.
+class ErgoExperts(ErgoExpertProjections):  # trf-ignore: TRF061
     def __init__(self, config: ErgoConfig) -> None:
         super().__init__(config)
         self.post_expert_norm = ErgoExpertNorm(config)
@@ -342,11 +343,14 @@ class ErgoExperts(ErgoExpertProjections):
 
 
 class ErgoLinearWithFP32Output(nn.Linear):
-    def __init__(self, in_features, out_features, *, dtype=None):
+    def __init__(self, in_features, out_features, *, cast_input_to_weight_dtype=False, dtype=None):
         super().__init__(in_features, out_features, bias=False, dtype=dtype)
+        self.cast_input_to_weight_dtype = cast_input_to_weight_dtype
 
     def forward(self, hidden_states):
         # Round the operands to the branch dtype and accumulate into fp32 for router and vocabulary logits.
+        if self.cast_input_to_weight_dtype:
+            hidden_states = hidden_states.to(self.weight.dtype)
         weight = self.weight.to(hidden_states.dtype)
         with maybe_autocast(hidden_states.device.type, enabled=False):
             if (
@@ -571,17 +575,12 @@ class ErgoModel(DeepseekV3Model):
         )
 
 
-class ErgoLMHead(ErgoLinearWithFP32Output):
-    def forward(self, hidden_states):
-        return super().forward(hidden_states.to(self.weight.dtype))
-
-
 class ErgoForCausalLM(DeepseekV3ForCausalLM):
     _tied_weights_keys = AttributeError()
 
     def __init__(self, config: ErgoConfig):
         super().__init__(config)
-        self.lm_head = ErgoLMHead(config.hidden_size, config.vocab_size)
+        self.lm_head = ErgoLinearWithFP32Output(config.hidden_size, config.vocab_size, cast_input_to_weight_dtype=True)
 
     def _get_resized_lm_head(self, old_lm_head, new_num_tokens=None, transposed=False, mean_resizing=True):
         resized = super()._get_resized_lm_head(old_lm_head, new_num_tokens, transposed, mean_resizing)

@@ -218,7 +218,10 @@ SPECIAL_CASES_TO_ALLOW = {
         "temporal_patch_size",
     ],
     "Cohere2MoeConfig": ["rope_scaling", "sliding_window_pattern"],
-    "ErgoConfig": ["global_attention_every_n_layers"],  # only used to derive `layer_types`
+    "ErgoConfig": [
+        "global_attention_every_n_layers",  # used to derive layer_types
+        "num_dense_blocks",  # used to derive mlp_layer_types
+    ],
     "CsmConfig": ["tie_codebooks_embeddings"],
     "DeepseekV2Config": ["norm_topk_prob"],
     "DeepseekV4Config": [
