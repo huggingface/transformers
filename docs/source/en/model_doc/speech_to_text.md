@@ -43,7 +43,8 @@ predicted token ids.
 The feature extractor depends on `torchaudio` and the tokenizer depends on `sentencepiece` so be sure to
 install those packages before running the examples. You could either install those as extra speech dependencies with
 `pip install transformers"[speech, sentencepiece]"` or install the packages separately with `pip install torchaudio sentencepiece`. Also `torchaudio` requires the development version of the [libsndfile](http://www.mega-nerd.com/libsndfile/) package which can be installed via a system package manager. On Ubuntu it can
-be installed as follows: `apt install libsndfile1-dev`
+be installed as follows: `apt install libsndfile1-dev`. On openSUSE it can be installed as follows:
+`zypper install libsndfile-devel`
 
 - ASR and Speech Translation
 
