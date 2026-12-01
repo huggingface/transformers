@@ -68,7 +68,7 @@ class Molmo3GenerateOutput(GenerateDecoderOnlyOutput):
 
 
 @dataclass
-class Molmo3GroundingCache(ModelOutput):
+class Molmo3GroundingImageEncoderOutput(ModelOutput):
     r"""
     Image-side tensors of the grounding head, computed once at prefill and reused by every decoding step.
 
@@ -117,7 +117,7 @@ class Molmo3GroundingState:
     forward pass. [`Molmo3GroundingLogitsProcessor`] reads it to constrain the next token.
 
     Args:
-        cache (`Molmo3GroundingCache`, *optional*):
+        image_encoder_output (`Molmo3GroundingImageEncoderOutput`, *optional*):
             The image-side tensors of the grounding head, built at prefill. `None` before it.
         pooled_patch_index (`torch.LongTensor` of shape `(batch_size,)`):
             Index of the pooled patch selected by the last patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or
@@ -151,13 +151,16 @@ class Molmo3GroundingState:
     """
 
     def __init__(self):
-        self.cache: Molmo3GroundingCache | None = None
+        self.image_encoder_output: Molmo3GroundingImageEncoderOutput | None = None
         self.last_ids: torch.Tensor | None = None
         self.grounding: list[Molmo3GroundingOutput] = []
 
-    def reset(self, cache: Molmo3GroundingCache):
-        batch_size, device = cache.pooled_patch_keys.shape[0], cache.pooled_patch_keys.device
-        self.cache = cache
+    def reset(self, image_encoder_output: Molmo3GroundingImageEncoderOutput):
+        batch_size, device = (
+            image_encoder_output.pooled_patch_keys.shape[0],
+            image_encoder_output.pooled_patch_keys.device,
+        )
+        self.image_encoder_output = image_encoder_output
         self.pooled_patch_index = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.subpatch_index = torch.zeros(batch_size, dtype=torch.long, device=device)
         self.rotate_by = torch.zeros(batch_size, dtype=torch.long, device=device)

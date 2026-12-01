@@ -93,7 +93,7 @@ from ..olmo2.modeling_olmo2 import (
     rotate_half,
 )
 from ..swin2sr.modeling_swin2sr import UpsampleOneStep
-from .generation_molmo3 import Molmo3GenerationMixin, Molmo3GroundingCache, Molmo3GroundingState
+from .generation_molmo3 import Molmo3GenerationMixin, Molmo3GroundingImageEncoderOutput, Molmo3GroundingState
 
 
 logger = logging.get_logger(__name__)
@@ -752,7 +752,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
         token_pooling: torch.Tensor,
         subpatch_features: torch.Tensor,
         pooled_patch_offsets: torch.Tensor,
-    ) -> Molmo3GroundingCache:
+    ) -> Molmo3GroundingImageEncoderOutput:
         config = self.config
         batch_size, num_pooled_patches, num_subpatches = token_pooling.shape
         _, subpatch_dim, location_dim = config.point_query_dims
@@ -792,7 +792,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
         subpatch_keys, location_keys = keys.split([subpatch_dim, location_dim * self.num_subpatch_locations], dim=-1)
         diffusion_weights = self.mask_affinity(patch_features)
 
-        return Molmo3GroundingCache(
+        return Molmo3GroundingImageEncoderOutput(
             pooled_patch_keys=pooled_patch_keys,
             pointable_mask=pointable_mask,
             subpatch_keys=subpatch_keys,
@@ -878,13 +878,16 @@ class Molmo3Grounding(nn.Module):
     ) -> torch.Tensor:
         """One logit per pooled patch and a final end-of-list logit for each sequence of `batch_indices`, whose
         current token is a patch token."""
-        position_ids = state.cache.pooled_patch_positions[batch_indices, state.rotate_by[batch_indices]]
+        image_encoder_output = state.image_encoder_output
+        position_ids = image_encoder_output.pooled_patch_positions[batch_indices, state.rotate_by[batch_indices]]
         cos, sin = self.image_encoder.rotary_emb(queries, position_ids)
         queries = apply_grounding_rotary_pos_emb(queries, cos, sin)
-        keys = state.cache.pooled_patch_keys[batch_indices]
+        keys = image_encoder_output.pooled_patch_keys[batch_indices]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
         logits = logits / math.sqrt(keys.shape[-1])
-        logits = torch.where(state.cache.pointable_mask[batch_indices].any(-1), logits, self.masked_logit_value)
+        logits = torch.where(
+            image_encoder_output.pointable_mask[batch_indices].any(-1), logits, self.masked_logit_value
+        )
         return F.pad(logits, [0, 1])
 
     def subpatch_logits(
@@ -892,7 +895,7 @@ class Molmo3Grounding(nn.Module):
     ) -> torch.Tensor:
         """One logit per subpatch of the selected pooled patch for each sequence of `batch_indices`, whose current
         token is `<|POINT_SUBPATCH|>`."""
-        keys = state.cache.subpatch_keys[batch_indices, state.pooled_patch_index[batch_indices]]
+        keys = state.image_encoder_output.subpatch_keys[batch_indices, state.pooled_patch_index[batch_indices]]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
         return logits / math.sqrt(keys.shape[-1])
 
@@ -905,32 +908,33 @@ class Molmo3Grounding(nn.Module):
         """`(num_pooled_patches, num_subpatches, num_locations)` mask probabilities for sequence `batch_idx`, -1 where nothing can be
         selected."""
         config = self.config
+        image_encoder_output = grounding_state.image_encoder_output
         pooled_patch_query, subpatch_query, location_query = query.float().split(config.point_query_dims, dim=-1)
-        position_ids = grounding_state.cache.pooled_patch_positions[
+        position_ids = image_encoder_output.pooled_patch_positions[
             batch_idx, grounding_state.pooled_patch_index[batch_idx]
         ]
         cos, sin = self.image_encoder.rotary_emb(pooled_patch_query, position_ids)
         pooled_patch_query = apply_grounding_rotary_pos_emb(pooled_patch_query, cos, sin)
-        pooled_patch_keys = grounding_state.cache.pooled_patch_keys[batch_idx]
-        subpatch_keys = grounding_state.cache.subpatch_keys[batch_idx]
-        location_keys = grounding_state.cache.location_keys[batch_idx]
+        pooled_patch_keys = image_encoder_output.pooled_patch_keys[batch_idx]
+        subpatch_keys = image_encoder_output.subpatch_keys[batch_idx]
+        location_keys = image_encoder_output.location_keys[batch_idx]
         pooled_patch_logits = (pooled_patch_keys.float() @ pooled_patch_query) / math.sqrt(pooled_patch_keys.size(-1))
         subpatch_logits = (subpatch_keys.float() @ subpatch_query) / math.sqrt(subpatch_keys.size(-1))
         location_logits = (location_keys.float() @ location_query) / math.sqrt(location_keys.size(-1))
         mask_logits = pooled_patch_logits[:, None, None] + subpatch_logits[..., None] + location_logits
-        mask_logits = self.diffuse_pooled_mask_logits(mask_logits, batch_idx, grounding_state.cache)
-        return torch.where(grounding_state.cache.pointable_mask[batch_idx][..., None], mask_logits.sigmoid(), -1.0)
+        mask_logits = self.diffuse_pooled_mask_logits(mask_logits, batch_idx, image_encoder_output)
+        return torch.where(image_encoder_output.pointable_mask[batch_idx][..., None], mask_logits.sigmoid(), -1.0)
 
     def diffuse_pooled_mask_logits(
-        self, mask_logits: torch.Tensor, batch_idx: int, grounding_cache: Molmo3GroundingCache
+        self, mask_logits: torch.Tensor, batch_idx: int, image_encoder_output: Molmo3GroundingImageEncoderOutput
     ) -> torch.Tensor:
         """Diffuse one sequence's mask logits on each grid of mask locations, then return them in pooling order."""
         num_locations = mask_logits.shape[-1]
         locations_per_side = torch_int(num_locations**0.5)
-        patches_per_side = grounding_cache.diffusion_weights.shape[-1] // locations_per_side
+        patches_per_side = image_encoder_output.diffusion_weights.shape[-1] // locations_per_side
         patches_per_grid = patches_per_side**2
 
-        token_pooling = grounding_cache.token_pooling[batch_idx]
+        token_pooling = image_encoder_output.token_pooling[batch_idx]
         valid_subpatches = token_pooling >= 0
         patch_indices = token_pooling[valid_subpatches]
         grid_indices, local_grid_indices = torch.unique(patch_indices // patches_per_grid, return_inverse=True)
@@ -943,7 +947,7 @@ class Molmo3Grounding(nn.Module):
         patch_logits = patch_logits.reshape(num_patch_grids, patches_per_side, patches_per_side, num_locations)
         mask_grid_logits = F.pixel_shuffle(patch_logits.permute(0, 3, 1, 2), locations_per_side)
         mask_grid_logits = self.diffuse_mask_logits_on_grid(
-            mask_grid_logits, grounding_cache.diffusion_weights[grid_indices]
+            mask_grid_logits, image_encoder_output.diffusion_weights[grid_indices]
         )
 
         patch_logits = F.pixel_unshuffle(mask_grid_logits, locations_per_side)
@@ -1285,12 +1289,15 @@ class Molmo3Model(Molmo2Model):
         if subpatch_features is not None and grounding_indices is not None:
             previous_ids = F.pad(input_ids[:, :-1], [1, 0], value=-1)
             previous_grounding_indices = F.pad(grounding_indices[:, :-1], [0, 0, 1, 0], value=-1)
-        elif image_outputs is None and grounding_state is not None and grounding_state.cache is not None:
+        elif (
+            image_outputs is None and grounding_state is not None and grounding_state.image_encoder_output is not None
+        ):
             previous_ids = grounding_state.last_ids[:, None]
             previous_grounding_indices = grounding_state.last_grounding_indices[:, None]
-            image_features = grounding_state.cache.pooled_patch_features
-            subpatch_features = grounding_state.cache.subpatch_features
-            pooled_patch_offsets = grounding_state.cache.pooled_patch_offsets
+            image_encoder_output = grounding_state.image_encoder_output
+            image_features = image_encoder_output.pooled_patch_features
+            subpatch_features = image_encoder_output.subpatch_features
+            pooled_patch_offsets = image_encoder_output.pooled_patch_offsets
 
         # Each grounding selection is added to the embedding of the token after it.
         if previous_ids is not None:
@@ -1475,7 +1482,7 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
         hidden_states = slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep)
         logits = self.lm_head(hidden_states)
 
-        if grounding_state is not None and grounding_state.cache is not None and input_ids is not None:
+        if grounding_state is not None and grounding_state.image_encoder_output is not None and input_ids is not None:
             self.model.grounding.decode_grounding_step(input_ids[:, -1], outputs.grounding_queries, grounding_state)
 
         loss = None
