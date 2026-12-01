@@ -452,7 +452,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             )
 
             state = Molmo3GroundingState()
-            logits_processor = Molmo3GroundingLogitsProcessor(config, state)
+            logits_processor = Molmo3GroundingLogitsProcessor(config, state, device=input_ids.device)
             output = model(**inputs, use_cache=True, grounding_state=state)
             scores = logits_processor(input_ids, output.logits[:, -1])
             self.assertEqual(state.last_grounding_indices.tolist(), [[3, -1, -1], [5, -1, -1], [-1, -1, -1]])

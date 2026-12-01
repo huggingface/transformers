@@ -18,13 +18,13 @@ from typing import Any
 
 import torch
 
-from ...generation import GenerateDecoderOnlyOutput, GenerationConfig, GenerationMixin
+from ...generation import GenerateDecoderOnlyOutput, GenerationConfig, GenerationMixin, GenerationMode
 from ...generation.logits_process import LogitsProcessor, LogitsProcessorList
-from ...utils import auto_docstring
+from ...utils import ModelOutput, auto_docstring
 
 
 @dataclass
-class Molmo3GroundingOutput:
+class Molmo3GroundingOutput(ModelOutput):
     r"""
     The grounding of one generated sequence.
 
@@ -45,9 +45,9 @@ class Molmo3GroundingOutput:
             `None` until either token is processed.
     """
 
-    point_indices: list
-    mask_indices: list
-    mask_scores: list
+    point_indices: list[tuple[int, int, int]]
+    mask_indices: list[int] | None = None
+    mask_scores: list[torch.Tensor] | None = None
     grounding_end_prob: float | None = None
 
 
@@ -68,7 +68,7 @@ class Molmo3GenerateOutput(GenerateDecoderOnlyOutput):
 
 
 @dataclass
-class Molmo3GroundingCache:
+class Molmo3GroundingCache(ModelOutput):
     r"""
     Image-side tensors of the grounding head, computed once at prefill and reused by every decoding step.
 
@@ -98,16 +98,16 @@ class Molmo3GroundingCache:
             Edge weights between neighboring mask locations, one grid per vision encoder input.
     """
 
-    pooled_patch_keys: torch.Tensor
-    subpatch_keys: torch.Tensor
-    location_keys: torch.Tensor
-    pointable_mask: torch.Tensor
-    pooled_patch_features: torch.Tensor
-    subpatch_features: torch.Tensor
-    pooled_patch_offsets: torch.Tensor
-    pooled_patch_positions: torch.Tensor
-    token_pooling: torch.Tensor
-    diffusion_weights: torch.Tensor
+    pooled_patch_keys: torch.Tensor | None = None
+    subpatch_keys: torch.Tensor | None = None
+    location_keys: torch.Tensor | None = None
+    pointable_mask: torch.Tensor | None = None
+    pooled_patch_features: torch.Tensor | None = None
+    subpatch_features: torch.Tensor | None = None
+    pooled_patch_offsets: torch.Tensor | None = None
+    pooled_patch_positions: torch.Tensor | None = None
+    token_pooling: torch.Tensor | None = None
+    diffusion_weights: torch.Tensor | None = None
 
 
 class Molmo3GroundingState:
@@ -186,11 +186,18 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
         grounding_state (`Molmo3GroundingState`):
             The state the forward pass of the same generation updates in place. Scores are returned unchanged until
             the prefill has filled it.
+        device (`str` or `torch.device`, *optional*):
+            Device on which to prepare the grounding token IDs.
     """
 
-    def __init__(self, config, grounding_state: Molmo3GroundingState):
-        self.patch_ids = [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id]
-        self.dependent_ids = [config.seg_mask_id, config.point_subpatch_id, config.point_loc_id]
+    def __init__(self, config, grounding_state: Molmo3GroundingState, device: str | torch.device | None = None):
+        self.patch_ids = torch.tensor(
+            [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id], device=device
+        )
+        self.dependent_ids = torch.tensor(
+            [config.seg_mask_id, config.point_subpatch_id, config.point_loc_id], device=device
+        )
+        self.grounding_ids = torch.cat((self.patch_ids, self.dependent_ids))
         self.center_patch_id = config.center_patch_id
         self.point_subpatch_id = config.point_subpatch_id
         self.point_loc_id = config.point_loc_id
@@ -203,9 +210,7 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
             return scores
 
         last_ids = state.last_ids.to(scores.device)
-        patch_ids = torch.tensor(self.patch_ids, device=scores.device)
-        grounding_ids = [*self.patch_ids, *self.dependent_ids]
-        is_patch = torch.isin(last_ids, patch_ids)
+        is_patch = torch.isin(last_ids, self.patch_ids)
         pooled_patch_resolved = state.pooled_patch_resolved.to(scores.device)
 
         # If the model selects an image patch, the next token should be a grounding token.
@@ -213,7 +218,7 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
         scores = scores.clone()
         scores[is_patch & pooled_patch_resolved] = -torch.inf
         ended = is_patch & ~pooled_patch_resolved
-        scores[:, grounding_ids] = torch.where(ended[:, None], -torch.inf, scores[:, grounding_ids])
+        scores[:, self.grounding_ids] = torch.where(ended[:, None], -torch.inf, scores[:, self.grounding_ids])
 
         is_subpatch = last_ids == self.point_subpatch_id
         is_location = last_ids == self.point_loc_id
@@ -230,6 +235,21 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
 
 
 class Molmo3GenerationMixin(GenerationMixin):
+    def _prepare_cache_for_generation(
+        self, generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
+    ):
+        if model_kwargs.get("grounding_state") is not None and (
+            generation_mode not in (GenerationMode.GREEDY_SEARCH, GenerationMode.SAMPLE)
+            or generation_config.num_return_sequences != 1
+            or not generation_config.use_cache
+        ):
+            raise NotImplementedError(
+                "Molmo3 grounding requires greedy decoding or sampling with a single return sequence and caching enabled."
+            )
+        return super()._prepare_cache_for_generation(
+            generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
+        )
+
     def _get_logits_processor(
         self,
         generation_config: GenerationConfig,
@@ -256,7 +276,7 @@ class Molmo3GenerationMixin(GenerationMixin):
         grounding_state = (model_kwargs or {}).get("grounding_state")
         if grounding_state is not None:
             # The Molmo3 processor must come first so that every other processor sees the constrained logits
-            processors.insert(0, Molmo3GroundingLogitsProcessor(self.config, grounding_state))
+            processors.insert(0, Molmo3GroundingLogitsProcessor(self.config, grounding_state, device=device))
         return processors
 
     def generate(self, *args, **kwargs):
@@ -279,24 +299,6 @@ class Molmo3GenerationMixin(GenerationMixin):
 
         grounding_state = kwargs.pop("grounding_state", None)
         if has_images and grounding_state is None:
-            generation_config = kwargs.get("generation_config") or self.generation_config
-
-            def setting(name):
-                return kwargs.get(name, getattr(generation_config, name, None))
-
-            if (
-                (setting("num_beams") or 1) > 1
-                or (setting("num_return_sequences") or 1) > 1
-                or kwargs.get("assistant_model") is not None
-                or setting("prompt_lookup_num_tokens") is not None
-                or setting("use_cache") is False
-            ):
-                raise NotImplementedError(
-                    "The grounding head keeps a state per sequence across the decoding steps, so beam search, "
-                    "`num_return_sequences > 1`, assisted decoding and decoding without cache are not supported with "
-                    "images or videos."
-                )
-            # Grounding tokens are only decoded correctly with a grounding state, so always keep one
             grounding_state = Molmo3GroundingState()
 
         output = super().generate(*args, grounding_state=grounding_state, **kwargs)
