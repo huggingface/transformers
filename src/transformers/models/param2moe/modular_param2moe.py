@@ -63,7 +63,6 @@ class Param2MoeConfig(Glm4MoeConfig):
     intermediate_size: int = 9216
     num_hidden_layers: int = 21
     num_attention_heads: int = 32
-    num_key_value_heads: int = 8
     head_dim: int = 64
     max_position_embeddings: int = 32768
     rms_norm_eps: float = 1e-6

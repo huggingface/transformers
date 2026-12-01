@@ -18,13 +18,16 @@ limitations under the License.
 -->
 *This model was contributed to Hugging Face Transformers on 2026-12-01.*
 
+<div style="float: right;">
+    <div class="flex flex-wrap space-x-1">
+        <img alt="FlashAttention" src="https://img.shields.io/badge/%E2%9A%A1%EF%B8%8E%20FlashAttention-eae0c8?style=flat">
+        <img alt="SDPA" src="https://img.shields.io/badge/SDPA-DE3412?style=flat&logo=pytorch&logoColor=white">
+    </div>
+</div>
+
 # Param2Moe
 
-## Overview
-
-Param2Moe was released by the [BharatGen AI](https://huggingface.co/bharatgenai) team as **Param-2-17B-MoE-A2.4B**, a Hybrid Mixture-of-Experts language model with 17B total parameters and only 2.4B active per token. It is pretrained from scratch on ~22 trillion tokens across two phases, with an emphasis on linguistic diversity — supporting English, Hindi, and 21 Indian languages. The model ships as an early post-training checkpoint with reasoning, tool calling, math, and code capabilities.
-
-The original model can be found [here](https://huggingface.co/bharatgenai/Param2-17B-A2.4B-Thinking).
+Param2Moe is the architecture of [Param-2-17B-MoE-A2.4B](https://huggingface.co/bharatgenai/Param2-17B-A2.4B-Thinking), a Mixture of Experts (MoE) language model with 17B total parameters and 2.4B active per token, developed by [BharatGen AI](https://huggingface.co/bharatgenai). It supports English, Hindi, and 21 Indian languages.
 
 Key architectural features:
 
@@ -33,13 +36,6 @@ Key architectural features:
 - **Sigmoid routing** with an expert bias correction and a routed scaling factor.
 
 The architecture is the same as [GLM-4-MoE](./glm4_moe), with different parameter and config names. The auto classes load it with the GLM-4-MoE implementation ([`Glm4MoeModel`] and [`Glm4MoeForCausalLM`]), so only [`Param2MoeConfig`] is specific to Param2Moe. The released checkpoints are converted to the GLM-4-MoE names when loading and back when saving.
-
-Tips:
-
-- **Memory**: Loading the full model requires ~34 GB of GPU memory in bfloat16.
-- **Context**: Maximum supported length is 32768 tokens.
-- **Decoding**: Set `skip_special_tokens=False` to preserve `<think>...</think>` reasoning tags in Thinking checkpoint outputs. Use `do_sample=False` for deterministic/evaluation runs.
-- **Safety**: The model has not undergone RLHF or safety alignment. Fine-tune and evaluate it before production use.
 
 The example below demonstrates how to generate text with the [`AutoModelForCausalLM`] class.
 
