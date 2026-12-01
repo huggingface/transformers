@@ -1140,7 +1140,7 @@ class Ernie4_5_VLMoeForConditionalGeneration(Glm4vForConditionalGeneration, Gene
             )
 
         aux_loss = None
-        if outputs.router_logits is not None:
+        if not (outputs.router_logits is None or (isinstance(outputs.router_logits, tuple) and len(outputs.router_logits) == 0)):
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,
