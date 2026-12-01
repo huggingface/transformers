@@ -1,4 +1,4 @@
-# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.
+# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.txt.
 """Qwen-Audio-3.1-Jev-Tiny streaming: independent 160 ms frontend/encoder chunks, causal decoder history."""
 
 import torch

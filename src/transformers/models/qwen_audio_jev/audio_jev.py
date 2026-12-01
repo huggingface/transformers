@@ -1,7 +1,7 @@
-# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.
+# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.txt.
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 # Adapted for frozen HF inference from Megatron-based audio_encoder.py/audio_adaptor.py.
-# Provenance and license: LICENSE-Megatron in this directory.
+# Provenance and license: LICENSE-Megatron.txt in this directory.
 """PyTorch audio encoders and adaptor for HF Jev inference."""
 
 import torch

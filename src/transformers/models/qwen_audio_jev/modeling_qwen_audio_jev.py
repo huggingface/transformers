@@ -1,4 +1,4 @@
-# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.
+# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.txt.
 """HF-native frozen Qwen-Audio-3.1-Jev and Qwen-Audio-3.1-Jev-Tiny models."""
 
 from dataclasses import dataclass

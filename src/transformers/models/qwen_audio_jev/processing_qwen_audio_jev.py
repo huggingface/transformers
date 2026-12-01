@@ -1,4 +1,4 @@
-# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.
+# Adapted from QwenAudio/Qwen-Audio-Jev (02cac32); see LICENSE-Jev.txt.
 """Pack an unlabeled audio request with the HF checkpoint tokenizer and mel resources."""
 
 import json
