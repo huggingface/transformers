@@ -324,7 +324,7 @@ class MoonshineStreamingPreTrainedModel(PreTrainedModel):
     input_modalities = "audio"
     supports_gradient_checkpointing = True
     _no_split_modules = ["MoonshineStreamingEncoderLayer", "MoonshineStreamingDecoderLayer"]
-    _supports_flash_attn = True
+    _supports_flash_attn = False  # Flash Attention drops the sliding windows of the encoder
     _supports_sdpa = True
 
     _can_compile_fullgraph = True

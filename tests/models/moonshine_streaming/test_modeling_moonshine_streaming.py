@@ -148,6 +148,12 @@ class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, unittes
     def test_config(self):
         self.config_tester.run_common_tests()
 
+    def test_flash_attention_not_supported(self):
+        # Flash Attention would drop the sliding windows of the encoder
+        config = self.model_tester.get_config()
+        with self.assertRaisesRegex(ValueError, "does not support Flash Attention"):
+            MoonshineStreamingForConditionalGeneration._from_config(config, attn_implementation="flash_attention_2")
+
     def test_training_loss_no_double_shift(self):
         # forward shifts labels into decoder_input_ids, so loss must be plain CE against the labels (no second shift)
         from torch.nn import CrossEntropyLoss
