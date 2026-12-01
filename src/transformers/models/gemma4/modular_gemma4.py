@@ -25,6 +25,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import (
     _preprocess_mask_arguments,
     blockwise_overlay,
@@ -36,6 +37,7 @@ from ...masking_utils import (
     sliding_window_overlay,
 )
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -1072,6 +1074,10 @@ class Gemma4TextAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(
+                attention_interface, kwargs, eligible=self.layer_type == "full_attention"
+            )
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -1449,6 +1455,31 @@ class Gemma4TextModel(Gemma3TextModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        hidden_states = inputs_embeds
+        position_embeddings = {
+            layer_type: self.rotary_emb(hidden_states, position_ids, layer_type)
+            for layer_type in self.unique_layer_types
+        }
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if "full_attention" not in self.rotary_emb.rope_type:
+                raise ValueError("Jet-Long requires a full-attention layer with RoPE.")
+            raw_mask = kwargs.pop("jetlong_raw_attention_mask", attention_mask)
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=inputs_embeds.shape[0],
+                attention_mask=raw_mask.get("full_attention") if isinstance(raw_mask, dict) else raw_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.full_attention_inv_freq,
+                rope_type=self.rotary_emb.rope_type["full_attention"],
+                attention_scaling=self.rotary_emb.full_attention_attention_scaling,
+                infer_packing=self.config.use_bidirectional_attention != "all",
+            )
+        if use_jetlong := jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             # Prepare mask arguments
@@ -1461,15 +1492,13 @@ class Gemma4TextModel(Gemma3TextModel):
             }
             # Create the masks
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": None if use_jetlong else create_causal_mask(**mask_kwargs),
                 "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
             }
 
-        # embed positions
-        hidden_states = inputs_embeds
-        position_embeddings = {}
-        for layer_type in self.unique_layer_types:
-            position_embeddings[layer_type] = self.rotary_emb(hidden_states, position_ids, layer_type)
+        elif use_jetlong and "full_attention" in causal_mask_mapping:
+            # The full layers have no vision-specific visibility overlay.
+            causal_mask_mapping = {**causal_mask_mapping, "full_attention": None}
 
         # Initialize as empty storage, or reuse past shared states.
         shared_kv_states = kwargs.pop("shared_kv_states", None)
@@ -1481,7 +1510,13 @@ class Gemma4TextModel(Gemma3TextModel):
             # Starting at `first_kv_shared_layer_idx`, we will always reuse k/v of previous layers. This means that we can
             # drop the seq_len dimension according to `logits_to_keep` for all remaining layers since we do not look at the past
             # anymore, which leads to much faster forward for large seq_len
-            if i == self.first_kv_shared_layer_idx:
+            if i == self.first_kv_shared_layer_idx and (
+                jetlong_context is None or jetlong_context.paged_key_start is None
+            ):
+                full_query_length = hidden_states.shape[1]
+                if use_jetlong and jetlong_context.mask_override is not None:
+                    # Use the native slicing decision for already-provided visibility masks.
+                    causal_mask_mapping = {**causal_mask_mapping, "full_attention": jetlong_context.mask_override}
                 hidden_states, per_layer_inputs, position_embeddings, causal_mask_mapping = (
                     self._maybe_slice_kv_shared_inputs(
                         hidden_states,
@@ -1493,6 +1528,8 @@ class Gemma4TextModel(Gemma3TextModel):
                         **kwargs,
                     )
                 )
+                if use_jetlong and hidden_states.shape[1] != full_query_length:
+                    kwargs["jetlong_context"] = jetlong_context.query_suffix(hidden_states.shape[1])
 
             per_layer_input = per_layer_inputs[:, :, i, :] if per_layer_inputs is not None else None
 
@@ -1508,6 +1545,8 @@ class Gemma4TextModel(Gemma3TextModel):
             )
 
         hidden_states = self.norm(hidden_states)
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
 
         return Gemma4TextModelOutputWithPast(
             last_hidden_state=hidden_states,
@@ -1562,7 +1601,8 @@ class Gemma4TextModel(Gemma3TextModel):
 
         logits_to_keep = slice(-logits_to_keep, None)
         hidden_states = hidden_states[:, logits_to_keep, :]
-        per_layer_inputs = per_layer_inputs[:, logits_to_keep, :, :]
+        if per_layer_inputs is not None:
+            per_layer_inputs = per_layer_inputs[:, logits_to_keep, :, :]
         position_embeddings = {
             k: (cos[:, logits_to_keep, :], sin[:, logits_to_keep, :]) for k, (cos, sin) in position_embeddings.items()
         }
@@ -2198,7 +2238,9 @@ class Gemma4Model(Gemma3nModel):
                     block_sequence_ids=block_sequence_ids,
                     **mask_kwargs,
                 )
-            else:
+                if text_config.context_extension is not None:
+                    kwargs["jetlong_raw_attention_mask"] = attention_mask
+            elif text_config.context_extension is None:
                 # Smaller Gemma models (use_bidirectional_attention=None) or
                 # text-only inputs use standard causal masking
                 causal_mask_mapping = create_masks_for_generate(**mask_kwargs)

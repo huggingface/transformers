@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 from ...cache_utils import Cache, DynamicCache
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_utils import slice_logits_to_keep
@@ -151,16 +152,34 @@ class GraniteModel(LlamaModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        causal_mask = create_causal_mask(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
-
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=kwargs.get("is_causal", True),
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+            causal_mask = None
+        else:
+            causal_mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = decoder_layer(
@@ -175,6 +194,8 @@ class GraniteModel(LlamaModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,

@@ -723,6 +723,8 @@ class AXK2PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class AXK2Model(AXK2PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: AXK2Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

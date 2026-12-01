@@ -71,11 +71,16 @@ class ModelRunner:
         self.return_logprobs = return_logprobs
         self.use_cuda_graph_varlen, self.use_cuda_graph_decode = self.cb_config.cuda_graph_booleans
         self.cache = cache
+        # Changing native bases are interned by value for the physical pages filled on each forward.
+        if cache.track_jetlong_rotary:
+            self.use_cuda_graph_varlen = self.use_cuda_graph_decode = False
         self._model_supports_logits_to_keep: bool | None = None  # resolved on first forward
 
         # Padding only happen when CUDA graphs or compile is used
         cuda_graph = self.use_cuda_graph_varlen or self.use_cuda_graph_decode
-        compile = self.cb_config.varlen_compile_config is not None or self.cb_config.decode_compile_config is not None
+        compile = not cache.track_jetlong_rotary and (
+            self.cb_config.varlen_compile_config is not None or self.cb_config.decode_compile_config is not None
+        )
         self.pad_inputs = cuda_graph or compile
 
         # Set up the graph pool. This allows all graphs to share the same memory pool, greatly saving memory.
@@ -86,14 +91,14 @@ class ModelRunner:
 
         # Set up compiled version of the forward pass for the varlen path
         self._compiled_varlen = None
-        if self.cb_config.varlen_compile_config is not None:
+        if compile and self.cb_config.varlen_compile_config is not None:
             self._compiled_varlen = torch.compile(
                 self._forward_process_and_sample, **self.cb_config.varlen_compile_config.to_dict()
             )
 
         # Set up compiled version of the forward pass for the decode path
         self._compiled_decode = None
-        if self.cb_config.decode_compile_config is not None:
+        if compile and self.cb_config.decode_compile_config is not None:
             self._compiled_decode = torch.compile(
                 self._forward_process_and_sample, **self.cb_config.decode_compile_config.to_dict()
             )
@@ -138,6 +143,10 @@ class ModelRunner:
 
         # Get the appropriate forward function (compiled or not, based on current path)
         forward_fn, use_cuda_graph = self._get_forward_fn(use_block_table=self.inputs_and_outputs.use_block_table)
+        jetlong_batch = batch_data.get("jetlong_batch")
+        if jetlong_batch is not None and jetlong_batch.varying_groups:
+            # A recovered prompt may contain generated tokens using several groups. Its group launches are dynamic.
+            forward_fn, use_cuda_graph = self._forward_process_and_sample, False
 
         # If we are not using CUDA graphs, we perform the generation step and return
         if not use_cuda_graph:
@@ -192,7 +201,15 @@ class ModelRunner:
         self.inputs_and_outputs.carry_over_tokens(batch_data["input_ids"], carry_over_ids, prev_output_ids)
 
         # Run model forward pass
-        logits = model(**batch_data).logits  # shape [1, seq_len OR num_logits, vocab_size]
+        if (jetlong_batch := batch_data.get("jetlong_batch")) is not None:
+            self.cache._jetlong_batch = jetlong_batch
+            try:
+                model_inputs = {name: value for name, value in batch_data.items() if name != "jetlong_batch"}
+                logits = model(**model_inputs).logits
+            finally:
+                self.cache._jetlong_batch = None
+        else:
+            logits = model(**batch_data).logits  # shape [1, seq_len OR num_logits, vocab_size]
 
         # If it has not been done by the model, extract only the logits that are used to predict new tokens
         logits_indices = batch_data["logits_indices"]  # shape [num_logits]

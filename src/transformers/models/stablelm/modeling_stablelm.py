@@ -26,7 +26,9 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import (
     GenericForSequenceClassification,
     GenericForTokenClassification,
@@ -257,7 +259,7 @@ class StableLmAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         cache: Cache | None = None,
-        output_attentions: bool = False,
+        output_attentions: bool | None = None,
         use_cache: bool = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
@@ -298,6 +300,9 @@ class StableLmAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(attention_interface, kwargs)
+            kwargs["output_attentions"] = output_attentions
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -353,6 +358,7 @@ class StableLmDecoderLayer(GradientCheckpointingLayer):
             cache=cache,
             use_cache=use_cache,
             position_embeddings=position_embeddings,
+            **(kwargs if "jetlong_context" in kwargs else {}),
         )
 
         # copied from transformers.models.gpt_neox.modeling_gpt_neox.GPTNeoXLayer.forward
@@ -444,16 +450,34 @@ class StableLmModel(StableLmPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        causal_mask = create_causal_mask(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
-
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=kwargs.get("is_causal", True),
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+            causal_mask = None
+        else:
+            causal_mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
 
         for decoder_layer in self.layers:
             hidden_states = decoder_layer(
@@ -468,6 +492,8 @@ class StableLmModel(StableLmPreTrainedModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,

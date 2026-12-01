@@ -24,8 +24,10 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -142,6 +144,8 @@ class Qwen3NextAttention(Qwen3MoeAttention):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(attention_interface, kwargs)
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -658,6 +662,7 @@ class Qwen3NextDecoderLayer(Qwen3MoeDecoderLayer):
 
         # Token Mixer
         if self.block_type == "linear_attention":
+            kwargs.pop("jetlong_context", None)
             hidden_states = self.linear_attn(
                 hidden_states=hidden_states,
                 cache=cache,
@@ -764,6 +769,30 @@ class Qwen3NextModel(Qwen3NextPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if "full_attention" not in self.config.layer_types:
+                raise ValueError("Jet-Long requires a full-attention layer in the checkpoint.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask.get("full_attention")
+                if isinstance(attention_mask, dict)
+                else attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=kwargs.get("is_causal", True),
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             # Prepare mask arguments
             mask_kwargs = {
@@ -775,12 +804,11 @@ class Qwen3NextModel(Qwen3NextPreTrainedModel):
             }
             # Create the masks
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": None
+                if jetlong_context is not None and jetlong_context.active
+                else create_causal_mask(**mask_kwargs),
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
-
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
@@ -795,6 +823,8 @@ class Qwen3NextModel(Qwen3NextPreTrainedModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,

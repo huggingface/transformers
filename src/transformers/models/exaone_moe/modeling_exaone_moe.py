@@ -454,6 +454,8 @@ class ExaoneMoeRotaryEmbedding(nn.Module):
 
 @auto_docstring
 class ExaoneMoeModel(ExaoneMoePreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: ExaoneMoeConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

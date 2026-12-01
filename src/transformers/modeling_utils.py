@@ -47,6 +47,7 @@ from transformers.distributed.utils import is_dtensor
 
 from . import initialization as init
 from .configuration_utils import PreTrainedConfig
+from .context_extension import JETLONG_SUPPORTED_MODEL_TYPES, validate_context_extension
 from .conversion_mapping import get_model_conversion_mapping
 from .core_model_loading import (
     WeightConverter,
@@ -1247,6 +1248,10 @@ class PreTrainedModel(
                 f"`model = {self.__class__.__name__}.from_pretrained(PRETRAINED_MODEL_NAME)`"
             )
         self.config = config
+        if config.context_extension is not None:
+            config.context_extension = validate_context_extension(config.context_extension)
+            if config.model_type not in JETLONG_SUPPORTED_MODEL_TYPES:
+                raise ValueError(f"Jet-Long is not supported for {self.__class__.__name__} ({config.model_type}).")
         self.name_or_path = config.name_or_path
 
         # Make kernel_config an attribute that can be used by the model.

@@ -479,6 +479,7 @@ class EmbeddingGemma2PreTrainedModel(PreTrainedModel):
     """
 )
 class EmbeddingGemma2TextModel(EmbeddingGemma2PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: EmbeddingGemma2TextConfig
     input_modalities = ("text",)
     _can_record_outputs = {

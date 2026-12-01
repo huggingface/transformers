@@ -28,6 +28,7 @@ from torch import nn
 
 from ...cache_utils import Cache
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_rope_utils import dynamic_rope_update
@@ -171,6 +172,8 @@ class CohereAttention(LlamaAttention):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(attention_interface, kwargs)
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -243,6 +246,8 @@ class CohereDecoderLayer(GradientCheckpointingLayer):
 
 
 class CohereModel(LlamaModel):
+    _jetlong_rotary_layout = "interleaved"
+
     def __init__(self, config: CohereConfig):
         super().__init__(config)
         self.layers = nn.ModuleList(

@@ -265,11 +265,11 @@ class CacheAllocator(ABC):
         self.block_table[dest_request_id] = shared_blocks + fresh_blocks
         return blocks_to_copy, fresh_blocks
 
-    def match_prefix_blocks(self, prompt_ids: list[int]) -> list[int]:
+    def match_prefix_blocks(self, prompt_ids: list[int], initial_hash: int | None = None) -> list[int]:
         """Matches the longest prefix of the prompt against the ledger's hashed blocks, block by block. Returns the list
         of matched blocks."""
         matched_blocks = []
-        current_hash = None
+        current_hash = initial_hash
         for b in range((len(prompt_ids) - 1) // self.tokens_per_page):
             tokens = prompt_ids[b * self.tokens_per_page : (b + 1) * self.tokens_per_page]
             current_hash = compute_block_hash(current_hash, tokens)
@@ -287,12 +287,14 @@ class CacheAllocator(ABC):
         for block_id in shared_blocks:
             self.ledger.acquire(block_id)
 
-    def mark_complete_blocks(self, request_id: str, token_ids: list[int], new_new_blocks: int) -> None:
+    def mark_complete_blocks(
+        self, request_id: str, token_ids: list[int], new_new_blocks: int, initial_hash: int | None = None
+    ) -> None:
         """Registers the content hashes of the request's blocks completed by the last forward pass, walking the block
         table from the start so each hash chains to its parent's. A block whose content duplicates an already-hashed
         block is de-duplicated on the spot: the request adopts the existing block and releases its duplicate."""
         block_table = self.block_table[request_id]
-        parent_hash = None
+        parent_hash = initial_hash
         for i, block_id in enumerate(block_table):
             block_hash = self.ledger.block_to_hash.get(block_id)
             if block_hash is None:

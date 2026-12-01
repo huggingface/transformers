@@ -26,6 +26,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_experts_implementation
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
@@ -294,17 +295,39 @@ class MixtralModel(MistralModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        mask_function = create_causal_mask if self.config.sliding_window is None else create_sliding_window_causal_mask
-        causal_mask = mask_function(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
-
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if self.config.sliding_window is not None:
+                raise ValueError("Jet-Long requires a full-attention layer. This checkpoint uses sliding attention.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=kwargs.get("is_causal", True),
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+            causal_mask = None
+        else:
+            mask_function = (
+                create_causal_mask if self.config.sliding_window is None else create_sliding_window_causal_mask
+            )
+            causal_mask = mask_function(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = decoder_layer(
@@ -319,6 +342,8 @@ class MixtralModel(MistralModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return MoeModelOutputWithPast(  # only diff with Mistral is the output type, we need MoE
             last_hidden_state=hidden_states,
             cache=cache,

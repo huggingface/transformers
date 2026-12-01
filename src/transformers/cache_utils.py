@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from collections import UserDict
 from collections.abc import Iterable
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -1509,6 +1510,15 @@ STATIC_LAYER_TYPE_MAPPING = {
 }
 
 
+@dataclass(frozen=True)
+class JetLongRotarySpan:
+    """A consecutive range of cached keys that used the same native rotary basis."""
+
+    end: int
+    inv_freq: torch.Tensor
+    attention_scaling: float
+
+
 class Cache:
     """
     A `Cache` is mostly a list of `CacheLayerMixin` objects, one per model layer. It serves as a container for
@@ -1549,6 +1559,11 @@ class Cache:
         self.layers = layers if layers is not None else []
         self.layer_class_to_replicate = layer_class_to_replicate
         self.offloading = offloading
+        # Jet-Long stores one shared copy of rotary positions and padding validity across all full-attention layers.
+        self._jetlong_metadata: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._jetlong_static_length: torch.Tensor | None = None
+        self._jetlong_rotary_spans: tuple[JetLongRotarySpan, ...] = ()
+        self._jetlong_unpadded = False
         if self.offloading:
             self.only_non_sliding = offload_only_non_sliding
             self.prefetch_stream = torch.Stream() if _is_torch_greater_or_equal_than_2_7 else torch.cuda.Stream()
@@ -1873,11 +1888,19 @@ class Cache:
         """Recursively reset all layers tensors"""
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].reset()
+        self._jetlong_metadata = None
+        self._jetlong_static_length = None
+        self._jetlong_rotary_spans = ()
+        self._jetlong_unpadded = False
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorder the cache for beam search"""
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].reorder_cache(beam_idx)
+        if self._jetlong_metadata is not None:
+            positions, valid = self._jetlong_metadata
+            indices = beam_idx.to(positions.device)
+            self._jetlong_metadata = (positions.index_select(-2, indices), valid.index_select(0, indices))
 
     def crop(self, tokens_to_remove: int) -> None:
         """
@@ -1888,16 +1911,48 @@ class Cache:
         """
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].crop(tokens_to_remove)
+        if self._jetlong_metadata is not None and tokens_to_remove < 0:
+            positions, valid = self._jetlong_metadata
+            if self._jetlong_static_length is not None:
+                new_length = int(self.get_seq_length())
+            else:
+                new_length = positions.shape[-1] + tokens_to_remove
+            if new_length > 0:
+                if self._jetlong_static_length is None:
+                    self._jetlong_metadata = (positions[..., :tokens_to_remove], valid[..., :tokens_to_remove])
+                else:
+                    # Like the native static cursor, this tensor may be bound to a captured graph.
+                    self._jetlong_static_length.fill_(new_length)
+                if self._jetlong_rotary_spans:
+                    spans = self._jetlong_rotary_spans
+                    last = next(index for index, span in enumerate(spans) if span.end >= new_length)
+                    self._jetlong_rotary_spans = (*spans[:last], replace(spans[last], end=new_length))
+            else:
+                self._jetlong_metadata = None
+                self._jetlong_static_length = None
+                self._jetlong_rotary_spans = ()
+                self._jetlong_unpadded = False
 
     def batch_repeat_interleave(self, repeats: int):
         """Repeat and interleave the cache"""
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].batch_repeat_interleave(repeats)
+        if self._jetlong_metadata is not None:
+            positions, valid = self._jetlong_metadata
+            self._jetlong_metadata = (
+                positions.repeat_interleave(repeats, dim=-2),
+                valid.repeat_interleave(repeats, dim=0),
+            )
 
     def batch_select_indices(self, indices: torch.Tensor):
         """Select indices from the cache"""
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].batch_select_indices(indices)
+        if self._jetlong_metadata is not None:
+            positions, valid = self._jetlong_metadata
+            if isinstance(indices, torch.Tensor):
+                indices = indices.to(positions.device)
+            self._jetlong_metadata = (positions[..., indices, :], valid[indices, ...])
 
     def activate_past_recording(self, **kwargs):
         """

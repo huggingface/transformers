@@ -346,6 +346,7 @@ class CanaryDecoderLayer(GradientCheckpointingLayer):
 
 @auto_docstring
 class CanaryDecoder(CanaryPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     main_input_name = "input_ids"
     _can_record_outputs = {
         "attentions": OutputRecorder(CanarySelfAttention, index=1, layer_name="self_attn"),

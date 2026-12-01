@@ -1299,6 +1299,8 @@ class DeepseekV4PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class DeepseekV4Model(DeepseekV4PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: DeepseekV4Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

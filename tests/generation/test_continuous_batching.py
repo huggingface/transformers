@@ -40,14 +40,18 @@ from transformers import (
     DeepseekV3ForCausalLM,
     GenerationConfig,
     GenerationMixin,
+    LlamaConfig,
+    LlamaForCausalLM,
     StaticCache,
 )
 from transformers.generation.continuous_batching.cache import (
+    JetLongPagedBatch,
     PagedAttentionCache,
     PagedAttentionMemoryHandler,
     group_layers_by_attn_type,
 )
 from transformers.generation.continuous_batching.cache_allocators import (
+    FULL_ATTENTION,
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
@@ -63,6 +67,7 @@ from transformers.generation.continuous_batching.distributed import DistributedH
 from transformers.generation.continuous_batching.input_outputs import build_attention_mask
 from transformers.generation.continuous_batching.offloading_manager import OffloadingManager
 from transformers.generation.continuous_batching.requests import (
+    FutureRequestState,
     GenerationOutput,
     RequestState,
     RequestStatus,
@@ -300,6 +305,142 @@ def _make_allocator(
 
 # Class for all continuous batching tests that do not require any accelerator. Usualy those test are faster to run.
 class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
+    @parameterized.expand([("dynamic",), ("longrope",)])
+    def test_jetlong_retains_native_rotary_basis_in_paged_cache(self, rope_type):
+        rope = {"rope_type": rope_type, "rope_theta": 10000.0, "factor": 8.0}
+        max_positions = 8
+        if rope_type == "longrope":
+            rope.update(original_max_position_embeddings=8, short_factor=[1.0] * 8, long_factor=[5.0] * 8)
+            max_positions = 64
+        config = LlamaConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=max_positions,
+            rope_parameters=rope,
+            context_extension={"type": "jetlong", "native_context_length": 4, "local_window": 2},
+            attn_implementation="sdpa",
+            eos_token_id=None,
+            pad_token_id=0,
+        )
+        with torch.random.fork_rng():
+            torch.manual_seed(9843)
+            model = LlamaForCausalLM(config).eval()
+        paged_model = copy.deepcopy(model)
+        prompt = [2, 5, 7, 13, 19, 21, 30]
+        generation_config = GenerationConfig(
+            do_sample=False, max_new_tokens=6, pad_token_id=0, return_dict_in_generate=True, output_scores=True
+        )
+        expected = model.generate(torch.tensor([prompt]), generation_config=generation_config)
+        cb_config = ContinuousBatchingConfig(
+            auto_switch_to_flash=False,
+            use_cuda_graph=False,
+            use_async_batching=False,
+            num_blocks=32,
+            page_size=4,
+            max_batch_tokens=16,
+            max_requests_per_batch=2,
+            cpu_offload_space=0,
+            return_logprobs=True,
+        )
+        with patch.object(PagedAttentionMemoryHandler, "get_available_memory", return_value=2**30):
+            result = paged_model.generate_batch(
+                inputs=[prompt], generation_config=generation_config, continuous_batching_config=cb_config
+            )
+        output = next(iter(result.values()))
+        tokens = expected.sequences[0, len(prompt) :].tolist()
+        self.assertEqual(output.generated_tokens, tokens)
+        logprobs = torch.stack([score.log_softmax(-1)[0, token] for score, token in zip(expected.scores, tokens)])
+        torch.testing.assert_close(torch.tensor(output.logprobs), logprobs, atol=2e-6, rtol=0)
+
+    def test_jetlong_rotary_basis_follows_forked_and_offloaded_paged_keys(self):
+        config = LlamaConfig(
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            rope_parameters={"rope_type": "dynamic", "factor": 2.0, "rope_theta": 10000.0},
+            context_extension={"type": "jetlong", "native_context_length": 4, "local_window": 2},
+        )
+        distributed = DistributedHelper(device_mesh=None, cpu_group_timeout=None)
+        cb_config = ContinuousBatchingConfig(
+            num_blocks=4, page_size=4, max_batch_tokens=8, allow_block_sharing=True, max_memory_percent=0.9
+        )
+        with patch.object(PagedAttentionMemoryHandler, "get_available_memory", return_value=2**30):
+            cache = PagedAttentionCache(config, cb_config, "cpu", distributed)
+        self.assertFalse(cache.use_prefix_sharing)
+        allocator = cache.cache_allocators[FULL_ATTENTION]
+        parent = RequestState(request_id="parent", initial_tokens=[5, 7, 11, 13, 17])
+        self.assertTrue(cache.can_store_request_tokens(parent, 5))
+
+        def batch_for(past, count, read):
+            return JetLongPagedBatch(
+                torch.tensor([0, count]),
+                torch.tensor([0, past + count]),
+                torch.tensor([5]),
+                past + count,
+                torch.tensor(
+                    allocator.get_read_indices(parent.request_id, past, count) if read else [], dtype=torch.long
+                ),
+                torch.tensor(allocator.get_write_indices(parent.request_id, past, count)),
+                (),
+            )
+
+        old_basis = torch.tensor([1.0, 0.01], dtype=torch.bfloat16)
+        new_basis = torch.tensor([1.0, 0.03], dtype=torch.float32)
+        cache._jetlong_batch = batch_for(0, 3, read=False)
+        self.assertEqual(
+            cache.record_jetlong_rotary_basis(old_basis, 2.0, torch.ones(3, dtype=torch.bool)), (None, None)
+        )
+        cache._jetlong_batch = batch_for(3, 2, read=True)
+        bases, gains = cache.record_jetlong_rotary_basis(new_basis, 1.0, torch.ones(5, dtype=torch.bool))
+        torch.testing.assert_close(bases, torch.stack([old_basis] * 3 + [new_basis] * 2), atol=0, rtol=0)
+        torch.testing.assert_close(gains, torch.tensor([0.5] * 3 + [1.0] * 2), atol=0, rtol=0)
+        parent.position_offset = 5
+        parent_blocks = allocator.block_table[parent.request_id]
+        allocator._copy_view[parent_blocks[0]].fill_(73)
+        allocator._copy_view[parent_blocks[1]].fill_(81)
+        original_ids = cache._jetlong_rotary_ids[parent_blocks]
+
+        copies = {FULL_ATTENTION: ([], [])}
+        child = RequestState(request_id="child", initial_tokens=parent.initial_tokens, position_offset=5)
+        self.assertEqual(cache.prepare_fork_request(parent, [child.request_id], copies), [child.request_id])
+        cache.perform_cache_copy(copies)
+        child_blocks = allocator.block_table[child.request_id]
+        self.assertEqual(parent_blocks[0], child_blocks[0])
+        self.assertNotEqual(parent_blocks[1], child_blocks[1])
+        torch.testing.assert_close(cache._jetlong_rotary_ids[child_blocks], original_ids, atol=0, rtol=0)
+        torch.testing.assert_close(
+            allocator._copy_view[child_blocks], allocator._copy_view[parent_blocks], atol=0, rtol=0
+        )
+
+        # Use ordinary CPU tensors for swap storage so this exercises the actual copy paths without CUDA.
+        empty = torch.empty
+        with (
+            patch.object(OffloadingManager, "_compute_num_cpu_sectors", return_value=2),
+            patch.object(
+                torch, "empty", side_effect=lambda *args, **kwargs: empty(*args, **(kwargs | {"pin_memory": False}))
+            ),
+        ):
+            manager = OffloadingManager(cache, None, 0, 1.0, None, distributed)
+        self.assertEqual(
+            manager._offload_to_cpu([child], {child.request_id: {FULL_ATTENTION: child_blocks}}), {child.request_id}
+        )
+        cache.free_blocks(child.request_id, no_cache=True)
+        self.assertTrue(cache.can_store_request_tokens(child, 0))
+        restored_blocks = allocator.block_table[child.request_id]
+        self.assertTrue(set(restored_blocks).isdisjoint(parent_blocks))
+        allocator._copy_view.index_fill_(0, torch.tensor(restored_blocks), 0)
+        cache._jetlong_rotary_ids.index_fill_(0, torch.tensor(restored_blocks), -1)
+        manager.restore_scheduled_requests([FutureRequestState(child, True, {}, 1)])
+        torch.testing.assert_close(cache._jetlong_rotary_ids[restored_blocks], original_ids, atol=0, rtol=0)
+        torch.testing.assert_close(
+            allocator._copy_view[restored_blocks], allocator._copy_view[parent_blocks], atol=0, rtol=0
+        )
+
     def test_generation_outputs_are_snapshots(self):
         state = RequestState(
             request_id="r", initial_tokens=[10, 11], max_new_tokens=3, streaming=True, record_timestamps=True
@@ -947,13 +1088,15 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             for check in cached_availability_checks:
                 check.cache_clear()
 
-    @parameterized.expand(["eager", "sdpa"])
-    def test_continuous_batching_mla(self, attn_implementation: str) -> None:
+    @parameterized.expand([("eager", False), ("sdpa", False), ("eager", True), ("sdpa", True)])
+    def test_continuous_batching_mla(self, attn_implementation: str, use_jetlong: bool) -> None:
         """Test continuous batching on a model with MLA layers: they cache two latents of different shapes rather than
         keys and values of shape [num_key_value_heads, head_dim]."""
         torch.manual_seed(0)
         # The default tester config has latents of the same shape, so we make them ragged like real checkpoints
         config = DeepseekV3ModelTester(self, qk_rope_head_dim=8).get_config()
+        if use_jetlong:
+            config.context_extension = {"type": "jetlong", "native_context_length": 16, "local_window": 4}
         model = DeepseekV3ForCausalLM(config).to(torch_device).eval()
         model.set_attn_implementation(attn_implementation)
         generation_config = GenerationConfig(max_new_tokens=10, do_sample=False, pad_token_id=config.pad_token_id)
@@ -975,11 +1118,24 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         for output in outputs.values():
             self.assertIsNone(output.error)
             self.assertEqual(len(output.generated_tokens), generation_config.max_new_tokens)
-            sequence = torch.tensor([output.prompt_ids + output.generated_tokens], device=torch_device)
-            with torch.no_grad():
-                logprobs = model(sequence).logits[0].float().log_softmax(dim=-1)
             generated = torch.tensor(output.generated_tokens, device=torch_device)
-            expected = logprobs[len(output.prompt_ids) - 1 : -1].gather(-1, generated[:, None])[:, 0]
+            if use_jetlong:
+                # Compare the same prompt/continuation grouping history as the continuous scheduler.
+                prompt = torch.tensor([output.prompt_ids], device=torch_device)
+                solo = model.generate(
+                    prompt,
+                    max_new_tokens=generation_config.max_new_tokens,
+                    do_sample=False,
+                    return_dict_in_generate=True,
+                    output_logits=True,
+                )
+                torch.testing.assert_close(solo.sequences[0, prompt.shape[-1] :], generated)
+                logits = torch.cat(solo.logits, dim=0)
+            else:
+                sequence = torch.tensor([output.prompt_ids + output.generated_tokens], device=torch_device)
+                with torch.no_grad():
+                    logits = model(sequence).logits[0, len(output.prompt_ids) - 1 : -1]
+            expected = logits.float().log_softmax(dim=-1).gather(-1, generated[:, None])[:, 0]
             torch.testing.assert_close(torch.tensor(output.logprobs, device=torch_device), expected, rtol=0, atol=1e-4)
 
     def test_output_router_deliver_to_queue(self):

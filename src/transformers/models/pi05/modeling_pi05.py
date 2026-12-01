@@ -372,6 +372,7 @@ class PI05RotaryEmbedding(nn.Module):
 
 @auto_docstring
 class PI05ActionExpertModel(PI05PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: PreTrainedConfig
 
     def __init__(self, config: PreTrainedConfig):

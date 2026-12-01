@@ -27,7 +27,9 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import (
     GenericForSequenceClassification,
     GenericForTokenClassification,
@@ -307,6 +309,10 @@ class GptOssAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(
+                attention_interface, kwargs, eligible=self.sliding_window is None
+            )
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -410,6 +416,8 @@ class GptOssPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class GptOssModel(GptOssPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: GptOssConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
@@ -454,6 +462,28 @@ class GptOssModel(GptOssPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if "full_attention" not in self.config.layer_types:
+                raise ValueError("Jet-Long requires a full-attention layer with RoPE.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=inputs_embeds.shape[0],
+                attention_mask=attention_mask.get("full_attention")
+                if isinstance(attention_mask, dict)
+                else attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                infer_packing=False,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+            )
+
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             mask_kwargs = {
@@ -463,12 +493,16 @@ class GptOssModel(GptOssPreTrainedModel):
                 "cache": cache,
             }
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": (
+                    None
+                    if jetlong_context is not None and jetlong_context.active
+                    else create_causal_mask(**mask_kwargs)
+                ),
                 "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
             }
 
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
 
         for i, decoder_layer in enumerate(self.layers):
             hidden_states = decoder_layer(
@@ -481,6 +515,8 @@ class GptOssModel(GptOssPreTrainedModel):
                 **kwargs,
             )
         hidden_states = self.norm(hidden_states)
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,

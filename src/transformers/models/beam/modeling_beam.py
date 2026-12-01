@@ -493,6 +493,8 @@ def compute_attention_scaling(position_ids: torch.LongTensor) -> torch.Tensor:
 
 @auto_docstring
 class BeamModel(BeamPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: BeamConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

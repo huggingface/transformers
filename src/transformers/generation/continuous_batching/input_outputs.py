@@ -13,7 +13,7 @@
 # limitations under the License.
 from functools import partial
 from itertools import repeat
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 import torch
 
@@ -21,7 +21,7 @@ from transformers.configuration_utils import PretrainedConfig
 from transformers.generation.configuration_utils import ContinuousBatchingConfig
 
 from ...utils import get_available_devices
-from .cache import PagedAttentionCache
+from .cache import JetLongPagedBatch, PagedAttentionCache
 from .cache_allocators import FULL_ATTENTION, SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .requests import TMP_TOKEN_ID, FutureRequestState
@@ -76,6 +76,7 @@ class PagedAttentionArgs(TypedDict):
     logits_processor_args: torch.Tensor
     use_cache: bool
     is_causal: bool
+    jetlong_batch: NotRequired[JetLongPagedBatch]
 
 
 class ContinuousBatchingIOs:
@@ -108,6 +109,14 @@ class ContinuousBatchingIOs:
         self.device = device
         self.config = config
         self.model_dtype = model_dtype
+        self.jetlong_native_length = (
+            config.context_extension["native_context_length"]
+            if config.context_extension is not None and FULL_ATTENTION in cache.cache_allocators
+            else None
+        )
+        self.static_inputs += int(self.jetlong_native_length is not None)
+        self.jetlong_varying_groups: tuple[int, ...] = ()
+        self.jetlong_active = False
         self.max_requests_per_batch = continuous_batching_config.max_requests_per_batch
         self.use_cuda_graph_varlen = continuous_batching_config.cuda_graph_booleans[0]
         self.return_logprobs = continuous_batching_config.return_logprobs
@@ -165,6 +174,9 @@ class ContinuousBatchingIOs:
         full_attention_cumulative_seqlens_k = self._bulk_input_tensor[4, : max_requests_per_batch + 1]
         sliding_attention_cumulative_seqlens_k = self._bulk_input_tensor[5, : max_requests_per_batch + 1]
         self.carry_over_ids = self._bulk_input_tensor[6, :max_batch_tokens]  # only used for async API
+        self.jetlong_prompt_lengths = (
+            self._bulk_input_tensor[7, :max_requests_per_batch] if self.jetlong_native_length is not None else None
+        )
 
         # For sequence length of KV, the entries in the dict depend on the model
         self.cumulative_seqlens_k: dict[str, torch.Tensor] = {}
@@ -230,6 +242,8 @@ class ContinuousBatchingIOs:
         other.true_read_sizes = self.true_read_sizes[:]
         other.true_write_sizes = self.true_write_sizes[:]
         other.use_block_table = self.use_block_table
+        other.jetlong_varying_groups = self.jetlong_varying_groups
+        other.jetlong_active = self.jetlong_active
         # Transfer scalar attributes
         other.total_seqlen_q = self.total_seqlen_q
         other.total_seqlen_k = dict(self.total_seqlen_k)
@@ -379,6 +393,8 @@ class ContinuousBatchingIOs:
         cumulative_seqlens_k = {layer_type: [0] for layer_type in self.cumulative_seqlens_k.keys()}
         write_index = [[] for _ in range(num_attn_types)]
         read_index = None if self.max_kv_read == 0 else [[] for _ in range(num_attn_types)]
+        prompt_lengths = []
+        group_intervals = []
 
         # Go through all the requests in the batch
         for i, future_state in enumerate(requests_in_batch):
@@ -386,6 +402,13 @@ class ContinuousBatchingIOs:
             state = future_state.state
             past_length = state.position_offset
             query_length = future_state.query_length
+
+            if self.jetlong_native_length is not None:
+                prompt_length = state._true_initial_tokens or len(state.initial_tokens)
+                prompt_lengths.append(prompt_length)
+                first_group = (max(prompt_length, past_length + 1) - 1) // self.jetlong_native_length + 1
+                last_group = (max(prompt_length, past_length + query_length) - 1) // self.jetlong_native_length + 1
+                group_intervals.append((first_group, last_group))
 
             # Update the internal state of the request
             state.position_offset += query_length
@@ -459,6 +482,14 @@ class ContinuousBatchingIOs:
         self.position_ids[: len(position_ids)] = to_tensor(position_ids)
         self.cumulative_seqlens_q[: len(cumulative_seqlens_q)] = to_tensor(cumulative_seqlens_q)
         self.logits_indices[: len(logits_indices)] = to_tensor(logits_indices)
+        if self.jetlong_prompt_lengths is not None:
+            self.jetlong_prompt_lengths[: len(prompt_lengths)] = to_tensor(prompt_lengths)
+            self.jetlong_active = any(last > 1 for _, last in group_intervals)
+            self.jetlong_varying_groups = (
+                tuple(sorted({group for first, last in group_intervals for group in range(first, last + 1)}))
+                if any(first != last for first, last in group_intervals)
+                else ()
+            )
 
         # Those kwargs are either dict of tensors or tensors, so we need to handle both cases
         for layer_type, layer_type_seqlens_k in cumulative_seqlens_k.items():
@@ -548,6 +579,20 @@ class ContinuousBatchingIOs:
         if len(self.cumulative_seqlens_k.keys()) == 1 and self.attention_mask is not None:
             kwargs["attention_mask"] = kwargs["attention_mask"].popitem()[1]  # type: ignore
 
+        if self.jetlong_prompt_lengths is not None:
+            full_allocator = self.cache.cache_allocators[FULL_ATTENTION]
+            read_index = kwargs["read_index"][full_allocator.index]
+            kwargs["jetlong_batch"] = JetLongPagedBatch(
+                kwargs["cu_seq_lens_q"],
+                kwargs["cu_seq_lens_k"][FULL_ATTENTION],
+                self.jetlong_prompt_lengths[:num_sequences],
+                read_index.numel() or q_size,
+                read_index,
+                kwargs["write_index"][full_allocator.index],
+                self.jetlong_varying_groups,
+                active=self.jetlong_active,
+            )
+
         return kwargs
 
     def get_cb_kwargs(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -561,7 +606,8 @@ class ContinuousBatchingIOs:
         if self.use_block_table:
             return (self.num_q_tokens,)
         # Keys for varlen path
-        return (self.num_q_tokens, self.max_kv_read, *self.max_length_k.values())
+        key = (self.num_q_tokens, self.max_kv_read, *self.max_length_k.values())
+        return key if self.jetlong_native_length is None else (*key, int(self.jetlong_active))
 
     def get_graph(self, prefix: str = "") -> torch.cuda.CUDAGraph | None:
         key = self._get_graph_key()

@@ -358,6 +358,8 @@ class MuseGlimmerAssistantRotaryEmbedding(nn.Module):
 
 @auto_docstring
 class MuseGlimmerAssistantModel(MuseGlimmerAssistantPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: MuseGlimmerAssistantConfig):
         super().__init__(config)
         self.layers = nn.ModuleList(

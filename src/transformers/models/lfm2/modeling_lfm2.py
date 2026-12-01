@@ -480,6 +480,8 @@ class Lfm2PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Lfm2Model(Lfm2PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: Lfm2Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

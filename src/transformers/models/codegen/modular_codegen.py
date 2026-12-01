@@ -19,6 +19,7 @@ import torch
 from torch import nn
 
 from ...cache_utils import Cache
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs
@@ -38,7 +39,7 @@ from ..gptj.modeling_gptj import (
 class CodeGenRotaryEmbedding(GPTJRotaryEmbedding):
     def forward(self, x: torch.Tensor, position_ids: torch.LongTensor) -> tuple[torch.Tensor, torch.Tensor]:
         # The original implementation applies rotary embeddings in fp32
-        sincos = self.embed_positions[position_ids]
+        sincos = self._position_embeddings(position_ids)
         sin, cos = torch.split(sincos, sincos.shape[-1] // 2, dim=-1)
         return sin, cos
 
@@ -97,6 +98,8 @@ class CodeGenAttention(GPTJAttention):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(attention_interface, kwargs)
 
         attn_output, attn_weights = attention_interface(
             self,

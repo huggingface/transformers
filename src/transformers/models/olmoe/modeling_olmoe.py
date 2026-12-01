@@ -27,7 +27,9 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
@@ -257,6 +259,8 @@ class OlmoeAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(attention_interface, kwargs)
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -422,6 +426,8 @@ class OlmoePreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class OlmoeModel(OlmoePreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: OlmoeConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
@@ -465,18 +471,36 @@ class OlmoeModel(OlmoePreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        causal_mask = create_causal_mask(  # diff with mixtral: no sliding
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
-
         hidden_states = inputs_embeds
 
         # create position embeddings to be shared across the decoder layers
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=kwargs.get("is_causal", True),
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+            causal_mask = None
+        else:
+            causal_mask = create_causal_mask(  # diff with mixtral: no sliding
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = decoder_layer(
@@ -491,6 +515,8 @@ class OlmoeModel(OlmoePreTrainedModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return MoeModelOutputWithPast(  # only diff with Mistral is the output type, we need MoE
             last_hidden_state=hidden_states,
             cache=cache,

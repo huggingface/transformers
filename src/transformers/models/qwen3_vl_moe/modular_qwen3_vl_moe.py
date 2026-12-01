@@ -20,6 +20,7 @@ from huggingface_hub.dataclasses import strict
 
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import (
@@ -294,18 +295,38 @@ class Qwen3VLMoeTextModel(Qwen3VLTextModel):
         else:
             text_position_ids = None
 
-        attention_mask = create_causal_mask(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=text_position_ids,
-        )
-
         hidden_states = inputs_embeds
 
         # create position embeddings to be shared across the decoder layers
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids.expand(3, -1, -1),
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=text_position_ids is not None and kwargs.get("is_causal", True),
+                packing_position_ids=text_position_ids,
+                axis_assignment=self._jetlong_axis_assignment,
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+            attention_mask = None
+        else:
+            attention_mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=text_position_ids,
+            )
 
         # decoder layers
         for layer_idx, decoder_layer in enumerate(self.layers):
@@ -329,6 +350,8 @@ class Qwen3VLMoeTextModel(Qwen3VLTextModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return MoeModelOutputWithPast(  # only diff with Qwen3VLTextModel
             last_hidden_state=hidden_states,
             cache=cache,

@@ -36,6 +36,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
@@ -372,6 +373,10 @@ class PaddleOCRAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(
+                attention_interface, kwargs, eligible=self.sliding_window is None
+            )
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -483,6 +488,7 @@ class PaddleOCRVLPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class PaddleOCRTextModel(PaddleOCRVLPreTrainedModel):
+    _jetlong_rotary_layout = "interleaved"
     config: PaddleOCRTextConfig
 
     def __init__(self, config: PaddleOCRTextConfig):

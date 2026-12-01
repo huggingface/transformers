@@ -684,6 +684,8 @@ class ZayaPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class ZayaModel(ZayaPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: ZayaConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

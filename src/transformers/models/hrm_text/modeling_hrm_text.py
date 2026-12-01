@@ -393,6 +393,8 @@ class HrmTextRotaryEmbedding(nn.Module):
 
 @auto_docstring
 class HrmTextModel(HrmTextPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: HrmTextConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

@@ -531,6 +531,8 @@ class Lfm3PreTrainedModel(PreTrainedModel):
 class Lfm3Model(Lfm3PreTrainedModel):
     """LFM2 model with a sliding-attention layer type; the mask and rotary embedding are built per layer type."""
 
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: Lfm3Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

@@ -661,6 +661,8 @@ class DeepseekV32PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class DeepseekV32Model(DeepseekV32PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: DeepseekV32Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

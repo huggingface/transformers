@@ -25,6 +25,7 @@ from ..llama.modeling_llama import (
     LlamaAttention,
     LlamaForCausalLM,
     LlamaMLP,
+    LlamaModel,
 )
 from ..olmo.modeling_olmo import OlmoRotaryEmbedding
 from .configuration_ernie4_5 import Ernie4_5Config
@@ -96,6 +97,10 @@ class Ernie4_5Attention(LlamaAttention):
         self.k_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.use_bias)
         self.v_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.use_bias)
         self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.use_bias)
+
+
+class Ernie4_5Model(LlamaModel):
+    _jetlong_rotary_layout = "interleaved"
 
 
 class Ernie4_5ForCausalLM(LlamaForCausalLM):

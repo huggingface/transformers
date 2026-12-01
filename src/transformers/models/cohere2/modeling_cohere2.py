@@ -333,6 +333,8 @@ class Cohere2PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Cohere2Model(Cohere2PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: Cohere2Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

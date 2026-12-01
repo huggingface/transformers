@@ -806,6 +806,7 @@ def _bidirectional_window_overlay(sliding_window: int) -> Callable[[int, int, in
 
 @auto_docstring
 class Step3p7TextModel(Step3p7PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: Step3p7TextConfig
     input_modalities = ("text",)
     _can_record_outputs = {

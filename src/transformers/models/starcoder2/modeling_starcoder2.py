@@ -311,6 +311,8 @@ class Starcoder2RotaryEmbedding(nn.Module):
 
 @auto_docstring
 class Starcoder2Model(Starcoder2PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: Starcoder2Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

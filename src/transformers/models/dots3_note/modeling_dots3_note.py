@@ -699,6 +699,7 @@ class Dots3NotePreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Dots3NoteTextModel(Dots3NotePreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: Dots3NoteTextConfig
 
     def __init__(self, config: Dots3NoteTextConfig):

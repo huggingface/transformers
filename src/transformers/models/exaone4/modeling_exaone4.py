@@ -336,6 +336,8 @@ class Exaone4PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Exaone4Model(Exaone4PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: Exaone4Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

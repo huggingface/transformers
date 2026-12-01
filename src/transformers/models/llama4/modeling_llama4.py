@@ -26,8 +26,10 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask, create_chunked_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
@@ -378,6 +380,9 @@ class Llama4TextAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            eligible = self.use_rope and self.config.layer_types[self.layer_idx] == "full_attention"
+            attention_interface = select_jetlong_attention(attention_interface, kwargs, eligible=eligible)
         attn_output, attn_weights = attention_interface(
             self,
             query_states,
@@ -498,6 +503,12 @@ class Llama4TextModel(Llama4PreTrainedModel):
         self.norm = Llama4TextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Llama4TextRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
+        self._jetlong_layers = tuple(
+            layer_type == "full_attention" and bool(use_rope)
+            for layer_type, use_rope in zip(config.layer_types, config.no_rope_layers)
+        )
+        if config.context_extension is not None and not any(self._jetlong_layers):
+            raise ValueError("Jet-Long requires at least one Llama 4 full-attention layer with RoPE.")
 
         # Initialize weights and apply final processing
         self.post_init()
@@ -530,6 +541,33 @@ class Llama4TextModel(Llama4PreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        hidden_states = inputs_embeds
+        freq_cis = self.rotary_emb(hidden_states, position_ids)
+        jetlong_context = None
+        skip_full_mask = False
+        if self.config.context_extension is not None:
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask.get("full_attention")
+                if isinstance(attention_mask, dict)
+                else attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rotary_layout="interleaved",
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+            )
+            if jetlong_context is not None and jetlong_context.active:
+                kwargs["jetlong_context"] = jetlong_context
+                skip_full_mask = all(
+                    enabled
+                    for layer_type, enabled in zip(self.config.layer_types, self._jetlong_layers)
+                    if layer_type == "full_attention"
+                )
+
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             # Prepare mask arguments
@@ -542,22 +580,20 @@ class Llama4TextModel(Llama4PreTrainedModel):
             }
             # Create the masks, only for the layer types that are present
             mask_creation_functions = {
-                "full_attention": lambda: create_causal_mask(**mask_kwargs),
+                "full_attention": lambda: None if skip_full_mask else create_causal_mask(**mask_kwargs),
                 "chunked_attention": lambda: create_chunked_causal_mask(**mask_kwargs),
             }
             causal_mask_mapping = {}
             for layer_type in set(self.config.layer_types):
                 causal_mask_mapping[layer_type] = mask_creation_functions[layer_type]()
 
-        hidden_states = inputs_embeds
-
-        # create position embeddings to be shared across the decoder layers
-        freq_cis = self.rotary_emb(hidden_states, position_ids)
-
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            layer_mask = causal_mask_mapping[self.config.layer_types[i]]
+            if jetlong_context is not None and jetlong_context.active and self._jetlong_layers[i]:
+                layer_mask = None
             hidden_states = decoder_layer(
                 hidden_states,
-                attention_mask=causal_mask_mapping[self.config.layer_types[i]],
+                attention_mask=layer_mask,
                 position_ids=position_ids,
                 cache=cache,
                 use_cache=use_cache,
@@ -565,6 +601,8 @@ class Llama4TextModel(Llama4PreTrainedModel):
                 **kwargs,
             )
         hidden_states = self.norm(hidden_states)
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
 
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,

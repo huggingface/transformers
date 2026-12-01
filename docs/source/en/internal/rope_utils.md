@@ -77,6 +77,27 @@ config.rope_parameters = {
 }
 ```
 
+## Jet-Long context extension
+
+[Jet-Long](https://arxiv.org/abs/2607.07740) keeps native RoPE for nearby token pairs and uses grouped positions for distant pairs. The grouping factor grows with the sequence length. Set `context_extension` when loading a supported model. For a composite model, put this setting on its decoder `text_config`.
+
+```python
+from transformers import AutoModelForCausalLM
+
+model = AutoModelForCausalLM.from_pretrained(
+    "meta-llama/Meta-Llama-3-8B",
+    context_extension={"type": "jetlong", "native_context_length": 8192, "local_window": 2048},
+)
+```
+
+Set `native_context_length` to the checkpoint's native context length. The near range includes the query token and tokens up to `local_window` positions away in valid-token order. The default window is the smaller of 2048 and `native_context_length - 1`. Jet-Long applies to supported full rotary attention layers and uses the checkpoint's `rope_parameters`. Short sequences use the model's ordinary attention implementation.
+
+On Hopper and Blackwell, Jet-Long can use fused CUDA kernels for FP16 and BF16 single-token decode and cached query blocks. The kernels use the base KV cache and correct distant keys inside attention. Prefill can use FlashAttention for supported dense, padded, and packed batches. Tiled attention handles geometries outside FlashAttention's supported widths, including wider heads. Training and requests for attention weights use the tiled PyTorch path. Model-specific normalization callbacks run in their native order before attention.
+
+Generation supports dynamic, static, quantized, and offloaded KV caches. Each prompt uses one group size per sequence, including when it is processed in chunks or alongside draft tokens during assisted generation. Each decode query uses its own causal prefix length. Continuing an existing cache can therefore differ from recomputing the prefix in one forward. Length-dependent native RoPE still follows the checkpoint's per-forward update rules. Preserve the cache object when saving or transferring a Jet-Long prefix so its positions, token validity, and rotary history travel with the key and value tensors.
+
+Continuous batching gathers each request's logical sequence from the paged cache. Prefix sharing uses the prompt's Jet-Long group for checkpoints with a fixed native RoPE basis. Set `max_new_tokens` and tokenizer truncation for the application.
+
 ## MRoPE
 
 MRoPE is a type of rotation applied in multimodal models and defined by `mrope_section`. It is not a separate entry in the `rope_type` table. You can still apply rope scaling (`linear`, `dynamic`) with it.

@@ -693,6 +693,7 @@ class MistralLarge4PreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class MistralLarge4TextModel(MistralLarge4PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: MistralLarge4TextConfig
 
     def __init__(self, config: MistralLarge4TextConfig):

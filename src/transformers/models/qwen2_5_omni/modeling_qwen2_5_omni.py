@@ -35,8 +35,10 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
+from ...jetlong_context import commit_jetlong_context, jetlong_mrope_axis_assignment, prepare_jetlong_context
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
@@ -1444,6 +1446,10 @@ class Qwen2_5OmniAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(
+                attention_interface, kwargs, eligible=self.sliding_window is None
+            )
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -1569,6 +1575,8 @@ class Qwen2_5OmniThinkerTextModel(Qwen2_5OmniPreTrainedModel):
         self.norm = Qwen2_5OmniRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
         self.rotary_emb = Qwen2_5OmniRotaryEmbedding(config=config)
+        if config.context_extension is not None:
+            self._jetlong_axis_assignment = jetlong_mrope_axis_assignment(self.rotary_emb)
 
         self.gradient_checkpointing = False
         # Initialize weights and apply final processing
@@ -1623,6 +1631,32 @@ class Qwen2_5OmniThinkerTextModel(Qwen2_5OmniPreTrainedModel):
             # If inputs are not packed (usual 3D positions), do not prepare mask from position_ids
             text_position_ids = None
 
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if "full_attention" not in self.config.layer_types:
+                raise ValueError("Jet-Long requires a full-attention layer in the checkpoint.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids.expand(3, -1, -1),
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask.get("full_attention")
+                if isinstance(attention_mask, dict)
+                else attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=text_position_ids is not None and kwargs.get("is_causal", True),
+                packing_position_ids=text_position_ids,
+                axis_assignment=self._jetlong_axis_assignment,
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             # Prepare mask arguments
@@ -1635,14 +1669,13 @@ class Qwen2_5OmniThinkerTextModel(Qwen2_5OmniPreTrainedModel):
             }
             # Create the masks
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": None
+                if jetlong_context is not None and jetlong_context.active
+                else create_causal_mask(**mask_kwargs),
             }
             # The sliding window alternating layers are not always activated depending on the config
             if self.has_sliding_layers:
                 causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
-
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for i, decoder_layer in enumerate(self.layers):
             hidden_states = decoder_layer(
@@ -1657,6 +1690,8 @@ class Qwen2_5OmniThinkerTextModel(Qwen2_5OmniPreTrainedModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,
@@ -2206,6 +2241,8 @@ class Qwen2_5OmniTalkerModel(Qwen2_5OmniPreTrainedModel):
         self.norm = Qwen2_5OmniRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
         self.rotary_emb = Qwen2_5OmniRotaryEmbedding(config=config)
+        if config.context_extension is not None:
+            self._jetlong_axis_assignment = jetlong_mrope_axis_assignment(self.rotary_emb)
 
         self.gradient_checkpointing = False
         # Initialize weights and apply final processing
@@ -2260,6 +2297,32 @@ class Qwen2_5OmniTalkerModel(Qwen2_5OmniPreTrainedModel):
             # If inputs are not packed (usual 3D positions), do not prepare mask from position_ids
             text_position_ids = None
 
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if "full_attention" not in self.config.layer_types:
+                raise ValueError("Jet-Long requires a full-attention layer in the checkpoint.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids.expand(3, -1, -1),
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask.get("full_attention")
+                if isinstance(attention_mask, dict)
+                else attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=text_position_ids is not None and kwargs.get("is_causal", True),
+                packing_position_ids=text_position_ids,
+                axis_assignment=self._jetlong_axis_assignment,
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             # Prepare mask arguments
@@ -2272,14 +2335,13 @@ class Qwen2_5OmniTalkerModel(Qwen2_5OmniPreTrainedModel):
             }
             # Create the masks
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": None
+                if jetlong_context is not None and jetlong_context.active
+                else create_causal_mask(**mask_kwargs),
             }
             # The sliding window alternating layers are not always activated depending on the config
             if self.has_sliding_layers:
                 causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
-
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for i, decoder_layer in enumerate(self.layers):
             hidden_states = decoder_layer(
@@ -2294,6 +2356,8 @@ class Qwen2_5OmniTalkerModel(Qwen2_5OmniPreTrainedModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,

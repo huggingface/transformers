@@ -30,6 +30,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import (
     _preprocess_mask_arguments,
     blockwise_overlay,
@@ -39,6 +40,7 @@ from ...masking_utils import (
     maybe_pad_block_sequence_ids,
     sliding_window_overlay,
 )
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GenericForSequenceClassification, GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
@@ -338,6 +340,10 @@ class Gemma3Attention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(
+                attention_interface, kwargs, eligible=self.sliding_window is None
+            )
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -455,6 +461,7 @@ def _bidirectional_window_overlay(sliding_window: int) -> Callable[[int, int, in
 
 @auto_docstring
 class Gemma3TextModel(Gemma3PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: Gemma3TextConfig
     input_modalities = ("text",)
 
@@ -505,6 +512,33 @@ class Gemma3TextModel(Gemma3PreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        hidden_states = inputs_embeds
+        position_embeddings = {}
+        for layer_type in set(self.config.layer_types):
+            position_embeddings[layer_type] = self.rotary_emb(hidden_states, position_ids, layer_type)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if "full_attention" not in self.config.layer_types:
+                raise ValueError("Jet-Long requires a full-attention layer in the checkpoint.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask.get("full_attention")
+                if isinstance(attention_mask, dict)
+                else attention_mask,
+                padding_mask=kwargs.pop("jetlong_padding_mask", None),
+                cache=cache,
+                inv_freq=self.rotary_emb.full_attention_inv_freq,
+                rope_type=self.rotary_emb.rope_type["full_attention"],
+                attention_scaling=self.rotary_emb.full_attention_attention_scaling,
+                infer_packing=kwargs.get("is_causal", True) and not self.config.use_bidirectional_attention,
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             # Prepare mask arguments
@@ -523,15 +557,13 @@ class Gemma3TextModel(Gemma3PreTrainedModel):
 
             # Create the masks
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": None
+                if jetlong_context is not None
+                and jetlong_context.active
+                and not self.config.use_bidirectional_attention
+                else create_causal_mask(**mask_kwargs),
                 "sliding_attention": create_sliding_window_causal_mask(**sliding_mask_kwargs),
             }
-
-        # embed positions
-        hidden_states = inputs_embeds
-        position_embeddings = {}
-        for layer_type in set(self.config.layer_types):
-            position_embeddings[layer_type] = self.rotary_emb(hidden_states, position_ids, layer_type)
 
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
@@ -545,6 +577,8 @@ class Gemma3TextModel(Gemma3PreTrainedModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,
@@ -862,10 +896,13 @@ class Gemma3Model(Gemma3PreTrainedModel):
             )
             inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
 
-        # It may already have been prepared by e.g. `generate`
-        if not isinstance(causal_mask_mapping := attention_mask, dict):
+        text_config = self.config.get_text_config()
+        jetlong_enabled = text_config.context_extension is not None
+        # The text model handles ordinary padding. Image blocks still need the native visibility overlay.
+        causal_mask_mapping = attention_mask
+        if not isinstance(attention_mask, dict) and (not jetlong_enabled or token_type_ids is not None):
             mask_kwargs = {
-                "config": self.config.get_text_config(),
+                "config": text_config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
                 "cache": cache,
@@ -880,6 +917,10 @@ class Gemma3Model(Gemma3PreTrainedModel):
                 )
             else:
                 causal_mask_mapping = create_masks_for_generate(**mask_kwargs)
+            if jetlong_enabled and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
+                full_mask = causal_mask_mapping.get("full_attention")
+                if isinstance(full_mask, torch.Tensor) and full_mask.ndim == 4:
+                    kwargs["jetlong_padding_mask"] = attention_mask
 
         outputs = self.language_model(
             attention_mask=causal_mask_mapping,

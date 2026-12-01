@@ -1120,6 +1120,7 @@ class HYV4VLRotaryEmbedding(nn.Module):
 
 @auto_docstring
 class HYV4VLTextModel(HYV4VLPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: HYV4VLTextConfig
     input_modalities = ("text",)
 

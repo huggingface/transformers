@@ -30,7 +30,7 @@ import torch
 
 from ...utils import is_psutil_available
 from .cache import PagedAttentionCache
-from .cache_allocators import CachePool
+from .cache_allocators import FULL_ATTENTION, CachePool
 from .distributed import DistributedHelper
 from .requests import FutureRequestState, RequestState, RequestStatus
 from .scheduler import Scheduler
@@ -78,6 +78,7 @@ class OffloadingManager:
         # Bookkeeping defaults, valid whether or not the pool is allocated
         self._cpu_pool: CachePool | None = None
         self._cpu_views: dict[str, torch.Tensor] = {}
+        self._cpu_jetlong_rotary_ids: torch.Tensor | None = None
         self._request_id_to_cpu_blocks: dict[str, dict[str, list[int]]] = {}
 
         # Compute the size of the CPU swap pool in sectors
@@ -101,6 +102,13 @@ class OffloadingManager:
         for name, allocator in cache.cache_allocators.items():
             self._cpu_pool.set_blocks_per_sector(allocator.index, allocator.blocks_per_sector)
             self._cpu_views[name] = self._cpu_tensor.view(-1, allocator.bytes_per_block)
+        if cache._jetlong_rotary_ids is not None:
+            full_allocator = cache.cache_allocators[FULL_ATTENTION]
+            self._cpu_jetlong_rotary_ids = torch.empty(
+                (self._num_cpu_sectors * full_allocator.blocks_per_sector, full_allocator.tokens_per_page),
+                dtype=torch.int32,
+                pin_memory=True,
+            )
         logger.info(
             f"CPU swap pool initialized: {self._num_cpu_sectors} sectors "
             f"({self._cpu_tensor.numel() / 1024**3:.2f} GiB pinned)"
@@ -147,7 +155,12 @@ class OffloadingManager:
             )
 
         # The CPU pool mirrors the GPU sector geometry, so its capacity is expressed in whole sectors
-        return offload_bytes // self.cache.bytes_per_sector
+        return offload_bytes // (self.cache.bytes_per_sector + self.cache.jetlong_rotary_id_bytes_per_sector)
+
+    def _block_swap_views(self, name):
+        yield self.cache.cache_allocators[name]._copy_view, self._cpu_views[name]
+        if name == FULL_ATTENTION and self._cpu_jetlong_rotary_ids is not None:
+            yield self.cache._jetlong_rotary_ids, self._cpu_jetlong_rotary_ids
 
     def _stream_ctx(self):
         """Returns a context manager that runs enclosed ops on the compute stream, or a no-op when none is set."""
@@ -285,18 +298,17 @@ class OffloadingManager:
         # Single batched copy per allocator: a few non-blocking slice copies into a staging tensor, then one scatter
         # into the cache. All stream-ordered, so the host never waits and the next forward sees the data.
         with self._stream_ctx():
-            for name, allocator in self.cache.cache_allocators.items():
+            for name in self.cache.cache_allocators:
                 cpu_ids = all_cpu_ids[name]
                 if not cpu_ids:
                     continue
-                cpu_view = self._cpu_views[name]
-                staging = torch.empty(
-                    (len(cpu_ids), allocator.bytes_per_block), dtype=torch.uint8, device=self.cache.device
-                )
-                for start, offset, length in contiguous_runs(cpu_ids):
-                    staging[offset : offset + length].copy_(cpu_view[start : start + length], non_blocking=True)
                 gpu_ids = torch.as_tensor(all_gpu_ids[name], dtype=torch.long).to(self.cache.device, non_blocking=True)
-                allocator._copy_view.index_copy_(0, gpu_ids, staging)
+                runs = contiguous_runs(cpu_ids)
+                for gpu_view, cpu_view in self._block_swap_views(name):
+                    staging = gpu_view.new_empty((len(cpu_ids), *gpu_view.shape[1:]))
+                    for start, offset, length in runs:
+                        staging[offset : offset + length].copy_(cpu_view[start : start + length], non_blocking=True)
+                    gpu_view.index_copy_(0, gpu_ids, staging)
 
     def free_request_cpu_cache(self, state: RequestState) -> None:
         """Free CPU blocks for a single request (e.g., on cancellation)."""
@@ -378,16 +390,17 @@ class OffloadingManager:
 
         # One gather and a few pinned slice copies per allocator, all stream-ordered and non-blocking for the host
         with self._stream_ctx():
-            for name, allocator in self.cache.cache_allocators.items():
+            for name in self.cache.cache_allocators:
                 if not all_gpu_ids[name]:
                     continue
                 gpu_ids = torch.as_tensor(all_gpu_ids[name], dtype=torch.long).to(self.cache.device, non_blocking=True)
-                gathered_blocks = allocator._copy_view.index_select(0, gpu_ids)
-                cpu_view = self._cpu_views[name]
-                for start, offset, length in contiguous_runs(all_cpu_ids[name]):
-                    cpu_view[start : start + length].copy_(
-                        gathered_blocks[offset : offset + length], non_blocking=True
-                    )
+                runs = contiguous_runs(all_cpu_ids[name])
+                for gpu_view, cpu_view in self._block_swap_views(name):
+                    gathered_blocks = gpu_view.index_select(0, gpu_ids)
+                    for start, offset, length in runs:
+                        cpu_view[start : start + length].copy_(
+                            gathered_blocks[offset : offset + length], non_blocking=True
+                        )
 
         # No explicit sync needed: finish_request is a CPU op, and the next forward pass serializes on the same stream
         return {state.request_id for state in cpu_offloaded}

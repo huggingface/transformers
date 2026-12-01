@@ -35,7 +35,7 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache
+from .cache import PagedAttentionCache, jetlong_uses_changing_rope
 from .cache_allocators import SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
@@ -732,7 +732,10 @@ class ContinuousBatchingManager:
             device=model.device,
         )
         # This is an approximation until the cache is created: it will infer the correct value in cache.__init__
-        self._use_prefix_sharing = self.continuous_batching_config.allow_block_sharing
+        self._use_prefix_sharing = (
+            self.continuous_batching_config.allow_block_sharing
+            and not jetlong_uses_changing_rope(self.model.config.get_text_config())
+        )
 
         # For MPS, warn if the torch version is old enough to cause performance issues
         if self.model.device.type == "mps" and not is_torch_greater_or_equal("2.14", accept_dev=True):

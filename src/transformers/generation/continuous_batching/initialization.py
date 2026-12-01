@@ -56,6 +56,9 @@ def resolve_continuous_batching_config(
         )
 
     cb_config = deepcopy(cb_config)
+    if getattr(config, "context_extension", None) is not None:
+        # The native FlashAttention block-table operation does not apply the Jet-Long score rule.
+        cb_config.max_blocks_per_request = 0
 
     # Look at whether the user explicitly asked for the decode fast path before we assign a default value
     user_requested_decode_path = cb_config.max_blocks_per_request is not None

@@ -46,6 +46,7 @@ from ..dynamic_module_utils import (
     resolve_trust_remote_code,
 )
 from ..integrations.deepspeed import is_deepspeed_zero3_enabled
+from ..jetlong_context import is_jetlong_static_cache, jetlong_prefill_scope
 from ..masking_utils import create_masks_for_generate
 from ..pytorch_utils import move_to_device
 from ..tokenization_python import ExtensionsTrie
@@ -733,6 +734,7 @@ class GenerationMixin(ContinuousMixin):
             isinstance(cache, Cache)
             and cache.is_compileable
             and not all(cache.is_linear)
+            and self.config.get_text_config(decoder=True).context_extension is None
             and (attention_mask is None or attention_mask.ndim == 2)
         ):
             # Some models may overwrite the general one
@@ -759,6 +761,16 @@ class GenerationMixin(ContinuousMixin):
                 attention_mask = (
                     attention_mask.contiguous() if isinstance(attention_mask, torch.Tensor) else attention_mask
                 )
+        elif (
+            self.config.get_text_config(decoder=True).context_extension is not None
+            and is_jetlong_static_cache(cache)
+            and isinstance(attention_mask, torch.Tensor)
+            and attention_mask.ndim == 2
+        ):
+            # Keep the padding information Jet-Long needs for positions, but pass a fixed-shape mask to compiled decode.
+            mask_padding = cache.get_max_length() - attention_mask.shape[-1]
+            if mask_padding > 0:
+                attention_mask = torch.nn.functional.pad(attention_mask, (0, mask_padding))
 
         if attention_mask is not None:
             model_inputs[attention_mask_key] = attention_mask
@@ -2443,7 +2455,6 @@ class GenerationMixin(ContinuousMixin):
         # Override: honor `disable_compile` flag
         if generation_config.disable_compile:
             return False
-
         cache = model_kwargs.get("cache")
         # Base logic
         valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu"] or bool(
@@ -2456,6 +2467,20 @@ class GenerationMixin(ContinuousMixin):
         # layers are, but we don't want to ALWAYS compile when calling `generate`, so we check the type
         using_compilable_cache = cache is not None and cache.is_compileable and type(decoder_cache) is not DynamicCache
         can_compile = valid_hardware and using_compilable_cache
+        text_config = self.config.get_text_config(decoder=True)
+        if can_compile and text_config.context_extension is not None:
+            # Static dense positions can be updated at a fixed shape. Native dynamic RoPE still reads a mutable basis.
+            rope_params = getattr(text_config, "rope_parameters", None) or {}
+            rope_types = [
+                params.get("rope_type", "default")
+                for params in (rope_params, *rope_params.values())
+                if isinstance(params, dict)
+            ]
+            can_compile = (
+                is_jetlong_static_cache(decoder_cache)
+                and not decoder_cache.offloading
+                and all(rope_type != "longrope" and "dynamic" not in rope_type for rope_type in rope_types)
+            )
 
         # Exception 1: Some quantization methods do not support compilation
         if getattr(self, "hf_quantizer", None) is not None:
@@ -4029,6 +4054,7 @@ class GenerationMixin(ContinuousMixin):
         is_first_iteration = True  # to preserve the same API in the output as other generation methods
         outputs = None
         n_matches = 0
+        jetlong_enabled = self.config.get_text_config(decoder=True).context_extension is not None
 
         model_forward = (
             self.get_compiled_call(generation_config.compile_config)
@@ -4089,7 +4115,13 @@ class GenerationMixin(ContinuousMixin):
             # Note that the 1st iteration, i.e. prefill, is exempt of both compilation and expert implementation swap, as it
             # would be counter-productive
             if is_first_iteration:
-                outputs = self(**model_inputs)
+                cache = model_inputs.get("cache") if jetlong_enabled else None
+                fresh_cache = cache if cache is not None and cache.get_seq_length() == 0 else None
+                prompt_mask = model_kwargs.get(
+                    "decoder_attention_mask" if self.config.is_encoder_decoder else "attention_mask"
+                )
+                with jetlong_prefill_scope(fresh_cache, cur_len, prompt_mask):
+                    outputs = self(**model_inputs)
             else:
                 with self._optimize_model_for_decode():
                     outputs = model_forward(**model_inputs)
@@ -4395,27 +4427,30 @@ class GenerationMixin(ContinuousMixin):
                             )
 
             past_length = cache.get_seq_length()
-            for chunk_idx, input_chunk in enumerate(input_chunks):
-                current_length = past_length + input_chunk.shape[-1]
-                if attention_mask is not None:
-                    model_kwargs["attention_mask"] = attention_mask[:, :current_length]
-                if position_ids is not None:
-                    # Always slice on `seq-length` (last dim)
-                    model_kwargs["position_ids"] = position_ids[..., past_length:current_length]
-                # Up to the chunk end like the attention mask, for the models that read them by position
-                for key, token_type in token_types.items():
-                    model_kwargs[key] = token_type[..., :current_length]
-                model_inputs = self.prepare_inputs_for_generation(
-                    input_chunk, is_first_iteration=is_first_iteration, **model_kwargs
-                )
+            jetlong_enabled = self.config.get_text_config(decoder=True).context_extension is not None
+            fresh_cache = cache if jetlong_enabled and past_length == 0 else None
+            with jetlong_prefill_scope(fresh_cache, prefill_ids.shape[-1], attention_mask):
+                for chunk_idx, input_chunk in enumerate(input_chunks):
+                    current_length = past_length + input_chunk.shape[-1]
+                    if attention_mask is not None:
+                        model_kwargs["attention_mask"] = attention_mask[:, :current_length]
+                    if position_ids is not None:
+                        # Always slice on `seq-length` (last dim)
+                        model_kwargs["position_ids"] = position_ids[..., past_length:current_length]
+                    # Up to the chunk end like the attention mask, for the models that read them by position
+                    for key, token_type in token_types.items():
+                        model_kwargs[key] = token_type[..., :current_length]
+                    model_inputs = self.prepare_inputs_for_generation(
+                        input_chunk, is_first_iteration=is_first_iteration, **model_kwargs
+                    )
 
-                if chunk_mm_encoder_outputs[chunk_idx]:
-                    model_inputs["mm_encoder_outputs"] = chunk_mm_encoder_outputs[chunk_idx]
+                    if chunk_mm_encoder_outputs[chunk_idx]:
+                        model_inputs["mm_encoder_outputs"] = chunk_mm_encoder_outputs[chunk_idx]
 
-                outputs = model_forward(**model_inputs, return_dict=True)
+                    outputs = model_forward(**model_inputs, return_dict=True)
 
-                model_kwargs["cache"] = outputs.cache
-                past_length = current_length
+                    model_kwargs["cache"] = outputs.cache
+                    past_length = current_length
 
             # Recreate the kwargs based on the full length
             model_kwargs["attention_mask"] = attention_mask

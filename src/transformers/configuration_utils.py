@@ -32,6 +32,7 @@ from typing_extensions import dataclass_transform
 
 from . import __version__
 from .backbone_utils import consolidate_backbone_kwargs_to_config
+from .context_extension import validate_context_extension
 from .dynamic_module_utils import custom_object_save
 from .generation.configuration_utils import GenerationConfig
 from .integrations.heterogeneity import HeterogeneousConfigMixin
@@ -353,6 +354,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
             Whether or not the model should return a [`~transformers.utils.ModelOutput`] instead of a plain tuple.
         is_encoder_decoder (`bool`, *optional*, defaults to `False`):
             Whether the model is used as an encoder/decoder or not.
+        context_extension (`dict`, *optional*):
+            An opt-in context extension for supported self-attention layers. Jet-Long uses `type="jetlong"`,
+            `native_context_length` for the checkpoint's native context length, and an optional `local_window`
+            for the maximum near-token distance. The checkpoint's existing RoPE settings still apply.
         chunk_size_feed_forward (`int`, *optional*, defaults to `0`):
             The chunk size of all feed forward layers in the residual attention blocks. A chunk size of `0` means that
             the feed forward layer is not chunked. A chunk size of n means that the feed forward layer processes `n` <
@@ -419,6 +424,7 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
     dtype: str | torch.dtype | None = None
     chunk_size_feed_forward: int = 0
     is_encoder_decoder: bool = False
+    context_extension: dict | None = None
 
     # Fine-tuning task arguments
     id2label: dict[int, str] | dict[str, str] | None = None
@@ -426,6 +432,8 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
     problem_type: Literal["regression", "single_label_classification", "multi_label_classification"] | None = None
 
     def __post_init__(self, **kwargs):
+        self.context_extension = validate_context_extension(self.context_extension)
+
         # Initialize sub-configs with fallback to defaults if `None` is set
         if self.sub_configs_defaults:
             for key, specs in self.sub_configs_defaults.items():

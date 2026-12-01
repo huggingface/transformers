@@ -748,6 +748,8 @@ class HunYuanVLVisionTransformer(HunYuanVLPreTrainedModel):
 class HunYuanVLTextModel(HunYuanVLPreTrainedModel):
     """Dense text backbone used inside [`HunYuanVLModel`]."""
 
+    _jetlong_rotary_layout = "half_split"
+
     config: HunYuanVLTextConfig
     input_modalities = ("text",)
 

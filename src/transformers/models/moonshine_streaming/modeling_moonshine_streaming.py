@@ -760,6 +760,7 @@ class MoonshineStreamingDecoderLayer(GradientCheckpointingLayer):
 
 @auto_docstring
 class MoonshineStreamingDecoder(MoonshineStreamingPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     main_input_name = "input_ids"
     _can_record_outputs = {
         "attentions": OutputRecorder(MoonshineStreamingAttention, index=1, layer_name="self_attn"),

@@ -31,6 +31,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
+from ...jetlong_context import jetlong_mrope_axis_assignment
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -932,6 +933,8 @@ class Glm4vMoeTextModel(Glm4vMoePreTrainedModel):
         )
         self.norm = Glm4vMoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Glm4vMoeTextRotaryEmbedding(config=config)
+        if config.context_extension is not None:
+            self._jetlong_axis_assignment = jetlong_mrope_axis_assignment(self.rotary_emb)
 
         self.gradient_checkpointing = False
         # Initialize weights and apply final processing

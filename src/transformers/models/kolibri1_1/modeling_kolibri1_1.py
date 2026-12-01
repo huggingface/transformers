@@ -614,6 +614,8 @@ class Kolibri1_1RotaryEmbedding(nn.Module):
 
 @auto_docstring
 class Kolibri1_1Model(Kolibri1_1PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: Kolibri1_1Config):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

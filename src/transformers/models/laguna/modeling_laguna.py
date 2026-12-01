@@ -495,6 +495,8 @@ class LagunaPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class LagunaModel(LagunaPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: LagunaConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

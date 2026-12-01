@@ -22,6 +22,7 @@ from torch import nn
 
 from ... import initialization as init
 from ...cache_utils import Cache
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...utils import logging
 from ...utils.deprecation import deprecate_kwarg
@@ -124,6 +125,8 @@ class DiffLlamaAttention(LlamaAttention):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(attention_interface, kwargs)
         # The first call's weights are returned; the second's are mathematically identical
         # (shared Q/K). ``config.attention_dropout > 0`` is rejected in ``__init__`` because the
         # two calls cannot share a single softmax-dropout mask the way V-doubling did.

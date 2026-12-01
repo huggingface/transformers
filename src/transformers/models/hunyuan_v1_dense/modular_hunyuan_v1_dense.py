@@ -23,6 +23,7 @@ from transformers.utils import (
     logging,
 )
 
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
@@ -84,15 +85,27 @@ class HunYuanDenseV1Attention(LlamaAttention):
 
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-        query_states = self.query_layernorm(query_states)
-        key_states = self.key_layernorm(key_states)
+        jetlong_enabled = self.config.context_extension is not None
+        if not jetlong_enabled:
+            query_states = self.query_layernorm(query_states)
+            key_states = self.key_layernorm(key_states)
 
+        # Jet-Long caches pre-normalization keys so each rotary branch can apply the native learned weights.
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+
+        if jetlong_enabled:
+            if "jetlong_context" in kwargs:
+                kwargs["post_rotary_query_norm"] = self.query_layernorm
+                kwargs["post_rotary_key_norm"] = self.key_layernorm
+                attention_interface = select_jetlong_attention(attention_interface, kwargs)
+            else:
+                query_states = self.query_layernorm(query_states)
+                key_states = self.key_layernorm(key_states)
 
         attn_output, attn_weights = attention_interface(
             self,

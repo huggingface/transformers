@@ -30,6 +30,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
+from ...jetlong_context import jetlong_mrope_axis_assignment
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GenericForSequenceClassification, GradientCheckpointingLayer
@@ -407,6 +408,8 @@ class CohereCompassPreTrainedModel(PreTrainedModel):
 class CohereCompassTextModel(CohereCompassPreTrainedModel):
     """Unified text decoder. Plain (2D) for text-only checkpoints; 3D mrope + DeepStack for VL."""
 
+    _jetlong_rotary_layout = "half_split"
+
     config: CohereCompassTextConfig
     input_modalities = ("text",)
 
@@ -423,6 +426,8 @@ class CohereCompassTextModel(CohereCompassPreTrainedModel):
 
         self.rotary_emb = CohereCompassRotaryEmbedding(config)
         self.gradient_checkpointing = False
+        if config.context_extension is not None:
+            self._jetlong_axis_assignment = jetlong_mrope_axis_assignment(self.rotary_emb)
 
         # Initialize weights and apply final processing
         self.post_init()

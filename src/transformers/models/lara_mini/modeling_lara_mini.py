@@ -931,6 +931,7 @@ class LaraMiniDecoderLayer(GradientCheckpointingLayer):
 
         # Token Mixer
         if self.block_type == "linear_attention":
+            kwargs.pop("jetlong_context", None)
             hidden_states = self.linear_attn(
                 hidden_states=hidden_states,
                 cache=cache,

@@ -13,8 +13,9 @@
 # limitations under the License.
 import inspect
 import warnings
+from array import array
 from math import ceil, lcm
-from typing import Any
+from typing import Any, NamedTuple, cast
 
 import torch
 
@@ -40,6 +41,27 @@ ATTN_TYPE_TO_ALLOCATOR = {
     FULL_ATTENTION: FullAttentionCacheAllocator,
     SLIDING_ATTENTION: SlidingAttentionCacheAllocator,
 }
+
+
+class JetLongPagedBatch(NamedTuple):
+    cu_queries: torch.Tensor
+    cu_keys: torch.Tensor
+    prompt_lengths: torch.Tensor
+    key_length: int
+    read_index: torch.Tensor
+    write_index: torch.Tensor
+    varying_groups: tuple[int, ...]
+    active: bool = True
+
+
+def jetlong_uses_changing_rope(config: PreTrainedConfig) -> bool:
+    """Return whether Jet-Long needs to retain the native basis of cached keys."""
+    if getattr(config, "context_extension", None) is None:
+        return False
+    parameters = getattr(config, "rope_parameters", None) or {}
+    full_parameters = parameters.get(FULL_ATTENTION, parameters) or {}
+    rope_type = full_parameters.get("rope_type") or "default"
+    return rope_type == "longrope" or "dynamic" in rope_type
 
 
 def group_layers_by_attn_type(config: PreTrainedConfig) -> dict[str, list[int]]:
@@ -116,6 +138,8 @@ class PagedAttentionCache:
     so we would like to thank the vLLM team and the Jenga authors for their work.
     """
 
+    _jetlong_rotary_ids: torch.Tensor | None = None
+
     def __init__(
         self,
         config: PreTrainedConfig,
@@ -140,6 +164,12 @@ class PagedAttentionCache:
         self.config = config
         self.dtype = dtype
         self.device = device
+        self._jetlong_batch: JetLongPagedBatch | None = None
+        self.track_jetlong_rotary = jetlong_uses_changing_rope(config)
+        self.jetlong_rotary_id_bytes_per_sector = 0
+        self.allow_block_sharing = continuous_batching_config.allow_block_sharing
+        policy = config.context_extension
+        self._jetlong_native_length = policy["native_context_length"] if policy is not None else None
         self.max_blocks_per_request = continuous_batching_config.max_blocks_per_request or 0  # if not resolved, off
 
         # If the KV heads are TP'ed, each KV head is dispatched to a different GPU, so the effective number of KV heads
@@ -170,6 +200,21 @@ class PagedAttentionCache:
         # cache allocator block sizes AND a default alignment of 128 bytes
         self.bytes_per_sector = lcm(*(ca.bytes_per_block for ca in self.cache_allocators.values()), 128)
 
+        jetlong_rotary_bytes_per_sector = 0
+        if self.track_jetlong_rotary:
+            full_allocator = self.cache_allocators[FULL_ATTENTION]
+            rotary_slots_per_sector = (
+                self.bytes_per_sector // full_allocator.bytes_per_block * full_allocator.tokens_per_page
+            )
+            self.jetlong_rotary_id_bytes_per_sector = torch.int32.itemsize * rotary_slots_per_sector
+            # A Dynamic RoPE basis can change at every position. Account for the basis table, including both
+            # tensors during geometric growth, and one gathered FP32 basis per readable token.
+            rotary_width = getattr(config, "qk_rope_head_dim", None) or find_head_dim(config)
+            basis_bytes = rotary_width // 2 * max(torch.float32.itemsize, dtype.itemsize)
+            jetlong_rotary_bytes_per_sector = (
+                self.jetlong_rotary_id_bytes_per_sector + 4 * basis_bytes * rotary_slots_per_sector
+            )
+
         # We plan for the "worst" sector, ie. the one with the most tokens and so the biggest index tensor
         self.tokens_per_sector = max(
             (self.bytes_per_sector // ca.bytes_per_block) * ca.tokens_per_page for ca in self.cache_allocators.values()
@@ -188,6 +233,7 @@ class PagedAttentionCache:
             attn_types=list(self.cache_allocators.keys()),
             model_supports_logits_to_keep=model_supports_logits_to_keep,
             kv_tp_size=kv_tp_size,
+            jetlong_rotary_bytes_per_sector=jetlong_rotary_bytes_per_sector,
         ).infer_max_batch_tokens_and_num_sectors()
 
         # For TP, align max_batch_tokens and num_blocks to the minimal value across the TP group
@@ -210,11 +256,21 @@ class PagedAttentionCache:
         # Distribute the cache across all allocators
         for allocator in self.cache_allocators.values():
             allocator.register_cache_tensor(self.bytes_per_sector, non_trash_bytes, self.cache_tensor, self.pool)
+        if self.track_jetlong_rotary:
+            full_allocator = self.cache_allocators[FULL_ATTENTION]
+            rows = full_allocator._copy_view.shape[0]
+            self._jetlong_rotary_ids = torch.zeros(
+                (rows, full_allocator.tokens_per_page), dtype=torch.int32, device=self.device
+            )
+            self._jetlong_bases: torch.Tensor | None = None
+            self._jetlong_basis_ids: dict[tuple[float, str, bytes], int] = {}
+            self._jetlong_basis_scales: list[float] = []
+            self._jetlong_uniform_scale = True
 
         # Block and prefix sharing
-        self.allow_block_sharing = continuous_batching_config.allow_block_sharing
         allocators_can_share = all(ca.use_block_sharing for ca in self.cache_allocators.values())
-        self.use_prefix_sharing = allocators_can_share and self.allow_block_sharing
+        # A fork inherits the exact basis of its parent. Independent prefixes can have different basis histories.
+        self.use_prefix_sharing = allocators_can_share and self.allow_block_sharing and not self.track_jetlong_rotary
 
         # Helper attribute: the cache capacity expressed in whole-model blocks
         self.num_blocks = non_trash_bytes // bytes_per_block
@@ -257,6 +313,70 @@ class PagedAttentionCache:
         if allocators == [SLIDING_ATTENTION]:
             return self.cache_allocators[SLIDING_ATTENTION].sliding_window  # type: ignore
         return None
+
+    def record_jetlong_rotary_basis(
+        self, inv_freq: torch.Tensor, attention_scaling: float, key_valid: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Write the basis of this forward's keys and gather the bases of the returned KV rows."""
+        batch = self._jetlong_batch
+        rotary_ids = self._jetlong_rotary_ids
+        if batch is None or rotary_ids is None:
+            raise ValueError("Jet-Long requires rotary metadata for a paged cache with a changing native basis.")
+
+        # LongRoPE can overwrite inv_freq in place. Intern exact values, independently of the native buffer.
+        basis_type = "d" if inv_freq.dtype == torch.float64 else "f"
+        identity = (attention_scaling, basis_type, array(basis_type, inv_freq.detach().tolist()).tobytes())
+        basis_id = self._jetlong_basis_ids.get(identity)
+        if basis_id is None:
+            basis_id = len(self._jetlong_basis_ids)
+            old_bases = self._jetlong_bases
+            if old_bases is not None and old_bases.shape[1] != inv_freq.numel():
+                raise ValueError("Jet-Long cannot change the native rotary width of a populated paged cache.")
+            # Native initialization and a later dynamic update may use different floating dtypes.
+            basis_dtype = torch.promote_types(torch.float32, inv_freq.dtype)
+            capacity = 0 if old_bases is None else old_bases.shape[0]
+            if old_bases is not None:
+                basis_dtype = torch.promote_types(basis_dtype, old_bases.dtype)
+            if old_bases is None or basis_id == capacity or basis_dtype != old_bases.dtype:
+                capacity = max(2, capacity * 2) if basis_id == capacity else capacity
+                self._jetlong_bases = inv_freq.new_empty((capacity, inv_freq.numel()), dtype=basis_dtype)
+                if old_bases is not None:
+                    self._jetlong_bases[:basis_id].copy_(old_bases[:basis_id])
+            self._jetlong_bases[basis_id].copy_(inv_freq)
+            self._jetlong_basis_ids[identity] = basis_id
+            if self._jetlong_basis_scales and attention_scaling != self._jetlong_basis_scales[0]:
+                self._jetlong_uniform_scale = False
+            self._jetlong_basis_scales.append(attention_scaling)
+
+        # Both full-attention layouts index into the first layer's page in each physical block. The rotary
+        # metadata needs just one row per block because all its layers write the same native basis.
+        allocator = self.cache_allocators[FULL_ATTENTION]
+        stride, page_size = allocator.block_physical_stride, allocator.tokens_per_page
+        write_index = batch.write_index
+        write_slots = (write_index // stride) * page_size + write_index % stride
+        rotary_ids.flatten().index_fill_(0, write_slots, basis_id)
+        if not batch.active or batch.read_index.numel() == 0 or len(self._jetlong_basis_ids) == 1:
+            return None, None
+
+        read_index = batch.read_index
+        read_slots = (read_index // stride) * page_size + read_index % stride
+        previous_ids = rotary_ids.flatten().index_select(0, read_slots)
+        # The basis table is populated before its IDs are registered.
+        previous_freq = cast(torch.Tensor, self._jetlong_bases).index_select(0, previous_ids)
+        gain = None
+        if not self._jetlong_uniform_scale:
+            ratios = [
+                1.0 if scale == attention_scaling else attention_scaling / scale if scale else float("inf")
+                for scale in self._jetlong_basis_scales
+            ]
+            gain_dtype = torch.float64 if inv_freq.dtype == torch.float64 else torch.float32
+            gains = torch.tensor(ratios, device=inv_freq.device, dtype=gain_dtype)
+            gain = gains.index_select(0, previous_ids).masked_fill(~key_valid, 1)
+            torch._assert_async(
+                gain.isfinite().all(),
+                "Jet-Long cannot recover a nonzero rotary amplitude from keys cached with zero amplitude.",
+            )
+        return previous_freq, gain
 
     def _infer_max_decode_fast_path_length(self) -> int:
         """Infers the maximum length of a request for it to be eligible for the decode fast path. If any of the
@@ -335,10 +455,12 @@ class PagedAttentionCache:
             return 0
 
         # Loop over all allocators to find the longest prefix match by all
+        native_length = getattr(self, "_jetlong_native_length", None)
+        prompt_group = (len(prompt_ids) - 1) // native_length + 1 if native_length and prompt_ids else None
         prefix_len = 2**32 - 1  # ~inf
         all_matched_blocks = {}
         for name, allocator in self.cache_allocators.items():
-            matched_blocks = allocator.match_prefix_blocks(prompt_ids)
+            matched_blocks = allocator.match_prefix_blocks(prompt_ids, initial_hash=prompt_group)
             # Stop if there was no prefill match
             if not matched_blocks:
                 prefix_len = 0
@@ -373,11 +495,19 @@ class PagedAttentionCache:
         available for de-duplication."""
         # The status can be FINISHED in async mode, because batch N+1 offloaded the request before batch N was over:
         # the block table no longer exists in that case
-        if not self.allow_block_sharing or not complete_blocks or state.status == RequestStatus.FINISHED:
+        if not self.use_prefix_sharing or not complete_blocks or state.status == RequestStatus.FINISHED:
             return
         token_ids = state.initial_tokens + state.generated_tokens
+        prompt_group = None
+        if native_length := getattr(self, "_jetlong_native_length", None):
+            prompt_length = state._true_initial_tokens or len(state.initial_tokens)
+            prompt_group = (prompt_length - 1) // native_length + 1
+            # Prompt-only lookup assumes a single group. Later generated blocks can have a different score rule.
+            token_ids = token_ids[: prompt_group * native_length]
         for name, new_complete_blocks in complete_blocks.items():
-            self.cache_allocators[name].mark_complete_blocks(state.request_id, token_ids, new_complete_blocks)
+            self.cache_allocators[name].mark_complete_blocks(
+                state.request_id, token_ids, new_complete_blocks, initial_hash=prompt_group
+            )
 
     def evict_cached_blocks(self) -> bool:
         """Evicts all the blocks kept cached for de-duplication, returning them to the pool. Returns True if any block
@@ -500,6 +630,11 @@ class PagedAttentionCache:
         for name, (src_blocks, dst_blocks) in copy_src_and_dst.items():
             if src_blocks:
                 self.cache_allocators[name].copy_blocks(src_blocks, dst_blocks)
+                if name == FULL_ATTENTION and self._jetlong_rotary_ids is not None:
+                    source = torch.tensor(src_blocks, dtype=torch.long, device=self.device)
+                    destination = torch.tensor(dst_blocks, dtype=torch.long, device=self.device)
+                    bases = self._jetlong_rotary_ids.index_select(0, source)
+                    self._jetlong_rotary_ids.index_copy_(0, destination, bases)
 
     def compute_free_capacity(self, relative: bool = True) -> int | float:
         """Returns the free capacity of the cache in bytes or as a percentage of the total capacity."""
@@ -576,6 +711,7 @@ class PagedAttentionMemoryHandler:
         attn_types: list[str],
         model_supports_logits_to_keep: bool = False,
         kv_tp_size: int = 1,
+        jetlong_rotary_bytes_per_sector: int = 0,
     ) -> None:
         """Initialize the memory handler with the model configuration, the continuous batching configuration, the data
         type of the activation and the cache, the sector geometry computed by the PagedAttentionCache, and the tensor
@@ -589,7 +725,8 @@ class PagedAttentionMemoryHandler:
         self.bytes_per_sector = bytes_per_sector
         self.tokens_per_sector = tokens_per_sector
         self.bytes_per_block = bytes_per_block
-        self.trash_bytes = 2 * bytes_per_sector  # the two trash sectors at the start of the cache tensor
+        self.jetlong_rotary_bytes_per_sector = jetlong_rotary_bytes_per_sector
+        self.trash_bytes = 2 * (bytes_per_sector + jetlong_rotary_bytes_per_sector)
         self.num_groups = len(attn_types)
 
         # Under tensor parallelism each rank holds 1 / tp_size of the heads, in the cache and in the activations.
@@ -670,7 +807,11 @@ class PagedAttentionMemoryHandler:
     @property
     def bytes_per_cache_sector(self) -> int:
         """The total memory cost of one cache sector: the sector itself plus the per-cache-token tensors it entails."""
-        return self.bytes_per_sector + self.tokens_per_sector * self.bytes_per_cache_token
+        return (
+            self.bytes_per_sector
+            + self.jetlong_rotary_bytes_per_sector
+            + self.tokens_per_sector * self.bytes_per_cache_token
+        )
 
     @property
     def fixed_overhead_bytes(self) -> int:

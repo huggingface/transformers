@@ -425,6 +425,7 @@ class MuseGlimmerTextNormedEmbedding(nn.Embedding):
 
 @auto_docstring
 class MuseGlimmerTextModel(MuseGlimmerPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: MuseGlimmerTextConfig
     _can_record_outputs = {
         "hidden_states": MuseGlimmerTextDecoderLayer,

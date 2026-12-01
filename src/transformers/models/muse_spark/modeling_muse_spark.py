@@ -569,6 +569,7 @@ class MuseSparkTextNormedEmbedding(nn.Embedding):
 
 @auto_docstring
 class MuseSparkTextModel(MuseSparkPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: MuseSparkTextConfig
     _can_record_outputs = {
         "hidden_states": MuseSparkTextDecoderLayer,

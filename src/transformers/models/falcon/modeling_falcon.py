@@ -25,8 +25,10 @@ from ... import initialization as init
 from ...activations import get_activation
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import flash_attn_supports_top_left_mask, is_flash_attn_available
+from ...modeling_jetlong import jetlong_attention_forward
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPastAndCrossAttentions,
@@ -297,6 +299,20 @@ class FalconAttention(nn.Module):
         # batch_size, seq_length, num_heads, head_dim -> batch_size, seq_length, num_heads * head_dim
         return x.reshape(batch_size, seq_length, self.num_heads * self.head_dim)
 
+    def _jetlong_attention(self, query, key, value, context, output_attentions, dropout=0.0):
+        output, weights = jetlong_attention_forward(
+            self,
+            query,
+            key,
+            value,
+            None,
+            jetlong_context=context,
+            scaling=self.head_dim**-0.5,
+            dropout=dropout,
+            output_attentions=output_attentions,
+        )
+        return self.dense(output.flatten(-2)), weights
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -326,6 +342,9 @@ class FalconAttention(nn.Module):
 
         if layer_past is not None:
             key_layer, value_layer = layer_past.update(key_layer, value_layer, self.layer_idx)
+
+        if (context := kwargs.get("jetlong_context")) is not None:
+            return self._jetlong_attention(query_layer, key_layer, value_layer, context, output_attentions)
 
         kv_length = key_layer.shape[-2]
 
@@ -455,6 +474,16 @@ class FalconFlashAttention2(FalconAttention):
 
         if layer_past is not None:
             key_layer, value_layer = layer_past.update(key_layer, value_layer, self.layer_idx)
+
+        if (context := kwargs.get("jetlong_context")) is not None:
+            return self._jetlong_attention(
+                query_layer,
+                key_layer,
+                value_layer,
+                context,
+                output_attentions,
+                dropout=self.config.attention_dropout if self.training else 0.0,
+            )
 
         # TODO: These transpose are quite inefficient but Flash Attention requires the layout [batch_size, sequence_length, num_heads, head_dim]. We would need to refactor the KV cache
         # to be able to avoid many of these transpose/reshape/view.
@@ -594,6 +623,7 @@ class FalconDecoderLayer(GradientCheckpointingLayer):
             use_cache=use_cache,
             output_attentions=output_attentions,
             position_embeddings=position_embeddings,
+            jetlong_context=kwargs.get("jetlong_context"),
         )
 
         if not self.config.new_decoder_architecture:
@@ -750,15 +780,35 @@ class FalconModel(FalconPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        causal_mask = create_causal_mask(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-            # Always materialize the mask so alibi can be added onto it below.
-            allow_is_causal_skip=False,
-        )
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if self.use_alibi:
+                raise ValueError("Jet-Long requires a Falcon checkpoint with RoPE.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=batch_size,
+                attention_mask=attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+            )
+        use_jetlong = jetlong_context is not None and jetlong_context.active
+        causal_mask = None
+        if not use_jetlong:
+            causal_mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+                # Always materialize the mask so alibi can be added onto it below.
+                allow_is_causal_skip=False,
+            )
         if alibi is not None and causal_mask is not None and causal_mask.ndim == 4:
             min_dtype = torch.finfo(inputs_embeds.dtype).min
 
@@ -776,9 +826,6 @@ class FalconModel(FalconPreTrainedModel):
                 min_dtype,
             )
 
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
-
         all_self_attentions = () if output_attentions else None
         all_hidden_states = () if output_hidden_states else None
 
@@ -795,6 +842,7 @@ class FalconModel(FalconPreTrainedModel):
                 output_attentions=output_attentions,
                 alibi=alibi,
                 position_embeddings=position_embeddings,
+                jetlong_context=jetlong_context if use_jetlong else None,
             )
 
             hidden_states = outputs[0]
@@ -803,6 +851,8 @@ class FalconModel(FalconPreTrainedModel):
 
         # Add last hidden state
         hidden_states = self.ln_f(hidden_states)
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
 
         if output_hidden_states:
             all_hidden_states = all_hidden_states + (hidden_states,)

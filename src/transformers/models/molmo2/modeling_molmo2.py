@@ -627,6 +627,7 @@ class Molmo2Adapter(Molmo2PreTrainedModel):
 
 @auto_docstring
 class Molmo2TextModel(Molmo2PreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: Molmo2TextConfig
 
     def __init__(self, config: Molmo2TextConfig):

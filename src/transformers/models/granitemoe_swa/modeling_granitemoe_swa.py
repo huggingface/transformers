@@ -481,6 +481,8 @@ class GraniteMoeSWARotaryEmbedding(nn.Module):
 
 @auto_docstring
 class GraniteMoeSWAModel(GraniteMoeSWAPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: GraniteMoeSWAConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id

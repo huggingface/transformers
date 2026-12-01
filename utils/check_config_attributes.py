@@ -352,6 +352,7 @@ ATTRIBUTES_TO_ALLOW = (
     "transformers_version",
     "architectures",
     "chunk_size_feed_forward",
+    r"^context_extension$",  # Validated by PreTrainedModel and consumed by supported attention adapters.
     "dtype",
     "id2label",
     "label2id",

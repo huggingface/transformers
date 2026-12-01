@@ -715,6 +715,7 @@ class MiniMaxM3VLPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class MiniMaxM3VLTextModel(MiniMaxM3VLPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: MiniMaxM3VLTextConfig
 
     def __init__(self, config: MiniMaxM3VLTextConfig):

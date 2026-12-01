@@ -21,6 +21,7 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
+from ...jetlong_context import commit_jetlong_context, jetlong_mrope_axis_assignment, prepare_jetlong_context
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_layers import (
     GenericForSequenceClassification,
@@ -415,6 +416,7 @@ class Qwen3_5DecoderLayer(GradientCheckpointingLayer):
 
         # Token Mixer
         if self.block_type == "linear_attention":
+            kwargs.pop("jetlong_context", None)
             hidden_states = self.linear_attn(
                 hidden_states=hidden_states,
                 cache=cache,
@@ -529,6 +531,8 @@ class Qwen3_5TextModel(Qwen3NextModel):
     def __init__(self, config: Qwen3_5TextConfig):
         super().__init__(config)
         self.rotary_emb = Qwen3_5TextRotaryEmbedding(config=config)
+        if config.context_extension is not None:
+            self._jetlong_axis_assignment = jetlong_mrope_axis_assignment(self.rotary_emb)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -564,6 +568,32 @@ class Qwen3_5TextModel(Qwen3NextModel):
         else:
             text_position_ids = None
 
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if "full_attention" not in self.config.layer_types:
+                raise ValueError("Jet-Long requires a full-attention layer in the checkpoint.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids.expand(3, -1, -1),
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask.get("full_attention")
+                if isinstance(attention_mask, dict)
+                else attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.inv_freq,
+                rope_type=self.rotary_emb.rope_type,
+                attention_scaling=self.rotary_emb.attention_scaling,
+                infer_packing=text_position_ids is not None and kwargs.get("is_causal", True),
+                packing_position_ids=text_position_ids,
+                axis_assignment=self._jetlong_axis_assignment,
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             # Prepare mask arguments
             mask_kwargs = {
@@ -575,12 +605,11 @@ class Qwen3_5TextModel(Qwen3NextModel):
             }
             # Create the masks
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": None
+                if jetlong_context is not None and jetlong_context.active
+                else create_causal_mask(**mask_kwargs),
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
-
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
@@ -595,6 +624,8 @@ class Qwen3_5TextModel(Qwen3NextModel):
 
         hidden_states = self.norm(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,

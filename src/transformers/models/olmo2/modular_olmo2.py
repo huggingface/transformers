@@ -26,6 +26,7 @@ from huggingface_hub.dataclasses import strict
 from transformers.utils.generic import TransformersKwargs
 
 from ...cache_utils import Cache
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import auto_docstring, logging
@@ -146,6 +147,8 @@ class Olmo2Attention(OlmoAttention):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(attention_interface, kwargs)
 
         attn_output, attn_weights = attention_interface(
             self,

@@ -27,7 +27,9 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -37,6 +39,10 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from .configuration_codegen import CodeGenConfig
+
+
+def _rotary_inv_freq(dim: int, device: torch.device | None = None) -> torch.Tensor:
+    return 1.0 / (10000 ** (torch.arange(0, dim, 2, dtype=torch.int64, device=device) / dim))
 
 
 def create_sinusoidal_positions(num_pos: int, dim: int) -> torch.Tensor:
@@ -50,13 +56,25 @@ class CodeGenRotaryEmbedding(nn.Module):
         super().__init__()
         self.max_positions = config.max_position_embeddings
         self.pos_embd_dim = config.rotary_dim or config.hidden_size
+        self._jetlong_enabled = config.context_extension is not None
         self.embed_positions = nn.Buffer(
             create_sinusoidal_positions(self.max_positions, self.pos_embd_dim), persistent=False
         )
 
+    def _position_embeddings(self, position_ids: torch.LongTensor) -> torch.Tensor:
+        if self._jetlong_enabled and (
+            torch.compiler.is_compiling() or (position_ids >= self.max_positions).any().item()
+        ):
+            within_table = position_ids < self.max_positions
+            cached = self.embed_positions[position_ids.masked_fill(~within_table, 0)]
+            phase = position_ids[..., None].float() * _rotary_inv_freq(self.pos_embd_dim, position_ids.device)
+            extended = torch.cat((phase.sin(), phase.cos()), dim=-1).to(cached.dtype)
+            return torch.where(within_table[..., None], cached, extended)
+        return self.embed_positions[position_ids]
+
     def forward(self, x: torch.Tensor, position_ids: torch.LongTensor) -> tuple[torch.Tensor, torch.Tensor]:
         # The original implementation applies rotary embeddings in fp32
-        sincos = self.embed_positions[position_ids]
+        sincos = self._position_embeddings(position_ids)
         sin, cos = torch.split(sincos, sincos.shape[-1] // 2, dim=-1)
         return sin, cos
 
@@ -167,6 +185,8 @@ class CodeGenAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(attention_interface, kwargs)
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -322,14 +342,6 @@ class CodeGenModel(CodeGenPreTrainedModel):
             position_ids = torch.arange(seq_length, device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        causal_mask = create_causal_mask(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-            position_ids=position_ids,
-        )
-
         hidden_states = inputs_embeds
 
         if token_type_ids is not None:
@@ -338,6 +350,31 @@ class CodeGenModel(CodeGenPreTrainedModel):
 
         hidden_states = self.drop(hidden_states)
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=hidden_states.shape[0],
+                attention_mask=attention_mask,
+                cache=cache,
+                inv_freq=_rotary_inv_freq(self.rotary_emb.pos_embd_dim, position_ids.device),
+                rotary_layout="interleaved",
+                infer_packing=kwargs.get("is_causal", True),
+            )
+        if jetlong_context is not None and jetlong_context.active:
+            kwargs["jetlong_context"] = jetlong_context
+            causal_mask = None
+        else:
+            causal_mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
 
         for block in self.h:
             hidden_states = block(
@@ -352,6 +389,8 @@ class CodeGenModel(CodeGenPreTrainedModel):
 
         hidden_states = self.ln_f(hidden_states)
 
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,

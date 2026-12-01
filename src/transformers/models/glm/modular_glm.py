@@ -23,6 +23,7 @@ from ..llama.modeling_llama import (
     LlamaForCausalLM,
     LlamaForSequenceClassification,
     LlamaForTokenClassification,
+    LlamaModel,
     LlamaRotaryEmbedding,
 )
 from ..phi3.modeling_phi3 import Phi3MLP
@@ -112,6 +113,10 @@ class GlmAttention(LlamaAttention):
     def __init__(self, config: GlmConfig, layer_idx: int | None = None):
         super().__init__(config, layer_idx)
         self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
+
+
+class GlmModel(LlamaModel):
+    _jetlong_rotary_layout = "interleaved"
 
 
 class GlmForCausalLM(LlamaForCausalLM):

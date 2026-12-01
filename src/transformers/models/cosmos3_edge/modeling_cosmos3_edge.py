@@ -29,6 +29,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_causal_mask
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
@@ -239,6 +240,10 @@ class Cosmos3EdgeTextAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(
+                attention_interface, kwargs, eligible=getattr(self, "sliding_window", None) is None
+            )
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -631,6 +636,7 @@ class Cosmos3EdgePreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class Cosmos3EdgeTextModel(Cosmos3EdgePreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: Cosmos3EdgeTextConfig
     input_modalities = ("text",)
 

@@ -30,7 +30,9 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...generation import GenerationMixin
+from ...jetlong_context import commit_jetlong_context, prepare_jetlong_context
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
+from ...modeling_jetlong import select_jetlong_attention
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
@@ -1227,6 +1229,10 @@ class Gemma3nTextAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        if "jetlong_context" in kwargs:
+            attention_interface = select_jetlong_attention(
+                attention_interface, kwargs, eligible=self.layer_type == "full_attention"
+            )
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -1563,6 +1569,7 @@ class Gemma3nRotaryEmbedding(nn.Module):
 
 @auto_docstring(custom_intro="The base Gemma 3n language model without a language modeling head.")
 class Gemma3nTextModel(Gemma3nPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
     config: Gemma3nTextConfig
     input_modalities = ("text",)
 
@@ -1659,22 +1666,6 @@ class Gemma3nTextModel(Gemma3nPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        # It may already have been prepared by e.g. `generate`
-        if not isinstance(causal_mask_mapping := attention_mask, dict):
-            # Prepare mask arguments
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": position_ids,
-            }
-            # Create the masks
-            causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-            }
-
         # embed positions
         hidden_states_0 = inputs_embeds
 
@@ -1695,6 +1686,41 @@ class Gemma3nTextModel(Gemma3nPreTrainedModel):
         position_embeddings = {}
         for layer_type in set(self.config.layer_types):
             position_embeddings[layer_type] = self.rotary_emb(hidden_states, position_ids, layer_type)
+
+        jetlong_context = None
+        if self.config.context_extension is not None:
+            if "full_attention" not in self.config.layer_types:
+                raise ValueError("Jet-Long requires a full-attention layer with RoPE.")
+            jetlong_context = prepare_jetlong_context(
+                self.config.context_extension,
+                position_ids,
+                flash_attention_kwargs=kwargs,
+                batch_size=inputs_embeds.shape[0],
+                attention_mask=attention_mask.get("full_attention")
+                if isinstance(attention_mask, dict)
+                else attention_mask,
+                cache=cache,
+                inv_freq=self.rotary_emb.full_attention_inv_freq,
+                rope_type=self.rotary_emb.rope_type["full_attention"],
+                attention_scaling=self.rotary_emb.full_attention_attention_scaling,
+            )
+        use_jetlong = jetlong_context is not None and jetlong_context.active
+        if use_jetlong:
+            kwargs["jetlong_context"] = jetlong_context
+
+        # It may already have been prepared by e.g. `generate`
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": None if use_jetlong else create_causal_mask(**mask_kwargs),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+            }
 
         # Initialize as empty storage and it will be filled in the right layers.
         shared_kv_states = KVSharingDict()
@@ -1729,6 +1755,8 @@ class Gemma3nTextModel(Gemma3nPreTrainedModel):
         hidden_states = torch.stack(temp_hidden_states)
         hidden_states = torch.mean(hidden_states, dim=0)
         hidden_states = self.norm(hidden_states)
+        if jetlong_context is not None:
+            commit_jetlong_context(cache, jetlong_context)
 
         return BaseModelOutputWithPast(
             last_hidden_state=hidden_states,

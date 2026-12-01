@@ -426,6 +426,8 @@ class OpenAIPrivacyFilterPreTrainedModel(PreTrainedModel):
 
 @auto_docstring
 class OpenAIPrivacyFilterModel(OpenAIPrivacyFilterPreTrainedModel):
+    _jetlong_rotary_layout = "half_split"
+
     def __init__(self, config: OpenAIPrivacyFilterConfig):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
