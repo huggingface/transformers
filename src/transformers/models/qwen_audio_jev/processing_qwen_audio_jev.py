@@ -21,12 +21,11 @@ import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import torch
-
 from ...feature_extraction_utils import BatchFeature
 from ...processing_utils import ProcessorMixin
 from ...utils import auto_docstring
 from ...utils.hub import cached_file
+from ...utils.import_utils import requires
 from ..auto.tokenization_auto import AutoTokenizer
 from .protocol import bundle_for, decision_token_id, normalize_request
 
@@ -113,6 +112,7 @@ class QwenAudioJevProcessor(ProcessorMixin):
         windows, tail = divmod(frames, self.window_size)
         return windows * ((self.window_size + rate - 1) // rate) + (tail + rate - 1) // rate
 
+    @requires(backends=("torch",))
     @auto_docstring
     def __call__(self, request, *, base_dir=None, return_tensors="pt"):
         r"""
@@ -124,6 +124,8 @@ class QwenAudioJevProcessor(ProcessorMixin):
         Returns:
             [`BatchFeature`]: Token IDs, audio features and positions for one decision.
         """
+        import torch
+
         if return_tensors != "pt":
             raise ValueError("QwenAudioJevProcessor returns PyTorch tensors")
         if isinstance(request, (str, Path)):
