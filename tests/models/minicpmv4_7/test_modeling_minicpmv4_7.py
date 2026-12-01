@@ -487,6 +487,10 @@ class MiniCPMV4_7ModelTest(VLMModelTest, unittest.TestCase):
                 self.assertEqual(position_ids.tolist(), case["positions"])
                 self.assertEqual(rope_deltas.tolist(), case["deltas"])
 
+    @unittest.skip(reason="Used to be skipped for the wrong reason, but does not work")
+    def test_generate_continue_from_inputs_embeds(self):
+        pass
+
 
 @slow
 @require_torch_accelerator

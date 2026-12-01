@@ -1830,7 +1830,8 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
 
         logits_to_keep = slice(-logits_to_keep, None)
         hidden_states = hidden_states[:, logits_to_keep, :]
-        per_layer_inputs = per_layer_inputs[:, logits_to_keep, :, :]
+        if per_layer_inputs is not None:
+            per_layer_inputs = per_layer_inputs[:, logits_to_keep, :, :]
         position_embeddings = {
             k: (cos[:, logits_to_keep, :], sin[:, logits_to_keep, :]) for k, (cos, sin) in position_embeddings.items()
         }
