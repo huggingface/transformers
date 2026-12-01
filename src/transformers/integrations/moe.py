@@ -110,9 +110,9 @@ def _batched_linear(
 
 
 def _unsort(rows: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
-    """Undo the sort `perm` of `rows` along their first dimension. A gather is faster, but its backward sorts and
-    accumulates, while `index_copy_`'s is a gather."""
-    if torch.is_grad_enabled() and rows.requires_grad:
+    """Undo the sort `perm` of `rows` along their first dimension. In eager inference a gather is faster, but its backward
+    sorts and accumulates, while `index_copy_`'s is a gather, and compiled `index_copy_` is faster too."""
+    if (torch.is_grad_enabled() and rows.requires_grad) or is_torchdynamo_compiling():
         return torch.empty_like(rows).index_copy_(0, perm, rows)
     inv_perm = torch.empty_like(perm)
     inv_perm[perm] = torch.arange(perm.size(0), device=perm.device)
@@ -136,12 +136,16 @@ def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 
         `torch.Tensor`: Output of shape (num_tokens, hidden_dim), in the dtype of `rows`.
     """
     # Compiled, the product fuses into the sum: no float32 rows to bound
-    if not (torch.is_grad_enabled() and (rows.requires_grad or weights.requires_grad)) or is_torchdynamo_compiling():
-        return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
-    chunk = max(1, chunk_bytes // (rows[0].numel() * torch.promote_types(rows.dtype, weights.dtype).itemsize))
-    return torch.cat(
-        [(r * w.unsqueeze(-1)).sum(dim=1).to(rows.dtype) for r, w in zip(rows.split(chunk), weights.split(chunk))]
-    )
+    if torch.is_grad_enabled() and (rows.requires_grad or weights.requires_grad) and not is_torchdynamo_compiling():
+        chunk = max(1, chunk_bytes // (rows[0].numel() * torch.promote_types(rows.dtype, weights.dtype).itemsize))
+        if rows.shape[0] > chunk:
+            return torch.cat(
+                [
+                    (r * w.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+                    for r, w in zip(rows.split(chunk), weights.split(chunk))
+                ]
+            )
+    return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
 
 def batched_mm_experts_forward(
