@@ -34,13 +34,11 @@ from .loss_for_object_detection import (
 )
 
 
-def _set_aux_loss(outputs_class, outputs_coord, outputs_presence=None):
-    if outputs_presence is not None:
-        return [
-            {"logits": a, "pred_boxes": b, "presence_logits": c}
-            for a, b, c in zip(outputs_class, outputs_coord, outputs_presence)
-        ]
-    return [{"logits": a, "pred_boxes": b} for a, b in zip(outputs_class, outputs_coord)]
+def _set_aux_loss(outputs_class, outputs_coord, outputs_presence):
+    return [
+        {"logits": a, "pred_boxes": b, "presence_logits": c}
+        for a, b, c in zip(outputs_class, outputs_coord, outputs_presence)
+    ]
 
 
 # taken from https://github.com/facebookresearch/sam3/blob/main/sam3/train/matcher.py
