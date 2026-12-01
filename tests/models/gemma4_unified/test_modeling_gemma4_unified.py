@@ -388,6 +388,8 @@ class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin,
         self.model_tester = Gemma4UnifiedVision2TextModelTester(self)
         self.config_tester = ConfigTester(self, config_class=Gemma4UnifiedConfig, hidden_size=37)
         self.skip_mm_output_format()
+        if self._testMethodName.startswith(("test_flash_attn", "test_flash_attention_", "test_eager_matches_fa")):
+            self.skipTest(reason="Flash Attention is refused with `use_bidirectional_attention='vision'`")
 
     def skip_mm_output_format(self):
         # This test doesn't have any audio/videos in input

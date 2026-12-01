@@ -35,6 +35,7 @@ from transformers.testing_utils import (
     cleanup,
     require_deterministic_for_accelerator,
     require_deterministic_for_xpu,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     require_torch_multi_gpu,
@@ -480,19 +481,25 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.skip_flash_attn_inference_equivalence_tests()
+        if self._testMethodName.startswith(("test_flash_attn", "test_flash_attention_", "test_eager_matches_fa")):
+            self.skipTest(reason="Flash Attention is refused with `use_bidirectional_attention='vision'`")
 
-    def skip_flash_attn_inference_equivalence_tests(self):
-        skippable_tests = [
-            "test_flash_attn_2_inference_equivalence",
-            "test_flash_attn_3_inference_equivalence",
-            "test_flash_attn_4_inference_equivalence",
-        ]
-        for test in skippable_tests:
-            if self._testMethodName.startswith(test):
-                self.skipTest(
-                    reason="The base test does not pass image_position_ids and mm_token_type_ids required by Gemma4"
-                )
+    def test_vision_bidirectional_attention_refuses_flash_attention(self):
+        # Flash Attention would drop the bidirectional mask over image tokens
+        config = self.model_tester.get_config()
+        with self.assertRaisesRegex(ValueError, "use_bidirectional_attention='vision'"):
+            Gemma4ForConditionalGeneration._from_config(config, attn_implementation="flash_attention_2")
+
+    @require_kernels
+    @require_torch_accelerator
+    def test_no_vision_bidirectional_attention_supports_flash_attention(self):
+        # E2B and E4B build no bidirectional mask over image tokens
+        config = self.model_tester.get_config()
+        config.text_config.use_bidirectional_attention = None
+        model = Gemma4ForConditionalGeneration._from_config(
+            config, attn_implementation="kernels-community/flash-attn2", dtype=torch.bfloat16
+        )
+        self.assertEqual(model.config.get_text_config()._attn_implementation, "kernels-community/flash-attn2")
 
     def test_training(self):
         # Overwrite to test training with text-only samples, should not raise errors
