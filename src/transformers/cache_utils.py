@@ -1379,6 +1379,9 @@ class LinearAttentionAndFullAttentionLayer(LinearAttentionLayer, DynamicLayer):
         LinearAttentionLayer.crop(self, tokens_to_remove)
         DynamicLayer.crop(self, tokens_to_remove)
 
+    def get_seq_length(self) -> int:
+        return DynamicLayer.get_seq_length(self)
+
 
 class LinearAttentionAndSlidingWindowAttentionLayer(LinearAttentionLayer, DynamicSlidingWindowLayer):
     # The dynamic sliding attention part makes it non-compilable
@@ -1409,6 +1412,9 @@ class LinearAttentionAndSlidingWindowAttentionLayer(LinearAttentionLayer, Dynami
     def crop(self, tokens_to_remove: int) -> None:
         LinearAttentionLayer.crop(self, tokens_to_remove)
         DynamicSlidingWindowLayer.crop(self, tokens_to_remove)
+
+    def get_seq_length(self) -> int:
+        return DynamicSlidingWindowLayer.get_seq_length(self)
 
 
 class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLayer):
@@ -1442,6 +1448,9 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticLayer.reorder_cache(self, beam_idx)
 
+    def get_seq_length(self) -> int:
+        return StaticLayer.get_seq_length(self)
+
 
 class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, StaticSlidingWindowLayer):
     def __init__(self, max_cache_len: int, sliding_window: int, number_of_states: int = 1, **kwargs):
@@ -1465,6 +1474,9 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
         """Reorders the cache for beam search, given the selected beam indices."""
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticSlidingWindowLayer.reorder_cache(self, beam_idx)
+
+    def get_seq_length(self) -> int:
+        return StaticSlidingWindowLayer.get_seq_length(self)
 
 
 class DummyLayer:
