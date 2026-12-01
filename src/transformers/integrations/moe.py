@@ -125,14 +125,18 @@ def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 
     Returns:
         `torch.Tensor`: Output of shape (num_tokens, hidden_dim), in the dtype of `rows`.
     """
-    num_top_k, hidden_dim = rows.shape[1:]
-    itemsize = torch.promote_types(rows.dtype, weights.dtype).itemsize
-    chunk = max(1, chunk_bytes // (num_top_k * hidden_dim * itemsize))
-    if torch.compiler.is_compiling() or not (rows.requires_grad or weights.requires_grad) or rows.shape[0] <= chunk:
-        return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
-    return torch.cat(
-        [(r * w.unsqueeze(-1)).sum(dim=1).to(rows.dtype) for r, w in zip(rows.split(chunk), weights.split(chunk))]
-    )
+    if not torch.compiler.is_compiling() and (rows.requires_grad or weights.requires_grad):
+        num_top_k, hidden_dim = rows.shape[1:]
+        itemsize = torch.promote_types(rows.dtype, weights.dtype).itemsize
+        chunk = max(1, chunk_bytes // (num_top_k * hidden_dim * itemsize))
+        if rows.shape[0] > chunk:
+            return torch.cat(
+                [
+                    (r * w.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+                    for r, w in zip(rows.split(chunk), weights.split(chunk))
+                ]
+            )
+    return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
 
 
 def batched_mm_experts_forward(
