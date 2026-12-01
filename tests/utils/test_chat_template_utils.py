@@ -331,6 +331,22 @@ class JsonSchemaGeneratorTest(unittest.TestCase):
         with self.assertRaises(TypeHintParsingException):
             get_json_schema(fn)
 
+    def test_var_positional_fails(self):
+        def fn(origin: str, *stops: str):
+            """
+            Test function
+
+            Args:
+                origin: The input
+                stops: The extras
+            """
+            return origin, stops
+
+        # A tool call names each argument it passes, so a model following a "stops" property would call
+        # fn(origin=..., stops=...), which *stops cannot accept
+        with self.assertRaisesRegex(TypeHintParsingException, "stops"):
+            get_json_schema(fn)
+
     def test_return_value(self):
         def fn(x: int) -> int:
             """

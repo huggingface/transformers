@@ -228,6 +228,13 @@ def _convert_type_hints_to_json_schema(func: Callable) -> dict:
     for param_name, param in signature.parameters.items():
         if param_name == implicit_arg_name:
             continue
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            # A tool call names every argument it passes, so a variable number of positional values has no
+            # representation at all: the model could only ever send a single value under this name.
+            raise TypeHintParsingException(
+                f"Argument {param.name} in function {func_name} collects variable positional arguments, which "
+                "cannot be converted to JSON schema. Use a list[] argument for variable-length inputs instead."
+            )
         if param.annotation == inspect.Parameter.empty:
             raise TypeHintParsingException(f"Argument {param.name} is missing a type hint in function {func_name}")
         if param.default == inspect.Parameter.empty:
