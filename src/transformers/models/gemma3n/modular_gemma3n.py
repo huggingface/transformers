@@ -1313,9 +1313,8 @@ class Gemma3nTextMLP(Gemma2MLP):
         #   *   https://docs.jax.dev/en/latest/_autosummary/jax.scipy.stats.norm.ppf.html
         #   *   https://pytorch.org/docs/stable/distributions.html#torch.distributions.normal.Normal
         #   *   https://pytorch.org/docs/stable/distributions.html#torch.distributions.transformed_distribution.TransformedDistribution.icdf
-        with torch.device("cpu"):
-            target_sparsity_tensor = torch.tensor(self.activation_sparsity, dtype=torch.float32)
-            return torch.distributions.normal.Normal(0, 1).icdf(target_sparsity_tensor)
+        target_sparsity_tensor = torch.tensor(self.activation_sparsity, dtype=torch.float32)
+        return torch.distributions.normal.Normal(0, 1, validate_args=False).icdf(target_sparsity_tensor)
 
     def _gaussian_topk(self, inputs: torch.Tensor) -> torch.Tensor:
         std_multiplier = self.std_multiplier.to(dtype=inputs.dtype)
