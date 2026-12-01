@@ -19,7 +19,6 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
-    FalconConfig,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -81,27 +80,22 @@ class FalconModelTest(CausalLMModelTest, unittest.TestCase):
         pass
 
     def test_falcon_alibi_sdpa_matches_eager(self):
-        input_ids = torch.randint(0, 1000, (5, 20))
+        """ALiBi eager and sdpa attention must agree.
 
-        config = FalconConfig(
-            vocab_size=1000,
-            hidden_size=64,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            new_decoder_architecture=True,
-            alibi=True,
-        )
-
-        falcon = FalconForCausalLM(config)
-        falcon = falcon.eval()
+        Regression test for https://github.com/huggingface/transformers/pull/51359: the eager path added the ALiBi
+        bias a second time on top of the mask that already carries it.
+        """
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.alibi = True
+        model = FalconForCausalLM(config).to(torch_device).eval()
 
         with torch.no_grad():
-            falcon.set_attn_implementation("eager")
-            falcon_output_eager = falcon(input_ids)[0]
-            falcon.set_attn_implementation("sdpa")
-            falcon_output_sdpa = falcon(input_ids)[0]
+            model.set_attn_implementation("eager")
+            output_eager = model(**inputs_dict).logits
+            model.set_attn_implementation("sdpa")
+            output_sdpa = model(**inputs_dict).logits
 
-        torch.testing.assert_close(falcon_output_eager, falcon_output_sdpa, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(output_eager, output_sdpa, rtol=1e-3, atol=1e-3)
 
     def test_packed_sequences_do_not_attend_across_documents(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()

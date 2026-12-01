@@ -39,11 +39,14 @@ from ...modeling_rope_utils import (
     dynamic_rope_update,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
+from ...processing_utils import Unpack
 from ...utils import (
+    TransformersKwargs,
     auto_docstring,
     logging,
 )
 from ...utils.deprecation import deprecate_kwarg
+from ...utils.generic import is_flash_attention_requested
 from .configuration_falcon import FalconConfig
 
 
@@ -205,6 +208,7 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
+# Copied from transformers.models.llama.modeling_llama.eager_attention_forward
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
@@ -213,7 +217,7 @@ def eager_attention_forward(
     attention_mask: torch.Tensor | None,
     scaling: float,
     dropout: float = 0.0,
-    **kwargs,
+    **kwargs: Unpack[TransformersKwargs],
 ):
     key_states = repeat_kv(key, module.num_key_value_groups)
     value_states = repeat_kv(value, module.num_key_value_groups)
@@ -275,33 +279,6 @@ class FalconAttention(nn.Module):
         self.num_key_value_groups = self.num_heads // self.num_kv_heads
         self.scaling = self.inv_norm_factor
 
-    def _split_heads(self, fused_qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Split the last dimension into (num_heads, head_dim), results share same memory storage as `fused_qkv`
-
-        Args:
-            fused_qkv (`torch.tensor`): [batch_size, seq_length, num_heads * 3 * head_dim]
-
-        Returns:
-            query: [batch_size, seq_length, num_heads, head_dim] key: [batch_size, seq_length, num_kv_heads, head_dim]
-            value: [batch_size, seq_length, num_kv_heads, head_dim]
-        """
-        if self.new_decoder_architecture:
-            batch, seq_len, _ = fused_qkv.shape
-            qkv = fused_qkv.view(batch, seq_len, -1, self.num_heads // self.num_kv_heads + 2, self.head_dim)
-            query = qkv[:, :, :, :-2].flatten(2, 3)
-            key = qkv[:, :, :, -2]
-            value = qkv[:, :, :, -1]
-            return query, key, value
-        elif not self.multi_query:
-            batch_size, seq_length, three_times_hidden_size = fused_qkv.shape
-            fused_qkv = fused_qkv.view(batch_size, seq_length, self.num_heads, 3, self.head_dim)
-            return fused_qkv[..., 0, :], fused_qkv[..., 1, :], fused_qkv[..., 2, :]
-        else:
-            batch_size, seq_length, three_times_hidden_size = fused_qkv.shape
-            fused_qkv = fused_qkv.view(batch_size, seq_length, self.num_heads + 2, self.head_dim)
-            return fused_qkv[..., :-2, :], fused_qkv[..., [-2], :], fused_qkv[..., [-1], :]
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -313,32 +290,41 @@ class FalconAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
     ):
-        fused_qkv = self.query_key_value(hidden_states)  # [batch_size, seq_length, 3 x hidden_size]
-        # 3 x [batch_size, seq_length, num_heads, head_dim]
-        (query_layer, key_layer, value_layer) = self._split_heads(fused_qkv)
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
 
-        batch_size, query_length, _, _ = query_layer.shape
+        fused_qkv = self.query_key_value(hidden_states).view(hidden_shape)
+        if self.new_decoder_architecture:
+            # [..., num_kv_heads, heads_per_kv_group + 2, head_dim]: each group's queries, then its key and value
+            grouped = fused_qkv.view(*input_shape, self.num_kv_heads, -1, self.head_dim)
+            query_states = grouped[..., :-2, :].flatten(-3, -2)
+            key_states, value_states = grouped[..., -2, :], grouped[..., -1, :]
+        elif self.multi_query:
+            query_states, key_states, value_states = fused_qkv.split([self.num_heads, 1, 1], dim=-2)
+        else:
+            # [..., num_heads, 3, head_dim]: query, key and value interleaved per head
+            query_states, key_states, value_states = fused_qkv.unflatten(-2, (self.num_heads, 3)).unbind(-2)
 
-        query_layer = query_layer.transpose(1, 2).reshape(batch_size, self.num_heads, query_length, self.head_dim)
-        key_layer = key_layer.transpose(1, 2).reshape(batch_size, self.num_kv_heads, query_length, self.head_dim)
-        value_layer = value_layer.transpose(1, 2).reshape(batch_size, self.num_kv_heads, query_length, self.head_dim)
+        query_states = query_states.transpose(1, 2)
+        key_states = key_states.transpose(1, 2)
+        value_states = value_states.transpose(1, 2)
 
         # ALiBi models get their position bias through `attention_mask` (see `FalconModel.forward`)
         if not self.config.alibi:
             cos, sin = position_embeddings
-            query_layer, key_layer = apply_rotary_pos_emb(query_layer, key_layer, cos, sin)
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         if layer_past is not None:
-            key_layer, value_layer = layer_past.update(key_layer, value_layer, self.layer_idx)
+            key_states, value_states = layer_past.update(key_states, value_states, self.layer_idx)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
         attn_output, attn_weights = attention_interface(
             self,
-            query_layer,
-            key_layer,
-            value_layer,
+            query_states,
+            key_states,
+            value_states,
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
@@ -346,7 +332,7 @@ class FalconAttention(nn.Module):
             **kwargs,
         )
 
-        attn_output = attn_output.reshape(batch_size, query_length, -1).contiguous()
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.dense(attn_output)
 
         return attn_output, attn_weights
@@ -578,6 +564,12 @@ class FalconModel(FalconPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        if self.use_alibi and is_flash_attention_requested(self.config):
+            raise ValueError(
+                "ALiBi Falcon models add the position bias to the attention mask, which flash attention does not use. "
+                "Use attn_implementation='eager' or 'sdpa'."
+            )
+
         causal_mask = create_causal_mask(
             config=self.config,
             inputs_embeds=inputs_embeds,
@@ -588,12 +580,6 @@ class FalconModel(FalconPreTrainedModel):
             allow_is_causal_skip=False,
         )
         if alibi is not None:
-            if not isinstance(causal_mask, torch.Tensor) or causal_mask.ndim != 4:
-                raise ValueError(
-                    "ALiBi Falcon models add the position bias to a 4D attention mask, but attn_implementation="
-                    f"{self.config._attn_implementation!r} produced {type(causal_mask).__name__}. "
-                    "Use attn_implementation='eager' or 'sdpa'."
-                )
             min_dtype = torch.finfo(inputs_embeds.dtype).min
 
             # Only using non-bool mask for alibi
