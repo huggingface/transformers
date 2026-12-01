@@ -106,7 +106,7 @@ class UnlimitedOcrModelTest(VLMModelTest, unittest.TestCase):
     def test_sdpa_can_dispatch_on_flash(self):
         pass
 
-    def _image_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         # `test_get_image_features_output` requires `vision_config.hidden` size to be set.
         # This is not the case by default as the vision model is a combination of two submodels (SAM + CLIP vision encoder).
         config, inputs_dict = super()._image_features_prepare_config_and_inputs()

@@ -638,35 +638,12 @@ class Qwen3OmniMoeThinkerForConditionalGenerationModelTest(
 
             self.assertTrue(torch.equal(position_ids, expected_position_ids))
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         if model_tester is None:
             model_tester = self.model_tester
-        return model_tester.vision_config["depth"]
-
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.vision_config["depth"] + 1
-
-    def _audio_features_get_expected_num_attentions(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.audio_config["encoder_layers"]
-
-    def _audio_features_get_expected_num_hidden_states(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.audio_config["encoder_layers"] + 1
-
-    def _video_features_get_expected_num_attentions(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.vision_config["depth"]
-
-    def _video_features_get_expected_num_hidden_states(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.vision_config["depth"] + 1
+        return (
+            model_tester.vision_config["depth"] if modality != "audio" else model_tester.audio_config["encoder_layers"]
+        )
 
     def test_code_predictor_config_init(self):
         """

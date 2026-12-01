@@ -152,21 +152,20 @@ class MiniCPMOcrModelTest(VLMModelTest, unittest.TestCase):
     # gets no gradient. Its weights are still loaded and used when running with `downsample_mode="16x"`.
     test_all_params_have_gradient = False
 
-    def _image_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        inputs_dict = {
-            key: value
-            for key, value in inputs_dict.items()
-            if ("pixel" in key or "image" in key or key == "target_sizes") and "video" not in key
-        }
-        return config, inputs_dict
-
-    def _video_features_prepare_config_and_inputs(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        return config, {
-            "pixel_values_videos": inputs_dict["pixel_values"],
-            "target_sizes_videos": inputs_dict["target_sizes"],
-        }
+        if modality == "image":
+            inputs_dict = {
+                key: value
+                for key, value in inputs_dict.items()
+                if ("pixel" in key or "image" in key or key == "target_sizes") and "video" not in key
+            }
+        else:
+            inputs_dict = {
+                "pixel_values_videos": inputs_dict["pixel_values"],
+                "target_sizes_videos": inputs_dict["target_sizes"],
+            }
+        return inputs_dict
 
     @unittest.skip(reason="Conversion only for CausalLM loading from saved ConditionalLM")
     def test_reverse_loading_mapping(self, check_keys_were_modified=True):

@@ -196,7 +196,7 @@ class LongcatFlashModelTest(CausalLMModelTest, unittest.TestCase):
         self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
     ):
         self._test_eager_matches_sdpa_inference(
-            self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
+            name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
         )
 
     @unittest.skip("LongcatFlash buffers include complex numbers, which breaks this test")

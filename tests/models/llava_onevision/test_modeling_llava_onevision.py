@@ -292,7 +292,7 @@ class LlavaOnevisionForConditionalGenerationModelTest(ModelTesterMixin, Generati
     def test_flash_attention_2_padding_matches_padding_free_with_position_ids(self):
         pass
 
-    def _video_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only video-related inputs from the full set of inputs, for testing `get_video_features`.
 

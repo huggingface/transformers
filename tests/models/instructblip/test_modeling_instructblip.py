@@ -767,7 +767,7 @@ class InstructBlipForConditionalGenerationDecoderOnlyTest(ModelTesterMixin, Gene
                     ):
                         raise ValueError("The eager model should not have SDPA attention layers")
 
-    def _image_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only image-related inputs from the full set of inputs, for testing `get_image_features`.
 

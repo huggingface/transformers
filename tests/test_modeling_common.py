@@ -1274,8 +1274,8 @@ class ModelTesterMixin(
             inputs_dict["output_attentions"] = True
             check_multimodal_output(inputs_dict, config, model_class)
 
-            self._set_subconfig_attributes(config, "output_hidden_states", True)
-            self._set_subconfig_attributes(config, "output_attentions", True)
+            _set_subconfig_attributes(config, "output_hidden_states", True)
+            _set_subconfig_attributes(config, "output_attentions", True)
             check_multimodal_output(inputs_dict, config, model_class)
 
     def test_retain_grad_hidden_states_attentions(self):
@@ -3500,9 +3500,12 @@ class ModelTesterMixin(
             pattern += r"|^input_ids$"
         return config, {k: v for k, v in inputs_dict.items() if re.search(pattern, k)}
 
+    def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
+        return self._features_get_expected_num_attentions(modality, model_tester=model_tester) + 1
+
     def _features_get_expected_num_attentions(self, modality, model_tester=None):
         model_tester = model_tester or self.model_tester
-        sub_names = {"image": ["vision"], "video": ["video", "vision"]}.get(modality, [modality])
+        sub_names = {"image": ["vision"], "video": ["vision", "video"]}.get(modality, [modality])
         for name in sub_names:
             if hasattr(model_tester, f"{name}_model_tester"):
                 return self._features_get_expected_num_attentions(
@@ -3558,7 +3561,7 @@ class ModelTesterMixin(
             self.assertIsNotNone(outputs.hidden_states, "hidden_states should not be None")
             self.assertEqual(
                 len(outputs.hidden_states),
-                self._features_get_expected_num_attentions(modality) + 1,
+                self._features_get_expected_num_hidden_states(modality),
                 "Number of hidden states layers mismatch",
             )
 

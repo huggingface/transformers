@@ -28,6 +28,7 @@ from transformers.testing_utils import (
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_modeling_common import _set_subconfig_attributes
 
 
 if is_torch_available():
@@ -145,7 +146,7 @@ class HrmTextModelTest(CausalLMModelTest, unittest.TestCase):
             # check that output_attentions also work using config
             del inputs_dict["output_attentions"]
             config.output_attentions = True
-            self._set_subconfig_attributes(config, "output_attentions", True)
+            _set_subconfig_attributes(config, "output_attentions", True)
             model = model_class(config)
             model.to(torch_device)
             model.eval()
@@ -215,7 +216,7 @@ class HrmTextModelTest(CausalLMModelTest, unittest.TestCase):
             # check that output_hidden_states also work using config
             del inputs_dict["output_hidden_states"]
             config.output_hidden_states = True
-            self._set_subconfig_attributes(config, "output_hidden_states", True)
+            _set_subconfig_attributes(config, "output_hidden_states", True)
             check_hidden_states_output(inputs_dict, config, model_class)
 
 

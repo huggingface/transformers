@@ -206,7 +206,7 @@ class Inkling2LoopVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     def _check_cache_for_generate(self, batch_size, cache, seq_length, config):
         check_loop_cache(self, batch_size, cache, seq_length, config, super()._check_cache_for_generate)
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return self.model_tester.num_hidden_layers
 
     def _get_conv_state_shape(self, batch_size: int, config):

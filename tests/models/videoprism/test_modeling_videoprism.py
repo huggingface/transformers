@@ -13,7 +13,6 @@
 # limitations under the License.
 """Testing suite for the PyTorch VideoPrism model."""
 
-import copy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -590,95 +589,21 @@ class VideoPrismClipModelTest(VideoPrismModelTest, unittest.TestCase):
         model = VideoPrismClipModel.from_pretrained("google/videoprism-lvt-base-f16r288", revision="refs/pr/2")
         self.assertIsNotNone(model)
 
-    def _test_get_text_features_output(self, return_dict):
-        config, inputs_dict = self._text_features_prepare_config_and_inputs()
-        if return_dict is not None:
-            config.return_dict = return_dict
+    def _check_text_features_shape(self, model_class, config, inputs_dict, outputs):
+        # Test against (batch_size, seq_len, hidden_size)
+        last_hidden_state = outputs.last_hidden_state
+        expected_shape = (
+            inputs_dict["input_ids"].shape[0],
+            self.model_tester.text_model_tester.encoder_seq_length,
+            config.text_config.hidden_size,
+        )
+        self.assertEqual(last_hidden_state.shape, expected_shape, "last_hidden_state shape mismatch")
 
-        model = VideoPrismClipModel(config).eval().to(torch_device)
-        with torch.no_grad():
-            outputs = model.get_text_features(**inputs_dict)
-
-        if return_dict in (True, None):
-            expected_shape = (
-                inputs_dict["input_ids"].shape[0],
-                self.model_tester.text_model_tester.encoder_seq_length,
-                config.text_config.hidden_size,
-            )
-            self.assertEqual(outputs.last_hidden_state.shape, expected_shape)
-        else:
-            self.assertIsInstance(outputs, tuple)
-
-    def test_get_text_features_output_0(self):
-        self._test_get_text_features_output(return_dict=True)
-
-    def test_get_text_features_output_1(self):
-        self._test_get_text_features_output(return_dict=False)
-
-    def test_get_text_features_output_2(self):
-        self._test_get_text_features_output(return_dict=None)
-
-    def _video_features_expected_num_layers(self):
-        vision_tester = self.model_tester.vision_model_tester
-        return vision_tester.num_spatial_layers + vision_tester.num_temporal_layers
-
-    def test_get_video_features_hidden_states(self):
-        def check_hidden_states_output(inputs_dict, config, model_class):
-            model = model_class(copy.deepcopy(config))
-            model.to(torch_device)
-            model.eval()
-
-            with torch.no_grad():
-                outputs = model.get_video_features(**inputs_dict)
-
-            hidden_states = outputs.hidden_states
-            expected_num_hidden_states = self._video_features_expected_num_layers() + 1
-            self.assertIsNotNone(hidden_states)
-            self.assertEqual(len(hidden_states), expected_num_hidden_states)
-
-        config, inputs_dict = self._video_features_prepare_config_and_inputs()
-
-        inputs_dict["output_hidden_states"] = True
-        check_hidden_states_output(inputs_dict, config, VideoPrismClipModel)
-
-        del inputs_dict["output_hidden_states"]
-        config.output_hidden_states = True
-        for k in config.sub_configs:
-            if getattr(config, k) is not None:
-                getattr(config, k).output_hidden_states = True
-
-        check_hidden_states_output(inputs_dict, config, VideoPrismClipModel)
-
-    def test_get_video_features_attentions(self):
-        def check_attentions_output(inputs_dict, config, model_class):
-            model = model_class(copy.deepcopy(config))
-            model.set_attn_implementation("eager")
-            model.to(torch_device)
-            model.eval()
-
-            with torch.no_grad():
-                outputs = model.get_video_features(**inputs_dict)
-
-            attentions = outputs.attentions
-            expected_num_attentions = self._video_features_expected_num_layers()
-            self.assertIsNotNone(attentions)
-            self.assertEqual(len(attentions), expected_num_attentions)
-
-        if not self.has_attentions:
-            return
-
-        config, inputs_dict = self._video_features_prepare_config_and_inputs()
-        inputs_dict["output_hidden_states"] = False
-        inputs_dict["output_attentions"] = True
-        check_attentions_output(inputs_dict, config, VideoPrismClipModel)
-
-        del inputs_dict["output_attentions"]
-        config.output_attentions = True
-        for k in config.sub_configs:
-            if getattr(config, k) is not None:
-                getattr(config, k).output_attentions = True
-
-        check_attentions_output(inputs_dict, config, VideoPrismClipModel)
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
+        if modality != "text":
+            vision_tester = self.model_tester.vision_model_tester
+            return vision_tester.num_spatial_layers + vision_tester.num_temporal_layers
+        return super()._features_get_expected_num_attentions(modality, model_tester=model_tester)
 
 
 @require_vision

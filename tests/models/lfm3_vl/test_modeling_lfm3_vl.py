@@ -123,16 +123,10 @@ class Lfm3VlModelTest(VLMModelTest, unittest.TestCase):
                 list(attentions[0].shape[-3:]), [config.text_config.num_attention_heads, seq_len, seq_len]
             )
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return self.model_tester.vision_layer_types.count("full_attention")
 
-    def _video_features_get_expected_num_attentions(self, model_tester=None):
-        return self.model_tester.vision_layer_types.count("full_attention")
-
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
-        return self.model_tester.num_hidden_layers + 1
-
-    def _video_features_get_expected_num_hidden_states(self, model_tester=None):
+    def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
         return self.model_tester.num_hidden_layers + 1
 
     def test_image_and_video_forward(self):

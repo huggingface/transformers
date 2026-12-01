@@ -141,7 +141,7 @@ class Nemotron3_5TranscribeForConditionalGenerationModelTest(ALMModelTest, unitt
     _get_recurrent_state_shape = test_modeling_nemotron_h.NemotronHModelTest._get_recurrent_state_shape
     _check_cache_for_generate = test_modeling_nemotron_h.NemotronHModelTest._check_cache_for_generate
 
-    def _audio_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return self.model_tester.get_config().audio_config.asr_config.num_hidden_layers
 
     @unittest.skip(

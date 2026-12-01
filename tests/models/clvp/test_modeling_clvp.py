@@ -33,6 +33,7 @@ from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
     ModelTesterMixin,
+    _set_subconfig_attributes,
     floats_tensor,
     ids_tensor,
     random_attention_mask,
@@ -462,7 +463,7 @@ class ClvpModelForConditionalGenerationTest(ModelTesterMixin, unittest.TestCase)
 
             # check that output_hidden_states also work using config
             del inputs_dict["output_hidden_states"]
-            self._set_subconfig_attributes(config, "output_hidden_states", True)
+            _set_subconfig_attributes(config, "output_hidden_states", True)
 
             check_hidden_states_output(inputs_dict, config, model_class)
 

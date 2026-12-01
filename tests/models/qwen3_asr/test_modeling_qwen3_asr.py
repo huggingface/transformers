@@ -92,11 +92,8 @@ class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase)
     # The audio encoder merges batch_size and output_lengths in dim 0
     skip_test_audio_features_output_shape = True
 
-    def _audio_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return self.model_tester.encoder_layers
-
-    def _audio_features_get_expected_num_hidden_states(self, model_tester=None):
-        return self.model_tester.encoder_layers + 1
 
     @unittest.skip(
         reason="Like other audio LMs (Audio Flamingo, Voxtral) inputs_embeds corresponding to audio tokens are replaced when input features are provided."

@@ -321,13 +321,13 @@ class ChameleonVision2SeqModelTest(ModelTesterMixin, GenerationTesterMixin, Pipe
             pixel_values = torch.cat([pixel_values, pixel_values], dim=0)
             _ = model(input_ids=input_ids, pixel_values=pixel_values)
 
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
+    def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
         if model_tester is None:
             model_tester = self.model_tester
         # The number of ChameleonVQVAEEncoderResnetBlock instances, plus 1 for before the block
         return len(model_tester.vq_channel_multiplier) * model_tester.vq_num_res_blocks + 3
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         if model_tester is None:
             model_tester = self.model_tester
         # The number of ChameleonVQVAEEncoderAttnBlock instances

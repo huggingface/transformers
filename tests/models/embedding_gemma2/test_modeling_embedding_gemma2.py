@@ -370,30 +370,32 @@ class EmbeddingGemma2ModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertEqual(cos.shape[-1], inv_freq.shape[-1] * 4)  # the freq are `//4` of head dim
         self.assertEqual(cos.shape[0], 3)  # angles preserve batch
 
-    def _audio_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         config = self.model_tester.get_config()
-        input_features = floats_tensor([self.model_tester.batch_size, 16, 8])
-        input_features_mask = torch.ones(self.model_tester.batch_size, 16, dtype=torch.bool, device=torch_device)
-        return config, {"input_features": input_features, "input_features_mask": input_features_mask}
-
-    def _video_features_prepare_config_and_inputs(self):
-        config, _, _ = self.model_tester.prepare_config_and_inputs()
-        # Use a (2, 2) patch grid per frame with pooling_kernel_size=2 so each frame produces 1 pooled patch row,
-        # matching `ModelTesterMixin.test_get_video_features_output`'s `last_hidden_state.shape[0] == batch_size`.
-        batch_size = self.model_tester.batch_size
-        max_patches = self.model_tester.vision_config["image_size"]
-        patch_dim = config.vision_config.patch_size**2 * self.model_tester.vision_config["num_channels"]
-        pixel_values_videos = floats_tensor([batch_size, max_patches, patch_dim])
-        pixel_values_videos[:, 4:] = 0.0
-        video_position_ids = torch.full((batch_size, max_patches, 2), -1, dtype=torch.long, device=torch_device)
-        grid_2x2 = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=torch.long, device=torch_device)
-        video_position_ids[:, :4] = grid_2x2
-        num_frames_per_video = torch.ones(batch_size, dtype=torch.long, device=torch_device)
-        return config, {
-            "pixel_values_videos": pixel_values_videos,
-            "video_position_ids": video_position_ids,
-            "num_frames_per_video": num_frames_per_video,
-        }
+        if modality == "audio":
+            input_features = floats_tensor([self.model_tester.batch_size, 16, 8])
+            input_features_mask = torch.ones(self.model_tester.batch_size, 16, dtype=torch.bool, device=torch_device)
+            inputs = {"input_features": input_features, "input_features_mask": input_features_mask}
+        elif modality == "video":
+            # Use a (2, 2) patch grid per frame with pooling_kernel_size=2 so each frame produces 1 pooled patch row,
+            # matching `ModelTesterMixin.test_get_video_features_output`'s `last_hidden_state.shape[0] == batch_size`.
+            batch_size = self.model_tester.batch_size
+            max_patches = self.model_tester.vision_config["image_size"]
+            patch_dim = config.vision_config.patch_size**2 * self.model_tester.vision_config["num_channels"]
+            pixel_values_videos = floats_tensor([batch_size, max_patches, patch_dim])
+            pixel_values_videos[:, 4:] = 0.0
+            video_position_ids = torch.full((batch_size, max_patches, 2), -1, dtype=torch.long, device=torch_device)
+            grid_2x2 = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=torch.long, device=torch_device)
+            video_position_ids[:, :4] = grid_2x2
+            num_frames_per_video = torch.ones(batch_size, dtype=torch.long, device=torch_device)
+            inputs = {
+                "pixel_values_videos": pixel_values_videos,
+                "video_position_ids": video_position_ids,
+                "num_frames_per_video": num_frames_per_video,
+            }
+        else:
+            inputs = super()._features_prepare_config_and_inputs(modality)
+        return inputs
 
     @parameterized.expand([True, False, None])
     def test_get_image_features_output(self, return_dict: bool | None):

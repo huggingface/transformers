@@ -254,39 +254,31 @@ class NemotronHOmniModelTestMixin:
     _get_recurrent_state_shape = test_modeling_nemotron_h.NemotronHModelTest._get_recurrent_state_shape
     _check_cache_for_generate = test_modeling_nemotron_h.NemotronHModelTest._check_cache_for_generate
 
-    def _image_features_prepare_config_and_inputs(self):
-        tester = self.model_tester
-        grid_size = tester.image_size // tester.patch_size
-        pixel_values = floats_tensor([tester.batch_size * grid_size**2, 3 * tester.patch_size**2])
-        image_grid_hw = torch.tensor([[grid_size, grid_size]] * tester.batch_size, device=torch_device)
-        return tester.get_config(), {"pixel_values": pixel_values, "image_grid_hw": image_grid_hw}
-
-    def _video_features_prepare_config_and_inputs(self):
-        # non-square frames, since the processor keeps the aspect ratio
+    def _features_prepare_config_and_inputs(self, modality):
         tester = self.model_tester
         config = tester.get_config()
-        num_tubelets, height, width = 2, tester.image_size, 2 * tester.image_size
-        pixel_values_videos = floats_tensor(
-            [tester.batch_size, num_tubelets, config.video_temporal_patch_size * 3, height, width]
-        )
-        return config, {"pixel_values_videos": pixel_values_videos}
+        if modality == "image":
+            grid_size = tester.image_size // tester.patch_size
+            pixel_values = floats_tensor([tester.batch_size * grid_size**2, 3 * tester.patch_size**2])
+            image_grid_hw = torch.tensor([[grid_size, grid_size]] * tester.batch_size, device=torch_device)
+            inputs = {"pixel_values": pixel_values, "image_grid_hw": image_grid_hw}
+        elif modality == "video":
+            # non-square frames, since the processor keeps the aspect ratio
+            num_tubelets, height, width = 2, tester.image_size, 2 * tester.image_size
+            pixel_values_videos = floats_tensor(
+                [tester.batch_size, num_tubelets, config.video_temporal_patch_size * 3, height, width]
+            )
+            inputs = {"pixel_values_videos": pixel_values_videos}
+        else:
+            input_features = floats_tensor([tester.batch_size, tester.feat_seq_length, tester.num_mel_bins])
+            input_features_mask = torch.ones(
+                tester.batch_size, tester.feat_seq_length, dtype=torch.long, device=torch_device
+            )
+            inputs = {"input_features": input_features, "input_features_mask": input_features_mask}
+        return inputs
 
-    def _audio_features_prepare_config_and_inputs(self):
-        tester = self.model_tester
-        input_features = floats_tensor([tester.batch_size, tester.feat_seq_length, tester.num_mel_bins])
-        input_features_mask = torch.ones(
-            tester.batch_size, tester.feat_seq_length, dtype=torch.long, device=torch_device
-        )
-        return tester.get_config(), {"input_features": input_features, "input_features_mask": input_features_mask}
-
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
-        return TINY_VISION_LAYERS
-
-    def _video_features_get_expected_num_attentions(self, model_tester=None):
-        return TINY_VISION_LAYERS
-
-    def _audio_features_get_expected_num_attentions(self, model_tester=None):
-        return TINY_AUDIO_LAYERS
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
+        return TINY_VISION_LAYERS if modality != "audio" else TINY_AUDIO_LAYERS
 
     def test_attention_outputs(self):
         # only the language model's attention layers return attention maps; the mamba and moe layers do not

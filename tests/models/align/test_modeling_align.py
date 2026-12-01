@@ -490,7 +490,7 @@ class AlignModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
             text_config = AlignTextConfig.from_pretrained(tmp_dir_name)
             self.assertDictEqual(config.text_config.to_dict(), text_config.to_dict())
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return sum(
             math.ceil(self.model_tester.vision_model_tester.depth_coefficient * repeat)
             for repeat in self.model_tester.vision_model_tester.num_block_repeats

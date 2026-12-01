@@ -224,7 +224,7 @@ class NeoMMEModelTest(ModelTesterMixin, unittest.TestCase):
         self.config_tester = ConfigTester(self, config_class=NeoMMEConfig)
         _patch_residual_init(self)
 
-    def _image_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         config = self.model_tester.get_config()
         pixel_values = floats_tensor([self.model_tester.batch_size, config.patch_dim])
         return config, {"pixel_values": pixel_values}

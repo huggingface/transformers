@@ -716,7 +716,7 @@ class Gemma3nVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unitt
         self.assertEqual(gradient_clipping.dtype, torch.float16)
         self.assertEqual(gradient_clipping.item(), torch.finfo(torch.float16).max)
 
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
+    def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
         return 2
 
     @parameterized.expand([True, False, None])

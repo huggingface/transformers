@@ -492,7 +492,7 @@ class OwlViTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
             ("cuda", True, torch.float16): 5e-3,
         }
         self._test_eager_matches_sdpa_inference(
-            self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels, atols=atols
+            name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels, atols=atols
         )
 
     @slow

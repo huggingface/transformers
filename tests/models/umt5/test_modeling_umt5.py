@@ -424,11 +424,7 @@ class UMT5EncoderOnlyModelTester(ModelTesterConfigMixin):
             attention_mask = ids_tensor([self.batch_size, self.encoder_seq_length], vocab_size=2)
 
         config = self.get_config()
-        return (
-            config,
-            input_ids,
-            attention_mask,
-        )
+        return config, input_ids, attention_mask
 
     def get_config(self):
         return UMT5Config(

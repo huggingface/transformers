@@ -255,9 +255,6 @@ class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
     def test_sdpa_can_dispatch_on_flash(self):
         pass
 
-    def _audio_features_prepare_config_and_inputs(self):
-        self.skipTest("Audio features are covered by Dots3NoteAudio2TextModelTest")
-
     def test_get_image_features_attentions(self, modality="image"):
         """The reused GLM-OCR vision attention does not return weights, even when capture is requested."""
         config, inputs = getattr(self, f"_{modality}_features_prepare_config_and_inputs")()
@@ -288,13 +285,7 @@ class Dots3NoteAudio2TextModelTest(ALMModelTest, unittest.TestCase):
     def test_multimodal_outputs_are_returned(self):
         pass
 
-    def _image_features_prepare_config_and_inputs(self):
-        self.skipTest("Image features are covered by Dots3NoteVision2TextModelTest")
-
-    def _video_features_prepare_config_and_inputs(self):
-        self.skipTest("Video features are covered by Dots3NoteVision2TextModelTest")
-
-    def _audio_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
         return config, {key: inputs[key] for key in ("input_features", "chunk_sample_lengths")}
 

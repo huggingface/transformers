@@ -249,7 +249,7 @@ class FuyuModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
     def test_model_base_model_prefix(self):
         pass
 
-    def _image_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only image-related inputs from the full set of inputs, for testing `get_image_features`.
 
