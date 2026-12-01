@@ -42,7 +42,6 @@ from .core_model_loading import (
 
 if TYPE_CHECKING:
     from .modeling_utils import PreTrainedModel
-    from .quantizers import HfQuantizer
 
 
 _MODEL_TO_CONVERSION_PATTERN = {
@@ -2779,7 +2778,6 @@ def extract_weight_conversions_for_model(
 def get_model_conversion_mapping(
     model: PreTrainedModel,
     key_mapping: dict[str, str] | None = None,
-    hf_quantizer: HfQuantizer | None = None,
     add_legacy: bool = True,
 ) -> list[WeightTransform]:
     """
@@ -2871,8 +2869,5 @@ def get_model_conversion_mapping(
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))
-
-    if hf_quantizer is not None:
-        weight_conversions = hf_quantizer.update_weight_conversions(weight_conversions, model)
 
     return weight_conversions
