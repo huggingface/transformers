@@ -1232,6 +1232,23 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
         previous_eos = torch.cat([eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]], dim=1)
         segment_start = previous_eos + 1
+        seq_idx = kwargs.get("seq_idx")
+        cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+        if seq_idx is not None:
+            prefix_len = seq_len - seq_idx.shape[1]
+            if prefix_len >= 0 and seq_idx.shape[1] > 1:
+                boundary_mask = token_ids.new_zeros((batch_size, seq_len), dtype=torch.bool)
+                boundary_mask[:, prefix_len + 1 :] = seq_idx[:, 1:] != seq_idx[:, :-1]
+                boundary_positions = torch.where(boundary_mask, positions.unsqueeze(0), -1)
+                segment_start = torch.maximum(segment_start, torch.cummax(boundary_positions, dim=1).values)
+        elif cu_seq_lens_q is not None and cu_seq_lens_q.numel() > 2:
+            prefix_len = seq_len - int(cu_seq_lens_q[-1].item())
+            boundary_mask = token_ids.new_zeros((batch_size, seq_len), dtype=torch.bool)
+            starts = cu_seq_lens_q[1:-1].long() + prefix_len
+            valid_starts = starts[(starts >= 0) & (starts < seq_len)]
+            boundary_mask[:, valid_starts] = True
+            boundary_positions = torch.where(boundary_mask, positions.unsqueeze(0), -1)
+            segment_start = torch.maximum(segment_start, torch.cummax(boundary_positions, dim=1).values)
         position_in_segment = positions.unsqueeze(0) - segment_start
         source_positions = positions - shift
         gather_positions = source_positions.clamp_min(0).unsqueeze(0).expand(batch_size, -1)
@@ -1339,6 +1356,28 @@ class Qwen4ExpTextPLELayer(nn.Module):
             hidden_states = cache.update_conv_state(
                 hidden_states, self.layer_idx, state_idx=1, conv_kernel_size=self.short_conv_state_len
             )
+        else:
+            cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
+            seq_idx = kwargs.get("seq_idx")
+            if cu_seq_lens_q is not None and cu_seq_lens_q.numel() > 2 and hidden_states.shape[0] == 1:
+                starts = cu_seq_lens_q[:-1].tolist()
+                ends = cu_seq_lens_q[1:].tolist()
+                chunks = [
+                    F.silu(self.conv1d(F.pad(hidden_states[:, :, s:e], (self.short_conv_state_len, 0))))
+                    for s, e in zip(starts, ends)
+                    if e > s
+                ]
+                return torch.cat(chunks, dim=-1).transpose(1, 2)
+            if seq_idx is not None and hidden_states.shape[0] == 1 and seq_len > 1:
+                boundaries = (torch.nonzero(seq_idx[0, 1:] != seq_idx[0, :-1], as_tuple=False).squeeze(-1) + 1).tolist()
+                if boundaries:
+                    starts = [0, *boundaries]
+                    ends = [*boundaries, seq_len]
+                    chunks = [
+                        F.silu(self.conv1d(F.pad(hidden_states[:, :, s:e], (self.short_conv_state_len, 0))))
+                        for s, e in zip(starts, ends)
+                    ]
+                    return torch.cat(chunks, dim=-1).transpose(1, 2)
 
         # We always pad and slice due to the dilation in the conv, to make sure we have enough states
         hidden_states = F.pad(hidden_states, (self.short_conv_state_len, 0))

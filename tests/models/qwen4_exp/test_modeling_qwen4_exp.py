@@ -612,3 +612,30 @@ class Qwen4ExpVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
             expected = base_model(input_ids=input_ids, use_cache=False).last_hidden_state
             actual = conditional_model.model(input_ids=input_ids, use_cache=False).last_hidden_state
         torch.testing.assert_close(actual, expected)
+
+    def test_ple_packed_sequence_boundaries(self):
+        from transformers import DataCollatorWithFlattening
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextPLELayer
+
+        config = self.model_tester.get_config().get_text_config()
+        ple = Qwen4ExpTextPLELayer(config, layer_idx=0, ple_layer_index=0).to(torch_device).eval()
+        collator = DataCollatorWithFlattening(return_flash_attn_kwargs=True, return_seq_idx=True, return_tensors="pt")
+        doc = list(range(10, 30))
+        doc_hidden = torch.randn(1, len(doc), config.hc_count * config.hidden_size, device=torch_device)
+
+        def run_packed(prefix, use_cu=True, use_seq_idx=True):
+            batch = collator([{"input_ids": prefix}, {"input_ids": doc}])
+            prefix_hidden = torch.randn(1, len(prefix), config.hc_count * config.hidden_size, device=torch_device)
+            hidden = torch.cat([prefix_hidden, doc_hidden], dim=1)
+            kw = {}
+            if use_cu:
+                kw["cu_seq_lens_q"] = batch["cu_seq_lens_q"].to(torch_device)
+            if use_seq_idx:
+                kw["seq_idx"] = batch["seq_idx"].to(torch_device)
+            with torch.no_grad():
+                return ple(hidden, batch["input_ids"].to(torch_device), cache=None, **kw)[0, len(prefix) :]
+
+        for use_cu, use_seq_idx in [(True, True), (True, False), (False, True)]:
+            out_a = run_packed(list(range(30, 42)), use_cu=use_cu, use_seq_idx=use_seq_idx)
+            out_b = run_packed(list(range(50, 62)), use_cu=use_cu, use_seq_idx=use_seq_idx)
+            torch.testing.assert_close(out_a, out_b)
