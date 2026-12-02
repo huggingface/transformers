@@ -14,6 +14,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers.testing_utils import (
     is_torch_available,
     require_torch,
@@ -533,20 +535,15 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertTrue(padded_mask[0] is not None)
         self.assertTrue(padded_mask[1] is not None)
 
-    def test_flash_attention_raises_on_mask_overlay(self):
+    @parameterized.expand([(create_causal_mask,), (create_bidirectional_mask,), (create_sliding_window_causal_mask,)])
+    def test_flash_attention_raises_on_mask_overlay(self, mask_fn):
         # Flash Attention only receives the padding mask, so it would silently drop the overlay
         config = LlamaConfig(sliding_window=4, attn_implementation="flash_attention_2")
         inputs_embeds = torch.zeros(1, 8, 16)
-        for mask_fn in (create_causal_mask, create_bidirectional_mask, create_sliding_window_causal_mask):
-            with self.subTest(mask_fn=mask_fn.__name__):
-                with self.assertRaisesRegex(ValueError, "Flash Attention cannot handle mask overlays"):
-                    mask_fn(
-                        config,
-                        inputs_embeds,
-                        attention_mask=None,
-                        cache=None,
-                        or_mask_function=bidirectional_mask_function,
-                    )
+        with self.assertRaisesRegex(ValueError, "Flash Attention cannot handle mask overlays"):
+            mask_fn(
+                config, inputs_embeds, attention_mask=None, cache=None, or_mask_function=bidirectional_mask_function
+            )
 
     def test_recurrent_mask_kept_on_continued_multi_token_forward(self):
         """

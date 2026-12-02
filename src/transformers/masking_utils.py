@@ -771,9 +771,8 @@ def _raise_if_flash_attention_drops_overlays(config: PreTrainedConfig, *overlays
     """
     if is_flash_attention_requested(config) and any(overlay is not None for overlay in overlays):
         raise ValueError(
-            "Flash Attention cannot handle mask overlays (`or_mask_function`, `and_mask_function` or `block_sequence_ids`), "
-            "so the attention pattern cannot be respected. You should use another `attn_implementation` when instantiating "
-            "the model"
+            "Flash Attention cannot handle mask overlays (e.g. `or_mask_function`, `and_mask_function`, `block_sequence_ids`, etc.), "
+            "so the attention pattern cannot be respected. Please use another attn implementation!"
         )
 
 
