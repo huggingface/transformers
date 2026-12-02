@@ -193,6 +193,8 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
         self.is_causal = False
+        # Flash Attention takes the window as inclusive (left, right) bounds, the other implementations use the mask
+        self.sliding_window = tuple(max(window_size - 1, 0) for window_size in config.sliding_windows[layer_idx])
 
         self.q_proj = nn.Linear(
             config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
@@ -223,8 +225,6 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
-        # Flash Attention takes the window as inclusive (left, right) bounds, the other implementations use the mask
-        left_window_size, right_window_size = self.config.sliding_windows[self.layer_idx]
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -234,7 +234,7 @@ class MoonshineStreamingEncoderAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
-            sliding_window=(left_window_size - 1, max(right_window_size - 1, 0)),
+            sliding_window=self.sliding_window,
             **kwargs,
         )
 

@@ -162,7 +162,8 @@ class MoonshineStreamingModelTest(ModelTesterMixin, PipelineTesterMixin, unittes
     @pytest.mark.flash_attn_test
     @slow
     def test_flash_attn_2_encoder_sliding_windows(self):
-        # The default windows cover the whole tiny input, so use small asymmetric ones to check that FA applies them
+        # https://github.com/huggingface/transformers/issues/51560: FA ignored the encoder windows. The common FA tests
+        # miss it: the tester's 1040 samples give 4 encoder positions, all inside the default (16, 4) / (16, 0) windows
         config = self.model_tester.get_config()
         config.encoder_config.sliding_windows = [[2, 1], [2, 0]]
         model = MoonshineStreamingModel(config).to(torch_device, torch.bfloat16).eval()

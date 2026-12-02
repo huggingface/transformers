@@ -683,15 +683,17 @@ def _process_flash_attention_kwargs(
     if supports_mapping["dropout_p"]:
         flash_kwargs["dropout_p"] = dropout
 
-    if supports_mapping["window_size"] and isinstance(sliding_window, tuple):
-        # Asymmetric windows are passed as is, i.e. as the inclusive (left, right) bounds of the flash attention API
-        flash_kwargs["window_size"] = sliding_window
-    elif supports_mapping["window_size"] and sliding_window is not None and key_length > sliding_window:
-        # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
-        # and the current token for a total size of 5. However, we usually define our window sizes by
-        # their total window size (when causal). Encoder models as of now seldom use SWA and when they
-        # do, they must align with this symmetric logic, i.e. for a total of `2*sliding_window + 1`.
-        flash_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
+    if supports_mapping["window_size"]:
+        if isinstance(sliding_window, tuple):
+            # Asymmetric windows are passed as is, i.e. as the inclusive (left, right) bounds of the flash
+            # attention API
+            flash_kwargs["window_size"] = sliding_window
+        elif sliding_window is not None and key_length > sliding_window:
+            # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
+            # and the current token for a total size of 5. However, we usually define our window sizes by
+            # their total window size (when causal). Encoder models as of now seldom use SWA and when they
+            # do, they must align with this symmetric logic, i.e. for a total of `2*sliding_window + 1`.
+            flash_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
 
     if supports_mapping["deterministic"]:
         flash_kwargs["deterministic"] = (
