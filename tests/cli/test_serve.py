@@ -1565,6 +1565,171 @@ class TestResponseInputConversion(unittest.TestCase):
         self.assertEqual(msgs[1]["role"], "user")
         self.assertEqual(msgs[1]["content"], flat_input)
 
+    def test_leading_response_items_not_treated_as_flat_content(self):
+        """Response items without `role` (reasoning, function_call, function_call_output) are not flat user content."""
+        from fastapi import HTTPException
+
+        handler = self._make_handler()
+        call_1 = {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "get_weather",
+            "arguments": '{"city": "Paris"}',
+        }
+        out_1 = {"type": "function_call_output", "call_id": "call_1", "output": "22C"}
+
+        with self.subTest("leading_reasoning_then_tool_call"):
+            items = [
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Check Paris."}]},
+                call_1,
+                out_1,
+            ]
+            msgs = handler._normalize_input({"input": items})
+            self.assertEqual([m["role"] for m in msgs], ["assistant", "tool"])
+            self.assertEqual(msgs[0]["reasoning_content"], "Check Paris.")
+            proc_msgs = BaseHandler.get_processor_inputs_from_messages(msgs, Modality.LLM)
+            self.assertEqual(proc_msgs[0]["tool_calls"][0]["function"]["arguments"], {"city": "Paris"})
+            self.assertEqual(proc_msgs[1], {"role": "tool", "tool_call_id": "call_1", "content": "22C"})
+
+        with self.subTest("leading_function_call_then_user"):
+            msgs = handler._normalize_input({"input": [call_1, out_1, {"role": "user", "content": "Thanks"}]})
+            self.assertEqual([m["role"] for m in msgs], ["assistant", "tool", "user"])
+            self.assertEqual([tc["id"] for tc in msgs[0]["tool_calls"]], ["call_1"])
+            self.assertEqual(msgs[1]["tool_call_id"], "call_1")
+
+        with self.subTest("leading_reasoning_then_assistant"):
+            items = [
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Plan"}]},
+                {"role": "assistant", "content": "Hi"},
+            ]
+            msgs = handler._normalize_input({"input": items})
+            self.assertEqual(msgs, [{"role": "assistant", "content": "Hi", "reasoning_content": "Plan"}])
+            proc_msgs = BaseHandler.get_processor_inputs_from_messages(msgs, Modality.LLM)
+            self.assertEqual(len(proc_msgs), 1)
+            self.assertEqual(proc_msgs[0]["role"], "assistant")
+            self.assertEqual(proc_msgs[0]["content"], "Hi")
+
+        with self.subTest("leading_function_call_output"):
+            self.assertEqual(
+                handler._normalize_input({"input": [out_1]}),
+                [{"role": "tool", "tool_call_id": "call_1", "content": "22C"}],
+            )
+
+        with self.subTest("flat_content_with_input_file_kept_as_user"):
+            flat_with_file = [
+                {"type": "input_text", "text": "Summarize this."},
+                {"type": "input_file", "filename": "report.pdf", "file_data": "AAAA"},
+            ]
+            msgs = handler._normalize_input({"input": flat_with_file})
+            self.assertEqual(msgs, [{"role": "user", "content": flat_with_file}])
+            proc_msgs = BaseHandler.get_processor_inputs_from_messages(msgs, Modality.LLM)
+            self.assertEqual(proc_msgs, [{"role": "user", "content": "Summarize this."}])
+
+        for label, bad_input in (
+            ("missing_type_and_role", [{"text": "missing type"}]),
+            ("non_dict_item", ["not-an-object"]),
+        ):
+            with self.subTest(label):
+                with self.assertRaises(HTTPException) as ctx:
+                    handler._normalize_input({"input": bad_input})
+                self.assertEqual(ctx.exception.status_code, 422)
+
+    def test_reasoning_before_function_calls_attaches_to_tool_turn(self):
+        handler = self._make_handler()
+        items = [
+            {"role": "user", "content": "Weather in Paris and London?"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Check both cities."}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city": "Paris"}'},
+            {"type": "function_call", "call_id": "call_2", "name": "get_weather", "arguments": '{"city": "London"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": "22C"},
+            {"type": "function_call_output", "call_id": "call_2", "output": "18C"},
+            {"role": "assistant", "content": "Paris is 22C and London is 18C."},
+        ]
+        msgs = handler._normalize_input({"input": items})
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool", "assistant"])
+        self.assertEqual(msgs[1]["reasoning_content"], "Check both cities.")
+        self.assertEqual([tc["id"] for tc in msgs[1]["tool_calls"]], ["call_1", "call_2"])
+        self.assertNotIn("reasoning_content", msgs[-1])
+
+    def test_reasoning_attribution_edge_cases(self):
+        handler = self._make_handler()
+        call_1 = {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "get_weather",
+            "arguments": '{"city": "Paris"}',
+        }
+        call_2 = {
+            "type": "function_call",
+            "call_id": "call_2",
+            "name": "get_weather",
+            "arguments": '{"city": "London"}',
+        }
+
+        with self.subTest("empty_reasoning_ignored"):
+            msgs = handler._normalize_input(
+                {
+                    "input": [
+                        {"role": "user", "content": "Check Paris."},
+                        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Summary"}]},
+                        {"role": "assistant", "content": "Checking."},
+                        {"type": "reasoning", "content": []},
+                        call_1,
+                    ]
+                }
+            )
+            self.assertEqual([m["role"] for m in msgs], ["user", "assistant"])
+            self.assertNotIn("reasoning_content", msgs[1])
+            self.assertEqual([tc["id"] for tc in msgs[1]["tool_calls"]], ["call_1"])
+
+        with self.subTest("consecutive_reasoning_joined"):
+            msgs = handler._normalize_input(
+                {
+                    "input": [
+                        {"role": "user", "content": "Hi"},
+                        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "First."}]},
+                        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Second."}]},
+                        {"role": "assistant", "content": "Reply"},
+                    ]
+                }
+            )
+            self.assertEqual(msgs[1]["reasoning_content"], "First.\n\nSecond.")
+
+        with self.subTest("reasoning_between_parallel_calls_joined"):
+            msgs = handler._normalize_input(
+                {
+                    "input": [
+                        {"role": "user", "content": "Check Paris and London."},
+                        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "First thought."}]},
+                        call_1,
+                        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Second thought."}]},
+                        call_2,
+                        {"type": "function_call_output", "call_id": "call_1", "output": "22C"},
+                        {"type": "function_call_output", "call_id": "call_2", "output": "18C"},
+                    ]
+                }
+            )
+            self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "tool", "tool"])
+            self.assertEqual(msgs[1]["reasoning_content"], "First thought.\n\nSecond thought.")
+            self.assertEqual([tc["id"] for tc in msgs[1]["tool_calls"]], ["call_1", "call_2"])
+
+        with self.subTest("cleared_on_non_assistant_turn"):
+            for boundary in (
+                {"role": "user", "content": "Second"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "22C"},
+            ):
+                msgs = handler._normalize_input(
+                    {
+                        "input": [
+                            {"role": "user", "content": "First"},
+                            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Stale thought."}]},
+                            boundary,
+                            {"role": "assistant", "content": "Reply"},
+                        ]
+                    }
+                )
+                self.assertNotIn("reasoning_content", msgs[-1])
+
 
 @require_serve
 class TestResponseValidation(unittest.TestCase):

@@ -96,6 +96,9 @@ UNUSED_RESPONSE_FIELDS = {
     "user",
 }
 
+# Responses API item types that represent conversation items rather than flat user content parts
+_RESPONSE_ITEM_TYPES = {"reasoning", "function_call", "function_call_output", "message"}
+
 
 class _ResponseStreamBuilder:
     """Builds SSE events for one streaming Responses API generation."""
@@ -431,7 +434,13 @@ class ResponseHandler(BaseHandler):
         if isinstance(inp, str):
             messages = [{"role": "user", "content": inp}]
         elif isinstance(inp, list):
-            if inp and "role" not in inp[0]:
+            if inp and all(
+                isinstance(item, dict)
+                and "role" not in item
+                and "type" in item
+                and item["type"] not in _RESPONSE_ITEM_TYPES
+                for item in inp
+            ):
                 # Flat content list (single-turn, e.g. input_text/input_image)
                 messages = [{"role": "user", "content": inp}]
             else:
@@ -453,7 +462,9 @@ class ResponseHandler(BaseHandler):
 
         Input items may be a mix of:
             - Messages (``EasyInputMessageParam`` with ``role``, or ``type: "message"``).
-            - ``reasoning`` — buffered and attached as ``reasoning_content`` to the next assistant message.
+            - ``reasoning`` — non-empty text is buffered (joined with ``"\\n\\n"``) and attached as
+              ``reasoning_content`` to the next assistant message or ``function_call``; empty items are skipped and
+              unconsumed reasoning is cleared on non-assistant items.
             - ``function_call`` — merged as ``tool_calls`` onto the preceding assistant message.
             - ``function_call_output`` — converted to ``role: "tool"`` messages.
         """
@@ -461,16 +472,23 @@ class ResponseHandler(BaseHandler):
         pending_reasoning: str | None = None
 
         for item in items:
+            if not isinstance(item, dict):
+                raise HTTPException(
+                    status_code=422, detail=f"Each input item must be an object, got {type(item).__name__}"
+                )
             item_type = item.get("type")
 
             if item_type == "reasoning":
-                pending_reasoning = "".join(c["text"] for c in item.get("content") or [])
+                text = "".join(c["text"] for c in item.get("content") or [])
+                if text:
+                    pending_reasoning = text if pending_reasoning is None else f"{pending_reasoning}\n\n{text}"
                 continue
 
             if "role" in item:
                 msg = {"role": item["role"], "content": item.get("content", "")}
-                if pending_reasoning is not None and item["role"] == "assistant":
-                    msg["reasoning_content"] = pending_reasoning
+                if pending_reasoning is not None:
+                    if item["role"] == "assistant":
+                        msg["reasoning_content"] = pending_reasoning
                     pending_reasoning = None
                 messages.append(msg)
 
@@ -483,8 +501,15 @@ class ResponseHandler(BaseHandler):
                     messages[-1].setdefault("tool_calls", []).append(tc)
                 else:
                     messages.append({"role": "assistant", "tool_calls": [tc]})
+                if pending_reasoning is not None:
+                    existing = messages[-1].get("reasoning_content")
+                    messages[-1]["reasoning_content"] = (
+                        f"{existing}\n\n{pending_reasoning}" if existing else pending_reasoning
+                    )
+                    pending_reasoning = None
 
             elif item_type == "function_call_output":
+                pending_reasoning = None
                 messages.append(
                     {
                         "role": "tool",
