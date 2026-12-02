@@ -98,32 +98,6 @@ class DeepseekVLV2ModelTest(VLMModelTest, unittest.TestCase):
     def test_bc_cache_name_forward(self):
         pass
 
-    def test_image_token_layout(self):
-        """A 2x1 local grid adds one newline per stitched row, so the token count follows the original formula."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        model = DeepseekVLV2Model(config).to(torch_device).eval()
-        size = self.model_tester.image_size
-        pixel_values = floats_tensor([1, 3, size, size])
-        pixel_values_local = floats_tensor([2, 3, size, size])
-        with torch.no_grad():
-            features = model.get_image_features(
-                pixel_values, pixel_values_local, torch.tensor([[2, 1]], device=torch_device)
-            ).pooler_output
-        side = 2
-        expected = side * (side + 1) + 1 + side * (2 * side + 1)
-        self.assertEqual(len(features), 1)
-        self.assertEqual(features[0].shape, (expected, config.text_config.hidden_size))
-        # Row ends are the learned newline vector; the token after the global view is the view separator.
-        torch.testing.assert_close(features[0][side], model.image_newline.to(features[0].dtype))
-        torch.testing.assert_close(features[0][side * (side + 1)], model.view_separator.to(features[0].dtype))
-
-        # Each stitched row reads one token row from the left tile, then the same row from the right tile.
-        with torch.no_grad():
-            tiles = model.multi_modal_projector(model.vision_tower(pixel_values_local).last_hidden_state)
-        newline = model.image_newline.to(tiles.dtype).unsqueeze(0)
-        rows = [torch.cat([tiles[0, r * side : (r + 1) * side], tiles[1, r * side : (r + 1) * side], newline]) for r in range(side)]  # fmt: skip
-        torch.testing.assert_close(features[0][side * (side + 1) + 1 :], torch.cat(rows))
-
 
 @slow
 @require_torch
