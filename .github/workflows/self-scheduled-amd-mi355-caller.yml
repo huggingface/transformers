@@ -27,5 +27,4 @@ jobs:
       docker: huggingface/transformers-pytorch-amd-gpu
       ci_event: Scheduled CI (AMD) - mi355
       report_repo_id: hf-transformers-bot/transformers-ci-dummy
-      subdirs: "['models/bert']"
     secrets: inherit

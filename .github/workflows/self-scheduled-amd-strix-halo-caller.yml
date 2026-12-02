@@ -14,9 +14,6 @@ on:
     workflows: ["Self-hosted runner (AMD scheduled CI caller)"]
     branches: ["main"]
     types: [completed]
-  push:
-    branches:
-      - run_amd_scheduled_ci_caller*
   workflow_dispatch:
     inputs:
       prev_workflow_run_id:
