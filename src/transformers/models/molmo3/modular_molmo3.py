@@ -65,7 +65,6 @@ from ..molmo2.configuration_molmo2 import (
     Molmo2TextConfig,
     Molmo2VisionConfig,
 )
-from ..molmo2.image_processing_molmo2 import Molmo2ImageProcessor
 from ..molmo2.modeling_molmo2 import (
     Molmo2Adapter,
     Molmo2Attention,
@@ -1504,11 +1503,6 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
         return create_masks_for_generate(**mask_kwargs)
 
 
-@auto_docstring
-class Molmo3ImageProcessor(Molmo2ImageProcessor):
-    pass
-
-
 class Molmo3VideoProcessorKwargs(Molmo2VideoProcessorKwargs, total=False):
     pass
 
@@ -1588,26 +1582,14 @@ def get_image_position_ids(
     return torch.cat(position_ids)
 
 
-GROUNDING_TAGS = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
-POINT_TAG_TYPES = {"points": "points", "trace": "trace", "points3d": "points_3d", "pointsn": "points_normal"}
-# Each pattern captures the tag name, its `coords` and its label. Boxes and tracks may hold nested tags.
-GROUNDING_TAG_PATTERNS = (
-    re.compile(r'<(tracks|bboxes|box3d) coords="([^"]+)">(.*?)</(?:tracks|bboxes|seg|point|box3d)>', re.DOTALL),
-    re.compile(r'<(points|trace) coords="([^"]+)"(?:/>|>(?:([^<]*)</(?:points?|trace)>)?)'),
-    re.compile(r'<(seg|points3d|pointsn) coords="([^"]+)"(?:/>|>(?:([^<]*)</\1>)?)'),
-)
-NUMBER_PATTERN = re.compile(r"-?\d+(?:\.\d+)?")
-POINT_ID_PATTERN = re.compile(r" ?([0-9]+)")
-POINT_DEPTH_PATTERN = re.compile(r"\s*\d+\s+1\s+(\d+(?:\.\d+)?)")
-POINT_NORMAL_PATTERN = re.compile(r"\s*\d+\s+([12])\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)")
-CAMERA_PATTERN = re.compile(r"<camera\s+hfov=(\d+(?:\.\d+)?)\s+vfov=(\d+(?:\.\d+)?)\s*/?>")
-
-
 # Not a Molmo2Processor: Molmo3 has a single prompt format, and adds grounding
 @auto_docstring
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
     return_mm_token_type_ids = True
+
+    grounding_tags = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
+    point_tag_types = {"points": "points", "trace": "trace", "points3d": "points_3d", "pointsn": "points_normal"}
 
     def __init__(
         self,
@@ -1640,6 +1622,20 @@ class Molmo3Processor(ProcessorMixin):
                 tokenizer.image_low_res_token,
             ]
         )
+        # Each pattern captures the tag name, its `coords` and its label. Boxes and tracks may hold nested tags.
+        self.grounding_tag_patterns = (
+            re.compile(
+                r'<(tracks|bboxes|box3d) coords="([^"]+)">(.*?)</(?:tracks|bboxes|seg|point|box3d)>', re.DOTALL
+            ),
+            re.compile(r'<(points|trace) coords="([^"]+)"(?:/>|>(?:([^<]*)</(?:points?|trace)>)?)'),
+            re.compile(r'<(seg|points3d|pointsn) coords="([^"]+)"(?:/>|>(?:([^<]*)</\1>)?)'),
+        )
+        decimal = r"\d+(?:\.\d+)?"
+        self.number_pattern = re.compile(rf"-?{decimal}")
+        self.point_id_pattern = re.compile(r" ?([0-9]+)")
+        self.point_depth_pattern = re.compile(rf"\s*\d+\s+1\s+({decimal})")
+        self.point_normal_pattern = re.compile(rf"\s*\d+\s+([12])\s+(-?{decimal})\s+(-?{decimal})\s+(-?{decimal})")
+        self.camera_pattern = re.compile(rf"<camera\s+hfov=({decimal})\s+vfov=({decimal})\s*/?>")
         super().__init__(image_processor, video_processor, tokenizer, chat_template=chat_template)
 
     @property
@@ -1657,7 +1653,7 @@ class Molmo3Processor(ProcessorMixin):
         images: ImageInput | None = None,
         text: TextInput | PreTokenizedInput | list[TextInput] | list[PreTokenizedInput] | None = None,
         videos: VideoInput | None = None,
-        grounding: list | None = None,
+        grounding: list[list[dict]] | None = None,
         **kwargs: Unpack[ProcessingKwargs],
     ) -> BatchFeature:
         r"""
@@ -1710,9 +1706,10 @@ class Molmo3Processor(ProcessorMixin):
             outputs["grounding_indices"] = self._get_grounding_indices(outputs["input_ids"], grounding, visuals)
         if return_metadata and videos is not None:
             outputs["video_metadata"] = video_metadata
+        text_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)["text_kwargs"]
         return BatchFeature(
             dict(outputs),
-            tensor_type=kwargs.get("return_tensors"),
+            tensor_type=text_kwargs.get("return_tensors"),
             skip_tensor_conversion=self.skip_tensor_conversion,
         )
 
@@ -2023,10 +2020,10 @@ class Molmo3Processor(ProcessorMixin):
     def _get_point_index(self, coordinate: dict, visuals: list[dict]) -> tuple[int, int, int]:
         """A point of a `points` block -> `(pooled_patch_index, subpatch_index, location)`, the inverse of
         `_locate_point`."""
-        images = [visual for visual in visuals if visual["timestamps"] is None]
-        video = next((visual for visual in visuals if visual["timestamps"] is not None), None)
         if not visuals:
             raise ValueError("Points were given for a text without images or videos.")
+        images = [visual for visual in visuals if visual["timestamps"] is None]
+        video = next((visual for visual in visuals if visual["timestamps"] is not None), None)
         frame = 0
         if video is not None and ("time" in coordinate or not images):
             visual = video
@@ -2045,6 +2042,8 @@ class Molmo3Processor(ProcessorMixin):
             x, y = float(coordinate["x_norm"]), float(coordinate["y_norm"])
         else:
             raise ValueError(f"A point needs x and y, or x_norm and y_norm; got {sorted(coordinate)}.")
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            raise ValueError(f"A point is outside of its image or video: {coordinate}.")
 
         num_rows, num_cols = visual["grid_size"]
         patch_x, patch_y = num_cols * x, num_rows * y
@@ -2126,7 +2125,7 @@ class Molmo3Processor(ProcessorMixin):
     def _drop_cut_off_tag(self, text: str) -> str:
         """The text of an answer that was cut off, without the grounding tag that never closed."""
         cut = len(text)
-        for tag in GROUNDING_TAGS:
+        for tag in self.grounding_tags:
             start = text.rfind(f'<{tag} coords="')
             if start >= 0 and f"</{tag}>" not in text[start:] and '"/>' not in text[start:]:
                 cut = min(cut, start)
@@ -2168,12 +2167,21 @@ class Molmo3Processor(ProcessorMixin):
         """
         if not len(generated_ids) == len(grounding) == len(inputs["input_ids"]):
             raise ValueError("Pass one `grounding` and one prompt per generated sequence.")
-        sizes = list(chain.from_iterable(target_sizes)) if target_sizes is not None else None
+        sizes = None
+        if target_sizes is not None:
+            sizes = list(chain.from_iterable(target_sizes))
+            num_visuals = len(inputs["image_grids"]) if "image_grids" in inputs else 0
+            if len(sizes) != num_visuals:
+                raise ValueError(
+                    f"Got {len(sizes)} `target_sizes` for {num_visuals} images and videos. Pass one list per prompt, "
+                    "with the `(height, width)` of each of its images and videos."
+                )
+            sizes = [tuple(int(side) for side in size) for size in sizes]
         visuals = self._get_visuals(inputs, sizes, video_metadata) if "image_grids" in inputs else None
+        stop_token_ids = (self.tokenizer.eos_token_id, self.tokenizer.pad_token_id)
         results = []
         for index, (ids, sequence_grounding) in enumerate(zip(generated_ids, grounding)):
             # An answer that does not end with a stop token was cut off, and its last tag may not be closed
-            stop_token_ids = (self.tokenizer.eos_token_id, self.tokenizer.pad_token_id)
             ids = [int(token_id) for token_id in ids]
             is_cut_off = not ids or ids[-1] not in stop_token_ids
             while ids and ids[-1] in stop_token_ids:
@@ -2188,10 +2196,10 @@ class Molmo3Processor(ProcessorMixin):
 
     def _decode_answer(self, text: str, grounding, visuals: list[dict], mask_threshold: float) -> list[dict]:
         tokenizer = self.tokenizer
-        fovs = [(float(horizontal), float(vertical)) for horizontal, vertical in CAMERA_PATTERN.findall(text)]
+        fovs = [(float(horizontal), float(vertical)) for horizontal, vertical in self.camera_pattern.findall(text)]
         elements = []
         previous_end = 0
-        tags = (tag for pattern in GROUNDING_TAG_PATTERNS for tag in pattern.finditer(text))
+        tags = (tag for pattern in self.grounding_tag_patterns for tag in pattern.finditer(text))
         for tag in sorted(tags, key=lambda tag: tag.start()):
             kind, coords, label = tag.groups()
             if tag.start() < previous_end or kind == "bboxes":
@@ -2226,15 +2234,15 @@ class Molmo3Processor(ProcessorMixin):
                 continue
             if kind == "points3d":
                 # After the id, "1 <depth>" gives a depth and "0" no depth
-                depth = POINT_DEPTH_PATTERN.match(suffix)
+                depth = self.point_depth_pattern.match(suffix)
                 point["depth"] = float(depth[1]) if depth else math.nan
             elif kind == "pointsn":
                 # An unattainable or missing normal has flag 1
-                normal = POINT_NORMAL_PATTERN.match(suffix)
+                normal = self.point_normal_pattern.match(suffix)
                 point["flag"] = int(normal[1]) if normal else 1
                 point["normal"] = [float(value) for value in normal.groups()[1:]] if normal else [math.nan] * 3
             else:
-                object_id = POINT_ID_PATTERN.match(suffix)
+                object_id = self.point_id_pattern.match(suffix)
                 if object_id is None:
                     continue
                 if kind == "tracks":
@@ -2253,7 +2261,7 @@ class Molmo3Processor(ProcessorMixin):
                 if kind == "tracks":
                     element["object_ids"] = torch.tensor([point["object_id"] for point in group])
             else:
-                element["type"] = POINT_TAG_TYPES[kind]
+                element["type"] = self.point_tag_types[kind]
                 element["image_index"] = torch.tensor([point.get("image", 0) for point in group])
                 if kind == "points3d":
                     element["depth"] = torch.tensor([point["depth"] for point in group], dtype=torch.float32)
@@ -2282,7 +2290,7 @@ class Molmo3Processor(ProcessorMixin):
         for box_index, parameters in enumerate(box_parameters):
             box_points = point_indices[box_index * points_per_box : (box_index + 1) * points_per_box]
             box_points = [self._locate_point(point_index, visuals) for point_index in box_points]
-            numbers = [float(number) for number in NUMBER_PATTERN.findall(parameters)[:10]]
+            numbers = [float(number) for number in self.number_pattern.findall(parameters)[:10]]
             if len(box_points) < points_per_box or box_points[-1] is None or len(numbers) < 10:
                 continue
             first_axis = F.normalize(torch.tensor(numbers[4:7]), dim=0)
@@ -2376,7 +2384,6 @@ __all__ = [
     "Molmo3ForConditionalGeneration",
     "Molmo3Model",
     "Molmo3PreTrainedModel",
-    "Molmo3ImageProcessor",
     "Molmo3Processor",
     "Molmo3TextModel",
     "Molmo3VideoProcessor",

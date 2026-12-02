@@ -18,7 +18,7 @@ import unittest
 import numpy as np
 from PIL import Image
 
-from transformers import AutoTokenizer, Molmo3ImageProcessor, Molmo3Processor, Molmo3VideoProcessor
+from transformers import AutoTokenizer, Molmo2ImageProcessor, Molmo3Processor, Molmo3VideoProcessor
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_torch_available
 
@@ -84,7 +84,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @classmethod
     def _setup_image_processor(cls):
-        return Molmo3ImageProcessor(size={"height": 56, "width": 56}, max_crops=2, overlap_margins=[1, 1])
+        return Molmo2ImageProcessor(size={"height": 56, "width": 56}, max_crops=2, overlap_margins=[1, 1])
 
     @classmethod
     def _setup_video_processor(cls):
@@ -205,6 +205,9 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         inputs = processor(text=processor.image_token, images=[self.image()], return_tensors="pt")
         self.assertEqual(tuple(inputs["grounding_indices"].shape), (1, len(inputs["input_ids"][0]), 3))
         self.assertTrue((inputs["grounding_indices"] == -1).all())
+        # `return_tensors` given for the tokenizer applies to all outputs
+        nested = processor(text=processor.image_token, images=[self.image()], text_kwargs={"return_tensors": "pt"})
+        self.assertIsInstance(nested["grounding_indices"], torch.Tensor)
 
     def test_missing_grounding(self):
         """A prompt with points or masks but without their grounding is rejected."""
@@ -256,6 +259,18 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # Without target sizes, the coordinates are fractions of the image size
         ((relative_element,),) = processor.post_process_grounding([generated_ids], [grounding], inputs)
         torch.testing.assert_close(relative_element["points"] * torch.tensor([90.0, 120.0]), element["points"])
+
+    def test_point_outside_image(self):
+        """A point of a `points` block that is not on its image is rejected."""
+        processor = self.get_processor()
+        point = f'<points coords="{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}1{POINT_PATCH}"/>'
+        for coordinate in ({"x": -5, "y": 10}, {"x_norm": 1.5, "y_norm": 0.5}):
+            with self.assertRaisesRegex(ValueError, "outside of its image"):
+                processor(
+                    text=processor.image_token + point,
+                    images=[self.image()],
+                    grounding=[[{"coordinates": [coordinate]}]],
+                )
 
     def test_points_content_block_video(self):
         """Points on a video, given with the video's metadata, take the indices of the frame nearest to their time."""
@@ -520,6 +535,14 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         (mask,) = segmentation["masks"]
         self.assertEqual((mask.shape, mask.dtype), ((120, 90), torch.bool))
         self.assertTrue(mask.all())
+
+        # One size per image, as a list per prompt, of lists or tensors
+        ((tensor_points, _),) = processor.post_process_grounding(
+            [generated_ids], [grounding], inputs, target_sizes=torch.tensor([[[120, 90]]])
+        )
+        torch.testing.assert_close(tensor_points["points"], points["points"])
+        with self.assertRaisesRegex(ValueError, "Got 2 `target_sizes` for 1 images and videos"):
+            processor.post_process_grounding([generated_ids], [grounding], inputs, target_sizes=[(120, 90)])
 
     def test_post_process_grounding_point_metadata_alignment(self):
         processor = self.get_processor()

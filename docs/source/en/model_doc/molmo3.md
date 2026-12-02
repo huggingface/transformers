@@ -189,12 +189,6 @@ inputs = processor.apply_chat_template(
     - post_process_grounding
     - parse_response
 
-## Molmo3ImageProcessor
-
-[[autodoc]] Molmo3ImageProcessor
-    - __call__
-    - preprocess
-
 ## Molmo3VideoProcessor
 
 [[autodoc]] Molmo3VideoProcessor
