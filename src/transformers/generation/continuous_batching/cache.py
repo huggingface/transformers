@@ -125,7 +125,7 @@ class PagedAttentionCache:
         dtype: torch.dtype = torch.float16,
         model_supports_logits_to_keep: bool = False,
     ) -> None:
-        """Initialize a paged attention cache for efficient memory usage. Also turns in prefix sharing if the model has
+        """Initialize a paged attention cache for efficient memory usage. Also turns on prefix sharing if the model has
         only full attention layers.
 
         Args:
@@ -159,7 +159,7 @@ class PagedAttentionCache:
         self.cache_allocators: dict[str, CacheAllocator] = {}
         self.layer_to_allocator: dict[int, CacheAllocator] = {}
         for index, (attn_type, layer_indices) in enumerate(group_layers_by_attn_type(config).items()):
-            # Create the allocator and register it by name and layers indices
+            # Create the allocator and register it by name and layer indices
             allocator = self._create_allocator(
                 continuous_batching_config, attn_type, index, layer_indices, num_key_value_heads
             )
@@ -170,7 +170,7 @@ class PagedAttentionCache:
         # cache allocator block sizes AND a default alignment of 128 bytes
         self.bytes_per_sector = lcm(*(ca.bytes_per_block for ca in self.cache_allocators.values()), 128)
 
-        # We plan for the "worst" sector, ie. the one with the most tokens and so the biggest index tensor
+        # We plan for the "worst" sector, i.e. the one with the most tokens and so the biggest index tensor
         self.tokens_per_sector = max(
             (self.bytes_per_sector // ca.bytes_per_block) * ca.tokens_per_page for ca in self.cache_allocators.values()
         )

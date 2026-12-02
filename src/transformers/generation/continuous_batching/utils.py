@@ -24,7 +24,7 @@ import torch
 
 from ...configuration_utils import PreTrainedConfig
 from ...utils import is_psutil_available, is_torch_xpu_available
-from ...utils.logging import logging
+from ...utils.logging import get_logger, logging
 
 
 if is_psutil_available():
@@ -43,7 +43,7 @@ _NUMA_NODE_MEMTOTAL_PATTERN = re.compile(r"Node \d+ MemTotal:\s+(?P<size_kb>\d+)
 
 
 # We centralize the logger here to coordinate between logging and progress bar
-logger = logging.getLogger("ContinuousBatchingLogger")
+logger = get_logger("ContinuousBatchingLogger")
 # Add a handler to the logger to print the logs to the console. Only happens once thanks to setting propagate to False.
 if logger.propagate:
     handler = logging.StreamHandler()
