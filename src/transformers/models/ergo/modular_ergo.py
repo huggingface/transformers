@@ -35,7 +35,6 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_greater_or_equal
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..beam.modeling_beam import BeamRotaryEmbedding
 from ..cohere2_moe.modeling_cohere2_moe import apply_rotary_pos_emb
 from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3ForCausalLM,
@@ -43,6 +42,7 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3MoE,
 )
 from ..llama.modeling_llama import eager_attention_forward
+from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding
 
 
 @auto_docstring(checkpoint="Amazon-FMR/Ergo")
@@ -154,7 +154,7 @@ class ErgoRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
 
 
-class ErgoRotaryEmbedding(BeamRotaryEmbedding):
+class ErgoRotaryEmbedding(Olmo3RotaryEmbedding):
     @dynamic_rope_update
     def forward(self, x, position_ids, layer_type):
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
