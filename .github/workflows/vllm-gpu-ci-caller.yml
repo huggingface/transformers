@@ -61,6 +61,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM basic correctness and examples (GPU)"
+    if: false  # [Temporary] trial of the next job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -106,3 +107,38 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: vllm
         run: python3 examples/basic/offline_inference/chat.py
+
+  vllm-gpu-test-transformers:
+    permissions:
+      contents: read
+    name: "Test vLLM transformers backend (GPU)"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-torch-light
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.VLLM_WHEEL_VARIANT }}
+          extra-packages: sentence-transformers open-clip-torch==2.32.0 albumentations==1.4.6
+
+      - name: "Test: test_transformers"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: |
+          # The CPU job deselects test_mtp_draft_loads_mtp_weights and test_mtp_draft_for_multimodal_model (GPU only).
+          pytest -v -s -rfEs --durations=30 tests/models/transformers/
