@@ -3651,6 +3651,13 @@ class PreTrainedModel(
                     f"index located at {save_index_file}."
                 )
 
+            # Remove a previous save in the other layout only now that this one is written: a stale single file would be
+            # loaded before our index, and a stale index lists the shards deleted above.
+            if not _hf_peft_config_loaded:
+                stale = weights_name if index is not None else _add_variant(SAFE_WEIGHTS_INDEX_NAME, variant)
+                if os.path.isfile(os.path.join(save_directory, stale)):
+                    os.remove(os.path.join(save_directory, stale))
+
         if push_to_hub and save_on_this_rank:
             # Eventually create an empty model card
             model_card = create_and_tag_model_card(repo_id, self.model_tags, token=token)

@@ -971,6 +971,24 @@ class ModelUtilsTest(TestCasePlus):
                 for p1, p2 in zip(model.parameters(), new_model.parameters()):
                     torch.testing.assert_close(p1, p2)
 
+    def test_checkpoint_resave_with_other_layout_replaces_old_checkpoint(self):
+        config = BertConfig(
+            vocab_size=99, hidden_size=32, num_hidden_layers=2, num_attention_heads=2, intermediate_size=37
+        )
+        for first_save, second_save in [({}, {"max_shard_size": "50kB"}), ({"max_shard_size": "50kB"}, {})]:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                BertModel(config).save_pretrained(tmp_dir, **first_save)
+                first_layout = SAFE_WEIGHTS_INDEX_NAME if first_save else SAFE_WEIGHTS_NAME
+                self.assertTrue(os.path.isfile(os.path.join(tmp_dir, first_layout)))
+
+                model = BertModel(config)
+                model.save_pretrained(tmp_dir, **second_save)
+                self.assertFalse(os.path.isfile(os.path.join(tmp_dir, first_layout)))
+
+                new_model = BertModel.from_pretrained(tmp_dir)
+                for p1, p2 in zip(model.parameters(), new_model.parameters()):
+                    torch.testing.assert_close(p1, p2)
+
     def test_checkpoint_sharding_rejects_path_traversal(self):
         config = BertConfig(
             vocab_size=16,
