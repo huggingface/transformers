@@ -2447,7 +2447,7 @@ class GenerationMixin(ContinuousMixin):
 
         cache = model_kwargs.get("cache")
         # Base logic
-        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu"] or bool(
+        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu", "mps"] or bool(
             generation_config.compile_config is not None and generation_config.compile_config._compile_all_devices
         )
         # Note: for some models that only use linear attention (e.g. Mamba), even a DynamicCache is compilable since all
@@ -4317,7 +4317,7 @@ class GenerationMixin(ContinuousMixin):
         use_inputs_embeds = False
         if not self.config.is_encoder_decoder and inputs_embeds is not None and is_first_iteration:
             use_inputs_embeds = True
-        if cache is not None and not all(cache.is_linear):
+        if cache is not None:
             past_length = cache.get_seq_length()
             # It will be sliced as inputs_embeds = inputs_embeds[:, -next_sequence_length:, :] in `prepare_inputs_for_generation`
             if use_inputs_embeds:
