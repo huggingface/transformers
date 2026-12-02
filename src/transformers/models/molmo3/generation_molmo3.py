@@ -187,7 +187,8 @@ class Molmo3GroundingState:
         last_input_ids: torch.Tensor,
         grounding_indices: torch.Tensor,
         end_of_list_probs: torch.Tensor,
-        mask_scores: dict[int, torch.Tensor],
+        mask_batch_indices: torch.Tensor,
+        mask_scores: torch.Tensor,
     ) -> None:
         """Commit this step's selections and append completed points and masks to their sequence outputs."""
         pooled_patch_index, subpatch_index, location = grounding_indices.unbind(-1)
@@ -216,7 +217,7 @@ class Molmo3GroundingState:
         point_batch_indices = (location >= 0).nonzero(as_tuple=True)[0]
         for batch_idx, point in zip(point_batch_indices.tolist(), grounding_indices[point_batch_indices].tolist()):
             self.grounding[batch_idx].point_indices.append(tuple(point))
-        for batch_idx, scores in mask_scores.items():
+        for batch_idx, scores in zip(mask_batch_indices.tolist(), mask_scores.cpu()):
             self.grounding[batch_idx].mask_indices.append(int(self.pooled_patch_index[batch_idx]))
             self.grounding[batch_idx].mask_scores.append(scores)
 
@@ -374,8 +375,10 @@ class Molmo3GenerationMixin(GenerationMixin):
         grounding_indices, end_of_list_probs = self.model.grounding_point_decoder(
             last_input_ids, patch_queries, subpatch_queries, location_logits, state
         )
-        mask_scores = self.model.grounding_mask_decoder(last_input_ids, mask_queries, state)
-        state.update(self.config, last_input_ids, grounding_indices, end_of_list_probs, mask_scores)
+        mask_batch_indices, mask_scores = self.model.grounding_mask_decoder(last_input_ids, mask_queries, state)
+        state.update(
+            self.config, last_input_ids, grounding_indices, end_of_list_probs, mask_batch_indices, mask_scores
+        )
 
     def _update_model_kwargs_for_generation(self, outputs, model_kwargs, is_encoder_decoder=False, num_new_tokens=1):
         if (state := model_kwargs.get("grounding_state")) is not None:
