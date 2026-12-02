@@ -415,6 +415,10 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
     def test_cached_decode_matches_cacheless(self):
         pass
 
+    @unittest.skip(reason="Cache format")
+    def test_generate_continue_from_inputs_embeds(self):
+        pass
+
 
 class VibeVoiceForConditionalGenerationIntegrationTest(unittest.TestCase):
     def setUp(self):

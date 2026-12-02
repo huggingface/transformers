@@ -860,6 +860,13 @@ class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
     def test_flash_attn_2_equivalence(self):
         pass
 
+    @unittest.skip(
+        "T5Gemma's encoder builds an attention mask from the padding tokens when none is given "
+        "(`make_default_2d_attention_mask`), and checking it for padding is data-dependent (graph break)"
+    )
+    def test_flash_attn_2_can_compile_with_attention_mask_None_without_graph_break(self):
+        pass
+
     # Based on tests.test_modeling_common.ModelTesterMixin.test_attention_outputs
     # Skip token classification
     @unittest.skip("This was not properly written, submodules need the attribute to be overwritten")

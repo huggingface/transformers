@@ -1059,7 +1059,9 @@ def _fix_range_constraints(exported_program: ExportedProgram) -> None:
             var_to_val = getattr(shape_env, "backed_var_to_val", None) or shape_env.var_to_val
             break  # all nodes share the same shape_env, so we only need one
 
-    floor = _dim_floor(len({sym for rd in range_dicts for sym, vr in rd.items() if isinstance(vr.upper, IntInfinity)}))
+    # the shape env also keeps the symbols export replaced with another (e.g. each layer's cache length, all equal), so
+    # count only the program's own
+    floor = _dim_floor(sum(isinstance(vr.upper, IntInfinity) for vr in exported_program.range_constraints.values()))
 
     unbounded = []
     for rd in range_dicts:
@@ -1069,20 +1071,18 @@ def _fix_range_constraints(exported_program: ExportedProgram) -> None:
                 trace_val = _as_int(var_to_val.get(sym), 0)
                 upper = max(lower * _MAX_DIM_MULTIPLIER, trace_val * _MAX_DIM_MULTIPLIER, floor)
                 rd[sym] = ValueRanges(vr.lower, upper)
-                unbounded.append((str(sym), lower, upper))
+                if rd is exported_program._range_constraints:
+                    unbounded.append(f"{sym} → [{lower}, {upper}]")
 
     if unbounded:
-        # dedupe across the two range_dicts since they share symbols
-        seen = {name: (lower, upper) for name, lower, upper in unbounded}
-        details = ", ".join(f"{name} → [{lower}, {upper}]" for name, (lower, upper) in seen.items())
         logger.warning(
             "ExecuTorch export: %d dynamic dim(s) had no upper bound (int_oo) and were capped "
             "heuristically (%s). The XNNPACK memory planner pre-allocates from these bounds, so "
             "loose caps mean wasted device memory. For best memory planning, pass explicit "
             "`dynamic_shapes` with fine-grained `torch.export.Dim(name, min=..., max=...)` "
             "covering the smallest and largest shapes you expect at runtime.",
-            len(seen),
-            details,
+            len(unbounded),
+            ", ".join(unbounded),
         )
 
 
