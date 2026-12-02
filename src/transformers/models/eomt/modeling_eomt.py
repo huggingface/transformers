@@ -1143,7 +1143,11 @@ class EomtForUniversalSegmentation(EomtPreTrainedModel):
 
                 # Expand attention mask to 4d mask.
                 attention_mask = attention_mask[:, None, ...].expand(-1, self.config.num_attention_heads, -1, -1)
-                attention_mask = attention_mask.float().masked_fill(~attention_mask, -1e9)
+                # SDPA requires the additive mask to match the query dtype. Casting to
+                # float32 breaks bf16/fp16 models; use the dtype's finite minimum like
+                # EoMT-DINOv3 instead (also keeps the mask finite for fp16).
+                dtype_min = torch.finfo(hidden_states.dtype).min
+                attention_mask = attention_mask.to(hidden_states.dtype).masked_fill(~attention_mask, dtype_min)
 
             hidden_states = layer_module(hidden_states, attention_mask)
 
