@@ -290,8 +290,8 @@ class ErgoExpertNorm(nn.Module):
         return (normalized * weight[expert_ids]).to(hidden_states.dtype)
 
 
-@use_experts_implementation(has_gate=False, is_transposed=True)
-class ErgoExpertProjections(nn.Module):
+@use_experts_implementation(has_gate=False, is_transposed=True, has_post_expert_norm=True)
+class ErgoExperts(nn.Module):
     def __init__(self, config: ErgoConfig) -> None:
         super().__init__()
         self.num_experts = config.num_experts
@@ -300,45 +300,30 @@ class ErgoExpertProjections(nn.Module):
             torch.empty(config.num_experts, config.moe_intermediate_size, config.hidden_size)
         )
         self.act_fn = ACT2FN["relu2"]
-
-    def forward(
-        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
-    ) -> torch.Tensor:
-        # Each input row here is a single route with unit weight.
-        top_k_index = top_k_index.squeeze(-1)
-        final_hidden_states = torch.zeros_like(hidden_states)
-        for expert_idx in top_k_index.unique():
-            if expert_idx < self.num_experts:
-                expert_mask = top_k_index == expert_idx
-                current_state = hidden_states[expert_mask]
-                current_hidden_states = self.act_fn(current_state @ self.up_proj[expert_idx])
-                final_hidden_states[expert_mask] = current_hidden_states @ self.down_proj[expert_idx]
-        return final_hidden_states
-
-
-# The backend decorator replaces the projection forward. Keep per-route normalization outside that dispatch.
-class ErgoExperts(ErgoExpertProjections):  # trf-ignore: TRF061
-    def __init__(self, config: ErgoConfig) -> None:
-        super().__init__(config)
         self.post_expert_norm = ErgoExpertNorm(config)
 
+    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        return self.post_expert_norm(proj_out, expert_ids)
+
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
-        # The stock expert backends sum routes. Give each route its own row so its learned RMSNorm
-        # can be applied before the weighted sum. All-to-all EP already supplies one route per row.
-        if top_k_index.size(1) > 1:
-            hidden_states = hidden_states.repeat_interleave(top_k_index.size(1), dim=0)
-        flat_top_k_index = top_k_index.reshape(-1, 1)
-        current_hidden_states = super().forward(
-            hidden_states, flat_top_k_index, hidden_states.new_ones(flat_top_k_index.shape)
-        )
-        # Each expert has its own learned RMSNorm scale.
-        current_hidden_states = self.post_expert_norm(
-            current_hidden_states, flat_top_k_index.flatten().clamp_max(self.num_experts - 1)
-        )
-        current_hidden_states = current_hidden_states.view(*top_k_index.shape, hidden_states.shape[-1])
-        final_hidden_states = (current_hidden_states * top_k_weights.unsqueeze(-1)).sum(1)
+        final_hidden_states = torch.zeros_like(hidden_states, dtype=torch.float32)
+        with torch.no_grad():
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+        for expert_idx in expert_hit:
+            expert_idx = expert_idx[0]
+            if expert_idx == self.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_hidden_states = self.act_fn(hidden_states[token_idx] @ self.up_proj[expert_idx])
+            current_hidden_states = current_hidden_states @ self.down_proj[expert_idx]
+            current_hidden_states = self._apply_post_expert_norm(current_hidden_states, expert_idx)
+            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, current_hidden_states.float())
+
         return final_hidden_states.to(hidden_states.dtype)
 
 
