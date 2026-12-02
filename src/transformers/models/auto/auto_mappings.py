@@ -83,6 +83,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("canary", "CanaryConfig"),
         ("canary_decoder", "CanaryDecoderConfig"),
         ("canine", "CanineConfig"),
+        ("cct", "CctConfig"),
         ("chameleon", "ChameleonConfig"),
         ("chameleon_vqgan", "ChameleonVQVAEConfig"),
         ("chinese_clip", "ChineseCLIPConfig"),

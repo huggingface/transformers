@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from .camembert import *
     from .canary import *
     from .canine import *
+    from .cct import *
     from .chameleon import *
     from .chinese_clip import *
     from .chmv2 import *
