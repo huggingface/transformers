@@ -630,7 +630,6 @@ def _test_fsdp2_expert_parallel_bf16_grads_impl(rank, config_class, config_dict)
             torch_dtype=dtype,
             distributed_config=DistributedConfig(fsdp_size=world_size, ep_size=2),
         )
-        # `from_pretrained` returns the model in eval mode: kernels must be in training mode for the backward
         model.train()
         dp_rank = model._device_mesh["fsdp"].get_local_rank()
         dp_group = model._device_mesh["fsdp"].get_group()

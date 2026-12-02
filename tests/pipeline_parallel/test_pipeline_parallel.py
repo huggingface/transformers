@@ -232,7 +232,7 @@ def _pp_generation(rank, config_dict, pp_size, port, max_new_tokens):
         )
         pp_model.eval()
 
-        # Load the reference directly on the device (like `pp_model`), so both use the same kernels
+        # Load on the device (not `.to()`), so the reference gets the same kernels as `pp_model`
         ref_model = AutoModelForCausalLM.from_pretrained(
             model_dir, torch_dtype=torch.float32, device_map=pp_model.device
         )

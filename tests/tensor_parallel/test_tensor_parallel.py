@@ -74,7 +74,6 @@ def _test_norm_grad_impl(_rank, model_id):
         model_tp = AutoModelForCausalLM.from_pretrained(
             model_id, distributed_config=distributed_config, use_kernels=use_kernels, dtype=torch.float32
         )
-        # `from_pretrained` returns the model in eval mode: kernels must be in training mode for the backward
         model_tp.train()
         model_tp(input_ids.to(model_tp.device), labels=input_ids.to(model_tp.device)).loss.backward()
         grad_tp = model_tp.model.layers[0].self_attn.q_norm.weight.grad
