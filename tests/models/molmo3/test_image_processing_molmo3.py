@@ -23,8 +23,3 @@ if is_vision_available() and is_torchvision_available():
 
 class Molmo3ImageProcessingTest(test_image_processing_molmo2.Molmo2ImageProcessingTest):
     image_processing_class = Molmo3ImageProcessor if (is_vision_available() and is_torchvision_available()) else None
-
-    def _assert_patchified_output(self, outputs, expected_num_images):
-        super()._assert_patchified_output(outputs, expected_num_images)
-        self.assertEqual(outputs.image_position_ids.shape, (*outputs.pixel_values.shape[:2], 3))
-        self.assertEqual(tuple(outputs.image_sizes.shape), (expected_num_images, 2))

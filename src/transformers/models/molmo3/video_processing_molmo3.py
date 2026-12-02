@@ -156,7 +156,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
     do_sample_frames = True
     max_fps = 2
     valid_kwargs = Molmo3VideoProcessorKwargs
-    model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids", "video_position_ids"]
+    model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids"]
     do_resize = True
     do_rescale = True
     do_normalize = True
@@ -253,14 +253,13 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         **kwargs,
     ) -> BatchFeature:
         if size.height != size.width:
-            raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
+            raise ValueError(f"Molmo2 only supports a square `size`, got height={size.height}, width={size.width}.")
         crop_size = size.height
         image_pooling_h, image_pooling_w = pooling_size
 
         all_crops: list[torch.Tensor] = []
         all_pooled: list[torch.Tensor] = []
         all_grids: list[torch.Tensor] = []
-        all_position_ids: list[torch.Tensor] = []
 
         for video in videos:
             image_grid, patches, pooling_indices = self._build_video_patches(
@@ -284,23 +283,10 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
 
             all_grids.append(torch.tensor([num_frames, image_grid[0], image_grid[1]], dtype=torch.int64))
 
-            # Difference to Molmo2: the (time, row, column) of each ViT patch, the frame index and the patch grid
-            patches_per_side = crop_size // patch_size
-            frame_grid = torch.meshgrid(
-                torch.arange(num_frames, device=patches.device),
-                torch.arange(patches_per_side, device=patches.device),
-                torch.arange(patches_per_side, device=patches.device),
-                indexing="ij",
-            )
-            all_position_ids.append(torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3))
-
         data = {
             "pixel_values_videos": torch.cat(all_crops, dim=0),
             "video_token_pooling": torch.cat(all_pooled, dim=0),
             "video_grids": torch.stack(all_grids, dim=0),
-            "video_position_ids": torch.cat(all_position_ids, dim=0),
-            # (height, width) of the frames of each video before resizing, to read points given in pixels
-            "video_sizes": torch.tensor([video.shape[-2:] for video in videos], dtype=torch.int64),
         }
         return BatchFeature(data, tensor_type=return_tensors)
 

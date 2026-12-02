@@ -29,11 +29,10 @@ from ...backbone_utils import filter_output_hidden_states
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_utils import BatchFeature
-from ...image_transforms import group_images_by_shape, reorder_images
 from ...image_utils import (
     ImageInput,
-    PILImageResampling,
-    SizeDict,
+    get_image_size,
+    make_flat_list_of_images,
 )
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
 from ...modeling_outputs import (
@@ -49,7 +48,6 @@ from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
 from ...utils import (
     ModelOutput,
-    TensorType,
     TransformersKwargs,
     auto_docstring,
     can_return_tuple,
@@ -59,7 +57,7 @@ from ...utils import (
 )
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import no_inherit_decorator
-from ...video_utils import VideoInput, VideoMetadata
+from ...video_utils import VideoInput, VideoMetadata, get_video_size, make_batched_videos
 from ..llama.modeling_llama import LlamaDecoderLayer
 from ..molmo2.configuration_molmo2 import (
     Molmo2AdapterConfig,
@@ -1509,113 +1507,9 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
         return create_masks_for_generate(**mask_kwargs)
 
 
-def get_image_position_ids(
-    token_pooling: torch.Tensor, image_grid: list[int], pooling_size: list[int], num_patches: int
-) -> torch.Tensor:
-    """The `(time, row, column)` of each ViT patch of an image: time 0 for the global crop, time 1 and the position in
-    the resized image for the high-resolution crops, zeros for the overlap margins, which no image token pools."""
-    low_res_rows, low_res_cols, rows, cols = image_grid
-    pooling_h, pooling_w = pooling_size
-    position_ids = token_pooling.new_zeros(num_patches, 3)
-    views = [(0, low_res_rows, low_res_cols), (low_res_rows * low_res_cols, rows, cols)]
-    for time, (start, view_rows, view_cols) in enumerate(views):
-        patch_grid = token_pooling[start : start + view_rows * view_cols]
-        patch_grid = patch_grid.reshape(view_rows, view_cols, pooling_h, pooling_w).permute(0, 2, 1, 3)
-        patch_grid = patch_grid.reshape(view_rows * pooling_h, view_cols * pooling_w)
-        patch_rows, patch_cols = (patch_grid >= 0).nonzero(as_tuple=True)
-        position_ids[patch_grid[patch_rows, patch_cols].long()] = torch.stack(
-            [torch.full_like(patch_rows, time), patch_rows - patch_rows.min(), patch_cols - patch_cols.min()], dim=-1
-        ).to(position_ids.dtype)
-    return position_ids
-
-
 @auto_docstring
 class Molmo3ImageProcessor(Molmo2ImageProcessor):
-    model_input_names = [
-        "pixel_values",
-        "image_token_pooling",
-        "image_grids",
-        "image_num_crops",
-        "image_position_ids",
-    ]
-
-    def _preprocess(
-        self,
-        images: list["torch.Tensor"],
-        do_resize: bool,
-        size: SizeDict,
-        resample: PILImageResampling,
-        do_rescale: bool,
-        rescale_factor: float,
-        do_normalize: bool,
-        image_mean: list[float],
-        image_std: list[float],
-        do_convert_rgb: bool,
-        max_crops: int,
-        overlap_margins: list[int],
-        patch_size: int,
-        pooling_size: list[int],
-        disable_grouping: bool | None,
-        return_tensors: str | TensorType | None,
-        **kwargs,
-    ) -> BatchFeature:
-        if size.height != size.width:
-            raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
-        crop_size = size.height
-        image_pooling_h, image_pooling_w = pooling_size
-
-        # Group images by shape and process each unique shape as a single batch (the tiling and all
-        # patch/pooling indices are shape-dependent only), then restore the original order.
-        device = images[0].device
-        grouped_images, grouped_index = group_images_by_shape(images, disable_grouping=disable_grouping)
-
-        grids_grouped: dict = {}
-        patches_grouped: dict = {}
-        pooled_grouped: dict = {}
-        position_ids_grouped: dict = {}
-        for shape, stacked_images in grouped_images.items():
-            image_grid, patches, pooled_indices = self._image_batch_to_patches_and_grids(
-                stacked_images,
-                max_crops=max_crops,
-                overlap_margins=overlap_margins,
-                crop_size=crop_size,
-                resample=resample,
-                do_rescale=do_rescale,
-                rescale_factor=rescale_factor,
-                do_normalize=do_normalize,
-                image_mean=image_mean,
-                image_std=image_std,
-                image_patch_size=patch_size,
-                image_pooling_w=image_pooling_w,
-                image_pooling_h=image_pooling_h,
-            )
-            grids_grouped[shape] = image_grid
-            patches_grouped[shape] = patches
-            pooled_grouped[shape] = pooled_indices
-            # Difference to Molmo2, which has no position ids
-            num_images, num_crops, patches_per_crop = patches.shape[:3]
-            position_ids = get_image_position_ids(
-                pooled_indices[0], image_grid[0].tolist(), pooling_size, num_crops * patches_per_crop
-            )
-            position_ids_grouped[shape] = position_ids.reshape(1, num_crops, patches_per_crop, 3).expand(
-                num_images, -1, -1, -1
-            )
-
-        grids = reorder_images(grids_grouped, grouped_index)
-        patches = reorder_images(patches_grouped, grouped_index)
-        pooled = reorder_images(pooled_grouped, grouped_index)
-        position_ids = reorder_images(position_ids_grouped, grouped_index)
-
-        data = {
-            "pixel_values": torch.cat(patches, dim=0),
-            "image_token_pooling": torch.cat(pooled, dim=0),
-            "image_grids": torch.stack(grids, dim=0),
-            "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
-            "image_position_ids": torch.cat(position_ids, dim=0).long(),
-            # (height, width) of each image before resizing, to read points given in pixels
-            "image_sizes": torch.tensor([image.shape[-2:] for image in images], dtype=torch.int64, device=device),
-        }
-        return BatchFeature(data=data, tensor_type=return_tensors)
+    pass
 
 
 class Molmo3VideoProcessorKwargs(Molmo2VideoProcessorKwargs, total=False):
@@ -1629,7 +1523,6 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
     do_normalize = True
     do_convert_rgb = True
     num_frames = 128
-    model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids", "video_position_ids"]
 
     def sample_frames(
         self,
@@ -1666,72 +1559,36 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
         total = metadata.total_num_frames
         return torch.arange(0, total, total / target_num_frames).int()
 
-    def _preprocess(
-        self,
-        videos: list["torch.Tensor"],
-        size: SizeDict,
-        resample: PILImageResampling | None,
-        do_rescale: bool,
-        rescale_factor: float,
-        do_normalize: bool,
-        image_mean: float | list[float] | None,
-        image_std: float | list[float] | None,
-        patch_size: int,
-        pooling_size: list[int],
-        return_tensors: str | TensorType | None = None,
-        **kwargs,
-    ) -> BatchFeature:
-        if size.height != size.width:
-            raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
-        crop_size = size.height
-        image_pooling_h, image_pooling_w = pooling_size
 
-        all_crops: list[torch.Tensor] = []
-        all_pooled: list[torch.Tensor] = []
-        all_grids: list[torch.Tensor] = []
-        all_position_ids: list[torch.Tensor] = []
-
-        for video in videos:
-            image_grid, patches, pooling_indices = self._build_video_patches(
-                video,
-                crop_size=crop_size,
-                resample=resample,
-                do_rescale=do_rescale,
-                rescale_factor=rescale_factor,
-                do_normalize=do_normalize,
-                image_mean=image_mean,
-                image_std=image_std,
-                image_patch_size=patch_size,
-                image_pooling_h=image_pooling_h,
-                image_pooling_w=image_pooling_w,
+def get_image_position_ids(
+    token_pooling: torch.Tensor,
+    image_grids: torch.Tensor,
+    image_num_crops: torch.Tensor,
+    pooling_size: list[int],
+    patches_per_crop: int,
+) -> torch.Tensor:
+    """The `(time, row, column)` of each ViT patch of each image: time 0 for the global crop, time 1 and the position
+    in the resized image for the high-resolution crops, zeros for the overlap margins, which no image token pools."""
+    pooling_h, pooling_w = pooling_size
+    num_tokens = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
+    position_ids = []
+    for image_pooling, image_grid, num_crops in zip(
+        token_pooling.split(num_tokens.tolist()), image_grids.tolist(), image_num_crops.tolist()
+    ):
+        low_res_rows, low_res_cols, rows, cols = image_grid
+        image_position_ids = token_pooling.new_zeros(num_crops * patches_per_crop, 3, dtype=torch.long)
+        views = [(0, low_res_rows, low_res_cols), (low_res_rows * low_res_cols, rows, cols)]
+        for time, (start, view_rows, view_cols) in enumerate(views):
+            patch_grid = image_pooling[start : start + view_rows * view_cols]
+            patch_grid = patch_grid.reshape(view_rows, view_cols, pooling_h, pooling_w).permute(0, 2, 1, 3)
+            patch_grid = patch_grid.reshape(view_rows * pooling_h, view_cols * pooling_w)
+            patch_rows, patch_cols = (patch_grid >= 0).nonzero(as_tuple=True)
+            image_position_ids[patch_grid[patch_rows, patch_cols].long()] = torch.stack(
+                [torch.full_like(patch_rows, time), patch_rows - patch_rows.min(), patch_cols - patch_cols.min()],
+                dim=-1,
             )
-            num_frames, patches_per_frame = patches.shape[:2]
-            frame_offsets = torch.arange(num_frames, device=pooling_indices.device).view(-1, 1, 1) * patches_per_frame
-            pooled_indices = torch.where(pooling_indices >= 0, pooling_indices + frame_offsets, pooling_indices)
-            all_pooled.append(pooled_indices.reshape(-1, pooling_indices.shape[-1]))
-            all_crops.append(patches)
-
-            all_grids.append(torch.tensor([num_frames, image_grid[0], image_grid[1]], dtype=torch.int64))
-
-            # Difference to Molmo2: the (time, row, column) of each ViT patch, the frame index and the patch grid
-            patches_per_side = crop_size // patch_size
-            frame_grid = torch.meshgrid(
-                torch.arange(num_frames, device=patches.device),
-                torch.arange(patches_per_side, device=patches.device),
-                torch.arange(patches_per_side, device=patches.device),
-                indexing="ij",
-            )
-            all_position_ids.append(torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3))
-
-        data = {
-            "pixel_values_videos": torch.cat(all_crops, dim=0),
-            "video_token_pooling": torch.cat(all_pooled, dim=0),
-            "video_grids": torch.stack(all_grids, dim=0),
-            "video_position_ids": torch.cat(all_position_ids, dim=0),
-            # (height, width) of the frames of each video before resizing, to read points given in pixels
-            "video_sizes": torch.tensor([video.shape[-2:] for video in videos], dtype=torch.int64),
-        }
-        return BatchFeature(data, tensor_type=return_tensors)
+        position_ids.append(image_position_ids.reshape(num_crops, patches_per_crop, 3))
+    return torch.cat(position_ids)
 
 
 GROUNDING_TAGS = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
@@ -1794,7 +1651,7 @@ class Molmo3Processor(ProcessorMixin):
         return (
             self.tokenizer.model_input_names
             + self.image_processor.model_input_names
-            + ["mm_token_type_ids", "grounding_indices"]
+            + ["image_position_ids", "mm_token_type_ids", "grounding_indices"]
         )
 
     @auto_docstring
@@ -1822,12 +1679,17 @@ class Molmo3Processor(ProcessorMixin):
         if grounding is not None and len(grounding) != len(text):
             raise ValueError(f"Got {len(grounding)} groundings for {len(text)} texts.")
 
+        # Points given in pixels need the size of their image
+        has_points = any("coordinates" in entry for entry in chain.from_iterable(grounding or []))
+        image_sizes = iter(())
+        if has_points and images is not None:
+            images = self.image_processor.fetch_images(images)
+            image_sizes = iter([get_image_size(image) for image in make_flat_list_of_images(images)])
+
         # The video metadata gives the frame times that points on a video are read with
         return_metadata = kwargs.pop("return_metadata", False)
         outputs = super().__call__(images=images, text=text, videos=videos, return_metadata=True, **kwargs)
         video_metadata = outputs.pop("video_metadata", [])
-        image_sizes = iter(torch.as_tensor(outputs.pop("image_sizes", [])).tolist())
-        video_sizes = iter(torch.as_tensor(outputs.pop("video_sizes", [])).tolist())
 
         visual_tokens = None
         if text is not None:
@@ -1837,8 +1699,12 @@ class Molmo3Processor(ProcessorMixin):
 
         if text is not None:
             visuals = [[] for _ in text]
-            has_points = any("coordinates" in entry for entry in chain.from_iterable(grounding or []))
             if has_points and "image_grids" in outputs:
+                batched_videos = make_batched_videos(videos) if videos is not None else []
+                video_sizes = (
+                    get_video_size(video) if metadata.height is None else (metadata.height, metadata.width)
+                    for video, metadata in zip(batched_videos, video_metadata)
+                )
                 sizes = [
                     next(image_sizes if token == self.image_token else video_sizes)
                     for token in chain.from_iterable(visual_tokens)
@@ -1852,6 +1718,33 @@ class Molmo3Processor(ProcessorMixin):
             tensor_type=kwargs.get("return_tensors"),
             skip_tensor_conversion=self.skip_tensor_conversion,
         )
+
+    def _process_images(self, images: ImageInput, **kwargs):
+        # Difference to Molmo2: the position of each ViT patch is a model input
+        processed_images, image_replacements = super()._process_images(images, **kwargs)
+        pooling_size = self.image_processor._merge_and_standardize_kwargs(**kwargs)["pooling_size"]
+        processed_images["image_position_ids"] = get_image_position_ids(
+            torch.as_tensor(processed_images["image_token_pooling"]),
+            torch.as_tensor(processed_images["image_grids"]),
+            torch.as_tensor(processed_images["image_num_crops"]),
+            pooling_size,
+            patches_per_crop=processed_images["pixel_values"].shape[1],
+        )
+        return processed_images, image_replacements
+
+    def _process_videos(self, videos: VideoInput, **kwargs):
+        # The (time, row, column) of each ViT patch of a video: its frame and its position in the frame
+        processed_videos, video_replacements = super()._process_videos(videos, **kwargs)
+        pixel_values = torch.as_tensor(processed_videos["pixel_values_videos"])
+        patches_per_side = math.isqrt(pixel_values.shape[1])
+        num_frames = torch.as_tensor(processed_videos["video_grids"])[:, 0].tolist()
+        frames = torch.cat([torch.arange(video_frames) for video_frames in num_frames])
+        frames, rows, cols = torch.meshgrid(
+            frames, torch.arange(patches_per_side), torch.arange(patches_per_side), indexing="ij"
+        )
+        position_ids = torch.stack([frames, rows, cols], dim=-1).flatten(1, 2)
+        processed_videos["video_position_ids"] = position_ids.to(pixel_values.device)
+        return processed_videos, video_replacements
 
     def _pack_visual_inputs(self, outputs: BatchFeature, visual_tokens: list[list[str]] | None):
         """Gives videos to the model as images, in the order of the placeholders, and continues the time positions
@@ -2273,25 +2166,8 @@ class Molmo3Processor(ProcessorMixin):
 
         Returns:
             `list[list[dict]]`: For each sequence, one dict per grounding tag of its answer, in text order, with its
-            `type`, its `label` (the text the tag encloses, if any) and the fields below. A tag pointing to both images
-            and a video yields one element per consecutive group of image or video points.
-
-            - `"points"`, `"trace"`, `"points_3d"` and `"points_normal"`: `image_index` (`torch.LongTensor` of shape
-              `(num_points,)`), the image of each point, and `points` (`torch.FloatTensor` of shape `(num_points, 2)`),
-              its `(x, y)`. `"points_3d"` adds `depth` (`(num_points,)`, in meters, NaN where the model gives none),
-              `"points_normal"` adds `normals` (`(num_points, 3)`, NaN where unattainable) and `flags`
-              (`(num_points,)`).
-            - `"video_points"`: `timestamps` (`(num_points,)`, in seconds) and `points`. `"video_tracks"` adds
-              `object_ids` (`(num_points,)`).
-            - `"segmentation"`: `image_index` (`(num_masks,)`) and `masks`, one boolean tensor per mask.
-            - `"boxes_3d"`: `image_index`, `points` (the `(x, y)` each box center projects to), `depth`
-              (`(num_boxes,)`, in meters), `sizes` (`(num_boxes, 3)`, width, height and length in meters), `rotations`
-              (`(num_boxes, 3, 3)`, object to camera) and `reference_points` (`(num_boxes, 2)`, the point on the object
-              the model pointed at first, NaN where it gave none). `"video_boxes_3d"` has `timestamps` and
-              `object_ids` instead of `image_index`. With a predicted camera, `centers` (`(num_boxes, 3)`) are the
-              box centers in meters in the camera frame.
-            - `"camera"`: `image_index` and `fovs` (`(num_cameras, 2)`), the horizontal and vertical field of view in
-              degrees the model predicted for each image.
+            `type`, its `label` (the text the tag encloses, if any) and the tensors of that type. The model
+            documentation lists the types and their fields.
         """
         if not len(generated_ids) == len(grounding) == len(inputs["input_ids"]):
             raise ValueError("Pass one `grounding` and one prompt per generated sequence.")

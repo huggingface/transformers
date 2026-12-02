@@ -188,36 +188,10 @@ def build_resized_image(
     return resized, resized_index_grid
 
 
-def get_image_position_ids(
-    token_pooling: torch.Tensor, image_grid: list[int], pooling_size: list[int], num_patches: int
-) -> torch.Tensor:
-    """The `(time, row, column)` of each ViT patch of an image: time 0 for the global crop, time 1 and the position in
-    the resized image for the high-resolution crops, zeros for the overlap margins, which no image token pools."""
-    low_res_rows, low_res_cols, rows, cols = image_grid
-    pooling_h, pooling_w = pooling_size
-    position_ids = token_pooling.new_zeros(num_patches, 3)
-    views = [(0, low_res_rows, low_res_cols), (low_res_rows * low_res_cols, rows, cols)]
-    for time, (start, view_rows, view_cols) in enumerate(views):
-        patch_grid = token_pooling[start : start + view_rows * view_cols]
-        patch_grid = patch_grid.reshape(view_rows, view_cols, pooling_h, pooling_w).permute(0, 2, 1, 3)
-        patch_grid = patch_grid.reshape(view_rows * pooling_h, view_cols * pooling_w)
-        patch_rows, patch_cols = (patch_grid >= 0).nonzero(as_tuple=True)
-        position_ids[patch_grid[patch_rows, patch_cols].long()] = torch.stack(
-            [torch.full_like(patch_rows, time), patch_rows - patch_rows.min(), patch_cols - patch_cols.min()], dim=-1
-        ).to(position_ids.dtype)
-    return position_ids
-
-
 @auto_docstring
 class Molmo3ImageProcessor(TorchvisionBackend):
     valid_kwargs = Molmo3ImageProcessorKwargs
-    model_input_names = [
-        "pixel_values",
-        "image_token_pooling",
-        "image_grids",
-        "image_num_crops",
-        "image_position_ids",
-    ]
+    model_input_names = ["pixel_values", "image_token_pooling", "image_grids", "image_num_crops"]
     resample = PILImageResampling.BILINEAR
     image_mean = IMAGENET_STANDARD_MEAN
     image_std = IMAGENET_STANDARD_STD
@@ -404,7 +378,7 @@ class Molmo3ImageProcessor(TorchvisionBackend):
         **kwargs,
     ) -> BatchFeature:
         if size.height != size.width:
-            raise ValueError(f"Molmo3 only supports a square `size`, got height={size.height}, width={size.width}.")
+            raise ValueError(f"Molmo2 only supports a square `size`, got height={size.height}, width={size.width}.")
         crop_size = size.height
         image_pooling_h, image_pooling_w = pooling_size
 
@@ -416,7 +390,6 @@ class Molmo3ImageProcessor(TorchvisionBackend):
         grids_grouped: dict = {}
         patches_grouped: dict = {}
         pooled_grouped: dict = {}
-        position_ids_grouped: dict = {}
         for shape, stacked_images in grouped_images.items():
             image_grid, patches, pooled_indices = self._image_batch_to_patches_and_grids(
                 stacked_images,
@@ -436,28 +409,16 @@ class Molmo3ImageProcessor(TorchvisionBackend):
             grids_grouped[shape] = image_grid
             patches_grouped[shape] = patches
             pooled_grouped[shape] = pooled_indices
-            # Difference to Molmo2, which has no position ids
-            num_images, num_crops, patches_per_crop = patches.shape[:3]
-            position_ids = get_image_position_ids(
-                pooled_indices[0], image_grid[0].tolist(), pooling_size, num_crops * patches_per_crop
-            )
-            position_ids_grouped[shape] = position_ids.reshape(1, num_crops, patches_per_crop, 3).expand(
-                num_images, -1, -1, -1
-            )
 
         grids = reorder_images(grids_grouped, grouped_index)
         patches = reorder_images(patches_grouped, grouped_index)
         pooled = reorder_images(pooled_grouped, grouped_index)
-        position_ids = reorder_images(position_ids_grouped, grouped_index)
 
         data = {
             "pixel_values": torch.cat(patches, dim=0),
             "image_token_pooling": torch.cat(pooled, dim=0),
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
-            "image_position_ids": torch.cat(position_ids, dim=0).long(),
-            # (height, width) of each image before resizing, to read points given in pixels
-            "image_sizes": torch.tensor([image.shape[-2:] for image in images], dtype=torch.int64, device=device),
         }
         return BatchFeature(data=data, tensor_type=return_tensors)
 

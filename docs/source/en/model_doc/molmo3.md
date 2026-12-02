@@ -84,13 +84,26 @@ groundings = processor.post_process_grounding(
 print(groundings[0][0]["label"], groundings[0][0]["points"])  # spoon. tensor([[366.8, 281.5]])
 ```
 
-[`~Molmo3Processor.post_process_grounding`] returns, for each sequence, one dict per grounding tag of its answer, with
-its `type` and `label`: `points` (with the `image_index` and `(x, y)` pixel coordinates of each point), `points_3d`
-(adds a `depth` in meters), `points_normal`, `video_points` and `video_tracks` (with `timestamps`), or `segmentation`
-(boolean `masks` the size of their image). `target_sizes` holds the `(height, width)` of the images and videos of each
+[`~Molmo3Processor.post_process_grounding`] returns, for each sequence, one dict per grounding tag of its answer, in
+text order, with its `type`, its `label` (the text the tag encloses, if any) and the fields below. A tag pointing to
+both images and a video yields one element per consecutive group of image or video points.
+
+| `type` | Fields |
+|---|---|
+| `points`, `trace` | `image_index` `(num_points,)`, the image of each point, and `points` `(num_points, 2)`, its `(x, y)` |
+| `points_3d` | `image_index`, `points` and `depth` `(num_points,)` in meters, NaN where the model gives none |
+| `points_normal` | `image_index`, `points`, `normals` `(num_points, 3)`, NaN where unattainable, and `flags` `(num_points,)` |
+| `video_points` | `timestamps` `(num_points,)` in seconds and `points` |
+| `video_tracks` | `timestamps`, `points` and `object_ids` `(num_points,)` |
+| `segmentation` | `image_index` `(num_masks,)` and `masks`, one boolean tensor per mask |
+| `boxes_3d` | `image_index`, `points` (the `(x, y)` each box center projects to), `depth` `(num_boxes,)` in meters, `sizes` `(num_boxes, 3)` (width, height, length in meters), `rotations` `(num_boxes, 3, 3)` (object to camera), `reference_points` `(num_boxes, 2)` (the point on the object the model pointed at first, NaN where it gave none) and, with a predicted camera, `centers` `(num_boxes, 3)` in meters in the camera frame |
+| `video_boxes_3d` | as `boxes_3d`, with `timestamps` and `object_ids` instead of `image_index` |
+| `camera` | `image_index` and `fovs` `(num_cameras, 2)`, the horizontal and vertical field of view in degrees predicted for each image |
+
+`target_sizes` holds the `(height, width)` of the images and videos of each
 prompt, in placeholder order. Without it, coordinates are fractions of the image size, in `[0, 1]`. For a prompt with
 a video, call the processor with `return_metadata=True` and pass its `video_metadata`, which gives the time of each
-frame. A tag pointing to both images and a video yields separate elements in point order.
+frame.
 
 The processor gives videos to the model as images: it packs crops and frames into `pixel_values` in placeholder
 order and pads pooling windows to the widest in the batch. To precompute features, call
