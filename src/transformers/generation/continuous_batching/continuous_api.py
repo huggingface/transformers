@@ -1378,12 +1378,13 @@ class ContinuousMixin:
             continuous_batching_config=continuous_batching_config,
             workload_hints=workload_hints,
         )
-        # TODO: have a progress bar for the warmup as well, like other inference engine
-        start = perf_counter()
-        manager.start(warmup=warmup)
-        if warmup:
-            logger.info(f"Continuous batching started and warmed up in {perf_counter() - start:.2f}s.")
+        # Start is inside the try so a failed or interrupted warmup still stops the manager
         try:
+            # TODO: have a progress bar for the warmup as well, like other inference engine
+            start = perf_counter()
+            manager.start(warmup=warmup)
+            if warmup:
+                logger.info(f"Continuous batching started and warmed up in {perf_counter() - start:.2f}s.")
             yield manager
         finally:
             # This is a dummy log needed for the logs of stop to show. It won't show.
