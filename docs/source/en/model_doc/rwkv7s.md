@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-26.*
+*This model was contributed to Hugging Face Transformers on 2026-12-02.*
 
 # RWKV-7S
 
@@ -242,17 +242,12 @@ RWKV-7S includes `rwkv7a`-style low-rank DeepEmbed (`deep_embed_dim=32`) and low
 (`rosa_dim=64`, `rosa_emb -> rosa_proj`) on every MoE FFN layer. Both are identity-initialized (`s2=0, s0=1` and
 `rosa_proj=0`) for post-training. During training, DataLoader CPU workers can precompute
 `rosa_ids = compute_rwkv7s_rosa_ids(input_ids, cu_seqlens)` asynchronously once per batch and pass `rosa_ids` into
-`forward()`. During inference and CUDA Graph `generate()`, online suffix automatons advance in O(1) amortized time per
-decode token on CPU using pinned staging buffers while every layer reads its own ROSA table inside the same CUDA Graph.
+`forward()`. With CUDA inputs, FlashRWKV2 computes the successor IDs on the GPU. Cached inference and CUDA Graph
+generation update the GPU-resident ROSA history during prefill and decode.
 
-### LightMTP speculative decoding
-
-`Rwkv7sForCausalLM` attaches a shared [`Rwkv7sMTP`] LightMTP block looped `mtp_depth` times with shared `embed_tokens`
-and `lm_head`. Set `train_mtp=True` to train only the MTP head on a frozen backbone, or set
-`mtp_loss_scaling_factor > 0` for joint LM + MTP training. During `generate(..., use_mtp=True)`, both greedy decoding
-(`do_sample=False`, bit-exact) and zero-penalty AutoDeco sampling (`do_sample=True`, exact greedy-draft rejection
-sampling) run with CUDA-graphed drafting and verification, using a single shared scratch WKV layer plus variable-length
-WKV-only commit to keep high-concurrency VRAM low.
+Pass `aux_hidden_state_layer_ids` to collect selected zero-indexed post-block residual states for distillation. The
+model returns them in `aux_hidden_states` in the requested order. It can collect these states with
+`output_hidden_states=False`.
 
 ## Rwkv7sConfig
 
@@ -265,10 +260,6 @@ WKV-only commit to keep high-concurrency VRAM low.
 ## Rwkv7sAutoDeco
 
 [[autodoc]] Rwkv7sAutoDeco
-
-## Rwkv7sMTP
-
-[[autodoc]] Rwkv7sMTP
 
 ## Rwkv7sModelOutputWithPast
 

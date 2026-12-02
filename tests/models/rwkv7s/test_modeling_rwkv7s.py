@@ -81,7 +81,7 @@ def lm_parameters(model: "Rwkv7sForCausalLM") -> tuple["torch.nn.Parameter", ...
     return tuple(
         parameter
         for name, parameter in model.named_parameters()
-        if not name.startswith(("autodeco.", "mtp."))
+        if not name.startswith("autodeco.")
         and (name != "model.loop_gate" or model.config.loop_layer_index_start < model.config.loop_layer_index_end)
     )
 
@@ -90,6 +90,29 @@ def lm_parameters(model: "Rwkv7sForCausalLM") -> tuple["torch.nn.Parameter", ...
 class Rwkv7sConfigTest(unittest.TestCase):
     def setUp(self):
         self.config_tester = ConfigTester(self, config_class=Rwkv7sConfig, hidden_size=64)
+
+    def test_pretrained_loads_legacy_checkpoint(self):
+        model = Rwkv7sForCausalLM(tiny_config())
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            config_path = Path(directory) / "config.json"
+            config = json.loads(config_path.read_text())
+            legacy_config = {
+                "mtp_depth": 4,
+                "mtp_intermediate_size": 224,
+                "mtp_loss_scaling_factor": 0.1,
+                "train_mtp": True,
+            }
+            config_path.write_text(json.dumps(config | legacy_config))
+            weights_path = Path(directory) / "model.safetensors"
+            state_dict = model.state_dict()
+            state_dict["mtp.proj.weight"] = torch.ones(64, 128)
+            save_file(state_dict, weights_path, metadata={"format": "pt"})
+            loaded, info = Rwkv7sForCausalLM.from_pretrained(directory, output_loading_info=True)
+        self.assertFalse(info["unexpected_keys"])
+        self.assertFalse(info["missing_keys"])
+        self.assertTrue(legacy_config.keys().isdisjoint(loaded.config.to_dict()))
+        torch.testing.assert_close(loaded.state_dict(), model.state_dict())
 
     def test_config(self):
         self.config_tester.run_common_tests()
@@ -363,17 +386,10 @@ class Rwkv7sCrossLoopTest(unittest.TestCase):
                     torch.testing.assert_close(hidden, expected.hidden_states[index], atol=0, rtol=0)
 
         kwargs = {"max_new_tokens": 7, "prefill_chunk_size": 3, "do_sample": False, "eos_token_id": None}
-        for use_mtp in (False, True):
-            with self.subTest(use_mtp=use_mtp):
-                torch.testing.assert_close(
-                    self.model.generate(self.ids, use_mtp=use_mtp, **kwargs),
-                    reference.generate(self.ids, use_mtp=use_mtp, **kwargs),
-                )
-                actual = next(reversed(self.model._rwkv7s_generation_graphs.values()))
-                expected = next(reversed(reference._rwkv7s_generation_graphs.values()))
-                actual_graph = actual.verify_graph if use_mtp else actual.decode_graph
-                expected_graph = expected.verify_graph if use_mtp else expected.decode_graph
-                torch.testing.assert_close(actual_graph.logits, expected_graph.logits, atol=0, rtol=0)
+        torch.testing.assert_close(self.model.generate(self.ids, **kwargs), reference.generate(self.ids, **kwargs))
+        actual = next(reversed(self.model._rwkv7s_generation_graphs.values()))
+        expected = next(reversed(reference._rwkv7s_generation_graphs.values()))
+        torch.testing.assert_close(actual.decode_graph.logits, expected.decode_graph.logits, atol=0, rtol=0)
 
     def test_cross_loop_gradients(self):
         self.model.train()
@@ -414,24 +430,9 @@ class Rwkv7sCrossLoopTest(unittest.TestCase):
             completion.append(logits.argmax(dim=-1, keepdim=True))
         expected = torch.cat((self.ids, *completion), dim=1)
         kwargs = {"max_new_tokens": 7, "prefill_chunk_size": 3, "do_sample": False, "eos_token_id": None}
-        for use_mtp in (False, True):
-            with self.subTest(use_mtp=use_mtp):
-                torch.testing.assert_close(model.generate(self.ids, use_mtp=use_mtp, **kwargs), expected)
-                if not use_mtp:
-                    runner = next(reversed(model._rwkv7s_generation_graphs.values()))
-                    torch.testing.assert_close(runner.decode_graph.logits, logits, atol=0, rtol=0)
-
-        # Two new tokens require exactly one verification, starting from the prompt's cache.
-        kwargs["max_new_tokens"] = 2
-        torch.testing.assert_close(
-            model.generate(self.ids, use_mtp=True, **kwargs), expected[:, : self.ids.shape[1] + 2]
-        )
-        verify_graph = next(reversed(model._rwkv7s_generation_graphs.values())).verify_graph
-        cache = model(self.ids).cache
-        verified = torch.cat(
-            [model(token, cache=cache).logits for token in verify_graph.input_ids.split(1, dim=1)], dim=1
-        )
-        torch.testing.assert_close(verify_graph.logits, verified, atol=0, rtol=0)
+        torch.testing.assert_close(model.generate(self.ids, **kwargs), expected)
+        runner = next(reversed(model._rwkv7s_generation_graphs.values()))
+        torch.testing.assert_close(runner.decode_graph.logits, logits, atol=0, rtol=0)
 
 
 @require_torch_gpu
@@ -602,7 +603,7 @@ class Rwkv7sBF16ProviderTest(unittest.TestCase):
                     torch.testing.assert_close(stateful_gradient, expected_gradient, atol=1e-4, rtol=0.02)
                 training.loss.backward()
                 for name, parameter in model.named_parameters():
-                    if name.startswith(("autodeco.", "mtp.")) or name == "model.loop_gate":
+                    if name.startswith("autodeco.") or name == "model.loop_gate":
                         self.assertIsNone(parameter.grad, name)
                     else:
                         self.assertIsNotNone(parameter.grad, name)
@@ -1218,6 +1219,25 @@ class Rwkv7sAutoDecoTest(unittest.TestCase):
         self.assertEqual(set(indices.flatten().tolist()), {0, 2})
         torch.testing.assert_close(weights.sum(dim=-1), torch.ones(4, device="cuda"), atol=1e-5, rtol=0)
 
+    def test_selective_aux_hidden_states(self):
+        model = Rwkv7sForCausalLM(tiny_config(num_hidden_layers=3)).cuda().bfloat16()
+        ids = torch.tensor([[1, 2, 1, 3]], device="cuda")
+        for training in (False, True):
+            with self.subTest(training=training), torch.set_grad_enabled(training):
+                model.train(training)
+                full = model(ids, output_hidden_states=True, use_cache=False)
+                selected = model(ids, aux_hidden_state_layer_ids=(2, 0, 1, 0), use_cache=False)
+                self.assertIsNone(selected.hidden_states)
+                for value, expected in zip(
+                    selected.aux_hidden_states[1:],
+                    (full.hidden_states[1], full.hidden_states[2], full.hidden_states[1]),
+                    strict=True,
+                ):
+                    torch.testing.assert_close(value, expected, atol=0, rtol=0)
+                torch.testing.assert_close(model.model.norm(selected.aux_hidden_states[0]), full.hidden_states[-1])
+        with self.assertRaisesRegex(ValueError, "Auxiliary hidden state layer IDs"):
+            model(ids, aux_hidden_state_layer_ids=(3,), use_cache=False)
+
     def test_deep_embed_and_token_rosa_exactness_and_async_precompute(self):
         from transformers.models.rwkv7s.modeling_rwkv7s import compute_rwkv7s_rosa_ids
 
@@ -1275,144 +1295,12 @@ class Rwkv7sAutoDecoTest(unittest.TestCase):
                 generated, torch.cat((ids[:, :6], torch.stack(expected_tokens, dim=1)), dim=1), atol=0, rtol=0
             )
 
-    def test_mtp_training_standalone_and_joint(self):
-        from transformers import DataCollatorWithFlattening
-
-        torch.manual_seed(140)
-        cfg = tiny_config(mtp_depth=3, mtp_intermediate_size=128)
-        model = randomize_weights_(Rwkv7sForCausalLM(cfg).to(device="cuda", dtype=torch.bfloat16), std=0.05)
-        ids = torch.randint(1, cfg.vocab_size, (2, 10), device="cuda")
-
-        # Standalone MTP training (train_mtp=True) updates only mtp.* parameters.
-        model.train()
-        out = model(ids, labels=ids, use_cache=False, train_mtp=True)
-        self.assertTrue(torch.isfinite(out.loss))
-        out.loss.backward()
-        for name, parameter in model.named_parameters():
-            if name.startswith("mtp."):
-                self.assertIsNotNone(parameter.grad, name)
-                self.assertTrue(torch.isfinite(parameter.grad).all(), name)
-                self.assertGreater(parameter.grad.float().norm().item(), 0.0, name)
-            else:
-                self.assertIsNone(parameter.grad, name)
-
-        # Packed sequences respect sequence boundaries in MTP loss.
-        model.zero_grad(set_to_none=True)
-        collator = DataCollatorWithFlattening(return_flash_attn_kwargs=True)
-        packed_batch = {
-            k: v.cuda() if isinstance(v, torch.Tensor) else v
-            for k, v in collator([{"input_ids": list(range(1, 7))}, {"input_ids": list(range(10, 16))}]).items()
-        }
-        packed_out = model(**packed_batch, use_cache=False, train_mtp=True)
-        self.assertTrue(torch.isfinite(packed_out.loss))
-        packed_out.loss.backward()
-        self.assertTrue(all(p.grad is not None for p in model.mtp.parameters()))
-
-        # Joint LM + MTP training updates both backbone and mtp.* parameters.
-        model.zero_grad(set_to_none=True)
-        model.config.mtp_loss_scaling_factor = 0.3
-        joint_out = model(ids, labels=ids, use_cache=False)
-        self.assertTrue(torch.isfinite(joint_out.loss))
-        joint_out.loss.backward()
-        for name, parameter in model.named_parameters():
-            if name.startswith("autodeco.") or name == "model.loop_gate":
-                self.assertIsNone(parameter.grad, name)
-            else:
-                self.assertIsNotNone(parameter.grad, name)
-                self.assertTrue(torch.isfinite(parameter.grad).all(), name)
-
-    @torch.no_grad()
-    def test_mtp_batch_speculative_generation_greedy_and_autodeco(self):
-        from transformers.models.rwkv7s.generation_rwkv7s import _Rwkv7sMtpGenerationRunner, _Rwkv7sRosa
-
-        # Verify O(K) undoable ROSA probe matches clone().extend() without mutating automaton state.
-        rosa = _Rwkv7sRosa()
-        rosa.extend([1, 2, 3, 1, 2, 4, 1, 2])
-        ref = rosa.clone()
-        expected_probe = ref.clone().extend([4, 1, 2, 3])
-        self.assertEqual(rosa.probe([4, 1, 2, 3]), expected_probe)
-        self.assertEqual(rosa.extend([5, 1, 2]), ref.extend([5, 1, 2]))
-
-        torch.manual_seed(141)
-        cfg = tiny_config(num_hidden_layers=3, mtp_depth=3, mtp_intermediate_size=128)
-        model = randomize_weights_(Rwkv7sForCausalLM(cfg).to(device="cuda", dtype=torch.bfloat16).eval(), std=0.05)
-        model.model.layers[0].mlp.s2.normal_(std=0.1)
-
-        ids = torch.randint(1, cfg.vocab_size, (3, 7), device="cuda")
-        for wkv_mode in ("fp32io16", "fp16"):
-            model.config.wkv_mode = wkv_mode
-            baseline = model.generate(ids, max_new_tokens=9, prefill_chunk_size=3, do_sample=False, eos_token_id=None)
-            spec = model.generate(
-                ids, max_new_tokens=9, prefill_chunk_size=3, do_sample=False, use_mtp=True, eos_token_id=None
-            )
-            torch.testing.assert_close(spec, baseline, atol=0, rtol=0)
-
-            runner = next(reversed(model._rwkv7s_generation_graphs.values()))
-            self.assertIsInstance(runner, _Rwkv7sMtpGenerationRunner)
-
-            # Exercise heterogeneous per-row acceptance lengths (row0=3, row1=1, row2=0) in one batch.
-            truth = baseline[:, ids.shape[1] :]
-            mixed_drafts = torch.stack(
-                (
-                    truth[0, 1:4],
-                    torch.tensor([truth[1, 1].item(), (truth[1, 2].item() + 1) % cfg.vocab_size, 0], device="cuda"),
-                    torch.tensor([(truth[2, 1].item() + 1) % cfg.vocab_size, 0, 0], device="cuda"),
-                ),
-                dim=0,
-            )
-            calls = {"n": 0}
-            orig_replay = runner.draft_graph.replay
-
-            def scripted_draft(hidden, tokens, _orig=orig_replay, _calls=calls, _mixed=mixed_drafts):
-                _calls["n"] += 1
-                return _mixed if _calls["n"] == 1 else _orig(hidden, tokens)
-
-            with mock.patch.object(runner.draft_graph, "replay", side_effect=scripted_draft):
-                spec_mixed = model.generate(
-                    ids, max_new_tokens=9, prefill_chunk_size=3, do_sample=False, use_mtp=True, eos_token_id=None
-                )
-            torch.testing.assert_close(spec_mixed, baseline, atol=0, rtol=0)
-            self.assertGreaterEqual(runner.total_accepted, 4)
-
-        # AutoDeco + MTP speculative sampling runs cleanly and matches greedy in the low-temperature limit.
-        model.config.wkv_mode = "fp32io16"
-        model.autodeco.temp_fc2.weight.zero_()
-        model.autodeco.temp_fc2.bias.fill_(-10.0)
-        model.autodeco.top_p_fc2.weight.zero_()
-        model.autodeco.top_p_fc2.bias.fill_(10.0)
-        greedy_ref = model.generate(ids, max_new_tokens=6, prefill_chunk_size=3, do_sample=False, eos_token_id=None)
-        autodeco_mtp = model.generate(
-            ids,
-            max_new_tokens=6,
-            prefill_chunk_size=3,
-            do_sample=True,
-            use_autodeco=True,
-            use_mtp=True,
-            eos_token_id=None,
-        )
-        self.assertEqual(autodeco_mtp.shape, greedy_ref.shape)
-        self.assertIsInstance(next(reversed(model._rwkv7s_generation_graphs.values())), _Rwkv7sMtpGenerationRunner)
-
-        # Nonzero penalty automatically falls back to single-step Rapid-Sampling runner.
-        penalized = model.generate(
-            ids,
-            max_new_tokens=4,
-            prefill_chunk_size=3,
-            do_sample=True,
-            use_autodeco=True,
-            use_mtp=True,
-            presence_penalty=0.2,
-            eos_token_id=None,
-        )
-        self.assertEqual(penalized.shape, (3, 11))
-        self.assertNotIsInstance(next(reversed(model._rwkv7s_generation_graphs.values())), _Rwkv7sMtpGenerationRunner)
-
     @torch.no_grad()
     def test_fp8_tmix_inference_and_cuda_graph_generation(self):
         from transformers.integrations.compressed_tensors import CompressedTensorsFP8Linear, quantize_fp8_per_row
 
         torch.manual_seed(143)
-        cfg = tiny_config(num_hidden_layers=3, mtp_depth=2, mtp_intermediate_size=128)
+        cfg = tiny_config(num_hidden_layers=3)
         model = randomize_weights_(Rwkv7sForCausalLM._from_config(cfg, dtype=torch.bfloat16).cuda().eval(), std=0.05)
         model.model.layers[0].mlp.s2.normal_(std=0.05)
         model.model.layers[0].mlp.rosa_proj.weight.normal_(std=0.05)
@@ -1437,7 +1325,7 @@ class Rwkv7sAutoDecoTest(unittest.TestCase):
             unfused_large = model(large_ids, use_cache=False).logits
         torch.testing.assert_close(large_out.float(), unfused_large.float(), atol=5e-2, rtol=5e-2)
 
-        # Small packed batch (<= 32 tokens) uses W8A16; regular and MTP CUDA Graph generation match eager bit-for-bit.
+        # Small packed batch (<= 32 tokens) uses W8A16; CUDA Graph generation matches eager bit-for-bit.
         cache = Rwkv7sCache(cfg)
         token = model(small_ids, cache=cache, logits_to_keep=1).logits[:, -1].argmax(-1)
         expected_tokens = [token]
@@ -1445,17 +1333,14 @@ class Rwkv7sAutoDecoTest(unittest.TestCase):
             token = model(token[:, None], cache=cache).logits[:, -1].argmax(-1)
             expected_tokens.append(token)
         expected = torch.cat((small_ids, torch.stack(expected_tokens, dim=1)), dim=1)
-        for use_mtp in (False, True):
-            with self.subTest(use_mtp=use_mtp):
-                actual = model.generate(
-                    small_ids,
-                    max_new_tokens=4,
-                    prefill_chunk_size=3,
-                    do_sample=False,
-                    use_mtp=use_mtp,
-                    eos_token_id=None,
-                )
-                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        actual = model.generate(
+            small_ids,
+            max_new_tokens=4,
+            prefill_chunk_size=3,
+            do_sample=False,
+            eos_token_id=None,
+        )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
         # inputs_embeds without DeepEmbed/ROSA and per-tensor FP8 weight_scale run cleanly.
         embeds = model.model.embed_tokens(small_ids)

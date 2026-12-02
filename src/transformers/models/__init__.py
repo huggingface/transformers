@@ -463,6 +463,7 @@ if TYPE_CHECKING:
     from .rt_detr_v2 import *
     from .rwkv import *
     from .rwkv7s import *
+    from .rwkv7s_eagle3 import *
     from .sam import *
     from .sam2 import *
     from .sam2_video import *

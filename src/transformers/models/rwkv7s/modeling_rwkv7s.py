@@ -14,6 +14,7 @@
 """PyTorch RWKV-7S model backed exclusively by FlashRWKV2."""
 
 import math
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 
@@ -23,7 +24,7 @@ from torch.nn import functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...cache_utils import Cache, LinearAttentionLayer
+from ...cache_utils import Cache
 from ...integrations import use_experts_implementation
 from ...integrations.flash_rwkv2 import flash_rwkv2_fp8_linear_spec, flash_rwkv2_linear_spec, load_flash_rwkv2
 from ...modeling_layers import GradientCheckpointingLayer
@@ -33,301 +34,8 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
 from .configuration_rwkv7s import Rwkv7sConfig
-from .generation_rwkv7s import (
-    Rwkv7sGenerationMixin,
-    _materialize_recurrent_state,
-    _recurrent_forward,
-    _recurrent_metadata,
-    _Rwkv7sGraphState,
-    _Rwkv7sRosa,
-    compute_rwkv7s_rosa_ids,
-)
-
-
-class _Rwkv7sCacheLayer(LinearAttentionLayer):
-    def __init__(self, inference_recurrent_states):
-        self._inference_recurrent_states = inference_recurrent_states
-        super().__init__(number_of_states=2)
-
-    def _release_recurrent_state(self):
-        if self._inference_recurrent_states:
-            pool = self._recurrent_states[0]
-            if pool is not None:
-                key = pool.data_ptr()
-                handle = self._inference_recurrent_states.get(key)
-                if handle is not None:
-                    _materialize_recurrent_state(handle, pool)
-                    del self._inference_recurrent_states[key]
-
-    @property
-    def recurrent_states(self):
-        # The inherited cache API exposes a mutable dictionary of raw tensors.
-        self._release_recurrent_state()
-        return self._recurrent_states
-
-    @recurrent_states.setter
-    def recurrent_states(self, states):
-        self._release_recurrent_state()
-        self._recurrent_states = states
-
-
-class Rwkv7sCache(Cache):
-    """RWKV-7S recurrent cache with two token shifts and one WKV state per layer, FP32 by default."""
-
-    def __init__(self, config: Rwkv7sConfig):
-        self._inference_recurrent_states: dict[int, object] = {}
-        super().__init__(
-            layers=[_Rwkv7sCacheLayer(self._inference_recurrent_states) for _ in range(config.num_hidden_layers)]
-        )
-        self.config = config
-        self._seen_tokens = 0
-        self._stream_lengths: torch.Tensor | None = None
-        self._inference_metadata: dict[tuple, tuple[torch.Tensor, torch.Tensor, int, object]] = {}
-        self._rosa_states: list[_Rwkv7sRosa] | None = None
-
-    def step_rosa(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if self._rosa_states is None:
-            self._rosa_states = [_Rwkv7sRosa() for _ in range(input_ids.shape[0])]
-        rows = input_ids.detach().cpu().tolist()
-        matched = [state.extend(row) for state, row in zip(self._rosa_states, rows, strict=True)]
-        return torch.tensor(matched, dtype=torch.long, device=input_ids.device)
-
-    @property
-    def is_compileable(self) -> bool:
-        return False
-
-    @property
-    def batch_size(self) -> int:
-        if self._stream_lengths is not None:
-            return self._stream_lengths.numel()
-        for layer in self.layers:
-            for state in (*layer.conv_states.values(), *layer._recurrent_states.values()):
-                if state is not None:
-                    return state.shape[0]
-        return -1
-
-    @property
-    def stream_lengths(self) -> torch.Tensor | None:
-        return None if self._stream_lengths is None else self._stream_lengths.clone()
-
-    def get_seq_length(self, layer_idx: int = 0) -> int:
-        return self._seen_tokens
-
-    def get_mask_sizes(self, query_length: int, layer_idx: int) -> tuple[int, int]:
-        return query_length, self._seen_tokens
-
-    def layer_states(
-        self, layer_idx: int, hidden_states: torch.Tensor, *, training: bool = True
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self._layer_states(layer_idx, hidden_states, training=training, materialize=True)
-
-    def _layer_states(
-        self, layer_idx: int, hidden_states: torch.Tensor, *, training: bool, materialize: bool
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        layer = self.layers[layer_idx]
-        batch_size = hidden_states.shape[0]
-        wkv_shape = (
-            batch_size,
-            self.config.num_attention_heads,
-            self.config.head_size,
-            self.config.head_size,
-        )
-        state_dtype = torch.float16 if not training and self.config.wkv_mode == "fp16" else torch.float32
-
-        if not layer.is_conv_states_initialized[0]:
-            template = hidden_states[:, -1].unsqueeze(-1)
-            layer.lazy_initialization(conv_states=template, state_idx=0, conv_kernel_size=1)
-        if not layer.is_recurrent_states_initialized[0]:
-            template = torch.empty(wkv_shape, dtype=state_dtype, device=hidden_states.device)
-            layer.lazy_initialization(recurrent_states=template, state_idx=0)
-        if not layer.is_conv_states_initialized[1]:
-            template = hidden_states[:, -1].unsqueeze(-1)
-            layer.lazy_initialization(conv_states=template, state_idx=1, conv_kernel_size=1)
-
-        attention_shift = layer.conv_states[0]
-        wkv_state = (layer.recurrent_states if materialize else layer._recurrent_states)[0]
-        feed_forward_shift = layer.conv_states[1]
-        return attention_shift.squeeze(-1), wkv_state, feed_forward_shift.squeeze(-1)
-
-    def update_layer(
-        self,
-        layer_idx: int,
-        attention_shift: torch.Tensor | None = None,
-        wkv_state: torch.Tensor | None = None,
-        feed_forward_shift: torch.Tensor | None = None,
-        *,
-        training: bool,
-    ) -> None:
-        layer = self.layers[layer_idx]
-        updates = ((0, attention_shift), (1, feed_forward_shift))
-        for state_idx, state in updates:
-            if state is None:
-                continue
-            state = state.unsqueeze(-1)
-            if training:
-                layer.conv_states[state_idx] = state
-            else:
-                layer.conv_states[state_idx].copy_(state)
-            layer.is_conv_states_initialized[state_idx] = True
-            layer.has_previous_state[state_idx] = True
-        if wkv_state is not None:
-            if training:
-                layer.recurrent_states[0] = wkv_state
-            else:
-                layer.recurrent_states[0].copy_(wkv_state)
-            layer.is_recurrent_states_initialized[0] = True
-            layer.has_previous_state[0] = True
-
-    def mark_layer_updated(self, layer_idx: int) -> None:
-        layer = self.layers[layer_idx]
-        layer.has_previous_state[0] = True
-        layer.has_previous_state[1] = True
-
-    def advance(self, num_tokens: int, batch_size: int, device: torch.device) -> None:
-        if self._stream_lengths is None:
-            self._stream_lengths = torch.full((batch_size,), self._seen_tokens, dtype=torch.long, device=device)
-        self._stream_lengths = self._stream_lengths + num_tokens
-        self._seen_tokens += num_tokens
-
-    def recurrent_metadata(
-        self, flash_rwkv2, batch_size: int, sequence_length: int, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, int, object]:
-        key = (device, batch_size, sequence_length, torch.cuda.current_stream(device).cuda_stream)
-        if key not in self._inference_metadata:
-            self._inference_metadata[key] = _recurrent_metadata(flash_rwkv2, batch_size, sequence_length, device)
-        return self._inference_metadata[key]
-
-    def recurrent_forward(
-        self,
-        flash_rwkv2,
-        receptance: torch.Tensor,
-        decay_logits: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        recurrent_a: torch.Tensor,
-        recurrent_b: torch.Tensor,
-        wkv_state: torch.Tensor,
-        decay_bias: torch.Tensor,
-        inference_metadata: tuple[torch.Tensor, torch.Tensor, int, object],
-    ) -> torch.Tensor:
-        recurrent_state = self._inference_recurrent_states.get(wkv_state.data_ptr())
-        if recurrent_state is None:
-            prepare_state = getattr(
-                flash_rwkv2, f"prepare_tmix_wkv7_recurrent_{self.config.wkv_mode}_state_from_tensor"
-            )
-            recurrent_state = prepare_state(wkv_state)
-            self._inference_recurrent_states[wkv_state.data_ptr()] = recurrent_state
-        return _recurrent_forward(
-            flash_rwkv2,
-            self.config.wkv_mode,
-            recurrent_state,
-            receptance,
-            decay_logits,
-            key,
-            value,
-            recurrent_a,
-            recurrent_b,
-            decay_bias,
-            inference_metadata,
-        )
-
-    def _copy(self, *, detach: bool) -> "Rwkv7sCache":
-        copied = type(self)(self.config)
-        copied._seen_tokens = self._seen_tokens
-        if self._stream_lengths is not None:
-            stream_lengths = self._stream_lengths.detach() if detach else self._stream_lengths
-            copied._stream_lengths = stream_lengths.clone()
-        if self._rosa_states is not None:
-            copied._rosa_states = [state.clone() for state in self._rosa_states]
-        for source, target in zip(self.layers, copied.layers, strict=True):
-            target.device = source.device
-            target.dtype = source.dtype
-            target.record_past = source.record_past
-            for state_idx in range(source.number_of_states):
-                for states_name in ("conv_states", "recurrent_states"):
-                    state = getattr(source, states_name)[state_idx]
-                    if state is not None:
-                        state = state.detach() if detach else state
-                        getattr(target, states_name)[state_idx] = state.clone()
-                target.is_conv_states_initialized[state_idx] = source.is_conv_states_initialized[state_idx]
-                target.is_recurrent_states_initialized[state_idx] = source.is_recurrent_states_initialized[state_idx]
-                target.has_previous_state[state_idx] = source.has_previous_state[state_idx]
-                target.conv_kernel_size[state_idx] = source.conv_kernel_size[state_idx]
-        return copied
-
-    def clone(self) -> "Rwkv7sCache":
-        return self._copy(detach=False)
-
-    def detach(self) -> "Rwkv7sCache":
-        return self._copy(detach=True)
-
-    def reset(self, batch_indices: torch.LongTensor | None = None) -> None:
-        if batch_indices is None:
-            for layer in self.layers:
-                for state_idx in range(layer.number_of_states):
-                    for states_name in ("conv_states", "recurrent_states"):
-                        state = getattr(layer, states_name)[state_idx]
-                        if state is not None:
-                            if torch.is_grad_enabled() and state.requires_grad:
-                                getattr(layer, states_name)[state_idx] = torch.zeros_like(state)
-                            else:
-                                state.zero_()
-                    layer.has_previous_state[state_idx] = False
-            if self._stream_lengths is not None:
-                self._stream_lengths.zero_()
-            if self._rosa_states is not None:
-                for state in self._rosa_states:
-                    state.reset()
-            self._seen_tokens = 0
-        else:
-            for layer in self.layers:
-                for state_idx in range(layer.number_of_states):
-                    for states_name in ("conv_states", "recurrent_states"):
-                        state = getattr(layer, states_name)[state_idx]
-                        if state is None:
-                            continue
-                        indices = batch_indices.to(state.device)
-                        if torch.is_grad_enabled() and state.requires_grad:
-                            getattr(layer, states_name)[state_idx] = state.index_fill(0, indices, 0)
-                        else:
-                            state.index_fill_(0, indices, 0)
-            if self._stream_lengths is not None:
-                self._stream_lengths.index_fill_(0, batch_indices.to(self._stream_lengths.device), 0)
-                self._seen_tokens = int(self._stream_lengths.max().item())
-            if self._rosa_states is not None:
-                for idx in batch_indices.tolist():
-                    self._rosa_states[idx].reset()
-        self._inference_metadata.clear()
-
-    def batch_repeat_interleave(self, repeats: int) -> None:
-        for layer in self.layers:
-            for state_idx in range(layer.number_of_states):
-                for states_name in ("conv_states", "recurrent_states"):
-                    state = getattr(layer, states_name)[state_idx]
-                    if state is not None:
-                        getattr(layer, states_name)[state_idx] = state.repeat_interleave(repeats, dim=0)
-        if self._stream_lengths is not None:
-            self._stream_lengths = self._stream_lengths.repeat_interleave(repeats, dim=0)
-        if self._rosa_states is not None:
-            self._rosa_states = [state.clone() for state in self._rosa_states for _ in range(repeats)]
-        self._inference_metadata.clear()
-
-    def batch_select_indices(self, indices: torch.Tensor) -> None:
-        for layer in self.layers:
-            for state_idx in range(layer.number_of_states):
-                for states_name in ("conv_states", "recurrent_states"):
-                    state = getattr(layer, states_name)[state_idx]
-                    if state is not None:
-                        getattr(layer, states_name)[state_idx] = state.index_select(0, indices.to(state.device))
-        if self._stream_lengths is not None:
-            self._stream_lengths = self._stream_lengths.index_select(0, indices.to(self._stream_lengths.device))
-            self._seen_tokens = int(self._stream_lengths.max().item())
-        if self._rosa_states is not None:
-            self._rosa_states = [self._rosa_states[idx].clone() for idx in indices.tolist()]
-        self._inference_metadata.clear()
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        self.batch_select_indices(beam_idx)
+from .generation_rwkv7s import Rwkv7sGenerationMixin, compute_rwkv7s_rosa_ids
+from .modeling_rwkv7s_state import Rwkv7sCache, _Rwkv7sGraphState
 
 
 class Rwkv7sAttention(nn.Module):
@@ -376,6 +84,52 @@ class Rwkv7sAttention(nn.Module):
             affine=True,
         )
 
+    def _init_weights(self, num_hidden_layers: int):
+        channels = self.hidden_size
+        position = torch.arange(channels, device=self.x_r.device, dtype=torch.float32)
+        ddd = position / channels
+        linear = position / max(channels - 1, 1) - 0.5
+        zigzag = (position.remainder(self.head_size) - (self.head_size - 1) / 2) / ((self.head_size - 1) / 2)
+        zigzag = zigzag * zigzag.abs()
+        ratio_0_to_1 = self.layer_idx / max(num_hidden_layers - 1, 1)
+        ratio_1_to_almost0 = 1.0 - self.layer_idx / num_hidden_layers
+        decay = -6 + 6 * (position / max(channels - 1, 1)).pow(1 + ratio_0_to_1**0.3)
+
+        for parameter, exponent in (
+            (self.x_r, 0.2),
+            (self.x_w, 0.9),
+            (self.x_k, 0.7),
+            (self.x_v, 0.7),
+            (self.x_a, 0.9),
+            (self.x_g, 0.2),
+        ):
+            init.copy_(parameter, (1 - ddd.pow(exponent * ratio_1_to_almost0)).to(parameter.dtype))
+        init.copy_(self.w0, (decay + 0.5 + zigzag * 2.5).to(self.w0.dtype))
+        init.copy_(self.a0, (-0.19 + zigzag * 0.3 + linear * 0.4).to(self.a0.dtype))
+        if self.layer_idx != 0:
+            init.copy_(self.v0, (0.73 - linear * 0.4).to(self.v0.dtype))
+        init.copy_(self.k_k, (0.71 - linear * 0.1).to(self.k_k.dtype))
+        init.constant_(self.k_a, 1.02)
+        init.constant_(self.r_k, -0.04)
+
+        for parameter in (self.w1, self.a1, self.g1):
+            init.zeros_(parameter)
+        if self.layer_idx != 0:
+            init.zeros_(self.v1)
+        for parameter in (self.w2, self.a2, self.g2):
+            init.orthogonal_(parameter, gain=0.1)
+        if self.layer_idx != 0:
+            init.orthogonal_(self.v2, gain=0.1)
+        init.orthogonal_(self.r_proj.weight)
+        init.orthogonal_(self.k_proj.weight, gain=0.1)
+        init.orthogonal_(self.v_proj.weight)
+        init.zeros_(self.o_proj.weight)
+        init.constant_(
+            self.g_norm.weight,
+            ((self.layer_idx + 1) / num_hidden_layers) ** 0.7,
+        )
+        init.zeros_(self.g_norm.bias)
+
     def _training_forward(
         self,
         hidden_states: torch.Tensor,
@@ -384,6 +138,7 @@ class Rwkv7sAttention(nn.Module):
         wkv_state: torch.Tensor | None,
         use_unfused_projections: bool,
         cu_seqlens: torch.Tensor | None,
+        wkv_boundaries: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         flash_rwkv2 = load_flash_rwkv2()
         hidden_states = hidden_states.contiguous()
@@ -485,6 +240,22 @@ class Rwkv7sAttention(nn.Module):
         recurrent_inputs = (receptance, decay_logits, key, value, negative_direction, scaled_direction)
         if cu_seqlens is not None:
             recurrent_inputs = tuple(t.view(-1, self.num_heads, self.head_size) for t in recurrent_inputs)
+        if wkv_boundaries is not None:
+            with torch.no_grad():
+                state = key.new_zeros(
+                    (cu_seqlens.numel() - 1, self.num_heads, self.head_size, self.head_size), dtype=torch.float32
+                )
+                slots = torch.arange(state.shape[0], device=state.device, dtype=torch.int32)
+                _, boundaries = flash_rwkv2.infer_tmix_wkv7_recurrent_fp32io16_forward_varlen(
+                    None,
+                    *recurrent_inputs[1:],
+                    state=flash_rwkv2.prepare_tmix_wkv7_recurrent_fp32io16_state_from_tensor(state),
+                    cu_seqlens=cu_seqlens,
+                    state_indices=slots,
+                    save=True,
+                    checkpoint_interval=1,
+                )
+                wkv_boundaries.append(boundaries)
         recurrent_output = flash_rwkv2.pretrain_tmix_wkv7_recurrent_bf16(
             *recurrent_inputs,
             head_size=self.head_size,
@@ -527,11 +298,10 @@ class Rwkv7sAttention(nn.Module):
         attention_shift: torch.Tensor,
         wkv_state: object,
         inference_metadata: tuple[torch.Tensor, torch.Tensor, int, object],
-        cache: Rwkv7sCache | _Rwkv7sGraphState,
+        cache,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         flash_rwkv2 = load_flash_rwkv2()
         cu_seqlens, state_indices, max_seqlen, ticket = inference_metadata
-        saved_tmix = getattr(cache, "saved_tmix_norm", None)
         residual, xr, xw, xk, xv, xa, xg = flash_rwkv2.infer_tmix_postnorm_tokenshift_forward_varlen(
             hidden_states.contiguous(),
             residual.contiguous(),
@@ -549,7 +319,6 @@ class Rwkv7sAttention(nn.Module):
             max_seqlen=max_seqlen,
             eps=self.config.layer_norm_epsilon,
             validated_metadata=ticket,
-            save_normalized=None if saved_tmix is None else saved_tmix[self.layer_idx],
         )
 
         fp8_mode = "wfp8e4m3_abf16" if xr.shape[0] <= 32 else "wfp8e4m3_afp8e4m3"
@@ -657,7 +426,7 @@ class Rwkv7sAttention(nn.Module):
         residual: torch.Tensor | None = None,
         layer_norm: nn.LayerNorm | None = None,
         inference_metadata: tuple[torch.Tensor, torch.Tensor, int, object] | None = None,
-        cache: Rwkv7sCache | _Rwkv7sGraphState | None = None,
+        cache=None,
         use_unfused_projections: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ):
@@ -787,7 +556,6 @@ class Rwkv7sFeedForward(nn.Module):
         inference_metadata: tuple[torch.Tensor, torch.Tensor, int, object] | None = None,
         input_ids: torch.LongTensor | None = None,
         rosa_tokens: torch.LongTensor | None = None,
-        saved_cmix_norm: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ):
         flash_rwkv2 = load_flash_rwkv2()
@@ -827,7 +595,6 @@ class Rwkv7sFeedForward(nn.Module):
                     max_seqlen=max_seqlen,
                     eps=self.config.layer_norm_epsilon,
                     validated_metadata=ticket,
-                    save_normalized=saved_cmix_norm,
                 )
             )
             epilogue_fn = flash_rwkv2.infer_cmix_deepembed_rosa_forward_varlen
@@ -923,7 +690,6 @@ class Rwkv7sDecoderLayer(GradientCheckpointingLayer):
             inference_metadata=inference_metadata,
             cache=cache,
         )
-        saved_cmix = getattr(cache, "saved_cmix_norm", None)
         hidden_states, residual = self.mlp(
             layer_input,
             feed_forward_shift,
@@ -932,7 +698,6 @@ class Rwkv7sDecoderLayer(GradientCheckpointingLayer):
             inference_metadata=inference_metadata,
             input_ids=input_ids,
             rosa_tokens=rosa_tokens,
-            saved_cmix_norm=None if saved_cmix is None else saved_cmix[self.mlp.layer_idx],
         )
         return hidden_states, residual, v_first, None, None
 
@@ -943,9 +708,12 @@ class Rwkv7sModelOutputWithPast(BaseModelOutputWithPast):
     r"""
     autodeco_hidden_state (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
         Normalized hidden states from the second-to-last decoder layer (or final layer if fewer than two layers).
+    aux_hidden_states (`tuple[torch.Tensor, ...]`, *optional*):
+        Unnormalized residual states of shape `(batch_size, sequence_length, hidden_size)` for the requested layers.
     """
 
     autodeco_hidden_state: torch.Tensor | None = None
+    aux_hidden_states: tuple[torch.Tensor, ...] | None = None
 
 
 @auto_docstring
@@ -956,10 +724,13 @@ class Rwkv7sCausalLMOutputWithPast(CausalLMOutputWithPast):
         Per-token AutoDeco temperature predictions in `(0, 2)`.
     top_p_logits (`torch.Tensor` of shape `(batch_size, sequence_length, 1)`, *optional*):
         Per-token AutoDeco top-p predictions in `(0, 1)`.
+    aux_hidden_states (`tuple[torch.Tensor, ...]`, *optional*):
+        Unnormalized residual states of shape `(batch_size, sequence_length, hidden_size)` for the requested layers.
     """
 
     temp_logits: torch.Tensor | None = None
     top_p_logits: torch.Tensor | None = None
+    aux_hidden_states: tuple[torch.Tensor, ...] | None = None
 
 
 class Rwkv7sAutoDeco(nn.Module):
@@ -993,34 +764,9 @@ class Rwkv7sAutoDeco(nn.Module):
         return temp, top_p
 
 
-class Rwkv7sMTP(nn.Module):
-    """Shared LightMTP head (`RwkvMTPBlock` in irwkv), looped `mtp_depth` times with shared `lm_head`."""
-
-    def __init__(self, config: Rwkv7sConfig):
-        super().__init__()
-        hidden_size = config.hidden_size
-        intermediate_size = config.mtp_intermediate_size
-        eps = config.layer_norm_epsilon
-        self.norm_h = nn.LayerNorm(hidden_size, eps=eps)
-        self.norm_e = nn.LayerNorm(hidden_size, eps=eps)
-        self.proj = nn.Linear(2 * hidden_size, hidden_size, bias=False)
-        self.norm_mlp = nn.LayerNorm(hidden_size, eps=eps)
-        self.gate = nn.Linear(hidden_size, intermediate_size, bias=False)
-        self.up = nn.Linear(hidden_size, intermediate_size, bias=False)
-        self.down = nn.Linear(intermediate_size, hidden_size, bias=False)
-        self.norm_out = nn.LayerNorm(hidden_size, eps=eps)
-
-    def forward(self, hidden_states: torch.Tensor, token_embeds: torch.Tensor) -> torch.Tensor:
-        dtype = self.proj.weight.dtype
-        hidden = hidden_states.to(dtype)
-        fused = self.proj(torch.cat((self.norm_e(token_embeds.to(dtype)), self.norm_h(hidden)), dim=-1))
-        hidden = hidden + fused
-        mlp_in = self.norm_mlp(hidden)
-        return hidden + self.down(F.silu(self.gate(mlp_in)) * self.up(mlp_in))
-
-
 @auto_docstring
 class Rwkv7sPreTrainedModel(PreTrainedModel):
+    _keys_to_ignore_on_load_unexpected = [r"^mtp\."]
     config: Rwkv7sConfig
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
@@ -1043,50 +789,7 @@ class Rwkv7sPreTrainedModel(PreTrainedModel):
             )
             init.orthogonal_(module.weight, gain=gain)
         elif isinstance(module, Rwkv7sAttention):
-            channels = module.hidden_size
-            position = torch.arange(channels, device=module.x_r.device, dtype=torch.float32)
-            ddd = position / channels
-            linear = position / max(channels - 1, 1) - 0.5
-            zigzag = (position.remainder(module.head_size) - (module.head_size - 1) / 2) / ((module.head_size - 1) / 2)
-            zigzag = zigzag * zigzag.abs()
-            ratio_0_to_1 = module.layer_idx / max(self.config.num_hidden_layers - 1, 1)
-            ratio_1_to_almost0 = 1.0 - module.layer_idx / self.config.num_hidden_layers
-            decay = -6 + 6 * (position / max(channels - 1, 1)).pow(1 + ratio_0_to_1**0.3)
-
-            for parameter, exponent in (
-                (module.x_r, 0.2),
-                (module.x_w, 0.9),
-                (module.x_k, 0.7),
-                (module.x_v, 0.7),
-                (module.x_a, 0.9),
-                (module.x_g, 0.2),
-            ):
-                init.copy_(parameter, (1 - ddd.pow(exponent * ratio_1_to_almost0)).to(parameter.dtype))
-            init.copy_(module.w0, (decay + 0.5 + zigzag * 2.5).to(module.w0.dtype))
-            init.copy_(module.a0, (-0.19 + zigzag * 0.3 + linear * 0.4).to(module.a0.dtype))
-            if module.layer_idx != 0:
-                init.copy_(module.v0, (0.73 - linear * 0.4).to(module.v0.dtype))
-            init.copy_(module.k_k, (0.71 - linear * 0.1).to(module.k_k.dtype))
-            init.constant_(module.k_a, 1.02)
-            init.constant_(module.r_k, -0.04)
-
-            for parameter in (module.w1, module.a1, module.g1):
-                init.zeros_(parameter)
-            if module.layer_idx != 0:
-                init.zeros_(module.v1)
-            for parameter in (module.w2, module.a2, module.g2):
-                init.orthogonal_(parameter, gain=0.1)
-            if module.layer_idx != 0:
-                init.orthogonal_(module.v2, gain=0.1)
-            init.orthogonal_(module.r_proj.weight)
-            init.orthogonal_(module.k_proj.weight, gain=0.1)
-            init.orthogonal_(module.v_proj.weight)
-            init.zeros_(module.o_proj.weight)
-            init.constant_(
-                module.g_norm.weight,
-                ((module.layer_idx + 1) / self.config.num_hidden_layers) ** 0.7,
-            )
-            init.zeros_(module.g_norm.bias)
+            module._init_weights(self.config.num_hidden_layers)
         elif isinstance(module, Rwkv7sFeedForward):
             channels = self.config.hidden_size
             ddd = torch.arange(channels, device=module.x_k.device, dtype=torch.float32) / channels
@@ -1149,6 +852,7 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
         output_hidden_states: bool,
         return_autodeco_hidden: bool = False,
         rosa_ids: torch.LongTensor | None = None,
+        aux_hidden_states: dict[int, torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...] | None, torch.Tensor | None]:
         if inputs_embeds is None:
             batch_size, sequence_length = input_ids.shape
@@ -1165,9 +869,19 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
             self.embedding_norm.bias,
             eps=self.config.layer_norm_epsilon,
         )
-        rosa_tokens = None if rosa_ids is None else rosa_ids.reshape(-1)
         residual = torch.zeros_like(hidden_states)
         inference_metadata = cache.recurrent_metadata(flash_rwkv2, batch_size, sequence_length, hidden_states.device)
+        if isinstance(cache, _Rwkv7sGraphState) and input_ids is not None:
+            cu, slots, length, ticket = inference_metadata
+            rosa_ids = flash_rwkv2.infer_cmix_rosa_forward_varlen(
+                input_ids.reshape(-1),
+                state=cache.rosa_state,
+                cu_seqlens=cu,
+                state_indices=slots,
+                max_seqlen=length,
+                validated_metadata=ticket,
+            )
+        rosa_tokens = None if rosa_ids is None else rosa_ids.reshape(-1)
 
         all_hidden_states = () if output_hidden_states else None
         if output_hidden_states:
@@ -1212,6 +926,9 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
             if output_hidden_states:
                 all_hidden_states += ((hidden_states + residual).view(batch_size, sequence_length, -1),)
 
+            if aux_hidden_states is not None and layer_idx in aux_hidden_states:
+                aux_hidden_states[layer_idx] = (hidden_states + residual).view(batch_size, sequence_length, -1)
+
             if layer_idx == loop_start - 1:
                 prelude_hidden, prelude_residual = hidden_states, residual
             elif layer_idx == loop_mid - 1:
@@ -1237,12 +954,15 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         rosa_ids: torch.LongTensor | None = None,
+        aux_hidden_state_layer_ids: Sequence[int] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Rwkv7sModelOutputWithPast:
         r"""
         rosa_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Precomputed token-level ROSA successor IDs (`-1` when unmatched), e.g. produced asynchronously by CPU
             DataLoader workers via `compute_rwkv7s_rosa_ids`. Computed automatically from `input_ids` when omitted.
+        aux_hidden_state_layer_ids (`Sequence[int]`, *optional*):
+            Zero-indexed layers whose unnormalized block outputs are returned in the requested order.
         """
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds.")
@@ -1271,6 +991,12 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
         output_hidden_states = (
             self.config.output_hidden_states if output_hidden_states is None else output_hidden_states
         )
+
+        aux_hidden_states = None
+        if aux_hidden_state_layer_ids is not None:
+            if any(not 0 <= idx < len(self.layers) for idx in aux_hidden_state_layer_ids):
+                raise ValueError("Auxiliary hidden state layer IDs must be within the decoder layer range.")
+            aux_hidden_states = dict.fromkeys(aux_hidden_state_layer_ids)
 
         batch_size, sequence_length = inputs.shape[:2]
         if (
@@ -1366,6 +1092,9 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
                 if output_hidden_states:
                     all_hidden_states += (hidden_states.view(batch_size, sequence_length, -1),)
 
+                if aux_hidden_states is not None and layer_idx in aux_hidden_states:
+                    aux_hidden_states[layer_idx] = hidden_states.view(batch_size, sequence_length, -1)
+
                 if layer_idx == loop_start - 1:
                     prelude_hidden = hidden_states
                 elif layer_idx == loop_mid - 1:
@@ -1397,6 +1126,7 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
                 output_hidden_states,
                 return_autodeco_hidden=True,
                 rosa_ids=rosa_ids,
+                aux_hidden_states=aux_hidden_states,
             )
             hidden_states = flash_rwkv2.infer_post_norm_output_forward_varlen(
                 hidden_states,
@@ -1416,6 +1146,11 @@ class Rwkv7sModel(Rwkv7sPreTrainedModel):
             cache=cache if use_cache else None,
             hidden_states=all_hidden_states,
             autodeco_hidden_state=autodeco_hidden,
+            aux_hidden_states=(
+                None
+                if aux_hidden_states is None
+                else tuple(aux_hidden_states[idx] for idx in aux_hidden_state_layer_ids)
+            ),
         )
 
 
@@ -1433,73 +1168,15 @@ class Rwkv7sForCausalLM(Rwkv7sPreTrainedModel, Rwkv7sGenerationMixin):
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.autodeco = Rwkv7sAutoDeco(config.hidden_size)
-        self.mtp = Rwkv7sMTP(config)
         self.post_init()
 
-    def _project_lm_head(
-        self, hidden_states: torch.Tensor, head_spec, use_unfused_projections: bool, *, detach_head: bool = False
-    ) -> torch.Tensor:
+    def _project_lm_head(self, hidden_states: torch.Tensor, head_spec, use_unfused_projections: bool) -> torch.Tensor:
         if use_unfused_projections:
-            if detach_head:
-                weight = self.lm_head.weight.detach()
-                return F.linear(hidden_states.to(weight.dtype), weight)
             return self.lm_head(hidden_states.to(self.model.norm.weight.dtype))
         weight, lora_a, lora_b, scale, use_nora = head_spec
-        if detach_head:
-            weight = weight.detach()
-            lora_a = None if lora_a is None else lora_a.detach()
-            lora_b = None if lora_b is None else lora_b.detach()
         return load_flash_rwkv2().pretrain_head_linear_bf16(
             hidden_states.contiguous(), weight, lora_a=lora_a, lora_b=lora_b, lora_scale=scale, use_nora=use_nora
         )
-
-    def _mtp_loss(
-        self,
-        hidden_states: torch.Tensor,
-        token_embeds: torch.Tensor,
-        labels: torch.Tensor,
-        head_spec,
-        use_unfused_projections: bool,
-        *,
-        detach_head: bool = False,
-        shift_labels: torch.Tensor | None = None,
-        cu_seq_lens_q: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        targets = shift_labels if shift_labels is not None else F.pad(labels, (0, 1), value=-100)[..., 1:]
-        targets = targets.to(hidden_states.device)
-        seq_ids = None
-        if cu_seq_lens_q is not None:
-            lengths = (cu_seq_lens_q[1:] - cu_seq_lens_q[:-1]).long()
-            seq_ids = torch.repeat_interleave(
-                torch.arange(lengths.numel(), device=hidden_states.device), lengths
-            ).unsqueeze(0)
-
-        h = hidden_states
-        total_loss = None
-        active_steps = 0
-        seq_total = hidden_states.shape[1]
-        for step in range(self.config.mtp_depth):
-            span = seq_total - (step + 2)
-            if span <= 0:
-                break
-            h = self.mtp(h[:, :span], token_embeds[:, step + 1 : step + 1 + span])
-            step_targets = targets[:, step + 1 : step + 1 + span]
-            if seq_ids is not None:
-                same_seq = seq_ids[:, :span] == seq_ids[:, step + 2 : step + 2 + span]
-                step_targets = step_targets.masked_fill(~same_seq, -100)
-            if not (step_targets != -100).any():
-                continue
-            step_logits = self._project_lm_head(
-                self.mtp.norm_out(h), head_spec, use_unfused_projections, detach_head=detach_head
-            )
-            step_loss = F.cross_entropy(
-                step_logits.reshape(-1, self.vocab_size).float(), step_targets.reshape(-1), ignore_index=-100
-            )
-            total_loss = step_loss if total_loss is None else total_loss + step_loss
-            active_steps += 1
-        if total_loss is None:
-            return h.sum().float() * 0.0
-        return total_loss / active_steps
 
     def _autodeco_loss(
         self,
@@ -1558,34 +1235,27 @@ class Rwkv7sForCausalLM(Rwkv7sPreTrainedModel, Rwkv7sGenerationMixin):
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         train_autodeco: bool | None = None,
-        train_mtp: bool | None = None,
         rosa_ids: torch.LongTensor | None = None,
+        aux_hidden_state_layer_ids: Sequence[int] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Rwkv7sCausalLMOutputWithPast:
         r"""
         train_autodeco (`bool`, *optional*):
             When `True`, runs the backbone and LM head without gradients and computes the AutoDeco loss when `labels`
             are provided. Defaults to `config.train_autodeco`.
-        train_mtp (`bool`, *optional*):
-            When `True`, runs the backbone without gradients and computes only the LightMTP loss when `labels` are
-            provided. Defaults to `config.train_mtp`.
         rosa_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Precomputed token-level ROSA successor IDs (`-1` when unmatched). Computed automatically when omitted.
+        aux_hidden_state_layer_ids (`Sequence[int]`, *optional*):
+            Zero-indexed layers whose unnormalized block outputs are returned in the requested order.
         """
         if train_autodeco is None:
             train_autodeco = self.config.train_autodeco
-        if train_mtp is None:
-            train_mtp = self.config.train_mtp
-        if train_autodeco and train_mtp:
-            raise ValueError("`train_autodeco` and `train_mtp` cannot both be True.")
-
         head_spec = flash_rwkv2_linear_spec(self.lm_head)
         for_training = self.training or torch.is_grad_enabled()
         use_unfused_projections = head_spec is None or not self.model._supports_fused_projections(
             training=for_training
         )
-        freeze_backbone = train_autodeco or train_mtp
-        with torch.no_grad() if freeze_backbone else nullcontext():
+        with torch.no_grad() if train_autodeco else nullcontext():
             outputs: Rwkv7sModelOutputWithPast = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -1594,6 +1264,7 @@ class Rwkv7sForCausalLM(Rwkv7sPreTrainedModel, Rwkv7sGenerationMixin):
                 inputs_embeds=inputs_embeds,
                 use_cache=use_cache,
                 rosa_ids=rosa_ids,
+                aux_hidden_state_layer_ids=aux_hidden_state_layer_ids,
                 _use_unfused_projections=use_unfused_projections,
                 **kwargs,
             )
@@ -1615,26 +1286,7 @@ class Rwkv7sForCausalLM(Rwkv7sPreTrainedModel, Rwkv7sGenerationMixin):
             if train_autodeco:
                 loss = self._autodeco_loss(logits, temp_logits, top_p_logits, labels, kwargs.get("shift_labels"))
             else:
-                if not train_mtp:
-                    loss = self.loss_function(
-                        logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs
-                    )
-                if train_mtp or self.config.mtp_loss_scaling_factor > 0.0:
-                    with torch.no_grad() if train_mtp else nullcontext():
-                        token_embeds = (
-                            inputs_embeds if inputs_embeds is not None else self.model.embed_tokens(input_ids)
-                        )
-                    mtp_loss = self._mtp_loss(
-                        outputs.last_hidden_state.detach() if train_mtp else outputs.last_hidden_state,
-                        token_embeds.detach() if train_mtp else token_embeds,
-                        labels,
-                        head_spec,
-                        use_unfused_projections,
-                        detach_head=train_mtp,
-                        shift_labels=kwargs.get("shift_labels"),
-                        cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
-                    )
-                    loss = mtp_loss if train_mtp else loss + self.config.mtp_loss_scaling_factor * mtp_loss
+                loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
 
         return Rwkv7sCausalLMOutputWithPast(
             loss=loss,
@@ -1643,6 +1295,7 @@ class Rwkv7sForCausalLM(Rwkv7sPreTrainedModel, Rwkv7sGenerationMixin):
             hidden_states=outputs.hidden_states,
             temp_logits=temp_logits,
             top_p_logits=top_p_logits,
+            aux_hidden_states=outputs.aux_hidden_states,
         )
 
 
@@ -1656,7 +1309,6 @@ __all__ = [
     "Rwkv7sFeedForward",
     "Rwkv7sForCausalLM",
     "Rwkv7sMLP",
-    "Rwkv7sMTP",
     "Rwkv7sModel",
     "Rwkv7sModelOutputWithPast",
     "Rwkv7sPreTrainedModel",
