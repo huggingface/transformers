@@ -47,9 +47,9 @@ SEQUENCE_PARALLEL_TEST_MODEL_TYPES = {
 }
 
 
-def _make_batch(vocab_size: int, case: str):
+def _make_batch(vocab_size: int, case: str, num_dp: int = 1):
     """
-    Build one of three deterministic 2-row batches that exercise every SP code path:
+    Build one of three deterministic batches (2 rows per DP rank) that exercise every SP code path:
 
       - "unpacked": 8 tokens -> splits evenly as [4 | 4] across 2 ranks.
       - "packed":   8 tokens with a 5-token doc spanning both ranks + a 3-token doc restarting mid-rank-1.
@@ -57,38 +57,56 @@ def _make_batch(vocab_size: int, case: str):
                     with right-padding on row 0 and left-padding on row 1 (masked labels = -100).
     """
     seq_len = 7 if case == "padded" else 8
-    input_ids = torch.randint(0, vocab_size, (2, seq_len), generator=torch.Generator().manual_seed(0))
+    batch_size = 2 * num_dp
+    input_ids = torch.randint(0, vocab_size, (batch_size, seq_len), generator=torch.Generator().manual_seed(0))
     inputs = {"input_ids": input_ids}
     labels = input_ids.clone()
 
     if case == "packed":
         # Two packed documents per row: [0, 1, 2, 3 | 4, 0, 1, 2]
-        inputs["position_ids"] = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2]] * 2)
+        inputs["position_ids"] = torch.tensor([[0, 1, 2, 3, 4, 0, 1, 2]] * batch_size)
     elif case == "padded":
         attention_mask = torch.tensor(
             [
                 [1, 1, 1, 1, 0, 0, 0],  # right-padded
                 [0, 0, 1, 1, 1, 1, 1],  # left-padded
             ]
-        )
+        ).repeat(num_dp, 1)
         inputs["attention_mask"] = attention_mask
         labels = labels.masked_fill(attention_mask == 0, -100)
 
     return inputs, labels
 
 
-def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case):
+def _dp_slice(model_sp, distributed_config, inputs, labels=None):
+    """Return this rank's data-parallel row slice and local inputs/labels."""
+    mesh_manager = model_sp._mesh_manager
+    dp_rank = 0
+    if distributed_config.dp_replicate_size > 1:
+        dp_rank = mesh_manager.get_mesh("dp_replicate").get_local_rank() * distributed_config.fsdp_size
+    if distributed_config.fsdp_size > 1:
+        dp_rank += mesh_manager.get_mesh("fsdp").get_local_rank()
+    rows = slice(2 * dp_rank, 2 * (dp_rank + 1))
+    local_inputs = {k: v[rows] for k, v in inputs.items()}
+    local_labels = None if labels is None else labels[rows]
+    return rows, local_inputs, local_labels
+
+
+def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case, distributed_config=None):
     """Concatenating every rank's logit slice (trimmed of any SP padding) matches the unsharded logits."""
     with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
-        sp_size = dist.get_world_size()
-        model_sp = model_class.from_pretrained(model_dir, distributed_config=DistributedConfig(sp_size=sp_size))
+        distributed_config = distributed_config or DistributedConfig(sp_size=dist.get_world_size())
+        num_dp = distributed_config.fsdp_size * distributed_config.dp_replicate_size
+        sp_size = distributed_config.sp_size
+        model_sp = model_class.from_pretrained(model_dir, distributed_config=distributed_config)
         model_ref = model_class.from_pretrained(model_dir)
         sp_mesh = model_sp._mesh_manager.get_mesh("sp")
-        inputs, _ = _make_batch(config.get_text_config().vocab_size, case)
+        inputs, _ = _make_batch(config.get_text_config().vocab_size, case, num_dp=num_dp)
+        rows, local_inputs, _ = _dp_slice(model_sp, distributed_config, inputs)
 
         with torch.no_grad():
-            logits = model_ref(**inputs, use_cache=False).logits
-            logits_sp = model_sp(**inputs).logits
+            logits = model_ref(**inputs, use_cache=False).logits[rows]
+            logits_sp = model_sp(**local_inputs).logits
             if isinstance(logits_sp, DTensor):
                 logits_sp = logits_sp.full_tensor()
             logits_sp = logits_sp.contiguous()
@@ -103,19 +121,26 @@ def _test_sp_forward_impl(rank, config, model_class, atol, rtol, case):
         dist.barrier()
 
 
-def _test_sp_backward_impl(rank, config, model_class, atol, rtol, case):
+def _test_sp_backward_impl(rank, config, model_class, atol, rtol, case, distributed_config=None):
     """Every rank reports the loss of the whole sequences, and the gradients averaged over the sp ranks match."""
     with _deterministic_init_model_dir(rank, config, torch.float32, model_class) as model_dir:
-        model_sp = model_class.from_pretrained(
-            model_dir, distributed_config=DistributedConfig(sp_size=dist.get_world_size())
-        )
+        distributed_config = distributed_config or DistributedConfig(sp_size=dist.get_world_size())
+        num_dp = distributed_config.fsdp_size * distributed_config.dp_replicate_size
+        model_sp = model_class.from_pretrained(model_dir, distributed_config=distributed_config)
         model_ref = model_class.from_pretrained(model_dir)
-        inputs, labels = _make_batch(config.get_text_config().vocab_size, case)
+        inputs, labels = _make_batch(config.get_text_config().vocab_size, case, num_dp=num_dp)
+        _, local_inputs, local_labels = _dp_slice(model_sp, distributed_config, inputs, labels)
 
         loss = model_ref(**inputs, labels=labels, use_cache=False).loss
         loss.backward()
-        loss_sp = model_sp(**inputs, labels=labels).loss
+        loss_sp = model_sp(**local_inputs, labels=local_labels).loss
         loss_sp.backward()
+
+        loss_sp = loss_sp.detach().clone()
+        for dim in ("dp_replicate", "fsdp"):
+            if getattr(distributed_config, f"{dim}_size") > 1:
+                dist.all_reduce(loss_sp, group=model_sp._mesh_manager.get_mesh(dim).get_group())
+        loss_sp /= num_dp
         torch.testing.assert_close(loss_sp, loss, atol=atol, rtol=rtol, msg="SP and non-SP losses differ")
 
         # FSDP2 shards the model over the sp ranks too, and averages their gradients into the one of the whole
