@@ -79,7 +79,7 @@ FLASH_ATTN_KERNEL_VERSIONS = {
     "kernels-community/flash-attn3": 2,
     "kernels-community/vllm-flash-attn3": 1,
     "kernels-community/aiter-flash-attn": 2,
-    "kernels-community/flash-attn4": 1,
+    "kernels-community/flash-attn4": 2,
     "kernels-community/metal-flash-sdpa": 2,
 }
 

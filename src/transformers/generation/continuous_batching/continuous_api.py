@@ -1044,7 +1044,9 @@ class ContinuousBatchingManager:
         # Check if flash attention is supported and available
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
         is_paged = target_implem == "paged|eager"
-        if not is_flash and not is_paged and supports_flash and auto_switch_to_flash:
+        # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
+        is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
+        if not is_flash and not is_paged and is_half_precision and supports_flash and auto_switch_to_flash:
             # Try to use FA3 (Hopper), then FA4 (B200/B300: its paged KV and sinks are not on SM120 GPUs like the RTX PRO
             # 6000), then FA2, then give up. Both regular package or kernels is fine.
             # MLA models attend with 192-dim values (padded to the key dim), which FA4 does not take
