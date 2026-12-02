@@ -188,7 +188,9 @@ class VJEPA2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         changed_pixel_values_videos[:, 4:] = floats_tensor(changed_pixel_values_videos[:, 4:].shape).to(torch_device)
 
         with torch.no_grad():
-            outputs = model(pixel_values_videos, context_mask=context_mask, target_mask=target_mask)
+            outputs = model(
+                pixel_values_videos, context_mask=context_mask, target_mask=target_mask, output_hidden_states=True
+            )
             changed_outputs = model(changed_pixel_values_videos, context_mask=context_mask, target_mask=target_mask)
             context_alone = model(pixel_values_videos[:, :4], skip_predictor=True)
             reordered = model.encoder(pixel_values_videos, context_mask=[positions[:, [2, 0, 1]]])
@@ -202,6 +204,8 @@ class VJEPA2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         torch.testing.assert_close(outputs.masked_hidden_state, context_alone.last_hidden_state)
         # Masked patches keep their positions, so reordering all patches only reorders the outputs
         torch.testing.assert_close(reordered.last_hidden_state, outputs.last_hidden_state[:, [2, 0, 1]])
+        # Only the full clip pass is recorded, not the second pass over the context patches
+        self.assertEqual(len(outputs.hidden_states), config.num_hidden_layers + 1)
 
     @unittest.skip(reason="VJEPA2 does not support feedforward chunking yet")
     def test_feed_forward_chunking(self):

@@ -25,7 +25,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.generic import merge_with_config_defaults
-from ...utils.output_capturing import OutputRecorder, capture_outputs, disable_output_capturing
+from ...utils.output_capturing import OutputRecorder, _active_collector, capture_outputs
 from .configuration_vjepa2 import VJEPA2Config
 
 
@@ -448,9 +448,10 @@ class VJEPA2Encoder(nn.Module):
         self,
         pixel_values_videos: torch.Tensor | None = None,
         context_mask: list[torch.Tensor] | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutput:
-        hidden_states = self.embeddings(pixel_values_videos)
+        hidden_states = self.embeddings(pixel_values_videos) if inputs_embeds is None else inputs_embeds
 
         # Drop the other patches before the layers, keeping the original positions for the rotary embeddings
         position_mask = None
@@ -941,10 +942,8 @@ class VJEPA2Model(VJEPA2PreTrainedModel):
         if isinstance(target_mask, torch.Tensor):
             target_mask = [target_mask]
 
-        encoder_outputs: BaseModelOutput = self.encoder(
-            pixel_values_videos=pixel_values_videos,
-            **kwargs,
-        )
+        inputs_embeds = self.encoder.embeddings(pixel_values_videos)
+        encoder_outputs: BaseModelOutput = self.encoder(inputs_embeds=inputs_embeds, **kwargs)
         sequence_output = encoder_outputs.last_hidden_state
 
         if context_mask is None:
@@ -953,13 +952,15 @@ class VJEPA2Model(VJEPA2PreTrainedModel):
             # The context holds every patch, so encoding it on its own gives `sequence_output`
             context_hidden_states = apply_masks(sequence_output, context_mask)
         else:
-            # As in the original implementation, encode the context on its own. Only the call above is recorded
-            with disable_output_capturing():
+            # As in the original implementation, encode the context patches on their own, from the same patch
+            # embeddings. Only the full clip pass above is recorded in `hidden_states` and `attentions`
+            collector_token = _active_collector.set(None)
+            try:
                 context_hidden_states = self.encoder(
-                    pixel_values_videos=pixel_values_videos,
-                    context_mask=context_mask,
-                    **kwargs,
+                    inputs_embeds=inputs_embeds, context_mask=context_mask, **kwargs
                 ).last_hidden_state
+            finally:
+                _active_collector.reset(collector_token)
 
         if context_mask is None and target_mask is None:
             B = pixel_values_videos.size(0)
