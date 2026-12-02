@@ -124,6 +124,30 @@ class EomtForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, un
         outputs = model(**inputs)
         self.assertTrue(outputs.loss is not None)
 
+    @require_torch_accelerator
+    def test_forward_with_low_precision(self):
+        # Regression for #51618: the decoder builds an additive attention mask
+        # with .float(), which SDPA rejects when queries are bf16/fp16.
+        for dtype in (torch.bfloat16, torch.float16):
+            config = EomtConfig(
+                hidden_size=32,
+                num_hidden_layers=2,
+                num_blocks=1,
+                num_queries=5,
+                num_attention_heads=4,
+                image_size=32,
+                patch_size=2,
+                num_upscale_blocks=1,
+                num_labels=3,
+                num_register_tokens=2,
+            )
+            model = EomtForUniversalSegmentation(config).eval().to(torch_device, dtype)
+            pixel_values = torch.randn(1, 3, 32, 32, device=torch_device, dtype=dtype)
+            with torch.inference_mode():
+                output = model(pixel_values=pixel_values)
+            self.assertEqual(output.logits.shape[0], 1)
+            self.assertTrue(torch.isfinite(output.logits).all())
+
     @unittest.skip(reason="EoMT does not use inputs_embeds")
     def test_inputs_embeds(self):
         pass
