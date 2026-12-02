@@ -742,6 +742,7 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPoolingAndSplitSizes:
         image_shape = None
@@ -760,9 +761,22 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
 
         if image_shape is not None:
             image_features = image_features.reshape(*image_shape, -1)
+        split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
+        if image_grids.shape[0] > 1:
+            if image_num_crops is None:
+                raise ValueError(
+                    "`image_num_crops` is required for more than one image, because each image's `image_token_pooling` "
+                    "indexes only that image's patches."
+                )
+            patches_per_image = image_num_crops * pixel_values.shape[-2]
+            offsets = (patches_per_image.cumsum(0) - patches_per_image).repeat_interleave(
+                split_sizes, output_size=image_token_pooling.shape[0]
+            )
+            image_token_pooling = torch.where(
+                image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
+            )
         pooled_features = self.multi_modal_projector(image_features, image_token_pooling).last_hidden_state
         image_outputs.pooler_output = pooled_features
-        split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
         return BaseModelOutputWithPoolingAndSplitSizes(**image_outputs, split_sizes=split_sizes)
 
     def get_placeholder_mask(
@@ -828,7 +842,9 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_embeddings(pixel_values, image_token_pooling, image_grids)
+            mm_encoder_outputs["image"] = self.get_image_embeddings(
+                pixel_values, image_token_pooling, image_grids, image_num_crops
+            )
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
             mm_encoder_outputs["video"] = self.get_video_embeddings(
                 pixel_values_videos, video_token_pooling, video_grids
@@ -893,7 +909,7 @@ class Molmo2Model(Molmo2PreTrainedModel, MultimodalMixin):
         num_frames, rows, cols = video_grids.unbind(-1)
         image_grids = torch.stack([num_frames * rows, cols, torch.zeros_like(cols), torch.zeros_like(cols)], dim=-1)
         return self.get_image_embeddings(
-            pixel_values_videos, video_token_pooling, image_grids, return_dict=True, **kwargs
+            pixel_values_videos, video_token_pooling, image_grids, num_frames, return_dict=True, **kwargs
         )
 
 
