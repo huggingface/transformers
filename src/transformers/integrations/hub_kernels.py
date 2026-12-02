@@ -237,14 +237,14 @@ if is_kernels_available():
         # Activation functions
         add_kernels_community_layers(
             "activation",
-            version=1,
+            version=2,
             entries=[
-                ("FastGELU", "FastGELU", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("QuickGELU", "QuickGELU", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("NewGELU", "NewGELU", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("SiLU", "Silu", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("GeLU", "Gelu", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("GeluTanh", "GeluTanh", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
+                ("FastGELU", "FastGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("QuickGELU", "QuickGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("NewGELU", "NewGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("SiLU", "Silu", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("GeLU", "Gelu", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("GeluTanh", "GeluTanh", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
             ],
         )
 
