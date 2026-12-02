@@ -20,6 +20,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch.nn as nn
@@ -633,6 +634,10 @@ class FunAsrNanoForConditionalGeneration(FunAsrNanoPreTrainedModel, MultimodalMi
             attentions=outputs.attentions,
             audio_hidden_states=outputs.audio_hidden_states,
         )
+
+    def get_data_dependent_inputs(self, *args, **kwargs) -> dict[str, Any]:
+        r"""None: unlike Qwen3-ASR's, FunAsrNano's audio encoder computes nothing with data-dependent ops."""
+        return {}
 
 
 __all__ = ["FunAsrNanoPreTrainedModel", "FunAsrNanoEncoder", "FunAsrNanoModel", "FunAsrNanoForConditionalGeneration"]
