@@ -118,7 +118,7 @@ if is_torch_available():
         AssistedCandidateGeneratorDifferentTokenizers,
         DFlashTokenCandidateGenerator,
     )
-    from transformers.generation.utils import ALL_CACHE_NAMES, DeferredStopCheck, _speculative_sampling
+    from transformers.generation.utils import ALL_CACHE_NAMES, DecodingStep, DeferredStopCheck, _speculative_sampling
     from transformers.modeling_layers import MtpModel
 
 from unittest.mock import patch
@@ -6364,3 +6364,75 @@ class DeferredStopCheckIntegrationTest(unittest.TestCase):
         (deferred, _), (immediate, _) = self._generate_deferred_and_immediate(inputs)
         self.assertTrue(torch.equal(deferred.sequences, immediate.sequences))
         self.assertEqual(len(deferred.scores), deferred.sequences.shape[1] - prompt_length)
+
+
+@require_torch_accelerator
+class DecodingStepIntegrationTest(unittest.TestCase):
+    """Compiling the whole decoding step must not change a single token, compared to compiling only the forward."""
+
+    model_id = "hf-internal-testing/tiny-random-LlamaForCausalLM"
+
+    def setUp(self):
+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_id, padding_side="left")
+        self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.model = AutoModelForCausalLM.from_pretrained(self.model_id).to(torch_device)
+
+    def _generate(self, inputs, whole_step=True, seed=0, **kwargs):
+        # The eager backend runs the captured graph as is, so the comparison is exact, also when sampling
+        compile_config = CompileConfig(backend="eager", fullgraph=True, dynamic=False)
+        kwargs = {"max_new_tokens": 12, "do_sample": False, "cache_implementation": "static", **kwargs}
+        torch.manual_seed(seed)
+        with patch.object(DecodingStep, "is_supported", wraps=DecodingStep.is_supported) as is_supported:
+            if not whole_step:
+                is_supported.return_value = False
+                is_supported.side_effect = None
+            return self.model.generate(
+                **inputs, compile_config=compile_config, pad_token_id=self.tokenizer.pad_token_id, **kwargs
+            )
+
+    def _assert_matches(self, inputs, **kwargs):
+        with patch.object(DecodingStep, "__call__", autospec=True, side_effect=DecodingStep.__call__) as step_call:
+            step = self._generate(inputs, **kwargs)
+        self.assertTrue(step_call.called, "the decoding step was not used")
+        self.assertTrue(torch.equal(step, self._generate(inputs, whole_step=False, **kwargs)))
+
+    def test_matches_forward_only(self):
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        self._assert_matches(inputs)
+
+    def test_matches_forward_only_with_left_padding(self):
+        inputs = self.tokenizer(["Hello world, this is", "Hi"], return_tensors="pt", padding=True).to(torch_device)
+        self._assert_matches(inputs)
+
+    def test_matches_forward_only_when_stopping_early(self):
+        inputs = self.tokenizer(["Hello world, this is", "Hi"], return_tensors="pt", padding=True).to(torch_device)
+        prompt_length = inputs["input_ids"].shape[1]
+        generated = self._generate(inputs, whole_step=False, max_new_tokens=4)
+        self._assert_matches(inputs, eos_token_id=int(generated[0, prompt_length + 2]))
+
+    def test_matches_forward_only_when_sampling(self):
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        self._assert_matches(inputs, do_sample=True, temperature=0.7, top_k=20, top_p=0.9)
+
+    def test_matches_forward_only_with_a_minimum_length(self):
+        inputs = self.tokenizer(["Hello world, this is", "Hi"], return_tensors="pt", padding=True).to(torch_device)
+        prompt_length = inputs["input_ids"].shape[1]
+        eos_token_id = int(self._generate(inputs, whole_step=False, max_new_tokens=4)[0, prompt_length + 2])
+        self._assert_matches(inputs, eos_token_id=eos_token_id, min_new_tokens=6)
+        self._assert_matches(inputs, eos_token_id=eos_token_id, min_length=prompt_length + 6)
+
+    def test_reuses_its_buffers_across_calls(self):
+        """CUDA graphs can only be replayed if every call sees the same tensors."""
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        first = self._generate(inputs)
+        buffers = dict(self.model._decoding_step_buffers)
+        second = self._generate(inputs)
+        self.assertTrue(torch.equal(first, second))
+        for key, value in self.model._decoding_step_buffers.items():
+            self.assertTrue(all(new is old for new, old in zip(value, buffers[key])))
+
+    def test_falls_back_with_a_processor_reading_input_ids(self):
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        with patch.object(DecodingStep, "__call__", autospec=True) as step_call:
+            self._generate(inputs, repetition_penalty=1.3)
+        step_call.assert_not_called()
