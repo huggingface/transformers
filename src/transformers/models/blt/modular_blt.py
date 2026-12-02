@@ -349,6 +349,7 @@ class BltCrossAttention(MllamaTextCrossAttention):
 @auto_docstring
 class BltPreTrainedModel(MllamaPreTrainedModel):
     config: BltConfig
+    input_modalities = ("text",)
     _supports_attention_backend = False
     _supports_flash_attn = False
     _supports_flex_attn = False
