@@ -179,7 +179,7 @@ class UlyssesAttention(SequenceParallelAttention):
         num_kv_heads = getattr(config, "num_key_value_heads", None) or config.num_attention_heads
         sp_size = sp_mesh.size()
         distributed_config = getattr(module.config, "distributed_config", None)
-        tp_size = 1 if distributed_config is None else distributed_config.tp_size
+        tp_size = getattr(distributed_config, "tp_size", 1)
         if config.num_attention_heads % (sp_size * tp_size) or num_kv_heads % (sp_size * tp_size):
             raise ValueError(
                 f"Ulysses sequence parallelism splits the attention heads across the {sp_size} ranks of the `sp` "
