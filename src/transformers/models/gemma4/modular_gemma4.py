@@ -1562,7 +1562,8 @@ class Gemma4TextModel(Gemma3TextModel):
 
         logits_to_keep = slice(-logits_to_keep, None)
         hidden_states = hidden_states[:, logits_to_keep, :]
-        per_layer_inputs = per_layer_inputs[:, logits_to_keep, :, :]
+        if per_layer_inputs is not None:
+            per_layer_inputs = per_layer_inputs[:, logits_to_keep, :, :]
         position_embeddings = {
             k: (cos[:, logits_to_keep, :], sin[:, logits_to_keep, :]) for k, (cos, sin) in position_embeddings.items()
         }
@@ -2099,9 +2100,15 @@ class Gemma4Model(Gemma3nModel):
             inputs_embeds = self.get_input_embeddings()(llm_input_ids)
 
         if per_layer_inputs is None and self.config.get_text_config().hidden_size_per_layer_input:
-            pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
-            multimodal_mask = multimodal_mask.to(inputs_embeds.device)
-            llm_inputs_embeds = torch.where(multimodal_mask[..., None], pad_embedding.view(1, 1, -1), inputs_embeds)
+            llm_inputs_embeds = None
+            # If the ids exist, we don't need the embeds to compute the PLE, and this `if` can cause issues with TP if the
+            # embed_tokens is sharded so we try to skip it
+            if llm_input_ids is None:
+                pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
+                multimodal_mask = multimodal_mask.to(inputs_embeds.device)
+                llm_inputs_embeds = torch.where(
+                    multimodal_mask[..., None], pad_embedding.view(1, 1, -1), inputs_embeds
+                )
             per_layer_inputs = self.language_model.get_per_layer_inputs(llm_input_ids, llm_inputs_embeds)
 
         # Merge text and images
