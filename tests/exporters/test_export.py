@@ -18,6 +18,7 @@ import importlib.util
 import inspect
 import itertools
 import re
+import tempfile
 
 import pytest
 import torch
@@ -34,6 +35,7 @@ from transformers.exporters.decompose import (
 )
 from transformers.exporters.exporter_dynamo import DynamoConfig, DynamoExporter
 from transformers.exporters.exporter_executorch import ExecutorchConfig, ExecutorchExporter
+from transformers.exporters.exporter_mlx import MLXConfig, MLXExporter
 from transformers.exporters.exporter_onnx import OnnxConfig, OnnxExporter
 from transformers.exporters.exporter_openvino import OpenVINOConfig, OpenVINOExporter
 from transformers.exporters.multimodal import ExportedMultimodalModel
@@ -46,6 +48,7 @@ from transformers.exporters.utils import (
 )
 from transformers.testing_utils import (
     require_executorch,
+    require_mlx,
     require_onnxruntime,
     require_onnxscript,
     require_openvino,
@@ -1136,6 +1139,31 @@ class ExportTesterMixin:
                 )
         return exported
 
+    def _check_mlxfn(self, exported, model, inputs, atol, rtol):
+        """`exported` saved with its `.mlxfn`, traced at the shapes it was exported at, and loaded back to run it in
+        place of its graph, returns what eager does on its traced inputs. A graph that reads values on the host can't
+        be traced, so it has none."""
+        if not exported.program.graph["compiled"]:
+            return
+        with torch.no_grad():
+            set_seed(1234)
+            expected = model(**copy.deepcopy(inputs))
+        with tempfile.TemporaryDirectory() as directory:
+            exported.save_pretrained(directory)
+            MLXExporter.save_mlxfn(exported, directory)
+            loaded = ExportedModel.from_pretrained(directory, mlxfn=True)
+            set_seed(1234)
+            outputs = loaded(**copy.deepcopy(inputs))
+        self._check_outputs_close(
+            get_leaf_tensors(outputs),
+            get_leaf_tensors(expected),
+            atol=atol,
+            rtol=rtol,
+            check_device=False,
+            inputs=inputs,
+            msg="as .mlxfn",
+        )
+
     def _check_multimodal_runtime(self, exporter, exported, model, inputs, atol, rtol, check_exactness, check_device):
         """The components of a multimodal model, exported one by one, run end to end through the runtime like the
         whole model: its modality features scattered into placeholder tokens, which a dual encoder (CLIP) has none of.
@@ -1351,6 +1379,54 @@ class ExportTesterMixin:
                         check_device=False,
                         run=_run_openvino_program,
                     )
+
+            if len(components) > 1:
+                with self.subTest(f"{model_class.__name__}/end to end"):
+                    self._check_multimodal_runtime(
+                        exporter, exported, full_model, full_inputs, atol, rtol, check_exactness, check_device=False
+                    )
+
+    # ──────────────────────── MLX tests ──────────────────────────
+
+    @DYNAMIC_EXPORT_PARAMS
+    @slow
+    @require_mlx
+    @pytest.mark.mlx_export_test
+    @pytest.mark.timeout(EXPORT_TEST_TIMEOUT)
+    @require_torch_greater_or_equal(MIN_EXPORT_TORCH_VERSION)
+    @disable_hub_kernels
+    def test_mlx_export(self, dynamic, atol=1e-3, rtol=1e-3):
+        """Export each model class to MLX and check it against eager, on its traced inputs and on new ones."""
+        self._skip_if_not_exportable()
+
+        exporter = MLXExporter()
+        config = MLXConfig(dynamic=dynamic)
+
+        for model_class in self.all_model_classes:
+            if self._should_skip(model_class, dynamic=dynamic, backend="mlx"):
+                continue
+
+            check_exactness = not self._should_skip_exactness(model_class, dynamic=dynamic, backend="mlx")
+            components, full_model, full_inputs = self._prepare_export_model_and_inputs(
+                model_class, dynamic=dynamic, return_model=True
+            )
+            exported = {}
+            for name, (model, inputs, new_inputs) in components.items():
+                with self.subTest(f"{model_class.__name__}/{name}"):
+                    exported[name] = self._check_export(
+                        exporter,
+                        config,
+                        model,
+                        inputs,
+                        new_inputs,
+                        atol=atol,
+                        rtol=rtol,
+                        check_exactness=check_exactness,
+                        check_device=False,
+                    )
+                if exported.get(name) is not None and check_exactness:
+                    with self.subTest(f"{model_class.__name__}/{name} as .mlxfn"):
+                        self._check_mlxfn(exported[name], model, inputs, atol, rtol)
 
             if len(components) > 1:
                 with self.subTest(f"{model_class.__name__}/end to end"):
@@ -1737,6 +1813,61 @@ class ExportGenerateTesterMixin(ExportTesterMixin):
                         served=self._calls_served(components, name),
                         check_device=False,
                         run=_run_openvino_program,
+                    )
+
+            with self.subTest(f"{model_class.__name__}/generate"):
+                self._check_generate(
+                    exporter, config, full_model, full_inputs, generation_config, dynamic, check_exactness
+                )
+
+    # ──────────────────────── MLX tests ──────────────────────────
+
+    @GENERATE_EXPORT_PARAMS
+    @slow
+    @require_mlx
+    @pytest.mark.mlx_export_test
+    @pytest.mark.timeout(EXPORT_TEST_TIMEOUT)
+    @require_torch_greater_or_equal(MIN_EXPORT_TORCH_VERSION)
+    @disable_hub_kernels
+    def test_mlx_export_generate(self, dynamic, generation_config, atol=1e-3, rtol=1e-3):
+        """Export each generation component to MLX and check it against eager, on its traced inputs and on new
+        ones."""
+        self._skip_if_not_exportable()
+        exporter = MLXExporter()
+        config = MLXConfig(dynamic=dynamic)
+
+        for model_class in self.all_generative_model_classes:
+            if self._should_skip(
+                model_class, generate=True, dynamic=dynamic, backend="mlx", generation_config=generation_config
+            ):
+                continue
+
+            check_exactness = not self._should_skip_exactness(
+                model_class, generate=True, dynamic=dynamic, backend="mlx", generation_config=generation_config
+            )
+            components, full_model, full_inputs = self._prepare_export_generate_model_and_inputs(
+                model_class,
+                dynamic=dynamic,
+                generation_config=generation_config,
+                multi_token_decode=dynamic,
+                return_model=True,
+                device=torch_device,
+            )
+            for name, (model, inputs, new_inputs) in components.items():
+                if name == "prefill":
+                    continue
+                with self.subTest(f"{model_class.__name__}/{name}"):
+                    self._check_export(
+                        exporter,
+                        config,
+                        model,
+                        inputs,
+                        new_inputs,
+                        atol=atol,
+                        rtol=rtol,
+                        check_exactness=check_exactness,
+                        served=self._calls_served(components, name),
+                        check_device=False,
                     )
 
             with self.subTest(f"{model_class.__name__}/generate"):

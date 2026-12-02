@@ -173,6 +173,30 @@ class ExportedModelForCausalLM(ExportedModel, GenerationMixin):
             torch.set_num_threads(threads)
             self._generating = False
 
+    def _sample(
+        self,
+        input_ids,
+        logits_processor,
+        stopping_criteria,
+        generation_config,
+        synced_gpus=False,
+        streamer=None,
+        **kwargs,
+    ):
+        """[`~GenerationMixin._sample`], or the decode graph runner's own loop where it runs the call (MLX's)."""
+        if self.runner.can_sample(logits_processor, generation_config, synced_gpus, kwargs):
+            return self.runner.sample(self, input_ids, stopping_criteria, generation_config, streamer, kwargs)
+        return super()._sample(
+            input_ids, logits_processor, stopping_criteria, generation_config, synced_gpus, streamer, **kwargs
+        )
+
+    def _reorder_cache(self, cache, beam_idx: torch.LongTensor):
+        """Beam search's reorder of the cache, and of the one a backend keeps as its own state (MLX's)."""
+        for runner in self.runners.values():
+            runner.reorder_state(beam_idx)
+        cache.reorder_cache(beam_idx)
+        return cache
+
     def _prepare_cache_for_generation(
         self, generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
     ):

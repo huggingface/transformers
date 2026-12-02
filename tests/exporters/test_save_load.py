@@ -23,13 +23,15 @@ import unittest
 from pathlib import Path
 
 import pytest
+from safetensors import safe_open
 
 from tests.exporters.test_runtime import _decompose_static_decode, _tiny_model
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import GenerationConfig, LlamaConfig, LlamaForCausalLM
 from transformers.exporters import ExportedModel
 from transformers.exporters.utils import get_leaf_tensors
 from transformers.testing_utils import (
     require_executorch,
+    require_mlx,
     require_onnxruntime,
     require_onnxscript,
     require_openvino,
@@ -239,3 +241,74 @@ class OpenVINOSaveLoadTest(SaveLoadTesterMixin, unittest.TestCase):
                 [port.get_any_name() for port in reloaded.program.inputs],
                 [port.get_any_name() for port in loaded.program.inputs],
             )
+
+
+@slow
+@require_torch
+@require_mlx
+@pytest.mark.mlx_export_test
+class MLXSaveLoadTest(SaveLoadTesterMixin, unittest.TestCase):
+    def test_saved_program_loads_back(self):
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        with tempfile.TemporaryDirectory() as directory:
+            entry, _ = self._save_and_load_decode(MLXExporter(), MLXConfig(dynamic=True), directory)
+        self.assertEqual(entry["file"], "mlx_model.json")
+
+    def test_generation_export_stores_weights_once(self):
+        """A static generation export's prefill and decode graphs store the model's weights once, by their names in
+        the model, and share them once loaded back."""
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        model = _tiny_model()
+        inputs = {"input_ids": torch.randint(0, 64, (1, 4)), "attention_mask": torch.ones(1, 4, dtype=torch.long)}
+        exported = MLXExporter().export_for_generation(model, copy.deepcopy(inputs), MLXConfig())
+        with tempfile.TemporaryDirectory() as directory:
+            exported.save_pretrained(directory)
+            weights = safe_open(str(Path(directory) / "mlx_weights.safetensors"), framework="np")
+            self.assertLessEqual(set(model.state_dict()), set(weights.keys()))
+            loaded = ExportedModel.from_pretrained(directory)
+        prefill, decode = (component.program for component in loaded.components.values())
+        shared = prefill.weights.keys() & decode.weights.keys()
+        self.assertTrue(shared)
+        self.assertTrue(all(prefill.weights[name] is decode.weights[name] for name in shared))
+
+    def test_saved_without_weights_loads_them_from_the_checkpoint(self):
+        """An export saved without its weights, beside the model's checkpoint, saves none of the model's tensors and
+        loads them from the checkpoint, generating as the model does."""
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        model = _tiny_model()
+        inputs = {"input_ids": torch.randint(0, 64, (1, 4)), "attention_mask": torch.ones(1, 4, dtype=torch.long)}
+        with torch.no_grad():
+            expected = model.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        exported = MLXExporter().export_for_generation(model, copy.deepcopy(inputs), MLXConfig())
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_pretrained(directory)
+            exported.save_pretrained(directory, save_weights=False)
+            weights = safe_open(str(Path(directory) / "mlx_weights.safetensors"), framework="np")
+            self.assertFalse(set(model.state_dict()) & set(weights.keys()))
+            loaded = ExportedModel.from_pretrained(directory, device="cpu")
+            generated = loaded.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        self.assertEqual(generated.tolist(), expected.tolist())
+
+    def test_mlxfn_generates_like_the_model(self):
+        """A static generation export saved as `.mlxfn` (its prompt graph traced at the prompt's length) and loaded to
+        run it in place of its graphs generates the model's tokens."""
+        from transformers.exporters import MLXConfig, MLXExporter
+
+        model = _tiny_model()
+        inputs = {"input_ids": torch.randint(0, 64, (1, 4)), "attention_mask": torch.ones(1, 4, dtype=torch.long)}
+        with torch.no_grad():
+            expected = model.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        # The decode step is traced on a cache of the length it generates with
+        generation_config = GenerationConfig(cache_implementation="static", max_cache_len=16)
+        exported = MLXExporter().export_for_generation(
+            model, copy.deepcopy(inputs), MLXConfig(), generation_config=generation_config
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            exported.save_pretrained(directory)
+            MLXExporter.save_mlxfn(exported, directory, prompt_lengths=(4, 8))
+            loaded = ExportedModel.from_pretrained(directory, mlxfn=True)
+            generated = loaded.generate(**copy.deepcopy(inputs), max_new_tokens=8, do_sample=False)
+        self.assertEqual(generated.tolist(), expected.tolist())

@@ -961,6 +961,34 @@ def _pytree_flatten(obj: Any) -> tuple[list, Any]:
     return tensors, context
 
 
+def _pytree_leaves(obj: Any, leaves: list) -> list:
+    """`obj`'s leaves in `_flatten_to_context`'s order, without building its context: what a runner flattening its
+    inputs on every call (`torch.fx._pytree.tree_flatten_spec`) reads from a cache. The fields that context saves
+    otherwise (sizes, pinned counters) are ints, which hold no leaves."""
+    if isinstance(obj, torch.Tensor):
+        leaves.append(obj)
+    elif isinstance(obj, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+        if _maybe_sym_constant(obj) is None:
+            leaves.append(obj)
+    elif isinstance(obj, dict):
+        for value in obj.values():
+            _pytree_leaves(value, leaves)
+    elif isinstance(obj, (tuple, list, set, frozenset)):
+        for item in obj:
+            _pytree_leaves(item, leaves)
+    elif hasattr(obj, "__dict__") and not isinstance(obj, type):
+        for value in vars(obj).values():
+            _pytree_leaves(value, leaves)
+    return leaves
+
+
+def _pytree_flatten_spec(obj: Any, spec) -> list:
+    leaves = _pytree_leaves(obj, [])
+    if len(leaves) != spec.num_children:
+        raise ValueError(f"{type(obj).__name__} has {len(leaves)} leaves, its spec {spec.num_children}.")
+    return leaves
+
+
 def _pytree_flatten_with_keys(obj: Any):
     leaves, context = _pytree_flatten(obj)
     return [(torch.utils._pytree.SequenceKey(i), leaf) for i, leaf in enumerate(leaves)], context
@@ -981,6 +1009,8 @@ def register_pytree_node(object_cls: type):
             serialized_type_name=_class_to_path(object_cls),
             flatten_with_keys_fn=_pytree_flatten_with_keys,
         )
+        # Runners flatten their inputs against the program's spec on every call: the leaves only
+        torch.fx._pytree.register_pytree_flatten_spec(object_cls, _pytree_flatten_spec)
     except ValueError as e:
         if "already registered as pytree node" not in str(e):
             raise

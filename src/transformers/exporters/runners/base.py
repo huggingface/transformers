@@ -44,19 +44,37 @@ class ModelRunner(ABC):
         """Whether the graph keeps the cache as its own state, which `reset_state` starts over for a new sequence."""
         return False
 
+    def reorder_state(self, beam_idx: torch.Tensor) -> None:
+        """Beam search's reorder of the cache the backend keeps as its own state (MLX's); nothing for the others."""
+
+    def can_sample(self, logits_processor, generation_config, synced_gpus, kwargs) -> bool:
+        """Whether the backend runs this `generate` call's sampling loop itself, as `sample(model, input_ids,
+        stopping_criteria, generation_config, streamer, kwargs)` (MLX's)."""
+        return False
+
     @property
     def dtype(self) -> torch.dtype:
         """The precision the program was exported at."""
         return getattr(torch, self.metadata.export_dtype)
 
-    def unflatten(self, outputs: list) -> Any:
-        """Rebuild the model's outputs from the program's flat ones (which come last) and the recorded constants."""
+    def unflatten(self, outputs: list, reuse: dict[str, Any] | None = None) -> Any:
+        """Rebuild the model's outputs from the program's flat ones (which come last) and the recorded constants. The
+        fields in `reuse` (a cache written in place) are taken as given instead of being rebuilt from their leaves."""
         tensors = iter(outputs[len(outputs) - (self.out_spec.num_leaves - len(self.out_constants)) :])
         leaves = [
             self.out_constants[index] if index in self.out_constants else next(tensors)
             for index in range(self.out_spec.num_leaves)
         ]
-        return torch.utils._pytree.tree_unflatten(leaves, self.out_spec)
+        if not reuse:
+            return torch.utils._pytree.tree_unflatten(leaves, self.out_spec)
+        children, start = [], 0
+        for key, child in zip(self.out_spec.context, self.out_spec.children_specs):
+            end = start + child.num_leaves
+            children.append(
+                reuse[key] if key in reuse else torch.utils._pytree.tree_unflatten(leaves[start:end], child)
+            )
+            start = end
+        return torch.utils._pytree.SUPPORTED_NODES[self.out_spec.type].unflatten_fn(children, self.out_spec.context)
 
     @classmethod
     @abstractmethod

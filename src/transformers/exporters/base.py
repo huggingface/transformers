@@ -190,13 +190,19 @@ class ExportedModel(PushToHubMixin):
         inputs = {key: value for key, value in kwargs.items() if key in traced_kwargs}
         return runner(**runner_options, **inputs)
 
-    def save_pretrained(self, save_directory: str | Path, push_to_hub: bool = False, **kwargs) -> None:
+    def save_pretrained(
+        self, save_directory: str | Path, push_to_hub: bool = False, save_weights: bool = True, **kwargs
+    ) -> None:
         """Write the components (one file each), the configs, and a manifest naming each component's file and the
         metadata recorded when tracing it. [`~ExportedModel.from_pretrained`] loads them back.
 
         Args:
             save_directory (`str` or `Path`):
                 The directory to write to, created if it does not exist.
+            save_weights (`bool`, *optional*, defaults to `True`):
+                Whether to write the model's weights. Without them, the export loads them from the model's checkpoint
+                in the same directory or repo, through [`~PreTrainedModel.from_pretrained`]: its graphs can be pushed
+                next to the model's weights, which aren't uploaded again. Only the MLX exporter supports it.
             push_to_hub (`bool`, *optional*, defaults to `False`):
                 Whether to upload the saved files to the Hub too, to `repo_id` (defaults to the name of
                 `save_directory` in your namespace).
@@ -218,10 +224,12 @@ class ExportedModel(PushToHubMixin):
         # Written aside, then moved over the old files: a program loaded from this directory may still read them
         # (OpenVINO maps its weights), and a moved file leaves the one it replaces readable.
         with tempfile.TemporaryDirectory(dir=directory) as staging:
+            programs = {}
             for name, component in self.components.items():
                 filename = f"{exporter.program_prefix}{name}{exporter.program_suffix}"
-                exporter.save_program(component.program, Path(staging) / filename)
+                programs[filename] = component.program
                 entries[name] = {"file": filename, "metadata": dataclasses.asdict(component.metadata)}
+            exporter.save_programs(programs, Path(staging), save_weights=save_weights)
             for file in Path(staging).iterdir():
                 os.replace(file, directory / file.name)
 
@@ -336,10 +344,22 @@ class ExportedModel(PushToHubMixin):
         unknown = [name for name in runner_kwargs if name not in runner_options]
         if unknown:
             raise TypeError(f"Unknown kwargs {unknown}: the {exporter.export_format} runner takes {runner_options}.")
-        program_files = [
-            file for entry in manifest["components"].values() for file in exporter.program_files(entry["file"])
-        ]
+        program_files = list(
+            dict.fromkeys(
+                file for entry in manifest["components"].values() for file in exporter.program_files(entry["file"])
+            )
+        )
         cached_files(pretrained_model_name_or_path, program_files, **download_kwargs)
+        cached_files(
+            pretrained_model_name_or_path,
+            [
+                file
+                for entry in manifest["components"].values()
+                for file in exporter.optional_program_files(entry["file"])
+            ],
+            _raise_exceptions_for_missing_entries=False,
+            **download_kwargs,
+        )
         cached_files(
             pretrained_model_name_or_path,
             [CONFIG_NAME, GENERATION_CONFIG_NAME],
@@ -347,19 +367,36 @@ class ExportedModel(PushToHubMixin):
             **download_kwargs,
         )
         directory = Path(manifest_file).parent
-        components = {}
-        for name, entry in manifest["components"].items():
-            metadata = ExportMetadata.from_dict(entry["metadata"])
-            # A program whose inputs or outputs hold a cache can't be read back until the cache is a pytree node.
+        metadatas = {
+            name: ExportMetadata.from_dict(entry["metadata"]) for name, entry in manifest["components"].items()
+        }
+        # A program whose inputs or outputs hold a cache can't be read back until the cache is a pytree node.
+        for metadata in metadatas.values():
             for spec in (metadata.in_spec, metadata.out_spec):
                 if spec is not None:
                     register_treespec_types(spec)
-            components[name] = ExportedComponent(exporter.load_program(directory / entry["file"]), metadata)
         config = (
             AutoConfig.from_pretrained(directory, trust_remote_code=trust_remote_code)
             if (directory / CONFIG_NAME).exists()
             else None
         )
+
+        def load_model(architecture: str) -> PreTrainedModel:
+            """The source model from its checkpoint, beside the export, in the precision it was exported at, for its
+            weights alone: without the Hub kernels its forward would run."""
+            dtype = getattr(torch, next(iter(metadatas.values())).export_dtype)
+            return _model_class(config, architecture, pretrained_model_name_or_path, download_kwargs).from_pretrained(
+                pretrained_model_name_or_path,
+                dtype=dtype,
+                trust_remote_code=trust_remote_code,
+                use_kernels=False,
+                **download_kwargs,
+            )
+
+        programs = exporter.load_programs(
+            {name: directory / entry["file"] for name, entry in manifest["components"].items()}, load_model
+        )
+        components = {name: ExportedComponent(programs[name], metadatas[name]) for name in manifest["components"]}
         generation_config = (
             GenerationConfig.from_pretrained(directory) if (directory / GENERATION_CONFIG_NAME).exists() else None
         )
@@ -379,6 +416,18 @@ class ExportedModel(PushToHubMixin):
         if has_runner:
             model.to(device, **runner_kwargs)
         return model
+
+
+def _model_class(config, architecture: str, pretrained_model_name_or_path, download_kwargs) -> type[PreTrainedModel]:
+    """The class named `architecture`: Transformers', or the one the repo's code defines (`config.auto_map`)."""
+    import transformers
+
+    if (model_class := getattr(transformers, architecture, None)) is not None:
+        return model_class
+    from ..dynamic_module_utils import get_class_from_dynamic_module
+
+    reference = next(ref for ref in getattr(config, "auto_map", {}).values() if ref.endswith(f".{architecture}"))
+    return get_class_from_dynamic_module(reference, pretrained_model_name_or_path, **download_kwargs)
 
 
 def _exported_model_class(component_names, generation: bool = False) -> type[ExportedModel]:
@@ -447,6 +496,9 @@ class HfExporter(ABC):
 
     def __init__(self):
         self.validate_environment()
+        # The model `export`, `export_multimodal` or `export_for_generation` is exporting: its components trace parts of
+        # it, whose weights a backend can name as the model does (MLX's, to load them from its checkpoint)
+        self.source_model: PreTrainedModel | None = None
 
     def validate_environment(self):
         """Check `required_packages` are installed and warn on version drift from `tested_versions`."""
@@ -492,6 +544,30 @@ class HfExporter(ABC):
         """Read back a program written by [`~HfExporter.save_program`]. It can differ from what
         [`~HfExporter.export_program`] returned: a runtime `Program` for ExecuTorch, whose `ExecutorchProgramManager`
         can't be rebuilt from the file."""
+
+    @classmethod
+    def save_programs(cls, programs: dict[str, Any], directory: Path, save_weights: bool = True) -> None:
+        """Write the programs of one export, `{filename: program}`, to `directory`: each with
+        [`~HfExporter.save_program`], unless the backend writes what they share once (MLX's weights). Without
+        `save_weights`, the weights are left to the model's checkpoint, which a backend that can't load them from it
+        refuses."""
+        if not save_weights:
+            raise NotImplementedError(f"{cls.__name__} can't load its weights from the model's checkpoint.")
+        for filename, program in programs.items():
+            cls.save_program(program, directory / filename)
+
+    @classmethod
+    def load_programs(
+        cls, paths: dict[str, Path], load_model: Callable[[str], PreTrainedModel] | None = None
+    ) -> dict[str, Any]:
+        """Read back what [`~HfExporter.save_programs`] wrote, `{name: path}` to `{name: program}`. `load_model(class
+        name)` loads the source model from its checkpoint, for the weights an export saved without."""
+        return {name: cls.load_program(path) for name, path in paths.items()}
+
+    @classmethod
+    def optional_program_files(cls, filename: str) -> list[str]:
+        """Files a program saved as `filename` may have beside it, downloaded where they exist (MLX's `.mlxfn`)."""
+        return []
 
     @classmethod
     def program_files(cls, filename: str) -> list[str]:
@@ -561,6 +637,7 @@ class HfExporter(ABC):
             [`ExportedModel`]: A single `"model"` component; the backend's program is `.program`, and
             `save_pretrained` writes it with its metadata and the model config.
         """
+        self.source_model = model
         component = self._export_component(model, sample_inputs, config)
         # A decomposed component (e.g. `FSMTEncoder`) is a plain `nn.Module` with no config.
         return ExportedModel({"model": component}, self.export_format, config=getattr(model, "config", None))
@@ -594,6 +671,7 @@ class HfExporter(ABC):
         Returns:
             [`ExportedMultimodalModel`]: One [`ExportedComponent`] per component, called like the model.
         """
+        self.source_model = model
         components = decompose_multimodal(model, with_data_dependent_inputs(model, sample_inputs))
 
         def calibration(dataset):
@@ -665,6 +743,7 @@ class HfExporter(ABC):
         generation_config, multi_token_decode, decoder_writes_cross_cache = self._resolve_generation_options(
             model, config, generation_config, multi_token_decode, decoder_writes_cross_cache
         )
+        self.source_model = model
         components = decompose_for_generation(
             model,
             sample_inputs,
