@@ -234,8 +234,6 @@ class NVFP4Deserialize(ConversionOps):
         self.hf_quantizer = hf_quantizer
 
     def convert(self, input_dict, full_layer_name=None, **kwargs) -> dict[str, torch.Tensor]:
-        if len(input_dict) == 1:  # a param of its own, named by its target
-            input_dict = {full_layer_name: next(iter(input_dict.values()))}
         output = {}
         for key, value in input_dict.items():
             tensor = value[0] if isinstance(value, list) else value
