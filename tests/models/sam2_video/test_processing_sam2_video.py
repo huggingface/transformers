@@ -116,7 +116,7 @@ class Sam2VideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         processor.add_inputs_to_inference_session(session, frame_idx=0, obj_ids=2, **second_inputs)
         processor.add_inputs_to_inference_session(session, frame_idx=0, obj_ids=1, **points)
 
-        self.assertEqual(session.obj_with_new_inputs, [1, 2])
+        self.assertEqual(session.pending_inputs, {(1, 0), (2, 0)})
 
     @require_torch
     def test_post_process_masks(self):

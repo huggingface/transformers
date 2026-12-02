@@ -731,8 +731,6 @@ class Sam2VideoProcessor(ProcessorMixin):
             inference_session.add_point_inputs(obj_idx, frame_idx, point_inputs)
             inference_session.remove_mask_inputs(obj_idx, frame_idx)  # Clear any mask inputs
 
-        inference_session.obj_with_new_inputs = list(dict.fromkeys([*inference_session.obj_with_new_inputs, *obj_ids]))
-
     def process_new_mask_for_video_frame(
         self,
         inference_session: Sam2VideoInferenceSession,
@@ -794,8 +792,6 @@ class Sam2VideoProcessor(ProcessorMixin):
 
             inference_session.add_mask_inputs(obj_idx, frame_idx, mask_inputs)
             inference_session.remove_point_inputs(obj_idx, frame_idx)  # Clear any point inputs
-
-        inference_session.obj_with_new_inputs = list(dict.fromkeys([*inference_session.obj_with_new_inputs, *obj_ids]))
 
 
 __all__ = ["Sam2VideoProcessor"]
