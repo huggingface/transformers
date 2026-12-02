@@ -30,7 +30,7 @@ def packed_causal_conv1d_update(
     **kwargs,
 ) -> torch.Tensor:
     if max_length_q == 1:
-        print("BORDEL MAIS DECODING IS NOT IN YET!!!")
+        print("Decording is not supported yet.")
     # The model passes the packed sequences as a batch of one ([1, conv_dim, num_tokens]) so we unwrap then rewrap it
     out = conv1d_and_update_varlen(
         hidden_states[0], conv_state, weight, bias, cu_seq_lens_q, read_index, has_previous_state, activation
