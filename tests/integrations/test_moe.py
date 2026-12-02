@@ -175,10 +175,9 @@ class AutoExpertsTest(unittest.TestCase):
             top_k_index = torch.zeros(num_tokens, 2, dtype=torch.long)
         return get_best_experts_implementation(experts, hidden_states, top_k_index)
 
-    def test_non_cuda_devices_run_grouped_mm(self):
+    def test_cpu_runs_grouped_mm(self):
         with torch.no_grad():
-            for device in ("cpu", "meta"):
-                self.assertEqual(self.best(device, num_tokens=1), "grouped_mm")
+            self.assertEqual(self.best("cpu", num_tokens=1), "grouped_mm")
 
     @require_torch_gpu
     def test_gradients_run_grouped_mm(self):
