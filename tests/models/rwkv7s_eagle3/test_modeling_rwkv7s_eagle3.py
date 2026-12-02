@@ -37,6 +37,7 @@ def draft_config(**kwargs):
         "vocab_size": 128,
         "draft_vocab_size": 16,
         "hidden_size": 64,
+        "intermediate_size": 32,
         "context_length": 32,
         "target_num_hidden_layers": 2,
         "eos_token_id": None,

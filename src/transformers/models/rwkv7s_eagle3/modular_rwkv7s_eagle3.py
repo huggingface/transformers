@@ -130,7 +130,7 @@ class Rwkv7sEagle3FeedForward(nn.Module):
             )
             if up_spec is not None and down_spec is not None:
                 cmix = flash_rwkv2.pretrain_cmix_bf16(
-                    normed, self.x_k, up, down.t(), initial_shift=shift, cu_seqlens=cu_seqlens, **projection_kwargs
+                    normed, self.x_k, up, down, initial_shift=shift, cu_seqlens=cu_seqlens, **projection_kwargs
                 )
             else:
                 mixed = flash_rwkv2.pretrain_cmix_tokenshift_bf16(
@@ -148,7 +148,7 @@ class Rwkv7sEagle3FeedForward(nn.Module):
                 layer_norm.bias,
                 self.x_k,
                 up,
-                down,
+                down.t(),
                 shift_state_pool=shift,
                 cu_seqlens=cu_seqlens,
                 state_indices=slots,
