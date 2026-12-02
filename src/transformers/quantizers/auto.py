@@ -47,7 +47,7 @@ from ..utils.quantization_config import (
     TorchAoConfig,
     VptqConfig,
 )
-from .base import HfQuantizer, _assign_is_quantized
+from .base import HfQuantizer, assign_is_quantized
 from .quantizer_aqlm import AqlmHfQuantizer
 from .quantizer_auto_round import AutoRoundQuantizer
 from .quantizer_awq import AwqQuantizer
@@ -482,7 +482,7 @@ class MixQuantizationQuantizer(HfQuantizer):
         from ..core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
         checkpoint = {}
-        if self.checkpoint_names:  # Loading from a file with renames
+        if self.checkpoint_names and transforms is not None:  # Loading from a file with renames
             converters = [t for t in transforms if isinstance(t, WeightConverter)]
             renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
             checkpoint = {pattern: quantizer for pattern, quantizer in self.quantizers.items() if "*" not in pattern}
@@ -697,7 +697,7 @@ class MixQuantizationQuantizer(HfQuantizer):
             return model
 
         model.config.quantization_config = self.quantization_config
-        _assign_is_quantized(model)
+        assign_is_quantized(model)
         return model
 
     def is_serializable(self):

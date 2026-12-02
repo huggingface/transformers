@@ -227,6 +227,19 @@ class QuantizationPlanTest(unittest.TestCase):
             plan.postprocess_model(model)
         self.assertTrue(any("layers.99.mlp.experts" in line for line in logs.output), logs.output)
 
+    def test_modelopt_single_algo_survives_preprocess(self):
+        # `preprocess_model` runs before the weights, so without the model's converters: it must not crash, and must
+        # not rename (or wipe) the plan either — the loader renames it, see `update_weight_conversions`
+        config = LlamaConfig(hidden_size=64, intermediate_size=128, num_hidden_layers=1, vocab_size=128)
+        config.quantization_config = {"quant_method": "modelopt", "quant_algo": "FP8"}
+        with patch.object(MixQuantizationQuantizer, "validate_environment"):
+            plan = get_hf_quantizer(config, None, None, True, {})[0]
+        with torch.device("meta"):
+            model = LlamaForCausalLM(config)
+        plan.preprocess_model(model)
+        self.assertIn("*", plan.quantizers)
+        self.assertTrue(plan.checkpoint_names)  # still the checkpoint's names, the loader renames them
+
     def plan_from_config(self, quantization_config):
         config = DeepseekV4Config(**TINY_DEEPSEEK, quantization_config=dict(quantization_config))
         with patch.object(MixQuantizationQuantizer, "validate_environment"):
