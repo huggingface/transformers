@@ -2612,31 +2612,28 @@ class CacheCroppingTests(unittest.TestCase):
         self.assertEqual(returned_keys.shape[-2], kv_length)
         self.assertEqual(returned_keys[0, 0, :, 0].tolist(), [2.0, 3.0, 4.0, 5.0])
 
-    def test_get_recurrent_states_to_keep_after_activate_past_recording(self):
-        """Test that `get_recurrent_states_to_keep` returns 0 (an int), not None, when past recording is activated without an explicit int."""
-        for kwargs in ({}, {"recurrent_states_to_keep": None}):
-            cache = Cache(layers=[DynamicLayer(), LinearAttentionLayer()])
-            cache.activate_past_recording(**kwargs)
-
-            overall = cache.get_recurrent_states_to_keep()
-            self.assertIsInstance(overall, int)
-            self.assertEqual(overall, 0)
-
-            for layer_idx in range(len(cache.layers)):
-                per_layer = cache.get_recurrent_states_to_keep(layer_idx)
-                self.assertIsInstance(per_layer, int)
-                self.assertEqual(per_layer, 0)
-
-        # Explicit positive integer is preserved
+    @parameterized.expand(
+        [
+            ("default_args", {}, False, 0, [0, 0]),
+            ("explicit_none", {"recurrent_states_to_keep": None}, False, 0, [0, 0]),
+            ("explicit_int", {"recurrent_states_to_keep": 3}, False, 3, [0, 3]),
+            ("none_attribute_fallback", {"recurrent_states_to_keep": 3}, True, 0, [0, 0]),
+        ]
+    )
+    def test_get_recurrent_states_to_keep_after_activate_past_recording(
+        self, _, activate_kwargs, reset_attr_to_none, expected_overall, expected_per_layer
+    ):
+        """Test that `get_recurrent_states_to_keep` always returns an int (defaulting to 0, never None)."""
         cache = Cache(layers=[DynamicLayer(), LinearAttentionLayer()])
-        cache.activate_past_recording(recurrent_states_to_keep=3)
-        self.assertEqual(cache.get_recurrent_states_to_keep(), 3)
-        self.assertEqual(cache.get_recurrent_states_to_keep(0), 0)
-        self.assertEqual(cache.get_recurrent_states_to_keep(1), 3)
+        cache.activate_past_recording(**activate_kwargs)
+        if reset_attr_to_none:
+            cache.layers[1].recurrent_states_to_keep = None
 
-        # Defensive fallback if a layer's attribute is set to None directly
-        cache.layers[1].recurrent_states_to_keep = None
-        self.assertIsInstance(cache.get_recurrent_states_to_keep(), int)
-        self.assertEqual(cache.get_recurrent_states_to_keep(), 0)
-        self.assertIsInstance(cache.get_recurrent_states_to_keep(1), int)
-        self.assertEqual(cache.get_recurrent_states_to_keep(1), 0)
+        overall = cache.get_recurrent_states_to_keep()
+        self.assertIsInstance(overall, int)
+        self.assertEqual(overall, expected_overall)
+
+        for layer_idx, expected in enumerate(expected_per_layer):
+            per_layer = cache.get_recurrent_states_to_keep(layer_idx)
+            self.assertIsInstance(per_layer, int)
+            self.assertEqual(per_layer, expected)
