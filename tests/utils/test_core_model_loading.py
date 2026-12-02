@@ -1752,9 +1752,9 @@ class TestConversionMapping(unittest.TestCase):
         self.assertIn("encoder.", scopes)
         self.assertIn("decoder.", scopes)
 
-    def test_child_with_same_model_type_as_root_is_scoped(self):
-        """A nested child with the same model_type as the root gets its own copy scoped to
-        its path: the root's transforms match absolute keys, the child's match relative ones."""
+    def test_child_with_same_model_type_as_root_is_skipped(self):
+        """When the root resolves its mapping through a model_type, a nested model that only resolves through the
+        same model_type is not emitted again: the root already applied those renames."""
 
         class _TstChildSame(PreTrainedModel): ...
 
@@ -1769,7 +1769,30 @@ class TestConversionMapping(unittest.TestCase):
         root.submodel = child
 
         transforms = get_model_conversion_mapping(root, add_legacy=False)
-        self.assertEqual([transform.scope for transform in transforms], [None, "submodel."])
+        self.assertEqual(len(transforms), 1)
+        self.assertIsNone(transforms[0].scope)
+
+    def test_base_model_child_with_a_different_class_mapping_is_kept(self):
+        """A base model with its own, different class mapping still needs it scoped to its path: the root's mapping
+        only covers the head, so skipping the child would leave its weights untransformed."""
+
+        class _TstBaseModel(PreTrainedModel): ...
+
+        class _TstHeadModel(PreTrainedModel):
+            base_model_prefix = "model"
+
+        register_checkpoint_conversion_mapping(
+            "_TstHeadModel", [WeightRenaming(r"^base", "model.base")], overwrite=True
+        )
+        register_checkpoint_conversion_mapping(
+            "_TstBaseModel", [WeightRenaming(r"^base", "other_base")], overwrite=True
+        )
+
+        root = _TstHeadModel(PreTrainedConfig(model_type="_tst_head_only"))
+        root.model = _TstBaseModel(PreTrainedConfig(model_type="_tst_base_only"))
+
+        transforms = get_model_conversion_mapping(root, add_legacy=False)
+        self.assertEqual([transform.scope for transform in transforms], [None, "model."])
 
 
 if __name__ == "__main__":

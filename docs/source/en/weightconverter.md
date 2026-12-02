@@ -101,7 +101,7 @@ LlavaForConditionalGeneration
 └── language_model: LlamaForCausalLM   →     LlamaForCausalLM mapping  (scope="language_model")
 ```
 
-`scope` is the dotted path of the sub-module (`"model.vision_tower."`, `"model.language_model."`, etc.), set once when the mapping is collected. A scoped transform only fires on keys starting with it; the prefix is stripped before pattern matching and re-attached after substitution, so each sub-model's mapping is written *relative to the sub-model*, exactly as if it were the root. Root transforms are written in absolute keys and stay unscoped.
+`scope` is the dotted path of the sub-module (`"model.vision_tower."`, `"model.language_model."`, etc.), set once when the mapping is collected. A scoped transform only fires on keys starting with it; the prefix is stripped before pattern matching and re-attached after substitution, so each sub-model's mapping is written *relative to the sub-model*, exactly as if it were the root. A base-model checkpoint stores its keys without the root's `base_model_prefix`; the loader retries the prefixed key when the unprefixed one does not map to the model. Root transforms are written in absolute keys and stay unscoped.
 
 ## Architecture
 
@@ -367,8 +367,7 @@ For each sub-model that clears the custom code filter:
 
 1. **Class-name lookup is tried first**, then `model_type`. If both are registered for the same module, the **class-name mapping wins** and the `model_type` one is ignored for that module — this lets a task head (e.g. `LlavaForConditionalGeneration`) override the shared `model_type` baseline (`"llava"`).
 2. The selected mapping has `scope` set to the sub-module's dotted path (`None` for the root).
-3. **Ancestor-based deduplication** decides whether to keep the mapping:
-   - Each sub-module gets its own copy, scoped to its own path, so an `XForY` root's transforms (absolute keys) and its `XModel` child's transforms (relative keys) never fire on the same key twice.
+3. A sub-module that only resolves through the **same `model_type` as the root** is **skipped**: the root already applied that mapping, and re-applying it under the child's `scope` would transform the keys the root has just renamed a second time. A sub-model with its own class mapping is **kept** with its own `scope`; each sibling gets its own scoped mapping.
 
 The class-name and `model_type` seen-lists are tracked separately, with one subtlety: when a module is matched **via its class name**, its `model_type` is *not* added to the seen-list. This is so that other modules sharing the same `model_type` but without a class-specific mapping (e.g. `DetrModel` under `DetrForSegmentation`) remain reachable through the `model_type` lookup.
 

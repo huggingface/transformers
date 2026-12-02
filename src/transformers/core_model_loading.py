@@ -1012,7 +1012,11 @@ class WeightTransform:
                 pattern += r"(?!\w)"
             prefix = ""
             if self.scope is not None:
-                # Anchored branches start right after the scope, unanchored ones float anywhere under it
+                # `scope="model.vision_tower.sam_encoder."` and source pattern `patch_embed\.proj\.` compile to
+                # `^model\.vision_tower\.sam_encoder\.(?s:.*?)(?P<g0>patch_embed\.proj\.)`: the group is
+                # `patch_embed.proj.` and the rename keeps the scope in front, giving
+                # `model.vision_tower.sam_encoder.patch_embed.projection.weight`. A source pattern starting with `^`
+                # must match right after the scope, hence no `.*?` for those.
                 prefix = f"^{re.escape(self.scope)}" + ("" if pattern.startswith("^") else "(?s:.*?)")
                 pattern = pattern.removeprefix("^")
             branches.append(f"{prefix}(?P<g{i}>{pattern})")
@@ -1613,6 +1617,7 @@ def rename_source_key(
         `tuple[str, str | None]`: The renamed key and the matched converter's source pattern
         (or `None` if no converter matched).
     """
+
     # If `reverse` is False: apply all renamings in turns (if multiple match, it's the responsibility of the mappings to make sure
     # they are coherent), then at most 1 converter
     if not reverse:
@@ -1760,6 +1765,12 @@ def convert_and_load_state_dict_in_model(
     weight_mapping = load_config.weight_mapping or []
     meta_model_state_dict = model.state_dict()
     model_buffers = {k for k, _ in model.named_buffers()}
+
+    # A base-model checkpoint has no `base_model_prefix` in its keys. When a head loads one, prefix all keys once: the
+    # head knows it is a head, and the base model's config names the class that saved the checkpoint.
+    architectures = getattr(model.config, "architectures", None) or []
+    if base_model_prefix and architectures and type(model).__name__ not in architectures:
+        state_dict = {f"{base_model_prefix}.{key}": value for key, value in state_dict.items()}
 
     # We start from all missing keys, and we will remove/add them from the proper containers as loading advances
     loading_info = LoadStateDictInfo(

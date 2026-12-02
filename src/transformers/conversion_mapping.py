@@ -161,6 +161,18 @@ _MODEL_TO_CONVERSION_PATTERN = {
 
 
 def _build_checkpoint_conversion_mapping():
+    # These add `language_model` to the text weights only. A `ForConditionalGeneration` root has already renamed the
+    # other towers under `model.`, so they must not be prefixed again (e.g. `model.visual` -> `model.language_model.visual`).
+    qwen2_vl_language_model = WeightRenaming(
+        source_patterns=r"^(?!(?:(?:model\.)?(?:language_model|visual))(?:\.|$))", target_patterns="language_model."
+    )
+    qwen2_vl_language_model.scope = "model."
+    qwen2_5_omni_language_model = WeightRenaming(
+        source_patterns=r"^(?!(?:(?:model\.)?(?:audio_tower|language_model|visual))(?:\.|$))",
+        target_patterns="language_model.",
+    )
+    qwen2_5_omni_language_model.scope = "model."
+
     mapping = {
         # Dory checkpoints store each decoder layer as an attention block followed by an mlp block
         "dory": [
@@ -1104,7 +1116,7 @@ def _build_checkpoint_conversion_mapping():
             ),
         ],
         "Qwen2VLModel": [
-            PrefixChange(prefix_to_add="language_model", scope="model."),
+            qwen2_vl_language_model,
         ],
         "Qwen2VLForConditionalGeneration": [
             WeightRenaming(source_patterns=r"^visual", target_patterns="model.visual"),
@@ -1114,7 +1126,7 @@ def _build_checkpoint_conversion_mapping():
         ],
         "Qwen2_5OmniThinkerModel": [
             PrefixChange(prefix_to_remove="thinker"),
-            PrefixChange(prefix_to_add="language_model", scope="model."),
+            qwen2_5_omni_language_model,
         ],
         "Qwen2_5OmniThinkerForConditionalGeneration": [
             PrefixChange(prefix_to_remove="thinker"),
@@ -2829,6 +2841,8 @@ def get_model_conversion_mapping(
     if key_mapping is not None:
         weight_conversions = [WeightRenaming(source_patterns=k, target_patterns=v) for k, v in key_mapping.items()]
 
+    root_model_type = None
+
     for module_name, submodule in model.named_modules():
         # Skip if it's not a submodel
         if not isinstance(submodule, PreTrainedModel):
@@ -2845,16 +2859,24 @@ def get_model_conversion_mapping(
         # Class name takes priority — a class-specific mapping replaces the model_type one, e.g. `LlavaModel`
         # nested under `LlavaForConditionalGeneration` gets only its own, not "llava"'s as well.
         conversions = get_checkpoint_conversion_mapping(class_name)
+        found_via_class = conversions is not None
         if conversions is None and model_type is not None:
             conversions = get_checkpoint_conversion_mapping(model_type)
 
         if conversions is None:
             continue
 
+        # A model_type mapping belongs to the root that used it. A nested model that only resolves through the same
+        # model_type would re-run the same renames on keys the root already produced (e.g. `LagunaModel` under `model`).
+        if module_name != "" and not found_via_class and model_type == root_model_type:
+            continue
+
         # A sub-model's mapping is relative to itself, the root's is absolute: scope the former, not the latter
         if module_name != "":
             for transform in conversions:
                 transform.scope = f"{module_name}."
+        else:
+            root_model_type = None if found_via_class else model_type
 
         weight_conversions.extend(conversions)
 
