@@ -645,3 +645,18 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         # This must be correct
         self.assertEqual(causal_mask.shape, (1, 1, 1, prefill_size + 1))
         self.assertTrue(causal_mask.all())
+
+    def test_flex_attention_mask_under_compile(self):
+        """
+        The flex block mask is built inside the compiled graph: it must not ask for its own nested compilation, which
+        recent torch versions warn about and Dynamo cannot trace with `fullgraph=True`.
+        """
+        config = LlamaConfig(num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2, head_dim=8)
+        config._attn_implementation = "flex_attention"
+        inputs_embeds = torch.empty((1, 4, 8), dtype=torch.float16, device=torch_device)
+
+        def create_mask():
+            return create_causal_mask(config=config, inputs_embeds=inputs_embeds, attention_mask=None, cache=None)
+
+        compiled_mask = torch.compile(create_mask, fullgraph=True)()
+        self.assertTrue(torch.equal(compiled_mask.to_dense(), create_mask().to_dense()))
