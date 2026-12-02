@@ -37,8 +37,8 @@ from ...image_utils import (
 )
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import ImagesKwargs, ProcessingKwargs, ProcessorMixin, Unpack
@@ -159,7 +159,7 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor,
-        image_spatial_crop: torch.Tensor | list[list[int]],
+        image_spatial_crop: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
@@ -171,54 +171,42 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
             `[width_tiles, height_tiles]` of the local grid of each image.
         """
         # The tile grid sets how many tokens each image gets, so the output shapes need it on the host.
-        if isinstance(image_spatial_crop, torch.Tensor):
-            image_spatial_crop = image_spatial_crop.tolist()
+        image_spatial_crop = image_spatial_crop.tolist()
 
         global_outputs = self.vision_tower(pixel_values, **kwargs)
         global_features = self.multi_modal_projector(global_outputs.last_hidden_state)
         local_outputs = self.vision_tower(pixel_values_local, **kwargs)
         local_features = self.multi_modal_projector(local_outputs.last_hidden_state)
 
-        num_images, tokens_per_view, hidden_size = global_features.shape
-        side = math.isqrt(tokens_per_view)
-        # Every image token is one row of this table, so the whole layout is a single gather.
-        table = torch.cat(
-            [
-                global_features.reshape(-1, hidden_size),
-                local_features.reshape(-1, hidden_size),
-                self.image_newline.to(global_features.dtype).unsqueeze(0),
-                self.view_separator.to(global_features.dtype).unsqueeze(0),
-            ]
-        )
-        newline_row, separator_row = table.shape[0] - 2, table.shape[0] - 1
-        separator = torch.full((1,), separator_row, device=table.device)
+        _, tokens_per_view, hidden_size = global_features.shape
+        tokens_per_side = math.isqrt(tokens_per_view)
+        newline = self.image_newline.to(global_features.dtype).reshape(1, 1, -1)
+        separator = self.view_separator.to(global_features.dtype)
 
-        def canvas_rows(first_row: int, width_tiles: int, height_tiles: int) -> torch.Tensor:
-            # Stitch row-major tiles of `side x side` tokens into one canvas and end each canvas row with a newline.
-            y = torch.arange(height_tiles * side, device=table.device).unsqueeze(1)
-            x = torch.arange(width_tiles * side, device=table.device).unsqueeze(0)
-            tile = (y // side) * width_tiles + x // side
-            rows = first_row + tile * tokens_per_view + (y % side) * side + x % side
-            return torch.cat([rows, torch.full_like(rows[:, :1], newline_row)], dim=1).flatten()
-
-        image_rows, first_tile = [], 0
+        image_features = []
+        first_tile = 0
         for image_idx, (width_tiles, height_tiles) in enumerate(image_spatial_crop):
-            first_local_row = (num_images + first_tile) * tokens_per_view
-            image_rows.append(
-                torch.cat(
-                    [
-                        canvas_rows(image_idx * tokens_per_view, 1, 1),
-                        separator,
-                        canvas_rows(first_local_row, width_tiles, height_tiles),
-                    ]
-                )
+            num_tiles = width_tiles * height_tiles
+            local_tiles = local_features[first_tile : first_tile + num_tiles]
+            first_tile += num_tiles
+
+            global_grid = global_features[image_idx].reshape(tokens_per_side, tokens_per_side, hidden_size)
+
+            # Stitch the row-major tiles of this image into one canvas of tokens.
+            local_tiles = local_tiles.reshape(height_tiles, width_tiles, tokens_per_side, tokens_per_side, hidden_size)
+            local_tiles = local_tiles.permute(0, 2, 1, 3, 4)  # (height_tiles, tokens_per_side, width_tiles, ...)
+            local_tiles = local_tiles.reshape(
+                height_tiles * tokens_per_side, width_tiles * tokens_per_side, hidden_size
             )
-            first_tile += width_tiles * height_tiles
-        image_features = table[torch.cat(image_rows)].split([len(rows) for rows in image_rows])
+
+            # Add a newline token at the end of every row and a separator between global and local features
+            global_tokens = torch.cat([global_grid, newline.expand(tokens_per_side, 1, -1)], dim=1).flatten(0, 1)
+            local_tokens = torch.cat([local_tiles, newline.expand(local_tiles.shape[0], 1, -1)], dim=1).flatten(0, 1)
+            image_features.append(torch.cat([global_tokens, separator.unsqueeze(0), local_tokens]))
 
         return BaseModelOutputWithPooling(
             last_hidden_state=global_outputs.last_hidden_state,
-            pooler_output=list(image_features),
+            pooler_output=image_features,
             hidden_states=global_outputs.hidden_states,
             attentions=global_outputs.attentions,
         )
@@ -238,7 +226,7 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
         use_cache: bool | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalBaseModelOutputWithPast:
+    ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_tiles, 3, image_size, image_size)`, *optional*):
             The local tiles of every image, row by row, concatenated across images.
@@ -274,13 +262,7 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
             **kwargs,
         )
 
-        return MultimodalBaseModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            image_outputs=mm_encoder_outputs.get("image"),
-        )
+        return MultimodalMoeBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
 
 @auto_docstring
@@ -383,10 +365,13 @@ class DeepseekVLV2ImageProcessorKwargs(ImagesKwargs, total=False):
         Whether to tile each image on its best canvas, for all images or per image. An image that is not tiled
         gets a single local tile, which is what DeepSeek-VL2 does in prompts with more than two images; the
         processor sets this per image from the prompts unless it is passed explicitly.
+    background_color (`list[int]`, *optional*, defaults to `[127, 127, 127]`):
+        The color used to pad the images, which normalises to zero with the default mean.
     """
 
     candidate_resolutions: list[list[int]]
     crop_to_patches: bool | list[bool]
+    background_color: list[int]
 
 
 @auto_docstring
@@ -401,6 +386,7 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
     do_convert_rgb = True
     crop_to_patches = True
     candidate_resolutions = DEFAULT_CANDIDATE_RESOLUTIONS
+    background_color = [127, 127, 127]
     valid_kwargs = DeepseekVLV2ImageProcessorKwargs
     model_input_names = ["pixel_values", "pixel_values_local", "image_spatial_crop"]
 
@@ -434,15 +420,13 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
         image_std: float | list[float] | None,
         disable_grouping: bool | None,
         return_tensors: str | TensorType | None,
+        candidate_resolutions: list[list[int]],
+        background_color: list[int],
         crop_to_patches: bool | list[bool] = True,
-        candidate_resolutions: list[list[int]] | None = None,
         **kwargs,
     ) -> BatchFeature:
-        tile = size.height
         # select_best_resolution works on (height, width); the checkpoints store [width, height].
-        canvases = [(height, width) for width, height in (candidate_resolutions or self.candidate_resolutions)]
-        # Padding is the mean colour, so it normalises to zero.
-        background_color = [int(x * 255) for x in image_mean]
+        canvases = [(height, width) for width, height in candidate_resolutions]
         if isinstance(crop_to_patches, bool):
             crop_to_patches = [crop_to_patches] * len(images)
         if len(crop_to_patches) != len(images):
@@ -452,28 +436,31 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
         )
         global_views, local_tiles, spatial_crop = {}, {}, {}
         for shape, stacked_images in grouped_images.items():
-            global_view = self.resize_and_pad(stacked_images, tile, tile, resample, background_color)
+            # Global view: the whole image fitted and padded into a single tile.
+            global_view = self.resize_and_pad(stacked_images, size.height, size.width, resample, background_color)
             global_views[shape] = self.rescale_and_normalize(
                 global_view, do_rescale, rescale_factor, do_normalize, image_mean, image_std
             )
 
-            # Same-shape images can still differ in whether they are tiled, so each setting is its own batch.
+            # Local view: every image is cropped into tiles of its best canvas when requested, so we iterate again over
+            # same-shape images with the same crop setting and collect the results back in their original order.
             local_tiles[shape], spatial_crop[shape] = [None] * len(stacked_images), [None] * len(stacked_images)
             for crop in set(grouped_crops[shape]):
-                indices = [idx for idx, image_crop in enumerate(grouped_crops[shape]) if image_crop == crop]
-                best_height, best_width = (tile, tile)
+                crop_indices = [idx for idx, image_crop in enumerate(grouped_crops[shape]) if image_crop == crop]
+                canvas_height, canvas_width = size.height, size.width
                 if crop:
-                    best_height, best_width = select_best_resolution(tuple(stacked_images.shape[-2:]), canvases)
+                    canvas_height, canvas_width = select_best_resolution(tuple(stacked_images.shape[-2:]), canvases)
                 canvas = self.resize_and_pad(
-                    stacked_images[indices], best_height, best_width, resample, background_color
+                    stacked_images[crop_indices], canvas_height, canvas_width, resample, background_color
                 )
-                tiles = torch.stack(divide_to_patches(canvas, patch_size=tile), dim=1)
+                # (batch, num_tiles, channels, tile_height, tile_width), tiles in row-major order
+                tiles = torch.stack(divide_to_patches(canvas, patch_size=size.height), dim=1)
                 tiles = self.rescale_and_normalize(
                     tiles, do_rescale, rescale_factor, do_normalize, image_mean, image_std
                 )
-                for batch_idx, idx in enumerate(indices):
+                for batch_idx, idx in enumerate(crop_indices):
                     local_tiles[shape][idx] = tiles[batch_idx]
-                    spatial_crop[shape][idx] = [best_width // tile, best_height // tile]
+                    spatial_crop[shape][idx] = [canvas_width // size.width, canvas_height // size.height]
 
         local_tiles = reorder_images(local_tiles, grouped_images_index)
         return BatchFeature(
@@ -528,11 +515,12 @@ class DeepseekVLV2Processor(ProcessorMixin):
         return images, text, videos, audio
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> TextInput:
-        tile = (kwargs.get("size") or self.image_processor.size)["height"]
-        side = math.ceil((tile // self.patch_size) / self.downsample_ratio)
-        width_tiles, height_tiles = (int(n) for n in image_inputs["image_spatial_crop"][image_idx])
+        tile_size = (kwargs.get("size") or self.image_processor.size)["height"]
+        tokens_per_side = math.ceil((tile_size // self.patch_size) / self.downsample_ratio)
+        width_tiles, height_tiles = image_inputs["image_spatial_crop"][image_idx]
         # Global rows each ending in a newline, one view separator, then the stitched local rows with newlines.
-        num_tokens = side * (side + 1) + 1 + (height_tiles * side) * (width_tiles * side + 1)
+        num_tokens = tokens_per_side * (tokens_per_side + 1) + 1
+        num_tokens += (height_tiles * tokens_per_side) * (width_tiles * tokens_per_side + 1)
         return self.image_token * num_tokens
 
 

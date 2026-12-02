@@ -30,8 +30,8 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
@@ -109,7 +109,7 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
         self,
         pixel_values: torch.Tensor,
         pixel_values_local: torch.Tensor,
-        image_spatial_crop: torch.Tensor | list[list[int]],
+        image_spatial_crop: torch.Tensor,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPooling:
         r"""
@@ -121,54 +121,42 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
             `[width_tiles, height_tiles]` of the local grid of each image.
         """
         # The tile grid sets how many tokens each image gets, so the output shapes need it on the host.
-        if isinstance(image_spatial_crop, torch.Tensor):
-            image_spatial_crop = image_spatial_crop.tolist()
+        image_spatial_crop = image_spatial_crop.tolist()
 
         global_outputs = self.vision_tower(pixel_values, **kwargs)
         global_features = self.multi_modal_projector(global_outputs.last_hidden_state)
         local_outputs = self.vision_tower(pixel_values_local, **kwargs)
         local_features = self.multi_modal_projector(local_outputs.last_hidden_state)
 
-        num_images, tokens_per_view, hidden_size = global_features.shape
-        side = math.isqrt(tokens_per_view)
-        # Every image token is one row of this table, so the whole layout is a single gather.
-        table = torch.cat(
-            [
-                global_features.reshape(-1, hidden_size),
-                local_features.reshape(-1, hidden_size),
-                self.image_newline.to(global_features.dtype).unsqueeze(0),
-                self.view_separator.to(global_features.dtype).unsqueeze(0),
-            ]
-        )
-        newline_row, separator_row = table.shape[0] - 2, table.shape[0] - 1
-        separator = torch.full((1,), separator_row, device=table.device)
+        _, tokens_per_view, hidden_size = global_features.shape
+        tokens_per_side = math.isqrt(tokens_per_view)
+        newline = self.image_newline.to(global_features.dtype).reshape(1, 1, -1)
+        separator = self.view_separator.to(global_features.dtype)
 
-        def canvas_rows(first_row: int, width_tiles: int, height_tiles: int) -> torch.Tensor:
-            # Stitch row-major tiles of `side x side` tokens into one canvas and end each canvas row with a newline.
-            y = torch.arange(height_tiles * side, device=table.device).unsqueeze(1)
-            x = torch.arange(width_tiles * side, device=table.device).unsqueeze(0)
-            tile = (y // side) * width_tiles + x // side
-            rows = first_row + tile * tokens_per_view + (y % side) * side + x % side
-            return torch.cat([rows, torch.full_like(rows[:, :1], newline_row)], dim=1).flatten()
-
-        image_rows, first_tile = [], 0
+        image_features = []
+        first_tile = 0
         for image_idx, (width_tiles, height_tiles) in enumerate(image_spatial_crop):
-            first_local_row = (num_images + first_tile) * tokens_per_view
-            image_rows.append(
-                torch.cat(
-                    [
-                        canvas_rows(image_idx * tokens_per_view, 1, 1),
-                        separator,
-                        canvas_rows(first_local_row, width_tiles, height_tiles),
-                    ]
-                )
+            num_tiles = width_tiles * height_tiles
+            local_tiles = local_features[first_tile : first_tile + num_tiles]
+            first_tile += num_tiles
+
+            global_grid = global_features[image_idx].reshape(tokens_per_side, tokens_per_side, hidden_size)
+
+            # Stitch the row-major tiles of this image into one canvas of tokens.
+            local_tiles = local_tiles.reshape(height_tiles, width_tiles, tokens_per_side, tokens_per_side, hidden_size)
+            local_tiles = local_tiles.permute(0, 2, 1, 3, 4)  # (height_tiles, tokens_per_side, width_tiles, ...)
+            local_tiles = local_tiles.reshape(
+                height_tiles * tokens_per_side, width_tiles * tokens_per_side, hidden_size
             )
-            first_tile += width_tiles * height_tiles
-        image_features = table[torch.cat(image_rows)].split([len(rows) for rows in image_rows])
+
+            # Add a newline token at the end of every row and a separator between global and local features
+            global_tokens = torch.cat([global_grid, newline.expand(tokens_per_side, 1, -1)], dim=1).flatten(0, 1)
+            local_tokens = torch.cat([local_tiles, newline.expand(local_tiles.shape[0], 1, -1)], dim=1).flatten(0, 1)
+            image_features.append(torch.cat([global_tokens, separator.unsqueeze(0), local_tokens]))
 
         return BaseModelOutputWithPooling(
             last_hidden_state=global_outputs.last_hidden_state,
-            pooler_output=list(image_features),
+            pooler_output=image_features,
             hidden_states=global_outputs.hidden_states,
             attentions=global_outputs.attentions,
         )
@@ -211,7 +199,7 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
         use_cache: bool | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MultimodalBaseModelOutputWithPast:
+    ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         r"""
         pixel_values_local (`torch.Tensor` of shape `(total_tiles, 3, image_size, image_size)`, *optional*):
             The local tiles of every image, row by row, concatenated across images.
@@ -247,13 +235,7 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
             **kwargs,
         )
 
-        return MultimodalBaseModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            image_outputs=mm_encoder_outputs.get("image"),
-        )
+        return MultimodalMoeBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
 
 
 @auto_docstring

@@ -39,10 +39,13 @@ class DeepseekVLV2ImageProcessorKwargs(ImagesKwargs, total=False):
         Whether to tile each image on its best canvas, for all images or per image. An image that is not tiled
         gets a single local tile, which is what DeepSeek-VL2 does in prompts with more than two images; the
         processor sets this per image from the prompts unless it is passed explicitly.
+    background_color (`list[int]`, *optional*, defaults to `[127, 127, 127]`):
+        The color used to pad the images, which normalises to zero with the default mean.
     """
 
     candidate_resolutions: list[list[int]]
     crop_to_patches: bool | list[bool]
+    background_color: list[int]
 
 
 # The 23 tilings DeepSeek-VL2 was trained with, as [width, height] in pixels (from the checkpoints' processor config).
@@ -65,6 +68,7 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
     do_convert_rgb = True
     crop_to_patches = True
     candidate_resolutions = DEFAULT_CANDIDATE_RESOLUTIONS
+    background_color = [127, 127, 127]
     valid_kwargs = DeepseekVLV2ImageProcessorKwargs
     model_input_names = ["pixel_values", "pixel_values_local", "image_spatial_crop"]
 
@@ -98,15 +102,13 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
         image_std: float | list[float] | None,
         disable_grouping: bool | None,
         return_tensors: str | TensorType | None,
+        candidate_resolutions: list[list[int]],
+        background_color: list[int],
         crop_to_patches: bool | list[bool] = True,
-        candidate_resolutions: list[list[int]] | None = None,
         **kwargs,
     ) -> BatchFeature:
-        tile = size.height
         # select_best_resolution works on (height, width); the checkpoints store [width, height].
-        canvases = [(height, width) for width, height in (candidate_resolutions or self.candidate_resolutions)]
-        # Padding is the mean colour, so it normalises to zero.
-        background_color = [int(x * 255) for x in image_mean]
+        canvases = [(height, width) for width, height in candidate_resolutions]
         if isinstance(crop_to_patches, bool):
             crop_to_patches = [crop_to_patches] * len(images)
         if len(crop_to_patches) != len(images):
@@ -116,28 +118,31 @@ class DeepseekVLV2ImageProcessor(TorchvisionBackend):
         )
         global_views, local_tiles, spatial_crop = {}, {}, {}
         for shape, stacked_images in grouped_images.items():
-            global_view = self.resize_and_pad(stacked_images, tile, tile, resample, background_color)
+            # Global view: the whole image fitted and padded into a single tile.
+            global_view = self.resize_and_pad(stacked_images, size.height, size.width, resample, background_color)
             global_views[shape] = self.rescale_and_normalize(
                 global_view, do_rescale, rescale_factor, do_normalize, image_mean, image_std
             )
 
-            # Same-shape images can still differ in whether they are tiled, so each setting is its own batch.
+            # Local view: every image is cropped into tiles of its best canvas when requested, so we iterate again over
+            # same-shape images with the same crop setting and collect the results back in their original order.
             local_tiles[shape], spatial_crop[shape] = [None] * len(stacked_images), [None] * len(stacked_images)
             for crop in set(grouped_crops[shape]):
-                indices = [idx for idx, image_crop in enumerate(grouped_crops[shape]) if image_crop == crop]
-                best_height, best_width = (tile, tile)
+                crop_indices = [idx for idx, image_crop in enumerate(grouped_crops[shape]) if image_crop == crop]
+                canvas_height, canvas_width = size.height, size.width
                 if crop:
-                    best_height, best_width = select_best_resolution(tuple(stacked_images.shape[-2:]), canvases)
+                    canvas_height, canvas_width = select_best_resolution(tuple(stacked_images.shape[-2:]), canvases)
                 canvas = self.resize_and_pad(
-                    stacked_images[indices], best_height, best_width, resample, background_color
+                    stacked_images[crop_indices], canvas_height, canvas_width, resample, background_color
                 )
-                tiles = torch.stack(divide_to_patches(canvas, patch_size=tile), dim=1)
+                # (batch, num_tiles, channels, tile_height, tile_width), tiles in row-major order
+                tiles = torch.stack(divide_to_patches(canvas, patch_size=size.height), dim=1)
                 tiles = self.rescale_and_normalize(
                     tiles, do_rescale, rescale_factor, do_normalize, image_mean, image_std
                 )
-                for batch_idx, idx in enumerate(indices):
+                for batch_idx, idx in enumerate(crop_indices):
                     local_tiles[shape][idx] = tiles[batch_idx]
-                    spatial_crop[shape][idx] = [best_width // tile, best_height // tile]
+                    spatial_crop[shape][idx] = [canvas_width // size.width, canvas_height // size.height]
 
         local_tiles = reorder_images(local_tiles, grouped_images_index)
         return BatchFeature(

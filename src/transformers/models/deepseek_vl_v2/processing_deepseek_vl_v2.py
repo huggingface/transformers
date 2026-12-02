@@ -69,11 +69,12 @@ class DeepseekVLV2Processor(ProcessorMixin):
         return images, text, videos, audio
 
     def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> TextInput:
-        tile = (kwargs.get("size") or self.image_processor.size)["height"]
-        side = math.ceil((tile // self.patch_size) / self.downsample_ratio)
-        width_tiles, height_tiles = (int(n) for n in image_inputs["image_spatial_crop"][image_idx])
+        tile_size = (kwargs.get("size") or self.image_processor.size)["height"]
+        tokens_per_side = math.ceil((tile_size // self.patch_size) / self.downsample_ratio)
+        width_tiles, height_tiles = image_inputs["image_spatial_crop"][image_idx]
         # Global rows each ending in a newline, one view separator, then the stitched local rows with newlines.
-        num_tokens = side * (side + 1) + 1 + (height_tiles * side) * (width_tiles * side + 1)
+        num_tokens = tokens_per_side * (tokens_per_side + 1) + 1
+        num_tokens += (height_tiles * tokens_per_side) * (width_tiles * tokens_per_side + 1)
         return self.image_token * num_tokens
 
 
