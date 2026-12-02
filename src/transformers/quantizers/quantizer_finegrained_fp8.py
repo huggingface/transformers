@@ -169,6 +169,23 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
         new_module._hf_quantized_needs_local_tp = True  # ty: ignore[unresolved-attribute]
         return new_module
 
+    def _process_model_after_weight_loading(self, model: "PreTrainedModel", **kwargs):
+        # A module is swapped to FP8 only when the plan says it is FP8, so a weight still in full precision means the
+        # checkpoint did not quantize it (`ignore`, a partially quantized export...): it runs in full precision
+        from ..integrations.finegrained_fp8 import FP8Linear
+
+        full_precision = [
+            name
+            for name, module in model.named_modules()
+            if isinstance(module, FP8Linear) and module.weight.element_size() > 1
+        ]
+        if full_precision:
+            logger.warning_once(
+                f"{len(full_precision)} FP8 module(s) load a full-precision weight, the checkpoint did not quantize "
+                f"them: they run in full precision, e.g. `{full_precision[0]}`."
+            )
+        return model
+
     def update_parallel_plan(self, model, parallel_plan):
         from ..distributed.parallel_utils import _get_parameter_plan, replace_layer_number_by_wildcard
 

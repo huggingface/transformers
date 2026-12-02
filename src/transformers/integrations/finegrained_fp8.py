@@ -413,7 +413,7 @@ class FP8Linear(nn.Linear):
             self.register_parameter("bias", None)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if self.weight.element_size() > 1:
+        if self.weight.element_size() > 1:  # the checkpoint did not quantize this module, warned at load time
             return F.linear(input, self.weight, self.bias)
         # TODO: weight-only needs the W8A16 kernel; the weight is dequantized on every call until it lands
         if (
