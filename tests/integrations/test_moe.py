@@ -28,6 +28,7 @@ import torch
 from transformers import Qwen3MoeConfig
 from transformers.activations import ACT2FN
 from transformers.integrations.moe import (
+    _best_experts_implementation,
     batched_mm_experts_forward,
     get_best_experts_implementation,
     grouped_mm_experts_forward,
@@ -174,9 +175,10 @@ class AutoExpertsTest(unittest.TestCase):
             top_k_index = torch.zeros(num_tokens, 2, dtype=torch.long)
         return get_best_experts_implementation(experts, hidden_states, top_k_index)
 
-    def test_cpu_runs_grouped_mm(self):
+    def test_non_cuda_devices_run_grouped_mm(self):
         with torch.no_grad():
-            self.assertEqual(self.best("cpu", num_tokens=1), "grouped_mm")
+            for device in ("cpu", "meta"):
+                self.assertEqual(self.best(device, num_tokens=1), "grouped_mm")
 
     @require_torch_gpu
     def test_gradients_run_grouped_mm(self):
@@ -189,6 +191,18 @@ class AutoExpertsTest(unittest.TestCase):
         # gradients, only `batched_mm` can run
         with patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True):
             self.assertEqual(self.best("cuda", num_tokens=4, dtype=torch.float32), "batched_mm")
+
+    @require_torch_gpu
+    def test_capture_runs_batched_mm_on_rocm(self):
+        # ROCm's grouped matmul syncs by default even in bf16, while MI300 reports a Hopper-like compute capability
+        _best_experts_implementation.cache_clear()
+        with (
+            patch("torch.version.hip", "7.0"),
+            patch("torch.cuda.get_device_capability", return_value=(9, 4)),
+            patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True),
+        ):
+            self.assertEqual(self.best("cuda", num_tokens=4), "batched_mm")
+        _best_experts_implementation.cache_clear()
 
     @require_torch_gpu
     def test_large_experts_run_grouped_mm(self):

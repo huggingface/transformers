@@ -627,14 +627,31 @@ def _best_experts_implementation(
     training: bool,
     tracing: bool,
 ) -> Literal["batched_mm", "grouped_mm"]:
-    # Without a native kernel (anything but Hopper and Blackwell datacenter GPUs in bf16), torch's grouped matmul syncs
-    # with the host, which a CUDA graph can't capture. FP8 experts run a Triton kernel instead, which doesn't sync.
-    native_grouped_mm = torch.cuda.get_device_capability(device)[0] in (9, 10) and dtype == torch.bfloat16
+    """
+    Picks the implementation with the lower estimated latency for a decoder layer.
+
+    Both are bound by bytes and kernel launches:
+    - `batched_mm` copies one expert per token and top-k slot and reads the copies back (~3 x tokens x top-k x expert
+      bytes), but launches only 9 kernels and never syncs, so the host queues the next kernels while the GPU runs:
+      a layer costs max(host, GPU).
+    - `grouped_mm` reads each expert hit once and launches 20 kernels. Without a native kernel (only Hopper and
+      Blackwell datacenter GPUs have one, in bf16, and ROCm doesn't by default) torch loops over the experts hit and
+      syncs with the host, so host and GPU times add up. FP8 experts run a Triton kernel instead, which doesn't sync.
+
+    The rest of the layer launches ~64 kernels. Latencies are estimated from the device's memory bandwidth and launch
+    costs measured on several hosts and GPUs: a misestimate only moves the crossover, both implementations are exact.
+    Before any estimate, a CUDA graph capture (which a sync breaks) forces `batched_mm` when `grouped_mm` syncs, and
+    gradients, tracing or compilation (with no host work left to save) force `grouped_mm`.
+    """
+    native_grouped_mm = (
+        torch.version.hip is None
+        and torch.cuda.get_device_capability(device)[0] in (9, 10)
+        and dtype == torch.bfloat16
+    )
     grouped_mm_syncs = dtype.itemsize > 1 and not native_grouped_mm
     if grouped_mm_syncs and capturing:
         return "batched_mm"
-    # With gradients, `batched_mm`'s backward would keep the copies. Traced for any token count, it would copy them at
-    # prefill sizes too. Compiled (and maybe replayed in a CUDA graph) there's no host work for `batched_mm` to save.
+    # `batched_mm`'s backward would keep the copies, and traced it would copy them at prefill sizes too
     if training or tracing or (compiling and not grouped_mm_syncs):
         return "grouped_mm"
 
@@ -647,17 +664,13 @@ def _best_experts_implementation(
     # Experts hit by tokens routed uniformly
     experts_hit = num_experts * (1 - (1 - top_k / num_experts) ** num_tokens)
 
-    # A decoder layer launches ~64 kernels outside its experts, ~12 us each from Python (measured: 63-66, 9-16 us)
+    # ~12 us per kernel launched from Python, ~7 us per expert hit from torch's C++ loop (measured: 9-16 us)
     launch_latency = 12e-6
-    # `batched_mm` launches 9 more and never syncs, so the GPU runs while the host launches: max(host, GPU). It copies
-    # one expert per token and top-k slot and reads the copies back.
     batched_latency = max((64 + 9) * launch_latency, 3 * num_tokens * top_k * expert_bytes / bandwidth)
     grouped_gpu_latency = experts_hit * expert_bytes / bandwidth
     if grouped_mm_syncs:
-        # 18 more, ~2.5 per expert hit from torch's C++ loop (~7 us each), and a sync: host and GPU times add up
         grouped_latency = (64 + 18) * launch_latency + 2.5 * experts_hit * 7e-6 + grouped_gpu_latency
     else:
-        # 20 more, and no sync
         grouped_latency = max((64 + 20) * launch_latency, grouped_gpu_latency)
     return "batched_mm" if batched_latency < grouped_latency else "grouped_mm"
 
