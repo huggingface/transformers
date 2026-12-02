@@ -98,8 +98,8 @@ class Rwkv7sConfig(PreTrainedConfig):
     layer_norm_epsilon: float = 1e-5
     group_norm_epsilon: float = 64e-5
     bos_token_id: int | None = 0
-    eos_token_id: int | list[int] | None = 0
-    pad_token_id: int | None = None
+    eos_token_id: int | list[int] | None = 65531
+    pad_token_id: int | None = 0
     tie_word_embeddings: bool = False
     use_cache: bool = True
     wkv_mode: str = "fp32io16"
@@ -121,11 +121,10 @@ class Rwkv7sConfig(PreTrainedConfig):
         if self.loop_layer_index_start is None:
             self.loop_layer_index_start = 1 if self.num_hidden_layers >= 4 else 0
         if self.loop_layer_index_end is None:
-            if self.loop_layer_index_start == 0:
-                self.loop_layer_index_end = 0
-            else:
-                end = self.num_hidden_layers - 1
-                self.loop_layer_index_end = end - (end - self.loop_layer_index_start) % 2
+            end = self.num_hidden_layers - 1
+            self.loop_layer_index_end = (
+                0 if self.loop_layer_index_start == 0 else end - (end - self.loop_layer_index_start) % 2
+            )
         start, end = self.loop_layer_index_start, self.loop_layer_index_end
         if (start, end) != (0, 0) and (not 1 <= start < end <= self.num_hidden_layers - 1 or (end - start) % 2):
             raise ValueError(

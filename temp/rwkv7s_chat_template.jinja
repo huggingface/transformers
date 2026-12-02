@@ -1,0 +1,126 @@
+{%- macro render_content(content) %}
+    {%- if content is string %}
+        {{- content }}
+    {%- elif content is iterable and content is not mapping %}
+        {%- for item in content %}
+            {%- if item.type == 'text' and item.text is string %}
+                {{- item.text }}
+            {%- else %}
+                {{- raise_exception('RWKV-7S supports only text content parts.') }}
+            {%- endif %}
+        {%- endfor %}
+    {%- elif content is not none and content is defined %}
+        {{- raise_exception('RWKV-7S message content must be text or a list of text parts.') }}
+    {%- endif %}
+{%- endmacro %}
+{%- if not messages %}
+    {{- raise_exception('No messages provided.') }}
+{%- endif %}
+{%- set first_role = messages[0].role %}
+{%- if first_role in ('system', 'user') and (add_bos_token | default(true)) %}
+    {{- bos_token | default('<|endoftext|>') }}
+{%- endif %}
+{%- set effort = reasoning_effort | default('medium') %}
+{%- if effort not in ('low', 'medium', 'xhigh') %}
+    {{- raise_exception('RWKV-7S reasoning_effort must be low, medium, or xhigh.') }}
+{%- endif %}
+{%- set reasoning_instructions = '' %}
+{%- if enable_thinking is true or (enable_thinking is undefined and not (fake_cot_mode | default(false))) %}
+    {%- if effort == 'low' %}
+        {%- set reasoning_instructions = 'Keep your reasoning brief and focused.' %}
+    {%- elif effort == 'xhigh' %}
+        {%- set reasoning_instructions = 'Reason thoroughly. Check key assumptions and consider plausible alternatives before answering.' %}
+    {%- endif %}
+{%- endif %}
+{%- set system_content = render_content(messages[0].content) if first_role == 'system' else '' %}
+{%- if tools or reasoning_instructions or first_role == 'system' %}
+    {{- '<|im_start|>system\n' }}
+    {%- if reasoning_instructions %}
+        {{- reasoning_instructions }}
+        {%- if tools or system_content %}
+            {{- '\n\n' }}
+        {%- endif %}
+    {%- endif %}
+    {%- if tools %}
+        {{- '# Tools\n\n<tools>' }}
+        {%- for tool in tools %}
+            {{- '\n' + (tool | tojson) }}
+        {%- endfor %}
+        {{- '\n</tools>\n\nTo call a function, emit its name and a JSON arguments object in this format:\n<tool_call>\n{"name": "function_name", "arguments": {"argument": "value"}}\n</tool_call>' }}
+        {%- if system_content %}
+            {{- '\n\n' }}
+        {%- endif %}
+    {%- endif %}
+    {{- system_content + '<|im_end|>\n' }}
+{%- endif %}
+{%- set ns = namespace(last_query_index=-1) %}
+{%- for message in messages %}
+    {%- if message.role == 'user' %}
+        {%- set stripped = render_content(message.content) | trim %}
+        {%- if not (stripped.startswith('<tool_response>') and stripped.endswith('</tool_response>')) %}
+            {%- set ns.last_query_index = loop.index0 %}
+        {%- endif %}
+    {%- endif %}
+{%- endfor %}
+{%- for message in messages %}
+    {%- if message.role == 'system' %}
+        {%- if not loop.first %}
+            {{- raise_exception('System message must be at the beginning.') }}
+        {%- endif %}
+    {%- elif message.role == 'user' %}
+        {{- '<|im_start|>user\n' + render_content(message.content) + '<|im_end|>\n' }}
+    {%- elif message.role == 'assistant' %}
+        {%- set content = render_content(message.content) %}
+        {%- set stripped_leading = content.lstrip('\n') %}
+        {%- set reasoning = '' %}
+        {%- if message.reasoning_content is string %}
+            {%- set reasoning = message.reasoning_content.strip('\n') %}
+        {%- elif stripped_leading.startswith('<think>') and '</think>' in stripped_leading %}
+            {%- set reasoning, content = stripped_leading[7:].split('</think>', 1) %}
+            {%- set reasoning, content = reasoning.strip('\n'), content.lstrip('\n') %}
+        {%- endif %}
+        {{- '<|im_start|>assistant\n' }}
+        {%- generation %}
+            {%- if enable_thinking is not false
+                and ((preserve_thinking | default(false)) or loop.index0 > ns.last_query_index)
+                and (enable_thinking != 'auto' or reasoning) %}
+                {{- '<think>\n' + reasoning + '\n</think>\n\n' }}
+            {%- endif %}
+            {{- content }}
+            {%- for call in message.tool_calls | default([]) %}
+                {%- set function = call.function if call.function is defined else call %}
+                {%- set arguments = function.arguments if function.arguments is defined else {} %}
+                {%- if not loop.first %}
+                    {{- '\n' }}
+                {%- elif content %}
+                    {{- '\n\n' }}
+                {%- endif %}
+                {{- '<tool_call>\n{"name": ' + (function.name | tojson) + ', "arguments": ' }}
+                {{- arguments if arguments is string else (arguments | tojson) }}
+                {{- '}\n</tool_call>' }}
+            {%- endfor %}
+            {{- '<|im_end|>' }}
+        {%- endgeneration %}
+        {{- '\n' }}
+    {%- elif message.role == 'tool' %}
+        {%- if loop.first or messages[loop.index0 - 1].role != 'tool' %}
+            {{- '<|im_start|>user' }}
+        {%- endif %}
+        {{- '\n<tool_response>\n' }}
+        {{- message.content if message.content is string else (message.content | default(none) | tojson) }}
+        {{- '\n</tool_response>' }}
+        {%- if loop.last or messages[loop.index0 + 1].role != 'tool' %}
+            {{- '<|im_end|>\n' }}
+        {%- endif %}
+    {%- else %}
+        {{- raise_exception('Unexpected RWKV-7S message role: ' ~ message.role) }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is undefined and (fake_cot_mode | default(false)) %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- elif enable_thinking is undefined or enable_thinking is true %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif -%}

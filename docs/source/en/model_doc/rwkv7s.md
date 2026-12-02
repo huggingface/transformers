@@ -46,17 +46,17 @@ two-round model starts with the same logits as the single-round model.
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-checkpoint = "rwkv-rs/rwkv7-g1-st"
-subfolder = "base/g1l/rwkv7-g1l-1.5b-20261031-ctx34304"
-tokenizer = AutoTokenizer.from_pretrained(checkpoint, subfolder=subfolder)
-model = AutoModelForCausalLM.from_pretrained(checkpoint, subfolder=subfolder, dtype=torch.bfloat16).cuda()
+checkpoint = "/path/to/prepared-rwkv7s"
+tokenizer = AutoTokenizer.from_pretrained(checkpoint, trust_remote_code=False)
+model = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16).cuda()
 inputs = tokenizer.apply_chat_template(
     [{"role": "user", "content": "Explain recurrent language models briefly."}],
     add_generation_prompt=True,
+    enable_thinking="auto",
     return_dict=True,
     return_tensors="pt",
 ).to(model.device)
-outputs = model.generate(**inputs, tokenizer=tokenizer, max_new_tokens=128)
+outputs = model.generate(**inputs, max_new_tokens=128)
 print(tokenizer.decode(outputs[0, inputs.input_ids.shape[1]:], skip_special_tokens=True))
 ```
 
@@ -92,8 +92,8 @@ Packed batches run without a recurrent cache. Use dense batches to pass `cache` 
 
 ### Right padding
 
-Dense training supports right padding with stateless batches. Set padded labels to `-100` so they are excluded from the
-loss. For example, set `tokenizer.pad_token = tokenizer.eos_token` and use
+Dense training supports right padding with stateless batches. The RWKV-7S tokenizer uses `<|endoftext|>` (ID `0`)
+for padding. Set padded labels to `-100` to exclude them from the loss, for example by using
 [`DataCollatorForLanguageModeling`] with `mlm=False`. Left padding and padded stateful training are unsupported.
 Use batches of equal-length prompts for inference and generation.
 
@@ -112,7 +112,7 @@ model = get_peft_model(
     model,
     LoraConfig(
         task_type="CAUSAL_LM",
-        target_modules=["r_proj", "k_proj", "v_proj", "o_proj", "key", "value"],
+        target_modules=["r_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"],
     ),
 )
 ```
@@ -133,10 +133,25 @@ During eval-mode inference and CUDA Graph generation, FP8 E4M3 TimeMix projectio
 
 ## Chat and tool generation
 
-The chat template selects `bot` by default or accepts `rwkv_prompt_template="assistant"`. Tool definitions and tool-call
-history select the function-calling format. The default Open Think profile uses `generation_config.json`. Set
-`fake_cot_mode=True` in `apply_chat_template()` for an empty thinking prefix and load the Fake Think generation profile.
-When tools are present, use the tools profile.
+The RWKV-7S template uses ChatML turns framed by `<|im_start|>` and `<|im_end|>`. It emits a single BOS for a
+conversation beginning with a system or user message. Assistant and tool continuations start at the turn boundary.
+Message content can be a string or a list of text parts. Use `return_assistant_tokens_mask=True` to supervise the
+assistant body and its closing `<|im_end|>`.
+
+- `enable_thinking=True` opens the assistant turn with `<think>\n`. This is also the default.
+- `enable_thinking="auto"` or `False` opens the assistant turn with its role header. In `"auto"` mode, the template
+  preserves non-empty reasoning after the most recent user query. `False` omits historical reasoning.
+- `fake_cot_mode=True` with `enable_thinking` unset inserts an empty `<think>\n\n</think>\n\n` block. Load the Fake Think
+  generation profile for this mode.
+
+With thinking enabled, `reasoning_effort="low"` asks for brief reasoning and `"xhigh"` asks for thorough reasoning.
+The default, `"medium"`, adds no guidance. Turns after the most recent user query (including intermediate tool turns)
+keep their `<think>` blocks by default, while earlier user turns omit historical reasoning unless
+`preserve_thinking=True`.
+
+Pass tool definitions through `tools`. The template renders assistant calls as JSON inside `<tool_call>` blocks
+and groups consecutive results as `<tool_response>` blocks in a user turn. Use the tools generation profile when
+tools are present. The saved profiles stop on `<|im_end|>` or `<|endoftext|>`.
 
 ```python
 from transformers import GenerationConfig
@@ -148,21 +163,44 @@ config_file_name = (
     if fake_cot_mode
     else "generation_config.json"
 )
-generation_config = GenerationConfig.from_pretrained(checkpoint, subfolder=subfolder, config_file_name=config_file_name)
+generation_config = GenerationConfig.from_pretrained(checkpoint, config_file_name=config_file_name)
 ```
 
-## Converting a checkpoint
+## RWKV-7S vocabulary and checkpoint preparation
 
-Convert canonical BlinkDL release weights to sharded Safetensors. The converter also saves the tokenizer,
-chat template, and generation profiles.
+The Rust-backed `RwkvTokenizer` keeps the 65,530 base World IDs in its trie and registers six added tokens for
+a total vocabulary of 65,536. Both `AutoTokenizer` and `RwkvTokenizer` load the saved tokenizer locally.
+
+| ID | Token | Purpose |
+| --- | --- | --- |
+| 0 | `<\|endoftext\|>` | BOS and padding |
+| 65530 | `<\|im_start\|>` | Start of a ChatML turn |
+| 65531 | `<\|im_end\|>` | End of a ChatML turn and model EOS |
+| 65532 | `<think>` | Start of reasoning |
+| 65533 | `</think>` | End of reasoning |
+| 65534 | `<\|reserved_65534\|>` | Reserved |
+| 65535 | `<\|reserved_65535\|>` | Reserved |
+
+`decode(..., skip_special_tokens=True)` strips the BOS and ChatML markers while preserving the thinking delimiters
+and reserved tokens.
+
+Run `temp/rwkv7s_vocab.py` on a converted RWKV-7S Safetensors checkpoint with a 65,536-row embedding and LM head.
+The script initializes the four ChatML and thinking rows from the mean of their base World pieces and zeros the
+two reserved rows in both matrices. It writes the tokenizer, chat template, and generation profiles alongside
+the updated model config. It reuses the checkpoint's `tokenizer.json` offline when available, or downloads the
+pinned World vocabulary. Use `--tokenizer-source` to supply a local canonical vocabulary file or an existing
+`RwkvTrie` tokenizer.
 
 ```bash
-python temp/rwkv_pth2st.py \
-  /path/to/rwkv7-g1i.pth \
-  /path/to/converted-rwkv7 \
-  --context-length 10240 \
-  --max-shard-size 5GB
+./.venv/bin/python temp/rwkv7s_vocab.py \
+  /path/to/converted-rwkv7s \
+  /path/to/prepared-rwkv7s \
+  --context-length 10240
 ```
+
+Omit the output path to update the input checkpoint in place. For sharded checkpoints, the script replaces only
+shards that hold the embedding or LM head. A separate output directory reuses the untouched shards through
+hardlinks when possible.
 
 ## Stateful execution
 
