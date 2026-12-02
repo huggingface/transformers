@@ -165,8 +165,11 @@ jobs:
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
+    # transformers-all-latest-gpu (a CUDA devel image): FlashInfer JIT-compiles some attention kernels at runtime with nvcc
+    # (gemma-4: "Could not find nvcc" with transformers-torch-light, which has no CUDA toolkit). Its own torch install is
+    # not used (the setup creates a separate venv).
     container:
-      image: huggingface/transformers-torch-light
+      image: huggingface/transformers-all-latest-gpu
       options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
     strategy:
       fail-fast: false
