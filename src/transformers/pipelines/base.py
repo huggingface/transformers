@@ -157,13 +157,23 @@ def pad_collate_fn(tokenizer, feature_extractor):
         feature_keys -= set(tokenizer.model_input_names)
 
     def inner(items):
-        keys = set(items[0].keys())
+        all_keys = set().union(*(item.keys() for item in items))
+        optional_vision_keys = feature_keys | {
+            "pixel_values",
+            "image_grid_thw",
+            "pixel_attention_mask",
+            "image_sizes",
+            "aspect_ratio_ids",
+            "aspect_ratio_mask",
+        }
         for item in items:
-            if set(item.keys()) != keys:
+            missing = all_keys - set(item.keys())
+            if missing - optional_vision_keys:
                 raise ValueError(
                     f"The elements of the batch contain different keys. Cannot batch them ({set(item.keys())} !="
-                    f" {keys})"
+                    f" {all_keys})"
                 )
+        keys = all_keys
         text_padding_side = t_padding_side if t_padding_side is not None and "input_ids" in keys else padding_side
         # input_values, input_pixels, input_ids, ...
         padded = {}
