@@ -896,14 +896,39 @@ class Molmo3Grounding(nn.Module):
         )
 
 
+class Molmo3MaskDiffusion(nn.Module):
+    """Refines mask logits by diffusing them between neighboring mask locations on each grid of ViT patches, with
+    the edge weights predicted by [`Molmo3MaskAffinity`]."""
+
+    def __init__(self, config: Molmo3Config):
+        super().__init__()
+        self.num_steps = config.mask_diffusion_steps
+        # The 8 neighbours each mask location diffuses with
+        self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+
+    def forward(self, mask_grid_logits: torch.Tensor, diffusion_weights: torch.Tensor) -> torch.Tensor:
+        """Update the logit at each mask location using the weighted differences from its eight neighbors on the same grid."""
+        height, width = mask_grid_logits.shape[-2:]
+        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / len(self.mask_edges)
+        for _ in range(self.num_steps):
+            padded_logits = F.pad(mask_grid_logits, (1, 1, 1, 1), mode="replicate")
+            logit_update = torch.zeros_like(mask_grid_logits)
+            for edge_index, (row_offset, col_offset) in enumerate(self.mask_edges):
+                row_start, col_start = 1 + row_offset, 1 + col_offset
+                neighbor_logits = padded_logits[..., row_start : row_start + height, col_start : col_start + width]
+                edge_weight = neighbor_weights[:, edge_index : edge_index + 1]
+                logit_update = logit_update + edge_weight * (neighbor_logits - mask_grid_logits)
+            mask_grid_logits = mask_grid_logits + logit_update
+        return mask_grid_logits
+
+
 class Molmo3GroundingMaskDecoder(nn.Module):
     """Computes segmentation mask scores from the mask queries of `<|SEG_MASK|>` tokens at each generation step."""
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.config = config
-        # The 8 neighbours each mask location diffuses with
-        self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+        self.diffusion = Molmo3MaskDiffusion(config)
 
     def forward(
         self, last_input_ids: torch.Tensor, mask_queries: torch.Tensor, state: Molmo3GroundingState
@@ -941,19 +966,20 @@ class Molmo3GroundingMaskDecoder(nn.Module):
         location_logits = (location_keys.float() @ location_query) / math.sqrt(location_keys.size(-1))
 
         mask_logits = pooled_patch_logits[:, None, None] + subpatch_logits[..., None] + location_logits
-        mask_logits = self.diffuse_pooled_mask_logits(mask_logits, batch_idx, image_encoder_output)
+        mask_logits = self.diffuse_pooled_mask_logits(
+            mask_logits, image_encoder_output.token_pooling[batch_idx], image_encoder_output.diffusion_weights
+        )
         return torch.where(image_encoder_output.pointable_mask[batch_idx][..., None], mask_logits.sigmoid(), -1.0)
 
     def diffuse_pooled_mask_logits(
-        self, mask_logits: torch.Tensor, batch_idx: int, image_encoder_output: Molmo3GroundingImageEncoderOutput
+        self, mask_logits: torch.Tensor, token_pooling: torch.Tensor, diffusion_weights: torch.Tensor
     ) -> torch.Tensor:
         """Diffuse one sequence's mask logits on each grid of mask locations, then return them in pooling order."""
         num_locations = mask_logits.shape[-1]
         locations_per_side = torch_int(num_locations**0.5)
-        patches_per_side = image_encoder_output.diffusion_weights.shape[-1] // locations_per_side
+        patches_per_side = diffusion_weights.shape[-1] // locations_per_side
         patches_per_grid = patches_per_side**2
 
-        token_pooling = image_encoder_output.token_pooling[batch_idx]
         valid_subpatches = token_pooling >= 0
         patch_indices = token_pooling[valid_subpatches]
         grid_indices, local_grid_indices = torch.unique(patch_indices // patches_per_grid, return_inverse=True)
@@ -965,32 +991,13 @@ class Molmo3GroundingMaskDecoder(nn.Module):
         patch_logits[local_patch_indices] = mask_logits[valid_subpatches]
         patch_logits = patch_logits.reshape(num_patch_grids, patches_per_side, patches_per_side, num_locations)
         mask_grid_logits = F.pixel_shuffle(patch_logits.permute(0, 3, 1, 2), locations_per_side)
-        mask_grid_logits = self.diffuse_mask_logits_on_grid(
-            mask_grid_logits, image_encoder_output.diffusion_weights[grid_indices]
-        )
+        mask_grid_logits = self.diffusion(mask_grid_logits, diffusion_weights[grid_indices])
 
         patch_logits = F.pixel_unshuffle(mask_grid_logits, locations_per_side)
         patch_logits = patch_logits.permute(0, 2, 3, 1).reshape(-1, num_locations)
         diffused_logits = mask_logits.clone()
         diffused_logits[valid_subpatches] = patch_logits[local_patch_indices]
         return diffused_logits
-
-    def diffuse_mask_logits_on_grid(
-        self, mask_grid_logits: torch.Tensor, diffusion_weights: torch.Tensor
-    ) -> torch.Tensor:
-        """Update the logit at each mask location using the weighted differences from its eight neighbors on the same grid."""
-        height, width = mask_grid_logits.shape[-2:]
-        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / len(self.mask_edges)
-        for _ in range(self.config.mask_diffusion_steps):
-            padded_logits = F.pad(mask_grid_logits, (1, 1, 1, 1), mode="replicate")
-            logit_update = torch.zeros_like(mask_grid_logits)
-            for edge_index, (row_offset, col_offset) in enumerate(self.mask_edges):
-                row_start, col_start = 1 + row_offset, 1 + col_offset
-                neighbor_logits = padded_logits[..., row_start : row_start + height, col_start : col_start + width]
-                edge_weight = neighbor_weights[:, edge_index : edge_index + 1]
-                logit_update = logit_update + edge_weight * (neighbor_logits - mask_grid_logits)
-            mask_grid_logits = mask_grid_logits + logit_update
-        return mask_grid_logits
 
 
 class Molmo3GroundingPointDecoder(nn.Module):
