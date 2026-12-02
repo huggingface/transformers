@@ -282,7 +282,8 @@ class Qwen3ForcedAlignerIntegrationTest(unittest.TestCase):
         fixture_name = Expectations(
             {
                 (None, None): "expected_timestamps_batched.json",
-                ("xpu", 5): "expected_timestamps_batched_xpu.json",
+                ("xpu", 5): "expected_timestamps_batched_xpu_rocm.json",
+                ("rocm", None): "expected_timestamps_batched_xpu_rocm.json",
             }
         ).get_expectation()
         path = self.fixtures_path / fixture_name
