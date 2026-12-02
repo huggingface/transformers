@@ -2383,8 +2383,9 @@ class Gemma4Model(Gemma4PreTrainedModel):
 
         if per_layer_inputs is None and self.config.get_text_config().hidden_size_per_layer_input:
             llm_inputs_embeds = None
+            # If the ids exist, we don't need the embeds to compute the PLE, and this `if` can cause issues with TP if the
+            # embed_tokens is sharded so we try to skip it
             if llm_input_ids is None:
-                # Recovering the ids from `inputs_embeds` needs the pad embedding at the multimodal positions
                 pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
                 multimodal_mask = multimodal_mask.to(inputs_embeds.device)
                 llm_inputs_embeds = torch.where(
