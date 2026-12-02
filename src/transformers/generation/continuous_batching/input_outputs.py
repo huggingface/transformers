@@ -221,7 +221,7 @@ class ContinuousBatchingIOs:
         )
         # For read index, the +T is because there are sentinel indices for seqlen_q when model uses a sliding window
 
-    def bytes_per_cache_token(self) -> int:
+    def _bytes_per_cache_token(self) -> int:
         """The bytes taken by the static tensors that grow with the number of tokens the cache can hold: the read
         indices and the attention masks, which have one column per cache token."""
         num_bytes = self.read_index_storage.size(0) * self.read_index_storage.element_size()
@@ -725,10 +725,10 @@ class ContinuousBatchingAsyncIOs:
         # The device IOs are reset on the current stream, which the H2D stream does not wait for
         synchronize_device(device)
 
-    def bytes_per_cache_token(self) -> int:
+    def _bytes_per_cache_token(self) -> int:
         """The bytes taken on the device by the static tensors that grow with the number of tokens the cache can hold,
         summed over both IO pairs. The host-side tensors live in pinned CPU memory and are not counted."""
-        return sum(io_pair.device_io.bytes_per_cache_token() for io_pair in self.io_pairs)
+        return sum(io_pair.device_io._bytes_per_cache_token() for io_pair in self.io_pairs)
 
     # These methods are simple wrapper dispatching to the current IO pair
     def get_cumulative_seqlens(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:

@@ -1267,12 +1267,12 @@ class ContinuousBatchingManager:
         # Prepare the probe's config and build it
         probe_config = deepcopy(self.continuous_batching_config)
         probe_config.cpu_offload_space = 0.0  # a CPU swap pool would fault the measurements
-        probe_config.num_blocks = ModelRunner.infer_probe_num_blocks(probe_config)
+        probe_config.num_blocks = ModelRunner._infer_probe_num_blocks(probe_config)
         try:
             probe = self._build_cache_and_batch_processor(cache_tensor_meta, probe_config)
 
             # The probe gives details about cache geometry
-            bytes_per_cache_token = probe.inputs_and_outputs.bytes_per_cache_token()
+            bytes_per_cache_token = probe.inputs_and_outputs._bytes_per_cache_token()
 
             # And if memory tracking is available, we can measure static and transient memory usage
             probe_static_bytes, pre_lm_head_peak, read_cost, lm_head_peak = None, 0.0, 0.0, 0.0
@@ -1284,7 +1284,7 @@ class ContinuousBatchingManager:
                     raise RuntimeError(f"The peak of allocated memory stopped being tracked on {self.model.device}.")
                 probe_static_bytes = memory_after_probe[0] - memory_before_probe[0]
                 # Transient cost, measured by running a few forwards
-                pre_lm_head_peak, read_cost, lm_head_peak = probe.model_runner.measure_batch_activations(self.model)
+                pre_lm_head_peak, read_cost, lm_head_peak = probe.model_runner._measure_batch_activations(self.model)
         # The probe is not bounded by `max_memory_percent`, so the device itself can run out of memory
         except torch.OutOfMemoryError as error:
             raise MemoryError(
@@ -1294,10 +1294,10 @@ class ContinuousBatchingManager:
             ) from error
 
         # If CUDA graphs are on, we reserve the memory needed for activation in one go to avoid fragmentation
-        scale = 1 + ModelRunner.graph_pool_slack if self.continuous_batching_config.cuda_graph_booleans[0] else 1
+        scale = 1 + ModelRunner._graph_pool_slack if self.continuous_batching_config.cuda_graph_booleans[0] else 1
         # Compute the number of sectors that fit in memory
         sizes = (pre_lm_head_peak * scale, read_cost * scale, lm_head_peak * scale)
-        num_sectors = probe.cache.max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *sizes)
+        num_sectors = probe.cache._max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *sizes)
 
         # Free the probe before the real cache is built, and run garbage collection if the allocated memory isnt freed
         del probe

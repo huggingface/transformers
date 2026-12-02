@@ -237,7 +237,7 @@ class PagedAttentionCache:
         )
         return allocator
 
-    def max_num_sectors(
+    def _max_num_sectors(
         self,
         available_bytes: int,
         probe_static_bytes: int | None,
