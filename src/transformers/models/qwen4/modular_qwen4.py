@@ -23,7 +23,13 @@ from ...modeling_outputs import BaseModelOutputWithPast
 from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
-from ..qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration, Qwen3_5Model
+from ..qwen3_5.modeling_qwen3_5 import (
+    Qwen3_5ForCausalLM,
+    Qwen3_5ForConditionalGeneration,
+    Qwen3_5ForSequenceClassification,
+    Qwen3_5Model,
+    Qwen3_5TextForSequenceClassification,
+)
 from ..qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
 from ..qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpPreTrainedModel,
@@ -377,6 +383,14 @@ class Qwen4ForConditionalGeneration(Qwen3_5ForConditionalGeneration):
         return super().forward(**super_kwargs)
 
 
+class Qwen4TextForSequenceClassification(Qwen3_5TextForSequenceClassification):
+    pass
+
+
+class Qwen4ForSequenceClassification(Qwen3_5ForSequenceClassification):
+    input_modalities = ("image", "video", "text")
+
+
 __all__ = [
     "Qwen4Config",
     "Qwen4TextConfig",
@@ -386,5 +400,7 @@ __all__ = [
     "Qwen4Model",
     "Qwen4ForCausalLM",
     "Qwen4ForConditionalGeneration",
+    "Qwen4TextForSequenceClassification",
+    "Qwen4ForSequenceClassification",
     "Qwen4PreTrainedModel",
 ]

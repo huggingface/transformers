@@ -31,7 +31,9 @@ if is_torch_available():
         Qwen4Config,
         Qwen4ForCausalLM,
         Qwen4ForConditionalGeneration,
+        Qwen4ForSequenceClassification,
         Qwen4Model,
+        Qwen4TextForSequenceClassification,
         Qwen4TextModel,
     )
 
@@ -39,6 +41,7 @@ if is_torch_available():
 class Qwen4TextModelTester(CausalLMModelTester):
     base_model_class = Qwen4TextModel
     causal_lm_class = Qwen4ForCausalLM
+    sequence_classification_class = Qwen4TextForSequenceClassification
 
     small_config_overrides = {
         "hidden_act": "silu",
@@ -140,6 +143,7 @@ class Qwen4VisionText2TextModelTester(VLMModelTester):
     base_model_class = Qwen4Model
     config_class = Qwen4Config
     conditional_generation_class = Qwen4ForConditionalGeneration
+    sequence_classification_class = Qwen4ForSequenceClassification
 
     small_config_overrides = {
         "num_key_value_heads": 1,

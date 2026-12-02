@@ -107,3 +107,13 @@ For a video, replace the image entry with `{"type": "video", "path": "/path/to/v
 
 [[autodoc]] Qwen4ForConditionalGeneration
     - forward
+
+## Qwen4ForSequenceClassification
+
+[[autodoc]] Qwen4ForSequenceClassification
+    - forward
+
+## Qwen4TextForSequenceClassification
+
+[[autodoc]] Qwen4TextForSequenceClassification
+    - forward
