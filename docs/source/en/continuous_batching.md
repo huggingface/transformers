@@ -420,7 +420,7 @@ model = AutoModelForCausalLM.from_pretrained(
 )
 ```
 
-Continuous batching runs faster with FlashAttention than with eager or SDPA, mostly because FlashAttention doesn't need an attention mask. If the model supports FlashAttention, a model loaded with `"eager"` or `"sdpa"` switches to FlashAttention 3, or to FlashAttention 2 when FlashAttention 3 isn't installed, and logs a warning. If neither version is installed, the backend doesn't change.
+Continuous batching runs faster with FlashAttention than with eager or SDPA, mostly because FlashAttention doesn't need an attention mask. If the model supports FlashAttention, a model loaded with `"eager"` or `"sdpa"` switches to FlashAttention 3, or to FlashAttention 2 when FlashAttention 3 isn't installed, and logs a warning. If neither version is installed, or the model isn't in `float16` or `bfloat16` (the only dtypes FlashAttention supports), the backend doesn't change.
 
 To keep eager or SDPA, for example when testing, set `auto_switch_to_flash=False` in [`ContinuousBatchingConfig`]. Whenever the backend stays `"eager"`, continuous batching runs `"paged|eager"` instead.
 
