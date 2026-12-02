@@ -33,6 +33,7 @@ from transformers.testing_utils import (
     CaptureLogger,
     Expectations,
     cleanup,
+    is_tensor_parallel_test,
     require_deterministic_for_accelerator,
     require_deterministic_for_xpu,
     require_torch,
@@ -45,8 +46,10 @@ from transformers.utils import ModelOutput
 
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...distributed_testing_utils import run_distributed
 from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...test_tensor_parallel_mixin import _test_tp_forward_impl
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -202,6 +205,41 @@ class Gemma4TextModelTest(CausalLMModelTest, unittest.TestCase):
 
         # Make sure we skipped correctly
         self.assertEqual(COUNTER, 1)
+        # Make sure outputs are the same
+        torch.testing.assert_close(out_skipped.logits, out_unskipped.logits)
+        torch.testing.assert_close(out_skipped.shared_kv_states, out_unskipped.shared_kv_states)
+
+    def test_kv_shared_prefill_truncation_without_per_layer_inputs(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config.num_hidden_layers = 4
+        config.layer_types = ["sliding_attention", "full_attention", "sliding_attention", "full_attention"]
+        config.num_kv_shared_layers = 2
+        config.hidden_size_per_layer_input = 0
+
+        model = Gemma4ForCausalLM(config)
+        model.eval()
+
+        input_ids = torch.randint(10, 60, (2, 14))
+        mask = torch.ones_like(input_ids)
+
+        counter = 0
+
+        def new_slice(*args, **kwargs):
+            nonlocal counter
+            counter += 1
+            self.assertIsNone(args[2])
+            # slice 1:5 to absorb self
+            return args[1:5]
+
+        with torch.no_grad():
+            out_skipped = model(input_ids, mask, logits_to_keep=1)
+            with patch(
+                "transformers.models.gemma4.modeling_gemma4.Gemma4TextModel._maybe_slice_kv_shared_inputs", new_slice
+            ):
+                out_unskipped = model(input_ids, mask, logits_to_keep=1)
+
+        # Make sure we skipped correctly
+        self.assertEqual(counter, 1)
         # Make sure outputs are the same
         torch.testing.assert_close(out_skipped.logits, out_unskipped.logits)
         torch.testing.assert_close(out_skipped.shared_kv_states, out_unskipped.shared_kv_states)
@@ -543,6 +581,23 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
                 num_frames_per_video=num_frames_per_video,
             )
         torch.testing.assert_close(output.logits, expected.logits)
+
+    @is_tensor_parallel_test
+    def test_tp_forward_with_per_layer_inputs(self):
+        # Per-layer inputs built from input ids must not read `embed_tokens.weight`, which tensor parallelism shards
+        if torch_device != "cpu":
+            self.skipTest("The tensor parallel test spawns gloo ranks on CPU")
+        # Dense, like the checkpoints with per-layer inputs (E2B, E4B)
+        config = Gemma4Vision2TextModelTester(self, enable_moe_block=False).get_config()
+        text_config = config.text_config
+        text_config.vocab_size += text_config.vocab_size % 2
+        text_config.vocab_size_per_layer_input = text_config.vocab_size
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            set_seed(42)
+            Gemma4ForConditionalGeneration(config).save_pretrained(tmp_dir, save_original_format=True)
+            run_distributed(world_size=2, backend="gloo")(_test_tp_forward_impl)(
+                tmp_dir, Gemma4ForConditionalGeneration, 1e-5, 1e-5
+            )
 
     def test_vision_axial_rope(self):
         # override -> model shipped weirdly to from the start, pos IDs have actual batch dim
