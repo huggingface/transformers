@@ -971,6 +971,33 @@ class ModelUtilsTest(TestCasePlus):
                 for p1, p2 in zip(model.parameters(), new_model.parameters()):
                     torch.testing.assert_close(p1, p2)
 
+    def test_checkpoint_sharding_rejects_path_traversal(self):
+        config = BertConfig(
+            vocab_size=16,
+            hidden_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            intermediate_size=8,
+            max_position_embeddings=8,
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo = os.path.join(tmp_dir, "repo")
+            outside_dir = os.path.join(tmp_dir, "outside")
+            BertModel(config).save_pretrained(repo, max_shard_size="1kB")
+            BertModel(config).save_pretrained(outside_dir, max_shard_size="1kB")
+
+            index_file = os.path.join(repo, SAFE_WEIGHTS_INDEX_NAME)
+            with open(index_file, encoding="utf-8") as f:
+                index = json.load(f)
+
+            # Both of these point at real shards, so without a check the repo would load the outside model's weights
+            for bad_dir in [os.path.join("..", "outside"), outside_dir]:
+                bad_weight_map = {key: os.path.join(bad_dir, shard) for key, shard in index["weight_map"].items()}
+                with open(index_file, "w", encoding="utf-8") as f:
+                    json.dump({**index, "weight_map": bad_weight_map}, f)
+                with self.assertRaises(ValueError):
+                    BertModel.from_pretrained(repo)
+
     def test_transformers_weights_config_field_rejects_path_traversal(self):
         config = BertConfig(
             vocab_size=16,
@@ -2707,7 +2734,7 @@ class ModelUtilsTest(TestCasePlus):
 
         The signature check is driven directly, so this needs neither the kernel nor the hardware to be available.
         """
-        from kernels.layer.layer import _validate_layer
+        from kernels._internals.layer.layer import _validate_layer
 
         from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
@@ -3242,6 +3269,38 @@ class TestAttentionImplementation(unittest.TestCase):
             model._check_and_adjust_attn_implementation("kernels-community/flash-attn3")
 
         self.assertIn("BaseModel does not support Flash Attention yet", str(cm.exception))
+
+    @require_kernels
+    @require_torch_gpu
+    def test_set_flash_kernel_on_sub_config(self):
+        # A Hub kernel set on a sub-config only must be loaded, as when it is passed to `from_pretrained`
+        from transformers import Gemma3Config, Gemma3ForConditionalGeneration
+
+        config = Gemma3Config(
+            text_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 16,
+                "vocab_size": 300,
+            },
+            vision_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "image_size": 28,
+                "patch_size": 14,
+            },
+            mm_tokens_per_image=1,
+        )
+        model = Gemma3ForConditionalGeneration(config)
+        kernel = FLASH_ATTN_KERNEL_FALLBACK["flash_attention_2"]
+        model.set_attn_implementation({"text_config": kernel})
+
+        self.assertEqual(model.config.text_config._attn_implementation, kernel)
 
     def test_registered_experts_implementation_is_valid(self):
         from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS

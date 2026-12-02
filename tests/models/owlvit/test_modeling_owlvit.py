@@ -231,10 +231,12 @@ class OwlViTTextModelTester(ModelTesterConfigMixin):
 
     def prepare_config_and_inputs(self):
         # The text model pools at `input_ids.argmax(-1)` (the EOS token has the highest id). Put a unique highest id at
-        # the last position, so the pooled token never lands on the left-padded positions used in
-        # `test_eager_matches_sdpa_inference`: such a token attends to nothing (causal mask) and eager/SDPA diverge.
+        # the second to last position, so the pooled token is neither on the left-padded positions used in
+        # `test_eager_matches_sdpa_inference` (such a token attends to nothing with the causal mask) nor on the masked
+        # last position of `test_flash_attn_2_inference_equivalence_right_padding`: the outputs at masked positions are
+        # not defined, so eager/SDPA/flash attention diverge there.
         input_ids = ids_tensor([self.batch_size * self.num_queries, self.seq_length], self.vocab_size - 1)
-        input_ids[:, -1] = self.vocab_size - 1
+        input_ids[:, -2] = self.vocab_size - 1
         input_mask = None
 
         if self.use_input_mask:
