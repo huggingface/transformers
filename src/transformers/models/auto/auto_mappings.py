@@ -1499,7 +1499,6 @@ IMAGE_PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("mobilenet_v2", {"pil": "MobileNetV2ImageProcessorPil", "torchvision": "MobileNetV2ImageProcessor"}),
         ("mobilevit", {"pil": "MobileViTImageProcessorPil", "torchvision": "MobileViTImageProcessor"}),
         ("molmo2", {"torchvision": "Molmo2ImageProcessor"}),
-        ("molmo3", {"torchvision": "Molmo3ImageProcessor"}),
         ("muse_glimmer", {"torchvision": "MuseGlimmerImageProcessor"}),
         ("nemotron_h_omni", {"torchvision": "NemotronH_Omni_Reasoning_V3ImageProcessor"}),
         ("neomme", {"torchvision": "NeoMMEImageProcessor"}),
