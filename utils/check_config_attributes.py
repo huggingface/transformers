@@ -156,6 +156,7 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     # Consumed by config logic: `mlp_ratio` sets `intermediate_size`.
     "Inkling2VisionConfig": ["mlp_ratio"],
+    "Inkling2LoopTextConfig": ["hidden_act"],
     "FalconMambaConfig": ["expand"],
     "FSMTConfig": ["langs", "common_kwargs", "early_stopping", "length_penalty", "max_length", "num_beams"],
     "GPTNeoConfig": ["attention_types"],
@@ -217,6 +218,10 @@ SPECIAL_CASES_TO_ALLOW = {
         "temporal_patch_size",
     ],
     "Cohere2MoeConfig": ["rope_scaling", "sliding_window_pattern"],
+    "ErgoConfig": [
+        "global_attention_every_n_layers",  # used to derive layer_types
+        "num_dense_blocks",  # used to derive mlp_layer_types
+    ],
     "CsmConfig": ["tie_codebooks_embeddings"],
     "DeepseekV2Config": ["norm_topk_prob"],
     "DeepseekV4Config": [
@@ -341,6 +346,9 @@ SPECIAL_CASES_TO_ALLOW = {
     "UnlimitedOcrTextConfig": ["sliding_window"],  # only used for cache init
     # Use the DeepseekV3 implementation, which the auto mappings point to
     "SarvamMLAConfig": True,
+    # Use the GLM-4-MoE implementation, which the auto mappings point to
+    "SarvamMoEConfig": True,
+    "Param2MoeConfig": True,
 }
 
 # Common and important attributes, even if they do not always appear in the modeling files (can be a regex pattern)
