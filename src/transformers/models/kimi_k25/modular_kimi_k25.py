@@ -407,6 +407,8 @@ class Kimi_K25VisionModel(Kimi_K25PreTrainedModel):
         destination_index, frame_weight, num_merged_tokens = get_vision_temporal_merge_index(
             grid_thw, kernel_height, kernel_width, kwargs=kwargs
         )
+        destination_index = destination_index.to(hidden_states.device)
+        frame_weight = frame_weight.to(hidden_states.device)
         kernel_size = kernel_height * kernel_width
         pooled_states = hidden_states.new_zeros(
             num_merged_tokens * kernel_size, hidden_states.shape[-1], dtype=torch.float32

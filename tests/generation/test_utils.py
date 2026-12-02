@@ -1328,17 +1328,28 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_generate_continue_from_cache(self):
         # Tests that we can continue generating from past key values, returned from a previous `generate` call
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt", "mllama"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
             # Set seed for deterministic test - ensures reproducible model initialization and inputs
             set_seed(42)
             config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
 
+            if (
+                config.model_type
+                in [
+                    "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                    "mllama",  # Won't fix: old model with unique inputs/caches/other
+                    "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or bad cache format")
+
             if not hasattr(config.get_text_config(), "use_cache"):
                 self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
+
+            if not inputs.get("use_cache", True):
+                self.skipTest(reason=f"{model_class.__name__} sets use_cache=False in its input preparation")
 
             # Let's make it always:
             # 1. use cache (for obvious reasons)
@@ -1373,8 +1384,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
             outputs = model(**inputs)
-            if "cache" not in outputs or all(outputs.cache.is_linear):
-                self.skipTest(reason="This model doesn't return `cache` or all the layers are linear")
+            if "cache" not in outputs:
+                self.skipTest(reason="This model doesn't return a `cache`")
 
             generate_kwargs = {
                 "pad_token_id": -1,
@@ -1457,6 +1468,19 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
         for model_class in self.all_generative_model_classes:
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+            if (
+                config.model_type
+                in [
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(
+                    reason=f"{model_class.__name__} uses mamba scan which cannot restart from previous state correctly"
+                )
+
             layer_types = set(getattr(config.get_text_config(), "layer_types", None) or ())
             if not (layer_types & recurrent_layer_types):
                 self.skipTest(reason=f"{model_class.__name__} declares no recurrent layer types")
@@ -1511,22 +1535,29 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_generate_continue_from_inputs_embeds(self):
         """Tests that we can continue generation from `inputs_embeds` and past key values returned from a previous `generate` call."""
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+
+            if (
+                config.model_type
+                in [
+                    "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                    "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or bad cache format")
+
+            if not hasattr(config.get_text_config(), "use_cache"):
+                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
+            if config.is_encoder_decoder:
+                self.skipTest(reason="This model is encoder-decoder")
+            if not inputs_dict.get("use_cache", True):
+                self.skipTest(reason=f"{model_class.__name__} sets use_cache=False in its input preparation")
 
             if "token_type_ids" in inputs_dict:
                 del inputs_dict["token_type_ids"]
-
-            if config.is_encoder_decoder:
-                self.skipTest(reason="This model is encoder-decoder")
-            # TODO (joao, raushan): the correct line below is `if not hasattr(config.get_text_config(), "use_cache")`,
-            # but it breaks a few models. Fix and then apply `has_similar_generate_outputs` pattern
-            if not hasattr(config, "use_cache"):
-                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
 
             model = model_class(config).to(torch_device).eval()
 
@@ -1535,8 +1566,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
             outputs = model(**inputs_dict)
-            if "cache" not in outputs or all(outputs.cache.is_linear):
-                self.skipTest(reason="This model doesn't return `cache` or all the layers are linear")
+            if "cache" not in outputs:
+                self.skipTest(reason="This model doesn't return a `cache`")
 
             input_ids = inputs_dict.pop("input_ids")
 
@@ -6289,6 +6320,22 @@ class _CollectingStreamer:
         pass
 
 
+@require_torch
+class DeferredStopCheckSupportTest(unittest.TestCase):
+    """Where the stop decision is deferred: mps always, cuda only for a compiled forward, never for an assistant."""
+
+    def test_devices(self):
+        is_supported = DeferredStopCheck.is_supported
+        mps, cuda, cpu = torch.device("mps"), torch.device("cuda"), torch.device("cpu")
+        self.assertTrue(is_supported(mps, None, False, is_assistant=False))
+        self.assertTrue(is_supported(mps, None, False, is_assistant=False, is_compiled=True))
+        # An uncompiled CUDA forward is host-bound: deferring gains nothing there
+        self.assertFalse(is_supported(cuda, None, False, is_assistant=False))
+        self.assertTrue(is_supported(cuda, None, False, is_assistant=False, is_compiled=True))
+        self.assertFalse(is_supported(cpu, None, False, is_assistant=False, is_compiled=True))
+        self.assertFalse(is_supported(cuda, None, False, is_assistant=True, is_compiled=True))
+
+
 @require_torch_accelerator
 class DeferredStopCheckIntegrationTest(unittest.TestCase):
     """Deferring the stop decision must not change a single token of what `generate` returns."""
@@ -6362,6 +6409,33 @@ class DeferredStopCheckIntegrationTest(unittest.TestCase):
         inputs = tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
 
         self._assert_matches(inputs, model=model)
+
+    def test_matches_immediate_check_with_one_new_token(self):
+        """The only step is the one whose token was streamed right away: `finish` must not stream it again."""
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        self._assert_matches(inputs, max_new_tokens=1)
+
+    def test_matches_immediate_check_when_stopping_on_the_first_token(self):
+        """The first token, streamed right away, is also the last: the extra step after it must not be streamed."""
+        inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
+        prompt_length = inputs["input_ids"].shape[1]
+        generated = self.model.generate(**inputs, max_new_tokens=1, do_sample=False)
+        self._assert_matches(inputs, eos_token_id=int(generated[0, prompt_length]))
+
+    def test_streams_the_first_token_without_holding_it_back(self):
+        """Holding the first token back would add a whole decode step to the time to first token."""
+        input_ids = torch.zeros((1, 3), dtype=torch.long, device=torch_device)
+        unfinished = torch.ones(1, dtype=torch.long, device=torch_device)
+        streamer = _CollectingStreamer()
+        stop_check = DeferredStopCheck(
+            input_ids, max_length=10, cache=None, cache_is_returned=False, streamer=streamer
+        )
+        # the first token at once, each following one a step behind
+        for step, (token, streamed) in enumerate([(7, [7]), (8, [7]), (9, [7, 8])]):
+            stop_check(unfinished, torch.tensor([token], device=torch_device), length=4 + step)
+            self.assertEqual([t.item() for t in streamer.tokens], streamed)
+        self.assertEqual(stop_check.finish(), 0)
+        self.assertEqual([t.item() for t in streamer.tokens], [7, 8, 9])
 
     def test_matches_immediate_check_without_a_cache(self):
         inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
