@@ -25,6 +25,7 @@ from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...masking_utils import (
     _preprocess_mask_arguments,
     blockwise_overlay,
+    create_bidirectional_mask,
     create_causal_mask,
     create_masks_for_generate,
     create_sliding_window_causal_mask,
@@ -506,12 +507,14 @@ class Gemma3TextModel(Gemma2Model):
 
             # Flash Attention already runs non-causal, with the same symmetric window on sliding layers
             if self.config.use_bidirectional_attention and not is_flash_attention_requested(self.config):
-                mask_kwargs["or_mask_function"] = lambda *args: torch.tensor(True, dtype=torch.bool)
                 sliding_mask_kwargs["or_mask_function"] = _bidirectional_window_overlay(self.config.sliding_window)
 
             # Create the masks
+            create_full_mask = (
+                create_bidirectional_mask if self.config.use_bidirectional_attention else create_causal_mask
+            )
             causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
+                "full_attention": create_full_mask(**mask_kwargs),
                 "sliding_attention": create_sliding_window_causal_mask(**sliding_mask_kwargs),
             }
 
