@@ -15,6 +15,7 @@
 import copy
 import functools
 import inspect
+import math
 import os
 import warnings
 from collections import deque
@@ -34,6 +35,7 @@ from ..cache_utils import (
     EncoderDecoderCache,
     QuantizedCache,
     StaticCache,
+    StaticLayer,
 )
 from ..configuration_utils import get_head_shapes
 from ..distributed.fsdp import is_fsdp_managed_module
@@ -514,6 +516,154 @@ class DeferredStopCheck(StopCheck):
                 if hasattr(layer, "record_past"):
                     layer.record_past = False
         return steps_to_undo
+
+
+class DecodingStep:
+    """
+    Runs each iteration of the decoding loop as a single compiled call, when `generate` compiles with a static cache.
+
+    Compiling only the forward leaves the rest of the loop in Python: the next inputs, the logits processors, the token
+    selection, and the `torch.cat` calls. On small models, this costs about as much as the forward itself.
+    Here, the whole iteration is compiled, and its state lives in static buffers updated in-place, so that CUDA graphs
+    can be replayed without re-recording. The buffers are kept on the model and reused across `generate` calls.
+    """
+
+    # Processors that never read `input_ids`, as its buffer holds tokens that are not generated yet
+    WARPERS = (TemperatureLogitsWarper, TopKLogitsWarper, TopPLogitsWarper, MinPLogitsWarper)
+    # Processors that only read the length of `input_ids`
+    MIN_LENGTH_PROCESSORS = (MinLengthLogitsProcessor, MinNewTokensLengthLogitsProcessor)
+    # Scalar parameters passed as tensors, so that a new value does not trigger a recompilation
+    TENSOR_PARAMETERS = {
+        TemperatureLogitsWarper: "temperature",
+        TopPLogitsWarper: "top_p",
+        MinPLogitsWarper: "min_p",
+        MinLengthLogitsProcessor: "min_length",
+        MinNewTokensLengthLogitsProcessor: "min_length",
+    }
+
+    def __init__(
+        self,
+        model,
+        input_ids,
+        model_kwargs,
+        logits_processor,
+        stopping_criteria,
+        unfinished_sequences,
+        pad_token_id,
+        do_sample,
+        compile_config,
+    ):
+        batch_size, length = input_ids.shape
+        device = input_ids.device
+        self.model = model
+        self.cache = model_kwargs["cache"]
+        self.model_kwargs = {
+            key: value for key, value in model_kwargs.items() if key not in ("cache", "attention_mask", "position_ids")
+        }
+        self.pad_token_id = pad_token_id
+        self.do_sample = do_sample
+        self.logits_processor = [self._prepare_processor(processor, device) for processor in logits_processor]
+
+        # One set of buffers per batch size and cache, so that a new prompt does not trigger re-recording
+        cache_length = self.cache.layers[0].max_cache_len
+        buffers = model.__dict__.setdefault("_decoding_step_buffers", {})
+        key = (batch_size, cache_length, device)
+        if key not in buffers:
+            # The last generated token is never fed back to the model, so it needs one more slot than the cache
+            buffers[key] = {
+                "sequences": torch.zeros(batch_size, cache_length + 1, dtype=torch.long, device=device),
+                "attention_mask": torch.zeros(batch_size, cache_length + 1, dtype=torch.long, device=device),
+                "tokens": torch.zeros(batch_size, 1, dtype=torch.long, device=device),
+                "position_ids": torch.zeros(batch_size, 1, dtype=torch.long, device=device),
+                "length": torch.zeros(1, dtype=torch.long, device=device),
+                "unfinished_sequences": torch.zeros(batch_size, dtype=torch.long, device=device),
+            }
+            for buffer in buffers[key].values():
+                torch._dynamo.mark_static_address(buffer)
+        self.__dict__.update(buffers[key])
+        self.sequences[:, :length] = input_ids
+        self.tokens.copy_(input_ids[:, -1:])
+        self.attention_mask.zero_()
+        # The attention mask is dropped by `generate` when there is no padding
+        attention_mask = model_kwargs.get("attention_mask")
+        self.attention_mask[:, :length] = 1 if attention_mask is None else attention_mask
+        self.position_ids.copy_(model_kwargs["position_ids"][:, -1:])
+        self.length.fill_(length)
+        self.unfinished_sequences.copy_(unfinished_sequences)
+
+        # With the default criteria, the eos check runs on the device and the max length check on the host
+        self.stopping_criteria = stopping_criteria
+        criteria = {type(criterion) for criterion in stopping_criteria}
+        self.stops_in_step = criteria <= {EosTokenCriteria, MaxLengthCriteria}
+        self.eos_token_id = None
+        if self.stops_in_step and EosTokenCriteria in criteria:
+            eos_criterion = next(c for c in stopping_criteria if isinstance(c, EosTokenCriteria))
+            self.eos_token_id = eos_criterion.eos_token_id.to(device)
+
+        compile_config = compile_config or model._default_compile_config()
+        if getattr(model, "_decoding_step_config", None) != compile_config:
+            model._decoding_step_config = compile_config
+            model._compiled_decoding_step = torch.compile(model._decoding_step, **compile_config.to_dict())
+        self.compiled_step = model._compiled_decoding_step
+
+    @staticmethod
+    def _prepare_processor(processor, device):
+        """Copy the processor with its scalar parameter as a tensor, see `TENSOR_PARAMETERS`."""
+        name = DecodingStep.TENSOR_PARAMETERS.get(type(processor))
+        if name is None:
+            return processor
+        processor = copy.copy(processor)
+        if isinstance(processor, MinNewTokensLengthLogitsProcessor):
+            processor.min_length = processor.prompt_length_to_skip + processor.min_new_tokens
+        setattr(processor, name, torch.tensor(getattr(processor, name), device=device))
+        return processor
+
+    @staticmethod
+    def is_supported(model, cache, model_kwargs, logits_processor, generation_config, synced_gpus) -> bool:
+        """
+        Whether the decoding loop can run as compiled steps. It requires:
+        - a decoder-only model with the default inputs and masks preparation
+        - a static cache with only full attention layers
+        - no outputs to record at each step
+        - logits processors reading at most the length of `input_ids`
+        """
+        position_ids = model_kwargs.get("position_ids")
+        other_tensor_inputs = any(
+            isinstance(value, torch.Tensor)
+            for key, value in model_kwargs.items()
+            if key not in ("cache", "attention_mask", "position_ids", *MULTIMODAL_INPUTS_TO_DROP_OUTSIDE_PREFILL)
+        )
+        return (
+            not model.config.is_encoder_decoder
+            and type(model).prepare_inputs_for_generation is GenerationMixin.prepare_inputs_for_generation
+            and not hasattr(model, "create_masks_for_generate")
+            and not generation_config.is_assistant
+            and not synced_gpus
+            and not generation_config.return_dict_in_generate
+            and type(cache) is StaticCache
+            and all(type(layer) is StaticLayer for layer in cache.layers)
+            and position_ids is not None
+            and position_ids.ndim == 2
+            and all(type(p) in DecodingStep.WARPERS + DecodingStep.MIN_LENGTH_PROCESSORS for p in logits_processor)
+            and not other_tensor_inputs
+        )
+
+    def __call__(self, input_ids: torch.LongTensor) -> tuple[torch.LongTensor, torch.LongTensor]:
+        """Generate the next token, and return the new `input_ids` and `unfinished_sequences`."""
+        self.compiled_step(
+            self,
+            self.logits_processor,
+            self.pad_token_id,
+            self.eos_token_id,
+            self.do_sample,
+            self.model_kwargs,
+        )
+        input_ids = self.sequences[:, : input_ids.shape[1] + 1]
+        if not self.stops_in_step:
+            self.unfinished_sequences &= ~self.stopping_criteria(input_ids, None)
+        elif input_ids.shape[1] >= (self.stopping_criteria.max_length or math.inf):
+            return input_ids, torch.zeros_like(self.unfinished_sequences)
+        return input_ids, self.unfinished_sequences
 
 
 class GenerationMixin(ContinuousMixin):
@@ -3135,6 +3285,41 @@ class GenerationMixin(ContinuousMixin):
 
         return input_ids
 
+    def _decoding_step(
+        self, state: "DecodingStep", logits_processor, pad_token_id, eos_token_id, do_sample, model_kwargs
+    ):
+        """One iteration of the decoding loop, on the buffers of `state`. It is compiled as a whole by `DecodingStep`."""
+        cache = state.cache
+        model_inputs = self.prepare_inputs_for_generation(
+            state.tokens,
+            next_sequence_length=1,
+            cache=cache,
+            attention_mask=state.attention_mask[:, : cache.layers[0].max_cache_len],
+            position_ids=state.position_ids,
+            **model_kwargs,
+        )
+        scores = self(**model_inputs, return_dict=True).logits[:, -1].to(torch.float32)
+        for processor in logits_processor:
+            if type(processor) in DecodingStep.MIN_LENGTH_PROCESSORS:
+                # Same rule as the processor, but with the length on the device instead of `input_ids.shape`
+                is_eos = torch.isin(torch.arange(scores.shape[-1], device=scores.device), processor.eos_token_id)
+                scores = torch.where(is_eos & (state.length < processor.min_length), -math.inf, scores)
+            else:
+                scores = processor(state.sequences, scores)
+        if do_sample:
+            next_tokens = torch.multinomial(nn.functional.softmax(scores, dim=-1), num_samples=1).squeeze(1)
+        else:
+            next_tokens = torch.argmax(scores, dim=-1)
+        if pad_token_id is not None:
+            next_tokens = next_tokens * state.unfinished_sequences + pad_token_id * (1 - state.unfinished_sequences)
+        if eos_token_id is not None:
+            state.unfinished_sequences.copy_(state.unfinished_sequences & ~torch.isin(next_tokens, eos_token_id))
+        state.tokens.copy_(next_tokens[:, None])
+        state.sequences.index_copy_(1, state.length, state.tokens)
+        state.attention_mask.index_fill_(1, state.length, 1)
+        state.position_ids.add_(1)
+        state.length.add_(1)
+
     def _sample(
         self: "GenerativePreTrainedModel",
         input_ids: torch.LongTensor,
@@ -3242,8 +3427,29 @@ class GenerationMixin(ContinuousMixin):
         else:
             stop_check = StopCheck(streamer)
 
+        # When possible, all the decoding steps after the prefill are compiled as a whole, not only the forward
+        use_decoding_step = is_compiled and DecodingStep.is_supported(
+            self, cache, model_kwargs, logits_processor, generation_config, synced_gpus
+        )
+        decoding_step = None
         with self._optimize_model_for_decode():
             while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
+                if use_decoding_step and prefill_consumed:
+                    if decoding_step is None:
+                        decoding_step = DecodingStep(
+                            self,
+                            input_ids,
+                            model_kwargs,
+                            logits_processor,
+                            stopping_criteria,
+                            unfinished_sequences,
+                            pad_token_id if has_eos_stopping_criteria else None,
+                            do_sample,
+                            generation_config.compile_config,
+                        )
+                    input_ids, unfinished_sequences = decoding_step(input_ids)
+                    this_peer_finished = stop_check(unfinished_sequences, input_ids[:, -1], input_ids.shape[1])
+                    continue
                 if prefill_consumed:
                     next_sequence_length = 1 if model_kwargs["use_cache"] else None
                     model_inputs = self.prepare_inputs_for_generation(
@@ -3322,6 +3528,9 @@ class GenerationMixin(ContinuousMixin):
                     decoder_hidden_states,
                 )
             )
+        if decoding_step is not None:
+            # `input_ids` is a view of the step's buffers, which are reused on the next call
+            input_ids = input_ids.clone()
 
         if streamer is not None:
             streamer.end()
