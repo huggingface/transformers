@@ -196,7 +196,7 @@ class AutoExpertsTest(unittest.TestCase):
         # ROCm's grouped matmul syncs by default even in bf16, while MI300 reports a Hopper-like compute capability
         _best_experts_implementation.cache_clear()
         with (
-            patch("torch.version.hip", "7.0"),
+            patch("transformers.integrations.moe.get_device_type", return_value="rocm"),
             patch("torch.cuda.get_device_capability", return_value=(9, 4)),
             patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True),
         ):

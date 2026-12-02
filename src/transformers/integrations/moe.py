@@ -21,6 +21,7 @@ from typing import Literal
 from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import (
+    get_device_type,
     is_cuda_stream_capturing,
     is_exporting,
     is_torch_available,
@@ -644,7 +645,7 @@ def _best_experts_implementation(
     gradients, tracing or compilation (with no host work left to save) force `grouped_mm`.
     """
     native_grouped_mm = (
-        torch.version.hip is None
+        get_device_type(device) == "cuda"
         and torch.cuda.get_device_capability(device)[0] in (9, 10)
         and dtype == torch.bfloat16
     )
