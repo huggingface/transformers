@@ -1192,31 +1192,24 @@ class Molmo3Grounding(nn.Module):
         )
 
 
-class Molmo3GroundingDecoder(nn.Module):
-    """Resolves grounding queries against the cached image features at each generation step."""
+class Molmo3GroundingMaskDecoder(nn.Module):
+    """Computes segmentation mask scores from the mask queries of `<|SEG_MASK|>` tokens at each generation step."""
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.config = config
-        # Logit of the choices that are ruled out. Finite, so that a center can still choose a patch when all are masked.
-        self.masked_logit_value = -1e6
         # The 8 neighbours each mask location diffuses with
         self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
     def forward(
-        self,
-        last_input_ids: torch.Tensor,
-        grounding_queries: tuple[torch.Tensor, ...],
-        state: Molmo3GroundingState,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[int, torch.Tensor]]:
-        grounding_indices, end_of_list_probs = self.compute_grounding_indices(last_input_ids, grounding_queries, state)
-        mask_queries = grounding_queries[-1]
+        self, last_input_ids: torch.Tensor, mask_queries: torch.Tensor, state: Molmo3GroundingState
+    ) -> dict[int, torch.Tensor]:
+        """Mask scores on CPU for each sequence whose current token is `<|SEG_MASK|>`, keyed by batch index."""
         mask_batch_indices = (last_input_ids == self.config.seg_mask_id).nonzero(as_tuple=True)[0]
-        mask_scores = {
+        return {
             batch_idx: self.mask_scores(mask_queries[batch_idx], batch_idx, state).cpu()
             for batch_idx in mask_batch_indices.tolist()
         }
-        return grounding_indices, end_of_list_probs, mask_scores
 
     def mask_scores(
         self,
@@ -1233,6 +1226,7 @@ class Molmo3GroundingDecoder(nn.Module):
         cos, sin = image_encoder_output.pooled_patch_position_embeddings
         index = (batch_idx, grounding_state.pooled_patch_index[batch_idx])
         pooled_patch_query = apply_grounding_rotary_pos_emb(pooled_patch_query, cos[index], sin[index])
+
         pooled_patch_keys = image_encoder_output.pooled_patch_keys[batch_idx]
 
         subpatch_keys = image_encoder_output.subpatch_keys[batch_idx]
@@ -1294,10 +1288,23 @@ class Molmo3GroundingDecoder(nn.Module):
             mask_grid_logits = mask_grid_logits + logit_update
         return mask_grid_logits
 
-    def compute_grounding_indices(
+
+class Molmo3GroundingPointDecoder(nn.Module):
+    """Selects a pooled patch, a subpatch and a location from the point queries of grounding tokens at each
+    generation step."""
+
+    def __init__(self, config: Molmo3Config):
+        super().__init__()
+        self.config = config
+        # Logit of the choices that are ruled out. Finite, so that a center can still choose a patch when all are masked.
+        self.masked_logit_value = -1e6
+
+    def forward(
         self,
         last_input_ids: torch.Tensor,
-        grounding_queries: tuple[torch.Tensor, ...],
+        patch_queries: torch.Tensor,
+        subpatch_queries: torch.Tensor,
+        location_logits: torch.Tensor,
         state: Molmo3GroundingState,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the (patch, subpatch, location) choices and the end-of-list probability for each sequence.
@@ -1306,7 +1313,6 @@ class Molmo3GroundingDecoder(nn.Module):
         tokens that cannot end a list. Missing indices are -1.
         """
         config = self.config
-        patch_queries, subpatch_queries, location_logits, _ = grounding_queries
         grounding_indices = last_input_ids.new_full((last_input_ids.shape[0], 3), -1, dtype=torch.long)
         end_of_list_probs = torch.full(last_input_ids.shape, -1.0, device=last_input_ids.device, dtype=torch.float32)
 
@@ -1410,7 +1416,8 @@ class Molmo3Model(Molmo3PreTrainedModel):
         self.grounding_subpatch_proj = Molmo3GroundingSubpatchProjector(config)
         self.grounding_embed = Molmo3GroundingEmbedding(config)
         self.grounding = Molmo3Grounding(config)
-        self.grounding_decoder = Molmo3GroundingDecoder(config)
+        self.grounding_point_decoder = Molmo3GroundingPointDecoder(config)
+        self.grounding_mask_decoder = Molmo3GroundingMaskDecoder(config)
         self.post_init()
 
     @can_return_tuple

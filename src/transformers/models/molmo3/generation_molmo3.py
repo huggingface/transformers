@@ -370,9 +370,11 @@ class Molmo3GenerationMixin(GenerationMixin):
         if state.image_encoder_output is None or last_input_ids is None:
             return
 
-        grounding_indices, end_of_list_probs, mask_scores = self.model.grounding_decoder(
-            last_input_ids, grounding_outputs.queries, state
+        patch_queries, subpatch_queries, location_logits, mask_queries = grounding_outputs.queries
+        grounding_indices, end_of_list_probs = self.model.grounding_point_decoder(
+            last_input_ids, patch_queries, subpatch_queries, location_logits, state
         )
+        mask_scores = self.model.grounding_mask_decoder(last_input_ids, mask_queries, state)
         state.update(self.config, last_input_ids, grounding_indices, end_of_list_probs, mask_scores)
 
     def _update_model_kwargs_for_generation(self, outputs, model_kwargs, is_encoder_decoder=False, num_new_tokens=1):
