@@ -64,6 +64,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM basic correctness and examples (GPU)"
+    if: false  # [Temporary] trial of the next job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -114,6 +115,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM transformers backend (GPU)"
+    if: false  # [Temporary] trial of the next job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -163,6 +165,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM Transformers backend multimodal generation (GPU, ${{ matrix.modality }})"
+    if: false  # [Temporary] trial of the next job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -199,6 +202,44 @@ jobs:
         run: |
           pytest -v -s -rfEs "tests/models/multimodal/generation/test_transformers_${MODALITY}.py"
 
+  # Same command as vLLM's Buildkite step "Language Models (Standard)" (test_areas/models_language.yaml; it runs on a 18 GB
+  # H200 MIG slice, so it fits on the A10G): language generation / pooling models marked `core_model`.
+  vllm-gpu-test-language:
+    permissions:
+      contents: read
+    name: "Test vLLM language models (GPU, core_model)"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+          # sentence-transformers: reference models of the pooling tests (tests/conftest.py)
+          # mteb: the MTEB pooling tests; peft: remote code of jina-embeddings-v5 (both listed in vLLM's requirements/test/cuda.in)
+          # pytest-asyncio: async tests
+          extra-packages: sentence-transformers mteb[bm25s]>=2,<3 peft pytest-asyncio
+
+      - name: "Test: language models (core_model)"
+        working-directory: vllm
+        run: |
+          pytest -v -s -rfEs tests/models/language -m core_model -k 'not slow_test'
+
   # Runs after all test jobs (even on failure) and produces structured JSON
   # reports of failing tests, new failures vs the previous main-branch run,
   # and a breakdown by error category. Reports are uploaded as an artifact.
@@ -210,7 +251,7 @@ jobs:
       image: huggingface/transformers-torch-light
     # Run when test jobs fail, but not when the run is cancelled (unlike `always()`).
     if: ${{ !cancelled() }}
-    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation]
+    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation, vllm-gpu-test-language]
     # Override workflow-level permissions to add actions:read (needed to fetch job logs).
     permissions:
       actions: read
