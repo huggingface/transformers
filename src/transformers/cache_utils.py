@@ -1233,6 +1233,7 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         if conv_states is not None:
             if self.device is None:
                 self.dtype, self.device = conv_states.dtype, conv_states.device
+            if state_idx == 0:
                 # Move to the same device
                 self.cumulative_length_linear = self.cumulative_length_linear.to(self.device)
                 if not is_torchdynamo_compiling():
