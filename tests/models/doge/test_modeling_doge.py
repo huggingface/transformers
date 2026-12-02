@@ -412,6 +412,7 @@ class DogeIntegrationTest(unittest.TestCase):
             {
                 (None, None): "Here's everything I know about dogs. Dogs is the best animal in the world, and they are the most common pets. Dogs are known for their unique personalities and behaviors,",
                 ("cuda", 8): "Here's everything I know about dogs. Dogs is the best animal in the world, and they are the most common pets. Dogs are known for their unique personalities and behaviors,",
+                ("xpu", 5): "Here's everything I know about dogs. Dogs is the best animal in the world, and they are the most common pets in the world. Dogs are known for their unique personalities",
             }
         ).get_expectation()  # fmt: skip
 
