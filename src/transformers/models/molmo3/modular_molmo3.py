@@ -1209,7 +1209,7 @@ class Molmo3Model(Molmo2Model):
 
         n_image_tokens = special_image_mask.sum()
         n_image_features = image_features.shape[0]
-        special_image_mask = special_image_mask.unsqueeze(-1).to(inputs_embeds.device)
+        special_image_mask = special_image_mask.unsqueeze(-1)
         torch_compilable_check(
             n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
             f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}",
@@ -1255,6 +1255,8 @@ class Molmo3Model(Molmo2Model):
             raise ValueError("You must specify input_ids, inputs_embeds, or both")
         if pixel_values is not None and mm_encoder_outputs is not None:
             raise ValueError("You cannot specify both pixel_values and mm_encoder_outputs at the same time")
+        if (pixel_values is not None or mm_encoder_outputs) and mm_token_type_ids is None:
+            raise ValueError("`mm_token_type_ids` is required with images or videos")
 
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
@@ -1269,24 +1271,21 @@ class Molmo3Model(Molmo2Model):
                 image_position_ids=image_position_ids,
                 image_num_crops=image_num_crops,
                 return_dict=True,
-            )
-        image_outputs = mm_encoder_outputs.get("image")
-        if image_outputs is not None and mm_token_type_ids is None:
-            raise ValueError(
-                "`mm_token_type_ids` is required with images or videos: the tokens of each image attend to each other "
-                "bidirectionally. The processor returns them."
+                **kwargs,
             )
 
         image_features = patch_features = token_pooling = subpatch_features = pooled_patch_offsets = None
-        if image_outputs is not None:
-            image_features = torch.cat(image_outputs.pooler_output, dim=0).to(inputs_embeds.device)
+        if mm_encoder_outputs.get("image") is not None:
+            image_features = mm_encoder_outputs["image"].pooler_output
+            image_features = torch.cat(image_features, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(input_ids, inputs_embeds, image_features)
-            inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features.to(inputs_embeds.dtype))
+            inputs_embeds = inputs_embeds.masked_scatter(special_image_mask, image_features)
+
             if grounding_indices is not None or grounding_state is not None:
-                patch_features = image_outputs.patch_features.to(inputs_embeds.device)
+                patch_features = mm_encoder_outputs["image"].patch_features.to(inputs_embeds.device)
                 token_pooling, subpatch_features, pooled_patch_offsets = self.grounding_subpatch_proj(
                     patch_features,
-                    image_outputs.token_pooling.to(inputs_embeds.device),
+                    mm_encoder_outputs["image"].token_pooling.to(inputs_embeds.device),
                     special_image_mask[..., 0],
                 )
 
@@ -1302,9 +1301,7 @@ class Molmo3Model(Molmo2Model):
             "cache": cache,
             "position_ids": position_ids,
         }
-
-        # Only the prompt has image tokens, so the decoding steps are causal
-        is_prefill = cache is None or not cache.is_initialized or image_outputs is not None
+        is_prefill = cache is None or not cache.is_initialized or image_features is not None
         if mm_token_type_ids is not None and is_prefill:
             mask_kwargs["block_sequence_ids"] = get_block_sequence_ids_for_mask(
                 mm_token_type_ids, device=inputs_embeds.device
