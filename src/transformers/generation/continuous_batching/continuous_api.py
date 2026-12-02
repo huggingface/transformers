@@ -1183,6 +1183,8 @@ class ContinuousBatchingManager:
 
         # Unless the size of the cache is set, by the user or by a previous cache, measure the memory a batch needs and
         # fill the rest with cache. For TP, ranks align the number of sectors to the minimal value of the group.
+        # TODO: each non-persistent manager runs the probe again. The measured sizes depend on the model and the config,
+        # not on free memory, so we could keep them on the model and only recompute the number of sectors.
         if self.continuous_batching_config.num_sectors is None and self.continuous_batching_config.num_blocks is None:
             num_sectors = self._run_probe_and_infer_num_sectors(cache_tensor_meta)
             if self.distributed_helper.tp_size > 1:
