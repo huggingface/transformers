@@ -1327,7 +1327,7 @@ class Molmo3GroundingDecoder(nn.Module):
             )
 
             # A center must choose a patch, even if every patch is masked out.
-            patch_logits[:, end_of_list_index].masked_fill_(is_center_patch, -torch.inf)
+            patch_logits[:, end_of_list_index].masked_fill_(is_center_patch, -math.inf)
             patch_indices = patch_logits.argmax(-1)
             grounding_indices[patch_batch_indices, 0] = torch.where(
                 patch_indices == end_of_list_index, -1, patch_indices
