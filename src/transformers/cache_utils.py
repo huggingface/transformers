@@ -753,8 +753,6 @@ class StaticCompressedLayer(StaticLayer):
     Note that incomplete pools and unoccupied entries will not be selected at the end.
     """
 
-    is_croppable = True
-
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.compressed_states = {}
