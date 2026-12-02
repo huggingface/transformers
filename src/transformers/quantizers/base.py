@@ -256,9 +256,11 @@ class HfQuantizer(ABC):
             kwargs (`dict`, *optional*):
                 The keyword arguments that are passed along `_process_model_before_weight_loading`.
         """
+        # The model's own attributes, once: a plan mixes formats, so the last quantizer of the loop is not "the"
+        # method (it is `"mix"`), and each quantizer only prepares the modules its own patterns name
+        setattr(model, "is_quantized", True)
+        setattr(model, "quantization_method", self.quantization_config.quant_method)
         for quantizer in self.all_quantizers:
-            setattr(model, "is_quantized", True)
-            setattr(model, "quantization_method", quantizer.quantization_config.quant_method)
             if quantizer.pre_quantized:
                 quantizer._convert_model_for_quantization(model)
             quantizer._process_model_before_weight_loading(model, **kwargs)
