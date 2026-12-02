@@ -13,8 +13,6 @@
 # limitations under the License.
 """RWKV-7 configuration."""
 
-import math
-
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
@@ -46,16 +44,6 @@ class RwkvConfig(PreTrainedConfig):
         Rank of the value-residual projection. Inferred when omitted.
     gate_low_rank_dim (`int`, *optional*):
         Rank of the output-gate projection. Inferred when omitted.
-    mtp_depth (`int`, *optional*, defaults to 0):
-        Number of LightMTP draft steps through the shared block. Zero disables the block.
-    mtp_intermediate_size (`int`, *optional*):
-        Width of the LightMTP MLP. Defaults to `(hidden_size * 7) // 2`.
-    mtp_norm_epsilon (`float`, *optional*):
-        Epsilon for LightMTP layer norms. Defaults to `layer_norm_epsilon`.
-    mtp_loss_scaling_factor (`float`, *optional*, defaults to 0.0):
-        Weight of the LightMTP auxiliary loss during joint training.
-    train_mtp (`bool`, *optional*, defaults to `False`):
-        Train only the LightMTP block with the base model and shared LM head frozen in the forward pass.
     """
 
     model_type = "rwkv"
@@ -81,11 +69,6 @@ class RwkvConfig(PreTrainedConfig):
     a_low_rank_dim: int | None = None
     v_low_rank_dim: int | None = None
     gate_low_rank_dim: int | None = None
-    mtp_depth: int = 0
-    mtp_intermediate_size: int | None = None
-    mtp_norm_epsilon: float | None = None
-    mtp_loss_scaling_factor: float = 0.0
-    train_mtp: bool = False
 
     def __post_init__(self, **kwargs):
         if self.architecture_version != "rwkv7" or {"attention_hidden_size", "rescale_every"}.intersection(kwargs):
@@ -110,20 +93,8 @@ class RwkvConfig(PreTrainedConfig):
 
         if self.wkv_mode not in ("fp32io16", "fp16"):
             raise ValueError(f"`wkv_mode` must be 'fp32io16' or 'fp16', got {self.wkv_mode!r}.")
-        if self.mtp_intermediate_size is None:
-            self.mtp_intermediate_size = (self.hidden_size * 7) // 2
-        if self.mtp_depth < 0:
-            raise ValueError("`mtp_depth` must be nonnegative.")
-        if self.mtp_intermediate_size <= 0:
-            raise ValueError("`mtp_intermediate_size` must be positive.")
-        if self.mtp_norm_epsilon is not None and (
-            not math.isfinite(self.mtp_norm_epsilon) or self.mtp_norm_epsilon <= 0
-        ):
-            raise ValueError("`mtp_norm_epsilon` must be finite and positive.")
-        if not math.isfinite(self.mtp_loss_scaling_factor) or self.mtp_loss_scaling_factor < 0:
-            raise ValueError("`mtp_loss_scaling_factor` must be finite and nonnegative.")
-        if self.train_mtp and self.mtp_depth < 1:
-            raise ValueError("`train_mtp` requires `mtp_depth >= 1`.")
+        for key in ("mtp_depth", "mtp_intermediate_size", "mtp_loss_scaling_factor", "mtp_norm_epsilon", "train_mtp"):
+            kwargs.pop(key, None)
         super().__post_init__(**kwargs)
 
 

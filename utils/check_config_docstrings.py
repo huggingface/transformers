@@ -48,6 +48,7 @@ CONFIG_CLASSES_TO_IGNORE_FOR_DOCSTRING_CHECKPOINT_CHECK = {
     "EncoderDecoderConfig",
     "MusicgenConfig",
     "RagConfig",
+    "Rwkv7sEagle3Config",  # Draft architecture without a published checkpoint.
     "SpeechEncoderDecoderConfig",
     "TimmBackboneConfig",
     "TimmWrapperConfig",

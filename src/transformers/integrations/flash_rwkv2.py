@@ -43,42 +43,31 @@ def load_flash_rwkv2() -> ModuleType:
     return flashrwkv2
 
 
-def flash_rwkv2_linear_spec(
+def _flash_rwkv2_adapter_spec(
     projection: nn.Module,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, bool] | None:
-    """Return the weights of a fusable projection, preserving raw NoRA parameters."""
-    if type(projection) is nn.Linear:
-        if projection.bias is None and projection.weight.dtype == torch.bfloat16:
-            return projection.weight.contiguous(), None, None, 1.0, False
-        return None
+) -> tuple[nn.Module, torch.Tensor | None, torch.Tensor | None, float, bool] | None:
+    """Unwrap a base linear projection and optional single active PEFT LoRA/NoRA adapter."""
+    if isinstance(projection, nn.Linear) and not hasattr(projection, "lora_A"):
+        return projection, None, None, 1.0, False
 
     try:
         from peft.tuners.lora import LoraLayer
     except ImportError:
         return None
-    if not isinstance(projection, LoraLayer):
+    if not isinstance(projection, LoraLayer) or projection.fan_in_fan_out:
         return None
 
     base_layer = projection.get_base_layer()
-    if (
-        type(base_layer) is not nn.Linear
-        or base_layer.bias is not None
-        or base_layer.weight.dtype != torch.bfloat16
-        or projection.fan_in_fan_out
-    ):
+    if projection.disable_adapters and projection.merged:
         return None
-    if projection.disable_adapters:
-        if projection.merged:
-            return None
-        return base_layer.weight.contiguous(), None, None, 1.0, False
-    if projection.merged:
-        return base_layer.weight.contiguous(), None, None, 1.0, False
+    if projection.disable_adapters or projection.merged:
+        return base_layer, None, None, 1.0, False
 
     active_adapters = [name for name in projection.active_adapters if name in projection.lora_A]
     if len(active_adapters) > 1:
         return None
     if not active_adapters:
-        return base_layer.weight.contiguous(), None, None, 1.0, False
+        return base_layer, None, None, 1.0, False
 
     (adapter_name,) = active_adapters
     variants = getattr(projection, "lora_variant", {})
@@ -94,7 +83,7 @@ def flash_rwkv2_linear_spec(
     ):
         return None
     return (
-        base_layer.weight.contiguous(),
+        base_layer,
         adapter_a.weight.contiguous(),
         adapter_b.weight.contiguous(),
         float(projection.scaling[adapter_name]),
@@ -102,4 +91,46 @@ def flash_rwkv2_linear_spec(
     )
 
 
-__all__ = ["flash_rwkv2_linear_spec", "load_flash_rwkv2"]
+def flash_rwkv2_linear_spec(
+    projection: nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, bool] | None:
+    """Return the weights of a fusable BF16 projection, preserving raw NoRA parameters."""
+    spec = _flash_rwkv2_adapter_spec(projection)
+    if spec is None:
+        return None
+    base_layer, lora_a, lora_b, scale, use_nora = spec
+    if type(base_layer) is not nn.Linear or base_layer.bias is not None or base_layer.weight.dtype != torch.bfloat16:
+        return None
+    return base_layer.weight.contiguous(), lora_a, lora_b, scale, use_nora
+
+
+def flash_rwkv2_fp8_linear_spec(
+    projection: nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, bool] | None:
+    """Return the weights and scale of a fusable FP8 E4M3 projection, preserving raw NoRA parameters."""
+    spec = _flash_rwkv2_adapter_spec(projection)
+    if spec is None:
+        return None
+    base_layer, lora_a, lora_b, scale, use_nora = spec
+    weight_scale = getattr(base_layer, "weight_scale", None)
+    if (
+        not isinstance(base_layer, nn.Linear)
+        or base_layer.bias is not None
+        or base_layer.weight.ndim != 2
+        or base_layer.weight.dtype != torch.float8_e4m3fn
+        or not isinstance(weight_scale, torch.Tensor)
+        or weight_scale.dtype != torch.float32
+        or weight_scale.numel() not in (1, base_layer.weight.shape[0])
+    ):
+        return None
+    return (
+        base_layer.weight.contiguous(),
+        weight_scale.reshape(-1).contiguous(),
+        lora_a,
+        lora_b,
+        scale,
+        use_nora,
+    )
+
+
+__all__ = ["flash_rwkv2_fp8_linear_spec", "flash_rwkv2_linear_spec", "load_flash_rwkv2"]
