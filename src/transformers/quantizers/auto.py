@@ -524,13 +524,18 @@ class MixQuantizationQuantizer(HfQuantizer):
             literal = "".join(r".*" if part == "*" else re.escape(part) for part in re.split(r"(\*)", name))
             groups.append(f"(?P<p{i}>.*(?<![^.])(?:{literal})\\..*)")
         self.matcher = re.compile("|".join(groups))
+        self.matched = set()  # the patterns a module or key resolved to, see `get_quantizer`
 
     def get_quantizer(self, name):
         """
         The quantizer of the first plan pattern naming the module or key `name` (a module's name ends with a dot)
         """
         match = self.matcher.fullmatch(f"{name}.")
-        return self.patterns[int(match.lastgroup[1:])][1] if match else None
+        if match is None:
+            return None
+        pattern, quantizer = self.patterns[int(match.lastgroup[1:])]
+        self.matched.add(pattern)  # a pattern no name ever resolves to names no module, see `postprocess_model`
+        return quantizer
 
     def update_weight_conversions(self, weight_conversions, model):
         """Rename a plan written in the checkpoint's module names, and add each format's own converters, for the params
@@ -670,6 +675,13 @@ class MixQuantizationQuantizer(HfQuantizer):
         """
         for quantizer in self.all_quantizers:
             quantizer._process_model_after_weight_loading(model, **kwargs)
+
+        for pattern, _ in self.patterns:
+            if pattern != "**.*" and pattern not in self.matched:  # `*` matches everything, the rest name modules
+                logger.warning(
+                    f"The plan's `{pattern}` names no module of this model: the modules it was meant for keep the "
+                    "format of `*`, or stay unquantized. Check the module names it was written for."
+                )
 
         dequantized = {
             quantizer

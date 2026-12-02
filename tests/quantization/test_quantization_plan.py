@@ -212,6 +212,21 @@ class QuantizationPlanTest(unittest.TestCase):
         self.assertEqual(list(config.to_dict()["plan"]), ["*.mlp.*", "*"])
         self.assertFalse(plan.is_serializable())  # nvfp4, so the error message is what names the method
 
+    def test_a_pattern_that_names_no_module_is_reported(self):
+        # Plans are written against a checkpoint's module names: one that names nothing here is a typo, and the
+        # modules it was meant for silently keep `*` otherwise
+        plan = AutoHfQuantizer.from_plan(
+            {"layers.99.mlp.experts": FineGrainedFP8Config(), "*": NVFP4Config()}, None, pre_quantized=True
+        )
+        with torch.device("meta"):
+            model = DeepseekV4ForCausalLM(DeepseekV4Config(**TINY_DEEPSEEK))
+        plan.map_module_to_quantizer(model, get_model_conversion_mapping(model))
+        for name, _ in model.named_parameters():  # what the load does: resolve every key
+            plan.get_quantizer(name)
+        with self.assertLogs("transformers.quantizers.auto", level="WARNING") as logs:
+            plan.postprocess_model(model)
+        self.assertTrue(any("layers.99.mlp.experts" in line for line in logs.output), logs.output)
+
     def plan_from_config(self, quantization_config):
         config = DeepseekV4Config(**TINY_DEEPSEEK, quantization_config=dict(quantization_config))
         with patch.object(MixQuantizationQuantizer, "validate_environment"):
