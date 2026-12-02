@@ -3619,6 +3619,25 @@ class TestAttentionImplementation(unittest.TestCase):
             expected_logits = model(input_ids).logits
         torch.testing.assert_close(logits, expected_logits, atol=2e-2, rtol=2e-2)
 
+    def test_flash_upad_input_keeps_all_queries_for_cross_attention(self):
+        # Encoder-decoder cross-attention with fewer queries than (right-padded) keys: the key mask says nothing
+        # about the queries, so all of them must be kept. Only tensor bookkeeping, so it runs on CPU
+        from transformers.modeling_flash_attention_utils import _pad_input, _unpad_input, _upad_input
+
+        query, key, value = torch.randn(2, 3, 2, 4), torch.randn(2, 6, 2, 4), torch.randn(2, 6, 2, 4)
+        mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]])
+
+        query_unpad, _, _, indices_q, (cu_seqlens_q, cu_seqlens_k), _ = _upad_input(
+            query, key, value, mask, 3, _unpad_input, is_causal=False
+        )
+        self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 6])
+        self.assertEqual(cu_seqlens_k.tolist(), [0, 6, 10])
+        torch.testing.assert_close(_pad_input(query_unpad, indices_q, 2, 3), query)
+
+        # Causal (decoding with a cache) is unchanged: the queries are the last positions of the keys
+        _, _, _, _, (cu_seqlens_q, _), _ = _upad_input(query, key, value, mask, 3, _unpad_input, is_causal=True)
+        self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 4])
+
 
 @require_torch
 class TestTensorSharing(TestCasePlus):
