@@ -12,40 +12,101 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Alternative functions used in linear attention models for when the sequences are packed together."""
+
+from collections.abc import Callable
+from functools import wraps
+from typing import ParamSpec, TypeVar
+
 import torch
+from torch import nn
 
 from ..activations import ACT2FN
+from ..cache_utils import Cache
+from ..generation.continuous_batching import PagedAttentionCache
 
 
-def packed_causal_conv1d_update(
+# Type hint magic to pass the type hint through the decorator
+P = ParamSpec("P")
+R = TypeVar("R")
+
+
+def supports_varlen(varlen_func: Callable[..., R]) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Decorator to re-route a function to a version of it that supports varlen inputs, if the `cu_seq_lens_q` keyword
+    argument indicates packed sequences. The varlen version is called with the same arguments as the decorated
+    function, so it should have the same signature.
+    """
+
+    def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        @wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            is_packed = kwargs.get("cu_seq_lens_q") is not None
+            return varlen_func(*args, **kwargs) if is_packed else func(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
+def varlen_causal_conv1d_forward(
+    conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,
-    conv_state: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None,
-    max_length_q: int,
-    cu_seq_lens_q: torch.Tensor,
-    read_index: torch.Tensor,
-    has_previous_state: torch.Tensor | None = None,
+    cache: Cache | PagedAttentionCache | None,
+    layer_idx: int,
     activation: str | None = None,
+    state_idx: int = 0,
+    cu_seq_lens_q: torch.Tensor | None = None,
+    read_index: torch.Tensor | None = None,
+    has_previous_state: torch.Tensor | None = None,
+    max_length_q: int | None = None,
     **kwargs,
 ) -> torch.Tensor:
+    """Version of `causal_conv1d_forward` for packed sequences, with the same signature. The sequences are packed as a
+    batch of one, of shape [1, conv_dim, num_tokens]. For caching, this functions accepts either no cache, or a
+    PagedAttentionCache with a read index. The regular Cache is not supported because it does not plan for packed
+    sequences."""
+    if cu_seq_lens_q is None:
+        raise ValueError("cu_seq_lens_q is required for varlen causal conv1d forward.")
     if max_length_q == 1:
-        print("Decording is not supported yet.")
-    # The model passes the packed sequences as a batch of one ([1, conv_dim, num_tokens]) so we unwrap then rewrap it
+        print("Decoding is not supported yet.")
+
+    batch_size = cu_seq_lens_q.shape[0] - 1
+    conv_dim = hidden_states.shape[1]
+    state_len = conv1d.kernel_size[0] - 1
+
+    # No cache: create temporary states and read indices that will be discarded after the convolution
+    if cache is None:
+        conv_state = hidden_states.new_zeros(batch_size + 1, state_len, conv_dim).transpose(1, 2)
+        read_index = torch.arange(1, batch_size + 1, device=hidden_states.device)
+        has_previous_state = torch.zeros(batch_size, dtype=torch.bool, device=hidden_states.device)
+    # If there is a cache, it must be a PagedAttentionCache and the read_index must be provided
+    elif isinstance(cache, PagedAttentionCache) and read_index is not None:
+        conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx).transpose(1, 2)
+    else:
+        raise ValueError(f"Invalid (cache, read_index) combination: {(type(cache), type(read_index)) = }.")
+
     out = conv1d_and_update_varlen(
-        hidden_states[0], conv_state, weight, bias, cu_seq_lens_q, read_index, has_previous_state, activation
+        hidden_states[0],
+        conv1d.weight.squeeze(1),
+        conv1d.bias,
+        conv_state,
+        cu_seq_lens_q,
+        read_index,
+        has_previous_state,
+        activation,
     )
     return out[None]
 
 
+# TODO: once vLLM's `causal_conv1d_fn` (same arguments) is on the Hub with a `layers` wrapper: decorate this with
+# `use_kernel_forward_from_hub`, list it in the `use_kernelized_func` of the layers that use it, and add a mapping
 def conv1d_and_update_varlen(
-    hidden_states: torch.Tensor,                     # vLLM equivalent is "x"
-    conv_state: torch.Tensor,
+    hidden_states: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
-    cu_seq_lens_q: torch.Tensor,                     # vLLM equivalent is "query_start_loc"
-    read_index: torch.Tensor,                        # vLLM equivalent is "cache_indices"
-    has_previous_state: torch.Tensor | None = None,  # vLLM equivalent is "has_initial_state"
+    conv_state: torch.Tensor,
+    cu_seq_lens_q: torch.Tensor,
+    read_index: torch.Tensor,
+    has_previous_state: torch.Tensor | None = None,
     activation: str | None = None,
 ) -> torch.Tensor:
     """Depthwise causal conv1d over packed sequences, with per-sequence conv states that are updated in place.
@@ -54,7 +115,7 @@ def conv1d_and_update_varlen(
         hidden_states: Packed inputs of shape [conv_dim, num_tokens]. Tokens past `cu_seq_lens_q[-1]` are padding.
         weight: Conv weight of shape [conv_dim, conv_kernel_size].
         bias: Optional conv bias of shape [conv_dim].
-        conv_state: Cache of shape [cache_size, state_len, conv_dim], updated in place. Since the conv only sees
+        conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
             conv_kernel_size at a time, state_len = conv_kernel_size - 1. Like vLLM, it is expected to be the transpose
             of a [cache_size, state_len, conv_dim] tensor (channels-last), which avoids copies.
         cu_seq_lens_q: Cumulative sequence lengths, shape [batch_size + 1].
@@ -81,6 +142,7 @@ def conv1d_and_update_varlen(
     positions = token_idx - cu_seq_lens_q[seq_idx]
 
     # Gather old states
+    conv_state = conv_state.transpose(1, 2)  # [cache_size, state_len, conv_dim]
     old_states = conv_state[read_index]  # [batch_size, state_len, conv_dim]
     # Zero out un-initialized states (TODO: do once at start of fwd)
     if has_previous_state is not None:
