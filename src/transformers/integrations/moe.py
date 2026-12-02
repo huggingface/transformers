@@ -665,8 +665,9 @@ def _best_experts_implementation(
     # Experts hit by tokens routed uniformly
     experts_hit = num_experts * (1 - (1 - top_k / num_experts) ** num_tokens)
 
-    # ~12 us per kernel launched from Python, ~7 us per expert hit from torch's C++ loop (measured: 9-16 us)
-    launch_latency = 12e-6
+    # ~12 us per kernel launched from Python, ~7 us per expert hit from torch's C++ loop (measured: 9-16 us). FP8 models
+    # launch Triton kernels for their linears and experts, ~30 us each (measured: 26-35 us)
+    launch_latency = 30e-6 if dtype.itemsize == 1 else 12e-6
     batched_latency = max((64 + 9) * launch_latency, 3 * num_tokens * top_k * expert_bytes / bandwidth)
     grouped_gpu_latency = experts_hit * expert_bytes / bandwidth
     if grouped_mm_syncs:
