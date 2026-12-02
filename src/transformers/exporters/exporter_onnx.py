@@ -335,6 +335,22 @@ def _patch_rms_norm_forward(original):
     return patch
 
 
+@register_patch("onnx", "torch.nn.functional.rms_norm")
+def _patch_functional_rms_norm(original):
+    """Use non-fused RMS normalization: on CUDA, `F.rms_norm` traces to `aten._fused_rms_norm`,
+    which has no ONNX translation."""
+
+    def patch(input, normalized_shape, weight=None, eps=None):
+        if eps is None:
+            eps = torch.finfo(input.dtype).eps
+        dims = tuple(range(-len(normalized_shape), 0))
+        variance = input.to(torch.float32).pow(2).mean(dims, keepdim=True)
+        output = (input * torch.rsqrt(variance + eps)).to(input.dtype)
+        return output * weight if weight is not None else output
+
+    return patch
+
+
 @register_patch("onnx", "torch.split", "torch.Tensor.split")
 def _patch_split(original):
     """Expand a symbolic split size into statically-counted `narrow`s. A SymInt split size
