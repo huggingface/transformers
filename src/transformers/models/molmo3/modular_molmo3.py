@@ -42,7 +42,7 @@ from ...modeling_outputs import (
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
 )
-from ...modeling_rope_utils import RopeParameters
+from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
@@ -87,6 +87,7 @@ from ..olmo2.modeling_olmo2 import (
     apply_rotary_pos_emb,  # noqa: F401
     rotate_half,
 )
+from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding
 from ..swin2sr.modeling_swin2sr import UpsampleOneStep
 from .generation_molmo3 import (
     Molmo3GenerationMixin,
@@ -206,14 +207,13 @@ class Molmo3Config(Molmo2Config):
         Kernel size of the convolution mixing each ViT patch with its neighbours.
     mask_diffusion_steps (`int`, *optional*, defaults to 2):
         Number of diffusion steps that smooth the segmentation mask logits.
-    grounding_rope_parameters (`RopeParameters` or `dict`, *optional*):
-        Parameters of the rotary embedding over the pooled patch positions of the grounding head,
-        `{"rope_type": "default", "rope_theta": 50000.0}` when not provided.
+    rope_parameters (`dict`, *optional*):
+        RoPE parameters keyed by `"grounding"` for the pooled patch positions of the grounding head and
+        `"patch_position"` for the (time, row, column) coordinates of ViT patches. Defaults to
+        `{"rope_type": "default", "rope_theta": 50000.0}` and `{"rope_type": "default", "rope_theta": 10000.0}`,
+        respectively. Text attention uses `text_config.rope_parameters`.
     patch_position_embedding_size (`int`, *optional*, defaults to 512):
         Size of the sinusoidal embedding of each of the (time, row, column) coordinates of a ViT patch.
-    patch_position_rope_parameters (`RopeParameters` or `dict`, *optional*):
-        Parameters of the sinusoidal embedding of the (time, row, column) coordinates of a ViT patch,
-        `{"rope_type": "default", "rope_theta": 10000.0}` when not provided.
     """
 
     model_type = "molmo3"
@@ -241,18 +241,23 @@ class Molmo3Config(Molmo2Config):
     subpatch_hidden_size: int = 512
     subpatch_conv_kernel: int = 3
     mask_diffusion_steps: int = 2
-    grounding_rope_parameters: RopeParameters | dict | None = None
+    rope_parameters: dict[str, dict] | None = None
+    _rope_type_labels = ("grounding", "patch_position")
     patch_position_embedding_size: int = 512
-    patch_position_rope_parameters: RopeParameters | dict | None = None
 
     def __post_init__(self, **kwargs):
         if self.point_query_dims is None:
             self.point_query_dims = [512, 512, 32]
-        if self.grounding_rope_parameters is None:
-            self.grounding_rope_parameters = {"rope_type": "default", "rope_theta": 50000.0}
-        if self.patch_position_rope_parameters is None:
-            self.patch_position_rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+        if self.rope_parameters is None:
+            self.rope_parameters = {
+                "grounding": {"rope_type": "default", "rope_theta": 50000.0},
+                "patch_position": {"rope_type": "default", "rope_theta": 10000.0},
+            }
         super().__post_init__(**kwargs)
+
+    @property
+    def rope_head_dims(self) -> dict[str, int]:
+        return {"grounding": self.point_query_dims[0], "patch_position": self.patch_position_embedding_size}
 
 
 @dataclass
@@ -345,56 +350,39 @@ class Molmo3RotaryEmbedding(Olmo2RotaryEmbedding):
     pass
 
 
-class Molmo3GroundingRotaryEmbedding(Olmo2RotaryEmbedding):
-    def __init__(self, config: Molmo3Config):
+class Molmo3VisionRotaryEmbedding(Olmo3RotaryEmbedding):
+    """
+    Rotary embedding of the grounding head and the ViT patch positions, with one set of inverse frequencies per
+    rope-type label.
+    """
+
+    def __init__(self, config: Molmo3Config, device=None):
         super().__init__(config)
-        self.rope_type = self.config.grounding_rope_parameters["rope_type"]
+        self.layer_types = list(config.rope_parameters)
         del self.max_seq_len_cached
         del self.original_max_seq_len
 
     @staticmethod
-    def compute_default_rope_parameters(config: Molmo3Config, **kwargs) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(
+        config: Molmo3Config, device=None, layer_type: str | None = None, **kwargs
+    ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
             config ([`~transformers.PreTrainedConfig`]):
                 The model configuration.
+            layer_type (`str`):
+                The rope-type label (`grounding` or `patch_position`).
         Returns:
             Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
-        base = config.grounding_rope_parameters["rope_theta"]
-        dim = config.point_query_dims[0]
+        base = config.rope_parameters[layer_type]["rope_theta"]
+        dim = config.rope_head_dims[layer_type]
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq, attention_factor
-
-
-class Molmo3VisionPatchPositionRotaryEmbedding(Olmo2RotaryEmbedding):
-    def __init__(self, config: Molmo3Config):
-        super().__init__(config)
-        self.rope_type = self.config.patch_position_rope_parameters["rope_type"]
-        del self.max_seq_len_cached
-        del self.original_max_seq_len
-
-    @staticmethod
-    def compute_default_rope_parameters(config: Molmo3Config, **kwargs) -> tuple[torch.Tensor, float]:
-        """
-        Computes the inverse frequencies according to the original RoPE implementation
-        Args:
-            config ([`~transformers.PreTrainedConfig`]):
-                The model configuration.
-        Returns:
-            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
-            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
-        """
-        base = config.patch_position_rope_parameters["rope_theta"]
-        dim = config.patch_position_embedding_size
-
-        attention_factor = 1.0  # Unused in this type of RoPE
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq, attention_factor
+        return inv_freq.to(device), attention_factor
 
 
 @no_inherit_decorator
@@ -417,6 +405,14 @@ class Molmo3PreTrainedModel(Molmo2PreTrainedModel):
 
     def _init_weights(self, module):
         super()._init_weights(module)
+        if isinstance(module, Molmo3VisionRotaryEmbedding):
+            for layer_type in module.layer_types:
+                rope_init_fn = module.compute_default_rope_parameters
+                if module.rope_type[layer_type] != "default":
+                    rope_init_fn = ROPE_INIT_FUNCTIONS[module.rope_type[layer_type]]
+                curr_inv_freq, _ = rope_init_fn(module.config, layer_type=layer_type)
+                init.copy_(getattr(module, f"{layer_type}_inv_freq"), curr_inv_freq)
+                init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), curr_inv_freq)
         if isinstance(module, Molmo3PoolingPositionEmbedding):
             init.zeros_(module.bias)
 
@@ -514,16 +510,18 @@ class Molmo3PatchPositionEmbedding(nn.Module):
     """Sinusoidal embedding of the (time, row, column) position of each ViT patch, projected to the ViT feature size
     and added to the ViT features before pooling."""
 
+    rope_layer_type = "patch_position"
+
     def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.rotary_emb = Molmo3VisionPatchPositionRotaryEmbedding(config)
+        self.rotary_emb = Molmo3VisionRotaryEmbedding(config)
         self.proj = nn.Linear(
             3 * config.patch_position_embedding_size,
             config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
         )
 
     def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        cos, sin = self.rotary_emb(self.proj.weight, position_ids)
+        cos, sin = self.rotary_emb(self.proj.weight, position_ids, layer_type=self.rope_layer_type)
         # The tables repeat each frequency twice, keep one copy and interleave sin and cos
         half = cos.shape[-1] // 2
         embedding = torch.stack([sin[..., :half], cos[..., :half]], -1).flatten(-2)
@@ -751,12 +749,14 @@ class Molmo3GroundingEmbedding(nn.Module):
 class Molmo3GroundingImageEncoder(nn.Module):
     """Prepares features and tensors for grounding in decoding steps."""
 
+    rope_layer_type = "grounding"
+
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.config = config
         self.num_subpatch_locations = config.subpatch_location_size**2
         self.pooled_patch_k_proj = nn.Linear(config.text_config.hidden_size, config.point_query_dims[0])
-        self.rotary_emb = Molmo3GroundingRotaryEmbedding(config)
+        self.rotary_emb = Molmo3VisionRotaryEmbedding(config)
         self.subpatch_conv = Molmo3SubpatchConv(config)
         self.subpatch_location_k_mlp = Molmo3GroundingKeyMLP(config)
         self.mask_affinity = Molmo3MaskAffinity(
@@ -792,7 +792,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
         pooled_patch_hidden_states[is_pooled_patch] = hidden_states[is_image]
 
         pooled_patch_keys = self.pooled_patch_k_proj(pooled_patch_hidden_states)
-        cos, sin = self.rotary_emb(pooled_patch_keys, pooled_patch_positions)
+        cos, sin = self.rotary_emb(pooled_patch_keys, pooled_patch_positions, layer_type=self.rope_layer_type)
         pooled_patch_keys = apply_grounding_rotary_pos_emb(pooled_patch_keys, cos, sin)
         pooled_patch_keys = pooled_patch_keys * is_pooled_patch[..., None].to(pooled_patch_keys.dtype)
 

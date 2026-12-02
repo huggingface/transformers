@@ -198,14 +198,13 @@ class Molmo3Config(PreTrainedConfig):
         Kernel size of the convolution mixing each ViT patch with its neighbours.
     mask_diffusion_steps (`int`, *optional*, defaults to 2):
         Number of diffusion steps that smooth the segmentation mask logits.
-    grounding_rope_parameters (`RopeParameters` or `dict`, *optional*):
-        Parameters of the rotary embedding over the pooled patch positions of the grounding head,
-        `{"rope_type": "default", "rope_theta": 50000.0}` when not provided.
+    rope_parameters (`dict`, *optional*):
+        RoPE parameters keyed by `"grounding"` for the pooled patch positions of the grounding head and
+        `"patch_position"` for the (time, row, column) coordinates of ViT patches. Defaults to
+        `{"rope_type": "default", "rope_theta": 50000.0}` and `{"rope_type": "default", "rope_theta": 10000.0}`,
+        respectively. Text attention uses `text_config.rope_parameters`.
     patch_position_embedding_size (`int`, *optional*, defaults to 512):
         Size of the sinusoidal embedding of each of the (time, row, column) coordinates of a ViT patch.
-    patch_position_rope_parameters (`RopeParameters` or `dict`, *optional*):
-        Parameters of the sinusoidal embedding of the (time, row, column) coordinates of a ViT patch,
-        `{"rope_type": "default", "rope_theta": 10000.0}` when not provided.
     """
 
     model_type = "molmo3"
@@ -245,17 +244,18 @@ class Molmo3Config(PreTrainedConfig):
     subpatch_hidden_size: int = 512
     subpatch_conv_kernel: int = 3
     mask_diffusion_steps: int = 2
-    grounding_rope_parameters: RopeParameters | dict | None = None
+    rope_parameters: dict[str, dict] | None = None
+    _rope_type_labels = ("grounding", "patch_position")
     patch_position_embedding_size: int = 512
-    patch_position_rope_parameters: RopeParameters | dict | None = None
 
     def __post_init__(self, **kwargs):
         if self.point_query_dims is None:
             self.point_query_dims = [512, 512, 32]
-        if self.grounding_rope_parameters is None:
-            self.grounding_rope_parameters = {"rope_type": "default", "rope_theta": 50000.0}
-        if self.patch_position_rope_parameters is None:
-            self.patch_position_rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+        if self.rope_parameters is None:
+            self.rope_parameters = {
+                "grounding": {"rope_type": "default", "rope_theta": 50000.0},
+                "patch_position": {"rope_type": "default", "rope_theta": 10000.0},
+            }
         # Checkpoints serialized before the rename store the vision sub-config under `vit_config`.
         legacy_vision_config = kwargs.pop("vit_config", None)
         if self.vision_config is None and legacy_vision_config is not None:
@@ -280,6 +280,10 @@ class Molmo3Config(PreTrainedConfig):
                 f"`adapter_config.vision_feature_layer` {self.adapter_config.vision_feature_layer} must index the "
                 f"{num_vit_layers} layers of `vision_config`."
             )
+
+    @property
+    def rope_head_dims(self) -> dict[str, int]:
+        return {"grounding": self.point_query_dims[0], "patch_position": self.patch_position_embedding_size}
 
 
 __all__ = ["Molmo3AdapterConfig", "Molmo3Config", "Molmo3TextConfig", "Molmo3VisionConfig"]
