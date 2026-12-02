@@ -84,6 +84,7 @@ if is_torch_available():
         DummyLayer,
         DynamicCompressedLayer,
         DynamicLayer,
+        DynamicSlidingWindowCompressedLayer,
         DynamicSlidingWindowLayer,
         Fp8QuantizedLayer,
         LinearAttentionAndFullAttentionLayer,
@@ -94,6 +95,7 @@ if is_torch_available():
         QuantoQuantizedLayer,
         StaticCompressedLayer,
         StaticLayer,
+        StaticSlidingWindowCompressedLayer,
         StaticSlidingWindowLayer,
     )
     from transformers.generation.utils import GenerationMixin
@@ -921,6 +923,40 @@ class CacheTest(unittest.TestCase):
         torch.testing.assert_close(compressed, 2 * states)
         torch.testing.assert_close(cache.get_compression_tail(1), tail)
         torch.testing.assert_close(cache.get_compression_tail(1, name="compressor"), 2 * tail)
+
+    @parameterized.expand(["dynamic", "static"])
+    def test_sliding_window_compressed_cache_reset(self, cache_implementation):
+        """Test that resetting a sliding compressed layer resets both KV and compression states."""
+        layer_cls = (
+            DynamicSlidingWindowCompressedLayer
+            if cache_implementation == "dynamic"
+            else StaticSlidingWindowCompressedLayer
+        )
+        layer = layer_cls(max_cache_len=8, sliding_window=4)
+
+        keys = torch.rand(2, 4, 5, 16, device=torch_device)
+        states = torch.rand(2, 3, 8, device=torch_device)
+        tail = torch.rand(2, 2, 16, device=torch_device)
+        attention_mask = torch.arange(-3 if cache_implementation == "static" else 0, 6, device=torch_device).expand(
+            2, -1
+        )
+
+        layer.update(keys, keys.clone())
+        layer.update_compressed_states(states, attention_mask, 5, group_size=2, tail=tail)
+        self.assertEqual(layer.get_seq_length(), 5)
+
+        layer.reset()
+        self.assertEqual(layer.get_seq_length(), 0)
+
+        if cache_implementation == "dynamic":
+            self.assertFalse(layer.compressed_states)
+            self.assertFalse(layer.compression_tails)
+        else:
+            self.assertTrue((layer.compressed_states["indexer"] == 0).all())
+            self.assertTrue((layer.compression_tails["indexer"] == 0).all())
+
+        new_keys, _ = layer.update(keys, keys.clone())
+        torch.testing.assert_close(new_keys, keys)
 
 
 def _skip_on_failed_cache_prerequisites(test, cache_implementation):

@@ -414,6 +414,7 @@ class DynamicCompressedLayer(DynamicLayer):
                 stream[name] = tensor[indices]
 
 
+# Compression and sliding-window methods compose through cooperative super() calls
 class DynamicSlidingWindowCompressedLayer(DynamicCompressedLayer, DynamicSlidingWindowLayer):
     """Sliding-window KV storage with full-context compressed streams."""
 
@@ -783,6 +784,7 @@ class StaticCompressedLayer(StaticLayer):
                 tensor.copy_(tensor.index_select(0, beam_idx.to(tensor.device)))
 
 
+# Compression and sliding-window methods compose through cooperative super() calls
 class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
     """Fixed-capacity sliding KV and full-context compressed streams."""
 
@@ -1185,20 +1187,6 @@ class LinearAttentionCacheLayerMixin(ABC):
             # recurrent_states can stay empty sometimes, see e.g. lfm2 which only uses the conv_states
             if self.is_recurrent_states_initialized[i]:
                 self.recurrent_states[i] = self.recurrent_states[i].index_select(0, beam_idx.to(self.device))
-
-    def batch_repeat_interleave(self, repeats: int):
-        """Repeat the cached states along the batch dimension."""
-        for states in (self.conv_states, self.recurrent_states):
-            for i, state in states.items():
-                if state is not None:
-                    states[i] = state.repeat_interleave(repeats, dim=0)
-
-    def batch_select_indices(self, indices: torch.Tensor):
-        """Select the cached states along the batch dimension."""
-        for states in (self.conv_states, self.recurrent_states):
-            for i, state in states.items():
-                if state is not None:
-                    states[i] = state.index_select(0, indices.to(state.device))
 
     @property
     def is_compileable(self) -> bool:
