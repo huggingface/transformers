@@ -2,6 +2,9 @@ name: vLLM Integration Tests (GPU)
 
 # GPU counterpart of `vllm-ci-caller.yml` (CPU): vLLM tests that use transformers, run on a single A10G (24 GB) with the
 # prebuilt CUDA wheel of the latest vLLM nightly commit and transformers at the run's commit.
+# The test jobs run in transformers-all-latest-gpu, a CUDA devel image: FlashInfer JIT-compiles some attention kernels at
+# runtime with nvcc (e.g. gemma-4: "Could not find nvcc" in transformers-torch-light, which has no CUDA toolkit). The
+# image's own torch is not used: the setup (`.github/actions/vllm-ci-setup`) installs everything in a separate venv.
 on:
   workflow_dispatch:
   push:
@@ -61,12 +64,11 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM basic correctness and examples (GPU)"
-    if: false  # [Temporary] trial of the next job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
     container:
-      image: huggingface/transformers-torch-light
+      image: huggingface/transformers-all-latest-gpu
       options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
     env:
       HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
@@ -112,12 +114,11 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM transformers backend (GPU)"
-    if: false  # [Temporary] trial of the next job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
     container:
-      image: huggingface/transformers-torch-light
+      image: huggingface/transformers-all-latest-gpu
       options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
     env:
       HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
@@ -165,9 +166,6 @@ jobs:
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
-    # transformers-all-latest-gpu (a CUDA devel image): FlashInfer JIT-compiles some attention kernels at runtime with nvcc
-    # (gemma-4: "Could not find nvcc" with transformers-torch-light, which has no CUDA toolkit). Its own torch install is
-    # not used (the setup creates a separate venv).
     container:
       image: huggingface/transformers-all-latest-gpu
       options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
