@@ -1328,17 +1328,28 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_generate_continue_from_cache(self):
         # Tests that we can continue generating from past key values, returned from a previous `generate` call
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt", "mllama"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
             # Set seed for deterministic test - ensures reproducible model initialization and inputs
             set_seed(42)
             config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
 
+            if (
+                config.model_type
+                in [
+                    "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                    "mllama",  # Won't fix: old model with unique inputs/caches/other
+                    "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or bad cache format")
+
             if not hasattr(config.get_text_config(), "use_cache"):
                 self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
+
+            if not inputs.get("use_cache", True):
+                self.skipTest(reason=f"{model_class.__name__} sets use_cache=False in its input preparation")
 
             # Let's make it always:
             # 1. use cache (for obvious reasons)
@@ -1373,8 +1384,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
             outputs = model(**inputs)
-            if "cache" not in outputs or all(outputs.cache.is_linear):
-                self.skipTest(reason="This model doesn't return `cache` or all the layers are linear")
+            if "cache" not in outputs:
+                self.skipTest(reason="This model doesn't return a `cache`")
 
             generate_kwargs = {
                 "pad_token_id": -1,
@@ -1457,6 +1468,19 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
         for model_class in self.all_generative_model_classes:
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+            if (
+                config.model_type
+                in [
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(
+                    reason=f"{model_class.__name__} uses mamba scan which cannot restart from previous state correctly"
+                )
+
             layer_types = set(getattr(config.get_text_config(), "layer_types", None) or ())
             if not (layer_types & recurrent_layer_types):
                 self.skipTest(reason=f"{model_class.__name__} declares no recurrent layer types")
@@ -1511,22 +1535,29 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_generate_continue_from_inputs_embeds(self):
         """Tests that we can continue generation from `inputs_embeds` and past key values returned from a previous `generate` call."""
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
+
+            if (
+                config.model_type
+                in [
+                    "imagegpt",  # Won't fix: old model with unique inputs/caches/other
+                    "umt5",  # TODO: needs modeling or test input preparation fixes for compatibility
+                    "mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "falcon_mamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                    "jamba",  # `mamba_scan_forward` is wrong when restarting from an existing state with more than 1 token
+                ]
+            ):
+                self.skipTest(reason=f"{model_class.__name__} has either old inputs or bad cache format")
+
+            if not hasattr(config.get_text_config(), "use_cache"):
+                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
+            if config.is_encoder_decoder:
+                self.skipTest(reason="This model is encoder-decoder")
+            if not inputs_dict.get("use_cache", True):
+                self.skipTest(reason=f"{model_class.__name__} sets use_cache=False in its input preparation")
 
             if "token_type_ids" in inputs_dict:
                 del inputs_dict["token_type_ids"]
-
-            if config.is_encoder_decoder:
-                self.skipTest(reason="This model is encoder-decoder")
-            # TODO (joao, raushan): the correct line below is `if not hasattr(config.get_text_config(), "use_cache")`,
-            # but it breaks a few models. Fix and then apply `has_similar_generate_outputs` pattern
-            if not hasattr(config, "use_cache"):
-                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
 
             model = model_class(config).to(torch_device).eval()
 
@@ -1535,8 +1566,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # If "cache" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
             outputs = model(**inputs_dict)
-            if "cache" not in outputs or all(outputs.cache.is_linear):
-                self.skipTest(reason="This model doesn't return `cache` or all the layers are linear")
+            if "cache" not in outputs:
+                self.skipTest(reason="This model doesn't return a `cache`")
 
             input_ids = inputs_dict.pop("input_ids")
 

@@ -1008,6 +1008,36 @@ class CustomPipelineTest(unittest.TestCase):
         )
 
     @require_torch
+    def test_custom_decision_pipeline_keeps_its_model_class(self):
+        # A repo declaring its own 'decision' task in 'custom_pipelines' gets the model classes it declares, not the
+        # built-in decision model of its backbone
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from transformers.models.auto.modeling_auto import MODEL_FOR_DECISION_MAPPING
+
+        # We need a backbone whose config is a key in 'MODEL_FOR_DECISION_MAPPING'. We use Qwen 2 for its size.
+        self.assertIn(Qwen2Config, MODEL_FOR_DECISION_MAPPING)
+        builtin_class = MODEL_FOR_DECISION_MAPPING[Qwen2Config]
+
+        config = Qwen2Config(
+            vocab_size=99, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2
+        )
+        config.custom_pipelines = {
+            "decision": {"impl": "custom_pipeline.CustomPipeline", "pt": ["AutoModelForCausalLM"]}
+        }
+
+        # Loading the built-in decision model builds a full-size default backbone: fail fast instead
+        no_builtin_model = mock.patch.object(
+            builtin_class, "from_pretrained", side_effect=AssertionError("loaded the built-in decision model")
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir, no_builtin_model:
+            Qwen2ForCausalLM(config).save_pretrained(tmp_dir)
+            pipe = pipeline("decision", model=tmp_dir, pipeline_class=CustomPipeline)
+
+        self.assertIsInstance(pipe.model, Qwen2ForCausalLM)
+        self.assertEqual(pipe.task, "decision")
+
+    @require_torch
     def test_cached_pipeline_has_minimum_calls_to_head(self):
         # Make sure we have cached the pipeline.
         _ = pipeline("text-classification", model="hf-internal-testing/tiny-random-bert")
