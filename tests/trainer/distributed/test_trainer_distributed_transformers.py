@@ -106,67 +106,49 @@ class TestTrainerDistributedConfig(TestCasePlus):
         if not is_torch_greater_or_equal("2.10" if fsdp_size > 1 else "2.9"):
             self.skipTest("Sequence parallelism requires torch>=2.9, and torch>=2.10 with FSDP2")
         with tempfile.TemporaryDirectory() as tmp_dir:
-            single_device_file = os.path.join(tmp_dir, "single_device.json")
-            # the data parallel groups hold a distinct batch each, so a single device accumulates one micro-batch per
-            # group to cover the same samples in a step
-            reference_args = [
-                "--output_dir",
-                os.path.join(tmp_dir, "single_device"),
-                "--metrics_file",
-                single_device_file,
-                "--gradient_accumulation_steps",
-                str(gradient_accumulation_steps * fsdp_size),
-            ] + ([] if average_tokens else ["--no_average_tokens_across_devices"])
-            # one process: a plain run would use `DataParallel` over every visible GPU
-            reference_cmd = self.get_torchrun_cmd("sp_distributed_config.py", reference_args, nproc_per_node=1)
-            execute_subprocess_async(reference_cmd, env=self.get_env())
 
-            sp_file = os.path.join(tmp_dir, "sequence_parallel.json")
-            script_args = [
-                "--output_dir",
-                os.path.join(tmp_dir, "sequence_parallel"),
-                "--metrics_file",
-                sp_file,
-                "--sp_size",
-                str(sp_size),
-                "--fsdp_size",
-                str(fsdp_size),
-                "--tp_size",
-                str(tp_size),
-                "--gradient_accumulation_steps",
-                str(gradient_accumulation_steps),
-            ] + ([] if average_tokens else ["--no_average_tokens_across_devices"])
-            cmd = self.get_torchrun_cmd(
-                "sp_distributed_config.py", script_args, nproc_per_node=sp_size * fsdp_size * tp_size
+            def run(name, *, sp_size=1, fsdp_size=1, tp_size=1, grad_accum=1):
+                metrics_file = os.path.join(tmp_dir, f"{name}.json")
+                script_args = [
+                    "--output_dir",
+                    os.path.join(tmp_dir, name),
+                    "--metrics_file",
+                    metrics_file,
+                    "--sp_size",
+                    str(sp_size),
+                    "--fsdp_size",
+                    str(fsdp_size),
+                    "--tp_size",
+                    str(tp_size),
+                    "--gradient_accumulation_steps",
+                    str(grad_accum),
+                ] + ([] if average_tokens else ["--no_average_tokens_across_devices"])
+                cmd = self.get_torchrun_cmd(
+                    "sp_distributed_config.py", script_args, nproc_per_node=sp_size * fsdp_size * tp_size
+                )
+                execute_subprocess_async(cmd, env=self.get_env())
+                with open(metrics_file, encoding="utf-8") as f:
+                    return json.load(f)
+
+            # Each DP group processes a distinct batch, so a single device accumulates `fsdp_size`x more micro-batches
+            # to cover the same samples per step. Run via torchrun (1 proc) to avoid DataParallel across GPUs.
+            single_device = run("single_device", grad_accum=gradient_accumulation_steps * fsdp_size)
+            sequence_parallel = run(
+                "sequence_parallel",
+                sp_size=sp_size,
+                fsdp_size=fsdp_size,
+                tp_size=tp_size,
+                grad_accum=gradient_accumulation_steps,
             )
-            execute_subprocess_async(cmd, env=self.get_env())
 
-            with open(single_device_file, encoding="utf-8") as f:
-                single_device = json.load(f)
-            with open(sp_file, encoding="utf-8") as f:
-                sequence_parallel = json.load(f)
-
-        torch.testing.assert_close(
-            torch.tensor(sequence_parallel["losses"]),
-            torch.tensor(single_device["losses"]),
-            rtol=1e-5,
-            atol=1e-6,
-            msg="Loss mismatch",
-        )
-        torch.testing.assert_close(
-            torch.tensor(sequence_parallel["grad_norms"]),
-            torch.tensor(single_device["grad_norms"]),
-            rtol=1e-5,
-            atol=1e-6,
-            msg="Gradient norm mismatch",
-        )
-        torch.testing.assert_close(
-            torch.tensor(sequence_parallel["eval_loss"]),
-            torch.tensor(single_device["eval_loss"]),
-            rtol=1e-5,
-            atol=1e-6,
-            msg="Evaluation loss mismatch",
-        )
+        for key in ("losses", "grad_norms", "eval_loss"):
+            torch.testing.assert_close(
+                torch.tensor(sequence_parallel[key]),
+                torch.tensor(single_device[key]),
+                rtol=1e-5,
+                atol=1e-6,
+                msg=f"{key} mismatch",
+            )
         assert sequence_parallel["num_input_tokens_seen"] == single_device["num_input_tokens_seen"]
 
     def test_train_after_evaluate(self):

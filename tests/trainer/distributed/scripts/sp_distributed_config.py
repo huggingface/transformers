@@ -37,7 +37,7 @@ from transformers.testing_utils import torch_device
 
 
 NUM_STEPS = 2
-SEQ_LEN = 8
+SEQ_LEN = 6
 NUM_SAMPLES = 32
 
 
@@ -85,7 +85,7 @@ def main():
     parser.add_argument("--no_average_tokens_across_devices", action="store_true")
     script_args = parser.parse_args()
 
-    if script_args.sp_size > 1 or script_args.fsdp_size > 1 or script_args.tp_size > 1:
+    if script_args.sp_size * script_args.fsdp_size * script_args.tp_size > 1:
         dist.init_process_group(backend=get_distributed_backend(torch_device), timeout=timedelta(seconds=120))
     rank = dist.get_rank() if dist.is_initialized() else 0
 
