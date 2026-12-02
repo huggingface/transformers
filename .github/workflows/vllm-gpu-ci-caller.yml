@@ -11,8 +11,8 @@ on:
 env:
   # The vLLM prebuilt wheel variant (wheels.vllm.ai/nightly/<variant>) and the PyTorch wheel index of torch. vLLM's
   # nightly CUDA 13 wheels are cu132 (`cu130` is no longer updated); the runners' driver (580, CUDA 13.0) runs CUDA 13.2
-  # binaries through CUDA minor version compatibility.
-  VLLM_WHEEL_VARIANT: cu132
+  # binaries through CUDA minor version compatibility. (Not named `VLLM_*`: vLLM warns about unknown `VLLM_*` variables.)
+  CUDA_WHEEL_VARIANT: cu132
   HF_HOME: /mnt/cache
 
 permissions: {}
@@ -30,7 +30,7 @@ jobs:
       - name: Find latest vLLM commit with built CUDA wheel
         id: find-vllm-commit
         run: |
-          METADATA=$(curl -fsSL "https://wheels.vllm.ai/nightly/$VLLM_WHEEL_VARIANT/vllm/metadata.json")
+          METADATA=$(curl -fsSL "https://wheels.vllm.ai/nightly/$CUDA_WHEEL_VARIANT/vllm/metadata.json")
           # path field is like '../../../{full_commit_hash}/{wheel_filename}' relative to nightly/<variant>/vllm/
           VLLM_COMMIT=$(echo "$METADATA" | python3 -c "
           import json, sys
@@ -83,7 +83,7 @@ jobs:
         uses: ./transformers/.github/actions/vllm-ci-setup
         with:
           vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
-          wheel-variant: ${{ env.VLLM_WHEEL_VARIANT }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
 
       - name: System info
         run: |
@@ -133,12 +133,23 @@ jobs:
         uses: ./transformers/.github/actions/vllm-ci-setup
         with:
           vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
-          wheel-variant: ${{ env.VLLM_WHEEL_VARIANT }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
           extra-packages: sentence-transformers open-clip-torch==2.32.0 albumentations==1.4.6
 
-      - name: "Test: test_transformers"
+      # Two pytest runs, like vLLM's CI (test_backend.py and fusers/ are in different Buildkite steps): the tests of
+      # the second one use CUDA in the pytest process, after which the engine processes forked by the first one's
+      # tests fail with "CUDA error: initialization error".
+      - name: "Test: Transformers backend"
         if: ${{ !cancelled() }}
         working-directory: vllm
         run: |
-          # The CPU job deselects test_mtp_draft_loads_mtp_weights and test_mtp_draft_for_multimodal_model (GPU only).
-          pytest -v -s -rfEs --durations=30 tests/models/transformers/
+          # test_mtp_draft_loads_mtp_weights and test_mtp_draft_for_multimodal_model: deselected in the CPU job (GPU only).
+          pytest -v -s -rfEs tests/models/transformers/test_backend.py tests/models/transformers/test_layer_registry_e2e.py
+
+      - name: "Test: Transformers backend fusers, layer registry and dynamic RoPE"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: |
+          pytest -v -s -rfEs tests/models/transformers/ \
+            --ignore=tests/models/transformers/test_backend.py \
+            --ignore=tests/models/transformers/test_layer_registry_e2e.py
