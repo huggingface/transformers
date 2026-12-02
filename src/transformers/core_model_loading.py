@@ -220,7 +220,9 @@ class Concatenate(ConversionOps):
                 all_tensors.extend(tensors)
             else:
                 all_tensors.append(tensors)
-        # Tensors without `dim` (e.g. one scale per expert after a merge) are stacked along it
+        # Convenient for the scale copies `weight_converter` builds: a format's scale is not always a block grid
+        # (a per-tensor scale is 0-d/1-d), so those stack along `dim` rather than concatenate. A better fix would be to
+        # not translate a mapping's ops onto its scales at all; out of scope here.
         join = torch.stack if all_tensors[0].dim() <= self.dim else torch.cat
         return {target_pattern: join(all_tensors, dim=self.dim)}
 
