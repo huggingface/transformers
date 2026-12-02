@@ -218,7 +218,7 @@ class ZayaCCAProjection(nn.Module):
         if conv_mask is not None:
             hidden_states = hidden_states * conv_mask[:, :, None].to(hidden_states.dtype)
 
-        # Retrieve conv state if there is a cache. It may be None if the layer is not initialized.
+        # Retrieve states if there is a cache. It may be None if the layer is not initialized.
         if cache is not None:
             cached_qk_states = cache.get_conv_state(self.layer_idx, state_idx=0)
             recurrent_v_state = cache.get_recurrent_state(self.layer_idx, state_idx=0)
@@ -226,6 +226,7 @@ class ZayaCCAProjection(nn.Module):
             cached_qk_states, recurrent_v_state = None, None
 
         input_shape = hidden_states.shape[:-1]
+        seq_len = input_shape[-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
         projected_queries = self.q_proj(hidden_states)
@@ -239,18 +240,18 @@ class ZayaCCAProjection(nn.Module):
         key_residual = query_residual.view(*input_shape, -1, self.num_key_value_groups, self.head_dim).mean(dim=-2)
 
         qk_states = qk_states.transpose(1, 2)
-        if cached_qk_states is not None:
-            qk_states = torch.cat([cached_qk_states, qk_states], dim=-1)
-        else:
-            qk_states = F.pad(qk_states, (self.conv_kernel_size, 0))
 
         if cache is not None:
-            new_conv_state = qk_states[..., -self.conv_kernel_size :]
-            new_conv_state = F.pad(new_conv_state, (self.conv_kernel_size - new_conv_state.shape[-1], 0))
-            cache.update_conv_state(new_conv_state, self.layer_idx)
+            qk_states = cache.update_conv_state(qk_states, self.layer_idx, conv_kernel_size=self.conv_kernel_size)
+        if cached_qk_states is None:
+            qk_states = F.pad(qk_states, (self.conv_kernel_size, 0))
 
         qk_states = self.conv_qk_depthwise(qk_states)
         qk_states = self.conv_qk_grouped(qk_states).transpose(1, 2)
+
+        # Drop the previous states prepended by the cache
+        if cache is not None:
+            qk_states = qk_states[:, -seq_len:, :]
 
         query_hidden_size = query_residual.shape[-2] * query_residual.shape[-1]
         query = qk_states[..., :query_hidden_size].view(*hidden_shape) + query_residual
