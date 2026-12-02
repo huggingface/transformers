@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import copy
 import json
 import os
 import shutil
@@ -177,12 +178,22 @@ class ConfigTestUtils(unittest.TestCase):
         self.assertNotIsInstance(config.text_config, dict)
         self.assertEqual(config.text_config.__class__.__name__, "CLIPTextConfig")
 
-    def test_nested_subconfig_defaults_are_independent(self):
-        first_sizes = Sam3TrackerConfig().vision_config.backbone_feature_sizes
-        second_sizes = Sam3TrackerConfig().vision_config.backbone_feature_sizes
+    def test_nested_subconfig_values_are_independent(self):
+        """Check that nested subconfig defaults and caller-provided values do not leak between instances."""
+        vision_config_dict = {"backbone_feature_sizes": [[36, 36], [18, 18], [9, 9]]}
+        for vision_config in (None, vision_config_dict):
+            with self.subTest(vision_config=vision_config):
+                original_vision_config = copy.deepcopy(vision_config)
+                first_sizes = Sam3TrackerConfig(vision_config=vision_config).vision_config.backbone_feature_sizes
+                second_sizes = Sam3TrackerConfig(vision_config=vision_config).vision_config.backbone_feature_sizes
+                expected_sizes = copy.deepcopy(first_sizes)
+                if original_vision_config is not None:
+                    self.assertEqual(first_sizes, original_vision_config["backbone_feature_sizes"])
 
-        self.assertEqual(first_sizes, second_sizes)
-        self.assertIsNot(first_sizes[0], second_sizes[0])
+                first_sizes[0][0] += 1
+                self.assertEqual(second_sizes, expected_sizes)
+                self.assertNotEqual(first_sizes, second_sizes)
+                self.assertEqual(vision_config, original_vision_config)
 
     def test_from_pretrained_subfolder(self):
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert-subfolder")

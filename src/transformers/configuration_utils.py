@@ -235,6 +235,9 @@ class SubConfigSpec:
         if isinstance(subconfig, PreTrainedConfig):
             return subconfig, kwargs
 
+        if isinstance(subconfig, dict):
+            subconfig = copy.deepcopy(subconfig)
+
         # Vision model backbones have their own utility for BC/Timm
         if key == "backbone_config":
             backbone_config, kwargs = consolidate_backbone_kwargs_to_config(
