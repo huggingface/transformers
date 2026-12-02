@@ -711,7 +711,7 @@ def flex_attention_mask(
         Q_LEN=q_length,
         KV_LEN=kv_length,
         device=device,
-        # Already inside a compiled graph: compiling it again is not traceable on recent torch versions
+        # Already inside a compiled graph: torch >= 2.6 warns on the flag, which fullgraph tracing cannot handle
         _compile=not is_torchdynamo_compiling(),
     )
     return block_mask
