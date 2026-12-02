@@ -70,15 +70,10 @@ print(translations)  # ['नमस्कार।', 'जब मैं छोट�
 
 ## Usage tips
 
-- The conversion script saves `src_lang`/`tgt_lang` defaults that match the checkpoint's direction (`eng_Latn` to `hin_Deva` for en-indic, `hin_Deva` to `eng_Latn` for indic-en); pass `--src_lang`/`--tgt_lang` to change them.
-- Call `preprocess_batch` before every `postprocess_batch`: postprocessing pops the entity placeholders (URLs, emails, numbers) that preprocessing queued and waits for them otherwise.
-- The tokenizer builds `[src_lang, tgt_lang, *tokens, </s>]` and pads on the right; the original tokenizer padded on the left, which gives the same outputs because the encoder positions skip padding. Set `src_lang` and `tgt_lang` on the tokenizer to change direction or target language. The tags are ordinary source tokens, not special tokens.
-- `text_target` uses the target SentencePiece model and dictionary. `decode` and `convert_ids_to_tokens` always use the target dictionary, because generated ids are target ids.
-- `decoder_input_ids` and `labels` index the target vocabulary, so build them with `text_target`. Like M2M100, IndicTrans2 uses the `eos_token_id` as the `decoder_start_token_id`.
-- New tokens cannot be added when their ids would fall inside the target dictionary (en-indic checkpoints), since source and target ids share one range.
-- The converted generation config uses the authors' decoding settings, `num_beams=5` and `max_length=256`.
-- The encoder vocabulary (`encoder_vocab_size`) and the decoder vocabulary (`vocab_size`) are separate tables, so [`~PreTrainedModel.resize_token_embeddings`] is not supported.
-- The distilled checkpoints tie the output projection to the decoder embeddings (`tie_word_embeddings=True`); the 1B checkpoints do not and have no embedding layer norm (`layernorm_embedding=False`).
+- Set `src_lang` and `tgt_lang` on the tokenizer to change the translation direction; the conversion script saves defaults that match the checkpoint (`--src_lang`/`--tgt_lang` change them).
+- Build `labels` with `text_target`, which uses the target SentencePiece model and dictionary. `decode` always uses the target dictionary, because generated ids are target ids.
+- Call `preprocess_batch` before every `postprocess_batch`, because postprocessing restores the entities (URLs, emails, numbers) that preprocessing replaced.
+- [`~PreTrainedModel.resize_token_embeddings`] is not supported, because the encoder and decoder vocabularies are separate tables. The en-indic tokenizers also refuse new tokens, whose ids would collide with target ids.
 
 ## IndicTrans2Config
 

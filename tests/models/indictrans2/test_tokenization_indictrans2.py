@@ -93,6 +93,13 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         self.assertEqual(tokenizer("This is a test").input_ids[1], self.source_vocab["tam_Taml"])
         with self.assertRaises(ValueError):
             tokenizer.src_lang = "xyz_Abcd"
+        with self.assertRaises(ValueError):
+            tokenizer.tgt_lang = "xyz_Abcd"
+        # A rejected language leaves the tokenizer unchanged.
+        self.assertEqual((tokenizer.src_lang, tokenizer.tgt_lang), ("eng_Latn", "tam_Taml"))
+        self.assertEqual(tokenizer("This is a test").input_ids[1], self.source_vocab["tam_Taml"])
+        # The tags are ordinary source tokens, but truncation must still reserve room for them.
+        self.assertEqual(tokenizer.num_special_tokens_to_add(), 3)
 
     def test_language_tags_are_not_special(self):
         # Tag ids collide with ordinary target ids (see `test_separate_source_and_target_models`).
@@ -114,6 +121,8 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         self.assertEqual(batch.labels[1][-1], tokenizer.pad_token_id)
         self.assertEqual(batch.input_ids[0][2:], source_ids + [tokenizer.eos_token_id])
         self.assertEqual(batch.input_ids[1][-1], tokenizer.pad_token_id)
+        # Ids past the target dictionary are unknown on decode even though the source dictionary has them.
+        self.assertEqual(tokenizer.decode(batch.input_ids[0][:1]), "<unk>")
 
     def test_seq2seq_collator_pads_labels_on_the_right(self):
         # `DataCollatorForSeq2Seq` pads labels on `tokenizer.padding_side`; `shift_tokens_right` needs them on the right.
@@ -156,6 +165,13 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         self.assertListEqual(labels, [target[token] for token in target_tokens] + [tokenizer.eos_token_id])
         self.assertListEqual(tokenizer.convert_ids_to_tokens(labels[:-1]), target_tokens)
         self.assertEqual(tokenizer.decode(labels, skip_special_tokens=True), text)
+        # Saving must keep the target model and dictionary apart from the source ones.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tokenizer.save_pretrained(tmpdir)
+            reloaded = IndicTrans2Tokenizer.from_pretrained(tmpdir)
+        self.assertListEqual(reloaded(text_target=text).input_ids, labels)
+        self.assertEqual(reloaded.decode(labels, skip_special_tokens=True), text)
+        self.assertListEqual(reloaded(text).input_ids, tokenizer(text).input_ids)
         # Tag ids are ordinary target ids here; decode must not drop them as special tokens.
         tag_id = source["eng_Latn"]
         self.assertEqual(tokenizer.decode([tag_id], skip_special_tokens=True), target_pieces[tag_id - 4].strip("▁"))
@@ -201,11 +217,10 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
     @unittest.skipUnless(CHECKPOINT_DIR, "set INDICTRANS2_CHECKPOINT_DIR to the converted checkpoints")
     def test_tokenizer_integration(self):
         # Ids from the original remote-code tokenizer on IndicProcessor output (the tags are passed as languages).
-        # The original padded sources on the left; this tokenizer pads on the right.
+        # The original padded sources on the left; this tokenizer pads on the right. The languages are the defaults the
+        # conversion script saved.
         tokenizer = IndicTrans2Tokenizer.from_pretrained(
-            os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-dist-200M"),
-            src_lang="eng_Latn",
-            tgt_lang="hin_Deva",
+            os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-dist-200M")
         )
         batch = tokenizer(
             ["Hello .", "When I was young , I used to go to the park every day ."],
@@ -225,8 +240,36 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
             [745, 137, 7814, 107, 5, 137, 439, 228, 4441, 657, 107, 6, 2],
         ]
         self.assertListEqual(batch.labels, target_ids)
-        # The greedy generations of the original model; `clean_up_tokenization_spaces` drops the space before ",".
+        # The greedy generations of the original model, decoded as the original tokenizer does: its config also sets
+        # `clean_up_tokenization_spaces=True`, which drops the space before ",".
         self.assertListEqual(
             tokenizer.batch_decode([[2] + ids for ids in target_ids], skip_special_tokens=True),
             ["नमस्कार ।", "जब मैं छोटा था, मैं हर दिन पार्क जाता था ।"],
+        )
+
+        # Indic to English with the languages the conversion script saved (`hin_Deva` to `eng_Latn`); here the source
+        # side has the large vocabulary.
+        tokenizer = IndicTrans2Tokenizer.from_pretrained(
+            os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-indic-en-dist-200M")
+        )
+        batch = tokenizer(
+            ["नमस्ते ।", "जब मैं छोटा था , तब मैं हर दिन पार्क जाया करता था ।"],
+            text_target=["Hello .", "When I was young , I used to go to the park every day ."],
+            padding=True,
+        )
+        self.assertListEqual(
+            batch.input_ids,
+            [
+                [8, 4, 41881, 7, 2] + [1] * 12,
+                [8, 4, 762, 152, 7838, 121, 6, 1932, 152, 456, 245, 4463, 11556, 423, 121, 7, 2],
+            ],
+        )
+        target_ids = [
+            [7926, 4, 2] + [1] * 13,
+            [397, 18, 24, 779, 6, 18, 194, 8, 181, 8, 5, 2784, 230, 117, 4, 2],
+        ]
+        self.assertListEqual(batch.labels, target_ids)
+        self.assertListEqual(
+            tokenizer.batch_decode(target_ids, skip_special_tokens=True),
+            ["Hello.", "When I was young, I used to go to the park every day."],
         )

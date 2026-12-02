@@ -19,12 +19,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from transformers import IndicTrans2Config, is_torch_available
-from transformers.testing_utils import require_torch, slow, torch_device
+from transformers import AutoTokenizer, IndicTrans2Config, is_torch_available
+from transformers.testing_utils import Expectations, require_sentencepiece, require_torch, slow, torch_device
 
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import ModelTesterMixin, ids_tensor
 from ...test_pipeline_mixin import PipelineTesterMixin
 
@@ -209,8 +210,8 @@ class IndicTrans2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
         config.tie_word_embeddings = False
         config.layernorm_embedding = False
         model = IndicTrans2ForConditionalGeneration(config).to(torch_device).eval()
-        self.assertIsNone(model.model.encoder.layernorm_embedding)
-        self.assertIsNone(model.model.decoder.layernorm_embedding)
+        self.assertIsInstance(model.model.encoder.layernorm_embedding, torch.nn.Identity)
+        self.assertIsInstance(model.model.decoder.layernorm_embedding, torch.nn.Identity)
         self.assertNotEqual(model.lm_head.weight.data_ptr(), model.model.decoder.embed_tokens.weight.data_ptr())
 
         with tempfile.TemporaryDirectory() as tmpdirname:
@@ -256,6 +257,15 @@ class IndicTrans2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
                 ]
             torch.testing.assert_close(out_embeds, out_ids)
 
+    def test_encoder_ids_past_target_vocabulary(self):
+        # The common tests draw source ids below `vocab_size`; real source ids go up to `encoder_vocab_size`.
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs()
+        inputs_dict["input_ids"][:, 0] = config.encoder_vocab_size - 1
+        model = IndicTrans2ForConditionalGeneration(config).to(torch_device).eval()
+        with torch.no_grad():
+            logits = model(**inputs_dict).logits
+        self.assertEqual(logits.shape[-1], config.vocab_size)
+
 
 TOLERANCE = 1e-4
 
@@ -284,7 +294,7 @@ EN_HIN_EXPECTED_IDS = [
 
 @require_torch
 @slow
-class IndicTrans2ModelIntegrationTest(unittest.TestCase):
+class IndicTrans2ModelIntegrationTestOld(unittest.TestCase):
     def _logits_and_greedy_ids(self, checkpoint, input_ids, decoder_input_ids):
         model = IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint).to(torch_device).eval()
         input_ids = torch.tensor(input_ids, device=torch_device)
@@ -374,3 +384,115 @@ class IndicTrans2ModelIntegrationTest(unittest.TestCase):
             [2, 8905, 800, 16682, 10059, 8821, 5533, 9619, 12594, 5, 5486, 839, 8553, 3019, 5637, 1025, 14002, 23314, 1324, 4850, 938, 179, 15239, 183, 7402, 2104, 25198, 3373, 5947, 4, 2],
         ]  # fmt: skip
         self.assertListEqual(generated_ids.tolist(), expected_ids)
+
+
+# Inputs are IndicProcessor outputs (`preprocess_batch(..., is_target=True)` skips the tag prefix the tokenizer adds).
+# Expected values come from the original remote-code implementation (fp32, CPU, eager attention), which padded sources
+# on the left; this tokenizer pads on the right and gives the same outputs.
+EN_SENTENCES = ["Hello .", "When I was young , I used to go to the park every day ."]
+
+
+@require_torch
+@require_sentencepiece
+@slow
+class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+    def _load(self, checkpoint, **tokenizer_kwargs):
+        self.tokenizer = AutoTokenizer.from_pretrained(checkpoint, **tokenizer_kwargs)
+        self.model = IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint).to(torch_device).eval()
+
+    def _logits_slice(self, sentences, decoder_input_ids):
+        inputs = self.tokenizer(sentences, padding=True, return_tensors="pt").to(torch_device)
+        decoder_input_ids = torch.tensor(decoder_input_ids, device=torch_device)
+        logits = self.model(**inputs, decoder_input_ids=decoder_input_ids).logits
+        return inputs, logits.shape, logits[:, 1, :10].cpu()
+
+    def _translate(self, inputs, num_beams, max_new_tokens):
+        generated_ids = self.model.generate(
+            **inputs, num_beams=num_beams, do_sample=False, max_new_tokens=max_new_tokens
+        )
+        return self.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
+
+    def test_en_indic_200m(self):
+        """Distilled checkpoint: tied head and embedding layer norm."""
+        self._load(os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-dist-200M"))
+        inputs, shape, logits = self._logits_slice(EN_SENTENCES, [[2, 24630, 6, 2], [2, 745, 137, 7814]])
+        self.assertEqual(shape, torch.Size((2, 4, 122672)))
+        expected_slice = Expectations(
+            {
+                (None, None): [
+                    [-2.1908, -2.1938, 5.6155, -0.7110, 9.2933, 5.9437, 11.4087, 2.6517, 6.4980, 2.2411],
+                    [-1.0598, -1.0601, 1.2188, -1.3555, 0.5683, 3.3679, -0.3333, 0.7325, 0.5755, 1.8744],
+                ],
+            }
+        ).get_expectation()
+        torch.testing.assert_close(logits, torch.tensor(expected_slice), rtol=1e-3, atol=1e-3)
+        self.assertListEqual(
+            self._translate(inputs, num_beams=1, max_new_tokens=64),
+            ["नमस्कार ।", "जब मैं छोटा था, मैं हर दिन पार्क जाता था ।"],
+        )
+
+    def test_en_indic_1b(self):
+        """1B checkpoint: untied head, no embedding layer norm, and beam search as the authors decode."""
+        self._load(os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-1B"), tgt_lang="tam_Taml")
+        # IndicProcessor replaced the amount with a placeholder and writes every Indic script in Devanagari;
+        # `postprocess_batch` restores both.
+        sentences = [
+            "Hello .",
+            "The committee , which met on 14 March 2024 , approved a budget of $ < ID1 > for 37 new schools .",
+        ]
+        inputs, shape, logits = self._logits_slice(sentences, [[2, 13864, 3853, 4], [2, 800, 8905, 26143]])
+        self.assertEqual(shape, torch.Size((2, 4, 122672)))
+        expected_slice = Expectations(
+            {
+                (None, None): [
+                    [0.2105, 0.2105, 2.7020, -2.0683, 2.7238, 0.9900, -0.3403, 0.2529, -0.4245, 0.8047],
+                    [-0.2929, -0.2932, -0.7678, -0.9141, 4.6736, 5.7600, -1.3752, 0.1711, -0.0075, 0.6961],
+                ],
+            }
+        ).get_expectation()
+        torch.testing.assert_close(logits, torch.tensor(expected_slice), rtol=1e-3, atol=1e-3)
+        # The decoder inputs above are the greedy translation; beam search translates the second sentence differently.
+        self.assertListEqual(
+            self._translate(inputs, num_beams=5, max_new_tokens=128),
+            [
+                "वणक्कम्.",
+                "मार्च् 14,2024 अऩ्ऱु कूटिय इन्तक् कुऴु, 37 पुतिय पळ्ळिकळुक्काऩ $ < ID1 > वरवु चॆलवुत् तिट्टत्तिऱ्कु ऒप्पुतल् अळित्ततु.",
+            ],
+        )
+
+    def test_indic_en_200m(self):
+        """Indic to English: the source vocabulary is larger than the target one."""
+        self._load(os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-indic-en-dist-200M"))
+        sentences = ["नमस्ते ।", "जब मैं छोटा था , तब मैं हर दिन पार्क जाया करता था ।"]
+        inputs, shape, logits = self._logits_slice(sentences, [[2, 7926, 4, 2], [2, 397, 18, 24]])
+        self.assertEqual(shape, torch.Size((2, 4, 32296)))
+        expected_slice = Expectations(
+            {
+                (None, None): [
+                    [-2.3383, -2.3386, 7.9625, -1.8536, 10.1637, 0.8886, 4.7007, -0.6133, 2.3284, -1.3202],
+                    [-1.1613, -1.1613, -1.6928, -1.8134, -1.3838, 1.0659, 1.4792, -0.4623, -1.4351, -0.7501],
+                ],
+            }
+        ).get_expectation()
+        torch.testing.assert_close(logits, torch.tensor(expected_slice), rtol=1e-3, atol=1e-3)
+        self.assertListEqual(
+            self._translate(inputs, num_beams=1, max_new_tokens=64),
+            ["Hello.", "When I was young, I used to go to the park every day."],
+        )
+
+    def test_batch_matches_single_inputs(self):
+        """Right padding in a batch must not change any sentence's logits or translation."""
+        self._load(os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-dist-200M"))
+        batch = self.tokenizer(EN_SENTENCES, padding=True, return_tensors="pt").to(torch_device)
+        self.assertEqual(batch.input_ids[0, -1].item(), self.tokenizer.pad_token_id)
+        generated_ids = self.model.generate(**batch, num_beams=1, do_sample=False, max_new_tokens=64)
+        batch_logits = self.model(**batch, decoder_input_ids=generated_ids).logits
+
+        for i, sentence in enumerate(EN_SENTENCES):
+            single = self.tokenizer(sentence, return_tensors="pt").to(torch_device)
+            single_ids = self.model.generate(**single, num_beams=1, do_sample=False, max_new_tokens=64)
+            length = single_ids.shape[1]
+            self.assertListEqual(single_ids[0].tolist(), generated_ids[i, :length].tolist())
+            self.assertTrue(generated_ids[i, length:].eq(self.tokenizer.pad_token_id).all())
+            single_logits = self.model(**single, decoder_input_ids=single_ids).logits
+            torch.testing.assert_close(single_logits[0], batch_logits[i, :length], rtol=1e-3, atol=1e-3)

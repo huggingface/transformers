@@ -23,7 +23,7 @@ from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPastAndCrossAttentions, Seq2SeqLMOutput
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring
+from ...utils import TransformersKwargs, auto_docstring, is_torchdynamo_compiling
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
@@ -142,7 +142,7 @@ class IndicTrans2Encoder(M2M100Encoder):
             self.padding_idx,
         )
         # CODEPATH: the distilled checkpoints (dist-200M) normalize the embeddings, the 1B ones do not.
-        self.layernorm_embedding = nn.LayerNorm(embed_dim) if config.layernorm_embedding else None
+        self.layernorm_embedding = nn.LayerNorm(embed_dim) if config.layernorm_embedding else nn.Identity()
         self.layers = nn.ModuleList([IndicTrans2EncoderLayer(config) for _ in range(config.encoder_layers)])
         self.layer_norm = nn.LayerNorm(embed_dim)
 
@@ -171,8 +171,7 @@ class IndicTrans2Encoder(M2M100Encoder):
         embed_pos = embed_pos.to(inputs_embeds.device)
 
         hidden_states = inputs_embeds + embed_pos
-        if self.layernorm_embedding is not None:
-            hidden_states = self.layernorm_embedding(hidden_states)
+        hidden_states = self.layernorm_embedding(hidden_states)
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         attention_mask = create_bidirectional_mask(
@@ -221,7 +220,7 @@ class IndicTrans2Decoder(M2M100Decoder):
             self.padding_idx,
         )
         # CODEPATH: the distilled checkpoints (dist-200M) normalize the embeddings, the 1B ones do not.
-        self.layernorm_embedding = nn.LayerNorm(config.hidden_size) if config.layernorm_embedding else None
+        self.layernorm_embedding = nn.LayerNorm(config.hidden_size) if config.layernorm_embedding else nn.Identity()
         self.layers = nn.ModuleList(
             [IndicTrans2DecoderLayer(config, layer_idx=i) for i in range(config.decoder_layers)]
         )
@@ -248,15 +247,23 @@ class IndicTrans2Decoder(M2M100Decoder):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPastAndCrossAttentions:
         if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+            raise ValueError("You cannot specify both decoder_input_ids and decoder_inputs_embeds at the same time")
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        # initialize `cache`
         if use_cache and cache is None:
             cache = EncoderDecoderCache(DynamicCache(config=self.config), DynamicCache(config=self.config))
 
+        batch_size, seq_length = inputs_embeds.size()[:-1]
         cache_length = cache.get_seq_length() if cache is not None else 0
+
+        if attention_mask is None and not is_torchdynamo_compiling():
+            # required mask seq length can be calculated via length of past cache
+            mask_seq_length = cache_length + seq_length
+            attention_mask = torch.ones(batch_size, mask_seq_length, device=inputs_embeds.device)
+
         self_attn_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
 
         attention_mask = create_causal_mask(
@@ -272,12 +279,12 @@ class IndicTrans2Decoder(M2M100Decoder):
             encoder_hidden_states=encoder_hidden_states,
         )
 
+        # embed positions
         positions = self.embed_positions(input_ids, inputs_embeds, cache_length)
         positions = positions.to(inputs_embeds.device)
 
         hidden_states = inputs_embeds + positions
-        if self.layernorm_embedding is not None:
-            hidden_states = self.layernorm_embedding(hidden_states)
+        hidden_states = self.layernorm_embedding(hidden_states)
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
         for idx, decoder_layer in enumerate(self.layers):
@@ -332,8 +339,7 @@ class IndicTrans2Model(M2M100Model):
     """
 )
 class IndicTrans2ForConditionalGeneration(M2M100ForConditionalGeneration):
-    # Differs from M2M100: the head ties to the decoder table (target vocabulary), and only when
-    # `tie_word_embeddings` is set (the 1B checkpoints have an untied head).
+    # Differs from M2M100: the head ties to the decoder table (target vocabulary).
     _tied_weights_keys = {"lm_head.weight": "model.decoder.embed_tokens.weight"}
 
     def __init__(self, config: IndicTrans2Config):
@@ -351,10 +357,9 @@ class IndicTrans2ForConditionalGeneration(M2M100ForConditionalGeneration):
         ```python
         >>> from transformers import AutoTokenizer, IndicTrans2ForConditionalGeneration
 
-        >>> tokenizer = AutoTokenizer.from_pretrained(
-        ...     "ai4bharat/indictrans2-en-indic-dist-200M", src_lang="eng_Latn", tgt_lang="hin_Deva"
-        ... )
-        >>> model = IndicTrans2ForConditionalGeneration.from_pretrained("ai4bharat/indictrans2-en-indic-dist-200M")
+        >>> checkpoint = "indictrans2-en-indic-dist-200M"  # the converted checkpoint, see the model docs
+        >>> tokenizer = AutoTokenizer.from_pretrained(checkpoint, src_lang="eng_Latn", tgt_lang="hin_Deva")
+        >>> model = IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint)
 
         >>> # "Hello." after `IndicProcessor.preprocess_batch(..., is_target=True)` from IndicTransToolkit
         >>> inputs = tokenizer(["Hello ."], return_tensors="pt")
