@@ -2919,9 +2919,7 @@ def _tp_pause_generation_worker(
     )
     manager = model.init_continuous_batching(continuous_batching_config=cb_config)
     manager.logit_processor.clear()
-    # Warm up synchronously so that no CUDA-graph capture happens on the loop thread during the test
-    manager.warmup()
-    manager.start()
+    manager.start(warmup=True)
 
     tp_group = manager.distributed_helper.tp_group
     tp_size = manager.distributed_helper.tp_size
