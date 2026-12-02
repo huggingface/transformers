@@ -31,6 +31,7 @@ DON'T touch:
   forward — real generators call ``forward`` many times, so the guard is dead code without a
   targeted test.
 - **`register_patch`** unresolvable-path fallback — real registrations point at real paths.
+- **ExecuTorch's caps on dims export merged**, like each layer's cache length — the model testers have few layers.
 
 Everything below targets one of those gaps.
 """
@@ -635,7 +636,11 @@ class DecomposeMultimodalTest(unittest.TestCase):
         with torch.no_grad():
             for count in (2, 3, 5):
                 pixel_values, grid = images(count)
-                feed = {"pixel_values": pixel_values, "grid_thw": grid, **model.model.visual.get_data_dependent_inputs(grid)}
+                feed = {
+                    "pixel_values": pixel_values,
+                    "grid_thw": grid,
+                    **model.model.visual.get_data_dependent_inputs(grid),
+                }
                 expected = torch.cat(model.model.get_image_features(pixel_values, grid).pooler_output)
                 torch.testing.assert_close(exported(**{k: v for k, v in feed.items() if k in vision.inputs}), expected)
 
@@ -716,3 +721,22 @@ class DecomposeMultimodalTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             exported.save_pretrained(directory)
             self.assertEqual(set(ExportedModel.from_pretrained(directory, trust_remote_code=True).components), names)
+
+
+@require_torch
+@require_executorch
+class ExecutorchRangeConstraintsTest(unittest.TestCase):
+    def test_merged_dims_count_once(self):
+        from transformers.exporters.exporter_executorch import _MAX_DIM_FLOOR, _fix_range_constraints
+
+        class _PerLayerCaches(nn.Module):
+            def forward(self, caches):
+                return [cache + caches[0] for cache in caches]
+
+        # one length per layer's cache, which export merges into one symbol since they're added together
+        caches = [torch.randn(1, 8) for _ in range(32)]
+        program = torch.export.export(
+            _PerLayerCaches(), (caches,), dynamic_shapes=([{1: torch.export.Dim.AUTO} for _ in caches],)
+        )
+        _fix_range_constraints(program)
+        self.assertEqual([vr.upper for vr in program.range_constraints.values()], [_MAX_DIM_FLOOR])
