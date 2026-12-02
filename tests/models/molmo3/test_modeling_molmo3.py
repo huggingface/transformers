@@ -602,10 +602,8 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             tokenize=True,
             return_dict=True,
             return_tensors="pt",
-            processor_kwargs={**(processor_kwargs or {}), "return_metadata": True},
+            processor_kwargs=processor_kwargs,
         ).to(torch_device)
-        # Keep the layouts for `post_process_grounding`.
-        layouts = inputs.pop("layouts")
         output = self.model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
@@ -613,12 +611,25 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             return_dict_in_generate=True,
             output_logits=True,
         )
-        inputs["layouts"] = layouts
+        # Keep the size of the images of each chat for `post_process_grounding`.
+        conversations = messages if isinstance(messages[0], list) else [messages]
+        inputs["target_sizes"] = [
+            [
+                (block["image"].height, block["image"].width)
+                for message in conversation
+                if not isinstance(message["content"], str)
+                for block in message["content"]
+                if "image" in block
+            ]
+            for conversation in conversations
+        ]
         generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
         return output, generated_ids, inputs
 
     def post_process_grounding(self, generated_ids, output, inputs):
-        return self.processor.post_process_grounding(generated_ids, output.grounding, layouts=inputs["layouts"])
+        return self.processor.post_process_grounding(
+            generated_ids, output.grounding, inputs, target_sizes=inputs["target_sizes"]
+        )
 
     # TODO: inline
     def assert_logits(self, output, expected, atol):
@@ -868,8 +879,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         inputs = self.processor(
             text=prompt, videos=[frames], video_metadata=[video_metadata], return_metadata=True, return_tensors="pt"
         ).to(torch_device)
-        inputs.pop("video_metadata")
-        layouts = inputs.pop("layouts")
+        video_metadata = inputs.pop("video_metadata")
         output = self.model.generate(
             **inputs, max_new_tokens=128, do_sample=False, return_dict_in_generate=True, output_logits=True
         )
@@ -881,7 +891,13 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
         self.assertEqual(output.grounding[0].point_indices, [(37, 7, 7), (50, 7, 3)])
 
-        ((element,),) = self.processor.post_process_grounding(generated_ids, output.grounding, layouts=layouts)
+        ((element,),) = self.processor.post_process_grounding(
+            generated_ids,
+            output.grounding,
+            inputs,
+            target_sizes=[[frames.shape[1:3]]],
+            video_metadata=video_metadata,
+        )
         self.assertEqual((element["type"], element["label"]), ("video_points", "towers"))
         self.assertEqual(element["timestamps"].tolist(), [0.0, 0.0])
         self.assert_points(element, [[103.7, 352.6], [382.2, 423.7]])

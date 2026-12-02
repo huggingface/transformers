@@ -1800,12 +1800,12 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, Molmo3GenerationMixi
         >>> image = load_image(url)
         >>> messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Point to the spoon."}]}]
         >>> prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
-        >>> inputs = processor(images=[image], text=prompt, return_metadata=True, return_tensors="pt").to(model.device)
-        >>> layouts = inputs.pop("layouts")
+        >>> inputs = processor(images=[image], text=prompt, return_tensors="pt").to(model.device)
 
         >>> output = model.generate(**inputs, max_new_tokens=64, return_dict_in_generate=True)
         >>> generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
-        >>> processor.post_process_grounding(generated_ids, output.grounding, layouts)
+        >>> target_sizes = [[(image.height, image.width)]]
+        >>> processor.post_process_grounding(generated_ids, output.grounding, inputs, target_sizes=target_sizes)
         ```"""
         outputs = self.model(
             input_ids=input_ids,

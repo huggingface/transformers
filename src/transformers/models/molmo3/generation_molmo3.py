@@ -267,23 +267,25 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
 
         # If the model selects an image patch, the next token should be a grounding token.
         # If it ends the list of patches, block every grounding token for the next step.
-        scores = scores.clone()
-        scores[is_patch & pooled_patch_resolved] = -torch.inf
+        processed_scores = scores.clone()
+        processed_scores[is_patch & pooled_patch_resolved] = -torch.inf
         ended = is_patch & ~pooled_patch_resolved
-        scores[:, self.grounding_ids] = torch.where(ended[:, None], -torch.inf, scores[:, self.grounding_ids])
+        processed_scores[:, self.grounding_ids] = torch.where(
+            ended[:, None], -torch.inf, scores[:, self.grounding_ids]
+        )
 
         is_subpatch = last_input_ids == self.point_subpatch_id
         is_location = last_input_ids == self.point_loc_id
         is_seg_mask = last_input_ids == self.seg_mask_id
-        scores[is_subpatch] = -torch.inf
-        scores[is_subpatch, self.point_loc_id] = 0
+        processed_scores[is_subpatch] = -torch.inf
+        processed_scores[is_subpatch, self.point_loc_id] = 0
         follows_center = state.last_patch_ids.to(scores.device) == self.center_patch_id
-        scores[is_location & follows_center, self.center_patch_id] = -torch.inf
+        processed_scores[is_location & follows_center, self.center_patch_id] = -torch.inf
 
         is_grounding = is_patch | is_subpatch | is_location | is_seg_mask
         ordinary_batch_indices = (~is_grounding).nonzero(as_tuple=True)[0]
-        scores[ordinary_batch_indices[:, None], self.dependent_ids] = -torch.inf
-        return scores
+        processed_scores[ordinary_batch_indices[:, None], self.dependent_ids] = -torch.inf
+        return processed_scores
 
 
 class Molmo3GenerationMixin(GenerationMixin):
