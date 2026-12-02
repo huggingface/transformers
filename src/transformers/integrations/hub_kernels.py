@@ -210,7 +210,7 @@ if is_kernels_available():
         # Inkling 2: dynamic short conv, the update layer is decode-only
         add_kernels_community_layers(
             "dynamic-conv1d",
-            version=1,
+            version=2,
             entries=[
                 (
                     "dynamic_causal_conv1d_fn",
@@ -512,8 +512,8 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
         "mamba_scan_forward",
         "mamba2_scan_forward",
         "dynamic_causal_conv1d_forward",
-        "relative_position_bias_forward",
-        "get_relative_distance",
+        "inkling2_relative_distance",
+        "inkling2_loop_relative_distance",
     }
 )
 def kernelize(

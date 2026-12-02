@@ -238,18 +238,6 @@ class Inkling2LoopLogScaledL2Clip(nn.Module):
         return self.log_scale(hidden_states, position_ids)
 
 
-@use_kernel_forward_from_hub("relative_position_bias_forward")
-def relative_position_bias_forward(
-    rel_logits: torch.Tensor, relative_distance: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-) -> torch.Tensor:
-    """Gathers `rel_logits` (`[batch, num_heads, q_len, rel_extent]`) at `relative_distance`, zero outside the extent."""
-    rel_extent = rel_logits.shape[-1]
-    gather_index = relative_distance.clamp(0, rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
-    position_bias = rel_logits.gather(-1, gather_index)
-    return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= rel_extent), 0.0)
-
-
-@use_kernelized_func(relative_position_bias_forward)
 class Inkling2LoopRelativePositionBias(nn.Module):
     """
     Hidden-states conditioned relative position bias. `linear` and `norm` give each token per-head `relative_states`
@@ -272,18 +260,16 @@ class Inkling2LoopRelativePositionBias(nn.Module):
         self.proj = nn.Parameter(torch.empty(config.d_rel, rel_extent))
 
     def forward(
-        self,
-        hidden_states: torch.Tensor,
-        relative_distance: torch.Tensor,
-        position_ids: torch.Tensor,
-        **kwargs: Unpack[TransformersKwargs],
+        self, hidden_states: torch.Tensor, relative_distance: torch.Tensor, position_ids: torch.Tensor
     ) -> torch.Tensor:
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
 
-        # relative_states: [batch, q_len, num_heads, d_rel] -> rel_logits: [batch, num_heads, q_len, rel_extent]
+        # relative_states: [batch, q_len, num_heads, d_rel] -> bias: [batch, num_heads, q_len, kv_len]
         rel_logits = (relative_states @ self.proj).transpose(1, 2)
-        return relative_position_bias_forward(rel_logits, relative_distance, **kwargs)
+        gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
+        position_bias = rel_logits.gather(-1, gather_index)
+        return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
 
 
 def apply_mask_to_padding_states(hidden_states, attention_mask):
@@ -454,23 +440,19 @@ class Inkling2LoopShortConvolution(nn.Module):
 @use_kernel_forward_from_hub("dynamic_causal_conv1d_update")
 def dynamic_causal_conv1d_update(
     hidden_states: torch.Tensor,
-    conv_state: torch.Tensor,
     static_weight: torch.Tensor,
     dynamic_weights: torch.Tensor,
+    **kwargs,
 ) -> torch.Tensor:
-    """
-    One decode step of `dynamic_causal_conv1d_fn`. `hidden_states` (`[batch, channels]`) is the token, `conv_state`
-    (`[batch, channels, state_len]`, `state_len >= kernel_size - 1`) holds the inputs before it and is shifted by one in
-    place, `dynamic_weights` is `[batch, num_heads, kernel_size]`. Returns `[batch, channels]` in float32.
-    """
-    batch_size, channels = hidden_states.shape
+    batch_size, channels = hidden_states.shape[:2]
     num_heads, kernel_size = dynamic_weights.shape[-2:]
-    context = torch.cat([conv_state, hidden_states[..., None].to(conv_state.dtype)], dim=-1)
-    conv_state.copy_(context[..., -conv_state.shape[-1] :])
     weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
-    # window[..., lag] is the token `lag` steps back
-    window = context[..., -kernel_size:].flip(-1).float().view(batch_size, num_heads, -1, kernel_size)
-    return (window * weights).sum(-1).view(batch_size, channels)
+
+    # The last `kernel_size` inputs end with the token, window[..., lag] is the token `lag` steps back
+    window = F.pad(hidden_states, (kernel_size - 1, 0))[..., -kernel_size:].flip(-1).float()
+    window = window.view(batch_size, 1, num_heads, -1, kernel_size)
+
+    return (window * weights).sum(-1).view(batch_size, 1, channels)
 
 
 @use_kernel_forward_from_hub("dynamic_causal_conv1d_fn")
@@ -479,26 +461,24 @@ def dynamic_causal_conv1d_fn(
     static_weight: torch.Tensor,
     dynamic_weights: torch.Tensor,
     seq_idx: torch.Tensor | None = None,
+    **kwargs,
 ) -> torch.Tensor:
-    """
-    Causal conv whose taps are `static_weight` (`[kernel_size, channels]`) plus `dynamic_weights` (`[batch, seq_len,
-    num_heads, kernel_size]`), shared within each head. `hidden_states` (`[batch, channels, history + seq_len]`) holds
-    the inputs before the tokens (e.g. a conv state), then the tokens. `seq_idx` (`[batch, seq_len]`) keeps packed
-    sequences apart, the history counting as the first token's sequence. Returns `[batch, seq_len, channels]` in
-    float32.
-    """
     batch_size, channels = hidden_states.shape[:2]
     seq_len, num_heads, kernel_size = dynamic_weights.shape[1:]
     weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
+
+    # `hidden_states` may start with a conv state, windows[..., lag] is the token `lag` steps back
     context = F.pad(hidden_states, (kernel_size - 1, 0))[..., -(seq_len + kernel_size - 1) :]
-    # windows[..., lag] is the token `lag` steps back
     windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
     windows = windows.reshape(*weights.shape)
+
+    # Packed sequences don't see each other's tokens
     if seq_idx is not None:
         seq_idx = seq_idx.to(windows.device)
         context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
         window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
         windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
+
     return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
 
 
@@ -512,24 +492,19 @@ def dynamic_causal_conv1d_forward(
     state_idx: int = 0,
     **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
-    """
-    Causal conv whose taps are `static_weight` (`[kernel_size, channels]`) plus `dynamic_weights` (`[batch, seq_len,
-    num_heads, kernel_size]`), shared within each head, reading and updating its conv state in `cache`. Single-token
-    decoding goes through `dynamic_causal_conv1d_update`, everything else through `dynamic_causal_conv1d_fn`.
-    """
     seq_len = hidden_states.shape[1]
     kernel_size = dynamic_weights.shape[-1]
-    conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx) if cache is not None else None
-
-    # Single-token cached decode: the per-step kernel updates the conv state in place
-    if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
-        out = dynamic_causal_conv1d_update(hidden_states[:, 0], conv_state, static_weight, dynamic_weights[:, 0])
-        return out[:, None]
+    has_previous_state = cache is not None and cache.get_conv_state(layer_idx, state_idx=state_idx) is not None
 
     context = hidden_states.transpose(1, 2)
     if cache is not None:
         context = cache.update_conv_state(context, layer_idx, state_idx=state_idx, conv_kernel_size=kernel_size)
-    return dynamic_causal_conv1d_fn(context, static_weight, dynamic_weights, seq_idx=kwargs.get("seq_idx"))
+
+    # Single-token cached decode
+    if has_previous_state and seq_len == 1:
+        return dynamic_causal_conv1d_update(context, static_weight, dynamic_weights, **kwargs)
+
+    return dynamic_causal_conv1d_fn(context, static_weight, dynamic_weights, **kwargs)
 
 
 @use_kernelized_func([dynamic_causal_conv1d_update, dynamic_causal_conv1d_forward, dynamic_causal_conv1d_fn])
@@ -571,8 +546,9 @@ class Inkling2LoopDynamicShortConvolution(nn.Module):
 
         hidden_states = hidden_states.float()
         residual = hidden_states
+        hidden_states = apply_mask_to_padding_states(hidden_states, conv_mask)
         hidden_states = dynamic_causal_conv1d_forward(
-            apply_mask_to_padding_states(hidden_states, conv_mask),
+            hidden_states,
             self.static_weight,
             dynamic_weights,
             cache,
@@ -744,7 +720,7 @@ class Inkling2LoopSlidingAttention(nn.Module):
             self.config._attn_implementation, eager_attention_forward
         )
 
-        position_bias = self.relative_position_bias(hidden_states, relative_distance, **kwargs)
+        position_bias = self.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
         sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
         attn_output, attn_weights = attention_interface(
             self,
@@ -835,7 +811,7 @@ class Inkling2LoopFullAttention(nn.Module):
             self.config._attn_implementation, eager_attention_forward
         )
 
-        position_bias = self.relative_position_bias(hidden_states, relative_distance, **kwargs)
+        position_bias = self.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
         sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
         attn_output, attn_weights = attention_interface(
             self,
@@ -1374,7 +1350,7 @@ class Inkling2LoopNormedEmbedding(nn.Embedding):
         return self.embed_norm(super().forward(input_ids))
 
 
-@use_kernel_forward_from_hub("get_relative_distance")
+@use_kernel_forward_from_hub("inkling2_loop_relative_distance")
 def get_relative_distance(
     inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool, **kwargs: Unpack[TransformersKwargs]
 ) -> torch.Tensor:
