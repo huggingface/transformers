@@ -210,7 +210,7 @@ if is_kernels_available():
         # Mamba: linear attn mamba modules
         add_kernels_community_layers(
             "mamba-ssm",
-            version=5,
+            version=6,
             entries=[
                 (name, name, ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE))
                 for name in (
