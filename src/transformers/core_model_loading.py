@@ -1898,20 +1898,19 @@ def convert_and_load_state_dict_in_model(
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
-        # 1. Rename the key according to all renaming and weight conversion patterns.
-        # The quantizer has per-layer specific renaming which we apply first.
+        # 1. Scoped rename: the quantizer renames to our standard names.
         key = original_key if hf_quantizer is None else hf_quantizer.rename_layer(original_key)
+        # 2. Unscoped rename: all renaming.
         renamed_key, source_pattern = rename_source_key(
             key, renamings, converters, base_model_prefix, meta_model_state_dict
         )
-        # FIXME: this should just not happen its a patch
         if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
-            # Key should probably not have been renamed but we might need the `prefix` to be added.
+            # A rename landed outside the model: only re-add the base model prefix
             renamed_key, source_pattern = rename_source_key(
                 original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
             )
 
-        # 2. finally, collect the tensor into the proper converter
+        # 3. Collect the tensor into the proper converter
         if renamed_key in meta_model_state_dict:
             empty_param = meta_model_state_dict.get(renamed_key)
             # If we enter here, we have a WeightConverter operation to perform
