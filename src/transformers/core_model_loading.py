@@ -1024,7 +1024,7 @@ class WeightTransform:
             # `gate_` matches `gate_*`
             if isinstance(self, WeightConverter) and re.fullmatch(r"\w+", pattern):
                 pattern = rf"(?<![^.]){pattern}$"
-            elif re.search(r"[a-zA-Z0-9]$", pattern) and not pattern.endswith(".weight"):
+            elif re.search(r"[a-zA-Z0-9]$", pattern):
                 pattern += r"(?!\w)"
             branches.append(f"(?P<{group_name}>{pattern})")
         self.compiled_sources = re.compile("|".join(branches))
@@ -1105,6 +1105,7 @@ class WeightTransform:
             # inside that matched named group
             replaced_group_idx = self.compiled_sources.groupindex[matching_group_name] + 1
             replacement = replacement.replace(r"\1", match_object.group(replaced_group_idx))
+
         renamed_key = key_to_match.replace(match_object.group(0), replacement, 1)
         if prefix_dot is not None:
             renamed_key = prefix_dot + renamed_key
@@ -1949,11 +1950,10 @@ def convert_and_load_state_dict_in_model(
             if is_dtensor(empty_param):
                 sharding_op = DtensorShardOperation(empty_param)
 
-            # Some parameters are so large (qwen4_exp ple_embedding is about ~95 GiB) that we cannot afford to perform the Operations
-            # directly on the device, as it will completely blow up the memory during the ops memory spike. So defer to "cpu", then
-            # accelerate will take care of putting back on correct device after loading
-            # Note that we only do it with `device_map` but not with `tp_plan`, as tp will perform local sharding before, so memory
-            # spike during conversion ops should be fine
+            # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded
+            # on-device, so defer to "cpu"; accelerate moves them back afterwards. Only for `device_map`,
+            # not `tp_plan`, since tp shards locally first and the conversion spike is small.
+            # TODO: move comment to the force_cpu doc, the flow is broken.
             if sharding_op is None and isinstance(mapping, WeightConverter) and mapping.force_cpu:
                 param_device = "cpu"
 

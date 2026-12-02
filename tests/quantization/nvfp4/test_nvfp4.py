@@ -88,7 +88,11 @@ def _fake_kernel():
         return (input.float() @ weight.T).to(input.dtype)
 
     return SimpleNamespace(
-        PackedWeight=SimpleNamespace, gemm=gemm, pack=pack, scaled_fp4_quant=scaled_fp4_quant, cutlass_scaled_fp4_mm=cutlass_scaled_fp4_mm
+        PackedWeight=SimpleNamespace,
+        gemm=gemm,
+        pack=pack,
+        scaled_fp4_quant=scaled_fp4_quant,
+        cutlass_scaled_fp4_mm=cutlass_scaled_fp4_mm,
     )
 
 
@@ -156,14 +160,28 @@ class NVFP4IntegrationTest(unittest.TestCase):
     def test_quantize_produces_all_buffers(self, mock_load):
         mock_load.side_effect = _fake_kernel
         output = NVFP4Quantize(torch.device("cpu")).convert({"model.proj.weight": torch.randn(32, 64)})
-        self.assertEqual(set(output), {"model.proj.weight", "model.proj.weight_sf", "model.proj.weight_scale", "model.proj.weight_scale_2", "model.proj.input_scale"})
+        self.assertEqual(
+            set(output),
+            {
+                "model.proj.weight",
+                "model.proj.weight_sf",
+                "model.proj.weight_scale",
+                "model.proj.weight_scale_2",
+                "model.proj.input_scale",
+            },
+        )
 
     @patch("transformers.integrations.nvfp4.load_nvfp4_kernel")
     def test_modelopt_checkpoint_round_trip(self, mock_load):
         mock_load.side_effect = _fake_kernel
         weight = torch.randn(128, 64)
         packed, weight_scale, weight_scale_2 = _modelopt_quantize(weight)
-        checkpoint = {"weight": packed, "weight_scale": weight_scale, "weight_scale_2": weight_scale_2, "input_scale": torch.tensor(1 / 448)}
+        checkpoint = {
+            "weight": packed,
+            "weight_scale": weight_scale,
+            "weight_scale_2": weight_scale_2,
+            "input_scale": torch.tensor(1 / 448),
+        }
 
         buffers = NVFP4Deserialize(None).convert(dict(checkpoint))
         self.assertEqual(set(buffers), set(NVFP4Linear(64, 128).state_dict()))
@@ -212,6 +230,7 @@ class NVFP4QuantizerValidationTest(unittest.TestCase):
         model = nn.Module()
         model.layers = nn.ModuleList([layer])
         model.config = SimpleNamespace(distributed_config=SimpleNamespace(tp_size=2), ep_plan={})
+        model.ep_plan = {}
         with self.assertRaisesRegex(ValueError, "does not support tensor parallelism"):
             self.quantizer.update_parallel_plan(model, model.ep_plan)
 

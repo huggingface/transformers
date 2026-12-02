@@ -185,10 +185,11 @@ def finegrained_fp8_linear(
     bias: torch.Tensor | None = None,
     activation_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Triton FP8 linear: fused act-quant + matmul, then optional bias add.
+    """Triton FP8/FP4 linear: fused act-quant + matmul, then optional bias add.
 
     ``activation_scale=None`` → dynamic per-K-block scales (inline); set it for
-    static per-tensor quant. ``weight_scale_inv`` accepts fp32 or UE8M0. ``output_dtype``
+    static per-tensor quant. ``weight_scale_inv`` accepts fp32 or UE8M0; the
+    dispatcher routes FP4 (``int8``-packed) weights automatically. ``output_dtype``
     defaults to ``input.dtype`` when left ``None``.
     """
     finegrained_fp8 = load_finegrained_fp8_kernel()
@@ -214,21 +215,22 @@ def fp8_linear(
     activation_scale: torch.Tensor | None = None,
     allow_deepgemm: bool = True,
 ) -> torch.Tensor:
-    """End-to-end FP8 linear used by `FP8Linear` and the eager `FP8Experts` loop.
+    """End-to-end FP8/FP4 linear used by `FP8Linear` and the eager `FP8Experts` loop.
 
-    Dispatch order — both backends handle FP8 weights with fp32 or UE8M0 scales:
+    Dispatch order — both backends handle FP8 and FP4 weights with fp32 or UE8M0 scales:
       1. DeepGEMM (`deepgemm_fp8_fp4_linear`) — 3-6× faster on the shapes it supports.
-         Preferred for UE8M0 SFs and 128×128 block FP8.
+         Preferred for FP4, UE8M0 SFs, and 128×128 block FP8.
       2. Triton finegrained-fp8 fallback — used when DeepGEMM is unavailable, when the
          caller passes ``activation_scale`` (DeepGEMM is dynamic-only), or for any
          shape DeepGEMM declined.
 
     Args:
         input: (..., K) bf16/fp16 activations.
-        weight: (N, K) `float8_e4m3fn`.
+        weight: (N, K) `float8_e4m3fn` or (N, K // 2) `int8` (FP4-packed).
         weight_scale_inv: per-block weight scales — `float32` (V3-style) or `float8_e8m0fnu`
             (V4-style; reinterpreted as int32 at the DeepGEMM kernel boundary).
         block_size: [block_n, block_k] for FP8 block-wise quant, or None/[N, K] for per-tensor.
+            Ignored for FP4 weights (the kernel infers SF granularity from the dtype).
         bias: optional bias added to the matmul output.
         activation_scale: pass a per-tensor scalar to use static activation quant; leave `None`
             for dynamic (per-token) quant.
@@ -246,8 +248,7 @@ def fp8_linear(
         and is_deepgemm_loadable()
         and activation_scale is None
         and not (is_sm100() and weight_scale_inv.dtype == torch.float32)
-        and block_size is not None
-        and block_size[0] == block_size[1] == 128
+        and (weight.dtype == torch.int8 or (block_size is not None and block_size[0] == block_size[1] == 128))
         and os.environ.get("TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR", "0") != "1"
     )
 
@@ -276,6 +277,8 @@ def _dequantize_fp8_weight(
     weight: torch.Tensor, weight_scale_inv: torch.Tensor, block_size: list[int] | None, dtype: torch.dtype
 ) -> torch.Tensor:
     """Dequantize `(..., N, K)` FP8 weights with their per-block (or per-tensor) scales, for the backward pass."""
+    if weight.dtype == torch.int8:
+        raise NotImplementedError("Backward through FP4 weights is not supported.")
     scale = weight_scale_inv.to(dtype)
     weight = weight.to(dtype)
     if block_size is None:
@@ -709,6 +712,7 @@ class FP8Experts(nn.Module):
         has_bias: bool = False,
         has_gate: bool = True,
         expert_dtype: str = "fp8",
+        swiglu_limit: float | None = None,
     ):
         super().__init__()
 
@@ -725,9 +729,9 @@ class FP8Experts(nn.Module):
         self.num_experts = _first_attr(config, "num_local_experts", "num_experts")
         self.intermediate_dim = _first_attr(config, "moe_intermediate_size", "intermediate_size")
         self.swiglu_alpha = getattr(config, "swiglu_alpha", None)
-        self.swiglu_limit = getattr(config, "swiglu_limit", None)
         self.act_fn = ACT2FN[_first_attr(config, "hidden_activation", "hidden_act")]
-        self.limit = getattr(config, "swiglu_limit", None)
+        self.limit_after_act = getattr(config, "limit_after_act", False)
+        self.limit = swiglu_limit if swiglu_limit is not None else getattr(config, "swiglu_limit", None)
         self.gate_softcap = getattr(config, "mlp_gate_softcap", None)
         self.up_softcap = getattr(config, "mlp_up_softcap", None)
         # Experts are FP8 by default; DeepSeek V4-style models declare `expert_dtype = "fp4"` for FP4-packed weights:
@@ -780,10 +784,14 @@ class FP8Experts(nn.Module):
             return (gate_factor * torch.sigmoid(gate) * up).to(input_dtype)
         if self.swiglu_alpha is not None:
             # Clamped SwiGLU-OAI gate (same math as the model's non-quantized experts).
-            gate = gate.clamp(max=self.swiglu_limit)
-            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
             glu = gate * torch.sigmoid(gate * self.swiglu_alpha)
             return (up + 1.0) * glu
+        elif self.limit is not None and self.limit_after_act:
+            gate = self.act_fn(gate).clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
+            return gate * up
         elif self.limit is not None:
             gate = gate.clamp(max=self.limit)
             up = up.clamp(min=-self.limit, max=self.limit)

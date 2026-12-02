@@ -405,7 +405,7 @@ class HfQuantizer(ABC):
         dequantize = getattr(self.quantization_config, "dequantize", False)
         return self.get_load_operations().get("dequantize" if dequantize else "deserialize")
 
-    def get_weight_conversions(self):
+    def get_weight_conversions(self, model=None):
         """General converters: a param's serialized names load together. Their ops are set per param, by the plan"""
         from ..core_model_loading import WeightConverter, _IdentityOp
 
@@ -415,7 +415,24 @@ class HfQuantizer(ABC):
         # (module and layout, e.g. `modules_to_convert`, per-tensor vs block scales): the config alone can't say
         if self.get_load_operation() is None:
             return []
-        return [WeightConverter(names, param, [_IdentityOp()]) for param, names in self.serialized_names.items()]
+        dequantize = getattr(self.quantization_config, "dequantize", False)
+        if model is None or dequantize:
+            return [WeightConverter(names, param, [_IdentityOp()]) for param, names in self.serialized_names.items()]
+
+        # A serialized name the model keeps as its own param (e.g. a merged expert's `down_proj_scale_inv`) gets its
+        # own converter: collecting it under the weight's target would collide with the model's own converter. It is
+        # not one of the format's weight names, so `weight_converter` will not add the load op to it.
+        operation = self.get_load_operation()
+        param_names = {name.rpartition(".")[2] for name, _ in model.named_parameters()}
+        conversions = []
+        for param, names in self.serialized_names.items():
+            own = [name for name in names if name != param and name in param_names]
+            for name in own:
+                conversions.append(WeightConverter([name], name, [operation(self)] if operation else [_IdentityOp()]))
+            sources = [name for name in names if name not in own]
+            if sources:
+                conversions.append(WeightConverter(sources, param, [_IdentityOp()]))
+        return conversions
 
     # Globs of a checkpoint's keys (the first one naming a key wins) to our name, on the format's layers, see
     # `rename_layer`. E.g. `{"scale": "weight_scale_inv"}` renames `*.scale`
@@ -454,12 +471,35 @@ class SequentialLlama4TextExperts(ModuleList):
 
 
 # TODO: legacy, see `_convert_model_for_quantization`: each entry should become a `quantized_module`
+class SequentialMiniCPM5MoeExperts(ModuleList):
+    """Expose the individual expert linears for prequantized AWQ checkpoints."""
+
+    def __init__(self, config):
+        from ..models.minicpm5_moe.modeling_minicpm5_moe import MiniCPM5MoeMLP
+
+        super().__init__(
+            [MiniCPM5MoeMLP(config, config.moe_intermediate_size) for _ in range(config.num_local_experts)]
+        )
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        output = torch.zeros_like(hidden_states, dtype=top_k_weights.dtype)
+        for expert_id in top_k_index.unique().tolist():
+            tokens, slots = torch.where(top_k_index == expert_id)
+            expert_output = self[expert_id](hidden_states[tokens])
+            output.index_add_(0, tokens, expert_output * top_k_weights[tokens, slots, None])
+        return output.to(hidden_states.dtype)
+
+
 MODULES_TO_PATCH_FOR_QUANTIZATION = {
+    "MiniCPM5MoeExperts": {
+        "module_name": SequentialMiniCPM5MoeExperts,
+        "quantization_methods": [QuantizationMethod.AWQ],
+    },
     "Llama4TextExperts": {
         "module_name": SequentialLlama4TextExperts,
         "quantization_methods": [
             QuantizationMethod.COMPRESSED_TENSORS,
             QuantizationMethod.BITS_AND_BYTES,
         ],
-    }
+    },
 }
