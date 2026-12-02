@@ -1185,13 +1185,6 @@ def _find_nth_prime_after(start: int, count: int) -> int:
     return prime
 
 
-def _packed_sequence_start(seq_idx: torch.Tensor) -> torch.Tensor:
-    """Position where the packed sequence of each token starts, from `seq_idx` of shape `(batch_size, seq_len)`."""
-    positions = torch.arange(seq_idx.shape[1], device=seq_idx.device)
-    is_start = F.pad(seq_idx[:, 1:] != seq_idx[:, :-1], (1, 0))
-    return torch.cummax(torch.where(is_start, positions, 0), dim=1).values
-
-
 class Qwen4ExpTextNGramEmbedding(nn.Module):
     def __init__(self, config: Qwen4ExpTextConfig, embedding_dim: int, layer_idx: int, ple_layer_index: int = 0):
         super().__init__()
@@ -1240,10 +1233,10 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         segment_start = previous_eos + 1
         if kwargs.get("seq_idx") is not None:
             # Packed sequences also start a new segment (`token_ids` is prefixed with the n-gram context)
-            context_len = seq_len - kwargs["seq_idx"].shape[1]
-            packed_start = _packed_sequence_start(kwargs["seq_idx"])
-            packed_start = torch.where(packed_start > 0, packed_start + context_len, 0)
-            segment_start = torch.maximum(segment_start, F.pad(packed_start, (context_len, 0)))
+            seq_idx = kwargs["seq_idx"]
+            is_start = F.pad(seq_idx[:, 1:] != seq_idx[:, :-1], (seq_len - seq_idx.shape[1] + 1, 0))
+            packed_start = torch.cummax(torch.where(is_start, positions, 0), dim=1).values
+            segment_start = torch.maximum(segment_start, packed_start)
         position_in_segment = positions.unsqueeze(0) - segment_start
         source_positions = positions - shift
         gather_positions = source_positions.clamp_min(0).unsqueeze(0).expand(batch_size, -1)

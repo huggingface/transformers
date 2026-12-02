@@ -21,13 +21,7 @@ import unittest
 from huggingface_hub.errors import StrictDataclassClassValidationError
 
 from transformers import DataCollatorWithFlattening, is_torch_available
-from transformers.testing_utils import (
-    require_causal_conv1d,
-    require_flash_linear_attention,
-    require_torch,
-    require_torch_gpu,
-    torch_device,
-)
+from transformers.testing_utils import require_kernels, require_torch, require_torch_accelerator, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_modeling_common import floats_tensor
@@ -253,14 +247,14 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
         for actual in outputs:
             torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
-    @require_causal_conv1d
-    @require_flash_linear_attention
-    @require_torch_gpu
+    @require_torch_accelerator
+    @require_kernels
     def test_padding_free_matches_padded(self):
         torch.manual_seed(0)
         config = self.model_tester.get_config()
         config._attn_implementation = "sdpa"
         model = Qwen4ExpForCausalLM(config).to(torch_device).eval()
+        model.use_kernels = True
         with torch.no_grad():
             model.model.layers[0].ple.conv1d.weight.zero_()  # the PLE short conv doesn't support packed sequences yet
 
