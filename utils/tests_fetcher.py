@@ -49,6 +49,7 @@ python utils/tests_fetcher.py --diff_with_last_commit
 """
 
 import argparse
+import ast
 import collections
 import glob
 import json
@@ -608,6 +609,91 @@ def create_backbone_edges() -> list[tuple[str, str]]:
     ]
 
 
+# Auto mapping tables ({model_type: class name(s)}) of the preprocessor/processor classes, with the prefix of the test
+# file covering that component (`None`: only `test_processing_<model>.py`).
+_AUTO_MAPPING_TEST_PREFIXES = {
+    "IMAGE_PROCESSOR_MAPPING_NAMES": "test_image_processing",
+    "VIDEO_PROCESSOR_MAPPING_NAMES": "test_video_processing",
+    "FEATURE_EXTRACTOR_MAPPING_NAMES": "test_feature_extraction",
+    "TOKENIZER_MAPPING_NAMES": "test_tokenization",
+    "PROCESSOR_MAPPING_NAMES": None,
+}
+_PREPROCESSOR_SOURCE_GLOBS = (
+    "image_processing*.py",
+    "video_processing*.py",
+    "feature_extraction*.py",
+    "audio_processing*.py",
+    "tokenization*.py",
+    "processing*.py",
+)
+_re_class_def = re.compile(r"^class (\w+)\b", flags=re.MULTILINE)
+
+
+def get_auto_mapping_entries() -> list[tuple[str | None, str, str]]:
+    """
+    Read the auto mapping tables of `models/auto` (both the generated ones and the `MISSING_*` ones merged into them)
+    statically, so the result doesn't depend on which optional backends (torchvision, tokenizers...) are installed.
+
+    Returns:
+        `List[Tuple[Optional[str], str, str]]`: A list of `(test_prefix, model_type, class_name)`.
+    """
+    entries = []
+    for auto_file in sorted((PATH_TO_TRANSFORMERS / "models" / "auto").glob("*.py")):
+        tree = ast.parse(auto_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                continue
+            table = node.targets[0].id.removeprefix("MISSING_")
+            if table not in _AUTO_MAPPING_TEST_PREFIXES:
+                continue
+            for item in ast.walk(node.value):
+                if not isinstance(item, ast.Tuple) or len(item.elts) != 2:
+                    continue
+                key, value = item.elts
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                    continue
+                # values are a class name, a `{backend: class name}` dict or a `"Name" if is_xxx_available() else None`
+                for sub in ast.walk(value):
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                        entries.append((_AUTO_MAPPING_TEST_PREFIXES[table], key.value, sub.value))
+    return entries
+
+
+def create_auto_mapping_preprocessor_edges() -> list[tuple[str, str]]:
+    """
+    Model types can use the preprocessor/processor class of another model only through the auto mappings (e.g.
+    `("lfm3_vl", {"torchvision": "Qwen3VLVideoProcessor"})`), with no static import the fetcher could follow. Map the
+    file defining such a class to the processor tests of each model type using it.
+
+    Returns:
+        `List[Tuple[str, str]]`: A list of `(source_file, test_file)`.
+    """
+    class_to_files = collections.defaultdict(list)
+    for model_dir in (PATH_TO_TRANSFORMERS / "models").iterdir():
+        if not model_dir.is_dir():
+            continue
+        for glob_pattern in _PREPROCESSOR_SOURCE_GLOBS:
+            for src_file in model_dir.glob(glob_pattern):
+                for class_name in _re_class_def.findall(src_file.read_text(encoding="utf-8")):
+                    class_to_files[class_name].append(src_file)
+
+    edges = set()
+    for test_prefix, model_type, class_name in get_auto_mapping_entries():
+        model_name = model_type_to_module_name(model_type)
+        test_model_dir = PATH_TO_TESTS / "models" / model_name
+        candidate_tests = [test_model_dir / f"test_processing_{model_name}.py"]
+        if test_prefix is not None:
+            candidate_tests.append(test_model_dir / f"{test_prefix}_{model_name}.py")
+        test_files = [t.relative_to(PATH_TO_REPO).as_posix() for t in candidate_tests if t.is_file()]
+        for src_file in class_to_files.get(class_name, []):
+            # files in the model's own folder are already wired by naming convention
+            if src_file.parent.name == model_name:
+                continue
+            for test_file in test_files:
+                edges.add((src_file.relative_to(PATH_TO_REPO).as_posix(), test_file))
+    return sorted(edges)
+
+
 def _file_exists_case_sensitive(path: Path) -> bool:
     """Return True only if *path* exists and the filename casing matches exactly.
 
@@ -976,6 +1062,21 @@ def create_reverse_dependency_map() -> dict[str, list[str]]:
                 for test_file in test_files:
                     if test_file not in existing:
                         reverse_map.setdefault(src_key, []).append(test_file)
+
+    # A model type may use another model's preprocessor/processor class only through the auto mappings (e.g. lfm3_vl
+    # uses `Qwen3VLVideoProcessor`). Wire the file defining that class, and every file it depends on, to the
+    # processor tests of the model type using it.
+    auto_mapping_edges = collections.defaultdict(set)
+    for src_key, test_file in create_auto_mapping_preprocessor_edges():
+        auto_mapping_edges[src_key].add(test_file)
+    dependencies = collections.defaultdict(set)
+    for module, dependents in list(reverse_map.items()):
+        for dependent in set(dependents) & auto_mapping_edges.keys():
+            dependencies[dependent].add(module)
+    for src_key, test_files in auto_mapping_edges.items():
+        for module in {src_key} | dependencies[src_key]:
+            existing = set(reverse_map.get(module, []))
+            reverse_map.setdefault(module, []).extend(sorted(test_files - existing))
 
     return reverse_map
 
