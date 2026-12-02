@@ -127,6 +127,7 @@ def _get_nested_configs(config):
 
 def _set_subconfig_attributes(config, attribute_name, value):
     """Helper function to recursively set a config attr to a given value"""
+    setattr(config, attribute_name, value)
     for k in config.sub_configs:
         if (
             attribute_name == "output_attentions"

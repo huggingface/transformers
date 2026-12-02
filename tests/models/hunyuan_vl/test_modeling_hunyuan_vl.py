@@ -17,6 +17,7 @@ import unittest
 
 import requests
 from huggingface_hub import hf_hub_download
+from parameterized import parameterized
 
 from transformers import (
     AutoModelForImageTextToText,
@@ -194,6 +195,11 @@ class HunYuanVLModelTest(VLMModelTest, unittest.TestCase):
 
     def test_batching_equivalence(self, atol=2e-5, rtol=1e-4):
         super().test_batching_equivalence(atol=atol, rtol=rtol)
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Model doesn't return attentions for vision tower")
+    def test_get_features_attentions(self, modality):
+        pass
 
     @unittest.skip("HunYuanVL currently validates the vision path with eager attention.")
     def test_sdpa_can_dispatch_on_flash(self):

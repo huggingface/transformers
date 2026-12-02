@@ -257,7 +257,7 @@ class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
     def test_sdpa_can_dispatch_on_flash(self):
         pass
 
-    def test_get_image_features_attentions(self, modality="image"):
+    def test_get_vision_features_attentions(self, modality="image"):
         """The reused GLM-OCR vision attention does not return weights, even when capture is requested."""
         config, inputs = self._features_prepare_config_and_inputs(modality)
         config.vision_config.output_attentions = True
@@ -272,7 +272,7 @@ class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
     @parameterized.expand(["text", "image", "audio", "video"])
     def test_get_features_attentions(self, modality):
         if modality in ["image", "video"]:
-            self.test_get_image_features_attentions(modality)
+            self.test_get_vision_features_attentions(modality)
 
 
 @require_torch

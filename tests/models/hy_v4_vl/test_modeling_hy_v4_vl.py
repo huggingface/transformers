@@ -193,12 +193,9 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
     def test_assisted_decoding_matches_greedy_search_1_same(self):
         pass
 
-    @unittest.skip("Packed vision attention returns no attention matrix")
-    def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("Packed vision attention returns no attention matrix")
-    def test_get_video_features_attentions(self):
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Model doesn't return attentions for vision tower")
+    def test_get_features_attentions(self, modality):
         pass
 
     def test_reverse_loading_mapping(self, check_keys_were_modified=True, skip_base_model=True):

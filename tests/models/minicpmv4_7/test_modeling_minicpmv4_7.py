@@ -15,6 +15,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers import (
     AutoProcessor,
     MiniCPMV4_7Config,
@@ -256,6 +258,11 @@ class MiniCPMV4_7ModelTest(VLMModelTest, unittest.TestCase):
                 "target_sizes_videos": inputs_dict["target_sizes"],
             }
         return config, inputs_dict
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip(reason="Packed attention doesn't return attn weights yet")
+    def test_get_features_attentions(self, modality):
+        pass
 
     @unittest.skip(
         reason="NaViT packs all images into a single tensor (batch dim=1); "

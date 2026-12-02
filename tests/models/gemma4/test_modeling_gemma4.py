@@ -27,7 +27,6 @@ from transformers import (
     Gemma4TextConfig,
     is_torch_available,
     logging,
-    set_seed,
 )
 from transformers.testing_utils import (
     CaptureLogger,
@@ -41,7 +40,6 @@ from transformers.testing_utils import (
     slow,
     torch_device,
 )
-from transformers.utils import ModelOutput
 
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
@@ -568,31 +566,18 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
         self.assertEqual(cos.shape[-1], inv_freq.shape[-1] * 4)  # the freq are `//4` of head dim
         self.assertEqual(cos.shape[0], 3)  # angles presserve batch
 
-    @unittest.skip("The tester has no audios in input dict")
-    def test_get_audio_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The tester has no audios in input dict")
-    def test_get_audio_features_attentions(self):
-        pass
-
-    @parameterized.expand([True, False, None])
-    @unittest.skip("The tester has no audios in input dict")
-    def test_get_audio_features_output(self, return_dict: bool | None):
-        pass
-
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_attentions(self):
-        pass
-
-    @parameterized.expand([True, False, None])
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_output(self, return_dict: bool | None):
-        pass
+    def _features_prepare_config_and_inputs(self, modality):
+        if modality == "video":
+            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            inputs_dict = {
+                "pixel_values_videos": inputs_dict["pixel_values"],
+                "video_position_ids": inputs_dict["image_position_ids"],
+                "num_frames_per_video": torch.ones(
+                    self.model_tester.batch_size, device=torch_device, dtype=torch.int64
+                ),
+            }
+            return config, inputs_dict
+        return super()._features_prepare_config_and_inputs(modality=modality)
 
     @unittest.skip("We need 4 layers to correctly test cache sharing.")
     def test_num_layers_is_small(self):
@@ -662,110 +647,6 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
         with count_get_per_layer_inputs_calls() as counter:
             _ = model(inputs_embeds=inputs_embeds)
             self.assertEqual(counter["call_count"], 1)
-
-    @parameterized.expand([True, False, None])
-    def test_get_image_features_output(self, return_dict: bool | None):
-        "Override to infer last hidden states' `batch_size` from image position ids"
-        for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_image_features"):
-                continue
-
-            config, inputs_dict = self._image_features_prepare_config_and_inputs()
-            if return_dict is not None:
-                config.return_dict = return_dict
-
-            model = model_class(config).eval()
-            model = model.to(torch_device)
-
-            set_seed(42)
-            with torch.no_grad():
-                outputs = model.get_image_features(**inputs_dict)
-
-            if return_dict in (True, None):
-                self.assertTrue(isinstance(outputs, ModelOutput), "get_image_features() must return a BaseModelOutput")
-                self.assertTrue(
-                    hasattr(outputs, "last_hidden_state"),
-                    "get_image_features() must return a BaseModelOutput with last_hidden_state",
-                )
-                self.assertTrue(
-                    hasattr(outputs, "pooler_output"),
-                    "get_image_features() must return a BaseModelOutput with pooler_output",
-                )
-                self.assertTrue(
-                    hasattr(outputs, "hidden_states"),
-                    "get_image_features() must return a BaseModelOutput with hidden_states",
-                )
-                if self.has_attentions:
-                    self.assertTrue(
-                        hasattr(outputs, "attentions"),
-                        "get_image_features() must return a BaseModelOutput with attentions",
-                    )
-
-                if getattr(self, "skip_test_image_features_output_shape", False):
-                    return
-
-                last_hidden_state_shape = outputs.last_hidden_state.shape
-                batch_size = (
-                    inputs_dict["pixel_values"].shape[0]
-                    if "pixel_values" in inputs_dict
-                    else inputs_dict["pixel_values_images"].shape[0]
-                )
-                output_length = inputs_dict["pixel_values"].shape[-2] // (
-                    model.config.vision_config.pooling_kernel_size**2
-                )
-                k_squared = int((inputs_dict["image_position_ids"].shape[1] // output_length) ** 0.5) ** 2
-                batch_size *= inputs_dict["image_position_ids"].shape[1] // k_squared
-
-                self.assertEqual(
-                    last_hidden_state_shape[0],
-                    batch_size,
-                    f"batch_size mismatch, full shape: {last_hidden_state_shape}",
-                )
-
-                vision_config = config.vision_config if hasattr(config, "vision_config") else config
-                vision_config = (
-                    vision_config.backbone_config if hasattr(vision_config, "backbone_config") else vision_config
-                )
-                vision_config = vision_config.vq_config if hasattr(vision_config, "vq_config") else vision_config
-                vision_config = vision_config.model_args if hasattr(vision_config, "model_args") else vision_config
-                attribute_candidates = [
-                    "embed_dim_per_stage",
-                    "embed_dim",
-                    "embed_dims",
-                    "out_hidden_size",
-                    "hidden_size",
-                    "hidden_dim",
-                ]
-                hidden_size = None
-                for attr in attribute_candidates:
-                    if hasattr(vision_config, attr):
-                        hidden_size = getattr(vision_config, attr)
-                        break
-                    elif isinstance(vision_config, dict) and attr in vision_config:
-                        hidden_size = vision_config[attr]
-                        break
-                else:
-                    raise ValueError("Cannot find the hidden size attribute in vision_config")
-                if isinstance(hidden_size, (list, tuple)):
-                    hidden_size = hidden_size[-1]
-                self.assertEqual(
-                    last_hidden_state_shape[-1],
-                    hidden_size,
-                    f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
-                )
-
-                self.assertEqual(
-                    len(outputs.pooler_output),
-                    self.model_tester.batch_size,
-                    f"batch_size mismatch for `pooler_output`: {len(outputs.pooler_output)} != {self.model_tester.batch_size}",
-                )
-                self.assertEqual(
-                    outputs.pooler_output[0].ndim,
-                    2,
-                    f"each sample in `pooler_output` should be a 2D array but got {outputs.pooler_output[0].ndim}",
-                )
-            else:
-                self.assertIsInstance(outputs, tuple, "get_image_features() must return a tuple if return_dict=False")
 
     def test_attention_mask_composition(self):
         config = self.model_tester.get_config()

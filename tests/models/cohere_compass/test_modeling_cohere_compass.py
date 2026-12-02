@@ -265,14 +265,6 @@ class CohereCompassModelTester(VLMModelTester):
 class CohereCompassModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = CohereCompassModelTester
 
-    @unittest.skip("CohereCompass does not support video modeling.")
-    def test_get_video_features_attentions(self):
-        pass
-
-    @unittest.skip("CohereCompass does not support video modeling.")
-    def test_get_video_features_hidden_states(self):
-        pass
-
     def test_model_vl_text_input_forward(self):
         config = self.model_tester.get_config()
         model = CohereCompassModel(config).to(torch_device).eval()

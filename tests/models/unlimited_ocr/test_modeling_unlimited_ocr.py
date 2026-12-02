@@ -107,9 +107,9 @@ class UnlimitedOcrModelTest(VLMModelTest, unittest.TestCase):
         pass
 
     def _features_prepare_config_and_inputs(self, modality):
-        # `test_get_image_features_output` requires `vision_config.hidden` size to be set.
+        # `test_image_features_output` requires `vision_config.hidden` size to be set.
         # This is not the case by default as the vision model is a combination of two submodels (SAM + CLIP vision encoder).
-        config, inputs_dict = super()._image_features_prepare_config_and_inputs()
+        config, inputs_dict = super()._features_prepare_config_and_inputs(modality=modality)
         config.vision_config.hidden_size = (
             config.vision_config.sam_config.downsample_channels[-1] + config.vision_config.encoder_config.hidden_size
         )

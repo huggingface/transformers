@@ -15,6 +15,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers import (
     AutoProcessor,
     MiniCPMOcrConfig,
@@ -176,6 +178,11 @@ class MiniCPMOcrModelTest(VLMModelTest, unittest.TestCase):
         "generic batch-splitting logic cannot separate individual samples"
     )
     def test_batching_equivalence(self):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip(reason="Packed attention doesn't return attn weights yet")
+    def test_get_features_attentions(self, modality):
         pass
 
     @unittest.skip(reason="FA works on generate test, inference needs override to pass target sizes")

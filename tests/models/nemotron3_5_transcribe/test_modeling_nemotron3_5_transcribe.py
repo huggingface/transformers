@@ -19,6 +19,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from parameterized import parameterized
+
 from transformers import (
     AutoModelForMultimodalLM,
     AutoProcessor,
@@ -144,20 +146,22 @@ class Nemotron3_5TranscribeForConditionalGenerationModelTest(ALMModelTest, unitt
     def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return self.model_tester.get_config().audio_config.asr_config.num_hidden_layers
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip(
         reason="The speech recognition encoder is a sub-model that records its own layers and reads `output_attentions` "
         "from its own config, `audio_config.asr_config`, which the test does not reach (it sets the direct sub-configs "
         "only). Passing it as argument works."
     )
-    def test_get_audio_features_attentions(self):
+    def test_get_features_attentions(self):
         pass
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip(
         reason="The speech recognition encoder is a sub-model that records its own layers and reads `output_hidden_states` "
         "from its own config, `audio_config.asr_config`, which the test does not reach (it sets the direct sub-configs "
         "only). Passing it as argument works."
     )
-    def test_get_audio_features_hidden_states(self):
+    def test_get_features_hidden_states(self):
         pass
 
     @unittest.skip(reason="Nemotron-H needs at least 3 layers to test (mamba, moe, attention)")

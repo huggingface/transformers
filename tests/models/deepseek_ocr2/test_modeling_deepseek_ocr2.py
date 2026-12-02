@@ -110,7 +110,7 @@ class DeepseekOcr2ModelTest(VLMModelTest, unittest.TestCase):
 
     def _features_prepare_config_and_inputs(self, modality):
         config, inputs_dict = super()._features_prepare_config_and_inputs(modality=modality)
-        # test_get_image_features_output expects vision_config.hidden_size, but ours is in encoder_config.
+        # test_get_features_output expects vision_config.hidden_size, but ours is in encoder_config.
         config.vision_config.hidden_size = config.vision_config.encoder_config.hidden_size
         return config, inputs_dict
 

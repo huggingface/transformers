@@ -249,6 +249,16 @@ class InklingAudio2TextModelTest(ALMModelTest, unittest.TestCase):
     def test_model_parallelism(self):
         pass
 
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
+    def test_get_features_attentions(self, modality):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
+    def test_get_features_hidden_states(self, modality):
+        pass
+
 
 class InklingVision2TextModelTester(VLMModelTester):
     base_model_class = InklingModel
@@ -376,6 +386,16 @@ class InklingVision2TextModelTest(VLMModelTest, unittest.TestCase):
         "Randomly starts failing after module order changed in the __init__ because accelertate is not robust enough"
     )
     def test_disk_offload_safetensors(self):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
+    def test_get_features_attentions(self, modality):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
+    def test_get_features_hidden_states(self, modality):
         pass
 
 

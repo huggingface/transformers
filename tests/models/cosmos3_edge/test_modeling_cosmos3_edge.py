@@ -15,6 +15,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers import (
     AutoProcessor,
     Cosmos3EdgeConfig,
@@ -199,6 +201,11 @@ class Cosmos3EdgeModelTest(VLMModelTest, unittest.TestCase):
     def test_reverse_loading_mapping(self):
         # Native conversion mappings target the conditional model's `language_model` subtree, not the bare model.
         super().test_reverse_loading_mapping(skip_base_model=True)
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip(reason="Packed attention doesn't return attn weights yet")
+    def test_get_features_attentions(self, modality):
+        pass
 
 
 @slow

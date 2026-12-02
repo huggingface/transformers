@@ -259,6 +259,16 @@ class FuyuModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
         inputs_dict = {"pixel_values": inputs_dict["image_patches"]}
         return config, inputs_dict
 
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Skip get_image_features tests as Fuyu's image features originate from a simple Linear")
+    def test_get_features_attentions(self, modality):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Skip get_image_features tests as Fuyu's image features originate from a simple Linear")
+    def test_get_features_hidden_states(self, modality):
+        pass
+
 
 @slow
 @require_torch_accelerator

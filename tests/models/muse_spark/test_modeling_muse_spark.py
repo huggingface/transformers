@@ -121,7 +121,7 @@ class MuseSparkVision2TextModelTest(VLMModelTest, unittest.TestCase):
         return config, {"input_values": floats_tensor([self.model_tester.batch_size, num_samples])}
 
     @unittest.skip("The audio tower is convolutional and has no attention layers")
-    def test_get_audio_features_attentions(self):
+    def test_get_features_attentions_2_audio(self):
         pass
 
 

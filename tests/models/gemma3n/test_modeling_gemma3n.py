@@ -719,19 +719,6 @@ class Gemma3nVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unitt
     def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
         return 2
 
-    @parameterized.expand([True, False, None])
-    @unittest.skip("Audio modality is not tested here")
-    def test_get_audio_features_output(self, return_dict: bool | None):
-        pass
-
-    @unittest.skip("Audio modality is not tested here")
-    def test_get_audio_features_hidden_states(self, return_dict: bool | None):
-        pass
-
-    @unittest.skip("Audio modality is not tested here")
-    def test_get_audio_features_attentions(self, return_dict: bool | None):
-        pass
-
     @unittest.skip(
         "Conversion only for the `CausalLM` loading from saved `ConditionalLM`, doesn't apply to simple VLM"
     )

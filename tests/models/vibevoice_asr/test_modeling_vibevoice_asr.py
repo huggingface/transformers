@@ -168,12 +168,14 @@ class VibeVoiceAsrForConditionalGenerationModelTest(ModelTesterMixin, Generation
     def test_model_base_model_prefix(self):
         pass
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip(reason="VibeVoiceAsr audio components do not use attention.")
-    def test_get_audio_features_attentions(self):
+    def test_get_features_hidden_states(self, modality):
         pass
 
-    @unittest.skip(reason="VibeVoiceAsr has unique audio processing with acoustic and semantic tokenizers.")
-    def test_get_audio_features_hidden_states(self):
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip(reason="VibeVoiceAsr audio components do not use attention.")
+    def test_get_features_attentions(self, modality):
         pass
 
     def test_sdpa_can_dispatch_composite_models(self):
@@ -214,38 +216,21 @@ class VibeVoiceAsrForConditionalGenerationModelTest(ModelTesterMixin, Generation
         torch.testing.assert_close(model.get_audio_features(**inputs, sample=False).pooler_output, mean)
         self.assertFalse(torch.allclose(model.get_audio_features(**inputs).pooler_output, mean))
 
-    @parameterized.expand([True, False, None])
-    def test_get_audio_features_output(self, return_dict: bool | None):
-        for model_class in self.all_model_classes:
-            config, inputs_dict = self._audio_features_prepare_config_and_inputs()
-            if return_dict is not None:
-                config.return_dict = return_dict
+    def _check_audio_features_shape(self, model_class, config, inputs_dict, outputs):
+        last_hidden_state_shape = outputs.last_hidden_state.shape
+        batch_size = inputs_dict["input_values"].shape[0]
+        self.assertEqual(
+            last_hidden_state_shape[0],
+            batch_size,
+            f"batch_size mismatch, full shape: {last_hidden_state_shape}",
+        )
 
-            model = model_class(config).eval()
-            model = model.to(torch_device)
-
-            torch.manual_seed(0)
-            with torch.no_grad():
-                outputs = model.get_audio_features(**inputs_dict)
-
-            if return_dict in (True, None):
-                last_hidden_state_shape = outputs.last_hidden_state.shape
-                batch_size = inputs_dict["input_values"].shape[0]
-                self.assertEqual(
-                    last_hidden_state_shape[0],
-                    batch_size,
-                    f"batch_size mismatch, full shape: {last_hidden_state_shape}",
-                )
-                audio_config = config.acoustic_tokenizer_encoder_config
-                hidden_size = audio_config.hidden_size
-                self.assertEqual(
-                    last_hidden_state_shape[-1],
-                    hidden_size,
-                    f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
-                )
-
-            else:
-                self.assertIsInstance(outputs, tuple, "get_audio_features() must return a tuple if return_dict=False")
+        hidden_size = config.acoustic_tokenizer_encoder_config.hidden_size
+        self.assertEqual(
+            last_hidden_state_shape[-1],
+            hidden_size,
+            f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
+        )
 
 
 @require_torch
