@@ -241,9 +241,11 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     float32, not the checkpoint's bfloat16: there 4-7 % of the reference's own codes flip vs its float32 ones.
     Spectrogram on the codec's device, as the reference: on CPU, 3/888 and 1/456 codes flip.
+    Reference's analysis Hann window rebuilt on the device, as the feature extractor: CPU vs CUDA `hann_window` is one
+    float32 step apart, enough to flip a code.
     """
 
-    # 2x largest diff measured (A100; CI A10G pending): 3.4e-6 vs reference, 4.2e-6 streamed vs offline
+    # 2x largest diff measured. A10G: 1.2e-6 vs reference, 2.5e-6 streamed vs offline. A100: 3.4e-6, 4.2e-6
     RTOL = 0
     ATOL = 1e-5
 
@@ -281,8 +283,6 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         ]
 
         expected_codes = [torch.tensor(codes) for codes in self.expected_codes]
-        # Hann window built on GPU (reference: CPU, then moved): 1 float32 step -> 1 code off by 1 FSQ level
-        expected_codes[0][7, 35] = 780  # golden: 1116
 
         for index, clip in enumerate(clips):
             inputs = feature_extractor([clip], sampling_rate=24000, return_tensors="pt", device=model.device)
@@ -310,8 +310,6 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         ]
 
         expected_codes = [torch.tensor(codes) for codes in self.expected_codes]
-        # Hann window built on GPU (reference: CPU, then moved): 1 float32 step -> 1 code off by 1 FSQ level
-        expected_codes[0][7, 35] = 780  # golden: 1116
 
         inputs = feature_extractor(clips, sampling_rate=24000, return_tensors="pt", device=model.device)
         inputs = inputs.to(model.device, model.dtype)
@@ -434,8 +432,6 @@ class LiquidCodecIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         inputs = feature_extractor([clip], sampling_rate=24000, return_tensors="pt", device=encoder_only.device)
         inputs = inputs.to(encoder_only.device, encoder_only.dtype)
         expected_codes = torch.tensor(self.expected_codes[0])
-        # Hann window built on GPU (reference: CPU, then moved): 1 float32 step -> 1 code off by 1 FSQ level
-        expected_codes[7, 35] = 780  # golden: 1116
         audio_codes = torch.tensor(self.expected_codes[0], device=torch_device)[None]
 
         with torch.no_grad():
