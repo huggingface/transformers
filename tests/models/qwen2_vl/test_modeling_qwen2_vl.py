@@ -380,6 +380,19 @@ class Qwen2VLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
         self.assertListEqual(list(position_ids.shape), [3, 1, 26])
         self.assertListEqual(position_ids.tolist(), expected_positions.tolist())
 
+    def test_text_after_video_follows_its_temporal_positions(self):
+        # A video with more frames than spatial patches: the text after it starts after its last frame
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Qwen2VLModel(config).to(torch_device)
+        pad_token_id, video_token_id = config.text_config.pad_token_id, config.video_token_id
+        input_ids = torch.tensor([[pad_token_id] + [video_token_id] * 3 + [pad_token_id] * 2], device=torch_device)
+        mm_token_type_ids = torch.tensor([[0, 2, 2, 2, 0, 0]], device=torch_device)
+        video_grid_thw = torch.tensor([[3, 1, 1]], device=torch_device)
+        positions, deltas = model.get_rope_index(input_ids, mm_token_type_ids, video_grid_thw=video_grid_thw)
+        self.assertListEqual(positions[0, 0].tolist(), [0, 1, 2, 3, 4, 5])
+        self.assertListEqual(positions[1:, 0].tolist(), [[0, 1, 1, 1, 4, 5]] * 2)
+        self.assertListEqual(deltas.tolist(), [[0]])
+
     def attention_mask_padding_matches_padding_free_with_position_ids(
         self, attn_implementation: str, fa_kwargs: bool = False
     ):
