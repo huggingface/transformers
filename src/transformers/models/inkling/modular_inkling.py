@@ -443,14 +443,17 @@ class InklingAttention(nn.Module):
             # Important to get those values before updating the cache to be correct
             kv_length, kv_offset = cache.get_mask_sizes(q_length, self.layer_idx)
             q_offset = cache.get_query_offset(self.layer_idx)
-            # Update the cache
-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
         else:
             kv_length = key_states.shape[2]
             q_offset, kv_offset = 0, 0
 
+        # Also before updating the cache: the `q_offset` of a static layer is a tensor that `update` increments in-place
         kv_positions = torch.arange(kv_length, device=hidden_states.device) + kv_offset
         q_positions = torch.arange(q_length, device=hidden_states.device) + q_offset
+
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+
         relative_states = relative_states.view(*input_shape, self.num_heads, -1)
         position_bias = self.rel_logits_proj(relative_states, q_positions, kv_positions)
 
