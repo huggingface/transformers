@@ -1167,7 +1167,7 @@ class Rwkv7sAutoDecoTest(unittest.TestCase):
         for _ in range(3):
             step_temp = out.temp_logits[:, -1].float().clamp_min(1e-2).view(2).contiguous()
             step_top_p = out.top_p_logits[:, -1].float().view(2).contiguous()
-            token = flash_rwkv2.infer_sampling_six_parameter_forward_varlen(
+            token = flash_rwkv2.infer_sampling_forward_varlen(
                 out.logits[:, -1].float().contiguous(),
                 penalties,
                 sampling_states,

@@ -406,7 +406,7 @@ class _RwkvDecodeGraph:
         logits = logits.view(self.batch_size, model.vocab_size)
         self.logits = logits.float().contiguous()
         if self.do_sample:
-            sampled_tokens = self.flash_rwkv2.infer_sampling_six_parameter_forward_varlen(
+            sampled_tokens = self.flash_rwkv2.infer_sampling_forward_varlen(
                 self.logits,
                 self.penalties,
                 self.sampling_states,

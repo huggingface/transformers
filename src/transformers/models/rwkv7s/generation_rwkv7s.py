@@ -465,7 +465,7 @@ class _Rwkv7sDecodeGraph:
                 temperature, top_p = self.autodeco_temperature, self.autodeco_top_p
             else:
                 temperature, top_p = self.temperature, self.top_p
-            sampled_tokens = self.flash_rwkv2.infer_sampling_six_parameter_forward_varlen(
+            sampled_tokens = self.flash_rwkv2.infer_sampling_forward_varlen(
                 self.logits,
                 self.penalties,
                 self.sampling_states,
