@@ -778,7 +778,7 @@ class Trainer:
         if model_tp_size > 1 and self._model_sp_size == 1:
             # Sharded at load time (tensor/expert parallelism, optionally with FSDP2 or HSDP on more mesh
             # dimensions): accelerate has to know the TP size and the data parallel size, HSDP replicas included.
-            # With sequence parallelism, the device mesh is set after the accelerator is created instead.
+            # With SP, `dp_size` includes `sp_size`, so we set the dataloader mesh on `accelerator.state` after creation instead.
             model_dp_size = self.model.config.distributed_config.dp_size
             if not is_accelerate_available("1.12.0"):
                 raise ValueError("Requires accelerate>1.12.0 to use Tensor Parallelism.")
@@ -864,14 +864,14 @@ class Trainer:
         # create accelerator object
         self.accelerator = Accelerator(**args)
 
-        # The ranks of an sp group and of a tp group share a batch: the dataloader shards over the other ranks only.
-        # Accelerate's dataloader knows that dimension as `cp`, so the mesh keeps that name for the sp size.
         if self._model_sp_size > 1:
-            model_tp_size = getattr(self.model, "tp_size", None) or 1
-            data_parallel_size = self.accelerator.num_processes // (self._model_sp_size * model_tp_size)
+            # Ranks in the same (sp, tp) group share a batch, so the dataloader shards only over `dp_shard`.
+            # The SP axis is named "cp" because Accelerate's dataloader reads that dimension for shared batches.
+            tp_size = getattr(self.model, "tp_size", None) or 1
+            dp_size = self.accelerator.num_processes // (self._model_sp_size * tp_size)
             self.accelerator.state.device_mesh = dist.init_device_mesh(
                 self.accelerator.device.type,
-                (data_parallel_size, self._model_sp_size, model_tp_size),
+                (dp_size, self._model_sp_size, tp_size),
                 mesh_dim_names=("dp_shard", "cp", "tp"),
             )
 
@@ -2410,12 +2410,11 @@ class Trainer:
                 if self.args.n_gpu > 1 and num_items_in_batch.dim() == 0:
                     # In the DataParallel case, convert the scalar tensor into a 2-dim tensor with the same value repeated
                     num_items_in_batch = num_items_in_batch.unsqueeze(0).expand(self.args.n_gpu, -1)
-                # Divide by number of devices with the same batch
-                replicas = self.get_tp_size() * self.get_cp_size() * self.get_sp_size() * self._model_sp_size
-                if self._model_sp_size > 1 and not self.args.average_tokens_across_devices:
-                    # not gathered: this is already the count of the batch the sp group shares
-                    replicas //= self._model_sp_size
-                num_items_in_batch = num_items_in_batch / replicas
+                # Divide by number of devices with the same batch; without gathering, local labels are not duplicated across SP ranks
+                model_sp_replicas = self._model_sp_size if self.args.average_tokens_across_devices else 1
+                num_items_in_batch = num_items_in_batch / (
+                    self.get_tp_size() * self.get_cp_size() * self.get_sp_size() * model_sp_replicas
+                )
 
         return num_items_in_batch
 
@@ -2658,15 +2657,13 @@ class Trainer:
 
     @property
     def _model_sp_size(self) -> int:
-        """The `sp_size` of a model sharded at load time by `DistributedConfig(sp_size=N)`, 1 otherwise."""
+        """Sequence parallel size from `DistributedConfig(sp_size=N)` (distinct from Accelerate/DeepSpeed `get_sp_size`), or 1."""
         return getattr(self.model, "_sp_size", None) or 1
 
     @property
-    def _model_batch_replicas(self) -> int:
-        """How many ranks share each batch of a model loaded with `DistributedConfig(sp_size=N)`: `sp_size * tp_size`."""
-        if self._model_sp_size == 1:
-            return 1
-        return self._model_sp_size * self.get_tp_size()
+    def _sp_batch_replicas(self) -> int:
+        """Number of ranks sharing a batch when SP is enabled (`sp_size * tp_size`), or 1 otherwise."""
+        return self._model_sp_size * self.get_tp_size() if self._model_sp_size > 1 else 1
 
     def get_tp_size(self) -> int:
         """Get the tensor parallel size from either the model or DeepSpeed config."""
@@ -2824,8 +2821,8 @@ class Trainer:
             input_tokens = inputs[main_input_name].numel()
 
         input_tokens = torch.as_tensor(input_tokens, device=self.args.device, dtype=torch.int64)
-        input_tokens = self.accelerator.gather(input_tokens) // self._model_batch_replicas
-        self.state.num_input_tokens_seen += input_tokens.sum().item()
+        total_tokens = self.accelerator.gather(input_tokens).sum().item()
+        self.state.num_input_tokens_seen += total_tokens // self._sp_batch_replicas
 
     def _mixed_mesh_grad_norm(self, model, max_norm):
         """
@@ -4301,7 +4298,7 @@ class Trainer:
         """Store the number of floating-point operations that went into the model."""
         if self.args.parallel_mode == ParallelMode.DISTRIBUTED:
             total_flos = distributed_broadcast_scalars([self.current_flos], device=self.args.device).sum().item()
-            self.state.total_flos += total_flos / self._model_batch_replicas
+            self.state.total_flos += total_flos / self._sp_batch_replicas
             self.current_flos = 0
         else:
             self.state.total_flos += self.current_flos
