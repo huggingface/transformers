@@ -2585,7 +2585,12 @@ class CacheCroppingTests(unittest.TestCase):
         values = torch.rand(*self.attention_shape)
         # `max_cache_len <= sliding_window`, so the sliding layer never slides and stays croppable
         layer_kwargs = {"max_cache_len": self.seq_len, "sliding_window": self.seq_len}
-        for layer_cls in (StaticLayer, StaticSlidingWindowLayer, StaticCompressedLayer, StaticSlidingWindowCompressedLayer):
+        for layer_cls in (
+            StaticLayer,
+            StaticSlidingWindowLayer,
+            StaticCompressedLayer,
+            StaticSlidingWindowCompressedLayer,
+        ):
             layer = layer_cls(**layer_kwargs)
             self.assertTrue(layer.is_croppable)
 
@@ -2713,9 +2718,7 @@ class CacheCroppingTests(unittest.TestCase):
             kv_length, kv_offset = layer.get_mask_sizes(query_length)
             compression_length = getattr(layer, "max_compression_len", kv_length + kv_offset)
             seq_length = layer.get_seq_length() + query_length
-            attention_mask = torch.arange(seq_length - compression_length, seq_length + 1).expand(
-                states.shape[0], -1
-            )
+            attention_mask = torch.arange(seq_length - compression_length, seq_length + 1).expand(states.shape[0], -1)
 
             for name, scale in streams.items():
                 stream_states = states * scale
