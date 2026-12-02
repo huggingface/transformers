@@ -76,6 +76,7 @@ def _make_dtensor_shard_op(mesh, placements, param_shape, local_shape):
     op.device_mesh = mesh
     op.placements = tuple(placements)
     op.param_ndim = len(param_shape)
+    op.param_shape = tuple(param_shape)
     op._axis0_offset = 0
     op._axis0_local_size = local_shape[0]
     op._axis0_size = param_shape[0]
@@ -217,6 +218,14 @@ class TestDtensorShardOperation(unittest.TestCase):
                 local_shape=(2, 2),
             )
             torch.testing.assert_close(op.shard_tensor(tensor), expected[rank], msg=f"rank {rank}")
+
+    def test_1D_shard_keeps_broadcast_dims_whole(self):
+        # A per-tensor scale of shape [1] feeding a converter of an expert param sharded on axis 0: every rank needs it
+        scale = torch.tensor([3.0])
+        for rank in range(2):
+            mesh = FakeMesh(shape=(2,), rank=rank)
+            op = _make_dtensor_shard_op(mesh, [Shard(0)], param_shape=(4, 2, 2), local_shape=(2, 2, 2))
+            torch.testing.assert_close(op.shard_tensor(scale), scale, msg=f"rank {rank}")
 
     def test_moe_1D_shard_filters_by_axis0_ownership(self):
         source = torch.ones(2, 2)
