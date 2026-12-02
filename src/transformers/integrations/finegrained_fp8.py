@@ -415,6 +415,7 @@ class FP8Linear(nn.Linear):
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if self.weight.element_size() > 1:
             return F.linear(input, self.weight, self.bias)
+        # TODO: weight-only needs the W8A16 kernel; the weight is dequantized on every call until it lands
         if (
             self.activation_scheme == "none"
         ):  # weight-only: the activations stay in their dtype. This just optimizes peak memory.
