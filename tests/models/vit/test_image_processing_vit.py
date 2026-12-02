@@ -15,13 +15,18 @@
 
 import unittest
 
-from transformers.testing_utils import require_torch, require_vision
+import numpy as np
+import torch
+
+from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_torchvision_available, is_vision_available
 
 from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
 
 
 if is_vision_available():
+    from PIL import Image
+
     if is_torchvision_available():
         pass
 
@@ -38,3 +43,14 @@ class ViTImageProcessingTester(ImageProcessingTester):
 @require_vision
 class ViTImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
     image_processor_tester_class = ViTImageProcessingTester
+
+    @require_torchvision
+    def test_call_grayscale_uint8(self):
+        image_processing_class = self.image_processing_classes["torchvision"]
+        image_processing = image_processing_class(**self.image_processor_dict)
+        image = np.random.randint(0, 255, (18, 18), dtype=np.uint8)
+        expected = image_processing(np.repeat(image[None], 3, axis=0), return_tensors="pt").pixel_values
+        for image_input in [Image.fromarray(image), image[None], image[..., None]]:
+            pixel_values = image_processing(image_input, return_tensors="pt").pixel_values
+            self.assertEqual(tuple(pixel_values.shape), (1, 3, 18, 18))
+            torch.testing.assert_close(pixel_values, expected)

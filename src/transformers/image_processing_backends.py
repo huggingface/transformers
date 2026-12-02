@@ -361,7 +361,8 @@ class TorchvisionBackend(BaseImageProcessor):
             device=images.device,
         )
         if do_normalize:
-            inplace = images.dtype != torch.float32  # Convert copied tensors inplace for speed
+            broadcasts_in_place = torch.as_tensor(image_mean).numel() in (1, images.shape[-3])
+            inplace = images.dtype != torch.float32 and broadcasts_in_place  # Convert copied tensors inplace for speed
             images = self.normalize(images.to(torch.float32), image_mean, image_std, inplace=inplace)
         elif do_rescale:
             images = self.rescale(images, rescale_factor)
