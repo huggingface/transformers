@@ -38,7 +38,6 @@ from dataclasses import dataclass
 import torch
 
 from ..utils import logging
-from ..utils.deprecation import deprecate_kwarg
 from ..utils.import_utils import (
     is_kernels_available,
     maybe_import_error,
@@ -551,8 +550,6 @@ def _dispatch_routed_input(
     )
 
 
-@deprecate_kwarg("out_padded", new_name="out", version="5.31.0")
-@deprecate_kwarg("sorted_to_padded", version="5.31.0", additional_message="Unpad `out` before passing it.")
 def _combine_routed_output(
     out: torch.Tensor,
     sorted_weights: torch.Tensor,
@@ -562,11 +559,8 @@ def _combine_routed_output(
     num_top_k: int,
     hidden_dim: int,
     out_dtype: torch.dtype,
-    sorted_to_padded: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Weighted multiply → mask sentinels → restore order → top-k reduce, on the unpadded rows."""
-    if sorted_to_padded is not None:
-        out = _unpad_from_deepgemm_contiguous_layout(out, sorted_to_padded)
     weighted = out * sorted_weights.to(out.dtype).unsqueeze(-1)
     # Sentinel rows past the valid expert blocks may carry NaN from allocator
     # reuse (`0 * NaN = NaN`); zero them so the top-k reduction stays finite.
