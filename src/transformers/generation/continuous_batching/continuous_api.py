@@ -805,7 +805,7 @@ class ContinuousBatchingManager:
         return self._generation_thread is not None and self._generation_thread.is_alive()
 
     def start(self, warmup: bool = False) -> None:
-        """Start the background generation thread. If the `warmup` flag is set, the generation start by calling 
+        """Start the background generation thread. If the `warmup` flag is set, the generation thread starts by calling
         `warmup` and this call returns only once it is done."""
         if self.is_running():
             logger.warning("Manager thread is already running.")
