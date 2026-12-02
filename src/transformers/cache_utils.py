@@ -1167,7 +1167,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         If `recurrent_states_to_keep` is provided, the recurrent states for the last `recurrent_states_to_keep` steps will be recorded.
         """
         self.record_past = True
-        self.recurrent_states_to_keep = recurrent_states_to_keep
+        self.recurrent_states_to_keep = recurrent_states_to_keep or 0
         self.recurrent_states_history = dict.fromkeys(range(self.number_of_states), [])
 
     def crop(self, tokens_to_remove: int):
@@ -1948,11 +1948,11 @@ class Cache:
         if layer_idx is not None:
             if not self.is_recording_past(layer_idx):
                 return 0
-            return getattr(self.layers[layer_idx], "recurrent_states_to_keep", 0)
+            return getattr(self.layers[layer_idx], "recurrent_states_to_keep", None) or 0
 
         # If the layer_idx is None, return the max accross all layers
         return max(
-            getattr(self.layers[i], "recurrent_states_to_keep", 0) if self.is_recording_past(i) else 0
+            (getattr(self.layers[i], "recurrent_states_to_keep", None) or 0) if self.is_recording_past(i) else 0
             for i in range(len(self.layers))
         )
 
