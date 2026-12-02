@@ -653,9 +653,11 @@ def get_auto_mapping_entries() -> list[tuple[str | None, str, str]]:
                 if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
                     continue
                 # values are a class name, a `{backend: class name}` dict or a `"Name" if is_xxx_available() else None`
-                for sub in ast.walk(value):
-                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-                        entries.append((_AUTO_MAPPING_TEST_PREFIXES[table], key.value, sub.value))
+                class_nodes = value.values if isinstance(value, ast.Dict) else [value]
+                for class_node in class_nodes:
+                    for sub in ast.walk(class_node):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            entries.append((_AUTO_MAPPING_TEST_PREFIXES[table], key.value, sub.value))
     return entries
 
 
@@ -1064,19 +1066,11 @@ def create_reverse_dependency_map() -> dict[str, list[str]]:
                         reverse_map.setdefault(src_key, []).append(test_file)
 
     # A model type may use another model's preprocessor/processor class only through the auto mappings (e.g. lfm3_vl
-    # uses `Qwen3VLVideoProcessor`). Wire the file defining that class, and every file it depends on, to the
-    # processor tests of the model type using it.
-    auto_mapping_edges = collections.defaultdict(set)
+    # uses `Qwen3VLVideoProcessor`). Wire the file defining that class to the processor tests of the model type
+    # using it.
     for src_key, test_file in create_auto_mapping_preprocessor_edges():
-        auto_mapping_edges[src_key].add(test_file)
-    dependencies = collections.defaultdict(set)
-    for module, dependents in list(reverse_map.items()):
-        for dependent in set(dependents) & auto_mapping_edges.keys():
-            dependencies[dependent].add(module)
-    for src_key, test_files in auto_mapping_edges.items():
-        for module in {src_key} | dependencies[src_key]:
-            existing = set(reverse_map.get(module, []))
-            reverse_map.setdefault(module, []).extend(sorted(test_files - existing))
+        if test_file not in reverse_map.get(src_key, []):
+            reverse_map.setdefault(src_key, []).append(test_file)
 
     return reverse_map
 

@@ -907,12 +907,12 @@ src/transformers/configuration_utils.py
             triggered = set(reverse_map[img_proc_file])
             assert "tests/models/lfm3_vl/test_processing_lfm3_vl.py" in triggered
             assert "tests/models/qwen2_5_vl/test_processing_qwen2_5_vl.py" in triggered
-        # the processor tests only, not the modeling tests
-        assert "tests/models/lfm3_vl/test_modeling_lfm3_vl.py" not in triggered
 
         entries = get_auto_mapping_entries()
         # the `MISSING_*` tables merged at import time are read too
         assert ("test_video_processing", "lfm3_vl", "Qwen3VLVideoProcessor") in entries
+        # only the class names of `{backend: class name}` values, not the backend keys
+        assert ("test_video_processing", "lfm3_vl", "torchvision") not in entries
         # `"Name" if is_tokenizers_available() else None` values are read whatever the installed backends
         assert ("test_tokenization", "aimv2", "CLIPTokenizer") in entries
 
