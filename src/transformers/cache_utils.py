@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections import UserDict
+from collections import UserDict, defaultdict
 from collections.abc import Iterable
 
 import torch
@@ -339,7 +339,7 @@ class DynamicCompressedLayer(DynamicLayer):
         self.compressed_states = {}
         self.compression_tails = {}
         self.record_past = False
-        self.compression_history = {}
+        self.compression_history = defaultdict(list)
 
     def activate_past_recording(self, **kwargs):
         """Retain raw compression candidates until the next crop."""
@@ -372,7 +372,7 @@ class DynamicCompressedLayer(DynamicLayer):
         if self.record_past and tail is not None:
             counts = attention_mask[:, -(query_length + 1) :].clone()
             raw_groups = torch.cat((groups, tail[:, None]), dim=1)
-            self.compression_history.setdefault(name, []).append((group_size, counts, raw_groups))
+            self.compression_history[name].append((group_size, counts, raw_groups))
 
         if tail is not None:
             self.compression_tails[name] = tail
@@ -411,7 +411,7 @@ class DynamicCompressedLayer(DynamicLayer):
 
                 # Find the forward containing the accepted boundary.
                 remaining = -tokens_to_remove
-                for group_size, counts, raw_groups in reversed(self.compression_history.get(name, [])):
+                for group_size, counts, raw_groups in reversed(self.compression_history[name]):
                     if remaining < counts.shape[1]:
                         break
                     remaining -= counts.shape[1] - 1
@@ -465,8 +465,6 @@ class DynamicCompressedLayer(DynamicLayer):
 # Compression and sliding-window methods compose through cooperative super() calls
 class DynamicSlidingWindowCompressedLayer(DynamicCompressedLayer, DynamicSlidingWindowLayer):
     """Sliding-window KV storage with full-context compressed streams."""
-
-    is_croppable = False
 
 
 class StaticLayer(CacheLayerMixin):
@@ -764,7 +762,7 @@ class StaticCompressedLayer(StaticLayer):
         self.compressed_states = {}
         self.compression_tails = {}
         self.record_past = False
-        self.compression_history = {}
+        self.compression_history = defaultdict(list)
 
     def activate_past_recording(self, **kwargs):
         """Retain raw compression candidates until the next crop."""
@@ -801,7 +799,7 @@ class StaticCompressedLayer(StaticLayer):
         if self.record_past and tail is not None:
             counts = attention_mask[:, -(query_length + 1) :].clone()
             raw_groups = torch.cat((groups, tail[:, None]), dim=1)
-            self.compression_history.setdefault(name, []).append((group_size, counts, raw_groups))
+            self.compression_history[name].append((group_size, counts, raw_groups))
 
         if tail is not None:
             if name not in self.compression_tails:
@@ -840,7 +838,7 @@ class StaticCompressedLayer(StaticLayer):
             for name in self.compression_tails:
                 # Find the forward containing the accepted boundary.
                 remaining = -tokens_to_remove
-                for group_size, counts, raw_groups in reversed(self.compression_history.get(name, [])):
+                for group_size, counts, raw_groups in reversed(self.compression_history[name]):
                     if remaining < counts.shape[1]:
                         break
                     remaining -= counts.shape[1] - 1
@@ -882,11 +880,57 @@ class StaticCompressedLayer(StaticLayer):
 class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
     """Fixed-capacity sliding KV and full-context compressed streams."""
 
-    is_croppable = False
-
     def __init__(self, max_cache_len, **kwargs):
         super().__init__(max_cache_len=max_cache_len, **kwargs)
         self.max_compression_len = max_cache_len
+        self.keys_history = []
+        self.values_history = []
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.record_past:
+            if not self.is_initialized:
+                self.lazy_initialization(key_states, value_states)
+
+            live_length = min(self.get_seq_length(), self.max_cache_len)
+            num_evicted = max(live_length + key_states.shape[-2] - self.max_cache_len, 0)
+
+            if num_evicted:
+                # Long updates can evict both cached and incoming states.
+                old = min(num_evicted, live_length)
+                new = num_evicted - old
+                self.keys_history.append(torch.cat((self.keys[..., :old, :], key_states[..., :new, :]), dim=-2))
+                self.values_history.append(torch.cat((self.values[..., :old, :], value_states[..., :new, :]), dim=-2))
+
+        return super().update(key_states, value_states, *args, **kwargs)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore evicted sliding window states."""
+        if tokens_to_remove < 0 and self.get_seq_length() > self.max_cache_len:
+            kv_length = min(self.get_seq_length() + tokens_to_remove, self.max_cache_len)
+            if kv_length > 0:
+                keys = torch.cat(self.keys_history + [self.keys], dim=-2)
+                values = torch.cat(self.values_history + [self.values], dim=-2)
+
+                start = tokens_to_remove - kv_length
+                if -start > keys.shape[-2]:
+                    raise RuntimeError("Cannot crop sliding window states beyond the recorded history.")
+
+                self.keys[..., :kv_length, :].copy_(keys[..., start:tokens_to_remove, :])
+                self.values[..., :kv_length, :].copy_(values[..., start:tokens_to_remove, :])
+
+        super().crop(tokens_to_remove)
+
+        # The tensor offset stops being updated once the window slides.
+        self.cumulative_length.fill_(self.get_seq_length())
+        self.keys_history.clear()
+        self.values_history.clear()
+
+    def reset(self):
+        super().reset()
+        self.keys_history.clear()
+        self.values_history.clear()
 
 
 class BaseQuantizedLayer(DynamicLayer):
