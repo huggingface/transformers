@@ -1591,6 +1591,9 @@ class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
     return_mm_token_type_ids = True
 
+    grounding_tags = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
+    point_tag_types = {"points": "points", "trace": "trace", "points3d": "points_3d", "pointsn": "points_normal"}
+
     def __init__(
         self,
         image_processor=None,
@@ -1622,23 +1625,6 @@ class Molmo3Processor(ProcessorMixin):
                 tokenizer.image_low_res_token,
             ]
         )
-        self.grounding_tags = (
-            "points3d",
-            "pointsn",
-            "points",
-            "trace",
-            "tracks",
-            "bboxes",
-            "seg",
-            "box3d",
-            "dopoints",
-        )
-        self.point_tag_types = {
-            "points": "points",
-            "trace": "trace",
-            "points3d": "points_3d",
-            "pointsn": "points_normal",
-        }
         # Each pattern captures the tag name, its `coords` and its label. Boxes and tracks may hold nested tags.
         self.grounding_tag_patterns = (
             re.compile(
