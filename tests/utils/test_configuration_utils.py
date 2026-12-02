@@ -23,7 +23,7 @@ from pathlib import Path
 
 from huggingface_hub.utils import httpx
 
-from transformers import AutoConfig, BertConfig, Florence2Config, GPT2Config, WhisperConfig
+from transformers import AutoConfig, BertConfig, Florence2Config, GPT2Config, Sam3TrackerConfig, WhisperConfig
 from transformers.configuration_utils import PreTrainedConfig
 from transformers.testing_utils import TOKEN, TemporaryHubRepo, is_staging_test, require_torch
 
@@ -176,6 +176,13 @@ class ConfigTestUtils(unittest.TestCase):
         )
         self.assertNotIsInstance(config.text_config, dict)
         self.assertEqual(config.text_config.__class__.__name__, "CLIPTextConfig")
+
+    def test_nested_subconfig_defaults_are_independent(self):
+        first_sizes = Sam3TrackerConfig().vision_config.backbone_feature_sizes
+        second_sizes = Sam3TrackerConfig().vision_config.backbone_feature_sizes
+
+        self.assertEqual(first_sizes, second_sizes)
+        self.assertIsNot(first_sizes[0], second_sizes[0])
 
     def test_from_pretrained_subfolder(self):
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert-subfolder")

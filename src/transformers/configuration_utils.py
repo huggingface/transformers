@@ -240,7 +240,7 @@ class SubConfigSpec:
             backbone_config, kwargs = consolidate_backbone_kwargs_to_config(
                 backbone_config=subconfig,
                 default_config_type=self.model_type,
-                default_config_kwargs=self.init_kwargs,
+                default_config_kwargs=copy.deepcopy(self.init_kwargs) if subconfig is None else None,
                 **kwargs,
             )
             return backbone_config, kwargs
@@ -256,20 +256,17 @@ class SubConfigSpec:
         else:
             subconfig_cls = self.config_class
 
-        # Copy the dict to not mutate it in-place
-        if isinstance(subconfig, dict):
-            pass
-        elif subconfig is None:
-            subconfig = self.init_kwargs
+        if subconfig is None:
+            subconfig = copy.deepcopy(self.init_kwargs)
             logger.info(f"`{key}` is None, initializing {subconfig_cls.__name__} with default values.")
-        else:
+        elif not isinstance(subconfig, dict):
             raise TypeError(f"`{key}` must be a `dict`, `PreTrainedConfig`, or `None`, got `{type(subconfig)}`")
 
         return subconfig_cls(**subconfig), kwargs
 
     @property
     def default_config(self):
-        return self.get_config_class(self.model_type)(**self.init_kwargs)
+        return self.get_config_class(self.model_type)(**copy.deepcopy(self.init_kwargs))
 
     def default_config_fields(self):
         """
