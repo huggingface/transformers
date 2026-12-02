@@ -1159,7 +1159,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         """
         return not self.record_past
 
-    def activate_past_recording(self, recurrent_states_to_keep: int | None = None):
+    def activate_past_recording(self, recurrent_states_to_keep: int = 0):
         """
         Calling this function will activate past state recording, meaning that a call to `update_conv_states` will
         wait for a call to `crop` before restricting the size of the `conv_states` to `conv_kernel_size`, to be able
@@ -1233,6 +1233,7 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         if conv_states is not None:
             if self.device is None:
                 self.dtype, self.device = conv_states.dtype, conv_states.device
+            if state_idx == 0:
                 # Move to the same device
                 self.cumulative_length_linear = self.cumulative_length_linear.to(self.device)
                 if not is_torchdynamo_compiling():
