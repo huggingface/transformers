@@ -99,23 +99,18 @@ Every method in this group has its own config class, like [`TorchAoConfig`] or [
 
 A quantization plan maps module names or glob patterns, matched like the dtype plan's, to the config quantizing the modules they match. Exact names are tried first and `"*"` last, the first match wins, and modules no pattern matches (or mapped to `None`) stay unquantized. A single config is the plan `{"*": config}`, and the per-layer checkpoints above load as plans. You only write one yourself to quantize different parts of a model differently, or to change how a stored plan loads.
 
-### Pass a plan
+### Load a stored plan
 
-Pass the plan as `quantization_config`. For example, FP8 attention and NVFP4 MLPs, quantized while loading:
+A model saved with a plan stores it in its `config.json`, and a per-layer checkpoint stores its own scheme, so loading
+either needs no `quantization_config`: the plan is inferred from the checkpoint.
 
 ```py
-from transformers import AutoModelForCausalLM, FineGrainedFP8Config, NVFP4Config
+from transformers import AutoModelForCausalLM
 
-plan = {
-    "*.self_attn.*": FineGrainedFP8Config(),
-    "*.mlp.*": NVFP4Config(),
-}
-model = AutoModelForCausalLM.from_pretrained(
-    "meta-llama/Llama-3.1-8B-Instruct", quantization_config=plan, device_map="cuda"
-)
+model = AutoModelForCausalLM.from_pretrained("nvidia/Qwen3.6-35B-A3B-NVFP4", device_map="cuda")
 ```
 
-A model saved with a plan stores it in its `config.json`, so loading it needs no `quantization_config`. Saving needs every method of the plan to be serializable, which NVFP4 is not yet.
+Saving a plan needs every method of it to be serializable, which NVFP4 is not yet.
 
 ### Change how a stored plan loads
 
@@ -128,6 +123,23 @@ model = AutoModelForCausalLM.from_pretrained(
 ```
 
 Pass a plan of configs instead to change a single pattern of a plan saved by Transformers, e.g. `{"*.mlp.*": NVFP4Config(dequantize=True)}` for the MLPs only. A config of another class than the saved one raises an error.
+
+### Pass a plan
+
+Write the plan yourself to quantize different parts of a model differently, or to quantize while loading. For example,
+FP8 attention and MXFP4 experts:
+
+```py
+from transformers import AutoModelForCausalLM, FineGrainedFP8Config, Mxfp4Config
+
+plan = {
+    "*.self_attn.*": FineGrainedFP8Config(),
+    "*.mlp.experts.*": Mxfp4Config(dequantize=True),
+}
+model = AutoModelForCausalLM.from_pretrained(
+    "meta-llama/Llama-3.1-8B-Instruct", quantization_config=plan, device_map="cuda"
+)
+```
 
 ### Which methods can be mixed
 

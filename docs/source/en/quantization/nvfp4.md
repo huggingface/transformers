@@ -19,8 +19,9 @@ rendered properly in your Markdown viewer.
 NVFP4 is NVIDIA's 4-bit floating-point format. Each block of 16 weights shares an FP8 scale, and each tensor has an FP32 scale on top. Transformers quantizes the weights while the model loads and quantizes activations on the fly, so prefill runs as a W4A4 matmul on Blackwell tensor cores and decode runs as a W4A16 matmul. Use it to run 4-bit models on a Blackwell GPU.
 
 > [!WARNING]
-> NVFP4 support is limited: Blackwell GPUs only, no tensor parallelism, no CPU or disk offload, no saving or training,
-> and MoE experts only from pre-quantized checkpoints. See [Limitations](#limitations).
+> NVFP4 support is limited: Blackwell GPUs only, tensor parallelism is rejected (expert parallelism shards NVFP4
+> experts), no CPU or disk offload, no saving or training, and MoE experts only from pre-quantized checkpoints. See
+> [Limitations](#limitations).
 
 The table below summarizes what NVFP4 supports in Transformers.
 
