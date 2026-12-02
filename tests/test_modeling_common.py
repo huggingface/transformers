@@ -119,6 +119,7 @@ from transformers.utils import (
     GENERATION_CONFIG_NAME,
     SAFE_WEIGHTS_NAME,
     ModelOutput,
+    is_flash_attn_2_available,
     is_rocm_platform,
     is_torch_bf16_available_on_device,
     is_torch_fp16_available_on_device,
@@ -3492,17 +3493,17 @@ class ModelTesterMixin(ExportTesterMixin):
                 continue
 
             inputs_dict_class = self._prepare_for_class(inputs_dict, model_class)
-            model = model_class(config).eval()
-            model = model.to(torch_device)
-
-            set_seed(42)
-            base_output = model(**inputs_dict_class)
-
-            model_size = compute_module_sizes(model)[0][""]
-            # We test several splits of sizes to make sure it works.
-            max_gpu_sizes = [int(p * model_size) for p in self.model_split_percents[1:]]
             with tempfile.TemporaryDirectory() as tmp_dir:
-                model.cpu().save_pretrained(tmp_dir)
+                model = model_class(copy.deepcopy(config))
+                model.save_pretrained(tmp_dir)
+
+                model = model.from_pretrained(tmp_dir, device_map=torch_device)
+                set_seed(42)
+                base_output = model(**inputs_dict_class)
+
+                model_size = compute_module_sizes(model)[0][""]
+                # We test several splits of sizes to make sure it works.
+                max_gpu_sizes = [int(p * model_size) for p in self.model_split_percents[1:]]
 
                 for max_size in max_gpu_sizes:
                     max_memory = {0: max_size, 1: model_size * 2, "cpu": model_size * 2}
@@ -4394,6 +4395,12 @@ class ModelTesterMixin(ExportTesterMixin):
 
                 dummy_input = inputs_dict[model.main_input_name]
                 dummy_attention_mask = inputs_dict.get("attention_mask", torch.ones_like(dummy_input))
+                # Some models need other inputs along the main one (e.g. audio codes for Moshi)
+                extra_inputs = {
+                    key: inputs_dict[key]
+                    for key in getattr(self, "additional_model_inputs", [])
+                    if key in inputs_dict and key != "attention_mask"
+                }
                 batch_size = dummy_attention_mask.shape[0]
 
                 is_padding_right = dummy_attention_mask[:, -1].sum().item() != batch_size
@@ -4427,9 +4434,9 @@ class ModelTesterMixin(ExportTesterMixin):
                         decoder_attention_mask=dummy_decoder_attention_mask,
                     )
                 else:
-                    _ = model(dummy_input)
+                    _ = model(dummy_input, **extra_inputs)
                     # with attention mask
-                    _ = model(dummy_input, attention_mask=dummy_attention_mask)
+                    _ = model(dummy_input, attention_mask=dummy_attention_mask, **extra_inputs)
 
     @require_flash_attn
     @require_torch_accelerator
@@ -4603,9 +4610,7 @@ class ModelTesterMixin(ExportTesterMixin):
             for layer_attention in attentions_not_sliding:
                 self.assertFalse((layer_attention[:, :, ~sliding_mask] == 0).all().item())
 
-    @require_flash_attn
     @require_torch_accelerator
-    @mark.flash_attn_test
     @pytest.mark.torch_compile_test
     def test_model_forward_compile_fullgraph_with_data_dependent_inputs(self):
         """Given `get_data_dependent_inputs`, the whole forward compiles with `fullgraph=True` and matches eager."""
@@ -4621,6 +4626,8 @@ class ModelTesterMixin(ExportTesterMixin):
             # would make SDPA trace too.
             dtype = torch.float32
             if packed := get_packed_inputs_encoders(model):
+                if not is_flash_attn_2_available(kernels_fallback_ok=True):
+                    continue
                 dtype = torch.bfloat16
                 # Built in bf16 rather than cast, so the modules kept in fp32 (e.g. MoE routers) stay so
                 model = model_class._from_config(config, dtype=dtype).to(torch_device).eval()
@@ -4635,7 +4642,11 @@ class ModelTesterMixin(ExportTesterMixin):
                 else value
                 for name, value in self._prepare_for_class(inputs, model_class).items()
             }
-            inputs |= model.get_data_dependent_inputs(**inputs)
+            data_dependent_inputs = model.get_data_dependent_inputs(**inputs)
+            # Models computing none (text-only heads inheriting the getter) have nothing to keep out of the graph
+            if not data_dependent_inputs:
+                continue
+            inputs |= data_dependent_inputs
             torch.compiler.reset()
             with torch.no_grad():
                 expected = model(**copy.deepcopy(inputs))
@@ -5930,30 +5941,53 @@ class ModelTesterMixin(ExportTesterMixin):
             set_value_subconfigs(config, "output_attentions", True)
             check_attentions_output(inputs_dict, config, model_class)
 
-    def test_get_audio_embeddings_one_row_per_audio_token(self):
-        # The flat audio embeddings fill the audio placeholder tokens of the text: one row per token, without padding
+    def test_get_modality_embeddings_one_row_per_placeholder_token(self):
+        """The flat embeddings of `get_<modality>_embeddings` fill the placeholder tokens of the text: one row per token,
+        without padding, with `split_sizes` giving each item's rows so that no item spans two samples."""
+        from transformers.modeling_multimodal_utils import placeholder_features
+
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        input_ids = inputs_dict.get("input_ids")
+        if input_ids is None or input_ids.ndim != 2:
+            self.skipTest(reason="Placeholders are counted on `input_ids`")
         for model_class in self.all_model_classes:
-            if "audio" not in model_class.input_modalities or not hasattr(model_class, "get_audio_embeddings"):
-                continue
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-            audio_token_id = getattr(config, "audio_token_id", None)
-            if audio_token_id is None or inputs_dict.get("input_ids") is None:
-                continue
-            model = model_class(config).to(torch_device).eval()
-            getter_parameters = inspect.signature(model.get_audio_embeddings).parameters
-            audio_inputs = {key: value for key, value in inputs_dict.items() if key in getter_parameters}
-            if not audio_inputs:
-                continue
-            with torch.no_grad():
-                outputs = model.get_audio_embeddings(**audio_inputs, return_dict=True)
-            num_audio_tokens = (inputs_dict["input_ids"] == audio_token_id).sum().item()
-            self.assertEqual(
-                outputs.pooler_output.shape[0],
-                num_audio_tokens,
-                f"`get_audio_embeddings` should return one row per audio token: {outputs.pooler_output.shape[0]} != "
-                f"{num_audio_tokens}",
-            )
-            self.assertEqual(outputs.split_sizes.sum().item(), num_audio_tokens)
+            model = model_class(copy.deepcopy(config)).to(torch_device).eval()
+            for modality in set(model_class.input_modalities) & {"image", "video", "audio"}:
+                getter_name = f"get_{modality}_embeddings"
+                if not hasattr(model, "get_placeholder_mask") or not hasattr(model, getter_name):
+                    continue
+                parameters = inspect.signature(getattr(model, getter_name)).parameters
+                # `MultimodalMixin`'s getter of a head takes `*args, **kwargs`: its base model's names the inputs
+                if "args" in parameters and getattr(model, "model", None) is not None:
+                    parameters = inspect.signature(getattr(model.model, getter_name)).parameters
+                getter_inputs = {key: value for key, value in inputs_dict.items() if key in parameters}
+                # Models whose videos reuse the image token say so through `_modality_token_id`
+                token_id = (
+                    model._modality_token_id(modality)
+                    if hasattr(model, "_modality_token_id")
+                    else getattr(model.config, f"{modality}_token_id", None)
+                )
+                tokens_per_sample = (input_ids == token_id).sum(-1).cpu() if token_id is not None else None
+                if not getter_inputs or tokens_per_sample is None or tokens_per_sample.sum() == 0:
+                    continue
+                with torch.no_grad():
+                    outputs = getattr(model, getter_name)(**getter_inputs, return_dict=True)
+                split_sizes = outputs.split_sizes.cpu()
+                # Granite 4 Vision only returns deepstack features
+                self.assertEqual(
+                    placeholder_features(outputs).shape[0],
+                    tokens_per_sample.sum().item(),
+                    f"{model_class.__name__}.{getter_name} should return one row per {modality} token",
+                )
+                self.assertEqual(split_sizes.sum().item(), tokens_per_sample.sum().item())
+                # Each sample's rows end where one of its items' rows end
+                sample_ends = set(tokens_per_sample.cumsum(0)[tokens_per_sample > 0].tolist())
+                item_ends = set(split_sizes.cumsum(0).tolist())
+                self.assertTrue(
+                    sample_ends <= item_ends,
+                    f"{model_class.__name__}.{getter_name}'s `split_sizes` {split_sizes.tolist()} do not split at the "
+                    f"samples' {modality} tokens {tokens_per_sample.tolist()}",
+                )
 
     @parameterized.expand([True, False, None])
     def test_get_audio_features_output(self, return_dict: bool | None):
