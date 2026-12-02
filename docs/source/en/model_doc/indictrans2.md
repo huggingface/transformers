@@ -74,6 +74,7 @@ print(translations)  # ['नमस्कार।', 'जब मैं छोट�
 - Call `preprocess_batch` before every `postprocess_batch`: postprocessing pops the entity placeholders (URLs, emails, numbers) that preprocessing queued and waits for them otherwise.
 - The tokenizer builds `[src_lang, tgt_lang, *tokens, </s>]` and pads on the right; the original tokenizer padded on the left, which gives the same outputs because the encoder positions skip padding. Set `src_lang` and `tgt_lang` on the tokenizer to change direction or target language. The tags are ordinary source tokens, not special tokens.
 - `text_target` uses the target SentencePiece model and dictionary. `decode` and `convert_ids_to_tokens` always use the target dictionary, because generated ids are target ids.
+- `decoder_input_ids` and `labels` index the target vocabulary, so build them with `text_target`. Like M2M100, IndicTrans2 uses the `eos_token_id` as the `decoder_start_token_id`.
 - New tokens cannot be added when their ids would fall inside the target dictionary (en-indic checkpoints), since source and target ids share one range.
 - The converted generation config uses the authors' decoding settings, `num_beams=5` and `max_length=256`.
 - The encoder vocabulary (`encoder_vocab_size`) and the decoder vocabulary (`vocab_size`) are separate tables, so [`~PreTrainedModel.resize_token_embeddings`] is not supported.
