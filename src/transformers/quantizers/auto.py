@@ -196,6 +196,63 @@ class AutoQuantizationConfig:
         return quantization_config
 
 
+class MixQuantizationConfig(QuantizationConfigMixin):
+    """
+    A plan: the glob pattern a module or param matches picks its format's config, `None` meaning unquantized.
+
+    It is saved with a top-level `quant_method` and the patterns under `plan`, so anything reading
+    `quantization_config.quant_method` (the save error, `trainer_utils`, vLLM, SGLang...) gets a method instead of
+    crashing on a bare dict:
+
+        {"quant_method": "mix", "plan": {"layers.0.mlp.experts": {...}, "*": {...}}}
+
+    TODO: loading a saved plan back needs `AUTO_QUANTIZER_MAPPING["mix"]`, which `MixQuantizationQuantizer.from_config`
+    would have to read `plan` from.
+    """
+
+    def __init__(self, plan: dict[str, QuantizationConfigMixin | None] | None = None):
+        self.quant_method = "mix"
+        self.plan = plan or {}
+
+    def __getitem__(self, pattern: str):
+        return self.plan[pattern]
+
+    def __iter__(self):
+        return iter(self.plan)
+
+    def __len__(self):
+        return len(self.plan)
+
+    def __contains__(self, pattern: str):
+        return pattern in self.plan
+
+    def keys(self):
+        return self.plan.keys()
+
+    def items(self):
+        return self.plan.items()
+
+    def get(self, pattern: str, default=None):
+        return self.plan.get(pattern, default)
+
+    def to_dict(self) -> dict:
+        return {
+            "quant_method": self.quant_method,
+            "plan": {pattern: None if config is None else config.to_dict() for pattern, config in self.plan.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, config_dict: dict, **kwargs):
+        plan = {
+            pattern: None if config is None else AutoQuantizationConfig.from_dict(config)
+            for pattern, config in config_dict["plan"].items()
+        }
+        return cls(plan)
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({{{', '.join(f'{pattern}: {config!r}' for pattern, config in self.plan.items())}}})"
+
+
 class AutoHfQuantizer:
     """
     The Auto-HF quantizer: picks the `HfQuantizer` of a `QuantizationConfig` (`from_config`), or of each pattern
@@ -391,12 +448,12 @@ class MixQuantizationQuantizer(HfQuantizer):
 
     def set_quantizers(self, quantizers):
         self.quantizers = quantizers
-        self.quantization_config = {
+        configs = {
             pattern: None if quantizer is None else quantizer.quantization_config
             for pattern, quantizer in quantizers.items()
         }
-        if list(self.quantization_config) == ["*"]:  # a single quantizer keeps its config as is
-            self.quantization_config = self.quantization_config["*"]
+        # A single quantizer keeps its config as is, a plan gets one of its own so it still has a `quant_method`
+        self.quantization_config = configs["*"] if list(configs) == ["*"] else MixQuantizationConfig(configs)
 
     @property
     def quantizer(self):

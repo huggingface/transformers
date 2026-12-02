@@ -199,6 +199,19 @@ class QuantizationPlanTest(unittest.TestCase):
         untouched = plan.weight_converter(experts, model, "model.layers.1.mlp.experts.gate_up_proj")
         self.assertEqual(untouched.source_patterns, experts.source_patterns)
 
+    def test_mixed_plan_config_has_a_quant_method(self):
+        # vLLM/SGLang, `trainer_utils` and `save_pretrained`'s "not serializable" error all read
+        # `quantization_config.quant_method`: a plan used to hand them a bare dict
+        plan = AutoHfQuantizer.from_plan(
+            {"*.mlp.*": FineGrainedFP8Config(), "*": NVFP4Config()}, None, pre_quantized=True
+        )
+        config = plan.quantization_config
+        self.assertEqual(config.quant_method, "mix")
+        self.assertEqual(list(config), ["*.mlp.*", "*"])
+        self.assertEqual(config.to_dict()["quant_method"], "mix")
+        self.assertEqual(list(config.to_dict()["plan"]), ["*.mlp.*", "*"])
+        self.assertFalse(plan.is_serializable())  # nvfp4, so the error message is what names the method
+
     def plan_from_config(self, quantization_config):
         config = DeepseekV4Config(**TINY_DEEPSEEK, quantization_config=dict(quantization_config))
         with patch.object(MixQuantizationQuantizer, "validate_environment"):
