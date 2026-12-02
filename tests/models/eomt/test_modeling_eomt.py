@@ -141,7 +141,7 @@ class EomtForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, un
                 num_labels=3,
                 num_register_tokens=2,
             )
-            model = EomtForUniversalSegmentation(config).eval().to(torch_device, dtype)
+            model = EomtForUniversalSegmentation(config).eval().to(device=torch_device, dtype=dtype)
             pixel_values = torch.randn(1, 3, 32, 32, device=torch_device, dtype=dtype)
             with torch.inference_mode():
                 output = model(pixel_values=pixel_values)
