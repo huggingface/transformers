@@ -178,7 +178,8 @@ class LiquidCodecFeatureExtractor(SequenceFeatureExtractor):
                 raise ValueError("When setting `truncation=True`, make sure that `max_length` is defined.")
             audio = [clip[:max_length] for clip in audio]
 
-        # per clip: zero-pad to whole codec frames, then reflect-pad its ends
+        # NOTE: padding is done manually on purpose, not with `self.pad`: each clip is zero-padded to whole codec
+        # frames, then reflect-padded at its ends, before the clips are batched
         total_pad = self.win_length - self.hop_length
         clips = []
         frame_size = self.hop_length * self.subsampling_factor

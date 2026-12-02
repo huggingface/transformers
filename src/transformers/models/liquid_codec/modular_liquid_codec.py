@@ -402,7 +402,7 @@ class LiquidCodecISTFTCache:
 
         fade_out = tail_envelope / (tail_envelope + head_envelope)    tail: previous chunk's last 960 samples (cache)
         fade_in  = head_envelope / (tail_envelope + head_envelope)    head: new chunk's first 960 samples
-        emitted  = cache * fade_out + head * fade_in
+        emitted  = overlap_samples * fade_out + head * fade_in
     """
 
     def __init__(self, config: LiquidCodecDecoderConfig):
@@ -434,16 +434,17 @@ class LiquidCodecISTFTCache:
         self.fade_out = tail_envelope / (tail_envelope + head_envelope)
         self.fade_in = head_envelope / (tail_envelope + head_envelope)
 
-        self.cache: torch.Tensor | None = None
+        # allocated on the first chunk: batch size, device and dtype are those of the stream
+        self.overlap_samples: torch.Tensor | None = None
         self.is_initialized = False
 
     def lazy_initialization(self, audio: torch.Tensor):
-        self.cache = audio.new_zeros(audio.shape[0], self.num_overlap_samples)
+        self.overlap_samples = audio.new_zeros(audio.shape[0], self.num_overlap_samples)
         self.fade_out = self.fade_out.to(audio)
         self.fade_in = self.fade_in.to(audio)
 
         if not is_torchdynamo_compiling():
-            torch._dynamo.mark_static_address(self.cache)
+            torch._dynamo.mark_static_address(self.overlap_samples)
 
         self.is_initialized = True
 
@@ -453,14 +454,14 @@ class LiquidCodecISTFTCache:
         later chunk overlaps.
         """
         if self.is_initialized:
-            start = audio[:, : self.num_overlap_samples] * self.fade_in + self.cache * self.fade_out
+            start = audio[:, : self.num_overlap_samples] * self.fade_in + self.overlap_samples * self.fade_out
             audio = torch.cat([start, audio[:, self.num_overlap_samples :]], dim=1)
         else:
             self.lazy_initialization(audio)
             # frames centred on hops: the stream starts `num_padding_samples` in
             audio = audio[:, self.num_padding_samples :]
 
-        self.cache.copy_(audio[:, -self.num_overlap_samples :])
+        self.overlap_samples.copy_(audio[:, -self.num_overlap_samples :])
         return audio[:, : -self.num_overlap_samples]
 
     def flush(self) -> "LiquidCodecDecoderOutput":
@@ -468,13 +469,13 @@ class LiquidCodecISTFTCache:
         if not self.is_initialized:
             raise ValueError("Nothing to flush: no chunk was decoded since the cache was created or last flushed.")
 
-        audio = self.cache[:, : self.num_padding_samples]
+        audio = self.overlap_samples[:, : self.num_padding_samples]
 
         self.reset()
         return LiquidCodecDecoderOutput(audio_values=audio)
 
     def reset(self):
-        self.cache = None
+        self.overlap_samples = None
         self.is_initialized = False
 
 
@@ -535,7 +536,6 @@ class LiquidCodecPreTrainedModel(Lfm3PreTrainedModel):
     config: LiquidCodecConfig
     main_input_name = "input_features"
     input_modalities = "audio"
-    _supports_flash_attn = False
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -585,6 +585,8 @@ class LiquidCodecEncoderModel(Lfm3Model):
         hidden_states = self.subsampler(input_features)
 
         position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device)[None]
+        # Padding needs no `attention_mask`: every layer is causal and the padding comes after the valid frames, so
+        # a valid frame never attends to a padded one.
         mask_kwargs = {
             "config": self.config,
             "inputs_embeds": hidden_states,
@@ -681,6 +683,8 @@ class LiquidCodecDecoderModel(Lfm3Model):
             position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
+        # Padding needs no `attention_mask`: every layer is causal and the padding comes after the valid frames, so
+        # a valid frame never attends to a padded one.
         mask_kwargs = {
             "config": self.config,
             "inputs_embeds": hidden_states,
@@ -702,7 +706,6 @@ class LiquidCodecDecoderModel(Lfm3Model):
             for layer_type in self.rotary_emb.layer_types
         }
 
-        # causal: a clip never sees its right padding
         for i, layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             layer_type = self.config.layer_types[i]
             hidden_states = layer(
