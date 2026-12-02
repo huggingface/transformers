@@ -45,6 +45,17 @@ try:
         print("CuDNN version:", torch.backends.cudnn.version())
         print("Number of GPUs available:", torch.cuda.device_count())
         print("NCCL version:", torch.cuda.nccl.version())
+        # Temporary (do not merge): raw memory properties, for the bandwidth estimate in #51523
+        print("HIP version:", torch.version.hip)
+        for i in range(torch.cuda.device_count()):
+            p = torch.cuda.get_device_properties(i)
+            print(f"GPU {i}: name={p.name!r} arch={getattr(p, 'gcnArchName', None)} capability={torch.cuda.get_device_capability(i)} memory_clock_rate={p.memory_clock_rate} memory_bus_width={p.memory_bus_width}")
+        import subprocess
+
+        try:
+            print(subprocess.run(["amd-smi", "static", "--vram"], capture_output=True, text=True, timeout=60).stdout)
+        except Exception as e:
+            print("amd-smi not available:", e)
     elif accelerator == "XPU":
         print("SYCL version:", torch.version.xpu)
         print("Number of XPUs available:", torch.xpu.device_count())
