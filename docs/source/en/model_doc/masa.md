@@ -23,7 +23,7 @@ MASA (Matching Anything by Segmenting Anything) was proposed in [Matching Anythi
 
 MASA learns instance-level appearance embeddings from unlabeled images, using the masks of the Segment Anything Model as supervision. The embeddings are produced by a *MASA adapter* (a feature pyramid followed by modulated deformable fusion blocks) and a small embedding head applied on RoI-aligned features of given boxes. Boxes can come from any detector; the embeddings of the same object in different frames are close to each other, which makes it possible to track any object with the [`MasaTracker`].
 
-This implementation covers the `MASA-R50` model, that takes boxes as input (the variants where the adapter is plugged on Grounding DINO / SAM are not included). It needs `torchvision` for the deformable convolutions and the RoI alignment.
+This implementation covers the `MASA-R50` model, that takes boxes as input (the variants where the adapter is plugged on Grounding DINO / SAM are not included). The modulated deformable convolutions and the RoI alignment use `torchvision.ops` (`deform_conv2d`, `roi_align`), so MMCV is not needed and the model runs on CPU and CUDA. The mmcv quirk the released weights were trained with is reproduced (see `MasaConfig.fix_upsample`).
 
 - Original code: https://github.com/siyuanliii/masa
 - Original checkpoints (`.pth`, to be converted with `convert_masa_to_hf.py`): https://huggingface.co/dereksiyuanli/masa

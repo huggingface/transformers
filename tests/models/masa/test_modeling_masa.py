@@ -115,6 +115,86 @@ class MasaModelTest(unittest.TestCase):
             b = reloaded(pixel_values=pixel_values, boxes=boxes).embeddings[0]
         torch.testing.assert_close(a, b)
 
+    def test_public_api_boxes_from_any_detector_to_tracks(self):
+        # the documented flow: image + boxes of any detector -> processor -> model -> tracker
+        import numpy as np
+
+        processor = MasaImageProcessor(size={"longest_edge": 128})
+        model = MasaForObjectTracking(get_tiny_config()).to(torch_device).eval()
+        tracker = MasaTracker(max_distance=-1)
+
+        frame = np.random.default_rng(0).integers(0, 256, (60, 100, 3), dtype=np.uint8)  # RGB frame
+        scale = 128 / max(frame.shape[:2])
+        boxes = torch.tensor([[5.0, 5.0, 40.0, 30.0], [55.0, 20.0, 95.0, 55.0]])  # detector boxes, original pixels
+        scores = torch.tensor([0.9, 0.8])
+
+        ids_per_frame = []
+        for _ in range(3):  # the same object layout in 3 frames
+            pixel_values = processor(images=frame, return_tensors="pt")["pixel_values"].to(torch_device)
+            with torch.no_grad():
+                embeddings = model(pixel_values, boxes=[(boxes * scale).to(torch_device)]).embeddings[0].cpu()
+            self.assertEqual(embeddings.shape, (2, 16))
+            tracks = tracker.update(boxes * scale, scores, embeddings)
+            ids_per_frame.append(dict(zip(tracks["indices"].tolist(), tracks["track_ids"].tolist())))
+            self.assertEqual(tracks["boxes"].shape, (2, 4))
+        self.assertEqual(ids_per_frame[0], ids_per_frame[1])
+        self.assertEqual(ids_per_frame[1], ids_per_frame[2])
+        self.assertEqual(len(set(ids_per_frame[0].values())), 2)
+
+    @slow
+    def test_conversion_is_exact_and_reproducible(self):
+        # every weight of the original checkpoint is either mapped to a parameter of the HF model or belongs to the
+        # detector part (`rpn_head`/`roi_head`) that is not needed to embed given boxes; nothing is missing or extra
+        import tempfile
+
+        from huggingface_hub import hf_hub_download
+
+        from transformers.models.masa.convert_masa_to_hf import IGNORED_PREFIXES, convert_state_dict
+
+        original = torch.load(
+            hf_hub_download("dereksiyuanli/masa", "masa_r50.pth"), map_location="cpu", weights_only=False
+        )
+        original = original.get("state_dict", original)
+        converted = convert_state_dict(original)
+
+        expected_keys = set(MasaForObjectTracking(MasaConfig()).state_dict())
+        self.assertEqual(set(converted), expected_keys)  # no missing and no unexpected weights
+        ignored = [key for key in original if key.startswith(IGNORED_PREFIXES)]
+        self.assertEqual(len(original), len(converted) + len(ignored))
+
+        again = convert_state_dict(original)  # reproducible
+        for key, value in converted.items():
+            torch.testing.assert_close(value, again[key], rtol=0, atol=0)
+
+        model = MasaForObjectTracking(MasaConfig()).eval()
+        model.load_state_dict(converted, strict=True)
+        with tempfile.TemporaryDirectory() as tmp:  # and the conversion survives save/load
+            model.save_pretrained(tmp)
+            reloaded = MasaForObjectTracking.from_pretrained(tmp)
+        for key, value in model.state_dict().items():
+            torch.testing.assert_close(value, reloaded.state_dict()[key], rtol=0, atol=0)
+
+    @slow
+    def test_from_pretrained_hub_weights_match_conversion(self):
+        # the published converted weights must be what the conversion script produces
+        from huggingface_hub import hf_hub_download
+
+        from transformers import AutoImageProcessor
+        from transformers.models.masa.convert_masa_to_hf import convert_masa_checkpoint
+
+        converted = (
+            convert_masa_checkpoint(hf_hub_download("dereksiyuanli/masa", "masa_r50.pth")).to(torch_device).eval()
+        )
+        model = MasaForObjectTracking.from_pretrained("omkar334/masa-r50").to(torch_device).eval()
+        self.assertIsInstance(AutoImageProcessor.from_pretrained("omkar334/masa-r50"), MasaImageProcessor)
+        pixel_values = torch.randn(1, 3, 256, 320, generator=torch.Generator().manual_seed(1)).to(torch_device)
+        boxes = [torch.tensor([[10.0, 20.0, 200.0, 240.0], [40.0, 30.0, 90.0, 120.0]]).to(torch_device)]
+        with torch.no_grad():
+            torch.testing.assert_close(
+                model(pixel_values, boxes=boxes).embeddings[0], converted(pixel_values, boxes=boxes).embeddings[0]
+            )
+            self.assertEqual(len(MasaModel.from_pretrained("omkar334/masa-r50").to(torch_device)(pixel_values)), 5)
+
     @slow
     def test_inference_masa_r50(self):
         # Converts the original checkpoint on the fly and compares with values computed by an independent
