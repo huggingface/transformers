@@ -154,7 +154,9 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
                 has_gate=has_gate,
             )
             experts_config = getattr(module, "config", self.text_config)
-            new_module = experts_class(experts_config, has_bias=has_bias, has_gate=has_gate, **kwargs)
+            new_module = experts_class(
+                experts_config, has_bias=has_bias, has_gate=has_gate, expert_dtype=config.expert_dtype, **kwargs
+            )
         elif type(module) is nn.Linear:
             new_module = FP8Linear(module.in_features, module.out_features, has_bias=module.bias is not None, **kwargs)
         elif isinstance(module, nn.Linear) and "GroupedLinear" in type(module).__name__:

@@ -155,18 +155,20 @@ def _alloc_expert_proj(
     proj_in: int,
     weight_dtype: torch.dtype,
     sf_dtype: torch.dtype,
+    weight_k_div: int = 1,
     sf_gran_n: int | None = None,
     sf_gran_k: int | None = None,
     min_sf_out: int = 1,
 ) -> tuple[nn.Parameter, nn.Parameter]:
     """Allocate `(weight, weight_scale_inv)` parameters for one expert projection.
 
+    `weight_k_div` halves the K dim for FP4-packed storage (2 e2m1 values per byte).
     `sf_gran_n` / `sf_gran_k` set per-block (None → per-row/per-tensor) SF granularity.
     `min_sf_out` floors the SF tensor's output dim — used by the fused gate_up
     projection to keep room for both halves (pass `2`) even when `proj_out < sf_gran_n`
     would otherwise collapse the SF dim to 1.
     """
-    weight_t = torch.empty(num_experts, proj_out, proj_in, dtype=weight_dtype)
+    weight_t = torch.empty(num_experts, proj_out, proj_in // weight_k_div, dtype=weight_dtype)
     weight = nn.Parameter(weight_t, requires_grad=weight_t.is_floating_point())
     sf_out = max(_cdiv(proj_out, sf_gran_n) if sf_gran_n is not None else 1, min_sf_out)
     sf_in = _cdiv(proj_in, sf_gran_k) if sf_gran_k is not None else 1
@@ -413,7 +415,9 @@ class FP8Linear(nn.Linear):
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if self.weight.element_size() > 1:
             return F.linear(input, self.weight, self.bias)
-        if self.activation_scheme == "none":  # weight-only: the activations stay in their dtype. This just optimizes peak memory.
+        if (
+            self.activation_scheme == "none"
+        ):  # weight-only: the activations stay in their dtype. This just optimizes peak memory.
             weight = _dequantize_fp8_weight(self.weight, self.weight_scale_inv, self.block_size, input.dtype)
             return F.linear(input, weight, self.bias)
 
@@ -703,6 +707,7 @@ class FP8Experts(nn.Module):
         scale_fmt: str = "float",
         has_bias: bool = False,
         has_gate: bool = True,
+        expert_dtype: str = "fp8",
     ):
         super().__init__()
 
@@ -724,12 +729,24 @@ class FP8Experts(nn.Module):
         self.limit = getattr(config, "swiglu_limit", None)
         self.gate_softcap = getattr(config, "mlp_gate_softcap", None)
         self.up_softcap = getattr(config, "mlp_up_softcap", None)
-        alloc_kwargs = {
-            "weight_dtype": _FP8_DTYPE,
-            "sf_dtype": _get_ue8m0_dtype() if scale_fmt == "ue8m0" else torch.float32,
-            "sf_gran_n": block_size[0] if block_size is not None else None,
-            "sf_gran_k": block_size[1] if block_size is not None else None,
-        }
+        # Experts are FP8 by default; DeepSeek V4-style models declare `expert_dtype = "fp4"` for FP4-packed weights:
+        # `int8` with the K dim halved (2 e2m1 values per byte) and per-row SF at gran_k=32 (no block-wise SF)
+        sf_dtype = _get_ue8m0_dtype() if scale_fmt == "ue8m0" else torch.float32
+        if expert_dtype == "fp4":
+            alloc_kwargs = {
+                "weight_dtype": torch.int8,
+                "sf_dtype": sf_dtype,
+                "weight_k_div": 2,
+                "sf_gran_n": 1,
+                "sf_gran_k": 32,
+            }
+        else:
+            alloc_kwargs = {
+                "weight_dtype": _FP8_DTYPE,
+                "sf_dtype": sf_dtype,
+                "sf_gran_n": block_size[0] if block_size is not None else None,
+                "sf_gran_k": block_size[1] if block_size is not None else None,
+            }
 
         if self.has_gate:
             self.gate_up_proj, self.gate_up_proj_scale_inv = _alloc_expert_proj(
@@ -926,7 +943,7 @@ class Fp8Quantize(ConversionOps):
 
 class Fp8Deserialize(ConversionOps):
     """
-    This converts safetensors weights into torch data. It's not always required, but some 
+    This converts safetensors weights into torch data. It's not always required, but some
     formats like https://github.com/NVIDIA/Model-Optimizer save fp8 differently from how they are used in kernels or in normal linear layers. This step is simply translating to our format.
     """
 
@@ -973,10 +990,27 @@ class Fp8Dequantize(ConversionOps):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
+    _FP4_E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+    def _unpack_fp4(self, packed: torch.Tensor) -> torch.Tensor:
+        """Two `e2m1` FP4 values per byte → float32 tensor twice as wide on the last dim."""
+        lut = torch.tensor(self._FP4_E2M1_LUT, dtype=torch.float32, device=packed.device)
+        u8 = packed.contiguous().view(torch.uint8)
+        low = (u8 & 0xF).long()
+        high = ((u8 >> 4) & 0xF).long()
+        unpacked = torch.stack([lut[low], lut[high]], dim=-1)
+        return unpacked.reshape(*packed.shape[:-1], 2 * packed.shape[-1])
+
     def _dequantize_one(
         self, quantized: torch.Tensor, scales: torch.Tensor, output_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
-        quantized_fp32 = quantized.to(torch.float32)
+        # FP4-packed: `int8` / `float4_e2m1fn_x2` holds two nibbles per byte, unpack first so the rest of the routine
+        # sees a normal float matrix
+        fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        if quantized.dtype == torch.int8 or (fp4_dtype is not None and quantized.dtype == fp4_dtype):
+            quantized_fp32 = self._unpack_fp4(quantized)
+        else:
+            quantized_fp32 = quantized.to(torch.float32)
         if scales.ndim == 4:  # ModelOpt's per-block `(out / 128, 1, in / 128, 1)`
             scales = scales.flatten(1)
         rows, cols = quantized_fp32.shape[-2:]
