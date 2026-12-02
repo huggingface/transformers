@@ -3513,19 +3513,37 @@ class PreTrainedTokenizerBase(PushToHubMixin):
 
         tokenizer = None  # set when parsing token ids, see `ResponseParser`
 
-        def decode(ids):
+        def decode(ids, strip_padding=False):
             ids = to_py_obj(ids)
             batched = bool(ids) and isinstance(ids[0], list)
             items = ids if batched else [ids]
+            if strip_padding:
+                items = [strip_trailing_padding(item) for item in items]
             return (items if tokenizer is not None else [self.decode(item) for item in items]), batched
 
+        def strip_trailing_padding(item):
+            # Batched generation right-pads the rows that finished early. The pad tokens come after the end of the
+            # message, so the parser would read them as the start of a new message and overwrite the real one.
+            pad = self.pad_token_id if isinstance(item, list) else self.pad_token
+            if pad is None or pad == "":
+                return item
+            if isinstance(item, list):
+                end = len(item)
+                while end and item[end - 1] == pad:
+                    end -= 1
+                return item[:end]
+            while item.endswith(pad):
+                item = item.removesuffix(pad)
+            return item
+
         if isinstance(response, str):
-            responses, batched = [response], False
+            responses, batched = [strip_trailing_padding(response)], False
         elif isinstance(response, (list, tuple)) and (not response or isinstance(response[0], str)):
-            responses, batched = list(response), True  # a list of (already-decoded) strings is a batch
+            # a list of (already-decoded) strings is a batch
+            responses, batched = [strip_trailing_padding(text) for text in response], True
         else:
             tokenizer = self if getattr(self, "is_fast", False) else None  # slow tokenizers parse decoded text
-            responses, batched = decode(response)
+            responses, batched = decode(response, strip_padding=True)
 
         if isinstance(prefix, str):
             prefix_texts, prefix_batched = [prefix], False
