@@ -18,6 +18,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 import torch
 from torch.nn import functional as F
 
@@ -27,7 +28,7 @@ from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILIma
 from ...processing_utils import Unpack, VideosKwargs
 from ...utils import TensorType, auto_docstring, logging
 from ...video_processing_utils import BaseVideoProcessor
-from ...video_utils import VideoInput, VideoMetadata
+from ...video_utils import VideoMetadata
 
 
 logger = logging.get_logger(__name__)
@@ -259,9 +260,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         all_crops: list[torch.Tensor] = []
         all_pooled: list[torch.Tensor] = []
         all_grids: list[torch.Tensor] = []
-        # Difference to Molmo2 which doesn't have position ids and layouts
-        all_video_position_ids: list[torch.Tensor] = []
-        video_layouts: list[dict] = []
+        all_position_ids: list[torch.Tensor] = []
 
         for video in videos:
             image_grid, patches, pooling_indices = self._build_video_patches(
@@ -278,78 +277,32 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
                 image_pooling_w=image_pooling_w,
             )
             num_frames, patches_per_frame = patches.shape[:2]
-            frame_offsets = (torch.arange(num_frames, device=pooling_indices.device) * patches_per_frame).view(
-                -1, 1, 1
-            )
-            # The patches pooled by each token, among the patches of the video
-            token_patch_indices = torch.where(pooling_indices >= 0, pooling_indices + frame_offsets, -1)
-            token_patch_indices = token_patch_indices.reshape(-1, pooling_indices.shape[-1])
-            all_pooled.append(token_patch_indices)
+            frame_offsets = torch.arange(num_frames, device=pooling_indices.device).view(-1, 1, 1) * patches_per_frame
+            pooled_indices = torch.where(pooling_indices >= 0, pooling_indices + frame_offsets, pooling_indices)
+            all_pooled.append(pooled_indices.reshape(-1, pooling_indices.shape[-1]))
             all_crops.append(patches)
 
             all_grids.append(torch.tensor([num_frames, image_grid[0], image_grid[1]], dtype=torch.int64))
 
-            # (time, row, column) of each ViT patch: the frame index and the patch grid
-            crop_patches = crop_size // patch_size
+            # Difference to Molmo2: the (time, row, column) of each ViT patch, the frame index and the patch grid
+            patches_per_side = crop_size // patch_size
             frame_grid = torch.meshgrid(
                 torch.arange(num_frames, device=patches.device),
-                torch.arange(crop_patches, device=patches.device),
-                torch.arange(crop_patches, device=patches.device),
+                torch.arange(patches_per_side, device=patches.device),
+                torch.arange(patches_per_side, device=patches.device),
                 indexing="ij",
             )
-            video_position_ids = torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3)
-            all_video_position_ids.append(video_position_ids)
-            # All the patches of a video are on the patch grid of its frames. Its timestamps are set in `preprocess`.
-            video_layouts.append(
-                {
-                    "height": video.shape[-2],
-                    "width": video.shape[-1],
-                    "token_patch_indices": token_patch_indices.cpu(),
-                    "patch_positions": video_position_ids.reshape(-1, 3).cpu(),
-                    "grid_size": (crop_patches, crop_patches),
-                    "num_low_res_tokens": 0,
-                    "pooled_patch_offset": 0,
-                    "timestamps": None,
-                }
-            )
+            all_position_ids.append(torch.stack(frame_grid, dim=-1).reshape(num_frames, patches_per_frame, 3))
 
         data = {
             "pixel_values_videos": torch.cat(all_crops, dim=0),
             "video_token_pooling": torch.cat(all_pooled, dim=0),
             "video_grids": torch.stack(all_grids, dim=0),
-            "video_position_ids": torch.cat(all_video_position_ids, dim=0),
-            # The layout of each video, to map between pixel coordinates and point indices (see
-            # `Molmo3Processor.post_process_grounding`)
-            "video_layouts": video_layouts,
+            "video_position_ids": torch.cat(all_position_ids, dim=0),
+            # (height, width) of the frames of each video before resizing, to read points given in pixels
+            "video_sizes": torch.tensor([video.shape[-2:] for video in videos], dtype=torch.int64),
         }
-        return BatchFeature(data, tensor_type=return_tensors, skip_tensor_conversion=["video_layouts"])
-
-    def get_frame_timestamps(self, metadata: VideoMetadata, num_frames: int) -> list[float]:
-        """Sampled frame times in seconds, at full precision for formatting in the prompt."""
-        fps = metadata.fps
-        if fps is None:
-            fps = self.max_fps
-            logger.warning_once(
-                "The input video's `fps` was not provided or could not be inferred. "
-                f"Defaulting to `fps={fps}`. Please provide `video_metadata` for more accurate timestamps."
-            )
-        indices = metadata.frames_indices if metadata.frames_indices is not None else range(num_frames)
-        return [index / fps for index in indices]
-
-    @auto_docstring
-    def preprocess(self, videos: VideoInput, **kwargs: Unpack[Molmo3VideoProcessorKwargs]) -> BatchFeature:
-        return_metadata = kwargs.get("return_metadata", self.return_metadata)
-        outputs = super().preprocess(videos, **{**kwargs, "return_metadata": True})
-
-        for video_layout, video_metadata, video_grid in zip(
-            outputs["video_layouts"], outputs["video_metadata"], outputs["video_grids"]
-        ):
-            timestamps = self.get_frame_timestamps(video_metadata, int(video_grid[0]))
-            video_layout["timestamps"] = torch.tensor(timestamps, dtype=torch.float32)
-
-        if not return_metadata:
-            outputs.pop("video_metadata")
-        return outputs
+        return BatchFeature(data, tensor_type=return_tensors)
 
 
 __all__ = ["Molmo3VideoProcessor"]

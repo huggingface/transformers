@@ -71,34 +71,38 @@ from transformers.image_utils import load_image
 image = load_image("https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3/skimage/data/coffee.png")
 messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "Point to the spoon."}]}]
 inputs = processor.apply_chat_template(
-    messages,
-    add_generation_prompt=True,
-    tokenize=True,
-    return_dict=True,
-    return_tensors="pt",
-    processor_kwargs={"return_metadata": True},
+    messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
 ).to(model.device)
 
-layouts = inputs.pop("layouts")
 output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
 generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
 
 print(processor.decode(generated_ids[0], skip_special_tokens=True))  # <points coords="1">spoon.</points>
-groundings = processor.post_process_grounding(generated_ids, output.grounding, layouts=layouts)
+groundings = processor.post_process_grounding(
+    generated_ids, output.grounding, inputs, target_sizes=[[(image.height, image.width)]]
+)
 print(groundings[0][0]["label"], groundings[0][0]["points"])  # spoon. tensor([[366.8, 281.5]])
 ```
 
 [`~Molmo3Processor.post_process_grounding`] returns, for each sequence, one dict per grounding tag of its answer, with
 its `type` and `label`: `points` (with the `image_index` and `(x, y)` pixel coordinates of each point), `points_3d`
 (adds a `depth` in meters), `points_normal`, `video_points` and `video_tracks` (with `timestamps`), or `segmentation`
-(boolean `masks` the size of their image). The image processor returns `image_layouts` grouped by sample, and the
-video processor returns one entry in `video_layouts` per video. With `return_metadata=True`, `Molmo3Processor`
-combines them into `layouts` with one list per prompt. Each list
-contains its images and video in placeholder order and is empty for a text-only prompt. Pass `layouts` directly to
-[`~Molmo3Processor.post_process_grounding`]. A tag pointing to both images and a video yields separate elements in
-point order. The processor packs crops and frames into `pixel_values` in the same order and pads pooling windows to
-the widest in the batch. To precompute features, call [`~Molmo3ForConditionalGeneration.get_image_features`] on
-those packed inputs.
+(boolean `masks` the size of their image). `target_sizes` holds the `(height, width)` of the images and videos of each
+prompt, in placeholder order. Without it, coordinates are fractions of the image size, in `[0, 1]`. For a prompt with
+a video, call the processor with `return_metadata=True` and pass its `video_metadata`, which gives the time of each
+frame. A tag pointing to both images and a video yields separate elements in point order.
+
+The processor gives videos to the model as images: it packs crops and frames into `pixel_values` in placeholder
+order and pads pooling windows to the widest in the batch. To precompute features, call
+[`~Molmo3ForConditionalGeneration.get_image_features`] on those packed inputs.
+
+### 3D boxes
+
+Ask for 3D boxes with "Find the 3D boxes for {label}.", or on a video with "Build 3D boxes for {label} and track
+them.". [`~Molmo3Processor.post_process_grounding`] returns them as `boxes_3d` (or `video_boxes_3d`, with `timestamps`
+and `object_ids`): `points` is the pixel each box center projects to, `depth` its distance in meters, `sizes` the
+width, height and length in meters and `rotations` the object-to-camera rotation. When the model also predicts the
+camera (a `camera` element with the field of view of each image), `centers` holds the box centers in the camera frame.
 
 ### Multi-turn chat
 

@@ -27,4 +27,4 @@ class Molmo3ImageProcessingTest(test_image_processing_molmo2.Molmo2ImageProcessi
     def _assert_patchified_output(self, outputs, expected_num_images):
         super()._assert_patchified_output(outputs, expected_num_images)
         self.assertEqual(outputs.image_position_ids.shape, (*outputs.pixel_values.shape[:2], 3))
-        self.assertEqual(sum(len(sample_layouts) for sample_layouts in outputs.image_layouts), expected_num_images)
+        self.assertEqual(tuple(outputs.image_sizes.shape), (expected_num_images, 2))
