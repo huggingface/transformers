@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import queue
 import threading
 from typing import TYPE_CHECKING
@@ -28,6 +29,7 @@ from ...generation import (
     GenerationMode,
     LogitsProcessorList,
     MaxLengthCriteria,
+    MinPLogitsWarper,
     StoppingCriteriaList,
     StopStringCriteria,
     TemperatureLogitsWarper,
@@ -240,7 +242,7 @@ def _capture_graph(device: torch.device, capture_stream: torch.cuda.Stream, grap
 
 def _fused_lm_head(flash_rwkv2, lm_head, hidden_states: torch.Tensor) -> torch.Tensor:
     weight, lora_a, lora_b, scale, use_nora = flash_rwkv2_linear_spec(lm_head)
-    return flash_rwkv2.pretrain_head_linear_bf16(
+    return flash_rwkv2.infer_head_linear_all_forward_varlen(
         hidden_states.contiguous(), weight, lora_a=lora_a, lora_b=lora_b, lora_scale=scale, use_nora=use_nora
     )
 
@@ -387,6 +389,7 @@ class _Rwkv7sDecodeGraph:
         self.temperature = generation_config.temperature if generation_config.temperature is not None else 1.0
         self.top_k = generation_config.top_k if generation_config.top_k not in (None, 0) else -1
         self.top_p = generation_config.top_p if generation_config.top_p is not None else 1.0
+        self.min_p = generation_config.min_p if generation_config.min_p is not None else 0.0
         self.flash_rwkv2 = flash_rwkv2
         self.stop_string_criteria = tuple(copy.copy(criteria) for criteria in stop_string_criteria)
         self.input_ids = torch.zeros((batch_size, 1), dtype=torch.long, device=device)
@@ -453,8 +456,11 @@ class _Rwkv7sDecodeGraph:
             model.model.norm.bias,
             eps=model.config.layer_norm_epsilon,
         )
-        logits = _fused_lm_head(self.flash_rwkv2, model.lm_head, hidden_states).view(self.batch_size, model.vocab_size)
-        self.logits = logits.float().contiguous()
+        self.logits = (
+            _fused_lm_head(self.flash_rwkv2, model.lm_head, hidden_states)
+            .view(self.batch_size, model.vocab_size)
+            .contiguous()
+        )
         if self.do_sample:
             if self.use_autodeco:
                 temp, top_p = model.autodeco(
@@ -476,6 +482,7 @@ class _Rwkv7sDecodeGraph:
                 temperature=temperature,
                 top_k=self.top_k,
                 top_p=top_p,
+                min_p=self.min_p,
             ).to(dtype=torch.long)
         else:
             sampled_tokens = torch.argmax(self.logits, dim=-1)
@@ -675,6 +682,7 @@ def _top_p_probs(
     temperature: torch.Tensor | float,
     top_p: torch.Tensor | float,
     top_k: int,
+    min_p: float = 0.0,
 ) -> torch.Tensor:
     denom = (
         temperature.float().clamp_min(1e-2).unsqueeze(-1)
@@ -682,6 +690,9 @@ def _top_p_probs(
         else max(float(temperature), 1e-2)
     )
     scaled = logits.float() / denom
+    if min_p > 0.0:
+        threshold = scaled.amax(dim=-1, keepdim=True) + math.log(min(float(min_p), 1.0))
+        scaled = scaled.masked_fill(scaled < threshold, float("-inf"))
     if 0 < top_k < scaled.shape[-1]:
         scaled = scaled.masked_fill(scaled < torch.topk(scaled, top_k, dim=-1).values[..., -1:], float("-inf"))
     probs = torch.softmax(scaled, dim=-1)
@@ -878,10 +889,7 @@ class _Rwkv7sMtpVerifyGraph:
             )
             self.hidden_states = hidden_states.view(batch_size, width, -1)
             self.logits = (
-                _fused_lm_head(flash_rwkv2, model.lm_head, hidden_states)
-                .view(batch_size, width, -1)
-                .float()
-                .contiguous()
+                _fused_lm_head(flash_rwkv2, model.lm_head, hidden_states).view(batch_size, width, -1).contiguous()
             )
             if use_autodeco:
                 prev = autodeco_hidden if autodeco_hidden is not None else hidden_states
@@ -921,6 +929,7 @@ class _Rwkv7sMtpGenerationRunner:
         self.temperature = generation_config.temperature if generation_config.temperature is not None else 1.0
         self.top_k = generation_config.top_k if generation_config.top_k not in (None, 0) else -1
         self.top_p = generation_config.top_p if generation_config.top_p is not None else 1.0
+        self.min_p = generation_config.min_p if generation_config.min_p is not None else 0.0
         self.pad_token_id = (
             int(generation_config._pad_token_tensor.item()) if generation_config._pad_token_tensor is not None else 0
         )
@@ -986,7 +995,7 @@ class _Rwkv7sMtpGenerationRunner:
 
         temp = self.verify_graph.autodeco_temperature if self.use_autodeco else self.temperature
         top_p = self.verify_graph.autodeco_top_p if self.use_autodeco else self.top_p
-        probs = _top_p_probs(verify_logits, temp, top_p, self.top_k)
+        probs = _top_p_probs(verify_logits, temp, top_p, self.top_k, self.min_p)
         p_draft = probs[:, : self.depth, :].gather(-1, drafts.unsqueeze(-1)).squeeze(-1)
         accept = (
             torch.rand((self.batch_size, self.depth), device=probs.device, generator=generator) < p_draft
@@ -1219,9 +1228,11 @@ class Rwkv7sGenerationMixin(GenerationMixin):
                 expected.append(TopKLogitsWarper)
             if generation_config.top_p is not None and generation_config.top_p < 1.0:
                 expected.append(TopPLogitsWarper)
+            if generation_config.min_p is not None:
+                expected.append(MinPLogitsWarper)
         if [type(processor) for processor in logits_processor] != expected:
             raise ValueError(
-                "RWKV-7S CUDA graph generation supports only Rapid-Sampling and its six parameters; "
+                "RWKV-7S CUDA graph generation supports only Rapid-Sampling and its parameters; "
                 f"custom logits processors are not supported, got {[type(p).__name__ for p in logits_processor]}."
             )
 
@@ -1329,6 +1340,7 @@ class Rwkv7sGenerationMixin(GenerationMixin):
             generation_config.temperature,
             generation_config.top_k,
             generation_config.top_p,
+            generation_config.min_p,
             pad_key,
             eos_key,
             stop_key,

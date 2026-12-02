@@ -28,6 +28,7 @@ from ...generation import (
     GenerationMode,
     LogitsProcessorList,
     MaxLengthCriteria,
+    MinPLogitsWarper,
     StoppingCriteriaList,
     StopStringCriteria,
     TemperatureLogitsWarper,
@@ -339,6 +340,7 @@ class _RwkvDecodeGraph:
         self.temperature = generation_config.temperature if generation_config.temperature is not None else 1.0
         self.top_k = generation_config.top_k if generation_config.top_k not in (None, 0) else -1
         self.top_p = generation_config.top_p if generation_config.top_p is not None else 1.0
+        self.min_p = generation_config.min_p if generation_config.min_p is not None else 0.0
         self.flash_rwkv2 = flash_rwkv2
         self.stop_string_criteria = tuple(copy.copy(criteria) for criteria in stop_string_criteria)
         self.input_ids = torch.zeros((batch_size, 1), dtype=torch.long, device=device)
@@ -402,9 +404,16 @@ class _RwkvDecodeGraph:
         )
         if self.mtp_depth:
             self.hidden_states = hidden_states
-        logits = model._project_lm_head(hidden_states, flash_rwkv2_linear_spec(model.lm_head))
-        logits = logits.view(self.batch_size, model.vocab_size)
-        self.logits = logits.float().contiguous()
+        weight, lora_a, lora_b, lora_scale, use_nora = flash_rwkv2_linear_spec(model.lm_head)
+        logits = self.flash_rwkv2.infer_head_linear_all_forward_varlen(
+            hidden_states.contiguous(),
+            weight,
+            lora_a=lora_a,
+            lora_b=lora_b,
+            lora_scale=lora_scale,
+            use_nora=use_nora,
+        )
+        self.logits = logits.view(self.batch_size, model.vocab_size).contiguous()
         if self.do_sample:
             sampled_tokens = self.flash_rwkv2.infer_sampling_forward_varlen(
                 self.logits,
@@ -417,6 +426,7 @@ class _RwkvDecodeGraph:
                 temperature=self.temperature,
                 top_k=self.top_k,
                 top_p=self.top_p,
+                min_p=self.min_p,
             ).to(dtype=torch.long)
         else:
             sampled_tokens = torch.argmax(self.logits, dim=-1)
@@ -501,10 +511,18 @@ class _RwkvMtpDecodeGraph:
             model.model.norm.bias,
             eps=model.config.layer_norm_epsilon,
         ).view(decode.batch_size, width, -1)
+        weight, lora_a, lora_b, lora_scale, use_nora = head_spec
         predictions = torch.empty_like(self.input_ids)
         for step in range(width):
             # Match ordinary decode's head shape and keep at most one logits plane live.
-            logits = model._project_lm_head(hidden_states[:, step], head_spec)
+            logits = flash_rwkv2.infer_head_linear_all_forward_varlen(
+                hidden_states[:, step].contiguous(),
+                weight,
+                lora_a=lora_a,
+                lora_b=lora_b,
+                lora_scale=lora_scale,
+                use_nora=use_nora,
+            )
             torch.argmax(logits, dim=-1, out=predictions[:, step])
             del logits
 
@@ -833,9 +851,11 @@ class RwkvGenerationMixin(GenerationMixin):
                 expected_processors.append(TopKLogitsWarper)
             if generation_config.top_p is not None and generation_config.top_p < 1.0:
                 expected_processors.append(TopPLogitsWarper)
+            if generation_config.min_p is not None:
+                expected_processors.append(MinPLogitsWarper)
         if [type(processor) for processor in logits_processor] != expected_processors:
             raise ValueError(
-                "RWKV-7 CUDA graph generation supports only Rapid-Sampling and its six parameters; "
+                "RWKV-7 CUDA graph generation supports only Rapid-Sampling and its parameters; "
                 f"custom logits processors are not supported, got {[type(p).__name__ for p in logits_processor]}."
             )
         return max_length, eos_token_ids, stop_string_criteria
@@ -876,6 +896,7 @@ class RwkvGenerationMixin(GenerationMixin):
             generation_config.temperature,
             generation_config.top_k,
             generation_config.top_p,
+            generation_config.min_p,
             None if pad_token_id is None else int(pad_token_id.item()),
             None if eos_token_ids is None else tuple(eos_token_ids.tolist()),
             tuple(
