@@ -411,7 +411,6 @@ class ContinuousBatchProcessor:
 
     def __del__(self) -> None:
         self.inputs_and_outputs = None  # clean up CUDA graphs in priority
-        gc.collect()
         if hasattr(device_module := torch.get_device_module(), "empty_cache"):
             device_module.empty_cache()
 
@@ -1296,11 +1295,14 @@ class ContinuousBatchingManager:
         sizes = (pre_lm_head_peak * scale, read_cost * scale, lm_head_peak * scale)
         num_sectors = probe.cache.max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *sizes)
 
-        # Free the probe before the real cache is built
+        # Free the probe before the real cache is built, and run garbage collection if the allocated memory isnt freed
         del probe
-        gc.collect()
+        memory_after_free = pop_peak_memory(self.model.device)
+        if memory_before_probe is None or memory_after_free is None or memory_after_free[0] > memory_before_probe[0]:
+            gc.collect()
         if hasattr(device_module := torch.get_device_module(), "empty_cache"):
             device_module.empty_cache()
+
         # Save the measured activation sizes
         self._activation_sizes = (pre_lm_head_peak, read_cost, lm_head_peak)
         return num_sectors
