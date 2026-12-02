@@ -570,17 +570,24 @@ class DecodingStep:
         key = (batch_size, cache_length, device)
         if key not in buffers:
             # The last generated token is never fed back to the model, so it needs one more slot than the cache
-            buffers[key] = {
-                "sequences": torch.zeros(batch_size, cache_length + 1, dtype=torch.long, device=device),
-                "attention_mask": torch.zeros(batch_size, cache_length + 1, dtype=torch.long, device=device),
-                "tokens": torch.zeros(batch_size, 1, dtype=torch.long, device=device),
-                "position_ids": torch.zeros(batch_size, 1, dtype=torch.long, device=device),
-                "length": torch.zeros(1, dtype=torch.long, device=device),
-                "unfinished_sequences": torch.zeros(batch_size, dtype=torch.long, device=device),
-            }
-            for buffer in buffers[key].values():
+            buffers[key] = (
+                torch.zeros(batch_size, cache_length + 1, dtype=torch.long, device=device),
+                torch.zeros(batch_size, cache_length + 1, dtype=torch.long, device=device),
+                torch.zeros(batch_size, 1, dtype=torch.long, device=device),
+                torch.zeros(batch_size, 1, dtype=torch.long, device=device),
+                torch.zeros(1, dtype=torch.long, device=device),
+                torch.zeros(batch_size, dtype=torch.long, device=device),
+            )
+            for buffer in buffers[key]:
                 torch._dynamo.mark_static_address(buffer)
-        self.__dict__.update(buffers[key])
+        (
+            self.sequences,
+            self.attention_mask,
+            self.tokens,
+            self.position_ids,
+            self.length,
+            self.unfinished_sequences,
+        ) = buffers[key]
         self.sequences[:, :length] = input_ids
         self.tokens.copy_(input_ids[:, -1:])
         self.attention_mask.zero_()

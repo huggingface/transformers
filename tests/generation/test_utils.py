@@ -6425,11 +6425,11 @@ class DecodingStepIntegrationTest(unittest.TestCase):
         """CUDA graphs can only be replayed if every call sees the same tensors."""
         inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
         first = self._generate(inputs)
-        buffers = {key: dict(value) for key, value in self.model._decoding_step_buffers.items()}
+        buffers = dict(self.model._decoding_step_buffers)
         second = self._generate(inputs)
         self.assertTrue(torch.equal(first, second))
         for key, value in self.model._decoding_step_buffers.items():
-            self.assertTrue(all(value[name] is buffers[key][name] for name in value))
+            self.assertTrue(all(new is old for new, old in zip(value, buffers[key])))
 
     def test_falls_back_with_a_processor_reading_input_ids(self):
         inputs = self.tokenizer(["Hello world, this is"], return_tensors="pt").to(torch_device)
