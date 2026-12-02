@@ -756,7 +756,15 @@ class ContinuousBatchingManager:
         # Check if flash attention is supported and available
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
         is_paged = target_implem == "paged|eager"
-        if not is_flash and not is_paged and text_model._supports_flash_attn and auto_switch_to_flash:
+        # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
+        is_half_precision = text_model.dtype in (torch.float16, torch.bfloat16)
+        if (
+            not is_flash
+            and not is_paged
+            and is_half_precision
+            and text_model._supports_flash_attn
+            and auto_switch_to_flash
+        ):
             # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
             if is_flash_attn_3_available(kernels_fallback_ok=True):
                 version = 3
