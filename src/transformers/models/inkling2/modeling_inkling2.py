@@ -419,6 +419,12 @@ def dynamic_causal_conv1d_fn(
     seq_idx: torch.Tensor | None = None,
     **kwargs,
 ) -> torch.Tensor:
+    if seq_idx is not None:
+        raise ValueError(
+            "`dynamic_causal_conv1d_fn` can't keep packed sequences apart without the `kernels-community/dynamic-conv1d` "
+            "kernel, load the model with `use_kernels=True`."
+        )
+
     batch_size, channels = hidden_states.shape[:2]
     seq_len, num_heads, kernel_size = dynamic_weights.shape[1:]
     weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
@@ -427,13 +433,6 @@ def dynamic_causal_conv1d_fn(
     context = F.pad(hidden_states, (kernel_size - 1, 0))[..., -(seq_len + kernel_size - 1) :]
     windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
     windows = windows.reshape(*weights.shape)
-
-    # Packed sequences don't see each other's tokens
-    if seq_idx is not None:
-        seq_idx = seq_idx.to(windows.device)
-        context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
-        window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
-        windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
 
     return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
 
