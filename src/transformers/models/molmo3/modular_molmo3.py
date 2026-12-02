@@ -933,15 +933,19 @@ class Molmo3GroundingDecoder(nn.Module):
         config = self.config
         image_encoder_output = grounding_state.image_encoder_output
         pooled_patch_query, subpatch_query, location_query = query.float().split(config.point_query_dims, dim=-1)
+
         cos, sin = image_encoder_output.pooled_patch_position_embeddings
         index = (batch_idx, grounding_state.pooled_patch_index[batch_idx])
         pooled_patch_query = apply_grounding_rotary_pos_emb(pooled_patch_query, cos[index], sin[index])
         pooled_patch_keys = image_encoder_output.pooled_patch_keys[batch_idx]
+
         subpatch_keys = image_encoder_output.subpatch_keys[batch_idx]
         location_keys = image_encoder_output.location_keys[batch_idx]
+
         pooled_patch_logits = (pooled_patch_keys.float() @ pooled_patch_query) / math.sqrt(pooled_patch_keys.size(-1))
         subpatch_logits = (subpatch_keys.float() @ subpatch_query) / math.sqrt(subpatch_keys.size(-1))
         location_logits = (location_keys.float() @ location_query) / math.sqrt(location_keys.size(-1))
+
         mask_logits = pooled_patch_logits[:, None, None] + subpatch_logits[..., None] + location_logits
         mask_logits = self.diffuse_pooled_mask_logits(mask_logits, batch_idx, image_encoder_output)
         return torch.where(image_encoder_output.pointable_mask[batch_idx][..., None], mask_logits.sigmoid(), -1.0)
