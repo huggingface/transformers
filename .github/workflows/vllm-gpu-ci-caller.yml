@@ -64,6 +64,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM basic correctness and examples (GPU)"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -114,6 +115,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM transformers backend (GPU)"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -163,6 +165,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM Transformers backend multimodal generation (GPU, ${{ matrix.modality }})"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -205,6 +208,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM language models (GPU, core_model)"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -237,6 +241,94 @@ jobs:
         run: |
           pytest -v -s -rfEs tests/models/language -m core_model -k 'not slow_test'
 
+  # Same commands as vLLM's Buildkite steps "Multimodal Models (Standard) 1: qwen2" and "2: qwen3 + gemma"
+  # (test_areas/models_multimodal.yaml; they run on a 18 GB H200 MIG slice, so they fit on the A10G): multimodal models
+  # marked `core_model`, compared with transformers (`hf_runner`).
+  vllm-gpu-test-multimodal-models:
+    permissions:
+      contents: read
+    name: "Test vLLM multimodal models (GPU, core_model, ${{ matrix.group }})"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [qwen2, qwen3-gemma]
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+      GROUP: ${{ matrix.group }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+          extra-packages: peft open-clip-torch==2.32.0 albumentations==1.4.6 mistral_common[audio]
+
+      - name: "Test: multimodal models (core_model, ${{ matrix.group }})"
+        working-directory: vllm
+        run: |
+          case "$GROUP" in
+            qwen2)
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_common.py -m core_model -k "qwen2"
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_ultravox.py -m core_model
+              ;;
+            qwen3-gemma)
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_common.py -m core_model -k "qwen3 or gemma"
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_mm_prefix_lm.py -m core_model
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_qwen2_5_vl.py -m core_model
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_qwen3_vl.py -m core_model
+              ;;
+          esac
+
+  # vLLM's Buildkite step "Basic Models (Initialization)" (test_areas/models_basic.yaml, 18 GB H200 MIG slice): only
+  # test_can_initialize_small_subset (the other commands of that step don't use transformers). Unlike the CPU job, no
+  # Gemma3nForCausalLM deselect (it hangs on CPU only).
+  vllm-gpu-test-init:
+    permissions:
+      contents: read
+    name: "Test vLLM initialization (GPU, small subset)"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+          extra-packages: open-clip-torch==2.32.0 albumentations==1.4.6
+
+      - name: "Test: test_initialization (small subset)"
+        working-directory: vllm
+        run: |
+          pytest -v -s -rfEs tests/models/test_initialization.py::test_can_initialize_small_subset
+
   # Runs after all test jobs (even on failure) and produces structured JSON
   # reports of failing tests, new failures vs the previous main-branch run,
   # and a breakdown by error category. Reports are uploaded as an artifact.
@@ -248,7 +340,7 @@ jobs:
       image: huggingface/transformers-torch-light
     # Run when test jobs fail, but not when the run is cancelled (unlike `always()`).
     if: ${{ !cancelled() }}
-    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation, vllm-gpu-test-language]
+    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation, vllm-gpu-test-language, vllm-gpu-test-multimodal-models, vllm-gpu-test-init]
     # Override workflow-level permissions to add actions:read (needed to fetch job logs).
     permissions:
       actions: read
