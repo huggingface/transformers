@@ -15,7 +15,6 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from math import ceil
-from typing import Any
 
 import torch
 from torch import nn
@@ -411,14 +410,12 @@ class ModelRunner:
 
         # Right before the LM head, the peak so far is read and the peak tracking restarts for the rest of the step
         memory_at_lm_head = []  # (allocated, peak since the step started) when the LM head starts
-
-        def split_at_lm_head(module: nn.Module, args: Any) -> None:
-            """Hook to read the memory when the LM head starts."""
-            if not memory_at_lm_head:
-                memory_at_lm_head.append(_read_memory(device))
-
         output_embeddings = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
-        hook = None if output_embeddings is None else output_embeddings.register_forward_pre_hook(split_at_lm_head)
+        hook = None
+        if output_embeddings is not None:
+            hook = output_embeddings.register_forward_pre_hook(
+                lambda module, args: None if memory_at_lm_head else memory_at_lm_head.append(_read_memory(device))
+            )
 
         try:
             with self._fake_requests(num_requests, RequestStatus.PREFILLING, num_q_tokens, past_length) as states:
