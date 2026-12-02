@@ -5286,6 +5286,110 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(np.allclose(transition_scores, expected_scores, atol=1e-3))
 
+    def test_transition_scores_trimmed_vocab_greedy_search(self):
+        """
+        Test that `compute_transition_scores` uses the vocabulary width of the returned scores, not
+        `config.vocab_size`, when the model trims its logits (e.g. Inkling's `unpadded_vocab_size`).
+        """
+        from transformers import InklingForCausalLM, InklingTextConfig
+
+        torch.manual_seed(123)
+        config = InklingTextConfig(
+            vocab_size=32,
+            unpadded_vocab_size=29,
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            layer_types=["hybrid"],
+            mlp_layer_types=["dense"],
+            intermediate_size=32,
+            pad_token_id=0,
+            eos_token_id=None,
+        )
+        model = InklingForCausalLM(config).eval()
+
+        outputs = model.generate(
+            torch.tensor([[1, 3], [1, 4]]),
+            max_new_tokens=1,
+            do_sample=False,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+        self.assertEqual(outputs.scores[0].shape, (2, 29))
+
+        tokens = outputs.sequences[:, -1:]
+        expected_scores = outputs.scores[0].gather(1, tokens)
+        transition_scores = model.compute_transition_scores(outputs.sequences, outputs.scores)
+        self.assertTrue(torch.allclose(transition_scores, expected_scores))
+
+        expected_normalized = torch.nn.functional.log_softmax(outputs.scores[0], dim=-1).gather(1, tokens)
+        transition_scores = model.compute_transition_scores(outputs.sequences, outputs.scores, normalize_logits=True)
+        self.assertTrue(torch.allclose(transition_scores, expected_normalized))
+
+    def test_transition_scores_trimmed_vocab_beam_search(self):
+        """
+        Test that `compute_transition_scores` gathers from the correct beam rows with beam search when the
+        model trims its logits (e.g. Inkling's `unpadded_vocab_size`).
+        """
+        from transformers import InklingForCausalLM, InklingTextConfig
+
+        torch.manual_seed(123)
+        config = InklingTextConfig(
+            vocab_size=32,
+            unpadded_vocab_size=24,
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            layer_types=["hybrid"],
+            mlp_layer_types=["dense"],
+            intermediate_size=32,
+            pad_token_id=0,
+            eos_token_id=None,
+        )
+        model = InklingForCausalLM(config).eval()
+
+        outputs = model.generate(
+            torch.tensor([[1, 3], [1, 4]]),
+            max_new_tokens=2,
+            do_sample=False,
+            num_beams=2,
+            num_return_sequences=2,
+            length_penalty=0.0,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+        self.assertEqual(outputs.scores[0].shape, (4, 24))
+
+        for normalize_logits in (False, True):
+            transition_scores = model.compute_transition_scores(
+                outputs.sequences, outputs.scores, outputs.beam_indices, normalize_logits=normalize_logits
+            )
+            num_steps = len(outputs.scores)
+            cut_idx = outputs.sequences.shape[-1] - num_steps
+            expected_scores = torch.stack(
+                [
+                    torch.stack(
+                        [
+                            torch.nn.functional.log_softmax(outputs.scores[t], dim=-1)[outputs.beam_indices[r, t]]
+                            if normalize_logits
+                            else outputs.scores[t][outputs.beam_indices[r, t]]
+                            for t in range(num_steps)
+                        ]
+                    )[torch.arange(num_steps), outputs.sequences[r, cut_idx:]]
+                    for r in range(outputs.sequences.shape[0])
+                ]
+            )
+            self.assertTrue(torch.allclose(transition_scores, expected_scores, atol=1e-6))
+
+        transition_scores = model.compute_transition_scores(outputs.sequences, outputs.scores, outputs.beam_indices)
+        self.assertTrue(
+            np.allclose(np.sum(transition_scores.numpy(), axis=-1), outputs.sequences_scores.numpy(), atol=1e-3)
+        )
+
     def test_transition_scores_beam_search_encoder_decoder(self):
         """
         Test that `compute_transition_scores` is working as expected with beam search and encoder-decoder models

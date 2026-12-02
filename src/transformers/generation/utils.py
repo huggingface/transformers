@@ -1760,7 +1760,9 @@ class GenerationMixin(ContinuousMixin):
                 Transition scores for each vocabulary token at each generation step. Beam transition scores consisting
                 of log probabilities of tokens conditioned on log softmax of previously generated tokens in this beam.
                 Tuple of `torch.Tensor` with up to `max_new_tokens` elements (one element for each generated token),
-                with each tensor of shape `(batch_size*num_beams, config.vocab_size)`.
+                with each tensor of shape `(batch_size*num_beams, config.vocab_size)`. The vocabulary width can be
+                narrower than `config.vocab_size` when the model trims its logits (e.g. Inkling's
+                `unpadded_vocab_size`).
             beam_indices (`torch.LongTensor`, *optional*):
                 Beam indices of generated token id at each generation step. `torch.LongTensor` of shape
                 `(batch_size*num_return_sequences, sequence_length)`. Only required if a `num_beams>1` at
@@ -1833,11 +1835,13 @@ class GenerationMixin(ContinuousMixin):
         # seq_len - input_length
         stacked_scores: torch.Tensor = torch.stack(scores).reshape(len(scores), -1).transpose(0, 1)
 
+        # The scores' vocabulary width can be narrower than `config.vocab_size` when the model trims its
+        # logits (e.g. Inkling's `unpadded_vocab_size`); use the returned width below.
+        scores_vocab_size = scores[0].shape[-1]
+
         # 3. Optionally normalize the logits (across the vocab dimension)
         if normalize_logits:
-            stacked_scores = stacked_scores.reshape(
-                -1, self.config.get_text_config().vocab_size, stacked_scores.shape[-1]
-            )
+            stacked_scores = stacked_scores.reshape(-1, scores_vocab_size, stacked_scores.shape[-1])
             stacked_scores = torch.nn.functional.log_softmax(stacked_scores, dim=1)
             stacked_scores = stacked_scores.reshape(-1, stacked_scores.shape[-1])
 
@@ -1851,7 +1855,7 @@ class GenerationMixin(ContinuousMixin):
         beam_indices[beam_indices_mask] = 0
 
         # 6. multiply beam_indices with vocab size to gather correctly from scores
-        beam_sequence_indices = beam_indices * self.config.get_text_config().vocab_size
+        beam_sequence_indices = beam_indices * scores_vocab_size
 
         # 7. Define which indices contributed to scores
         cut_idx = sequences.shape[-1] - max_beam_length
