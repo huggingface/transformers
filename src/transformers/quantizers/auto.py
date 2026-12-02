@@ -436,7 +436,8 @@ class MixQuantizationQuantizer(HfQuantizer):
         self.set_quantizers(quantizers)
         self.pre_quantized = all(quantizer.pre_quantized for quantizer in self.all_quantizers)
 
-        # TODO: once all quantizer follow recent standards we can remove this.
+        # TODO: (bitsandbytes, AWQ, torchao, compressed-tensors, ...) swap modules without `quantized_module`, so a
+        # plan cannot hand them only their own modules: remove this guard once they follow that standard.
         own_swaps = [type(q).__name__ for q in self.all_quantizers if not q.replaces_modules]
         if len(self.all_quantizers) > 1 and own_swaps:
             raise ValueError(f"{', '.join(own_swaps)} can't be mixed with other formats in a quantization plan yet")
