@@ -331,22 +331,17 @@ class ErgoExperts(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
-        final_hidden_states = torch.zeros_like(hidden_states, dtype=torch.float32)
-        with torch.no_grad():
-            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
-
-        for expert_idx in expert_hit:
-            expert_idx = expert_idx[0]
+        num_tokens, num_top_k = top_k_index.shape
+        expert_ids = top_k_index.reshape(-1)
+        proj_out = hidden_states.new_zeros(expert_ids.size(0), hidden_states.size(-1))
+        for expert_idx in expert_ids.unique():
             if expert_idx == self.num_experts:
                 continue
-            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
-            current_hidden_states = self.act_fn(hidden_states[token_idx] @ self.up_proj[expert_idx])
-            current_hidden_states = current_hidden_states @ self.down_proj[expert_idx]
-            current_hidden_states = self._apply_post_expert_norm(current_hidden_states, expert_idx)
-            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
-            final_hidden_states.index_add_(0, token_idx, current_hidden_states.float())
-
+            routes = (expert_ids == expert_idx).nonzero().squeeze(-1)
+            current_hidden_states = self.act_fn(hidden_states[routes // num_top_k] @ self.up_proj[expert_idx])
+            proj_out[routes] = current_hidden_states @ self.down_proj[expert_idx]
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids.clamp(max=self.num_experts - 1))
+        final_hidden_states = (proj_out.view(num_tokens, num_top_k, -1) * top_k_weights.unsqueeze(-1)).sum(1)
         return final_hidden_states.to(hidden_states.dtype)
 
 
