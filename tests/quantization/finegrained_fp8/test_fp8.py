@@ -510,9 +510,11 @@ class FP8LinearTest(unittest.TestCase):
 
         linear(x).sum().backward()
 
+        # The backward runs in the input's dtype: the weight and its scales are cast to it before they are multiplied
         scale = linear.weight_scale_inv.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
-        expected = torch.ones(1, 5, 384, device=self.device) @ (linear.weight.float() * scale)
-        torch.testing.assert_close(x.grad.float(), expected, rtol=1e-2, atol=1e-1)
+        weight = linear.weight.to(torch.bfloat16) * scale.to(torch.bfloat16)
+        expected = torch.ones(1, 5, 384, dtype=torch.bfloat16, device=self.device) @ weight
+        torch.testing.assert_close(x.grad, expected, rtol=1e-2, atol=1e-1)
 
     def test_grouped_linear_backward_goes_through_dequantized_weight(self):
         """
@@ -527,10 +529,11 @@ class FP8LinearTest(unittest.TestCase):
 
         linear(x).sum().backward()
 
+        # The backward runs in the input's dtype: the weight and its scales are cast to it before they are multiplied
         scale = linear.weight_scale_inv.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
-        weight = (linear.weight.float() * scale).view(2, 256, 256)
-        expected = torch.ones(3, 2, 1, 256, device=self.device) @ weight
-        torch.testing.assert_close(x.grad.float(), expected.squeeze(2), rtol=1e-2, atol=1e-1)
+        weight = (linear.weight.to(torch.bfloat16) * scale.to(torch.bfloat16)).view(2, 256, 256)
+        expected = torch.ones(3, 2, 1, 256, dtype=torch.bfloat16, device=self.device) @ weight
+        torch.testing.assert_close(x.grad, expected.squeeze(2), rtol=1e-2, atol=1e-1)
 
 
 class FP8EmbeddingTest(unittest.TestCase):
