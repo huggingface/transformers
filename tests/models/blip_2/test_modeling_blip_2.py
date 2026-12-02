@@ -770,6 +770,8 @@ class Blip2ModelTester:
             decoder_attention_mask,
             lm_labels,
         ) = self.text_model_tester.prepare_config_and_inputs()
+        # The text holds no image placeholders: `forward` prepends the query tokens' features
+        input_ids[input_ids == self.image_token_index] = self.text_model_tester.pad_token_id
 
         config = self.get_config()
 
