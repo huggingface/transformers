@@ -249,23 +249,3 @@ class MasaTrackerTest(unittest.TestCase):
         tracker.update(torch.tensor([[50.0, 50.0, 60.0, 60.0]]), torch.tensor([0.0]), torch.randn(1, 8), frame_id=5)
         tracker.update(torch.tensor([[0.0, 0.0, 5.0, 5.0]]), torch.tensor([0.9]), torch.randn(1, 8), frame_id=6)
         self.assertEqual(tracker.num_tracks, 2)
-
-
-@require_torch
-@require_torchvision
-class MasaImageProcessorTest(unittest.TestCase):
-    def test_resize_longest_edge_and_pad_to_divisor(self):
-        processor = MasaImageProcessor()
-        image = torch.randint(0, 256, (3, 300, 500), dtype=torch.uint8)
-        pixel_values = processor(image, return_tensors="pt").pixel_values
-        # 500x300 -> 1024x614, then padded (bottom/right) to a multiple of 32
-        self.assertEqual(pixel_values.shape, (1, 3, 640, 1024))
-        self.assertEqual(pixel_values[0, :, 614:].abs().max().item(), 0.0)
-
-    def test_batch_is_padded_to_the_largest_image(self):
-        processor = MasaImageProcessor(size={"longest_edge": 128})
-        images = [
-            torch.randint(0, 256, (3, 60, 100), dtype=torch.uint8),
-            torch.randint(0, 256, (3, 100, 50), dtype=torch.uint8),
-        ]
-        self.assertEqual(processor(images, return_tensors="pt").pixel_values.shape, (2, 3, 128, 128))

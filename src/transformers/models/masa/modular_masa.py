@@ -24,7 +24,8 @@ from ... import initialization as init
 from ...backbone_utils import load_backbone
 from ...modeling_outputs import ModelOutput
 from ...modeling_utils import PreTrainedModel
-from ...utils import auto_docstring, is_torchvision_available, requires_backends
+from ...utils import auto_docstring, is_torchvision_available
+from ...utils.import_utils import requires
 from .configuration_masa import MasaConfig
 
 
@@ -32,12 +33,12 @@ if is_torchvision_available():
     from torchvision.ops import deform_conv2d, roi_align
 
 
-@dataclass
 @auto_docstring(
     custom_intro="""
     Output of [`MasaForObjectTracking`].
     """
 )
+@dataclass
 class MasaObjectTrackingOutput(ModelOutput):
     r"""
     embeddings (`list[torch.FloatTensor]`):
@@ -99,8 +100,8 @@ class MasaModulatedDeformConv(nn.Module):
         self.conv.weight = nn.Parameter(torch.empty(out_channels, in_channels, 3, 3))
         self.norm = nn.GroupNorm(num_groups, out_channels)
 
+    @requires(backends=("torchvision",))
     def forward(self, hidden_states: Tensor, offset: Tensor, mask: Tensor) -> Tensor:
-        requires_backends(self, ["torchvision"])
         height = (hidden_states.shape[-2] + 2 - 3) // self.stride + 1
         width = (hidden_states.shape[-1] + 2 - 3) // self.stride + 1
         if offset.shape[-2:] != (height, width):
@@ -208,9 +209,9 @@ class MasaTrackHead(nn.Module):
         self.fc = nn.Linear(channels * config.roi_output_size**2, config.embed_fc_hidden_size)
         self.fc_embed = nn.Linear(config.embed_fc_hidden_size, config.embed_dim)
 
+    @requires(backends=("torchvision",))
     def extract_roi_features(self, feature_maps: tuple[Tensor, ...], boxes: list[Tensor]) -> Tensor:
         """RoIAlign every box on the pyramid level matching its scale."""
-        requires_backends(self, ["torchvision"])
         strides = self.config.roi_feature_strides
         feature_maps = feature_maps[: len(strides)]
         rois = torch.cat(
@@ -278,9 +279,6 @@ class MasaModel(MasaPreTrainedModel):
 
     @auto_docstring
     def forward(self, pixel_values: Tensor, **kwargs) -> tuple[Tensor, ...]:
-        r"""
-        Returns the tuple of `num_fpn_outputs` feature maps produced by the adapter.
-        """
         features = self.backbone(pixel_values).feature_maps
         return self.adapter(features)
 
