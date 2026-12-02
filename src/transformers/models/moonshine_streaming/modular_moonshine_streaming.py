@@ -30,7 +30,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import ProcessingKwargs, Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_attr, deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..llama.modeling_llama import LlamaMLP, eager_attention_forward
 from ..moonshine.modeling_moonshine import (
@@ -182,6 +182,8 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        # Flash Attention takes the window as inclusive (left, right) bounds, the other implementations use the mask
+        left_window_size, right_window_size = self.config.sliding_windows[self.layer_idx]
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -191,6 +193,7 @@ class MoonshineStreamingEncoderAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=(left_window_size - 1, max(right_window_size - 1, 0)),
             **kwargs,
         )
 
@@ -243,8 +246,6 @@ class MoonshineStreamingEncoderEmbedder(nn.Module):
 
 
 class MoonshineStreamingPreTrainedModel(MoonshinePreTrainedModel):
-    _supports_flash_attn = False  # Flash Attention drops the sliding windows of the encoder
-
     def _get_feat_extract_output_lengths(self, input_lengths: torch.LongTensor) -> torch.LongTensor:
         frame_len = int(round(self.config.encoder_config.sample_rate * self.config.encoder_config.frame_ms / 1000.0))
         output_lengths = input_lengths // frame_len
@@ -326,7 +327,10 @@ class MoonshineStreamingEncoder(MoonshineStreamingPreTrainedModel):
             }
             per_layer_attention_mask = [
                 create_bidirectional_mask(
-                    and_mask_function=sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
+                    # Flash Attention applies the windows itself, from the `sliding_window` of the attention layers
+                    and_mask_function=None
+                    if is_flash_attention_requested(self.config)
+                    else sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
                     **mask_kwargs,
                 )
                 for layer_idx in range(self.config.num_hidden_layers)

@@ -623,7 +623,7 @@ def _process_flash_attention_kwargs(
     is_causal: bool,
     dropout: float = 0.0,
     softmax_scale: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     use_top_left_mask: bool = False,
     softcap: float | None = None,
     deterministic: bool | None = None,
@@ -652,8 +652,9 @@ def _process_flash_attention_kwargs(
             Attention dropout.
         softmax_scale (`float`, *optional*):
             The scaling of QK^T before applying softmax. Default to `1 / sqrt(head_dim)`.
-        sliding_window (`int`, *optional*):
-            The size of the sliding window, i.e. we look at a max of `sliding_window` tokens back.
+        sliding_window (`int` or `tuple[int, int]`, *optional*):
+            The size of the sliding window, i.e. we look at a max of `sliding_window` tokens back. A tuple sets an
+            asymmetric window as the inclusive `(left, right)` bounds of the flash attention API.
         use_top_left_mask (`bool`):
             Deprecated behavior of older versions of flash attention requiring different masking.
         softcap (`float`, *optional*):
@@ -682,7 +683,10 @@ def _process_flash_attention_kwargs(
     if supports_mapping["dropout_p"]:
         flash_kwargs["dropout_p"] = dropout
 
-    if supports_mapping["window_size"] and sliding_window is not None and key_length > sliding_window:
+    if supports_mapping["window_size"] and isinstance(sliding_window, tuple):
+        # Asymmetric windows are passed as is, i.e. as the inclusive (left, right) bounds of the flash attention API
+        flash_kwargs["window_size"] = sliding_window
+    elif supports_mapping["window_size"] and sliding_window is not None and key_length > sliding_window:
         # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
         # and the current token for a total size of 5. However, we usually define our window sizes by
         # their total window size (when causal). Encoder models as of now seldom use SWA and when they
@@ -750,7 +754,7 @@ def _flash_attention_forward(
     dropout: float = 0.0,
     position_ids: torch.Tensor | None = None,
     softmax_scale: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     use_top_left_mask: bool = False,
     softcap: float | None = None,
     deterministic: bool | None = None,

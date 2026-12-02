@@ -44,7 +44,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_moonshine_streaming import MoonshineStreamingConfig, MoonshineStreamingEncoderConfig
 
@@ -223,6 +223,8 @@ class MoonshineStreamingEncoderAttention(nn.Module):
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
+        # Flash Attention takes the window as inclusive (left, right) bounds, the other implementations use the mask
+        left_window_size, right_window_size = self.config.sliding_windows[self.layer_idx]
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -232,6 +234,7 @@ class MoonshineStreamingEncoderAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            sliding_window=(left_window_size - 1, max(right_window_size - 1, 0)),
             **kwargs,
         )
 
@@ -324,7 +327,7 @@ class MoonshineStreamingPreTrainedModel(PreTrainedModel):
     input_modalities = "audio"
     supports_gradient_checkpointing = True
     _no_split_modules = ["MoonshineStreamingEncoderLayer", "MoonshineStreamingDecoderLayer"]
-    _supports_flash_attn = False  # Flash Attention drops the sliding windows of the encoder
+    _supports_flash_attn = True
     _supports_sdpa = True
 
     _can_compile_fullgraph = True
@@ -414,7 +417,10 @@ class MoonshineStreamingEncoder(MoonshineStreamingPreTrainedModel):
             }
             per_layer_attention_mask = [
                 create_bidirectional_mask(
-                    and_mask_function=sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
+                    # Flash Attention applies the windows itself, from the `sliding_window` of the attention layers
+                    and_mask_function=None
+                    if is_flash_attention_requested(self.config)
+                    else sliding_window_mask_function(self.config.sliding_windows[layer_idx]),
                     **mask_kwargs,
                 )
                 for layer_idx in range(self.config.num_hidden_layers)
