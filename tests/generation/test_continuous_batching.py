@@ -1666,6 +1666,23 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         finally:
             manager.stop(block=True, timeout=60)
 
+    @with_flush_memory
+    def test_warmup_requests_are_not_delivered(self) -> None:
+        """The warmup runs fake requests through the IO buffers. In async mode, stopping before any real batch ran
+        still flushes the last IO pair, so the warmup must leave no request there to be delivered as an output."""
+        if torch_device != "cuda":
+            self.skipTest("CUDA graph is only supported on CUDA devices. Skipping test.")
+
+        _, model = get_tokenizer_and_model("TinyLlama/TinyLlama-1.1B-Chat-v1.0", "sdpa", torch_device)
+        cb_config = ContinuousBatchingConfig(use_cuda_graph=True, use_async_batching=True, auto_switch_to_flash=False)
+        manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+        manager.start(warmup=True)
+        manager.stop(block=True, timeout=15)
+
+        # An empty queue only means something if the loop did not crash
+        self.assertIsNone(manager.background_thread_status.fatal_error)
+        self.assertTrue(manager.output_router.output_queue.empty(), "Warmup requests were delivered as outputs")
+
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
     def test_continuous_batching_log_probs(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
