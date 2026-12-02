@@ -874,7 +874,10 @@ class StaticCompressedLayer(StaticLayer):
 
 # Compression and sliding-window methods compose through cooperative super() calls
 class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
-    """Fixed-capacity sliding KV and full-context compressed streams."""
+class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
+"""Fixed-capacity sliding KV and full-context compressed streams."""
+
+is_croppable = True
 
     def __init__(self, max_cache_len, **kwargs):
         super().__init__(max_cache_len=max_cache_len, **kwargs)
