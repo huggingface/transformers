@@ -125,7 +125,8 @@ class TimesFmModelTest(ModelTesterMixin, unittest.TestCase):
         self.config_tester = ConfigTester(self, config_class=TimesFmConfig)
 
     def _check_outputs_close(self, actual, expected, atol, rtol, check_device=True, inputs=None):
-        if inputs is not None and "last_hidden_state" in expected:
+        # past_values is left-padded to context_length: fully padded patches attend to nothing
+        if inputs is not None:
             past_values = inputs["past_values"]
             patch_length = self.model_tester.patch_length
             valid_patches = (past_values.shape[-1] + patch_length - 1) // patch_length
