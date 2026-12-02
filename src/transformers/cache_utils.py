@@ -880,6 +880,7 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
 
     def __init__(self, max_cache_len, **kwargs):
         super().__init__(max_cache_len=max_cache_len, **kwargs)
+        self._is_croppable = True  # Override SWA flag
         self.max_compression_len = max_cache_len
         self.keys_history = []
         self.values_history = []
@@ -888,39 +889,36 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.record_past:
-            if not self.is_initialized:
-                self.lazy_initialization(key_states, value_states)
+            # Keep the initial window and all subsequent states until crop
+            if not self.keys_history and self.is_initialized:
+                length = min(self.get_seq_length(), self.max_cache_len)
+                self.keys_history.append(self.keys[..., :length, :].clone())
+                self.values_history.append(self.values[..., :length, :].clone())
 
-            live_length = min(self.get_seq_length(), self.max_cache_len)
-            num_evicted = max(live_length + key_states.shape[-2] - self.max_cache_len, 0)
-
-            if num_evicted:
-                # Long updates can evict both cached and incoming states.
-                old = min(num_evicted, live_length)
-                new = num_evicted - old
-                self.keys_history.append(torch.cat((self.keys[..., :old, :], key_states[..., :new, :]), dim=-2))
-                self.values_history.append(torch.cat((self.values[..., :old, :], value_states[..., :new, :]), dim=-2))
+            self.keys_history.append(key_states.clone())
+            self.values_history.append(value_states.clone())
 
         return super().update(key_states, value_states, *args, **kwargs)
 
     def crop(self, tokens_to_remove: int) -> None:
-        """Roll back speculative tokens and restore evicted sliding window states."""
-        if tokens_to_remove < 0 and self.get_seq_length() > self.max_cache_len:
-            kv_length = min(self.get_seq_length() + tokens_to_remove, self.max_cache_len)
-            if kv_length > 0:
-                keys = torch.cat(self.keys_history + [self.keys], dim=-2)
-                values = torch.cat(self.values_history + [self.values], dim=-2)
+        """Roll back speculative tokens and restore the sliding window."""
+        length = self.get_seq_length()
+        kv_length = min(length + tokens_to_remove, self.max_cache_len)
 
-                start = tokens_to_remove - kv_length
-                if -start > keys.shape[-2]:
-                    raise RuntimeError("Cannot crop sliding window states beyond the recorded history.")
+        if tokens_to_remove < 0 and length > self.max_cache_len and kv_length > 0:
+            start = tokens_to_remove - kv_length
+            if sum(keys.shape[-2] for keys in self.keys_history) < -start:
+                raise RuntimeError("Cannot crop sliding window states beyond the recorded history.")
 
-                self.keys[..., :kv_length, :].copy_(keys[..., start:tokens_to_remove, :])
-                self.values[..., :kv_length, :].copy_(values[..., start:tokens_to_remove, :])
+            keys = torch.cat(self.keys_history, dim=-2)
+            values = torch.cat(self.values_history, dim=-2)
+
+            self.keys[..., :kv_length, :].copy_(keys[..., start:tokens_to_remove, :])
+            self.values[..., :kv_length, :].copy_(values[..., start:tokens_to_remove, :])
 
         super().crop(tokens_to_remove)
 
-        # The tensor offset stops being updated once the window slides.
+        # Restore the tensor write offset if we cropped below the window
         self.cumulative_length.fill_(self.get_seq_length())
         self.keys_history.clear()
         self.values_history.clear()
