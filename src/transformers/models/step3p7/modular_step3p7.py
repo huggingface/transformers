@@ -30,21 +30,23 @@ from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
-from ...processing_utils import ImagesKwargs, ProcessorMixin, Unpack
+from ...processing_utils import ImagesKwargs, MultiModalData, ProcessorMixin, Unpack
 from ...utils import (
     TensorType,
     TransformersKwargs,
     auto_docstring,
     can_return_tuple,
     logging,
-    no_inherit_decorator,
     torch_int,
 )
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ...vision_utils import get_vision_position_ids
+from ..clip.modeling_clip import CLIPAttention
 from ..deepseek_ocr2.modeling_deepseek_ocr2 import DeepseekOcr2ForConditionalGeneration, DeepseekOcr2Model
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts, DeepseekV4MLP
+from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..gemma3.modeling_gemma3 import Gemma3TextModel, _bidirectional_window_overlay
 from ..kimi_k25.modeling_kimi_k25 import Kimi_K25VisionRotaryEmbedding
 from ..laguna.modeling_laguna import (
@@ -56,17 +58,11 @@ from ..laguna.modeling_laguna import (
 )
 from ..minimax_m3_vl.configuration_minimax_m3_vl import MiniMaxM3VLTextConfig
 from ..minimax_m3_vl.modeling_minimax_m3_vl import (
-    MiniMaxM3VLRMSNorm,
     MiniMaxM3VLSparseMoeBlock,
     MiniMaxM3VLTopKRouter,
-    MiniMaxM3VLVisionAttention,
     MiniMaxM3VLVisionMLP,
 )
-
-# Unused here, but load-bearing: `Step3p7VisionAttention` inherits `MiniMaxM3VLVisionAttention`, so
-# without this import the converter would pull MiniMax's 3-axis `apply_rotary_pos_emb_vision` into the
-# generated file. This tower is 2-D (t=1, spatial_merge_size=1), so it needs Qwen2-VL's 2-axis one.
-from ..qwen2_vl.modeling_qwen2_vl import apply_rotary_pos_emb_vision  # noqa: F401
+from ..qwen2_vl.modeling_qwen2_vl import apply_rotary_pos_emb_vision
 from ..siglip.configuration_siglip import SiglipVisionConfig
 from ..siglip.modeling_siglip import SiglipVisionEmbeddings
 
@@ -90,6 +86,22 @@ __all__ = [
 @auto_docstring(checkpoint="stepfun-ai/Step-3.7-Flash")
 @strict
 class Step3p7VisionConfig(SiglipVisionConfig):
+    r"""
+    Example:
+
+    ```python
+    >>> from transformers import Step3p7VisionConfig, Step3p7VisionModel
+
+    >>> # Initializing a Step3p7VisionConfig with google/step3p7-base-patch16-224 style configuration
+    >>> configuration = Step3p7VisionConfig()
+
+    >>> # Initializing a Step3p7VisionModel (with random weights) from the google/step3p7-base-patch16-224 style configuration
+    >>> model = Step3p7VisionModel(configuration)
+
+    >>> # Accessing the model configuration
+    >>> configuration = model.config
+    ```"""
+
     model_type = "step3p5_vision"
     base_config_key = "vision_config"
     default_rope_type = "axial"
@@ -107,6 +119,8 @@ class Step3p7VisionConfig(SiglipVisionConfig):
     layer_scale_init_value: float = 0.1
     rope_parameters: dict | None = None
     max_position_embeddings: int = 2704  # (image_size // patch_size)^2 = (728//14)^2
+
+    vision_use_head = AttributeError()
 
     def __post_init__(self, **kwargs):
         self.hidden_size = kwargs.pop("width", self.hidden_size)
@@ -140,9 +154,9 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
         Scaling factor applied to the MoE block's routed-expert output (`routed_scaling_factor` in
         `Step3p7SparseMoeBlock`).
     swiglu_limits (`list[float | None]`, *optional*):
-        Per-layer gate/up clamping bound; `None` means no clamping.
+        Per-layer gate/up clamping bound; zero or `None` disables clamping.
     swiglu_limits_shared (`list[float | int | None]`, *optional*):
-        Per-layer gate/up clamping bound for the always-active shared expert; `None` means no clamping.
+        Per-layer gate/up clamping bound for the always-active shared expert; zero or `None` disables clamping.
     mtp_layer_types (`list[str]`, *optional*):
         Per-MTP-layer attention type; split off `layer_types`'s legacy trailing pad instead of being
         discarded, so `Step3p7Config.get_mtp_config()` can build the MTP layers for `generate(use_mtp=True)`.
@@ -171,9 +185,6 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
         "layers.*.self_attn.v_proj": "colwise_gather_output",
         "layers.*.self_attn.g_proj": "colwise_gather_output",
         "layers.*.self_attn.o_proj": "rowwise_split_input",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
     }
 
     # Unused fields inherited from `MiniMaxM3VLTextConfig`; removed rather than documented.
@@ -215,6 +226,11 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
     swiglu_limits_shared: list[float | int | None] | None = None
     mtp_layer_types: list[str] | None = None
     mtp_mlp_layer_types: list[str] | None = None
+
+    @property
+    def limit_after_act(self) -> bool:
+        """Clipping order is fixed by the architecture and is not serialized."""
+        return True
 
     def __post_init__(self, **kwargs):
         # Legacy hub configs pad these per-layer lists with `num_nextn_predict_layers` trailing MTP
@@ -449,10 +465,10 @@ class Step3p7ImageProcessor(TorchvisionBackend):
 
     def get_number_of_image_patches(self, height: int, width: int, images_kwargs=None) -> int:
         """Return the number of local patches for an image of the given size."""
-        images_kwargs = images_kwargs or {}
-        size = images_kwargs.get("size", self.size)
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
+        size = images_kwargs["size"]
         image_size = size["height"]
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
+        patch_size = images_kwargs["patch_size"]
         num_patches_x, num_patches_y = self._plan_patches(width, height, image_size, patch_size)[3:5]
         return num_patches_x * num_patches_y
 
@@ -589,16 +605,51 @@ class Step3p7VisionRotaryEmbedding(Kimi_K25VisionRotaryEmbedding):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
         """
-        freq_hw = freq.flatten(1)
-        return torch.cat((freq_hw, freq_hw), dim=-1)
+        freq_wh = freq.flip(1).flatten(1)
+        return torch.cat((freq_wh, freq_wh), dim=-1)
 
 
 class Step3p7VisionMLP(MiniMaxM3VLVisionMLP):
     pass
 
 
-class Step3p7VisionAttention(MiniMaxM3VLVisionAttention):
-    pass
+class Step3p7VisionAttention(CLIPAttention):
+    def __init__(self, config: Step3p7VisionConfig):
+        super().__init__(config)
+        self.num_key_value_groups = 1
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        queries = self.q_proj(hidden_states).view(hidden_shape)
+        keys = self.k_proj(hidden_states).view(hidden_shape)
+        values = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+        cos, sin = position_embeddings
+        queries, keys = apply_rotary_pos_emb_vision(queries, keys, cos, sin)
+        queries, keys = queries.transpose(1, 2), keys.transpose(1, 2)
+
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
+            queries,
+            keys,
+            values,
+            attention_mask,
+            scaling=self.scale,
+            dropout=0.0 if not self.training else self.dropout,
+            **kwargs,
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        return self.out_proj(attn_output), attn_weights
 
 
 class Step3p7VisionEncoderLayer(GradientCheckpointingLayer):
@@ -676,14 +727,12 @@ class Step3p7PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["Step3p7VisionEncoderLayer", "Step3p7DecoderLayer"]
-    _skip_keys_device_placement = ["past_key_values"]
     _supports_flash_attn = False
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_static_cache = True
     _supports_attention_backend = True
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, Step3p7VisionEmbeddings):
@@ -771,7 +820,7 @@ class Step3p7RotaryEmbedding(LagunaRotaryEmbedding):
     pass
 
 
-class Step3p7RMSNorm(MiniMaxM3VLRMSNorm):
+class Step3p7RMSNorm(GemmaRMSNorm):
     pass
 
 
@@ -779,29 +828,37 @@ class Step3p7MLP(DeepseekV4MLP):
     def __init__(self, config, layer_idx, is_shared_expert=False):
         super().__init__(config)
         self.intermediate_size = config.share_expert_dim if is_shared_expert else config.intermediate_size
-        # CODEPATH: stepfun-ai/Step-3.7-Flash clamps layers 43-44 (bound 16) via `swiglu_limits_shared`;
-        # a `0.0` entry or no list at all means "no clamp", hence the `or float("inf")`.
-        self.limit = (config.swiglu_limits_shared[layer_idx] if config.swiglu_limits_shared else 0) or float("inf")
+        # A zero or missing per-layer limit disables clipping
+        self.limit = (
+            config.swiglu_limits_shared[layer_idx]
+            if layer_idx is not None and config.swiglu_limits_shared and config.swiglu_limits_shared[layer_idx] != 0
+            else None
+        )
 
     def forward(self, x):
-        gate = self.act_fn(self.gate_proj(x)).clamp(max=self.limit)
-        up = self.up_proj(x).clamp(min=-self.limit, max=self.limit)
+        gate, up = self.act_fn(self.gate_proj(x)), self.up_proj(x)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
         return self.down_proj(gate * up)
 
 
-@no_inherit_decorator
 class Step3p7Experts(DeepseekV4Experts):
-    _fp8_experts_clamp_after_activation = True
-
-    def __init__(self, config, swiglu_limit=None):
+    def __init__(self, config, layer_idx):
         super().__init__(config)
         self.intermediate_dim = config.moe_intermediate_size
-        self.limit = float("inf") if swiglu_limit is None else swiglu_limit
+        # A zero or missing per-layer limit disables clipping
+        self.limit = (
+            config.swiglu_limits[layer_idx] if config.swiglu_limits and config.swiglu_limits[layer_idx] != 0 else None
+        )
+        self.limit_after_act = config.limit_after_act
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         gate, up = gate_up.chunk(2, dim=-1)
-        gate = self.act_fn(gate).clamp(max=self.limit)
-        up = up.clamp(min=-self.limit, max=self.limit)
+        gate = self.act_fn(gate)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
         return gate * up
 
 
@@ -814,9 +871,8 @@ class Step3p7SparseMoeBlock(MiniMaxM3VLSparseMoeBlock):
         nn.Module.__init__(self)
         # CODEPATH: stepfun-ai/Step-3.7-Flash clamps the routed experts on layers 43-44 (bound 7) via
         # `swiglu_limits`; a `0.0` entry or no list at all means "no clamp".
-        swiglu_limit = (config.swiglu_limits[layer_idx] or None) if config.swiglu_limits else None
         self.gate = Step3p7TopKRouter(config)
-        self.experts = Step3p7Experts(config, swiglu_limit=swiglu_limit)
+        self.experts = Step3p7Experts(config, layer_idx)
         self.shared_experts = Step3p7MLP(config, layer_idx, is_shared_expert=True)
         self.routed_scaling_factor = config.moe_router_scaling_factor
 
@@ -827,12 +883,13 @@ class Step3p7Attention(LagunaAttention):
         super().__init__(config, layer_idx, num_heads)
         self.scaling = config.query_pre_attn_scalar**-0.5
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -846,8 +903,8 @@ class Step3p7Attention(LagunaAttention):
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -922,13 +979,14 @@ class Step3p7TextModel(Gemma3TextModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
-        inputs_embeds: torch.FloatTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeModelOutputWithPast:
@@ -938,11 +996,11 @@ class Step3p7TextModel(Gemma3TextModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
 
         if position_ids is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
@@ -953,7 +1011,7 @@ class Step3p7TextModel(Gemma3TextModel):
                 "config": self.config,
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
+                "cache": cache,
                 "position_ids": position_ids,
             }
             sliding_mask_kwargs = mask_kwargs.copy()
@@ -980,7 +1038,7 @@ class Step3p7TextModel(Gemma3TextModel):
                 attention_mask=causal_mask_mapping[self.config.layer_types[i]],
                 position_embeddings=position_embeddings[self.config.layer_types[i]],
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 **kwargs,
             )
 
@@ -988,7 +1046,7 @@ class Step3p7TextModel(Gemma3TextModel):
 
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            cache=cache,
         )
 
 
@@ -1090,3 +1148,34 @@ class Step3p7Processor(ProcessorMixin):
                 repl += "<patch_newline>"
         repl += f"<im_start>{self.image_feature_placeholder}<im_end>"
         return repl
+
+    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+        """
+        Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
+
+        Args:
+            image_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (height, width) per each image.
+
+        Returns:
+            `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
+            input modalities, along with other useful data.
+        """
+
+        vision_data = {}
+        if image_sizes is not None:
+            images_kwargs = self._merge_kwargs(**kwargs)["images_kwargs"]
+
+            num_local_patches = [
+                self.image_processor.get_number_of_image_patches(*image_size, images_kwargs)
+                for image_size in image_sizes
+            ]
+            num_image_tokens = [
+                self.num_image_feature_size + num_patches * self.num_patch_feature_size
+                for num_patches in num_local_patches
+            ]
+            # `pixel_values` holds one global view per image, local patches go to `pixel_values_local`
+            num_image_patches = [1] * len(image_sizes)
+            vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
+
+        return MultiModalData(**vision_data)

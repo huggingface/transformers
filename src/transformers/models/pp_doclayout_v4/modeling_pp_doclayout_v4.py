@@ -416,7 +416,6 @@ class PPDocLayoutV4PreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
     _supports_flex_attn = True
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -450,6 +449,12 @@ class PPDocLayoutV4PreTrainedModel(PreTrainedModel):
                 init.xavier_uniform_(class_head.weight)
                 init.constant_(class_head.bias, float(-math.log((1 - prior_prob) / prior_prob)))
 
+        elif isinstance(module, PPDocLayoutV4DeformHead):
+            init.copy_(
+                module.bin_centers,
+                torch.linspace(-module.bin_range, module.bin_range, module.num_bins),
+            )
+
         elif isinstance(module, PPDocLayoutV4S2RFusion):
             init.constant_(module.closure_weight, self.config.s2r_closure_weight_init)
             init.copy_(module.one_minus_eye, 1.0 - torch.eye(module.one_minus_eye.shape[0]))
@@ -465,6 +470,63 @@ class PPDocLayoutV4PreTrainedModel(PreTrainedModel):
                 init.zeros_(module.running_mean)
                 init.ones_(module.running_var)
                 init.zeros_(module.num_batches_tracked)
+
+
+class PPDocLayoutV4DeformHead(nn.Module):
+    """Coordinate-aware dilated convolutions with spatial attention pooling for page geometry."""
+
+    def __init__(self, config: PPDocLayoutV4Config):
+        super().__init__()
+        width = config.deform_conv_width
+        self.num_quadrants = 4
+        self.quadrant_angle = 90.0
+        self.residual_angle_scale = 45.0
+        self.half_turn = 180.0
+        self.num_bins = config.deform_kbins
+        self.bin_range = config.deform_krange
+        self.bin_centers = nn.Buffer(torch.linspace(-self.bin_range, self.bin_range, self.num_bins))
+        # One attention channel, quadrant logits, roll/shear residuals and two perspective distributions.
+        num_channels = 1 + self.num_quadrants + 2 + 2 * self.num_bins
+        self.body = nn.ModuleList(
+            [
+                nn.Conv2d(config.encoder_hidden_dim + 2, width, 3, padding=1),
+                nn.ReLU(),
+                nn.Conv2d(width, width, 3, padding=2, dilation=2),
+                nn.ReLU(),
+                nn.Conv2d(width, width, 3, padding=4, dilation=4),
+                nn.ReLU(),
+                nn.Conv2d(width, num_channels, 1),
+            ]
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        height, width = features.shape[-2:]
+        ys = torch.linspace(-1, 1, height, device=features.device, dtype=features.dtype)
+        xs = torch.linspace(-1, 1, width, device=features.device, dtype=features.dtype)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        coords = torch.stack([gx, gy]).unsqueeze(0).expand(features.shape[0], -1, -1, -1)
+        output = torch.cat([features, coords], dim=1)
+        for layer in self.body:
+            output = layer(output)
+
+        # Keep pooling and geometry decoding in float32 for float16/bfloat16 inference.
+        output = output.flatten(2).float()
+        attention = output[:, :1].softmax(dim=-1)
+        pooled = (attention * output[:, 1:]).sum(-1)
+        quadrant_logits, residuals, kx_logits, ky_logits = pooled.split(
+            [self.num_quadrants, 2, self.num_bins, self.num_bins], dim=-1
+        )
+
+        probabilities = quadrant_logits.softmax(dim=-1)
+        quadrant = probabilities.argmax(dim=-1).to(pooled.dtype)
+        roll = self.quadrant_angle * quadrant + self.residual_angle_scale * residuals[:, 0]
+        roll = (roll + self.half_turn) % (2 * self.half_turn) - self.half_turn
+        shear = self.residual_angle_scale * residuals[:, 1]
+
+        centers = self.bin_centers.float()
+        kx = (kx_logits.softmax(dim=-1) * centers).sum(-1)
+        ky = (ky_logits.softmax(dim=-1) * centers).sum(-1)
+        return torch.stack([roll, probabilities.amax(-1), shear, kx, ky], dim=-1)
 
 
 class PPDocLayoutV4MLP(nn.Module):
@@ -630,11 +692,11 @@ class PPDocLayoutV4EncoderLayer(nn.Module):
     ) -> torch.Tensor:
         """
         Args:
-            hidden_states (`torch.FloatTensor`): input to the layer of shape `(batch, seq_len, hidden_size)`
-            attention_mask (`torch.FloatTensor`): attention mask of size
+            hidden_states (`torch.Tensor`): input to the layer of shape `(batch, seq_len, hidden_size)`
+            attention_mask (`torch.Tensor`): attention mask of size
                 `(batch, 1, target_len, source_len)` where padding elements are indicated by very large negative
                 values.
-            spatial_position_embeddings (`torch.FloatTensor`, *optional*):
+            spatial_position_embeddings (`torch.Tensor`, *optional*):
                 Spatial position embeddings (2D positional encodings of image locations), to be added to both
                 the queries and keys in self-attention (but not to values).
         """
@@ -832,7 +894,7 @@ class PPDocLayoutV4AIFILayer(nn.Module):
     ) -> torch.Tensor:
         """
         Args:
-            hidden_states (`torch.FloatTensor` of shape `(batch_size, channels, height, width)`):
+            hidden_states (`torch.Tensor` of shape `(batch_size, channels, height, width)`):
                 Feature map to process.
         """
         batch_size = hidden_states.shape[0]
@@ -936,7 +998,7 @@ class PPDocLayoutV4HybridEncoder(PPDocLayoutV4PreTrainedModel):
     ) -> BaseModelOutput:
         r"""
         Args:
-            inputs_embeds (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`):
+            inputs_embeds (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`):
                 Flattened feature map (output of the backbone + projection layer) that is passed to the encoder.
         """
         feature_maps = inputs_embeds
@@ -983,31 +1045,31 @@ class PPDocLayoutV4HybridEncoder(PPDocLayoutV4PreTrainedModel):
 @dataclass
 class PPDocLayoutV4DecoderOutput(ModelOutput):
     r"""
-    last_hidden_state (`torch.FloatTensor` of shape `(batch_size, num_queries, hidden_size)`):
+    last_hidden_state (`torch.Tensor` of shape `(batch_size, num_queries, hidden_size)`):
         Sequence of hidden-states at the output of the last layer of the decoder.
-    intermediate_hidden_states (`torch.FloatTensor` of shape `(batch_size, config.decoder_layers, num_queries, hidden_size)`):
+    intermediate_hidden_states (`torch.Tensor` of shape `(batch_size, config.decoder_layers, num_queries, hidden_size)`):
         Stacked intermediate hidden states (output of each layer of the decoder).
-    intermediate_reference_points (`torch.FloatTensor` of shape `(batch_size, config.decoder_layers, num_queries, config.num_coords)`):
+    intermediate_reference_points (`torch.Tensor` of shape `(batch_size, config.decoder_layers, num_queries, config.num_coords)`):
         Stacked intermediate reference points (refined quads of each layer of the decoder).
-    logits (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_labels)`):
+    logits (`torch.Tensor` of shape `(batch_size, num_queries, config.num_labels)`):
         Classification logits of the last decoder layer. Unlike RT-DETR, PP-DocLayoutV4 only evaluates its
         classification and reading order heads on the last layer.
-    relative_order_logits (`torch.FloatTensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
+    relative_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise relative reading order logits of the last decoder layer, after the optional S2R fusion.
-    successor_order_logits (`torch.FloatTensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
+    successor_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise direct successor (ROOR) logits of the last decoder layer.
     """
 
-    last_hidden_state: torch.FloatTensor | None = None
-    intermediate_hidden_states: torch.FloatTensor | None = None
-    intermediate_reference_points: torch.FloatTensor | None = None
-    hidden_states: tuple[torch.FloatTensor] | None = None
-    attentions: tuple[torch.FloatTensor] | None = None
-    cross_attentions: tuple[torch.FloatTensor] | None = None
+    last_hidden_state: torch.Tensor | None = None
+    intermediate_hidden_states: torch.Tensor | None = None
+    intermediate_reference_points: torch.Tensor | None = None
+    hidden_states: tuple[torch.Tensor] | None = None
+    attentions: tuple[torch.Tensor] | None = None
+    cross_attentions: tuple[torch.Tensor] | None = None
 
-    logits: torch.FloatTensor | None = None
-    relative_order_logits: torch.FloatTensor | None = None
-    successor_order_logits: torch.FloatTensor | None = None
+    logits: torch.Tensor | None = None
+    relative_order_logits: torch.Tensor | None = None
+    successor_order_logits: torch.Tensor | None = None
 
 
 class PPDocLayoutV4DecoderLayer(nn.Module):
@@ -1052,20 +1114,20 @@ class PPDocLayoutV4DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         """
         Args:
-            hidden_states (`torch.FloatTensor`):
+            hidden_states (`torch.Tensor`):
                 Input to the layer of shape `(batch, seq_len, hidden_size)`.
-            object_queries_position_embeddings (`torch.FloatTensor`, *optional*):
+            object_queries_position_embeddings (`torch.Tensor`, *optional*):
                 Position embeddings for the object query slots. These are added to both queries and keys
                 in the self-attention layer (not values).
-            reference_points (`torch.FloatTensor`, *optional*):
+            reference_points (`torch.Tensor`, *optional*):
                 Reference points.
             spatial_shapes (`torch.LongTensor`, *optional*):
                 Spatial shapes.
             level_start_index (`torch.LongTensor`, *optional*):
                 Level start index.
-            encoder_hidden_states (`torch.FloatTensor`):
+            encoder_hidden_states (`torch.Tensor`):
                 cross attention input to the layer of shape `(batch, seq_len, hidden_size)`
-            encoder_attention_mask (`torch.FloatTensor`): encoder attention mask of size
+            encoder_attention_mask (`torch.Tensor`): encoder attention mask of size
                 `(batch, 1, target_len, source_len)` where padding elements are indicated by very large negative
                 values.
         """
@@ -1194,9 +1256,9 @@ class PPDocLayoutV4Decoder(PPDocLayoutV4PreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ):
         r"""
-        inputs_embeds (`torch.FloatTensor` of shape `(batch_size, num_queries, hidden_size)`):
+        inputs_embeds (`torch.Tensor` of shape `(batch_size, num_queries, hidden_size)`):
             The query embeddings that are passed into the decoder.
-        encoder_hidden_states (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
+        encoder_hidden_states (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
             Sequence of hidden-states at the output of the last layer of the encoder. Used in the cross-attention
             of the decoder.
         encoder_attention_mask (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
@@ -1204,9 +1266,9 @@ class PPDocLayoutV4Decoder(PPDocLayoutV4PreTrainedModel):
             in `[0, 1]`:
             - 1 for pixels that are real (i.e. **not masked**),
             - 0 for pixels that are padding (i.e. **masked**).
-        reference_points (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_coords)`):
+        reference_points (`torch.Tensor` of shape `(batch_size, num_queries, config.num_coords)`):
             Quad reference points in inverse sigmoid space.
-        spatial_shapes (`torch.FloatTensor` of shape `(num_feature_levels, 2)`):
+        spatial_shapes (`torch.Tensor` of shape `(num_feature_levels, 2)`):
             Spatial shapes of the feature maps.
         spatial_shapes_list (`list[tuple[int, int]]`, *optional*):
             Spatial shapes of the feature maps as a list, kept alongside `spatial_shapes` so that the deformable
@@ -1273,51 +1335,55 @@ class PPDocLayoutV4Decoder(PPDocLayoutV4PreTrainedModel):
 @dataclass
 class PPDocLayoutV4ModelOutput(ModelOutput):
     r"""
-    last_hidden_state (`torch.FloatTensor` of shape `(batch_size, num_queries, hidden_size)`):
+    last_hidden_state (`torch.Tensor` of shape `(batch_size, num_queries, hidden_size)`):
         Sequence of hidden-states at the output of the last layer of the decoder of the model.
-    intermediate_hidden_states (`torch.FloatTensor` of shape `(batch_size, config.decoder_layers, num_queries, hidden_size)`):
+    intermediate_hidden_states (`torch.Tensor` of shape `(batch_size, config.decoder_layers, num_queries, hidden_size)`):
         Stacked intermediate hidden states (output of each layer of the decoder).
-    intermediate_reference_points (`torch.FloatTensor` of shape `(batch_size, config.decoder_layers, num_queries, config.num_coords)`):
+    intermediate_reference_points (`torch.Tensor` of shape `(batch_size, config.decoder_layers, num_queries, config.num_coords)`):
         Stacked intermediate reference points (refined quads of each layer of the decoder).
-    init_reference_points (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_coords)`):
+    init_reference_points (`torch.Tensor` of shape `(batch_size, num_queries, config.num_coords)`):
         Initial quad reference points sent through the Transformer decoder.
-    enc_topk_logits (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_labels)`):
+    enc_topk_logits (`torch.Tensor` of shape `(batch_size, num_queries, config.num_labels)`):
         Class logits of the encoder proposals that were selected as decoder queries.
-    enc_topk_bboxes (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_coords)`):
+    enc_topk_bboxes (`torch.Tensor` of shape `(batch_size, num_queries, config.num_coords)`):
         Quads of the encoder proposals that were selected as decoder queries.
-    enc_outputs_class (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.num_labels)`):
+    enc_outputs_class (`torch.Tensor` of shape `(batch_size, sequence_length, config.num_labels)`):
         Class logits of every encoder proposal.
-    enc_outputs_coord_logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.num_coords)`):
+    enc_outputs_coord_logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.num_coords)`):
         Quad logits of every encoder proposal.
     denoising_meta_values (`dict`):
         Extra dictionary for the denoising related values.
-    logits (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_labels)`):
+    logits (`torch.Tensor` of shape `(batch_size, num_queries, config.num_labels)`):
         Classification logits of the last decoder layer.
-    relative_order_logits (`torch.FloatTensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
+    relative_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise relative reading order logits, after the optional S2R fusion.
-    successor_order_logits (`torch.FloatTensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
+    successor_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise direct successor (ROOR) logits.
+    warp_params (`torch.Tensor` of shape `(batch_size, 5)`, *optional*):
+        Page geometry when `config.deform_pred=True`: rectifying roll in degrees in `[-180, 180)`, quadrant
+        confidence, shear in degrees, and perspective parameters kx and ky. Coordinates are canvas-relative.
     """
 
-    last_hidden_state: torch.FloatTensor | None = None
-    intermediate_hidden_states: torch.FloatTensor | None = None
-    intermediate_reference_points: torch.FloatTensor | None = None
-    decoder_hidden_states: tuple[torch.FloatTensor] | None = None
-    decoder_attentions: tuple[torch.FloatTensor] | None = None
-    cross_attentions: tuple[torch.FloatTensor] | None = None
-    encoder_last_hidden_state: torch.FloatTensor | None = None
-    encoder_hidden_states: tuple[torch.FloatTensor] | None = None
-    encoder_attentions: tuple[torch.FloatTensor] | None = None
-    init_reference_points: torch.FloatTensor | None = None
-    enc_topk_logits: torch.FloatTensor | None = None
-    enc_topk_bboxes: torch.FloatTensor | None = None
-    enc_outputs_class: torch.FloatTensor | None = None
-    enc_outputs_coord_logits: torch.FloatTensor | None = None
+    last_hidden_state: torch.Tensor | None = None
+    intermediate_hidden_states: torch.Tensor | None = None
+    intermediate_reference_points: torch.Tensor | None = None
+    decoder_hidden_states: tuple[torch.Tensor] | None = None
+    decoder_attentions: tuple[torch.Tensor] | None = None
+    cross_attentions: tuple[torch.Tensor] | None = None
+    encoder_last_hidden_state: torch.Tensor | None = None
+    encoder_hidden_states: tuple[torch.Tensor] | None = None
+    encoder_attentions: tuple[torch.Tensor] | None = None
+    init_reference_points: torch.Tensor | None = None
+    enc_topk_logits: torch.Tensor | None = None
+    enc_topk_bboxes: torch.Tensor | None = None
+    enc_outputs_class: torch.Tensor | None = None
+    enc_outputs_coord_logits: torch.Tensor | None = None
     denoising_meta_values: dict | None = None
 
-    logits: torch.FloatTensor | None = None
-    relative_order_logits: torch.FloatTensor | None = None
-    successor_order_logits: torch.FloatTensor | None = None
+    warp_params: torch.Tensor | None = None
+    logits: torch.Tensor | None = None
+    relative_order_logits: torch.Tensor | None = None
+    successor_order_logits: torch.Tensor | None = None
 
 
 @auto_docstring(
@@ -1354,6 +1420,8 @@ class PPDocLayoutV4Model(PPDocLayoutV4PreTrainedModel):
 
         # Create encoder
         self.encoder = PPDocLayoutV4HybridEncoder(config)
+
+        self.deform_head = PPDocLayoutV4DeformHead(config) if config.deform_pred else None
 
         # encoder head
         self.enc_output = nn.Sequential(  # trf-ignore: TRF036
@@ -1467,12 +1535,12 @@ class PPDocLayoutV4Model(PPDocLayoutV4PreTrainedModel):
     @can_return_tuple
     def forward(
         self,
-        pixel_values: torch.FloatTensor,
+        pixel_values: torch.Tensor,
         pixel_mask: torch.LongTensor | None = None,
-        encoder_outputs: torch.FloatTensor | None = None,
+        encoder_outputs: torch.Tensor | None = None,
         labels: list[dict] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.FloatTensor] | PPDocLayoutV4ModelOutput:
+    ) -> tuple[torch.Tensor] | PPDocLayoutV4ModelOutput:
         r"""
         labels (`list[Dict]` of len `(batch_size,)`, *optional*):
             Not supported: PP-DocLayoutV4 is inference only in Transformers.
@@ -1556,7 +1624,13 @@ class PPDocLayoutV4Model(PPDocLayoutV4PreTrainedModel):
             **kwargs,
         )
 
+        if self.deform_head is not None:
+            warp_params = self.deform_head(encoder_outputs.last_hidden_state[self.config.deform_level].detach())
+        else:
+            warp_params = None
+
         return PPDocLayoutV4ModelOutput(
+            warp_params=warp_params,
             last_hidden_state=decoder_outputs.last_hidden_state,
             intermediate_hidden_states=decoder_outputs.intermediate_hidden_states,
             intermediate_reference_points=decoder_outputs.intermediate_reference_points,
@@ -1585,60 +1659,64 @@ class PPDocLayoutV4Model(PPDocLayoutV4PreTrainedModel):
 @dataclass
 class PPDocLayoutV4ForObjectDetectionOutput(ModelOutput):
     r"""
-    logits (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_labels)`):
+    logits (`torch.Tensor` of shape `(batch_size, num_queries, config.num_labels)`):
         Classification logits (without no-object) for all queries.
-    pred_boxes (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_coords)`):
+    pred_boxes (`torch.Tensor` of shape `(batch_size, num_queries, config.num_coords)`):
         Normalized quads for all queries, encoded as `[center_x, center_y, dx1, dy1, ..., dx4, dy4]` where the corner
         offsets are shifted by `+0.5`. Use
         [`~PPDocLayoutV4ImageProcessor.post_process_object_detection`] to retrieve the unnormalized corners and their
         enclosing boxes.
-    last_hidden_state (`torch.FloatTensor` of shape `(batch_size, num_queries, hidden_size)`):
+    last_hidden_state (`torch.Tensor` of shape `(batch_size, num_queries, hidden_size)`):
         Sequence of hidden-states at the output of the last layer of the decoder of the model.
-    intermediate_hidden_states (`torch.FloatTensor` of shape `(batch_size, config.decoder_layers, num_queries, hidden_size)`):
+    intermediate_hidden_states (`torch.Tensor` of shape `(batch_size, config.decoder_layers, num_queries, hidden_size)`):
         Stacked intermediate hidden states (output of each layer of the decoder).
-    intermediate_reference_points (`torch.FloatTensor` of shape `(batch_size, config.decoder_layers, num_queries, config.num_coords)`):
+    intermediate_reference_points (`torch.Tensor` of shape `(batch_size, config.decoder_layers, num_queries, config.num_coords)`):
         Stacked intermediate reference points (refined quads of each layer of the decoder).
-    init_reference_points (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_coords)`):
+    init_reference_points (`torch.Tensor` of shape `(batch_size, num_queries, config.num_coords)`):
         Initial quad reference points sent through the Transformer decoder.
-    enc_topk_logits (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_labels)`):
+    enc_topk_logits (`torch.Tensor` of shape `(batch_size, num_queries, config.num_labels)`):
         Class logits of the encoder proposals that were selected as decoder queries.
-    enc_topk_bboxes (`torch.FloatTensor` of shape `(batch_size, num_queries, config.num_coords)`):
+    enc_topk_bboxes (`torch.Tensor` of shape `(batch_size, num_queries, config.num_coords)`):
         Quads of the encoder proposals that were selected as decoder queries.
-    enc_outputs_class (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.num_labels)`):
+    enc_outputs_class (`torch.Tensor` of shape `(batch_size, sequence_length, config.num_labels)`):
         Class logits of every encoder proposal.
-    enc_outputs_coord_logits (`torch.FloatTensor` of shape `(batch_size, sequence_length, config.num_coords)`):
+    enc_outputs_coord_logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.num_coords)`):
         Quad logits of every encoder proposal.
     denoising_meta_values (`dict`):
         Extra dictionary for the denoising related values.
-    relative_order_logits (`torch.FloatTensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
+    relative_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise relative reading order logits, after the optional S2R fusion. A positive `relative_order_logits[i, j]`
         means query `i` is read before query `j`.
-    successor_order_logits (`torch.FloatTensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
+    successor_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise direct successor (ROOR) logits. A positive `successor_order_logits[i, j]` means query `j` directly
         follows query `i`.
+    warp_params (`torch.Tensor` of shape `(batch_size, 5)`, *optional*):
+        Page geometry when `config.deform_pred=True`: rectifying roll in degrees in `[-180, 180)`, quadrant
+        confidence, shear in degrees, and perspective parameters kx and ky. Coordinates are canvas-relative.
     """
 
-    logits: torch.FloatTensor | None = None
-    pred_boxes: torch.FloatTensor | None = None
-    last_hidden_state: torch.FloatTensor | None = None
-    intermediate_hidden_states: torch.FloatTensor | None = None
-    intermediate_reference_points: torch.FloatTensor | None = None
-    decoder_hidden_states: tuple[torch.FloatTensor] | None = None
-    decoder_attentions: tuple[torch.FloatTensor] | None = None
-    cross_attentions: tuple[torch.FloatTensor] | None = None
-    encoder_last_hidden_state: torch.FloatTensor | None = None
-    encoder_hidden_states: tuple[torch.FloatTensor] | None = None
-    encoder_attentions: tuple[torch.FloatTensor] | None = None
+    logits: torch.Tensor | None = None
+    pred_boxes: torch.Tensor | None = None
+    last_hidden_state: torch.Tensor | None = None
+    intermediate_hidden_states: torch.Tensor | None = None
+    intermediate_reference_points: torch.Tensor | None = None
+    decoder_hidden_states: tuple[torch.Tensor] | None = None
+    decoder_attentions: tuple[torch.Tensor] | None = None
+    cross_attentions: tuple[torch.Tensor] | None = None
+    encoder_last_hidden_state: torch.Tensor | None = None
+    encoder_hidden_states: tuple[torch.Tensor] | None = None
+    encoder_attentions: tuple[torch.Tensor] | None = None
     # PP-DocLayoutV3 annotates this as a tuple, but PP-DocLayoutV4 emits a single tensor.
-    init_reference_points: torch.FloatTensor | None = None
-    enc_topk_logits: torch.FloatTensor | None = None
-    enc_topk_bboxes: torch.FloatTensor | None = None
-    enc_outputs_class: torch.FloatTensor | None = None
-    enc_outputs_coord_logits: torch.FloatTensor | None = None
+    init_reference_points: torch.Tensor | None = None
+    enc_topk_logits: torch.Tensor | None = None
+    enc_topk_bboxes: torch.Tensor | None = None
+    enc_outputs_class: torch.Tensor | None = None
+    enc_outputs_coord_logits: torch.Tensor | None = None
     denoising_meta_values: dict | None = None
 
-    relative_order_logits: torch.FloatTensor | None = None
-    successor_order_logits: torch.FloatTensor | None = None
+    warp_params: torch.Tensor | None = None
+    relative_order_logits: torch.Tensor | None = None
+    successor_order_logits: torch.Tensor | None = None
 
 
 @auto_docstring(
@@ -1669,12 +1747,12 @@ class PPDocLayoutV4ForObjectDetection(PPDocLayoutV4PreTrainedModel):
     @can_return_tuple
     def forward(
         self,
-        pixel_values: torch.FloatTensor,
+        pixel_values: torch.Tensor,
         pixel_mask: torch.LongTensor | None = None,
-        encoder_outputs: torch.FloatTensor | None = None,
+        encoder_outputs: torch.Tensor | None = None,
         labels: list[dict] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.FloatTensor] | PPDocLayoutV4ForObjectDetectionOutput:
+    ) -> tuple[torch.Tensor] | PPDocLayoutV4ForObjectDetectionOutput:
         r"""
         labels (`list[Dict]` of len `(batch_size,)`, *optional*):
             Not supported: PP-DocLayoutV4 is inference only in Transformers.
@@ -1729,6 +1807,7 @@ class PPDocLayoutV4ForObjectDetection(PPDocLayoutV4PreTrainedModel):
         )
 
         return PPDocLayoutV4ForObjectDetectionOutput(
+            warp_params=outputs.warp_params,
             logits=outputs.logits,
             pred_boxes=outputs.intermediate_reference_points[:, -1],
             relative_order_logits=outputs.relative_order_logits,

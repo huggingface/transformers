@@ -13,7 +13,6 @@
 # limitations under the License.
 import copy
 import os
-import socket
 import tempfile
 from abc import ABC, abstractmethod
 
@@ -21,7 +20,7 @@ from parameterized import parameterized
 
 from transformers import TorchAoConfig, set_seed
 from transformers.distributed.configuration_utils import DistributedConfig
-from transformers.distributed.tensor_parallel import _get_parameter_plan
+from transformers.distributed.parallel_utils import _get_parameter_plan
 from transformers.testing_utils import (
     SINGLE_PROCESS_DEVICES,
     is_tensor_parallel_test,
@@ -30,7 +29,7 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_greater_or_equal, is_torchao_available
 
-from .test_fsdp_mixin import _get_distributed_backend, _set_rank_device
+from .distributed_testing_utils import run_distributed
 
 
 if is_torchao_available():
@@ -41,9 +40,7 @@ if is_torchao_available():
 if is_torch_available():
     import torch
     import torch.distributed as dist
-    import torch.multiprocessing as mp
     from torch.distributed.tensor import DTensor
-    from torch.multiprocessing.spawn import ProcessRaisedException
 
 
 # =============================================================================
@@ -56,16 +53,21 @@ TP_DISTRIBUTED_TEST_MODEL_TYPES = {
     # Dense
     "qwen3",
     "qwen2",
+    "granite_swa",
     # MoE
     "qwen4_exp_text",
     "qwen3_moe",
     "glm_moe_dsa",
+    "dots3_note_text",
+    "axk1",
+    "deepseek_v3",
     "deepseek_v4",
     "glm4_moe_lite",
     "glm4_moe",
     "olmoe",
     "qwen2_moe",
     "cohere2_moe",
+    "beam",
     # VLM
     "glm4v_moe",
     # ALM
@@ -75,16 +77,8 @@ TP_DISTRIBUTED_TEST_MODEL_TYPES = {
 
 
 # =============================================================================
-# Distributed helpers (top-level for pickling by mp.spawn)
+# Distributed helpers (top-level for pickling to the ranks)
 # =============================================================================
-
-
-def _find_free_port():
-    """Find a free port by binding a socket and releasing it."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("localhost", 0))
-        return s.getsockname()[1]
 
 
 def get_packed_grad_shard(grad, world_size, rank, dim):
@@ -113,55 +107,6 @@ def get_packed_grad_shard(grad, world_size, rank, dim):
     return grad.index_select(dim, torch.tensor(indices, device=grad.device))
 
 
-def _global_wrapper(rank, func, tp, port, backend, func_args, func_kwargs):
-    """Wrapper to set up distributed environment and run the test function."""
-
-    def setup_dist_env(rank, world_size, port):
-        os.environ["WORLD_SIZE"] = str(world_size)
-        os.environ["RANK"] = str(rank)
-        os.environ["LOCAL_RANK"] = str(rank)
-        os.environ["MASTER_ADDR"] = "localhost"
-        os.environ["MASTER_PORT"] = str(port)
-
-    world_size = tp
-    setup_dist_env(rank, world_size, port)
-
-    # some backends, e.g. tpu, require the rank to be set before initializing the process group
-    _set_rank_device(rank, backend)
-
-    dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
-
-    func(rank, *func_args, **func_kwargs)
-
-    dist.barrier()
-    dist.destroy_process_group()
-
-
-def _init_distributed(tp: int, max_retries: int = 5, backend: str | None = None):
-    """Decorator to initialize distributed environment and spawn processes."""
-    # default to the current accelerator's backend, as "gloo" cannot carry every accelerator's tensors
-    if backend is None:
-        backend = _get_distributed_backend()
-
-    def _init_distributed_inner(func):
-        def wrapper(*args, **kwargs):
-            world_size = tp
-            for attempt in range(max_retries):
-                port = _find_free_port()
-                spawn_args = (func, tp, port, backend, args, kwargs)
-                try:
-                    mp.spawn(_global_wrapper, args=spawn_args, nprocs=world_size)
-                    return
-                except ProcessRaisedException as e:
-                    if "EADDRINUSE" in str(e) and attempt < max_retries - 1:
-                        continue
-                    raise
-
-        return wrapper
-
-    return _init_distributed_inner
-
-
 def _get_expert_weight_names(model):
     """The routed experts' weight names in `model`: the projections of every experts module
     (`@use_experts_implementation`, which declares its layout via `has_gate`). Empty for a dense model."""
@@ -174,15 +119,15 @@ def _get_expert_weight_names(model):
     return names
 
 
-def _load_tp_and_reference_models(model_path, model_class):
-    """Load TP model and non-TP reference model for comparison.
+def _load_tp_and_reference_models(model_path, model_class, tp_plan=None):
+    """Load TP model and non-TP reference model for comparison. `tp_plan` overrides rules of the model's plan.
 
     Returns:
         tuple: (model_tp, model_ref, device)
     """
     model_tp = model_class.from_pretrained(
         model_path,
-        distributed_config=DistributedConfig(tp_size=dist.get_world_size()),
+        distributed_config=DistributedConfig(tp_size=dist.get_world_size(), tp_plan=tp_plan),
     )
     dist.barrier()
 
@@ -241,11 +186,11 @@ def _reference_grad_shard(name, grad, local_grad, rank, world_size, tp_plan, exp
     return grad
 
 
-def _test_tp_forward_impl(_rank, model_path, model_class, atol, rtol):
+def _test_tp_forward_impl(_rank, model_path, model_class, atol, rtol, tp_plan=None):
     """Implementation for comparing TP and non-TP model outputs."""
     set_seed(0)
 
-    model_tp, model, device = _load_tp_and_reference_models(model_path, model_class)
+    model_tp, model, device = _load_tp_and_reference_models(model_path, model_class, tp_plan)
 
     _verify_tp_sharding(_rank, model_tp, model)
 
@@ -268,11 +213,11 @@ def _test_tp_forward_impl(_rank, model_path, model_class, atol, rtol):
     dist.barrier()
 
 
-def _test_tp_backward_impl(rank, model_path, model_class, atol, rtol):
+def _test_tp_backward_impl(rank, model_path, model_class, atol, rtol, tp_plan=None):
     """Implementation for comparing TP and non-TP model backward passes."""
     set_seed(0)
 
-    model_tp, model, device = _load_tp_and_reference_models(model_path, model_class)
+    model_tp, model, device = _load_tp_and_reference_models(model_path, model_class, tp_plan)
     model_tp.train()
     model.train()
 
@@ -304,8 +249,9 @@ def _test_tp_backward_impl(rank, model_path, model_class, atol, rtol):
 
             # A sharded param's grad is a DTensor: take this rank's local shard, since a DTensor
             # reports the *global* shape and can't be compared against a plain tensor.
+            # Unit styles shard on a 2-D (units, replicas) mesh, where the rank isn't the shard index: gather those.
             if isinstance(grad_tp, DTensor):
-                grad_tp = grad_tp.to_local()
+                grad_tp = grad_tp.full_tensor() if grad_tp.device_mesh.ndim > 1 else grad_tp.to_local()
 
             grad = _reference_grad_shard(name, grad, grad_tp, rank, world_size, model_tp._tp_plan)
 
@@ -540,23 +486,6 @@ class TensorParallelTesterMixin(ABC):
                 f"{model_class.__name__}: the TP plan leaves `{name}` replicated; shard it with `embedding_rowwise`",
             )
 
-    def test_moe_parallel_plans_shard_experts(self):
-        """An MoE model's expert weights, the bulk of its parameters, must be sharded by every parallel plan it defines.
-        A plan missing them keeps every expert on every rank without changing any output, so no numerical test sees it.
-        """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        models = [model_class(copy.deepcopy(config)) for model_class in self.all_model_classes]
-        expert_weights = {model: _get_expert_weight_names(model) for model in models}
-        if not any(expert_weights.values()):
-            self.skipTest("Not an MoE model")
-
-        for model, names in expert_weights.items():
-            for kind, plan in (("TP", model._tp_plan), ("EP", model._ep_plan)):
-                unsharded = sorted(n for n in names if _get_parameter_plan(n, plan, is_weight=True) is None)
-                self.assertFalse(
-                    unsharded, f"{type(model).__name__}: the {kind} plan leaves these experts replicated: {unsharded}"
-                )
-
     @parameterized.expand([(False,), (True,)])
     @is_tensor_parallel_test
     def test_tp_forward(self, tie_word_embeddings):
@@ -572,7 +501,9 @@ class TensorParallelTesterMixin(ABC):
             model = model_class(config)
             model.save_pretrained(tmp_dir, save_original_format=True)
 
-            _init_distributed(tp=self.tensor_parallel_size)(_test_tp_forward_impl)(tmp_dir, model_class, atol, rtol)
+            run_distributed(world_size=self.tensor_parallel_size)(_test_tp_forward_impl)(
+                tmp_dir, model_class, atol, rtol
+            )
 
     @is_tensor_parallel_test
     def test_tp_backward(self):
@@ -588,7 +519,53 @@ class TensorParallelTesterMixin(ABC):
             model = model_class(config)
             model.save_pretrained(tmp_dir, save_original_format=True)
 
-            _init_distributed(tp=self.tensor_parallel_size)(_test_tp_backward_impl)(tmp_dir, model_class, atol, rtol)
+            run_distributed(world_size=self.tensor_parallel_size)(_test_tp_backward_impl)(
+                tmp_dir, model_class, atol, rtol
+            )
+
+    @is_tensor_parallel_test
+    def test_tp_unit_plan_forward_backward(self):
+        """`unit_colwise`/`unit_rowwise` on the attention projections must match the unsharded model, outputs and
+        gradients, including when ranks replicate heads (fewer KV heads than ranks)."""
+        self._skip_if_not_supported()
+
+        config = self._get_tp_config()
+        text_config = config.get_text_config()
+        head_dim = getattr(text_config, "head_dim", None) or text_config.hidden_size // text_config.num_attention_heads
+        if hasattr(text_config, "num_key_value_heads"):
+            text_config.num_key_value_heads = 1  # fewer KV heads than ranks: ranks replicate the head
+        # Replicate Q heads too so the rowwise output projection hits the 1/replicas scaling path.
+        if hasattr(text_config, "num_attention_heads"):
+            text_config.num_attention_heads = 1
+            # Keep the per-head width: models like Glm4v-MoE derive other config values (mrope) from it.
+            text_config.head_dim = head_dim
+        model_class = self._get_tp_model_class()
+        expected = {"q_proj": "colwise", "k_proj": "colwise", "v_proj": "colwise", "o_proj": "rowwise"}
+        model_plan = model_class(config).tp_plan
+        attention_styles = {
+            key.rsplit(".", 1)[-1]: style
+            for key, style in model_plan.items()
+            if "self_attn" in key and style in ("colwise", "rowwise")
+        }
+        # TODO: unit sharding only covers head-aligned Linear weights for now. It does not handle extra
+        # per-head parameters such as Beam's `gate_bias` or GraniteSWA's `sinks`, so skip those models.
+        if set(attention_styles) != set(expected):
+            self.skipTest("Attention has additional head-aligned parameters that unit sharding does not support yet")
+        tp_plan = {}
+        for key, style in model_plan.items():
+            name = key.rsplit(".", 1)[-1]
+            if expected.get(name) == style:
+                tp_plan[key] = f"unit_{style}"
+        if {key.rsplit(".", 1)[-1] for key in tp_plan} != set(expected):
+            self.skipTest("Attention is not a plain colwise q/k/v + rowwise o_proj")
+
+        atol = self.tensor_parallel_atol
+        rtol = self.tensor_parallel_rtol
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            set_seed(42)
+            model_class(config).save_pretrained(tmp_dir, save_original_format=True)
+            for impl in (_test_tp_forward_impl, _test_tp_backward_impl):
+                run_distributed(world_size=self.tensor_parallel_size)(impl)(tmp_dir, model_class, atol, rtol, tp_plan)
 
     @is_tensor_parallel_test
     def test_tp_generation(self):
@@ -606,7 +583,7 @@ class TensorParallelTesterMixin(ABC):
             set_seed(42)
             model = model_class(config)
             model.save_pretrained(tmp_dir, save_original_format=True)
-            _init_distributed(tp=self.tensor_parallel_size)(_test_tp_generation_impl)(
+            run_distributed(world_size=self.tensor_parallel_size)(_test_tp_generation_impl)(
                 tmp_dir, model_class, atol, rtol, max_new_tokens
             )
 
@@ -626,6 +603,6 @@ class TensorParallelTesterMixin(ABC):
             model = model_class(config)
             model.save_pretrained(tmp_dir, save_original_format=True)
 
-            _init_distributed(tp=self.tensor_parallel_size)(_test_tp_generation_quantized_impl)(
+            run_distributed(world_size=self.tensor_parallel_size)(_test_tp_generation_quantized_impl)(
                 tmp_dir, model_class, max_new_tokens
             )

@@ -15,7 +15,6 @@
 
 import copy
 import unittest
-from unittest.mock import patch
 
 from parameterized import parameterized
 
@@ -59,39 +58,43 @@ if is_vision_available():
 class Molmo2VisionText2TextModelTester(VLMModelTester):
     base_model_class = Molmo2Model
     config_class = Molmo2Config
-    text_config_class = Molmo2TextConfig
-    vision_config_class = Molmo2VisionConfig
-    conditional_generation_class = Molmo2ForConditionalGeneration
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("image_size", 378)
-        kwargs.setdefault("patch_size", 14)
-        kwargs.setdefault("num_image_tokens", 32)
-        kwargs.setdefault("seq_length", 7 + kwargs["num_image_tokens"])
-        kwargs.setdefault("hidden_size", 32)
-        kwargs.setdefault("intermediate_size", 37)
-        kwargs.setdefault("num_attention_heads", 4)
-        kwargs.setdefault("num_key_value_heads", 2)
-        kwargs.setdefault("head_dim", 8)
-        kwargs.setdefault("num_hidden_layers", 2)
-        kwargs.setdefault("hidden_act", "silu")
-        kwargs.setdefault("max_position_embeddings", 512)
-        kwargs.setdefault("bos_token_id", 0)
-        kwargs.setdefault("eos_token_id", 1)
-        kwargs.setdefault("pad_token_id", 2)
-        kwargs.setdefault("image_start_token_id", 3)
-        kwargs.setdefault("image_end_token_id", 4)
-        kwargs.setdefault("image_patch_id", 5)
+    conditional_generation_class = Molmo2ForConditionalGeneration
+    num_crops = 2
+
+    small_config_overrides = {
+        "image_size": 378,
+        "patch_size": 14,
+        "num_image_tokens": 32,
+        "hidden_size": 32,
+        "intermediate_size": 37,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "num_hidden_layers": 2,
+        "hidden_act": "silu",
+        "max_position_embeddings": 512,
+        "bos_token_id": 0,
+        "eos_token_id": 1,
+        "pad_token_id": 2,
+        "image_start_token_id": 3,
+        "image_end_token_id": 4,
+        "image_patch_id": 5,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
         # Alias so base helpers (special-token clearing, mismatch tests) protect image patch tokens.
-        kwargs.setdefault("image_token_id", kwargs["image_patch_id"])
-        super().__init__(parent, **kwargs)
+        kwargs.setdefault("image_token_id", kwargs.get("image_patch_id", cls.small_config_overrides["image_patch_id"]))
+        # seq_length defaults to 7 + num_image_tokens (VLMModelTester).
+        return super().get_small_config_defaults(**kwargs)
 
     def create_pixel_values(self, batch_size: int | None = None):
         batch_size = batch_size if batch_size is not None else self.batch_size
         num_patches = (self.image_size // self.patch_size) ** 2
         return floats_tensor(
             [
-                batch_size,
+                batch_size * self.num_crops,
                 num_patches,
                 self.patch_size * self.patch_size * self.num_channels,
             ]
@@ -109,18 +112,17 @@ class Molmo2VisionText2TextModelTester(VLMModelTester):
         num_patches = (self.image_size // self.patch_size) ** 2
         mm_token_type_ids = torch.zeros_like(input_ids)
         mm_token_type_ids[input_ids == self.image_patch_id] = 1
-        pooled = torch.randint(
+        image_token_pooling = torch.randint(
             0,
-            num_patches,
-            (batch_size, self.num_image_tokens, 4),
+            self.num_crops * num_patches,
+            (batch_size * self.num_image_tokens, 4),
             device=torch_device,
         )
-        sample_offsets = (torch.arange(batch_size, device=torch_device) * num_patches).view(-1, 1, 1)
-        image_token_pooling = (pooled + sample_offsets).view(-1, 4)
+        image_token_pooling[::2, -1] = -1
         return {
             "image_token_pooling": image_token_pooling,
             "image_grids": torch.tensor([[4, 4, 4, 4]] * batch_size, device=torch_device),
-            "image_num_crops": torch.ones(batch_size, dtype=torch.long, device=torch_device),
+            "image_num_crops": torch.full((batch_size,), self.num_crops, device=torch_device),
             "mm_token_type_ids": mm_token_type_ids,
         }
 
@@ -194,13 +196,14 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
 
     def _video_features_prepare_config_and_inputs(self):
         # The generic helper only renames `pixel_values`; Molmo2's `get_video_features` also needs the
-        # pooling index tensor under its video name and a `[num_frames, rows, cols]` grid per video.
+        # pooling index tensor under its video name and a `[num_frames, rows, cols]` grid per video, whose frames are
+        # the image crops.
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         batch_size = inputs_dict["image_grids"].shape[0]
         inputs_dict = {
             "pixel_values_videos": inputs_dict["pixel_values"],
             "video_token_pooling": inputs_dict["image_token_pooling"],
-            "video_grids": torch.tensor([[2, 4, 4]] * batch_size, device=torch_device),
+            "video_grids": torch.tensor([[self.model_tester.num_crops, 4, 4]] * batch_size, device=torch_device),
         }
         return config, inputs_dict
 
@@ -210,25 +213,6 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
     )
     def test_sdpa_can_dispatch_on_flash(self):
         pass
-
-    def flash_attn_from_config(self, attn_implementation: str, test_fwd_in_train: bool = True):
-        super().flash_attn_from_config(attn_implementation, test_fwd_in_train=False)
-
-    def flash_attn_inference_equivalence(
-        self, attn_implementation: str, padding_side: str, atol: float = 4e-2, rtol: float = 4e-2
-    ):
-        # The common test keeps one sample with `[:1]`, which cannot slice the flat `image_token_pooling`,
-        # so the check runs on text-only inputs.
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        input_ids = inputs_dict["input_ids"].clone()
-        input_ids[input_ids == config.image_patch_id] = self.model_tester.pad_token_id
-        text_inputs = {"input_ids": input_ids, "attention_mask": inputs_dict["attention_mask"]}
-        with patch.object(
-            self.model_tester,
-            "prepare_config_and_inputs_for_common",
-            side_effect=lambda: (copy.deepcopy(config), copy.deepcopy(text_inputs)),
-        ):
-            super().flash_attn_inference_equivalence(attn_implementation, padding_side, atol=atol, rtol=rtol)
 
     @unittest.skip(
         reason="Multimodal special tokens live in the extra-vocab rows beyond `vocab_size`; standard resize is ill-defined"
@@ -275,6 +259,38 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
             self.assertEqual(out.sequences.shape[0], input_ids.shape[0])
             self.assertEqual(out.sequences.shape[1], 5)
 
+    def test_get_image_features_per_image(self):
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Molmo2Model(config).to(torch_device).eval()
+        num_image_tokens = self.model_tester.num_image_tokens
+        num_crops = self.model_tester.num_crops
+        with torch.no_grad():
+            together = model.get_image_features(
+                inputs["pixel_values"], inputs["image_token_pooling"], inputs["image_grids"], inputs["image_num_crops"]
+            ).pooler_output
+            alone = model.get_image_features(
+                inputs["pixel_values"][-num_crops:],
+                inputs["image_token_pooling"][-num_image_tokens:],
+                inputs["image_grids"][-1:],
+            ).pooler_output
+            with self.assertRaisesRegex(ValueError, "image_num_crops"):
+                model.get_image_features(inputs["pixel_values"], inputs["image_token_pooling"], inputs["image_grids"])
+        # The tiny model's pooled features are around 1e-8, so the default absolute tolerance would accept anything
+        torch.testing.assert_close(together[-1], alone[0], rtol=1e-4, atol=1e-12)
+
+    def test_get_video_features_per_video(self):
+        config, inputs = self._video_features_prepare_config_and_inputs()
+        model = Molmo2Model(config).to(torch_device).eval()
+        num_frames, rows, cols = inputs["video_grids"][-1].tolist()
+        with torch.no_grad():
+            together = model.get_video_features(**inputs).pooler_output
+            alone = model.get_video_features(
+                inputs["pixel_values_videos"][-num_frames:],
+                inputs["video_token_pooling"][-num_frames * rows * cols :],
+                inputs["video_grids"][-1:],
+            ).pooler_output
+        torch.testing.assert_close(together[-1], alone[0], rtol=1e-4, atol=1e-12)
+
     def test_mismatching_num_image_tokens(self):
         """
         Tests that VLMs handle single-batch image inputs correctly.
@@ -289,7 +305,7 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
             num_image_tokens = self.model_tester.num_image_tokens
             curr_input_dict["input_ids"] = curr_input_dict["input_ids"][:1, ...]
             curr_input_dict["attention_mask"] = curr_input_dict["attention_mask"][:1, ...]
-            curr_input_dict["pixel_values"] = curr_input_dict["pixel_values"][:1, ...]
+            curr_input_dict["pixel_values"] = curr_input_dict["pixel_values"][: self.model_tester.num_crops, ...]
             curr_input_dict["image_token_pooling"] = curr_input_dict["image_token_pooling"][:num_image_tokens]
             curr_input_dict["image_grids"] = curr_input_dict["image_grids"][:1, ...]
             curr_input_dict["image_num_crops"] = curr_input_dict["image_num_crops"][:1, ...]

@@ -97,9 +97,9 @@ class Step3p7TextConfig(PreTrainedConfig):
         Scaling factor applied to the MoE block's routed-expert output (`routed_scaling_factor` in
         `Step3p7SparseMoeBlock`).
     swiglu_limits (`list[float | None]`, *optional*):
-        Per-layer gate/up clamping bound; `None` means no clamping.
+        Per-layer gate/up clamping bound; zero or `None` disables clamping.
     swiglu_limits_shared (`list[float | int | None]`, *optional*):
-        Per-layer gate/up clamping bound for the always-active shared expert; `None` means no clamping.
+        Per-layer gate/up clamping bound for the always-active shared expert; zero or `None` disables clamping.
     mtp_layer_types (`list[str]`, *optional*):
         Per-MTP-layer attention type; split off `layer_types`'s legacy trailing pad instead of being
         discarded, so `Step3p7Config.get_mtp_config()` can build the MTP layers for `generate(use_mtp=True)`.
@@ -108,7 +108,6 @@ class Step3p7TextConfig(PreTrainedConfig):
     """
 
     model_type = "step3p5"
-    keys_to_ignore_at_inference = ["past_key_values"]
     # Same as `MiniMaxM3VLTextConfig.base_model_tp_plan` plus `g_proj` (sharded like q/k/v, since it
     # gates their gathered output). Spelled out in full, not `{**MiniMaxM3VLTextConfig.base_model_tp_plan, ...}`:
     # generated files have no cross-model imports, so that name wouldn't resolve there.
@@ -118,9 +117,6 @@ class Step3p7TextConfig(PreTrainedConfig):
         "layers.*.self_attn.v_proj": "colwise_gather_output",
         "layers.*.self_attn.g_proj": "colwise_gather_output",
         "layers.*.self_attn.o_proj": "rowwise_split_input",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
     }
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
@@ -308,6 +304,11 @@ class Step3p7TextConfig(PreTrainedConfig):
                 self.rope_parameters[layer_type] = params
             if rope_scaling and "full_attention" in self.rope_parameters:
                 self.rope_parameters["full_attention"].update(rope_scaling)
+
+    @property
+    def limit_after_act(self) -> bool:
+        """Clipping order is fixed by the architecture and is not serialized."""
+        return True
 
 
 @auto_docstring(checkpoint="stepfun-ai/Step-3.7-Flash")

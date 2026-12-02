@@ -34,10 +34,18 @@ from transformers.testing_utils import (
     HfDoctestModule,
     HfDocTestParser,
     get_cpu_ram_total_gib,
+    install_ci_source_deps_tracker,
     is_torch_available,
     patch_psutil_cpu_memory,
     patch_testing_methods_to_collect_info,
     patch_torch_compile_force_graph,
+    record_ci_source_deps_by_file,
+    record_ci_source_deps_chains,
+    scan_preloaded_test_module_deps,
+    scoped_non_kernels_class,
+    set_ci_collecting_file,
+    set_ci_deps_phase,
+    write_ci_module_graph,
 )
 from transformers.utils import enable_tf32
 from transformers.utils.network_logging import register_network_debug_plugin
@@ -249,15 +257,17 @@ sys.path.insert(1, git_repo_path)
 warnings.simplefilter(action="ignore", category=FutureWarning)
 
 
-def pytest_configure(config):
-    # Shared directory for the read-only cache fallback events. The controller creates it and
-    # exports the path; xdist workers (spawned later) inherit the env var and write into the
-    # same directory, so `pytest_terminal_summary` on the controller can aggregate all of them.
+def install_ci_cache_fallback():
+    """Install the read-only cache fallback (`_with_tmpdir_cache_fallback`) in the current process.
+
+    Called by `pytest_configure`, and by every process a test starts that does not run this conftest, e.g. the
+    ranks of `run_distributed` (`tests/distributed_testing_utils.py`): without it, their downloads of a repo missing
+    from the read-only shared cache fail with EROFS.
+    """
+    # processes started by a test inherit the events directory exported by `pytest_configure`
     global _ci_fallback_events_dir
-    _ci_fallback_events_dir = os.environ.get("CI_FALLBACK_EVENTS_DIR")
     if _ci_fallback_events_dir is None:
-        _ci_fallback_events_dir = tempfile.mkdtemp(prefix="ci_fallback_events_")
-        os.environ["CI_FALLBACK_EVENTS_DIR"] = _ci_fallback_events_dir
+        _ci_fallback_events_dir = os.environ.get("CI_FALLBACK_EVENTS_DIR")
 
     import transformers.utils.hub as _hub
 
@@ -320,6 +330,19 @@ def pytest_configure(config):
             _wrapped_snapshot_download._ci_fallback_wrapped = True
             _snapshot_download_mod.snapshot_download = _wrapped_snapshot_download
 
+
+def pytest_configure(config):
+    # Shared directory for the read-only cache fallback events. The controller creates it and
+    # exports the path; xdist workers (spawned later) inherit the env var and write into the
+    # same directory, so `pytest_terminal_summary` on the controller can aggregate all of them.
+    global _ci_fallback_events_dir
+    _ci_fallback_events_dir = os.environ.get("CI_FALLBACK_EVENTS_DIR")
+    if _ci_fallback_events_dir is None:
+        _ci_fallback_events_dir = tempfile.mkdtemp(prefix="ci_fallback_events_")
+        os.environ["CI_FALLBACK_EVENTS_DIR"] = _ci_fallback_events_dir
+
+    install_ci_cache_fallback()
+
     config.addinivalue_line("markers", "slow: mark test as slow")
     config.addinivalue_line("markers", "is_pipeline_test: mark test to run only when pipelines are tested")
     config.addinivalue_line("markers", "is_staging_test: mark test to run only in the staging environment")
@@ -342,6 +365,13 @@ def pytest_configure(config):
 
     os.environ["DISABLE_SAFETENSORS_CONVERSION"] = "true"
     register_network_debug_plugin(config)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pycollect_makeitem(collector, name, obj):
+    # Disable any kernels usage on integration tests
+    if isinstance(obj, type) and "integration" in name.lower():
+        scoped_non_kernels_class(obj)
 
 
 def pytest_collection_modifyitems(items):
@@ -384,10 +414,49 @@ def pytest_terminal_summary(terminalreporter):
         pytest_terminal_summary_main(terminalreporter, id=make_reports)
 
 
+def pytest_sessionstart(session):
+    install_ci_source_deps_tracker()
+
+
+def pytest_collection(session):
+    set_ci_deps_phase("collection")
+
+
+def pytest_collectstart(collector):
+    if isinstance(collector, pytest.Module):
+        # collector.nodeid is already repo-relative (e.g. "tests/models/clip/test_processing_clip.py")
+        set_ci_collecting_file(collector.nodeid)
+        # If the module was pre-loaded as a side-effect of another test file's module-level
+        # import (e.g. test_modeling_auto imports test_modeling_bert at the top level), its
+        # body already ran under a different collecting_file context. Scan its __dict__ now
+        # that the correct context is set, so we still capture its transformers deps.
+        scan_preloaded_test_module_deps(collector.nodeid)
+
+
+def pytest_collection_finish(session):
+    set_ci_deps_phase("post_collection")
+    set_ci_collecting_file(None)
+
+
+def pytest_runtest_setup(item):
+    set_ci_deps_phase("setup", item.nodeid)
+
+
+def pytest_runtest_call(item):
+    set_ci_deps_phase("test", item.nodeid)
+
+
+def pytest_runtest_teardown(item):
+    set_ci_deps_phase("teardown", item.nodeid)
+
+
 def pytest_sessionfinish(session, exitstatus):
     # If no tests are collected, pytest exists with code 5, which makes the CI fail.
     if exitstatus == 5:
         session.exitstatus = 0
+    record_ci_source_deps_by_file()
+    record_ci_source_deps_chains()
+    write_ci_module_graph()
 
 
 # Doctest custom flag to ignore output.

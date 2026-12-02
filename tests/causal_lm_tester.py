@@ -21,13 +21,15 @@ from transformers import AutoModelForCausalLM, set_seed
 from transformers.models.auto.auto_factory import getattribute_from_module
 from transformers.testing_utils import (
     _COMMON_MODEL_NAMES_MAP,
-    _TEXT_MODEL_TESTER_DEFAULTS,
     is_flaky,
     require_flash_attn,
     require_torch_accelerator,
+    set_config_for_less_flaky_test,
+    set_model_for_less_flaky_test,
     slow,
 )
 
+from .model_tester_config import ModelTesterConfigMixin
 from .test_configuration_common import ConfigTester
 from .test_expert_parallel_mixin import ExpertParallelTesterMixin
 from .test_fsdp_mixin import FSDPTesterMixin
@@ -48,7 +50,28 @@ if is_torch_available():
     import torch
 
 
-class CausalLMModelTester:
+class CausalLMModelTester(ModelTesterConfigMixin):
+    defaults = {
+        **ModelTesterConfigMixin.defaults,
+        "use_token_type_ids": False,
+        "hidden_dropout_prob": 0.1,
+        "attention_probs_dropout_prob": 0.1,
+        "type_vocab_size": 16,
+        "type_sequence_label_size": 2,
+        "initializer_range": 0.02,
+        "num_labels": 3,
+        "num_choices": 4,
+        "is_decoder": False,
+        "scope": None,
+        "mamba_n_groups": 1,
+        "mamba_n_heads": 16,
+        "mamba_d_state": 16,
+        "mamba_d_conv": 4,
+        "mamba_expand": 2,
+        "mamba_chunk_size": 16,
+        "tie_word_embeddings": False,
+    }
+
     # If the model follows the standard naming conventions, only `base_model_class` needs to be set (the others are
     # inferred from available public classes).
     base_model_class = None
@@ -165,56 +188,17 @@ class CausalLMModelTester:
             mapping["zero-shot"] = self.sequence_classification_class
         return mapping
 
-    def __init__(
-        self,
-        parent,
-        use_token_type_ids=False,
-        hidden_dropout_prob=0.1,
-        attention_probs_dropout_prob=0.1,
-        type_vocab_size=16,
-        type_sequence_label_size=2,
-        initializer_range=0.02,
-        num_labels=3,
-        num_choices=4,
-        is_decoder=False,
-        scope=None,
-        mamba_n_groups=1,
-        mamba_n_heads=16,
-        mamba_d_state=16,
-        mamba_d_conv=4,
-        mamba_expand=2,
-        mamba_chunk_size=16,
-        **kwargs,
-    ):
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        if "head_dim" not in values:
+            values["head_dim"] = values["hidden_size"] // values["num_attention_heads"]
+        return values
+
+    def __init__(self, parent, **kwargs):
         self._verify_and_infer_model_attributes()
         self.parent = parent
-
-        # Apply shared text-model defaults, then let caller kwargs override
-        for key, default in _TEXT_MODEL_TESTER_DEFAULTS.items():
-            setattr(self, key, kwargs.pop(key, default))
-
-        # CausalLM-specific defaults (not shared with multimodal testers)
-        self.use_token_type_ids = use_token_type_ids
-        self.hidden_dropout_prob = hidden_dropout_prob
-        self.attention_probs_dropout_prob = attention_probs_dropout_prob
-        self.type_vocab_size = type_vocab_size
-        self.type_sequence_label_size = type_sequence_label_size
-        self.initializer_range = initializer_range
-        self.num_labels = num_labels
-        self.num_choices = num_choices
-        self.scope = scope
-        self.head_dim = self.hidden_size // self.num_attention_heads
-        self.is_decoder = is_decoder
-        self.mamba_n_groups = mamba_n_groups
-        self.mamba_n_heads = mamba_n_heads
-        self.mamba_d_state = mamba_d_state
-        self.mamba_d_conv = mamba_d_conv
-        self.mamba_expand = mamba_expand
-        self.mamba_chunk_size = mamba_chunk_size
-        self.tie_word_embeddings = False
-
-        # Any remaining kwargs become attributes (for model-specific params)
-        for key, value in kwargs.items():
+        for key, value in self.get_small_config_defaults(**kwargs).items():
             setattr(self, key, value)
 
     def prepare_config_and_inputs(self):
@@ -421,6 +405,8 @@ class CausalLMModelTest(
             # Set seed for deterministic test - ensures reproducible model initialization and inputs
             set_seed(42)
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            # Norm layers amplify the small eager/FA2 differences when the hidden states of the tiny model are small
+            set_config_for_less_flaky_test(config)
             model = model_class(config)
 
             with tempfile.TemporaryDirectory() as tmpdirname:
@@ -429,9 +415,11 @@ class CausalLMModelTest(
                     tmpdirname, dtype=torch.bfloat16, attn_implementation=attn_implementation
                 )
                 model_fa.to(torch_device)
+                set_model_for_less_flaky_test(model_fa)
 
                 model = model_class.from_pretrained(tmpdirname, dtype=torch.bfloat16, attn_implementation="eager")
                 model.to(torch_device)
+                set_model_for_less_flaky_test(model)
 
                 dummy_input = inputs_dict[model_class.main_input_name]
                 dummy_input = dummy_input.to(torch_device)

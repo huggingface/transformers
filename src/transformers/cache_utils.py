@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from collections import UserDict
 from collections.abc import Iterable
 
 import torch
@@ -110,9 +111,9 @@ class DynamicLayer(CacheLayerMixin):
     is_croppable = True
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
-        self.dtype, self.device = key_states.dtype, key_states.device
-        self.keys = torch.tensor([], dtype=self.dtype, device=self.device)
-        self.values = torch.tensor([], dtype=self.dtype, device=self.device)
+        self.device = key_states.device
+        self.keys = torch.tensor([], dtype=key_states.dtype, device=self.device)
+        self.values = torch.tensor([], dtype=value_states.dtype, device=self.device)
         self.is_initialized = True
 
     def update(
@@ -171,8 +172,8 @@ class DynamicLayer(CacheLayerMixin):
                 "Please use a negative integer to remove that number of tokens from the cache instead."
             )
 
-        # Nothing to do in this case
-        if tokens_to_remove == 0:
+        # Nothing to do in these cases: 0 tokens to crop or the layer is not initialized (can happen with KV sharing)
+        if tokens_to_remove == 0 or not self.is_initialized:
             return
 
         # Crop the cache
@@ -207,7 +208,7 @@ class DynamicSlidingWindowLayer(DynamicLayer):
         self._sliding_window_tensor = torch.tensor(self.sliding_window, dtype=torch.long)
         self.record_past = False
 
-    def activate_past_recording(self):
+    def activate_past_recording(self, **kwargs):
         """
         Calling this function will activate past state recording, meaning that a call to `update` will wait for a call to `crop`
         before restricting the size of the `k/v_states` to `sliding_window`, to be able to retrieve previous full states.
@@ -401,7 +402,7 @@ class DynamicIndexedLayer(DynamicLayer):
 
 class StaticLayer(CacheLayerMixin):
     """
-    A static cache layer that stores the key and value states as static tensors of shape `[batch_size, num_heads, max_cache_len), head_dim]`.
+    A static cache layer that stores the key and value states as static tensors of shape `[batch_size, num_heads, max_cache_len, head_dim]`.
     It lazily allocates its full backing tensors, and then mutates them in-place. Built for `torch.compile` support.
 
     Args:
@@ -410,7 +411,9 @@ class StaticLayer(CacheLayerMixin):
     """
 
     is_compileable = True
+    is_croppable = True
     is_sliding = False
+    cumulative_length: torch.Tensor
 
     def __init__(self, max_cache_len: int, **kwargs):
         super().__init__()
@@ -428,19 +431,19 @@ class StaticLayer(CacheLayerMixin):
         function ahead-of-time (this is required for `torch.export` for example). It is also required whenever the
         prefill itself ends up in a compiled region (with chunked prefill for instance).
         """
-        self.dtype, self.device = key_states.dtype, key_states.device
+        self.device = key_states.device
         self.batch_size, self.num_heads = key_states.shape[:2]
         self.v_head_dim = value_states.shape[-1]
         self.k_head_dim = key_states.shape[-1]
 
         self.keys = torch.zeros(
             (self.batch_size, self.num_heads, self.max_cache_len, self.k_head_dim),
-            dtype=self.dtype,
+            dtype=key_states.dtype,
             device=self.device,
         )
         self.values = torch.zeros(
             (self.batch_size, self.num_heads, self.max_cache_len, self.v_head_dim),
-            dtype=self.dtype,
+            dtype=value_states.dtype,
             device=self.device,
         )
         self.cumulative_length = self.cumulative_length.to(self.device)
@@ -504,6 +507,19 @@ class StaticLayer(CacheLayerMixin):
         """Return the maximum cache shape of the cache"""
         return self.max_cache_len
 
+    def crop(self, tokens_to_remove: int) -> None:
+        """
+        Remove `tokens_to_remove` tokens from the current cache layer.
+        """
+        if tokens_to_remove > 0:
+            raise RuntimeError(
+                "Static layers can only be cropped by passing a negative int, to specify how many tokens to remove"
+            )
+        # Note that we do not touch the actual `keys` and `values` tensors, we simply take care of updating `cumulative_length` so that
+        # the next `update` will overwrite the stale states
+        # Note that has to be performed in-place, as we have a static address that we need to keep
+        self.cumulative_length.sub_(abs(tokens_to_remove))
+
 
 class StaticSlidingWindowLayer(StaticLayer):
     """
@@ -525,6 +541,8 @@ class StaticSlidingWindowLayer(StaticLayer):
         super().__init__(max_cache_len=effective_max_cache_len)
         # Here, to avoid data-dependent control flows, we also need to use a python int to keep track of the cumulative length
         self.cumulative_length_int = 0
+        # This needs to be checked dynamically, as it's only True if we never go beyond the window
+        self._is_croppable = max_cache_len <= sliding_window
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -627,9 +645,26 @@ class StaticSlidingWindowLayer(StaticLayer):
         """Returns the sequence length of the cached states."""
         return self.cumulative_length_int
 
+    def crop(self, tokens_to_remove: int) -> None:
+        """
+        Remove `tokens_to_remove` tokens from the current cache layer.
+        """
+        # Note that this is only correct as long as we never went beyond the window, which `is_croppable` guarantees - otherwise the
+        # evicted states cannot be recovered
+        super().crop(tokens_to_remove)
+        self.cumulative_length_int -= abs(tokens_to_remove)
+
     def reset(self):
         super().reset()
         self.cumulative_length_int = 0
+
+    @property
+    def is_croppable(self) -> bool:
+        """Whether `crop` can put this layer back as it was."""
+        # Note: since LinearAttention layers have this as a `property`, we also need to access it as a `property` here for mixed classes
+        # such as `LinearAttentionAndStaticSlidingWindowAttentionLayer`, otherwise they complain if we try to set `self.is_croppable` directly
+        # in the `__init__`
+        return self._is_croppable
 
 
 class StaticIndexedLayer(StaticLayer):
@@ -692,6 +727,14 @@ class StaticIndexedLayer(StaticLayer):
 
         return self.indexer_keys
 
+    def crop(self, tokens_to_remove: int) -> None:
+        """
+        Remove `tokens_to_remove` tokens from the current cache layer.
+        """
+        super().crop(tokens_to_remove)
+        if self.is_indexer_initialized:
+            self.indexer_cumulative_length.sub_(abs(tokens_to_remove))
+
     def reset(self) -> None:
         super().reset()
         self.indexer_position_ids = None
@@ -715,6 +758,8 @@ class BaseQuantizedLayer(DynamicLayer):
     `_quantized_keys` and `_quantized_values`. Their layout is left to the backend, so the sequence length is
     tracked separately, in `cumulative_length`.
     """
+
+    is_croppable = False
 
     def __init__(self):
         super().__init__()
@@ -987,7 +1032,7 @@ class Fp8QuantizedLayer(BaseQuantizedLayer):
 
     def _dequantize(self, qtensor):
         quant_tensor, scale = qtensor
-        return (quant_tensor.float() * scale).to(self.dtype)
+        return (quant_tensor.float() * scale).to(self.keys.dtype)
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
@@ -1034,8 +1079,7 @@ class Fp8QuantizedLayer(BaseQuantizedLayer):
 class LinearAttentionCacheLayerMixin(ABC):
     """Base, abstract class for a linear attention single layer's cache."""
 
-    # All shapes are static by essence in a LinearAttention layer, so it is compilable
-    is_compileable = True
+    is_croppable = True
     # Linear attention layers track their own conv/recurrent states; they don't use the key/value early-init path.
     supports_early_init = False
 
@@ -1048,6 +1092,8 @@ class LinearAttentionCacheLayerMixin(ABC):
         self.is_recurrent_states_initialized = dict.fromkeys(range(number_of_states), False)
         self.has_previous_state = dict.fromkeys(range(number_of_states), False)
         self.conv_kernel_size = dict.fromkeys(range(number_of_states))
+        # We name it differently than attention cache so that hybrid linear+full attention layers do not collide on it
+        self.cumulative_length_linear = torch.tensor(0, dtype=int)
         self.device = None
         self.dtype = None
         self.record_past = False
@@ -1087,6 +1133,7 @@ class LinearAttentionCacheLayerMixin(ABC):
 
     def reset(self) -> None:
         """Resets the cache values while preserving the objects"""
+        self.cumulative_length_linear.zero_()
         for i in range(self.number_of_states):
             if self.is_conv_states_initialized[i]:
                 self.conv_states[i].zero_()
@@ -1104,24 +1151,24 @@ class LinearAttentionCacheLayerMixin(ABC):
                 self.recurrent_states[i] = self.recurrent_states[i].index_select(0, beam_idx.to(self.device))
 
     @property
-    def is_croppable(self) -> bool:
+    def is_compileable(self) -> bool:
         """
-        Whether `crop` can put this layer back as it was. This is only supported when there are no recurrent states.
+        All shapes are static by essence in a LinearAttention layer, so it is compilable. The exception is when we record the past to
+        be able to `crop` later: the conv states then grow, and they are assigned instead of copied in place, so they lose their
+        static address and may alias a cudagraph output.
         """
-        if any(self.is_recurrent_states_initialized.values()):
-            return False
-        # If nothing is initialized, return False as we don't yet know whether we will have any recurrent states or no, so let's be
-        # extra careful. If a conv states is initialized but no recurrent states are, then we return True as we know that we will never
-        # have any recurrent state (they are updated in the same forward)
-        return any(self.is_conv_states_initialized.values())
+        return not self.record_past
 
-    def activate_past_recording(self):
+    def activate_past_recording(self, recurrent_states_to_keep: int = 0):
         """
         Calling this function will activate past state recording, meaning that a call to `update_conv_states` will
         wait for a call to `crop` before restricting the size of the `conv_states` to `conv_kernel_size`, to be able
         to retrieve previous full states.
+        If `recurrent_states_to_keep` is provided, the recurrent states for the last `recurrent_states_to_keep` steps will be recorded.
         """
         self.record_past = True
+        self.recurrent_states_to_keep = recurrent_states_to_keep
+        self.recurrent_states_history = dict.fromkeys(range(self.number_of_states), [])
 
     def crop(self, tokens_to_remove: int):
         """
@@ -1138,34 +1185,59 @@ class LinearAttentionCacheLayerMixin(ABC):
             raise RuntimeError(
                 "Linear attention layers can only be cropped by passing a negative int, to specify how many tokens to remove"
             )
+        tokens_to_remove = abs(tokens_to_remove)
+        # Update the length
+        self.cumulative_length_linear.sub_(tokens_to_remove)
         for i in range(self.number_of_states):
-            tokens_to_remove = abs(tokens_to_remove)
-            # In this case, simply restrict the size back to `conv_kernel_size` without cropping
+            # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
             if tokens_to_remove == 0:
                 self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
             # This both crop the last `tokens_to_remove`, as well as resize the conv states to `conv_kernel_size` as we never
             # need more for the next forward
             else:
+                # Crop the conv states
                 self.conv_states[i] = self.conv_states[i][
                     ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
                 ]
+                # Reassign the recurrent states (if they exist, as recurrent state is optional)
+                if self.is_recurrent_states_initialized[i]:
+                    self.recurrent_states[i] = self.recurrent_states_history[i][-tokens_to_remove]
+            # Drop all the history
+            if self.is_recurrent_states_initialized[i]:
+                self.recurrent_states_history[i] = []
 
     def get_max_length(self) -> int:
         # LinearAttention layer have no sequence length dimension, so simply return -1 here
         return -1
+
+    def get_seq_length(self) -> int:
+        return self.cumulative_length_linear
+
+    def increase_count(self, state_idx: int):
+        """
+        Since the conv states are sometimes updated in-place without any call to the cache, we need this helper to keep the token
+        count correct.
+        """
+        if state_idx == 0:
+            self.cumulative_length_linear.add_(1)
 
 
 class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
     def lazy_initialization(
         self,
         conv_states: torch.Tensor | None = None,
-        recurrent_states: torch.Tensor | None = None,
+        recurrent_states: torch.Tensor | list[torch.Tensor] | None = None,
         state_idx: int = 0,
         conv_kernel_size: int | None = None,
     ) -> None:
         if conv_states is not None:
             if self.device is None:
                 self.dtype, self.device = conv_states.dtype, conv_states.device
+            if state_idx == 0:
+                # Move to the same device
+                self.cumulative_length_linear = self.cumulative_length_linear.to(self.device)
+                if not is_torchdynamo_compiling():
+                    torch._dynamo.mark_static_address(self.cumulative_length_linear)
             # Even if prefill is larger/shorter than the conv_size, the tensor is usually either padded or truncated, except if
             # self.record_past is true and conv_kernel_size is provided explicitly
             conv_kernel_size = conv_states.shape[-1] if conv_kernel_size is None else conv_kernel_size
@@ -1183,7 +1255,9 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
 
         if recurrent_states is not None:
             # The shape is always static, so we init as such
-            self.recurrent_states[state_idx] = torch.zeros_like(recurrent_states)
+            self.recurrent_states[state_idx] = torch.zeros_like(
+                recurrent_states if isinstance(recurrent_states, torch.Tensor) else recurrent_states[0]
+            )
             # Mark as static address to be able to use cudagraphs
             if not is_torchdynamo_compiling():
                 torch._dynamo.mark_static_address(self.recurrent_states[state_idx])
@@ -1204,6 +1278,10 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         # Lazy initialization
         if not self.is_conv_states_initialized[state_idx]:
             self.lazy_initialization(conv_states=conv_states, state_idx=state_idx, conv_kernel_size=conv_kernel_size)
+
+        # Add the current sequence length
+        if state_idx == 0:
+            self.cumulative_length_linear.add_(conv_states.shape[-1])
 
         # This is prefill, simply pad the conv_states if necessary
         if not self.has_previous_state[state_idx]:
@@ -1229,20 +1307,38 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         # Return full states no matter what
         return full_conv_states
 
-    def update_recurrent_state(self, recurrent_states: torch.Tensor, state_idx: int = 0, **kwargs) -> torch.Tensor:
+    def update_recurrent_state(
+        self, recurrent_states: torch.Tensor | list[torch.Tensor], state_idx: int = 0, **kwargs
+    ) -> torch.Tensor:
         """
-        Update the linear attention cache in-place, and return the necessary ssm states.
+        Update the linear attention cache in-place, and return the necessary recurrent states.
 
         Args:
-            smm_states (`torch.Tensor`): The new ssm states to cache.
+            recurrent_states (`torch.Tensor` or `list[torch.Tensor]`): If a single Tensor, the last recurrent state to cache.
+            If a list of torch.Tensor, corresponds to the last `N = len(recurrent_states)` recurrent states during a `forward`
+            with several tokens (usually prefill), to be able to correctly `crop` this layer later on.
 
         Returns:
-            `torch.Tensor`: The updated ssm states.
+            `torch.Tensor`: The updated last recurrent states.
         """
         if not self.is_recurrent_states_initialized[state_idx]:
             self.lazy_initialization(recurrent_states=recurrent_states, state_idx=state_idx)
+
+        # It can either be a Tensor or a list, independently of `record_past`
+        history, last_state = [], recurrent_states
+        if not isinstance(recurrent_states, torch.Tensor):
+            history, last_state = recurrent_states[:-1], recurrent_states[-1]
+
+        # In this case, save the history
+        if self.record_past:
+            # In the history, we keep the current one + the new one, otherwise we cannot roll back all the tokens if needed
+            # Note that we need to clone since the recurrent state will be updated in-place
+            history = [self.recurrent_states[state_idx].clone()] + history
+            # Note that we extend instead of assigning, as some assisted decoding methods may call several `forward` in a row before `crop`
+            self.recurrent_states_history[state_idx].extend(history)
+
         # Note that we copy instead of assigning, to preserve the static address for cudagraphs
-        self.recurrent_states[state_idx].copy_(recurrent_states)
+        self.recurrent_states[state_idx].copy_(last_state)
         return self.recurrent_states[state_idx]
 
 
@@ -1284,6 +1380,9 @@ class LinearAttentionAndFullAttentionLayer(LinearAttentionLayer, DynamicLayer):
         LinearAttentionLayer.crop(self, tokens_to_remove)
         DynamicLayer.crop(self, tokens_to_remove)
 
+    def get_seq_length(self) -> int:
+        return DynamicLayer.get_seq_length(self)
+
 
 class LinearAttentionAndSlidingWindowAttentionLayer(LinearAttentionLayer, DynamicSlidingWindowLayer):
     # The dynamic sliding attention part makes it non-compilable
@@ -1314,6 +1413,9 @@ class LinearAttentionAndSlidingWindowAttentionLayer(LinearAttentionLayer, Dynami
     def crop(self, tokens_to_remove: int) -> None:
         LinearAttentionLayer.crop(self, tokens_to_remove)
         DynamicSlidingWindowLayer.crop(self, tokens_to_remove)
+
+    def get_seq_length(self) -> int:
+        return DynamicSlidingWindowLayer.get_seq_length(self)
 
 
 class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLayer):
@@ -1347,6 +1449,9 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticLayer.reorder_cache(self, beam_idx)
 
+    def get_seq_length(self) -> int:
+        return StaticLayer.get_seq_length(self)
+
 
 class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, StaticSlidingWindowLayer):
     def __init__(self, max_cache_len: int, sliding_window: int, number_of_states: int = 1, **kwargs):
@@ -1371,6 +1476,50 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticSlidingWindowLayer.reorder_cache(self, beam_idx)
 
+    def get_seq_length(self) -> int:
+        return StaticSlidingWindowLayer.get_seq_length(self)
+
+
+class DummyLayer:
+    """
+    A dummy cache layer that does not store any cache. It is used either for layers that do not need any cache (e.g. layers without any
+    attention mechanism but only MoE/mlp), or for shared-cache layers that consume cache producer by other layers.
+    This is mostly syntactic sugar to keep a Cache as a container of `num_hidden_layers` CacheLayer instead of setting the dummy layers
+    to None, as we otherwise have to perform a `is not None` check everywhere.
+    """
+
+    supports_early_init = False  # added so that DummyLayer are properly skipped during `early_initialization`
+    # DunnyLayer does not hold any data, so it's both compileable and croppable
+    is_compileable = True
+    is_croppable = True
+
+    def __init__(self, **kwargs):
+        self.is_initialized = True
+        # Setting keys and values to None avoids issues with exporters and multi-GPU gather
+        self.keys = None
+        self.values = None
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Tolerate updates with None, None so that reconstruction of DynamicCache works well in DDP
+        if key_states is None and value_states is None:
+            return None, None
+        raise NotImplementedError("Dummy layer don't store cache: they cannot be updated.")
+
+    # Dummy methods - just do nothing when called as the layer does not hold any data by design
+    def offload(self): ...
+    def prefetch(self): ...
+    def reset(self): ...
+    def crop(self, tokens_to_remove: int): ...
+    def reorder_cache(self, beam_idx: torch.LongTensor): ...
+    def batch_repeat_interleave(self, repeats: int): ...
+    def batch_select_indices(self, indices: torch.Tensor): ...
+
+    def get_max_length(self):
+        # DummyLayer does not have a max length, so return -1
+        return -1
+
 
 # Mappings from layer_type to layer cache class
 DYNAMIC_LAYER_TYPE_MAPPING = {
@@ -1386,12 +1535,8 @@ DYNAMIC_LAYER_TYPE_MAPPING = {
     # Hybrid layers carry both a linear-attention state and a dynamic-attention state.
     "hybrid": LinearAttentionAndFullAttentionLayer,
     "hybrid_sliding": LinearAttentionAndSlidingWindowAttentionLayer,
-    # Note: we want `moe` and `mlp` layers to be LinearAttentionLayer, so that we can correctly grab sequence length etc from
-    # attention layers. Since they will stay empty (they don't need any cache), we don't want them to collide for mask creation etc
-    # TODO: maybe use a dummy layer in those cases, or a dictionary {idx: Layer} for self.layers, so that we can skipthe indices
-    # we don't need
-    "moe": LinearAttentionLayer,
-    "mlp": LinearAttentionLayer,
+    # Dummy layer type for shared KV layers, or layers with legacy name such as "moe" or "mlp" without attention
+    "dummy": DummyLayer,
 }
 # Same but for StaticCache
 STATIC_LAYER_TYPE_MAPPING = {
@@ -1406,12 +1551,8 @@ STATIC_LAYER_TYPE_MAPPING = {
     # Hybrid layers carry both a linear-attention state and a dynamic-attention state.
     "hybrid": LinearAttentionAndStaticFullAttentionLayer,
     "hybrid_sliding": LinearAttentionAndStaticSlidingWindowAttentionLayer,
-    # Note: we want `moe` and `mlp` layers to be LinearAttentionLayer, so that we can correctly grab sequence length etc from
-    # attention layers. Since they will stay empty (they don't need any cache), we don't want them to collide for mask creation etc
-    # TODO: maybe use a dummy layer in those cases, or a dictionary {idx: Layer} for self.layers, so that we can skipthe indices
-    # we don't need
-    "moe": LinearAttentionLayer,
-    "mlp": LinearAttentionLayer,
+    # Dummy layer type for shared KV layers, or layers with legacy name such as "moe" or "mlp" without attention
+    "dummy": DummyLayer,
 }
 
 
@@ -1437,7 +1578,7 @@ class Cache:
 
     def __init__(
         self,
-        layers: list[CacheLayerMixin | LinearAttentionCacheLayerMixin] | None = None,
+        layers: list[CacheLayerMixin | LinearAttentionCacheLayerMixin | DummyLayer] | None = None,
         layer_class_to_replicate: type[CacheLayerMixin | LinearAttentionCacheLayerMixin] | None = None,
         offloading: bool = False,
         offload_only_non_sliding: bool = True,
@@ -1479,8 +1620,8 @@ class Cache:
         # Whether each layer is offloaded, hence worth prefetching: linear-attention layers never go through the
         # offloading `update` path, and sliding layers are skipped when `only_non_sliding` (kept resident).
         is_offloaded = [
-            not is_linear and not (only_non_sliding and is_sliding)
-            for is_linear, is_sliding in zip(self.is_linear, self.is_sliding)
+            not (is_dummy or is_linear or (is_sliding and only_non_sliding))
+            for is_linear, is_sliding, is_dummy in zip(self.is_linear, self.is_sliding, self.is_dummy)
         ]
         try:
             # Try to find the next offloaded layer, starting at `layer_idx`
@@ -1626,9 +1767,8 @@ class Cache:
         """
         if not hasattr(self.layers[layer_idx], "update_indexer"):
             raise ValueError(
-                f"Cannot call `update_indexer` on layer {layer_idx} which is a "
-                f"{type(self.layers[layer_idx]).__name__}; it has no indexer key cache "
-                f"(expected a `DynamicIndexedLayer` or `StaticIndexedLayer`)."
+                f"Cannot call `update_indexer` on layer {layer_idx} which is a {type(self.layers[layer_idx]).__name__}; it has no "
+                "indexer key cache (expected a `DynamicIndexedLayer` or `StaticIndexedLayer`)."
             )
         return self.layers[layer_idx].update_indexer(indexer_key_states)
 
@@ -1673,24 +1813,6 @@ class Cache:
         """Returns the sequence length of the cache for the given layer."""
         if layer_idx >= len(self.layers):
             return 0
-
-        # For alternating attention/linear attention  caches, `get_seq_length` needs to use attention layer idx when called with default layer_idx
-        if not isinstance(self.layers[layer_idx], CacheLayerMixin):
-            # If this is called with non-default arg, raise
-            if layer_idx != 0:
-                raise ValueError(
-                    f"You called `get_seq_length` on layer index {layer_idx}, but this layer is a LinearAttention layer, which "
-                    "does not track sequence length."
-                )
-            try:
-                # Use the first attention layer
-                layer_idx = next(idx for idx in range(len(self)) if isinstance(self.layers[idx], CacheLayerMixin))
-            except StopIteration:
-                raise ValueError(
-                    "`get_seq_length` can only be called on Attention layers, and the current Cache seem to only contain "
-                    "LinearAttention layers."
-                )
-
         return self.layers[layer_idx].get_seq_length()
 
     def get_max_length(self, layer_idx: int | None = None) -> int:
@@ -1729,8 +1851,8 @@ class Cache:
                 )
         elif not isinstance(self.layers[layer_idx], LinearAttentionCacheLayerMixin):
             raise ValueError(
-                f"You called `has_previous_state` on layer index {layer_idx}, but this layer is an Attention layer, which "
-                "does not support calling it."
+                f"You called `has_previous_state` on layer index {layer_idx}, but this layer is an {type(self.layers[layer_idx]).__name__} "
+                "layer, which does not support calling it."
             )
 
         # We may have several conv/recurrent states in the same layers. In this case, if `state_idx` is not provided, check if all
@@ -1755,8 +1877,8 @@ class Cache:
             # If this is called with non-default arg, raise
             if layer_idx != 0:
                 raise ValueError(
-                    f"You called `get_mask_sizes` on layer index {layer_idx}, but this layer is a LinearAttention layer, which "
-                    "does not track sequence length."
+                    f"You called `get_mask_sizes` on layer index {layer_idx}, but this layer is a {type(self.layers[layer_idx]).__name__} "
+                    "layer, which does not track sequence length."
                 )
             try:
                 # Use the first attention layer
@@ -1806,19 +1928,40 @@ class Cache:
         for layer_idx in range(len(self.layers)):
             self.layers[layer_idx].batch_select_indices(indices)
 
-    def activate_past_recording(self):
+    def activate_past_recording(self, **kwargs):
         """
         Calling this function will activate past state recording, meaning that cache with fixed size such as a linear cache will
         wait for a call to `crop` before restricting the size of its cached states, in order to be able to retrieve previous full states.
         """
         for layer_idx in range(len(self.layers)):
             if hasattr(self.layers[layer_idx], "activate_past_recording"):
-                self.layers[layer_idx].activate_past_recording()
+                self.layers[layer_idx].activate_past_recording(**kwargs)
 
     def is_recording_past(self, layer_idx: int) -> bool:
         """Returns a boolean indicating if the layer at index `layer_idx` is recording past states. If the layer cannot
         record past states and is missing the `record_past` attribute, this returns False."""
         return getattr(self.layers[layer_idx], "record_past", False)
+
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        """Returns the number of intermediate recurrent states to compute for layer `layer_idx`, if it is a linear layer with recurrent
+        states and we are recording the past. If `layer_idx` is `None`, this returns the maximum of all the layers."""
+        if layer_idx is not None:
+            if not self.is_recording_past(layer_idx):
+                return 0
+            return getattr(self.layers[layer_idx], "recurrent_states_to_keep", 0)
+
+        # If the layer_idx is None, return the max accross all layers
+        return max(
+            getattr(self.layers[i], "recurrent_states_to_keep", 0) if self.is_recording_past(i) else 0
+            for i in range(len(self.layers))
+        )
+
+    def increase_count(self, layer_idx: int, state_idx: int):
+        """
+        Since the conv states are sometimes updated in-place without any call to the cache, we need this helper to keep the token
+        count correct.
+        """
+        self.layers[layer_idx].increase_count(state_idx)
 
     @property
     def batch_size(self) -> int:
@@ -1862,10 +2005,14 @@ class Cache:
         """Return whether the layers of the cache are linear attention (Mamba/SSM) layers. Note that layers containing
         both linear and full attention states will return False by this function"""
         return [
-            isinstance(layer, LinearAttentionCacheLayerMixin)
-            and not isinstance(layer, LinearAttentionAndFullAttentionLayer)
+            isinstance(layer, LinearAttentionCacheLayerMixin) and not isinstance(layer, CacheLayerMixin)
             for layer in self.layers
         ]
+
+    @property
+    def is_dummy(self) -> list[bool]:
+        """Return whether the layers of the cache are dummy layers."""
+        return [isinstance(layer, DummyLayer) for layer in self.layers]
 
 
 def get_layer_types_and_kwargs(config: PreTrainedConfig) -> tuple[list[str], list[dict]]:
@@ -1888,10 +2035,16 @@ def get_layer_types_and_kwargs(config: PreTrainedConfig) -> tuple[list[str], lis
             else:
                 layer_types.append("full_attention")
 
-    # Some models have shared layers thus no cache is needed for them (e.g. Gemma3n)
-    num_kv_shared_layers = getattr(config, "num_kv_shared_layers", None)
-    if num_kv_shared_layers is not None and num_kv_shared_layers > 0:
-        layer_types = layer_types[:-num_kv_shared_layers]
+    # Some models implement KV cache sharing between layers (e.g. Gemma4): for layers that consume other layers' KV
+    # cache, we replace their layer type with a "dummy" layer that will never store any cache
+    kv_sharing_modes = getattr(config, "kv_sharing_modes", None)
+    if kv_sharing_modes is not None:
+        layer_types = [
+            "dummy" if mode == "reuse" else layer_type for layer_type, mode in zip(layer_types, kv_sharing_modes)
+        ]
+
+    # Some models may have "moe" or "mlp" as layer_type, for layer that do not need any attention - replace them with "dummy"
+    layer_types = ["dummy" if layer_type in ("moe", "mlp") else layer_type for layer_type in layer_types]
 
     # Prepare additional kwargs that may be needed to __init__ each cache layer
     per_layer_kwargs = []
@@ -1949,9 +2102,9 @@ class DynamicCache(Cache):
     >>> inputs = tokenizer(text="My name is Qwen2", return_tensors="pt")
 
     >>> # Prepare a cache class and pass it to model's forward
-    >>> past_key_values = DynamicCache(config=model.config)
-    >>> outputs = model(**inputs, past_key_values=past_key_values, use_cache=True)
-    >>> outputs.past_key_values # access cache filled with key/values from generation
+    >>> cache = DynamicCache(config=model.config)
+    >>> outputs = model(**inputs, cache=cache, use_cache=True)
+    >>> outputs.cache # access cache filled with key/values from generation
     ```
     """
 
@@ -1988,7 +2141,8 @@ class DynamicCache(Cache):
                         layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor.item()))
                     else:
                         layers.append(DynamicLayer())
-                # Update the layer with the data if any
+                # Update the layer with the data if any. Without a config, layers without data (uninitialized layers
+                # or KV-sharing consumers) are kept as empty `DynamicLayer`
                 if key_states is not None and value_states is not None:
                     _, _ = layers[layer_idx].update(key_states, value_states)
 
@@ -2039,9 +2193,9 @@ class StaticCache(Cache):
     >>> # Prepare a cache class and pass it to model's forward
     >>> # Leave empty space for 10 new tokens, which can be used when calling forward iteratively 10 times to generate
     >>> max_generated_length = inputs.input_ids.shape[1] + 10
-    >>> past_key_values = StaticCache(config=model.config, max_cache_len=max_generated_length)
-    >>> outputs = model(**inputs, past_key_values=past_key_values, use_cache=True)
-    >>> outputs.past_key_values # access cache filled with key/values from generation
+    >>> cache = StaticCache(config=model.config, max_cache_len=max_generated_length)
+    >>> outputs = model(**inputs, cache=cache, use_cache=True)
+    >>> outputs.cache # access cache filled with key/values from generation
     StaticCache()
     ```
     """
@@ -2176,9 +2330,9 @@ class EncoderDecoderCache(Cache):
     >>> # Prepare cache classes for encoder and decoder and pass it to model's forward
     >>> self_attention_cache = DynamicCache(config=self.config)
     >>> cross_attention_cache = DynamicCache(config=self.config)
-    >>> past_key_values = EncoderDecoderCache(self_attention_cache, cross_attention_cache)
-    >>> outputs = model(**inputs, past_key_values=past_key_values, use_cache=True)
-    >>> outputs.past_key_values # access cache filled with key/values from generation
+    >>> cache = EncoderDecoderCache(self_attention_cache, cross_attention_cache)
+    >>> outputs = model(**inputs, cache=cache, use_cache=True)
+    >>> outputs.cache # access cache filled with key/values from generation
     EncoderDecoderCache()
     ```
     """
@@ -2226,7 +2380,7 @@ class EncoderDecoderCache(Cache):
 
     def __len__(self):
         """
-        Support for backwards-compatible `past_key_values` length, e.g. `len(past_key_values)`. This value corresponds
+        Support for backwards-compatible `cache` length, e.g. `len(cache)`. This value corresponds
         to the number of layers in the model.
         """
         return len(self.self_attention_cache)
@@ -2287,6 +2441,14 @@ class EncoderDecoderCache(Cache):
         return self.self_attention_cache.is_sliding
 
     @property
+    def is_linear(self):
+        return self.self_attention_cache.is_linear
+
+    @property
+    def is_dummy(self):
+        return self.self_attention_cache.is_dummy
+
+    @property
     def is_compileable(self) -> bool:
         return self.self_attention_cache.is_compileable
 
@@ -2294,8 +2456,11 @@ class EncoderDecoderCache(Cache):
     def is_croppable(self) -> bool:
         return self.self_attention_cache.is_croppable
 
-    def activate_past_recording(self):
-        self.self_attention_cache.activate_past_recording()
+    def activate_past_recording(self, **kwargs):
+        self.self_attention_cache.activate_past_recording(**kwargs)
+
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        return self.self_attention_cache.get_recurrent_states_to_keep(layer_idx)
 
 
 # Deprecated alias: SlidingWindowCache was removed in transformers v5. StaticCache is the replacement.
@@ -2332,3 +2497,19 @@ class DFlashCache(DynamicCache):
         # all the kv length is shifted by the previous number of accepted tokens, that will be added to k/v inside the Attention
         kv_length, kv_offset = super().get_mask_sizes(query_length, layer_idx)
         return kv_length + self._previous_number_of_accepted_tokens, kv_offset
+
+
+class KVSharingDict(UserDict[str, tuple[torch.Tensor, ...]]):
+    """
+    A lightweight dict-like container used to share the KV cache between layers. Maps key -> tuple of cache tensors.
+    Inherits from UserDict so it won't trip isinstance(..., dict) and thus it won't be altered by torch's FSDP2 helpers,
+    which would be an issue. It also has a .to() method so that accelerate's `send_to_device` can move it from device to
+    device. Because the device map usually maps contiguous layers to the same device, the .to() method is in-place: this
+    means that once we enter a new layer group on a new device, the shared KV states don't need to be moved again.
+    """
+
+    def to(self, device: torch.device, non_blocking: bool = False) -> "KVSharingDict":
+        keys = list(self.keys())
+        for key in keys:
+            self[key] = tuple(v.to(device, non_blocking=non_blocking) for v in self[key])
+        return self
