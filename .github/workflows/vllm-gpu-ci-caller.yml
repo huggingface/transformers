@@ -1,0 +1,108 @@
+name: vLLM Integration Tests (GPU)
+
+# GPU counterpart of `vllm-ci-caller.yml` (CPU): vLLM tests that use transformers, run on a single A10G (24 GB) with the
+# prebuilt CUDA wheel of the latest vLLM nightly commit and transformers at the run's commit.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - gpu_vllm_ci*
+
+env:
+  # The vLLM prebuilt wheel variant (wheels.vllm.ai/nightly/<variant>) and the PyTorch wheel index of torch. vLLM's
+  # nightly CUDA 13 wheels are cu132 (`cu130` is no longer updated); the runners' driver (580, CUDA 13.0) runs CUDA 13.2
+  # binaries through CUDA minor version compatibility.
+  VLLM_WHEEL_VARIANT: cu132
+  HF_HOME: /mnt/cache
+
+permissions: {}
+
+jobs:
+  # The vLLM commit tested by all the jobs: the latest vLLM commit with a built CUDA wheel (nightly), and its date.
+  find-vllm-commit:
+    name: Find the vLLM commit to test
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      vllm_commit: ${{ steps.find-vllm-commit.outputs.vllm_commit }}
+      vllm_commit_date: ${{ steps.vllm-commit-date.outputs.vllm_commit_date }}
+    steps:
+      - name: Find latest vLLM commit with built CUDA wheel
+        id: find-vllm-commit
+        run: |
+          METADATA=$(curl -fsSL "https://wheels.vllm.ai/nightly/$VLLM_WHEEL_VARIANT/vllm/metadata.json")
+          # path field is like '../../../{full_commit_hash}/{wheel_filename}' relative to nightly/<variant>/vllm/
+          VLLM_COMMIT=$(echo "$METADATA" | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          wheel = next(w for w in data if 'x86_64' in w['platform_tag'])
+          print(wheel['path'].split('/')[3])
+          ")
+          if [[ ! "$VLLM_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: VLLM_COMMIT is not a valid 40-char hex commit hash: $VLLM_COMMIT" >&2
+            exit 1
+          fi
+          echo "vllm_commit=$VLLM_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "vLLM commit: $VLLM_COMMIT"
+
+      - name: Get vLLM commit date
+        id: vllm-commit-date
+        env:
+          VLLM_COMMIT: ${{ steps.find-vllm-commit.outputs.vllm_commit }}
+        run: |
+          # Only the commit itself (no checkout): its date, shown in the report.
+          git init -q vllm
+          git -C vllm fetch -q --depth 1 https://github.com/vllm-project/vllm "$VLLM_COMMIT" || true
+          VLLM_COMMIT_DATE=$(TZ=UTC git -C vllm log -1 --format=%cd --date=format-local:'%Y/%m/%d %H:%M:%S UTC' FETCH_HEAD || true)
+          echo "vllm_commit_date=$VLLM_COMMIT_DATE" >> "$GITHUB_OUTPUT"
+          echo "vLLM commit date: $VLLM_COMMIT_DATE"
+
+  vllm-gpu-test-basic:
+    permissions:
+      contents: read
+    name: "Test vLLM basic correctness and examples (GPU)"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-torch-light
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.VLLM_WHEEL_VARIANT }}
+
+      - name: System info
+        run: |
+          nvidia-smi
+          echo "=== Memory ===" && free -h
+          echo "=== Disk ===" && df -h
+          python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+
+      - name: "Test: basic correctness"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: |
+          pytest -v -s tests/basic_correctness/models/test_basic_correctness.py::test_models
+
+      - name: "Test: test_mapping"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: pytest -v -s tests/models/multimodal/test_mapping.py
+
+      - name: "Example: chat"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: python3 examples/basic/offline_inference/chat.py
