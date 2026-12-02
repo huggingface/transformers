@@ -117,6 +117,7 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
         **kwargs,
     ):
         self._normalize_modules_to_not_convert(model)
+        self.swapped_modules = []  # filled by `quantized_module`, read once after loading
         self.modules_to_not_convert = self.get_modules_to_not_convert(
             model, self.quantization_config.modules_to_not_convert, model._keep_in_fp32_modules
         )
@@ -167,21 +168,20 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
             return None
 
         new_module._hf_quantized_needs_local_tp = True  # ty: ignore[unresolved-attribute]
+        self.swapped_modules = getattr(self, "swapped_modules", []) + [(name, new_module)]
         return new_module
 
     def _process_model_after_weight_loading(self, model: "PreTrainedModel", **kwargs):
-        # A module is swapped to FP8 only when the plan says it is FP8, so a weight still in full precision means the
-        # checkpoint did not quantize it (`ignore`, a partially quantized export...): it runs in full precision
-        from ..integrations.finegrained_fp8 import FP8Linear
-
+        # A module is swapped to FP8 only when the plan says it is FP8, so a parameter still in full precision means
+        # the checkpoint did not quantize it (`ignore`, a partially quantized export...), and it runs in full precision
         full_precision = [
             name
-            for name, module in model.named_modules()
-            if isinstance(module, FP8Linear) and module.weight.element_size() > 1
+            for name, module in getattr(self, "swapped_modules", [])
+            if any(p.element_size() > 1 for p in module.parameters())
         ]
         if full_precision:
             logger.warning_once(
-                f"{len(full_precision)} FP8 module(s) load a full-precision weight, the checkpoint did not quantize "
+                f"{len(full_precision)} FP8 module(s) load full-precision weights, the checkpoint did not quantize "
                 f"them: they run in full precision, e.g. `{full_precision[0]}`."
             )
         return model
