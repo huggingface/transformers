@@ -195,6 +195,10 @@ class XCLIPVisionModelTest(ModelTesterMixin, unittest.TestCase):
     def test_flash_attn_4_inference_equivalence_right_padding(self):
         pass
 
+    @unittest.skip(reason="X-CLIP needs batch size to match frames, can't crop and create new dummy inputs")
+    def test_flash_attn_kernels_inference_equivalence(self):
+        pass
+
     def test_model_get_set_embeddings(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
 

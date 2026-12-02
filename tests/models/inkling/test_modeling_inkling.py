@@ -125,6 +125,17 @@ class InklingTextModelTests(CausalLMModelTest, unittest.TestCase):
         self.assertEqual(weights.dtype, dtype)
         self.assertEqual(gammas.dtype, dtype)
 
+    @require_torch_bf16
+    def test_sdpa_padded_float32_model_under_bfloat16_autocast(self):
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        model = InklingForCausalLM(config).to(torch_device)
+        model.set_attn_implementation("sdpa")
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[0, :2] = 0
+        with torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            logits = model(input_ids, attention_mask=attention_mask).logits
+        self.assertTrue(torch.isfinite(logits).all())
+
     def test_generate_static_cache_matches_dynamic_cache(self):
         """
         Verify that greedy generation with `cache_implementation="static"` succeeds and matches

@@ -24,6 +24,8 @@ from transformers.testing_utils import (
     is_flaky,
     require_flash_attn,
     require_torch_accelerator,
+    set_config_for_less_flaky_test,
+    set_model_for_less_flaky_test,
     slow,
 )
 
@@ -403,6 +405,8 @@ class CausalLMModelTest(
             # Set seed for deterministic test - ensures reproducible model initialization and inputs
             set_seed(42)
             config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            # Norm layers amplify the small eager/FA2 differences when the hidden states of the tiny model are small
+            set_config_for_less_flaky_test(config)
             model = model_class(config)
 
             with tempfile.TemporaryDirectory() as tmpdirname:
@@ -411,9 +415,11 @@ class CausalLMModelTest(
                     tmpdirname, dtype=torch.bfloat16, attn_implementation=attn_implementation
                 )
                 model_fa.to(torch_device)
+                set_model_for_less_flaky_test(model_fa)
 
                 model = model_class.from_pretrained(tmpdirname, dtype=torch.bfloat16, attn_implementation="eager")
                 model.to(torch_device)
+                set_model_for_less_flaky_test(model)
 
                 dummy_input = inputs_dict[model_class.main_input_name]
                 dummy_input = dummy_input.to(torch_device)

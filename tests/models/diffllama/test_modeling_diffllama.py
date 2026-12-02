@@ -18,12 +18,10 @@ import unittest
 
 import pytest
 
-from transformers import AutoTokenizer, BitsAndBytesConfig, DiffLlamaConfig, StaticCache, is_torch_available
+from transformers import AutoTokenizer, DiffLlamaConfig, StaticCache, is_torch_available
 from transformers.testing_utils import (
     backend_empty_cache,
     cleanup,
-    require_bitsandbytes,
-    require_flash_attn,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -300,45 +298,6 @@ class DiffLlamaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
             config = _reinitialize_config(
                 base_config, {"rope_parameters": {"rope_type": "linear"}}
             )  # missing "factor"
-
-    @require_flash_attn
-    @require_torch_accelerator
-    @require_bitsandbytes
-    @pytest.mark.flash_attn_test
-    @slow
-    def test_flash_attn_2_generate_padding_right(self):
-        """
-        Overwriting the common test as the test is flaky on tiny models
-        """
-        model = DiffLlamaForCausalLM.from_pretrained(
-            "kajuma/DiffLlama-0.3B-handcut",
-            quantization_config=BitsAndBytesConfig(load_in_4bit=True),
-            device_map={"": 0},
-        )
-
-        tokenizer = AutoTokenizer.from_pretrained("kajuma/DiffLlama-0.3B-handcut")
-
-        texts = ["hi", "Hello this is a very long sentence"]
-
-        tokenizer.padding_side = "right"
-        tokenizer.pad_token = tokenizer.eos_token
-
-        inputs = tokenizer(texts, return_tensors="pt", padding=True).to(0)
-
-        output_native = model.generate(**inputs, max_new_tokens=20, do_sample=False)
-        output_native = tokenizer.batch_decode(output_native)
-
-        model = DiffLlamaForCausalLM.from_pretrained(
-            "kajuma/DiffLlama-0.3B-handcut",
-            quantization_config=BitsAndBytesConfig(load_in_4bit=True),
-            device_map={"": 0},
-            attn_implementation="flash_attention_2",
-        )
-
-        output_fa_2 = model.generate(**inputs, max_new_tokens=20, do_sample=False)
-        output_fa_2 = tokenizer.batch_decode(output_fa_2)
-
-        self.assertListEqual(output_native, output_fa_2)
 
     @slow
     def test_eager_matches_sdpa_generate(self):

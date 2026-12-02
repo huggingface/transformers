@@ -141,6 +141,14 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 )
                 self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
+    def _count_embed_tokens(self, processor, inputs, modality):
+        if modality != "video":
+            return super()._count_embed_tokens(processor, inputs, modality)
+        # The fixture's `image_seq_len=2` defeats the most-repeated-token heuristic, so count `<image>` directly
+        entries = [entry for row in inputs["text_replacement_offsets"] for entry in row if entry["type"] == modality]
+        replacement_ids = [processor.tokenizer.encode(e["replacement"], add_special_tokens=False) for e in entries]
+        return [ids.count(processor.image_token_id) for ids in replacement_ids]
+
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols):
         text_split_images = []
         for n_h in range(image_rows):

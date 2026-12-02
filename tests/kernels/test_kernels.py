@@ -789,6 +789,14 @@ class TestKernelUtilities(TestCasePlus):
 
 @require_kernels
 class TestAttentionKernelRegistration(TestCasePlus):
+    def setUp(self):
+        super().setUp()
+        # Restore the global attention/mask mappings after each test so registered kernels don't leak into other tests
+        for interface in (ALL_ATTENTION_FUNCTIONS, ALL_MASK_ATTENTION_FUNCTIONS):
+            patcher = patch.dict(interface._global_mapping)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_trust_remote_code_for_attention_kernels(self):
         """
         Test that using an untrusted kernel (any repo outside `kernels-community`) as attention requires
@@ -836,15 +844,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             attn_impl = "org/model"
             load_and_register_attn_kernel(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_load_and_register_named_function_kernel(self):
         def my_attention(*args, **kwargs):
@@ -855,15 +854,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             attn_impl = "org/model:my_func"
             load_and_register_attn_kernel(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_lazy_import_flash_attention_retries_failed_kernel_load(self):
         import transformers.modeling_flash_attention_utils as fa_utils
@@ -896,15 +886,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             # The failed load is not cached: the kernel is loaded and registered on the next call
             fa_utils.lazy_import_flash_attention(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_add_to_mapping_local(self):
         repo_path = "/abs/path/kernel"
