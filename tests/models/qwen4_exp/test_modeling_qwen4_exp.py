@@ -261,25 +261,40 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
         data_collator = DataCollatorWithFlattening(
             return_tensors="pt", return_seq_idx=True, return_flash_attn_kwargs=True
         )
-        pad = config.pad_token_id
-        padded_input_ids = torch.tensor([[pad, 11, 12, 13, 14, 15], [pad, pad, 21, 22, 23, 24]], device=torch_device)
-        attention_mask = torch.tensor([[0, 1, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1]], device=torch_device)
-        position_ids = ((attention_mask == 1).long().cumsum(dim=1) - 1) * (attention_mask == 1).long()
-        padding_free_batch = data_collator([{"input_ids": [11, 12, 13, 14, 15]}, {"input_ids": [21, 22, 23, 24]}])
-        padding_free_batch = {
-            key: value.to(torch_device) if torch.is_tensor(value) else value
-            for key, value in padding_free_batch.items()
-        }
+        test_cases = [
+            (
+                torch.tensor([[0, 0, 0, 1, 2, 3], [0, 0, 0, 0, 4, 5]], device=torch_device),
+                torch.tensor([[0, 0, 0, 1, 1, 1], [0, 0, 0, 0, 1, 1]], dtype=torch.long, device=torch_device),
+                [{"input_ids": [1, 2, 3]}, {"input_ids": [4, 5]}],
+            ),
+            (
+                torch.tensor([[0, 1, 2, 3, 4, 5], [0, 0, 0, 0, 0, 6]], device=torch_device),
+                torch.tensor([[0, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 1]], dtype=torch.long, device=torch_device),
+                [{"input_ids": [1, 2, 3, 4, 5]}, {"input_ids": [6]}],
+            ),
+        ]
 
-        with torch.no_grad():
-            res_padded = model(
-                input_ids=padded_input_ids, attention_mask=attention_mask, position_ids=position_ids, use_cache=False
-            )
-            res_padfree = model(**padding_free_batch, use_cache=False)
+        for padded_input_ids, attention_mask, features in test_cases:
+            position_ids = ((attention_mask == 1).long().cumsum(dim=1) - 1) * (attention_mask == 1).long()
+            padding_free_batch = data_collator(features)
+            padding_free_batch = {
+                key: value.to(torch_device) if torch.is_tensor(value) else value
+                for key, value in padding_free_batch.items()
+            }
 
-        torch.testing.assert_close(
-            res_padded.logits[attention_mask.bool()], res_padfree.logits[0], atol=1e-5, rtol=1e-5
-        )
+            with torch.no_grad():
+                res_padded = model(
+                    input_ids=padded_input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=False,
+                )
+                res_padfree = model(**padding_free_batch, use_cache=False)
+
+            logits_padded = res_padded.logits[attention_mask.bool()]
+            logits_padfree = res_padfree.logits[0]
+
+            torch.testing.assert_close(logits_padded, logits_padfree, atol=1e-5, rtol=1e-5)
 
     def test_all_layer_types_cached_forward_match_full_forward(self):
         torch.manual_seed(0)
