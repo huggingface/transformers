@@ -52,8 +52,9 @@ def prompt_selections(processor, inputs, row=0):
     """The point and mask selections of a prompt, in order, read from its `grounding_indices`."""
     input_ids, grounding_indices = torch.as_tensor(inputs["input_ids"][row]), inputs["grounding_indices"][row]
     location_id, mask_id = processor.tokenizer.convert_tokens_to_ids([POINT_LOC, SEG_MASK])
-    points = grounding_indices[input_ids == location_id].tolist()
-    masks = grounding_indices[:-1][input_ids[1:] == mask_id, 0].tolist()
+    # Each selection is at the position after its grounding token
+    points = grounding_indices[1:][input_ids[:-1] == location_id].tolist()
+    masks = grounding_indices[input_ids == mask_id, 0].tolist()
     return points, masks
 
 

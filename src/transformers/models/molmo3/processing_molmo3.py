@@ -116,7 +116,7 @@ class Molmo3Processor(ProcessorMixin):
             "mask_indices"}`), or the content of a `points` block (`{"coordinates": [{"mm_ix", "x", "y"}, ...]}`, in
             pixels of the original image; `x_norm` and `y_norm` for fractions of its size, and `time` instead of
             `mm_ix` for a video). [`~ProcessorMixin.apply_chat_template`] collects them from the chat. They become
-            `grounding_indices`: each selection at the position of its grounding token, -1 elsewhere.
+            `grounding_indices`: each selection at the position after its grounding token, -1 elsewhere.
         """
         if text is None and grounding is not None:
             raise ValueError("`grounding` cannot be set without `text`")
@@ -381,7 +381,8 @@ class Molmo3Processor(ProcessorMixin):
         return visuals
 
     def _get_grounding_indices(self, input_ids, grounding: list[list[dict]] | None, visuals: list[list[dict]]):
-        """The `(pooled_patch_index, subpatch_index, location)` at each grounding token of each prompt, -1 elsewhere."""
+        """The `(pooled_patch_index, subpatch_index, location)` selected by each grounding token of each prompt, at the
+        position after it (where the model adds it to the embedding), -1 elsewhere."""
         tokenizer = self.tokenizer
         patch_token_ids = torch.tensor(
             [tokenizer.point_patch_token_id, tokenizer.center_patch_token_id, tokenizer.corresponding_patch_token_id]
@@ -427,6 +428,8 @@ class Molmo3Processor(ProcessorMixin):
             prompt_indices[is_subpatch, :2] = point_indices[:, :2]
             prompt_indices[is_location] = point_indices
             prompt_indices[is_mask, 0] = torch.tensor(mask_indices, dtype=torch.long)
+            # Each selection is fed into the token after its grounding token
+            prompt_indices = F.pad(prompt_indices[:-1], (0, 0, 1, 0), value=-1)
             grounding_indices.append(prompt_indices.tolist())
         return grounding_indices
 

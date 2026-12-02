@@ -321,6 +321,42 @@ class Molmo3GenerationMixin(GenerationMixin):
             grounding = [Molmo3GroundingOutput([], [], []) for _ in range(output.sequences.shape[0])]
         return Molmo3GenerateOutput(**output, grounding=grounding)
 
+    def prepare_inputs_for_generation(
+        self,
+        input_ids: torch.LongTensor,
+        inputs_embeds: torch.Tensor | None = None,
+        is_first_iteration: bool | None = False,
+        **kwargs,
+    ):
+        model_inputs = super().prepare_inputs_for_generation(
+            input_ids, inputs_embeds=inputs_embeds, is_first_iteration=is_first_iteration, **kwargs
+        )
+        if is_first_iteration and model_inputs.get("inputs_embeds") is not None and input_ids.shape[1] > 0:
+            # `GenerationMixin` drops `input_ids` when prefilling from `inputs_embeds`, but the grounding head reads the
+            # positions of the image tokens from them
+            model_inputs["input_ids"] = input_ids[:, -model_inputs["inputs_embeds"].shape[1] :]
+        if is_first_iteration or not model_inputs.get("use_cache", True):
+            # The block mask reads them by position, so a prefill chunk needs them from the start of the sequence
+            model_inputs["mm_token_type_ids"] = kwargs.get("mm_token_type_ids")
+            return model_inputs
+
+        # Only the prompt has image tokens and grounding selections. At a decoding step, the selection of the previous
+        # token comes from the grounding state and is added to the embedding of the current token.
+        model_inputs["mm_token_type_ids"] = None
+        model_inputs.pop("image_position_ids", None)
+        model_inputs.pop("grounding_indices", None)
+        grounding_state = kwargs.get("grounding_state")
+        if grounding_state is not None and grounding_state.last_grounding_indices is not None:
+            image_encoder_output = grounding_state.image_encoder_output
+            model_inputs["inputs_embeds"] = self.model.grounding_embed(
+                self.get_input_embeddings()(model_inputs["input_ids"]),
+                grounding_state.last_grounding_indices[:, None],
+                image_encoder_output.pooled_patch_features,
+                image_encoder_output.subpatch_features,
+                image_encoder_output.pooled_patch_offsets,
+            )
+        return model_inputs
+
     @torch.no_grad()
     def update_grounding_state(self, outputs, state: Molmo3GroundingState) -> None:
         """Resolve the last input token and record its selections before constraining the next token's logits."""

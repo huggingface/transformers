@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-30.*
+*This model was contributed to Hugging Face Transformers on 2026-12-02.*
 
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
@@ -125,8 +125,8 @@ images and processor settings. A prompt formatted with `tokenize=False` loses it
 to the processor instead, one list per text (`processor(text=[prompt], images=..., grounding=[[answer["grounding"]]])`).
 
 The processor gives the model these indices as `grounding_indices`, of shape `(batch_size, sequence_length, 3)`: the
-`(pooled_patch_index, subpatch_index, location)` selected at each grounding token of the prompt, and -1 elsewhere. The
-model adds each selection to the embedding of the token after it.
+`(pooled_patch_index, subpatch_index, location)` selected by each grounding token of the prompt, at the position of the
+token after it, and -1 elsewhere. The model adds each selection to the embedding at its position.
 
 ### Points in the prompt
 

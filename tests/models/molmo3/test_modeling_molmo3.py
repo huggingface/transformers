@@ -506,8 +506,8 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             self.assertEqual(scores[2, config.seg_mask_id].item(), -torch.inf)
 
     def test_prompt_points_and_masks(self):
-        """The selection of each grounding token of the prompt, from `grounding_indices`, is added to the embedding of
-        the token after it."""
+        """The selection of each grounding token of the prompt, from `grounding_indices` at the position after it, is
+        added to the embedding of that position."""
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = Molmo3ForConditionalGeneration(config).to(torch_device).eval()
         num_image_tokens = self.model_tester.num_image_tokens
@@ -529,12 +529,12 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(grounding)], -1)
         inputs["mm_token_type_ids"] = torch.cat([inputs["mm_token_type_ids"], torch.zeros_like(grounding)], -1)
         grounding_indices = torch.full((*inputs["input_ids"].shape, 3), -1, device=torch_device)
-        grounding_indices[0, -6] = torch.tensor([3, -1, -1])
-        grounding_indices[0, -4] = torch.tensor([1, -1, -1])
-        grounding_indices[0, -3] = torch.tensor([1, 0, -1])
-        grounding_indices[0, -2] = torch.tensor([1, 0, 2])
+        grounding_indices[0, -5] = torch.tensor([3, -1, -1])
+        grounding_indices[0, -3] = torch.tensor([1, -1, -1])
+        grounding_indices[0, -2] = torch.tensor([1, 0, -1])
+        grounding_indices[0, -1] = torch.tensor([1, 0, 2])
         other_mask = grounding_indices.clone()
-        other_mask[0, -6, 0] = 4
+        other_mask[0, -5, 0] = 4
         with torch.no_grad():
             logits = model(**inputs, grounding_indices=grounding_indices).logits
             other = model(**inputs, grounding_indices=other_mask).logits
@@ -823,7 +823,9 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
         )
         is_location = inputs["input_ids"][0] == self.processor.tokenizer.convert_tokens_to_ids("<|POINT_LOC|>")
-        self.assertEqual(inputs["grounding_indices"][0][is_location].tolist(), [[308, 3, 4], [320, 2, 6], [665, 2, 5]])
+        self.assertEqual(
+            inputs["grounding_indices"][0][1:][is_location[:-1]].tolist(), [[308, 3, 4], [320, 2, 6], [665, 2, 5]]
+        )
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
 
         EXPECTED_LOGITS = Expectations(

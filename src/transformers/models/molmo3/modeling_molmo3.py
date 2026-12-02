@@ -31,7 +31,6 @@ from ...activations import ACT2FN
 from ...backbone_utils import filter_output_hidden_states
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
-from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
@@ -991,81 +990,59 @@ class Molmo3GroundingEmbedding(nn.Module):
     def forward(
         self,
         inputs_embeds: torch.Tensor,
-        input_ids: torch.Tensor,
         grounding_indices: torch.Tensor,
         image_features: torch.Tensor,
         subpatch_features: torch.Tensor,
         pooled_patch_offsets: torch.Tensor,
-        is_prefill: bool,
     ) -> torch.Tensor:
         """Adds the selection of each grounding token to the embedding of the token that follows it.
 
         A point is a patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`) followed by
         `<|POINT_SUBPATCH|><|POINT_LOC|>`, which select a pooled patch `k`, a subpatch `s` in it and a location `c` in
         that subpatch. A mask is a patch token followed by `<|SEG_MASK|>`, anchored on the pooled patch it selects. A
-        patch token followed by neither ends a list of points or masks and selects nothing. At each grounding token,
-        `grounding_indices` holds what is selected up to that token, and -1 elsewhere. The token after each grounding
-        token gets the pooled patch features, the subpatch embedding or the location embedding of its selection:
+        patch token followed by neither ends a list of points or masks and selects nothing. `grounding_indices` holds,
+        at the token after each grounding token, what is selected up to that grounding token, and -1 elsewhere. Which
+        indices are set determines what is added:
 
         ```
         input_ids            <|POINT_PATCH|>   <|POINT_SUBPATCH|>        <|POINT_LOC|>            1
-        grounding_indices    (k, -1, -1)       (k, s, -1)                (k, s, c)                (-1, -1, -1)
+        grounding_indices    (-1, -1, -1)      (k, -1, -1)               (k, s, -1)               (k, s, c)
         added                                  + pooled patch features   + subpatch embedding     + location embedding
 
         input_ids            <|POINT_PATCH|>   <|SEG_MASK|>
-        grounding_indices    (k, -1, -1)       (-1, -1, -1)
+        grounding_indices    (-1, -1, -1)      (k, -1, -1)
         added                                  + pooled patch features
         ```
 
         Args:
             inputs_embeds (`torch.Tensor` of shape `(batch_size, sequence_length, hidden_size)`):
                 Input embeddings, with the image features already scattered into the image tokens.
-            input_ids (`torch.Tensor` of shape `(batch_size, sequence_length)`):
-                The prompt tokens at prefill or the last processed token of each sequence at a decoding step.
             grounding_indices (`torch.Tensor` of shape `(batch_size, sequence_length, 3)`):
-                The selections at the corresponding positions of `input_ids`.
+                The selection of the previous token at each position.
             image_features (`torch.Tensor` of shape `(num_image_tokens, hidden_size)`):
                 Features of the pooled patches of all sequences, concatenated.
             subpatch_features (`torch.Tensor` of shape `(batch_size, num_pooled_patches, num_subpatches, subpatch_hidden_size)`):
                 Features of the subpatches of each pooled patch.
             pooled_patch_offsets (`torch.Tensor` of shape `(batch_size,)`):
                 Index in `image_features` of the first pooled patch of each sequence.
-            is_prefill (`bool`):
-                At prefill each selection contributes to the next prompt position. During decoding the previous
-                token's selection contributes to the current position.
         """
-        if is_prefill:
-            input_ids = F.pad(input_ids[:, :-1], (1, 0), value=-1)
-            grounding_indices = F.pad(grounding_indices[:, :-1], (0, 0, 1, 0), value=-1)
-
-        pooled_patch_mask, subpatch_mask, location_mask = self.get_grounding_masks(input_ids, grounding_indices)
-        pooled_patch_index, subpatch_index, location = grounding_indices.unbind(-1)
+        pooled_patch_indices, subpatch_indices, location_indices = grounding_indices.unbind(-1)
         inputs_embeds = inputs_embeds.clone()
 
-        batch_idx, seq_idx = pooled_patch_mask.nonzero(as_tuple=True)
-        features = image_features[pooled_patch_offsets[batch_idx] + pooled_patch_index[batch_idx, seq_idx]]
+        batch_idx, seq_idx = ((pooled_patch_indices >= 0) & (subpatch_indices < 0)).nonzero(as_tuple=True)
+        features = image_features[pooled_patch_offsets[batch_idx] + pooled_patch_indices[batch_idx, seq_idx]]
         inputs_embeds[batch_idx, seq_idx] += features.to(inputs_embeds.dtype)
 
-        batch_idx, seq_idx = subpatch_mask.nonzero(as_tuple=True)
+        batch_idx, seq_idx = ((subpatch_indices >= 0) & (location_indices < 0)).nonzero(as_tuple=True)
         features = subpatch_features[
-            batch_idx, pooled_patch_index[batch_idx, seq_idx], subpatch_index[batch_idx, seq_idx]
+            batch_idx, pooled_patch_indices[batch_idx, seq_idx], subpatch_indices[batch_idx, seq_idx]
         ]
         inputs_embeds[batch_idx, seq_idx] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
 
-        batch_idx, seq_idx = location_mask.nonzero(as_tuple=True)
-        features = self.location_embedding(location[batch_idx, seq_idx])
+        batch_idx, seq_idx = (location_indices >= 0).nonzero(as_tuple=True)
+        features = self.location_embedding(location_indices[batch_idx, seq_idx])
         inputs_embeds[batch_idx, seq_idx] += features.to(inputs_embeds.dtype)
         return inputs_embeds
-
-    def get_grounding_masks(
-        self, input_ids: torch.Tensor, grounding_indices: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        pooled_patch_index, _, location = grounding_indices.unbind(-1)
-        is_selected = pooled_patch_index >= 0
-        pooled_patch_mask = is_patch_token(input_ids, self.config) & is_selected
-        subpatch_mask = (input_ids == self.config.point_subpatch_id) & is_selected
-        location_mask = (input_ids == self.config.point_loc_id) & (location >= 0)
-        return pooled_patch_mask, subpatch_mask, location_mask
 
 
 def apply_grounding_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -1549,9 +1526,9 @@ class Molmo3Model(Molmo3PreTrainedModel):
         image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the image crops or video frames.
         grounding_indices (`torch.LongTensor` of shape `(batch_size, sequence_length, 3)`, *optional*):
-            The `(pooled_patch_index, subpatch_index, location)` selected at each grounding token of `input_ids`, -1
-            elsewhere (see [`Molmo3GroundingEmbedding.forward`]). The processor computes them for the points and masks
-            of the prompt. Each selection is added to the embedding of the token after it.
+            The `(pooled_patch_index, subpatch_index, location)` selected by the grounding token before each position,
+            -1 elsewhere (see [`Molmo3GroundingEmbedding.forward`]). Each selection is added to the embedding at its
+            position. The processor computes them for the points and masks of the prompt.
         grounding_state (`Molmo3GroundingState`, *optional*):
             The pointing and segmentation state of a generation, created by [`~Molmo3ForConditionalGeneration.generate`].
             The forward pass returns the grounding image features at prefill and the queries for the last token.
@@ -1562,8 +1539,6 @@ class Molmo3Model(Molmo3PreTrainedModel):
             raise ValueError("You must specify input_ids, inputs_embeds, or both")
         if pixel_values is not None and mm_encoder_outputs is not None:
             raise ValueError("You cannot specify both pixel_values and mm_encoder_outputs at the same time")
-        if grounding_indices is not None and input_ids is None:
-            raise ValueError("grounding_indices need input_ids to locate the grounding tokens")
 
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
@@ -1601,25 +1576,8 @@ class Molmo3Model(Molmo3PreTrainedModel):
 
             if grounding_indices is not None:
                 inputs_embeds = self.grounding_embed(
-                    inputs_embeds,
-                    input_ids,
-                    grounding_indices,
-                    image_features,
-                    subpatch_features,
-                    pooled_patch_offsets,
-                    is_prefill=True,
+                    inputs_embeds, grounding_indices, image_features, subpatch_features, pooled_patch_offsets
                 )
-        elif grounding_state is not None and grounding_state.last_input_ids is not None:
-            image_encoder_output = grounding_state.image_encoder_output
-            inputs_embeds = self.grounding_embed(
-                inputs_embeds,
-                grounding_state.last_input_ids[:, None],
-                grounding_state.last_grounding_indices[:, None],
-                image_encoder_output.pooled_patch_features,
-                image_encoder_output.subpatch_features,
-                image_encoder_output.pooled_patch_offsets,
-                is_prefill=False,
-            )
 
         mask_kwargs = {
             "config": self.config.get_text_config(),
@@ -1778,9 +1736,9 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, Molmo3GenerationMixi
         image_position_ids (`torch.Tensor` of shape `(num_crops, num_patches, 3)`, *optional*):
             The (time, row, column) position of each ViT patch of the image crops or video frames.
         grounding_indices (`torch.LongTensor` of shape `(batch_size, sequence_length, 3)`, *optional*):
-            The `(pooled_patch_index, subpatch_index, location)` selected at each grounding token of `input_ids`, -1
-            elsewhere (see [`Molmo3GroundingEmbedding.forward`]). The processor computes them for the points and masks
-            of the prompt. Each selection is added to the embedding of the token after it.
+            The `(pooled_patch_index, subpatch_index, location)` selected by the grounding token before each position,
+            -1 elsewhere (see [`Molmo3GroundingEmbedding.forward`]). Each selection is added to the embedding at its
+            position. The processor computes them for the points and masks of the prompt.
         grounding_state (`Molmo3GroundingState`, *optional*):
             The pointing and segmentation state of a generation, created by [`~Molmo3ForConditionalGeneration.generate`].
             The forward pass returns the grounding image features at prefill and the queries for the last token.
@@ -1842,36 +1800,6 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, Molmo3GenerationMixi
             image_outputs=outputs.image_outputs,
             grounding_outputs=outputs.grounding_outputs,
         )
-
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
-    def prepare_inputs_for_generation(
-        self, input_ids, inputs_embeds=None, use_cache=True, is_first_iteration=False, **kwargs
-    ):
-        model_inputs = GenerationMixin.prepare_inputs_for_generation(
-            self,
-            input_ids,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            is_first_iteration=is_first_iteration,
-            **kwargs,
-        )
-        if is_first_iteration and model_inputs.get("inputs_embeds") is not None and input_ids.shape[1] > 0:
-            # `GenerationMixin` drops `input_ids` when prefilling from `inputs_embeds`, but the grounding head reads the
-            # positions of the image tokens from them
-            model_inputs["input_ids"] = input_ids[:, -model_inputs["inputs_embeds"].shape[1] :]
-        if is_first_iteration or not use_cache:
-            # The block mask reads them by position, so a prefill chunk needs them from the start of the sequence
-            model_inputs["mm_token_type_ids"] = kwargs.get("mm_token_type_ids")
-        else:
-            model_inputs["mm_token_type_ids"] = None
-        if not is_first_iteration and use_cache:
-            # Only read at prefill
-            for key in (
-                "image_position_ids",
-                "grounding_indices",
-            ):
-                model_inputs.pop(key, None)
-        return model_inputs
 
     @staticmethod
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
