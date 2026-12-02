@@ -748,7 +748,11 @@ class ProcessorMixin(PushToHubMixin):
         )
         # Marked control tokens are user text: they don't count as mm placeholders
         unmarked_text = text
-        if kwargs.get("sanitize_control_tokens") and text is not None:
+        text_kwargs = kwargs.get("text_kwargs")
+        if (
+            kwargs.get("sanitize_control_tokens")
+            or (isinstance(text_kwargs, dict) and text_kwargs.get("sanitize_control_tokens"))
+        ) and text is not None:
             unmarked_text = [_MARKED_RE.sub("", sample) for sample in (text if isinstance(text, list) else [text])]
         self.validate_inputs(images=images, text=unmarked_text, videos=videos, audio=audio, **kwargs)
 
@@ -2280,6 +2284,17 @@ class ProcessorMixin(PushToHubMixin):
         # It's a template string, render it directly
         return chat_template
 
+    @staticmethod
+    def _set_processor_kwarg(processor_kwargs: dict, key: str, value, modality_key: str) -> None:
+        """Set an internal kwarg without colliding with a caller-provided nested modality dict."""
+        modality_kwargs = processor_kwargs.get(modality_key)
+        if isinstance(modality_kwargs, dict) and key in modality_kwargs:
+            # Preserve caller-provided flat+nested duplicates so `_merge_kwargs` still raises `ValueError`.
+            if key not in processor_kwargs:
+                modality_kwargs[key] = value
+        else:
+            processor_kwargs[key] = value
+
     def _prepare_processor_kwargs(
         self,
         chat_template: str,
@@ -2295,11 +2310,15 @@ class ProcessorMixin(PushToHubMixin):
         template_kwargs = _get_template_variables(chat_template)
         processor_kwargs_from_kwargs = {k: v for k, v in kwargs.items() if k not in template_kwargs}
         if processor_kwargs_from_kwargs:
-            processor_kwargs = processor_kwargs.copy()
             logger.warning(
                 "Kwargs passed to `processor.__call__` have to be in `processor_kwargs` dict, not in `**kwargs`"
             )
-            processor_kwargs.update(processor_kwargs_from_kwargs)
+
+        # Copy caller-owned outer and nested dicts so internal normalization never mutates them.
+        processor_kwargs = {
+            k: v.copy() if isinstance(v, dict) else v
+            for k, v in {**processor_kwargs, **processor_kwargs_from_kwargs}.items()
+        }
 
         # Check if tokenizer is fast - use backend attribute if available, otherwise fall back to class name
         is_tokenizers_fast = False
@@ -2325,8 +2344,8 @@ class ProcessorMixin(PushToHubMixin):
                     "If the error persists, open an issue to support a Fast tokenizer for your model."
                 )
             # force offset mapping so we can infer token boundaries
-            processor_kwargs["return_offsets_mapping"] = True
-            processor_kwargs["return_text_replacement_offsets"] = True
+            self._set_processor_kwarg(processor_kwargs, "return_offsets_mapping", True, "text_kwargs")
+            self._set_processor_kwarg(processor_kwargs, "return_text_replacement_offsets", True, "text_kwargs")
 
         return processor_kwargs
 
@@ -2489,7 +2508,7 @@ class ProcessorMixin(PushToHubMixin):
             conversations, tools, documents, kwargs = self.tokenizer._mark_chat_inputs(
                 chat_template, conversations, tools, documents, kwargs, tokenize, return_assistant_tokens_mask
             )
-            processor_kwargs["sanitize_control_tokens"] = True
+            self._set_processor_kwarg(processor_kwargs, "sanitize_control_tokens", True, "text_kwargs")
 
         template_kwargs = {**self.tokenizer.special_tokens_map, **kwargs}
         prompt, generation_indices = render_jinja_template(
@@ -2514,12 +2533,15 @@ class ProcessorMixin(PushToHubMixin):
             # tokenizers). No warning is raised: it would flood the command line with nothing actionable for users.
             single_prompt = prompt[0] if is_batched else prompt
             if self.tokenizer.bos_token is not None and single_prompt.startswith(self.tokenizer.bos_token):
-                processor_kwargs["add_special_tokens"] = False
+                self._set_processor_kwarg(processor_kwargs, "add_special_tokens", False, "text_kwargs")
 
             # Always sample frames by default unless explicitly set to `False` by users. If users do not pass
             # `num_frames`/`fps` sampling should not done for BC.
-            if "do_sample_frames" not in processor_kwargs and (
-                processor_kwargs.get("fps") is not None or processor_kwargs.get("num_frames") is not None
+            videos_kwargs = processor_kwargs.get("videos_kwargs")
+            if (
+                "do_sample_frames" not in processor_kwargs
+                and not (isinstance(videos_kwargs, dict) and "do_sample_frames" in videos_kwargs)
+                and (processor_kwargs.get("fps") is not None or processor_kwargs.get("num_frames") is not None)
             ):
                 processor_kwargs["do_sample_frames"] = True
 
@@ -2527,7 +2549,23 @@ class ProcessorMixin(PushToHubMixin):
             # NOTE: in `elif` branch we need to use processor default for `assistant_masks` to be
             # same type as other keys but fine for now as it has been broken for a while
             if return_tensors != "auto":
-                processor_kwargs["return_tensors"] = return_tensors
+                modality_keys = ("text_kwargs", "images_kwargs", "videos_kwargs", "audio_kwargs")
+                nested_return_tensors = [
+                    processor_kwargs[m]["return_tensors"]
+                    for m in modality_keys
+                    if isinstance(processor_kwargs.get(m), dict) and "return_tensors" in processor_kwargs[m]
+                ]
+                if nested_return_tensors:
+                    # Drop redundant matching nested `return_tensors` unless user also passed flat kwargs.
+                    if "return_tensors" not in processor_kwargs and all(
+                        v == return_tensors for v in nested_return_tensors
+                    ):
+                        for m in modality_keys:
+                            if isinstance(processor_kwargs.get(m), dict):
+                                processor_kwargs[m].pop("return_tensors", None)
+                    processor_kwargs.setdefault("return_tensors", return_tensors)
+                else:
+                    processor_kwargs["return_tensors"] = return_tensors
             else:
                 return_tensors = None
 

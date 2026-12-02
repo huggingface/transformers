@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import unittest
 
 from transformers import TokenizersBackend
 from transformers.processing_utils import ProcessingKwargs, ProcessorMixin
-from transformers.testing_utils import CaptureLogger, require_tokenizers
-from transformers.utils import logging
+from transformers.testing_utils import CaptureLogger, require_tokenizers, require_torch
+from transformers.utils import is_torch_available, logging
+
+
+if is_torch_available():
+    import torch
 
 
 class DummyProcessingKwargs(ProcessingKwargs, total=False):
@@ -207,3 +212,241 @@ class ProcessorMixinTest(unittest.TestCase):
         with CaptureLogger(logger) as caplog:
             processor._merge_kwargs(text_kwargs={"unknown_kwarg": True})
         self.assertEqual(caplog.out, "")
+
+
+class _RecordingProcessor(ProcessorMixin):
+    def __init__(self, tokenizer, chat_template=None):
+        self.last_merged_kwargs = None
+        super().__init__(tokenizer=tokenizer, chat_template=chat_template or tokenizer.chat_template)
+
+    def _merge_kwargs(self, *args, **kwargs):
+        merged = super()._merge_kwargs(*args, **kwargs)
+        self.last_merged_kwargs = merged
+        return merged
+
+
+@require_tokenizers
+class ApplyChatTemplateKwargsTest(unittest.TestCase):
+    CHAT_TEMPLATE = (
+        "{{ bos_token }}"
+        "{% for message in messages %}"
+        "{% if message['role'] == 'assistant' %}"
+        "<|assistant|> {% generation %}{{ message['content'] }}{% endgeneration %} <|end|> "
+        "{% else %}"
+        "<|{{ message['role'] }}|> {{ message['content'] }} <|end|> "
+        "{% endif %}"
+        "{% endfor %}"
+    )
+
+    def setUp(self):
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+
+        vocab = {
+            "<unk>": 0,
+            "<s>": 1,
+            "</s>": 2,
+            "<pad>": 3,
+            "<|user|>": 4,
+            "<|assistant|>": 5,
+            "<|end|>": 6,
+            "hello": 7,
+            "hi": 8,
+            "world": 9,
+        }
+        backend_tokenizer = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+        backend_tokenizer.pre_tokenizer = Whitespace()
+
+        tokenizer = TokenizersBackend(
+            tokenizer_object=backend_tokenizer,
+            bos_token="<s>",
+            eos_token="</s>",
+            unk_token="<unk>",
+            pad_token="<pad>",
+            chat_template=self.CHAT_TEMPLATE,
+        )
+        self.processor = _RecordingProcessor(tokenizer=tokenizer)
+        self.conversation = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi world"}]
+        self.conversations = [self.conversation]
+
+    def test_apply_chat_template_nested_add_special_tokens_and_padding(self):
+        baseline = self.processor.apply_chat_template(
+            self.conversation, tokenize=True, return_dict=True, processor_kwargs={"add_special_tokens": False}
+        )
+        expected_ids = baseline["input_ids"]
+        self.assertEqual(expected_ids[0], self.processor.tokenizer.bos_token_id)
+
+        for kwargs in (
+            {"text_kwargs": {"add_special_tokens": False}},
+            {"text_kwargs": {"add_special_tokens": True}},
+            {"text_kwargs": {"padding": False}},
+        ):
+            out = self.processor.apply_chat_template(
+                self.conversation, tokenize=True, return_dict=True, processor_kwargs=kwargs
+            )
+            self.assertEqual(out["input_ids"], expected_ids)
+
+    @require_torch
+    def test_apply_chat_template_nested_return_tensors(self):
+        baseline = self.processor.apply_chat_template(
+            self.conversation, tokenize=True, return_dict=True, return_tensors="pt"
+        )
+        for modality_key in ("text_kwargs", "images_kwargs"):
+            out = self.processor.apply_chat_template(
+                self.conversation,
+                tokenize=True,
+                return_dict=True,
+                return_tensors="pt",
+                processor_kwargs={modality_key: {"return_tensors": "pt"}},
+            )
+            self.assertIsInstance(out["input_ids"], torch.Tensor)
+            self.assertTrue(torch.equal(out["input_ids"], baseline["input_ids"]))
+
+    def test_apply_chat_template_nested_offsets_and_assistant_mask(self):
+        baseline = self.processor.apply_chat_template(
+            self.conversations, tokenize=True, return_dict=True, return_assistant_tokens_mask=True
+        )
+        for kwargs in (
+            {"text_kwargs": {"return_offsets_mapping": True}},
+            {"text_kwargs": {"return_offsets_mapping": False}},
+            {"text_kwargs": {"return_text_replacement_offsets": True}},
+        ):
+            out = self.processor.apply_chat_template(
+                self.conversations,
+                tokenize=True,
+                return_dict=True,
+                return_assistant_tokens_mask=True,
+                processor_kwargs=kwargs,
+            )
+            self.assertEqual(out["input_ids"], baseline["input_ids"])
+            self.assertEqual(out["assistant_masks"], baseline["assistant_masks"])
+            self.assertTrue(self.processor.last_merged_kwargs["text_kwargs"]["return_offsets_mapping"])
+            self.assertEqual(sum(out["assistant_masks"][0]), 2)
+
+        offset_out = self.processor.apply_chat_template(
+            self.conversations,
+            tokenize=True,
+            return_dict=True,
+            processor_kwargs={"text_kwargs": {"return_offsets_mapping": True}},
+        )
+        self.assertEqual(len(offset_out["offset_mapping"][0]), len(baseline["input_ids"][0]))
+
+    @require_torch
+    def test_apply_chat_template_nested_offsets_with_return_tensors_pt(self):
+        out = self.processor.apply_chat_template(
+            self.conversation,
+            tokenize=True,
+            return_dict=True,
+            return_assistant_tokens_mask=True,
+            return_tensors="pt",
+            processor_kwargs={
+                "text_kwargs": {
+                    "add_special_tokens": False,
+                    "return_offsets_mapping": True,
+                    "return_tensors": "pt",
+                }
+            },
+        )
+        self.assertIsInstance(out["input_ids"], torch.Tensor)
+        self.assertIsInstance(out["assistant_masks"], torch.Tensor)
+        self.assertEqual(out["assistant_masks"].shape, out["input_ids"].shape)
+        self.assertEqual(int(out["assistant_masks"].sum().item()), 2)
+
+    def test_apply_chat_template_does_not_mutate_caller_processor_kwargs(self):
+        caller_kwargs = {
+            "text_kwargs": {
+                "padding": False,
+                "add_special_tokens": True,
+                "return_offsets_mapping": False,
+            },
+            "images_kwargs": {"return_tensors": "pt"},
+        }
+        snapshot = copy.deepcopy(caller_kwargs)
+
+        self.processor.apply_chat_template(self.conversations, tokenize=False, processor_kwargs=caller_kwargs)
+        self.assertEqual(caller_kwargs, snapshot)
+
+        for _ in range(2):
+            out = self.processor.apply_chat_template(
+                self.conversations,
+                tokenize=True,
+                return_dict=True,
+                return_assistant_tokens_mask=True,
+                processor_kwargs=caller_kwargs,
+            )
+            self.assertEqual(caller_kwargs, snapshot)
+            self.assertEqual(sum(out["assistant_masks"][0]), 2)
+
+        extra_cases = [
+            ({"sanitize_control_tokens": True}, {"text_kwargs": {"padding": False, "sanitize_control_tokens": True}}),
+            ({"return_assistant_tokens_mask": True}, {}),
+        ]
+        if is_torch_available():
+            extra_cases.append(
+                (
+                    {"return_tensors": "pt"},
+                    {"text_kwargs": {"return_tensors": "pt"}, "images_kwargs": {"return_tensors": "pt"}},
+                )
+            )
+        for extra_call_kwargs, extra_processor_kwargs in extra_cases:
+            expected = copy.deepcopy(extra_processor_kwargs)
+            self.processor.apply_chat_template(
+                self.conversations,
+                tokenize=True,
+                return_dict=True,
+                processor_kwargs=extra_processor_kwargs,
+                **extra_call_kwargs,
+            )
+            self.assertEqual(extra_processor_kwargs, expected)
+
+    def test_apply_chat_template_nested_sanitize_and_videos_do_sample_frames(self):
+        self.processor.apply_chat_template(
+            self.conversation,
+            tokenize=True,
+            sanitize_control_tokens=True,
+            processor_kwargs={
+                "fps": 2,
+                "text_kwargs": {"sanitize_control_tokens": True},
+                "videos_kwargs": {"do_sample_frames": False},
+            },
+        )
+        self.assertTrue(self.processor.last_merged_kwargs["text_kwargs"]["sanitize_control_tokens"])
+        self.assertFalse(self.processor.last_merged_kwargs["videos_kwargs"]["do_sample_frames"])
+
+    def test_apply_chat_template_preserves_user_duplicate_and_conflicting_kwarg_errors(self):
+        cases = [
+            (
+                self.conversation,
+                {},
+                {"add_special_tokens": False, "text_kwargs": {"add_special_tokens": False}},
+            ),
+            (
+                self.conversations,
+                {"return_assistant_tokens_mask": True},
+                {"return_offsets_mapping": True, "text_kwargs": {"return_offsets_mapping": True}},
+            ),
+            (
+                self.conversation,
+                {"return_tensors": "auto"},
+                {"return_tensors": "np", "text_kwargs": {"return_tensors": "np"}},
+            ),
+        ]
+        if is_torch_available():
+            cases.extend(
+                [
+                    (self.conversation, {"return_tensors": "pt"}, {"text_kwargs": {"return_tensors": "np"}}),
+                    (
+                        self.conversation,
+                        {"return_tensors": "pt"},
+                        {"return_tensors": "pt", "text_kwargs": {"return_tensors": "pt"}},
+                    ),
+                ]
+            )
+
+        for conv, call_kwargs, proc_kwargs in cases:
+            with self.subTest(call_kwargs=call_kwargs, proc_kwargs=proc_kwargs):
+                with self.assertRaises(ValueError):
+                    self.processor.apply_chat_template(
+                        conv, tokenize=True, processor_kwargs=proc_kwargs, **call_kwargs
+                    )
