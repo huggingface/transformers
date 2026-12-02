@@ -874,7 +874,6 @@ class StaticCompressedLayer(StaticLayer):
 
 # Compression and sliding-window methods compose through cooperative super() calls
 class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
-class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
     """Fixed-capacity sliding KV and full-context compressed streams."""
 
     is_croppable = True
