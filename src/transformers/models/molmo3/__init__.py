@@ -25,7 +25,6 @@ from ...utils.import_utils import define_import_structure
 
 if TYPE_CHECKING:
     from .configuration_molmo3 import *
-    from .image_processing_molmo3 import *
     from .modeling_molmo3 import *
     from .processing_molmo3 import *
     from .video_processing_molmo3 import *

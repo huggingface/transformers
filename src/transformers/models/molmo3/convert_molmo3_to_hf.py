@@ -26,9 +26,9 @@ import os
 from transformers import (
     AutoTokenizer,
     GenerationConfig,
+    Molmo2ImageProcessor,
     Molmo3Config,
     Molmo3ForConditionalGeneration,
-    Molmo3ImageProcessor,
     Molmo3Processor,
     Molmo3VideoProcessor,
 )
@@ -183,7 +183,7 @@ def convert(input_dir: str, output_dir: str, save_weights: bool = True):
     config.text_config.pad_token_id = tokenizer.pad_token_id
     tokenizer.response_template = RESPONSE_TEMPLATE
     processor = Molmo3Processor(
-        image_processor=Molmo3ImageProcessor(max_crops=processor_config.get("max_crops", 8)),
+        image_processor=Molmo2ImageProcessor(max_crops=processor_config.get("max_crops", 8)),
         video_processor=Molmo3VideoProcessor(
             num_frames=processor_config.get("max_frames", 128), max_fps=processor_config.get("max_fps", 2.0)
         ),
