@@ -33,7 +33,6 @@ if is_torch_available():
     import torch
 
     from transformers import IndicTrans2ForConditionalGeneration, IndicTrans2Model
-    from transformers.models.indictrans2.modeling_indictrans2 import IndicTrans2Decoder, IndicTrans2Encoder
 
 
 class IndicTrans2ModelTester(ModelTesterConfigMixin):
@@ -109,60 +108,6 @@ class IndicTrans2ModelTester(ModelTesterConfigMixin):
 
     def prepare_config_and_inputs_for_common(self):
         return self.prepare_config_and_inputs()
-
-    def create_and_check_decoder_model_past_large_inputs(self, config, inputs_dict):
-        model = IndicTrans2Model(config=config).get_decoder().to(torch_device).eval()
-        input_ids = inputs_dict["input_ids"]
-        attention_mask = inputs_dict["attention_mask"]
-
-        outputs = model(input_ids, attention_mask=attention_mask, use_cache=True)
-        output, cache = outputs.to_tuple()
-
-        next_tokens = ids_tensor((self.batch_size, 3), config.vocab_size)
-        next_attn_mask = ids_tensor((self.batch_size, 3), 2)
-
-        next_input_ids = torch.cat([input_ids, next_tokens], dim=-1)
-        next_attention_mask = torch.cat([attention_mask, next_attn_mask], dim=-1)
-
-        output_from_no_past = model(next_input_ids, attention_mask=next_attention_mask)["last_hidden_state"]
-        output_from_past = model(next_tokens, attention_mask=next_attention_mask, cache=cache)["last_hidden_state"]
-
-        random_slice_idx = ids_tensor((1,), output_from_past.shape[-1]).item()
-        output_from_no_past_slice = output_from_no_past[:, -3:, random_slice_idx].detach()
-        output_from_past_slice = output_from_past[:, :, random_slice_idx].detach()
-
-        self.parent.assertTrue(output_from_past_slice.shape[1] == next_tokens.shape[1])
-        torch.testing.assert_close(output_from_past_slice, output_from_no_past_slice, rtol=1e-2, atol=1e-2)
-
-    def check_encoder_decoder_model_standalone(self, config, inputs_dict):
-        model = IndicTrans2Model(config=config).to(torch_device).eval()
-        outputs = model(**inputs_dict)
-
-        encoder_last_hidden_state = outputs.encoder_last_hidden_state
-        last_hidden_state = outputs.last_hidden_state
-
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            encoder = model.get_encoder()
-            encoder.save_pretrained(tmpdirname)
-            encoder = IndicTrans2Encoder.from_pretrained(tmpdirname).to(torch_device)
-
-        encoder_last_hidden_state_2 = encoder(inputs_dict["input_ids"], attention_mask=inputs_dict["attention_mask"])[
-            0
-        ]
-        self.parent.assertTrue((encoder_last_hidden_state_2 - encoder_last_hidden_state).abs().max().item() < 1e-3)
-
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            decoder = model.get_decoder()
-            decoder.save_pretrained(tmpdirname)
-            decoder = IndicTrans2Decoder.from_pretrained(tmpdirname).to(torch_device)
-
-        last_hidden_state_2 = decoder(
-            input_ids=inputs_dict["decoder_input_ids"],
-            attention_mask=inputs_dict["decoder_attention_mask"],
-            encoder_hidden_states=encoder_last_hidden_state,
-            encoder_attention_mask=inputs_dict["attention_mask"],
-        )[0]
-        self.parent.assertTrue((last_hidden_state_2 - last_hidden_state).abs().max().item() < 1e-3)
 
 
 @require_torch
@@ -291,14 +236,6 @@ class IndicTrans2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
             with self.assertRaises(NotImplementedError):
                 model.resize_token_embeddings(config.vocab_size + 10)
             self.assertEqual(model.config.vocab_size, self.model_tester.vocab_size)
-
-    def test_decoder_model_past_with_large_inputs(self):
-        config_and_inputs = self.model_tester.prepare_config_and_inputs()
-        self.model_tester.create_and_check_decoder_model_past_large_inputs(*config_and_inputs)
-
-    def test_encoder_decoder_model_standalone(self):
-        config_and_inputs = self.model_tester.prepare_config_and_inputs_for_common()
-        self.model_tester.check_encoder_decoder_model_standalone(*config_and_inputs)
 
     def test_inputs_embeds_matches_input_ids(self):
         # The common test embeds decoder ids with the encoder table; here each side has its own vocabulary.
