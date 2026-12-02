@@ -15,6 +15,8 @@
 
 import unittest
 
+import pytest
+
 from transformers import (
     AutoProcessor,
     UnlimitedOcrConfig,
@@ -23,6 +25,7 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    require_flash_attn,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -230,6 +233,9 @@ class UnlimitedOcrModelTest(VLMModelTest, unittest.TestCase):
     def test_manual_forward_static_cache(self):
         self._check_manual_forward_cache(cache_implementation="static")
 
+    @require_flash_attn
+    @require_torch_accelerator
+    @pytest.mark.flash_attn_test
     def test_flash_attention_raises_on_several_tokens_after_prefill(self):
         # Flash Attention attends to the whole forward, so it cannot apply the window to several tokens after the prefill
         config, inputs_dict = self.prepare_config_and_inputs_for_generate()
