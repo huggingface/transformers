@@ -1830,7 +1830,8 @@ class Gemma4TextModel(Gemma4PreTrainedModel):
 
         logits_to_keep = slice(-logits_to_keep, None)
         hidden_states = hidden_states[:, logits_to_keep, :]
-        per_layer_inputs = per_layer_inputs[:, logits_to_keep, :, :]
+        if per_layer_inputs is not None:
+            per_layer_inputs = per_layer_inputs[:, logits_to_keep, :, :]
         position_embeddings = {
             k: (cos[:, logits_to_keep, :], sin[:, logits_to_keep, :]) for k, (cos, sin) in position_embeddings.items()
         }
@@ -2382,9 +2383,15 @@ class Gemma4Model(Gemma4PreTrainedModel):
             inputs_embeds = self.get_input_embeddings()(llm_input_ids)
 
         if per_layer_inputs is None and self.config.get_text_config().hidden_size_per_layer_input:
-            pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
-            multimodal_mask = multimodal_mask.to(inputs_embeds.device)
-            llm_inputs_embeds = torch.where(multimodal_mask[..., None], pad_embedding.view(1, 1, -1), inputs_embeds)
+            llm_inputs_embeds = None
+            # If the ids exist, we don't need the embeds to compute the PLE, and this `if` can cause issues with TP if the
+            # embed_tokens is sharded so we try to skip it
+            if llm_input_ids is None:
+                pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
+                multimodal_mask = multimodal_mask.to(inputs_embeds.device)
+                llm_inputs_embeds = torch.where(
+                    multimodal_mask[..., None], pad_embedding.view(1, 1, -1), inputs_embeds
+                )
             per_layer_inputs = self.language_model.get_per_layer_inputs(llm_input_ids, llm_inputs_embeds)
 
         # Merge text and images
@@ -2436,9 +2443,9 @@ class Gemma4Model(Gemma4PreTrainedModel):
         # Merge text and audio
         audio_outputs = None
         if input_features is not None and input_features_mask is not None:
-            audio_output = self.get_audio_features(input_features, input_features_mask, return_dict=True)
-            audio_features = audio_output.pooler_output
-            audio_mask_from_encoder = audio_output.attention_mask  # True = valid
+            audio_outputs = self.get_audio_features(input_features, input_features_mask, return_dict=True)
+            audio_features = audio_outputs.pooler_output
+            audio_mask_from_encoder = audio_outputs.attention_mask  # True = valid
 
             # Strip padding tokens: only keep real (non-padding) audio soft tokens.
             # audio_mask_from_encoder is True for valid positions, False for padding tokens.
@@ -2700,6 +2707,7 @@ class Gemma4ForConditionalGeneration(Gemma4PreTrainedModel, GenerationMixin):
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             image_outputs=outputs.image_outputs,
+            audio_outputs=outputs.audio_outputs,
             shared_kv_states=outputs.shared_kv_states,
             router_logits=outputs.router_logits,
         )

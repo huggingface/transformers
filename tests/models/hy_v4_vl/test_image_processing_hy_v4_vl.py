@@ -64,6 +64,8 @@ class HYV4VLImageProcessingTester(ImageProcessingTester):
 @require_vision
 @require_torchvision
 class HYV4VLImageProcessorTest(ImageProcessingTestMixin, unittest.TestCase):
+    # Pillow >= 13 can reverse bicubic resize passes, increasing isolated pixel differences.
+    backend_equivalence_atol = 0.5
     test_cast_dtype = True
     image_processor_tester_class = HYV4VLImageProcessingTester
 
