@@ -460,15 +460,8 @@ def dynamic_causal_conv1d_fn(
     hidden_states: torch.Tensor,
     static_weight: torch.Tensor,
     dynamic_weights: torch.Tensor,
-    seq_idx: torch.Tensor | None = None,
     **kwargs,
 ) -> torch.Tensor:
-    if seq_idx is not None:
-        raise ValueError(
-            "`dynamic_causal_conv1d_fn` can't keep packed sequences apart without the `kernels-community/dynamic-conv1d` "
-            "kernel, load the model with `use_kernels=True`."
-        )
-
     batch_size, channels = hidden_states.shape[:2]
     seq_len, num_heads, kernel_size = dynamic_weights.shape[1:]
     weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
