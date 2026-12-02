@@ -3270,6 +3270,38 @@ class TestAttentionImplementation(unittest.TestCase):
 
         self.assertIn("BaseModel does not support Flash Attention yet", str(cm.exception))
 
+    @require_kernels
+    @require_torch_gpu
+    def test_set_flash_kernel_on_sub_config(self):
+        # A Hub kernel set on a sub-config only must be loaded, as when it is passed to `from_pretrained`
+        from transformers import Gemma3Config, Gemma3ForConditionalGeneration
+
+        config = Gemma3Config(
+            text_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 16,
+                "vocab_size": 300,
+            },
+            vision_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "image_size": 28,
+                "patch_size": 14,
+            },
+            mm_tokens_per_image=1,
+        )
+        model = Gemma3ForConditionalGeneration(config)
+        kernel = FLASH_ATTN_KERNEL_FALLBACK["flash_attention_2"]
+        model.set_attn_implementation({"text_config": kernel})
+
+        self.assertEqual(model.config.text_config._attn_implementation, kernel)
+
     def test_registered_experts_implementation_is_valid(self):
         from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
 
