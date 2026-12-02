@@ -119,9 +119,10 @@ class Molmo3VisionText2TextModelTester(VLMModelTester):
     def get_additional_inputs(self, config, input_ids, pixel_values, batch_size: int | None = None):
         batch_size = batch_size if batch_size is not None else input_ids.shape[0]
         grid = self.image_size // self.patch_size
-        pooled = torch.randint(0, grid * grid, (batch_size, self.num_image_tokens, 4), device=torch_device)
-        sample_offsets = (torch.arange(batch_size, device=torch_device) * grid * grid).view(-1, 1, 1)
-        image_token_pooling = (pooled + sample_offsets).view(-1, 4)
+        # The pooling indices of each image index its own patches
+        image_token_pooling = torch.randint(
+            0, grid * grid, (batch_size * self.num_image_tokens, 4), device=torch_device
+        )
         rows, cols = torch.meshgrid(torch.arange(grid), torch.arange(grid), indexing="ij")
         positions = torch.stack([torch.zeros_like(rows), rows, cols], dim=-1).reshape(1, grid * grid, 3)
         mm_token_type_ids = torch.zeros_like(input_ids)
@@ -353,7 +354,8 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         inputs_dict = {
             "pixel_values_videos": inputs_dict["pixel_values"],
             "video_token_pooling": inputs_dict["image_token_pooling"],
-            "video_grids": torch.tensor([[2, 4, 4]] * batch_size, device=torch_device),
+            # One frame per video, as each image of the tester has one crop
+            "video_grids": torch.tensor([[1, 8, 4]] * batch_size, device=torch_device),
             "video_position_ids": inputs_dict["image_position_ids"],
         }
         return config, inputs_dict

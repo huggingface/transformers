@@ -189,6 +189,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         if metadata.duration is None:
             metadata.duration = metadata.total_num_frames / metadata.fps
 
+        # Difference to Molmo2: evenly spaced frames from the first one, without adding the last frame
         if fps is not None:
             target_num_frames = int(metadata.duration * fps)
         else:
@@ -261,7 +262,6 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         # Difference to Molmo2 which doesn't have position ids and layouts
         all_video_position_ids: list[torch.Tensor] = []
         video_layouts: list[dict] = []
-        patch_offset = 0
 
         for video in videos:
             image_grid, patches, pooling_indices = self._build_video_patches(
@@ -284,9 +284,8 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
             # The patches pooled by each token, among the patches of the video
             token_patch_indices = torch.where(pooling_indices >= 0, pooling_indices + frame_offsets, -1)
             token_patch_indices = token_patch_indices.reshape(-1, pooling_indices.shape[-1])
-            all_pooled.append(torch.where(token_patch_indices >= 0, token_patch_indices + patch_offset, -1))
+            all_pooled.append(token_patch_indices)
             all_crops.append(patches)
-            patch_offset += num_frames * patches_per_frame
 
             all_grids.append(torch.tensor([num_frames, image_grid[0], image_grid[1]], dtype=torch.int64))
 

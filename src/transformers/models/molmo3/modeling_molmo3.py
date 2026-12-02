@@ -1453,6 +1453,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
         image_position_ids: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Molmo3ImageFeaturesOutput:
         r"""
@@ -1471,11 +1472,25 @@ class Molmo3Model(Molmo3PreTrainedModel):
         # Difference from Molmo2: position embeddings are added before pooling
         position_embeddings = self.patch_position_embedding(image_position_ids.clamp(min=0))
         patch_features = patch_features + position_embeddings.to(patch_features.dtype)
+        split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
+        # As in Molmo2, the pooling indices of each image index its own patches
+        if image_grids.shape[0] > 1:
+            if image_num_crops is None:
+                raise ValueError(
+                    "`image_num_crops` is required for more than one image, because each image's `image_token_pooling` "
+                    "indexes only that image's patches."
+                )
+            patches_per_image = image_num_crops * pixel_values.shape[-2]
+            offsets = (patches_per_image.cumsum(0) - patches_per_image).repeat_interleave(
+                split_sizes, output_size=image_token_pooling.shape[0]
+            )
+            image_token_pooling = torch.where(
+                image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
+            )
         pooled_features = self.multi_modal_projector(patch_features, image_token_pooling).last_hidden_state
-        split_sizes = (image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]).tolist()
         return Molmo3ImageFeaturesOutput(
             last_hidden_state=image_outputs.last_hidden_state,
-            pooler_output=torch.split(pooled_features, split_sizes),
+            pooler_output=torch.split(pooled_features, split_sizes.tolist()),
             hidden_states=image_outputs.hidden_states,
             attentions=image_outputs.attentions,
             patch_features=patch_features,
@@ -1561,6 +1576,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
                 image_token_pooling=image_token_pooling,
                 image_grids=image_grids,
                 image_position_ids=image_position_ids,
+                image_num_crops=image_num_crops,
                 return_dict=True,
             )
         image_outputs = mm_encoder_outputs.get("image")
@@ -1672,7 +1688,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
         num_frames, rows, cols = video_grids.unbind(-1)
         image_grids = torch.stack([num_frames * rows, cols, torch.zeros_like(cols), torch.zeros_like(cols)], dim=-1)
         return self.get_image_features(
-            pixel_values_videos, video_token_pooling, image_grids, video_position_ids, **kwargs
+            pixel_values_videos, video_token_pooling, image_grids, video_position_ids, num_frames, **kwargs
         )
 
 
@@ -1706,6 +1722,7 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, Molmo3GenerationMixi
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
         image_position_ids: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
@@ -1713,7 +1730,7 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, Molmo3GenerationMixi
             The (time, row, column) position of each ViT patch.
         """
         return self.model.get_image_features(
-            pixel_values, image_token_pooling, image_grids, image_position_ids, **kwargs
+            pixel_values, image_token_pooling, image_grids, image_position_ids, image_num_crops, **kwargs
         )
 
     @auto_docstring

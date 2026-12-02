@@ -256,14 +256,11 @@ class Molmo3Processor(ProcessorMixin):
         device = pixel_values_per_visual[0].device
         num_subpatches = max(layout["token_patch_indices"].shape[-1] for layout in chain.from_iterable(layouts))
         token_pooling_per_visual = []
-        patch_offset = 0
-        for pixel_values, layout in zip(pixel_values_per_visual, chain.from_iterable(layouts)):
+        for layout in chain.from_iterable(layouts):
             token_patch_indices = layout["token_patch_indices"].to(device)
-            token_patch_indices = torch.where(token_patch_indices >= 0, token_patch_indices + patch_offset, -1)
             token_pooling_per_visual.append(
                 F.pad(token_patch_indices, (0, num_subpatches - token_patch_indices.shape[-1]), value=-1)
             )
-            patch_offset += pixel_values.shape[0] * pixel_values.shape[1]
         return {
             "pixel_values": torch.cat([pixel_values.to(device) for pixel_values in pixel_values_per_visual]),
             "image_position_ids": torch.cat([position_ids.to(device) for position_ids in position_ids_per_visual]),

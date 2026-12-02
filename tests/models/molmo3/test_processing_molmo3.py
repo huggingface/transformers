@@ -71,6 +71,9 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         test_processing_molmo2.Molmo2ProcessorTest.test_apply_chat_template_video_frame_sampling
     )
 
+    # Molmo3 samples every `1 / max_fps` seconds from the first frame, without adding the last frame
+    max_fps_capped_num_frames = 1
+
     def get_video_frame_counts(self, inputs):
         return inputs["image_num_crops"]
 
@@ -435,10 +438,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 pixel_values = [image_pixels, video_pixels]
                 position_ids = [image_inputs.image_position_ids, video_inputs.image_position_ids]
                 first_token_pooling, second_token_pooling = image_token_pooling, video_token_pooling
-            patch_offset = pixel_values[0].shape[0] * pixel_values[0].shape[1]
-            token_pooling = torch.cat(
-                (first_token_pooling, torch.where(second_token_pooling >= 0, second_token_pooling + patch_offset, -1))
-            )
+            # The pooling indices of each image or video index its own patches
+            token_pooling = torch.cat((first_token_pooling, second_token_pooling))
             ordered_inputs = (video_inputs, image_inputs) if video_first else (image_inputs, video_inputs)
             torch.testing.assert_close(
                 inputs.image_grids, torch.cat([visual_inputs.image_grids for visual_inputs in ordered_inputs])

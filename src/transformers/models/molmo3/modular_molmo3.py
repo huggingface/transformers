@@ -1150,6 +1150,7 @@ class Molmo3Model(Molmo2Model):
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
         image_position_ids: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Molmo3ImageFeaturesOutput:
         r"""
@@ -1168,11 +1169,25 @@ class Molmo3Model(Molmo2Model):
         # Difference from Molmo2: position embeddings are added before pooling
         position_embeddings = self.patch_position_embedding(image_position_ids.clamp(min=0))
         patch_features = patch_features + position_embeddings.to(patch_features.dtype)
+        split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
+        # As in Molmo2, the pooling indices of each image index its own patches
+        if image_grids.shape[0] > 1:
+            if image_num_crops is None:
+                raise ValueError(
+                    "`image_num_crops` is required for more than one image, because each image's `image_token_pooling` "
+                    "indexes only that image's patches."
+                )
+            patches_per_image = image_num_crops * pixel_values.shape[-2]
+            offsets = (patches_per_image.cumsum(0) - patches_per_image).repeat_interleave(
+                split_sizes, output_size=image_token_pooling.shape[0]
+            )
+            image_token_pooling = torch.where(
+                image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
+            )
         pooled_features = self.multi_modal_projector(patch_features, image_token_pooling).last_hidden_state
-        split_sizes = (image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]).tolist()
         return Molmo3ImageFeaturesOutput(
             last_hidden_state=image_outputs.last_hidden_state,
-            pooler_output=torch.split(pooled_features, split_sizes),
+            pooler_output=torch.split(pooled_features, split_sizes.tolist()),
             hidden_states=image_outputs.hidden_states,
             attentions=image_outputs.attentions,
             patch_features=patch_features,
@@ -1200,7 +1215,7 @@ class Molmo3Model(Molmo2Model):
         num_frames, rows, cols = video_grids.unbind(-1)
         image_grids = torch.stack([num_frames * rows, cols, torch.zeros_like(cols), torch.zeros_like(cols)], dim=-1)
         return self.get_image_features(
-            pixel_values_videos, video_token_pooling, image_grids, video_position_ids, **kwargs
+            pixel_values_videos, video_token_pooling, image_grids, video_position_ids, num_frames, **kwargs
         )
 
     def get_placeholder_mask(
@@ -1282,6 +1297,7 @@ class Molmo3Model(Molmo2Model):
                 image_token_pooling=image_token_pooling,
                 image_grids=image_grids,
                 image_position_ids=image_position_ids,
+                image_num_crops=image_num_crops,
                 return_dict=True,
             )
         image_outputs = mm_encoder_outputs.get("image")
@@ -1387,6 +1403,7 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
         image_position_ids: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
@@ -1394,7 +1411,7 @@ class Molmo3ForConditionalGeneration(Molmo3GenerationMixin, Molmo2ForConditional
             The (time, row, column) position of each ViT patch.
         """
         return self.model.get_image_features(
-            pixel_values, image_token_pooling, image_grids, image_position_ids, **kwargs
+            pixel_values, image_token_pooling, image_grids, image_position_ids, image_num_crops, **kwargs
         )
 
     @auto_docstring
@@ -1682,14 +1699,6 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
         patches = reorder_images(patches_grouped, grouped_index)
         pooled = reorder_images(pooled_grouped, grouped_index)
 
-        all_crops: list[torch.Tensor] = []
-        all_pooled: list[torch.Tensor] = []
-        patch_offset = 0
-        for crops, pooled_indices in zip(patches, pooled):
-            all_pooled.append(torch.where(pooled_indices >= 0, pooled_indices + patch_offset, pooled_indices))
-            all_crops.append(crops)
-            patch_offset += crops.shape[0] * crops.shape[1]
-
         # Difference to Molmo2 which doesn't have position ids and layouts
         all_image_position_ids = []
         image_layouts = []
@@ -1725,8 +1734,8 @@ class Molmo3ImageProcessor(Molmo2ImageProcessor):
 
         image_layout_iterator = iter(image_layouts)
         data = {
-            "pixel_values": torch.cat(all_crops, dim=0),
-            "image_token_pooling": torch.cat(all_pooled, dim=0),
+            "pixel_values": torch.cat(patches, dim=0),
+            "image_token_pooling": torch.cat(pooled, dim=0),
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
             "image_position_ids": torch.cat(all_image_position_ids).to(device),
@@ -1751,6 +1760,41 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
     do_convert_rgb = True
     num_frames = 128
     model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids", "video_position_ids"]
+
+    def sample_frames(
+        self,
+        metadata: VideoMetadata,
+        num_frames: int | None = None,
+        fps: int | float | None = None,
+        max_fps: int | float | None = None,
+        **kwargs,
+    ):
+        if fps is not None and num_frames is not None:
+            raise ValueError("`num_frames` and `fps` are mutually exclusive arguments, please use only one!")
+
+        max_fps = max_fps if max_fps is not None else self.max_fps
+
+        if metadata.fps is None:
+            metadata.fps = fps if fps is not None else max_fps
+            logger.warning_once(
+                "Molmo3 inserts frame timestamps into video prompts, but the input video's `fps` was not provided "
+                f"or could not be inferred. Defaulting to `fps={metadata.fps}`. Please provide `video_metadata` "
+                "for more accurate timestamps."
+            )
+        if metadata.duration is None:
+            metadata.duration = metadata.total_num_frames / metadata.fps
+
+        # Difference to Molmo2: evenly spaced frames from the first one, without adding the last frame
+        if fps is not None:
+            target_num_frames = int(metadata.duration * fps)
+        else:
+            target_num_frames = num_frames if num_frames is not None else self.num_frames
+            if max_fps is not None and metadata.fps > max_fps:
+                target_num_frames = min(target_num_frames, int(metadata.duration * max_fps))
+
+        target_num_frames = max(min(target_num_frames, metadata.total_num_frames), 1)
+        total = metadata.total_num_frames
+        return torch.arange(0, total, total / target_num_frames).int()
 
     def _preprocess(
         self,
@@ -1778,7 +1822,6 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
         # Difference to Molmo2 which doesn't have position ids and layouts
         all_video_position_ids: list[torch.Tensor] = []
         video_layouts: list[dict] = []
-        patch_offset = 0
 
         for video in videos:
             image_grid, patches, pooling_indices = self._build_video_patches(
@@ -1801,9 +1844,8 @@ class Molmo3VideoProcessor(Molmo2VideoProcessor):
             # The patches pooled by each token, among the patches of the video
             token_patch_indices = torch.where(pooling_indices >= 0, pooling_indices + frame_offsets, -1)
             token_patch_indices = token_patch_indices.reshape(-1, pooling_indices.shape[-1])
-            all_pooled.append(torch.where(token_patch_indices >= 0, token_patch_indices + patch_offset, -1))
+            all_pooled.append(token_patch_indices)
             all_crops.append(patches)
-            patch_offset += num_frames * patches_per_frame
 
             all_grids.append(torch.tensor([num_frames, image_grid[0], image_grid[1]], dtype=torch.int64))
 
@@ -2090,14 +2132,11 @@ class Molmo3Processor(ProcessorMixin):
         device = pixel_values_per_visual[0].device
         num_subpatches = max(layout["token_patch_indices"].shape[-1] for layout in chain.from_iterable(layouts))
         token_pooling_per_visual = []
-        patch_offset = 0
-        for pixel_values, layout in zip(pixel_values_per_visual, chain.from_iterable(layouts)):
+        for layout in chain.from_iterable(layouts):
             token_patch_indices = layout["token_patch_indices"].to(device)
-            token_patch_indices = torch.where(token_patch_indices >= 0, token_patch_indices + patch_offset, -1)
             token_pooling_per_visual.append(
                 F.pad(token_patch_indices, (0, num_subpatches - token_patch_indices.shape[-1]), value=-1)
             )
-            patch_offset += pixel_values.shape[0] * pixel_values.shape[1]
         return {
             "pixel_values": torch.cat([pixel_values.to(device) for pixel_values in pixel_values_per_visual]),
             "image_position_ids": torch.cat([position_ids.to(device) for position_ids in position_ids_per_visual]),
