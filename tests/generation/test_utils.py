@@ -175,6 +175,30 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
         return config, filtered_inputs_dict
 
+    def _get_modality_token_ids(self, config):
+        # TODO (joao, raushan): see this comment for a long-term fix
+        # https://github.com/huggingface/transformers/pull/33593#issuecomment-2361824264)
+        # This is a band-aid for VLM models, to ensure they don't generate image/video tokens which would cause them
+        # to crash. On pretrained models this isn't a risk, as they are trained to not generate these tokens.
+        token_ids = []
+        for key in [
+            "image_token_id",
+            "video_token_id",
+            "audio_token_id",
+            "vision_start_token_id",
+            "audio_start_token_id",
+            "audio_end_token_id",
+            "vision_end_token_id",
+            "image_start_token_id",
+            "image_end_token_id",
+        ]:
+            token_index = getattr(config, key, None)
+            if token_index is None and hasattr(self, "model_tester"):
+                token_index = getattr(self.model_tester, key, None)
+            if token_index is not None and token_index < config.get_text_config().vocab_size:
+                token_ids.append(token_index)
+        return token_ids
+
     def _get_logits_processor_kwargs(self, do_sample=False, config=None):
         logits_processor_kwargs = {
             "bad_words_ids": [[1, 0]],
@@ -189,27 +213,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "temperature": 0.7,
                 }
             )
-        # TODO (joao, raushan): see this comment for a long-term fix
-        # https://github.com/huggingface/transformers/pull/33593#issuecomment-2361824264)
-        # This is a band-aid for VLM models, to ensure they don't generate image/video tokens which would cause them
-        # to crash. On pretrained models this isn't a risk, as they are trained to not generate these tokens.
         if config is not None:
-            for key in [
-                "image_token_id",
-                "video_token_id",
-                "audio_token_id",
-                "vision_start_token_id",
-                "audio_start_token_id",
-                "audio_end_token_id",
-                "vision_end_token_id",
-                "image_start_token_id",
-                "image_end_token_id",
-            ]:
-                token_index = getattr(config, key, None)
-                if token_index is None and hasattr(self, "model_tester"):
-                    token_index = getattr(self.model_tester, key, None)
-                if token_index is not None and token_index < config.get_text_config().vocab_size:
-                    logits_processor_kwargs["bad_words_ids"].append([token_index])
+            logits_processor_kwargs["bad_words_ids"] += [
+                [token_id] for token_id in self._get_modality_token_ids(config)
+            ]
 
         return logits_processor_kwargs
 
@@ -1580,6 +1587,11 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "do_sample": False,
             }
+            # A generated modality token (e.g. `image_token_id`) is fed back as `input_ids` in the full generation, which
+            # some models embed differently, but is re-embedded as is in the continued `inputs_embeds` below.
+            # Single-token bad words don't depend on the history, so both generations stay comparable.
+            if modality_token_ids := self._get_modality_token_ids(config):
+                generation_kwargs["bad_words_ids"] = [[token_id] for token_id in modality_token_ids]
 
             # Traditional way of generating text, with `return_dict_in_generate` to return the past key values.
             inputs_embeds = model.get_input_embeddings()(input_ids)
