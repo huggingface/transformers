@@ -61,6 +61,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM basic correctness and examples (GPU)"
+    if: false  # [Temporary] trial of the next job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -111,6 +112,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM transformers backend (GPU)"
+    if: false  # [Temporary] trial of the next job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -153,6 +155,49 @@ jobs:
             --ignore=tests/models/transformers/test_backend.py \
             --ignore=tests/models/transformers/test_layer_registry_e2e.py
 
+  # Multimodal generation with vLLM's Transformers modeling backend, compared with transformers (`hf_runner`). One matrix
+  # entry per test file. Unlike the CPU job, no deselect: gemma-3n / gemma-4 (omni) and VibeVoice-ASR (audio) only fail
+  # with vLLM's CPU linear kernels.
+  vllm-gpu-test-multimodal-generation:
+    permissions:
+      contents: read
+    name: "Test vLLM Transformers backend multimodal generation (GPU, ${{ matrix.modality }})"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-torch-light
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    strategy:
+      fail-fast: false
+      matrix:
+        modality: [image, video, audio, omni]
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+      MODALITY: ${{ matrix.modality }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+          # peft: the transformers reference model of granite-speech applies its audio LoRA (without peft, it runs
+          # without the adapter and doesn't match vLLM)
+          extra-packages: peft
+
+      - name: "Test: Transformers backend multimodal generation (${{ matrix.modality }})"
+        working-directory: vllm
+        run: |
+          pytest -v -s -rfEs "tests/models/multimodal/generation/test_transformers_${MODALITY}.py"
+
   # Runs after all test jobs (even on failure) and produces structured JSON
   # reports of failing tests, new failures vs the previous main-branch run,
   # and a breakdown by error category. Reports are uploaded as an artifact.
@@ -164,7 +209,7 @@ jobs:
       image: huggingface/transformers-torch-light
     # Run when test jobs fail, but not when the run is cancelled (unlike `always()`).
     if: ${{ !cancelled() }}
-    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers]
+    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation]
     # Override workflow-level permissions to add actions:read (needed to fetch job logs).
     permissions:
       actions: read
