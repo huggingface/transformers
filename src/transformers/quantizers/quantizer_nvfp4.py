@@ -139,8 +139,6 @@ class NVFP4HfQuantizer(HfQuantizer):
     # As ModelOpt saves them
     serialized_names = {"weight": ["weight", "weight_scale", "weight_scale_2", "input_scale"]}
 
-    checkpoint_renames = {}
-
     def get_load_operations(self):
         from ..integrations.nvfp4 import NVFP4Dequantize, NVFP4Deserialize
 
