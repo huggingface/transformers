@@ -365,6 +365,8 @@ class HfQuantizer(ABC):
     def is_trainable(self): ...
 
     def _convert_model_for_quantization(self, model):
+        # TODO: this is the legacy way of replacing a module, patch a class before loading. It should move to
+        # `quantized_module`, which builds the module and is the only way a plan can mix formats
         for name, module in model.named_modules():
             module_class_name = module.__class__.__name__
             if module_class_name in MODULES_TO_PATCH_FOR_QUANTIZATION and (
@@ -449,6 +451,7 @@ class SequentialLlama4TextExperts(ModuleList):
         return routed_out
 
 
+# TODO: legacy, see `_convert_model_for_quantization`: each entry should become a `quantized_module`
 MODULES_TO_PATCH_FOR_QUANTIZATION = {
     "Llama4TextExperts": {
         "module_name": SequentialLlama4TextExperts,
