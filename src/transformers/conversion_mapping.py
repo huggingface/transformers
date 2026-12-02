@@ -38,6 +38,7 @@ from .core_model_loading import (
     WeightRenaming,
     WeightTransform,
 )
+from .fusion_mapping import get_fusion_weight_transforms
 
 
 if TYPE_CHECKING:
@@ -169,6 +170,48 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.self_attn\.g_proj\.", ".self_attn.gate_proj."),
             WeightRenaming(r"^backbone\.", "model."),
             WeightRenaming(r"\.embeddings\.", ".embed_tokens."),
+        ],
+        # Ergo checkpoints are in the layout its training framework exports for serving
+        "ergo": [
+            WeightRenaming(r"^tok_embeddings\.", "model.embed_tokens."),
+            WeightRenaming(r"^norm\.", "model.norm."),
+            WeightRenaming(r"^output\.", "lm_head."),
+            WeightRenaming(r"^layers\.", "model.layers."),
+            WeightRenaming(r"\.attention_norm\.", ".input_layernorm."),
+            WeightRenaming(r"\.post_attention_norm\.", ".post_attention_layernorm."),
+            WeightRenaming(r"\.ffn_norm\.", ".pre_feedforward_layernorm."),
+            WeightRenaming(r"\.post_ffn_norm\.", ".post_feedforward_layernorm."),
+            WeightRenaming(r"\.post_attention_residual\.scale", ".attention_residual_gate.weight"),
+            WeightRenaming(r"\.post_ffn_residual\.scale", ".feedforward_residual_gate.weight"),
+            WeightRenaming(r"\.attention\.wqkv\.", ".self_attn.qkv_proj."),
+            WeightRenaming(r"\.attention\.wo\.", ".self_attn.o_proj."),
+            WeightRenaming(r"\.attention\.q_norm\.", ".self_attn.q_norm."),
+            WeightRenaming(r"\.attention\.k_norm\.", ".self_attn.k_norm."),
+            # The MLP of the leading dense layers
+            WeightRenaming(r"\.feed_forward\.up\.", ".mlp.up_proj."),
+            WeightRenaming(r"\.feed_forward\.down\.", ".mlp.down_proj."),
+            # The router's weight is stored as (hidden_size, num_experts)
+            WeightConverter(
+                source_patterns=r"feed_forward\.gate_kernel",
+                target_patterns="mlp.gate.linear.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightRenaming(r"\.feed_forward\.router_bias", ".mlp.gate.e_score_correction_bias"),
+            WeightRenaming(r"\.feed_forward\.up_proj", ".mlp.experts.up_proj"),
+            WeightRenaming(r"\.feed_forward\.down_proj", ".mlp.experts.down_proj"),
+            WeightRenaming(r"\.feed_forward\.expert_output_norm\.scale", ".mlp.experts.post_expert_norm.weight"),
+            # The shared expert's weights are stored as (in_features, out_features)
+            WeightConverter(
+                source_patterns=r"feed_forward\.shared_up_proj",
+                target_patterns="mlp.shared_experts.up_proj.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightConverter(
+                source_patterns=r"feed_forward\.shared_down_proj",
+                target_patterns="mlp.shared_experts.down_proj.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightRenaming(r"\.feed_forward\.shared_expert_output_norm\.scale", ".mlp.shared_experts.norm.weight"),
         ],
         "hy_v4": [
             # General HC prefix which is dropped
@@ -2322,6 +2365,11 @@ def _build_checkpoint_conversion_mapping():
 
     mapping["kimi_k25"] += mapping["qwen2_moe"].copy()
 
+    mapping["minicpm5_moe"] = mapping["qwen2_moe"].copy()
+    mapping["minicpm5_moe"].append(
+        WeightRenaming(source_patterns="self_attn.q_proj", target_patterns="self_attn.q_gate_proj")
+    )
+
     # The pp_doclayout_v4-specific reading order renames are defined in the mapping literal above; it also
     # inherits the shared RT-DETR renames, like its PP-DocLayoutV2/V3 siblings.
     mapping["pp_doclayout_v4"] += mapping["rt_detr"].copy()
@@ -2363,6 +2411,8 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.self_attn\.key_layernorm\.", ".self_attn.k_norm."),
         WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
     ]
+    # Param2Moe checkpoints use the same original names as SarvamMoE
+    mapping["param2moe"] = mapping["sarvam_moe"].copy()
 
     mapping["ernie4_5_moe"] = mapping["qwen2_moe"].copy()
     mapping["ernie4_5_moe"] += [
@@ -2906,6 +2956,18 @@ def get_model_conversion_mapping(
         # be reachable so their base transforms are picked up and scoped.
         if not found_via_class and model_type:
             seen_identifiers[model_type].append(module_name)
+
+    # WeightConverter matching stops at the first matching source pattern, so
+    # conflicting converters must fail fast instead of being appended.
+    # TODO: allow compatible fusions mentioned https://github.com/huggingface/transformers/pull/45041#discussion_r3028989716
+    collected_source_patterns = {tuple(transform.source_patterns) for transform in weight_conversions}
+    for fusion_transform in get_fusion_weight_transforms(model):
+        if tuple(fusion_transform.source_patterns) in collected_source_patterns:
+            raise ValueError(
+                f"The fused modules of {type(model).__name__} conflict with its conversion mapping for source "
+                f"patterns {fusion_transform.source_patterns}."
+            )
+        weight_conversions.append(fusion_transform)
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))

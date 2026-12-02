@@ -1092,6 +1092,8 @@ class LinearAttentionCacheLayerMixin(ABC):
         self.is_recurrent_states_initialized = dict.fromkeys(range(number_of_states), False)
         self.has_previous_state = dict.fromkeys(range(number_of_states), False)
         self.conv_kernel_size = dict.fromkeys(range(number_of_states))
+        # We name it differently than attention cache so that hybrid linear+full attention layers do not collide on it
+        self.cumulative_length_linear = torch.tensor(0, dtype=int)
         self.device = None
         self.dtype = None
         self.record_past = False
@@ -1131,6 +1133,7 @@ class LinearAttentionCacheLayerMixin(ABC):
 
     def reset(self) -> None:
         """Resets the cache values while preserving the objects"""
+        self.cumulative_length_linear.zero_()
         for i in range(self.number_of_states):
             if self.is_conv_states_initialized[i]:
                 self.conv_states[i].zero_()
@@ -1165,7 +1168,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         """
         self.record_past = True
         self.recurrent_states_to_keep = recurrent_states_to_keep
-        self.recurrent_states_history = {}
+        self.recurrent_states_history = dict.fromkeys(range(self.number_of_states), [])
 
     def crop(self, tokens_to_remove: int):
         """
@@ -1182,8 +1185,10 @@ class LinearAttentionCacheLayerMixin(ABC):
             raise RuntimeError(
                 "Linear attention layers can only be cropped by passing a negative int, to specify how many tokens to remove"
             )
+        tokens_to_remove = abs(tokens_to_remove)
+        # Update the length
+        self.cumulative_length_linear.sub_(tokens_to_remove)
         for i in range(self.number_of_states):
-            tokens_to_remove = abs(tokens_to_remove)
             # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
             if tokens_to_remove == 0:
                 self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
@@ -1205,6 +1210,17 @@ class LinearAttentionCacheLayerMixin(ABC):
         # LinearAttention layer have no sequence length dimension, so simply return -1 here
         return -1
 
+    def get_seq_length(self) -> int:
+        return self.cumulative_length_linear
+
+    def increase_count(self, state_idx: int):
+        """
+        Since the conv states are sometimes updated in-place without any call to the cache, we need this helper to keep the token
+        count correct.
+        """
+        if state_idx == 0:
+            self.cumulative_length_linear.add_(1)
+
 
 class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
     def lazy_initialization(
@@ -1217,6 +1233,10 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         if conv_states is not None:
             if self.device is None:
                 self.dtype, self.device = conv_states.dtype, conv_states.device
+                # Move to the same device
+                self.cumulative_length_linear = self.cumulative_length_linear.to(self.device)
+                if not is_torchdynamo_compiling():
+                    torch._dynamo.mark_static_address(self.cumulative_length_linear)
             # Even if prefill is larger/shorter than the conv_size, the tensor is usually either padded or truncated, except if
             # self.record_past is true and conv_kernel_size is provided explicitly
             conv_kernel_size = conv_states.shape[-1] if conv_kernel_size is None else conv_kernel_size
@@ -1258,6 +1278,10 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         if not self.is_conv_states_initialized[state_idx]:
             self.lazy_initialization(conv_states=conv_states, state_idx=state_idx, conv_kernel_size=conv_kernel_size)
 
+        # Add the current sequence length
+        if state_idx == 0:
+            self.cumulative_length_linear.add_(conv_states.shape[-1])
+
         # This is prefill, simply pad the conv_states if necessary
         if not self.has_previous_state[state_idx]:
             full_conv_states = conv_states
@@ -1298,12 +1322,22 @@ class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
         """
         if not self.is_recurrent_states_initialized[state_idx]:
             self.lazy_initialization(recurrent_states=recurrent_states, state_idx=state_idx)
-        if isinstance(recurrent_states, torch.Tensor):
-            # Note that we copy instead of assigning, to preserve the static address for cudagraphs
-            self.recurrent_states[state_idx].copy_(recurrent_states)
-        else:
-            self.recurrent_states[state_idx].copy_(recurrent_states[-1])
-            self.recurrent_states_history[state_idx] = recurrent_states[:-1]
+
+        # It can either be a Tensor or a list, independently of `record_past`
+        history, last_state = [], recurrent_states
+        if not isinstance(recurrent_states, torch.Tensor):
+            history, last_state = recurrent_states[:-1], recurrent_states[-1]
+
+        # In this case, save the history
+        if self.record_past:
+            # In the history, we keep the current one + the new one, otherwise we cannot roll back all the tokens if needed
+            # Note that we need to clone since the recurrent state will be updated in-place
+            history = [self.recurrent_states[state_idx].clone()] + history
+            # Note that we extend instead of assigning, as some assisted decoding methods may call several `forward` in a row before `crop`
+            self.recurrent_states_history[state_idx].extend(history)
+
+        # Note that we copy instead of assigning, to preserve the static address for cudagraphs
+        self.recurrent_states[state_idx].copy_(last_state)
         return self.recurrent_states[state_idx]
 
 
@@ -1345,6 +1379,9 @@ class LinearAttentionAndFullAttentionLayer(LinearAttentionLayer, DynamicLayer):
         LinearAttentionLayer.crop(self, tokens_to_remove)
         DynamicLayer.crop(self, tokens_to_remove)
 
+    def get_seq_length(self) -> int:
+        return DynamicLayer.get_seq_length(self)
+
 
 class LinearAttentionAndSlidingWindowAttentionLayer(LinearAttentionLayer, DynamicSlidingWindowLayer):
     # The dynamic sliding attention part makes it non-compilable
@@ -1375,6 +1412,9 @@ class LinearAttentionAndSlidingWindowAttentionLayer(LinearAttentionLayer, Dynami
     def crop(self, tokens_to_remove: int) -> None:
         LinearAttentionLayer.crop(self, tokens_to_remove)
         DynamicSlidingWindowLayer.crop(self, tokens_to_remove)
+
+    def get_seq_length(self) -> int:
+        return DynamicSlidingWindowLayer.get_seq_length(self)
 
 
 class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLayer):
@@ -1408,6 +1448,9 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticLayer.reorder_cache(self, beam_idx)
 
+    def get_seq_length(self) -> int:
+        return StaticLayer.get_seq_length(self)
+
 
 class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, StaticSlidingWindowLayer):
     def __init__(self, max_cache_len: int, sliding_window: int, number_of_states: int = 1, **kwargs):
@@ -1431,6 +1474,9 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
         """Reorders the cache for beam search, given the selected beam indices."""
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticSlidingWindowLayer.reorder_cache(self, beam_idx)
+
+    def get_seq_length(self) -> int:
+        return StaticSlidingWindowLayer.get_seq_length(self)
 
 
 class DummyLayer:
@@ -1766,24 +1812,6 @@ class Cache:
         """Returns the sequence length of the cache for the given layer."""
         if layer_idx >= len(self.layers):
             return 0
-
-        # For alternating attention/linear attention  caches, `get_seq_length` needs to use attention layer idx when called with default layer_idx
-        if not isinstance(self.layers[layer_idx], CacheLayerMixin):
-            # If this is called with non-default arg, raise
-            if layer_idx != 0:
-                raise ValueError(
-                    f"You called `get_seq_length` on layer index {layer_idx}, but this layer is a {type(self.layers[layer_idx]).__name__} "
-                    "layer, which does not track sequence length."
-                )
-            try:
-                # Use the first attention layer
-                layer_idx = next(idx for idx in range(len(self)) if isinstance(self.layers[idx], CacheLayerMixin))
-            except StopIteration:
-                raise ValueError(
-                    "`get_seq_length` can only be called on Attention layers, and the current Cache seem to only contain "
-                    "LinearAttention layers."
-                )
-
         return self.layers[layer_idx].get_seq_length()
 
     def get_max_length(self, layer_idx: int | None = None) -> int:
@@ -1926,6 +1954,13 @@ class Cache:
             getattr(self.layers[i], "recurrent_states_to_keep", 0) if self.is_recording_past(i) else 0
             for i in range(len(self.layers))
         )
+
+    def increase_count(self, layer_idx: int, state_idx: int):
+        """
+        Since the conv states are sometimes updated in-place without any call to the cache, we need this helper to keep the token
+        count correct.
+        """
+        self.layers[layer_idx].increase_count(state_idx)
 
     @property
     def batch_size(self) -> int:

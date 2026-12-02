@@ -45,15 +45,11 @@ PyTorch.
 | Operation | NVIDIA (CUDA) | AMD (ROCm) | Intel (XPU) |
 |---|---|---|---|
 | RMSNorm | `kernels-community/liger-kernels` | `kernels-community/liger-kernels` | `kernels-community/rmsnorm` |
-| MoE MLP | `kernels-community/megablocks` | `kernels-community/megablocks` | `kernels-community/megablocks` |
-| MLP (SwiGLU, GeGLU) | `kernels-community/liger-kernels` | — | — |
-| Linear | `kernels-community/liger-kernels` | — | — |
 | Activations (GELU variants, SiLU) | `kernels-community/activation` | `kernels-community/activation` | `kernels-community/activation` |
 | Mamba SSM (causal conv1d, selective scan, chunked scan) | `kernels-community/mamba-ssm` | `kernels-community/mamba-ssm` | `kernels-community/mamba-ssm` |
 | Linear attention (Gated DeltaNet, Kimi Delta Attention, gated RMSNorm) | `kernels-community/fla` | `kernels-community/fla` | `kernels-community/fla` |
 | Rotary embeddings | `kernels-community/rotary` | `kernels-community/aiter-rope` | `kernels-community/rotary` |
-| Causal LM loss | `kernels-community/liger-kernels` | — | — |
-| Deformable attention | `kernels-community/deformable-detr` | — | — |
+| Deformable attention | `kernels-community/deformable-detr` | `kernels-community/deformable-detr` | — |
 
 The table is not exhaustive. Models can register additional layers and functions, and some mappings are available only
 for specific execution modes.
