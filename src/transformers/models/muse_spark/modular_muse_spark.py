@@ -342,9 +342,6 @@ class MuseSparkExperts(DeepseekV3Experts):
         self.hidden_dim = config.moe_hidden_size
         self.post_expert_norm = MuseSparkTextInputScaledRMSNorm(self.hidden_dim, eps=config.post_norm_eps)
 
-    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-        return self.post_expert_norm(proj_out)
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -372,6 +369,9 @@ class MuseSparkExperts(DeepseekV3Experts):
             final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
 
         return final_hidden_states
+
+    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
+        return self.post_expert_norm(proj_out)
 
 
 class MuseSparkMoE(nn.Module):
