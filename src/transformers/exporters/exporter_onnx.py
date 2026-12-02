@@ -1099,6 +1099,22 @@ def _aten_mm_dtype(self: TReal, mat2: TReal, out_dtype: int) -> TReal:
     return op.MatMul(op.Cast(self, to=out_dtype), op.Cast(mat2, to=out_dtype))
 
 
+def _aten_fused_rms_norm(input: TReal, normalized_shape: Sequence[int], weight=None, eps=None):
+    """ONNX implementation of `aten._fused_rms_norm`, `F.rms_norm`'s kernel: in float32 as the kernel accumulates,
+    returning `(output, rstd)`. Torchlib only registers it for complex inputs, so its decomposition never runs."""
+    if eps is None:
+        dtype = {onnx_dtype: torch_dtype for torch_dtype, onnx_dtype in _TORCH_DTYPE_TO_ONNX.items()}[input.dtype]
+        eps = torch.finfo(dtype).eps
+    axes = op.Constant(value_ints=list(range(-len(normalized_shape), 0)))
+    upcast = op.Cast(input, to=onnx_ir.DataType.FLOAT)
+    mean_square = op.ReduceMean(op.Mul(upcast, upcast), axes, keepdims=1)
+    rstd = op.Reciprocal(op.Sqrt(op.Add(mean_square, op.Constant(value_float=eps))))
+    output = op.Mul(upcast, rstd)
+    if weight is not None:
+        output = op.Mul(output, op.Cast(weight, to=onnx_ir.DataType.FLOAT))
+    return op.CastLike(output, input), rstd
+
+
 def _aten_repeat_interleave_self_int(self, repeats, dim=None, output_size=None):
     """ONNX implementation of `aten.repeat_interleave.self_int`.
 
@@ -1200,6 +1216,7 @@ if is_onnxscript_available():
     _ONNX_TRANSLATION_TABLE.update(
         {
             torch.ops.aten.bincount.default: _aten_bincount,
+            torch.ops.aten._fused_rms_norm.default: _aten_fused_rms_norm,
             torch.ops.aten.index_put.default: _aten_index_put,
             torch.ops.aten._grouped_mm.default: _aten_grouped_mm,
             torch.ops.transformers.grouped_mm_fallback.default: _aten_grouped_mm,
