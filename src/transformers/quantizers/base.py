@@ -419,20 +419,15 @@ class HfQuantizer(ABC):
         if model is None or dequantize:
             return [WeightConverter(names, param, [_IdentityOp()]) for param, names in self.serialized_names.items()]
 
-        # A serialized name the model keeps as its own param (e.g. a merged expert's `down_proj_scale_inv`) gets its
-        # own converter: collecting it under the weight's target would collide with the model's own converter. It is
-        # not one of the format's weight names, so `weight_converter` will not add the load op to it.
+        # Deserializing keeps every serialized name on its own target: only a dequantization reads a weight and its
+        # scales together. Collecting them here renames a scale param onto the weight's target, which collides with
+        # the model's own converter (e.g. Mixtral's merged experts).
         operation = self.get_load_operation()
-        param_names = {name.rpartition(".")[2] for name, _ in model.named_parameters()}
-        conversions = []
-        for param, names in self.serialized_names.items():
-            own = [name for name in names if name != param and name in param_names]
-            for name in own:
-                conversions.append(WeightConverter([name], name, [operation(self)] if operation else [_IdentityOp()]))
-            sources = [name for name in names if name not in own]
-            if sources:
-                conversions.append(WeightConverter(sources, param, [_IdentityOp()]))
-        return conversions
+        return [
+            WeightConverter([name], name, [operation(self)] if operation else [_IdentityOp()])
+            for names in self.serialized_names.values()
+            for name in names
+        ]
 
     # Globs of a checkpoint's keys (the first one naming a key wins) to our name, on the format's layers, see
     # `rename_layer`. E.g. `{"scale": "weight_scale_inv"}` renames `*.scale`
