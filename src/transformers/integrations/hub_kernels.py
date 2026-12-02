@@ -102,13 +102,11 @@ _PACKAGE_SUPPORTED_DEVICES = {
 
 if is_kernels_available():
     from kernels import (
-        CUDAProperties,
         Device,
         KernelizeFallback,
         LayerRepository,
         LocalLayerRepository,
         Mode,
-        ROCMProperties,
         register_kernel_mapping,
         replace_kernel_forward_from_hub,
         use_kernel_forward_from_hub,
@@ -144,38 +142,40 @@ if is_kernels_available():
         # NOTE:   Every entry here has to be compatible with torch compile otherwise it is not added to the list
         # REASON: We cannot just swap kernels implementations during runtime (e.g. a simple forward)
         _KERNEL_MAPPING: dict[str, dict[Device | str, LayerRepository | dict[Mode, LayerRepository]]] = {
-            "EsmFold2TriangleMultiplication": {
-                "cuda": {
-                    Mode.INFERENCE: LayerRepository(
-                        repo_id="biohub/esmfold2-trimul",
-                        layer_name="EsmFold2TriangleMultiplication",
-                        revision="ab10a577bf38f385871eb9fc7c916ceadf3089a5",
-                        trust_remote_code=True,
-                    ),
-                },
-            },
-            # GB10/SM121 GDN fast path; dense and MoE share it
-            "Qwen3_5GatedDeltaNet": {
-                Device(
-                    type="cuda",
-                    properties=CUDAProperties(min_capability=121, max_capability=121),
-                ): LayerRepository(
-                    repo_id="Atlas-Inference/gdn",
-                    layer_name="Qwen3_5GatedDeltaNet",
-                    revision="531ae679ab5c13a3bf49607e1b6e6459300772e9",
-                    trust_remote_code=True,  # TODO: remove when publisher is trusted
-                ),
-                # AMD Strix Halo (gfx1151 / capability 11.5)
-                Device(
-                    type="rocm",
-                    properties=ROCMProperties(min_capability=115, max_capability=115),
-                ): LayerRepository(
-                    repo_id="Atlas-Inference/gdn",
-                    layer_name="Qwen3_5GatedDeltaNet",
-                    revision="13462bf5e936315f341204ae06bf09068392d227",
-                    trust_remote_code=True,  # TODO: remove when publisher is trusted
-                ),
-            },
+            # TODO: No raise on bwd attempts  # noqa: NC001, NC002
+            # "EsmFold2TriangleMultiplication": {
+            #    "cuda": {
+            #        Mode.INFERENCE: LayerRepository(
+            #            repo_id="biohub/esmfold2-trimul",
+            #            layer_name="EsmFold2TriangleMultiplication",
+            #            revision="ab10a577bf38f385871eb9fc7c916ceadf3089a5",
+            #            trust_remote_code=True,
+            #        ),
+            #    },
+            # },
+            # TODO: They are not compatible with the cache rename and no raise on bwd attempts  # noqa: NC002
+            ## GB10/SM121 GDN fast path; dense and MoE share it
+            # "Qwen3_5GatedDeltaNet": {
+            #    Device(
+            #        type="cuda",
+            #        properties=CUDAProperties(min_capability=121, max_capability=121),
+            #    ): LayerRepository(
+            #        repo_id="Atlas-Inference/gdn",
+            #        layer_name="Qwen3_5GatedDeltaNet",
+            #        revision="531ae679ab5c13a3bf49607e1b6e6459300772e9",
+            #        trust_remote_code=True,  # TODO: remove when publisher is trusted
+            #    ),
+            #    # AMD Strix Halo (gfx1151 / capability 11.5)
+            #    Device(
+            #        type="rocm",
+            #        properties=ROCMProperties(min_capability=115, max_capability=115),
+            #    ): LayerRepository(
+            #        repo_id="Atlas-Inference/gdn",
+            #        layer_name="Qwen3_5GatedDeltaNet",
+            #        revision="13462bf5e936315f341204ae06bf09068392d227",
+            #        trust_remote_code=True,  # TODO: remove when publisher is trusted
+            #    ),
+            # },
         }
 
         # FLA: linear attn modules
@@ -253,7 +253,7 @@ if is_kernels_available():
         aiter_rope = build_kernels_community_layer("aiter-rope", layer_name="apply_rotary_transformers", version=3)
         _KERNEL_MAPPING["rotary_pos_emb"] = {
             **for_devices_and_modes(("cuda", "xpu"), (Mode.TRAINING, Mode.INFERENCE), rope),
-            **for_devices_and_modes(("rocm",), (Mode.INFERENCE,), aiter_rope),
+            **for_devices_and_modes(("rocm",), (Mode.TRAINING, Mode.INFERENCE), aiter_rope),
         }
 
         # Deformable Attention
