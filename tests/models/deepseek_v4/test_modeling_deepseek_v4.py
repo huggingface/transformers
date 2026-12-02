@@ -134,6 +134,11 @@ class DeepseekV4ModelTest(CausalLMModelTest, unittest.TestCase):
     def test_sample_generate_dict_output(self):
         super().test_sample_generate_dict_output()
 
+    @pytest.mark.generate
+    @skip_tpu("test aborts")
+    def test_cached_decode_matches_cacheless(self):
+        super().test_cached_decode_matches_cacheless()
+
     @unittest.skip("GroupedLinear uses torch.bmm, which requires optional mslk support for Float8Tensor.")
     def test_tp_generation_quantized(self):
         pass
