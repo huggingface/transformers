@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-19.*
+*This model was contributed to Hugging Face Transformers on 2026-12-02.*
 
 
 # Liquid Codec
@@ -34,7 +34,7 @@ model_id, revision = "LiquidAI/Liquid-Codec", "refs/pr/1"
 model = AutoModel.from_pretrained(model_id, revision=revision, device_map="auto")
 feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, revision=revision)
 
-url = "https://hf.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
+url = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
 audio = load_audio(url, sampling_rate=feature_extractor.sampling_rate)
 inputs = feature_extractor(
     audio=audio,
@@ -67,7 +67,7 @@ model_id, revision = "LiquidAI/Liquid-Codec", "refs/pr/1"
 model = AutoModel.from_pretrained(model_id, revision=revision, device_map="auto")
 feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, revision=revision)
 
-samples = "https://hf.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/"
+samples = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/"
 audios = [
     load_audio(samples + name, sampling_rate=feature_extractor.sampling_rate)
     for name in ("librispeech_mr_quilter.wav", "dude_where_is_my_car.wav")
@@ -112,7 +112,7 @@ model_id, revision = "LiquidAI/Liquid-Codec", "refs/pr/1"
 model = AutoModel.from_pretrained(model_id, revision=revision, device_map="auto")
 feature_extractor = AutoFeatureExtractor.from_pretrained(model_id, revision=revision)
 
-url = "https://hf.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
+url = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
 audio = load_audio(url, sampling_rate=feature_extractor.sampling_rate)
 inputs = feature_extractor(
     audio=audio,
