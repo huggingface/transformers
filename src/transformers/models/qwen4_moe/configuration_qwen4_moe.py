@@ -300,6 +300,8 @@ class Qwen4MoeConfig(PreTrainedConfig):
     ```
     """
 
+    # config-defaults-check: skip(gated) Checkpoint not public
+
     model_type = "qwen4_moe"
     sub_configs_defaults = {
         "vision_config": Qwen4MoeVisionConfig,

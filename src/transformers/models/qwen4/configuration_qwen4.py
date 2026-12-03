@@ -217,6 +217,8 @@ class Qwen4Config(PreTrainedConfig):
     ```
     """
 
+    # config-defaults-check: skip(gated) Checkpoint not public
+
     model_type = "qwen4"
     sub_configs_defaults = {
         "vision_config": Qwen4VisionConfig,

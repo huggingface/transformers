@@ -173,6 +173,8 @@ class Qwen4VisionConfig(Qwen4ExpVisionConfig):
 @auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4Config(Qwen4ExpConfig):
+    # config-defaults-check: skip(gated) Checkpoint not public
+
     model_type = "qwen4"
 
 
