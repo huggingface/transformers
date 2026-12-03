@@ -388,13 +388,16 @@ class SafetyReport:
     imports: list[str] = field(default_factory=list)
     classes: dict[str, list[str]] = field(default_factory=dict)  # name → bases
     implements_blocks: list[str] = field(default_factory=list)
-    tier: str = "permissive"  # canonical block names
+    # Which trust tier approved or rejected this file.
+    tier: str = "permissive"
     def merge(self, other: "SafetyReport") -> None:
         self.errors.extend(other.errors)
         self.warnings.extend(other.warnings)
         self.imports.extend(other.imports)
         self.classes.update(other.classes)
         self.implements_blocks.extend(other.implements_blocks)
+        if getattr(other, "tier", None) and other.tier != "permissive":
+            self.tier = other.tier
 
     def __bool__(self) -> bool:
         return self.passed

@@ -202,10 +202,20 @@ def gate(
 
         result = run_sandbox(block, config, names)
         if not result.passed:
-            raise MSARejected(
-                f"{root.name}: sandbox probe rejected the block.\n"
-                + "\n".join(f"  - {e}" for e in (result.shape_errors + result.audit_violations))
-            )
+            details = result.shape_errors + result.audit_violations
+            joined = "\n".join(f"  - {e}" for e in details)
+
+            # A missing third-party dependency is not a security finding: the
+            # block cannot be *verified* because it cannot be loaded. Say so,
+            # otherwise a correct model looks like an attack.
+            if any("ModuleNotFoundError" in e or "ImportError" in e for e in details):
+                raise MSARejected(
+                    f"{root.name}: cannot verify the block — a dependency it imports is "
+                    f"not installed in this environment. Install the package(s) in "
+                    f"`msa.allow` and retry.\n" + joined
+                )
+
+            raise MSARejected(f"{root.name}: sandbox probe rejected the block.\n" + joined)
 
     return entry
 
