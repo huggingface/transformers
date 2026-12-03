@@ -285,6 +285,7 @@ if TYPE_CHECKING:
     from .lightglue import *
     from .lighton_ocr import *
     from .lilt import *
+    from .liquid_codec import *
     from .llama import *
     from .llama4 import *
     from .llava import *
@@ -454,7 +455,9 @@ if TYPE_CHECKING:
     from .qwen3_omni_moe import *
     from .qwen3_vl import *
     from .qwen3_vl_moe import *
+    from .qwen4 import *
     from .qwen4_exp import *
+    from .qwen4_moe import *
     from .radio import *
     from .rag import *
     from .recurrent_gemma import *

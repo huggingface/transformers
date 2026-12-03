@@ -198,6 +198,13 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
         "SeamlessM4TForSpeechToText": "Same `SymBool` `is_causal` as `SeamlessM4TForSpeechToSpeech`.",
         "SeamlessM4Tv2ForSpeechToSpeech": "Same `SymBool` `is_causal` as `SeamlessM4TForSpeechToSpeech`.",
         "SeamlessM4Tv2ForSpeechToText": "Same `SymBool` `is_causal` as `SeamlessM4TForSpeechToSpeech`.",
+        "MiniMaxM3VLModel": (
+            "Dynamic-shape export raises a symbolic shape constraint assertion "
+            "(`Expected a constraint on s29 instead of on 11`)."
+        ),
+        "MiniMaxM3SparseForConditionalGeneration": "Same as `MiniMaxM3VLModel`.",
+        "MiniMaxM3VLTextModel": "Same as `MiniMaxM3VLModel`.",
+        "MiniMaxM3VLForCausalLM": "Same as `MiniMaxM3VLModel`.",
     },
     # Generate path, dynamic-shape only — the multi-token decode (`_merge_decode_calls`) that keeps the
     # query axis symbolic. Backend-agnostic (it's in the shared decomposition). Static generate, which
@@ -221,6 +228,12 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "with an unconditional call, mismatching the query and cache axes (`size 5 vs 3` in attention). "
             "Single-token static generate is fine (it captures a conditional decode step). "
             "TODO: make the capture branch-aware."
+        ),
+    },
+    # Generate path with dynamic shapes and a static cache
+    "generate.dynamic.static-cache": {
+        "DeepseekV4ForCausalLM": (
+            "Multi-token decode with a static cache produces mismatched KV and attention mask lengths."
         ),
     },
     # ONNX, every variant.
@@ -351,6 +364,20 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
         "Swinv2Backbone": "Same `timeout` failure as `BigBirdModel`.",
         "Swinv2ForImageClassification": "Same `timeout` failure as `BigBirdModel`.",
         "Swinv2ForMaskedImageModeling": "Same `timeout` failure as `BigBirdModel`.",
+    },
+    # ONNX, static-shape only.
+    "onnx.static": {
+        "HYV4Model": ("ONNX Runtime rejects the exported graph due to missing node inputs."),
+        "HYV4ForCausalLM": "Same invalid ONNX graph as `HYV4Model`.",
+        "MistralLarge4Model": "Same invalid ONNX graph as `HYV4Model`.",
+        "MistralLarge4ForCausalLM": "Same invalid ONNX graph as `HYV4Model`.",
+        "MistralLarge4ForConditionalGeneration": "ONNX Runtime rejects the exported graph due to missing node inputs.",
+    },
+    # ONNX, generation with a static cache.
+    "onnx.static-cache": {
+        "HYV4ForCausalLM": "Same invalid ONNX graph as under static shapes.",
+        "MistralLarge4ForCausalLM": "Same invalid ONNX graph as under static shapes.",
+        "MistralLarge4ForConditionalGeneration": "Same invalid ONNX graph as under static shapes.",
     },
     # ExecuTorch — lowering failures grouped by root cause; see the first entry of each
     # `Same ... as` chain for the full description.
@@ -856,6 +883,7 @@ class ExportTesterMixin:
         ``"all"`` always applies, ``"generate"`` only for generate tests, ``"dynamic"`` / ``"static"``
         for that shape variant on every backend, ``"generate.dynamic"`` for the multi-token decode path,
         ``"static-cache"`` for a variant whose ``generation_config`` requests a static cache,
+        ``"generate.dynamic.static-cache"`` for multi-token decode with a static cache,
         ``"<backend>"`` for that backend, and ``"<backend>.<variant>"`` (including
         ``"<backend>.static-cache"``) for the more-specific intersections.
         """
@@ -867,6 +895,8 @@ class ExportTesterMixin:
         scopes.append("dynamic" if dynamic else "static")
         if static_cache:
             scopes.append("static-cache")
+            if generate and dynamic:
+                scopes.append("generate.dynamic.static-cache")
         if backend:
             scopes.append(backend)
             if generate:

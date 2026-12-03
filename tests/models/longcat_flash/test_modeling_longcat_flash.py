@@ -314,6 +314,9 @@ class LongcatFlashIntegrationTest(unittest.TestCase):
             self.short_model_id,
             device_map="auto",
             dtype=torch.bfloat16,
+            # The expected text below was recorded with the eager experts loop; the default `grouped_mm`
+            # path reorders the bf16 accumulation enough to change the greedy tokens.
+            experts_implementation="eager",
         )
         self.model.generation_config.bos_token_id = 1
         self.model.generation_config.pad_token_id = 3
