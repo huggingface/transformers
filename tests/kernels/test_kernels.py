@@ -1044,3 +1044,141 @@ class TestKernelMappingDeviceFiltering(TestCasePlus):
 
         result_mapping = kernel_config.kernel_mapping
         self.assertIn("RMSNorm", result_mapping, "RMSNorm should be in mapping")
+
+
+@require_kernels
+class TestDefaultKernelMappingTritonGating(TestCasePlus):
+    """Test that default Triton-JIT kernel mappings are gated on Triton and C-compiler availability."""
+
+    _TRITON_LAYERS = (
+        "RMSNorm",
+        "RMSNormGated",
+        "chunk_gated_delta_rule",
+        "fused_recurrent_gated_delta_rule",
+        "fused_recurrent_kda",
+        "chunk_kda",
+    )
+    _NON_TRITON_LAYERS = ("SiLU", "rotary_pos_emb", "MultiScaleDeformableAttention", "causal_conv1d_fn")
+
+    def setUp(self):
+        super().setUp()
+        self._prev_cache = hub_kernels_pkg._KERNEL_MAPPING_CACHE
+        hub_kernels_pkg._KERNEL_MAPPING_CACHE = None
+
+    def tearDown(self):
+        hub_kernels_pkg._KERNEL_MAPPING_CACHE = self._prev_cache
+        super().tearDown()
+
+    def test_default_mapping_omits_triton_kernels_when_triton_unavailable(self):
+        with (
+            patch.object(hub_kernels_pkg, "is_triton_available", return_value=False),
+            patch.object(hub_kernels_pkg, "_has_c_compiler", return_value=True),
+        ):
+            mapping = hub_kernels_pkg._build_kernel_mapping()
+
+        for layer in self._TRITON_LAYERS:
+            self.assertNotIn(layer, mapping)
+        for layer in self._NON_TRITON_LAYERS:
+            self.assertIn(layer, mapping)
+
+    def test_default_mapping_omits_triton_kernels_without_c_compiler(self):
+        fake_triton = types.ModuleType("triton")
+        fake_triton.knobs = SimpleNamespace(build=SimpleNamespace(impl=None))
+        with (
+            patch.object(hub_kernels_pkg, "is_triton_available", return_value=True),
+            patch.object(hub_kernels_pkg.shutil, "which", return_value=None),
+            patch.dict(sys.modules, {"triton": fake_triton}),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("CC", None)
+            mapping = hub_kernels_pkg._build_kernel_mapping()
+
+        for layer in self._TRITON_LAYERS:
+            self.assertNotIn(layer, mapping)
+        for layer in self._NON_TRITON_LAYERS:
+            self.assertIn(layer, mapping)
+
+    def test_default_mapping_includes_triton_kernels_with_c_compiler_or_custom_build_impl(self):
+        with (
+            patch.object(hub_kernels_pkg, "is_triton_available", return_value=True),
+            patch.object(
+                hub_kernels_pkg.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name == "gcc" else None
+            ),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("CC", None)
+            mapping_with_gcc = hub_kernels_pkg._build_kernel_mapping()
+
+        for layer in (*self._TRITON_LAYERS, *self._NON_TRITON_LAYERS):
+            self.assertIn(layer, mapping_with_gcc)
+
+        # Custom `CC` env var (with flags) and `triton.knobs.build.impl` both enable Triton defaults.
+        with (
+            patch.object(hub_kernels_pkg, "is_triton_available", return_value=True),
+            patch.object(
+                hub_kernels_pkg.shutil,
+                "which",
+                side_effect=lambda name: "/opt/bin/custom-cc" if name == "/opt/bin/custom-cc" else None,
+            ),
+            patch.dict(os.environ, {"CC": "/opt/bin/custom-cc -O2"}),
+        ):
+            mapping_with_cc_env = hub_kernels_pkg._build_kernel_mapping()
+
+        self.assertIn("RMSNorm", mapping_with_cc_env)
+
+        fake_triton = types.ModuleType("triton")
+        fake_triton.knobs = SimpleNamespace(build=SimpleNamespace(impl=object()))
+        with (
+            patch.object(hub_kernels_pkg, "is_triton_available", return_value=True),
+            patch.object(hub_kernels_pkg.shutil, "which", return_value=None),
+            patch.dict(sys.modules, {"triton": fake_triton}),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("CC", None)
+            mapping_with_impl = hub_kernels_pkg._build_kernel_mapping()
+
+        self.assertIn("RMSNorm", mapping_with_impl)
+
+    def test_has_c_compiler_checks_msvc_on_windows(self):
+        with (
+            patch.object(hub_kernels_pkg.sys, "platform", "win32"),
+            patch.object(
+                hub_kernels_pkg.shutil,
+                "which",
+                side_effect=lambda name: "C:\\MSVC\\cl.exe" if name == "cl" else None,
+            ),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("CC", None)
+            self.assertTrue(hub_kernels_pkg._has_c_compiler())
+
+    def test_kernelize_falls_back_to_torch_rmsnorm_when_triton_unavailable(self):
+        from kernels import use_kernel_forward_from_hub
+
+        @use_kernel_forward_from_hub("RMSNorm")
+        class DummyRMSNorm(torch.nn.Module):
+            def forward(self, hidden_states):
+                return hidden_states + 1
+
+        class DummyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = DummyRMSNorm()
+                self.kernels_mode = Mode.INFERENCE
+                self.kernel_config = None
+                self.device = torch.device("cpu")
+
+            def forward(self, x):
+                return self.norm(x)
+
+        model = DummyModel()
+        with (
+            use_kernel_mapping({}, inherit_mapping=False),
+            patch.object(hub_kernels_pkg, "is_triton_available", return_value=False),
+            patch.object(hub_kernels_pkg, "get_device_type", return_value="cuda"),
+            patch("kernels._internals.layer.layer._get_layer_memoize", side_effect=AssertionError("should not load")),
+        ):
+            hub_kernels_pkg.register_kernel_mapping_transformers()
+            hub_kernels_pkg.kernelize(model)
+
+        self.assertTrue(torch.equal(model(torch.zeros(2, 2)), torch.ones(2, 2)))

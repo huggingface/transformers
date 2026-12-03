@@ -16,6 +16,8 @@ import importlib
 import inspect
 import os
 import re
+import shlex
+import shutil
 import sys
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -37,6 +39,7 @@ from ..utils.import_utils import (
     is_torch_available,
     is_torchdynamo_compiling,
     is_torchdynamo_exporting,
+    is_triton_available,
     resolve_internal_import,
 )
 from .accelerate import keep_accelerate_hooks
@@ -98,6 +101,35 @@ _PACKAGE_SUPPORTED_DEVICES = {
     "fla": ("cuda", "xpu", "mlu", "npu"),
     "mamba_ssm": ("cuda",),
 }
+
+
+def _has_c_compiler() -> bool:
+    """Return whether a C compiler required by Triton JIT compilation is available."""
+    cc = os.environ.get("CC")
+    if cc:
+        try:
+            parts = shlex.split(cc)
+        except ValueError:
+            parts = [cc]
+        if parts and shutil.which(parts[0]) is not None:
+            return True
+    compilers = ("cl", "gcc", "clang", "cc") if sys.platform == "win32" else ("gcc", "clang", "cc")
+    return any(shutil.which(compiler) is not None for compiler in compilers)
+
+
+def _is_triton_kernel_usable() -> bool:
+    """Return whether Triton-JIT hub kernels can be imported and JIT-compiled at runtime."""
+    if not is_triton_available():
+        return False
+    if _has_c_compiler():
+        return True
+    triton_mod = sys.modules.get("triton")
+    if triton_mod is None:
+        try:
+            triton_mod = importlib.import_module("triton")
+        except ImportError:
+            return False
+    return getattr(getattr(getattr(triton_mod, "knobs", None), "build", None), "impl", None) is not None
 
 
 if is_kernels_available():
@@ -178,34 +210,49 @@ if is_kernels_available():
             # },
         }
 
-        # FLA: linear attn modules
-        add_kernels_community_layers(
-            "fla",
-            version=3,
-            entries=[
-                (
-                    "chunk_gated_delta_rule",
-                    "chunk_gated_delta_rule",
-                    ("cuda", "rocm", "xpu"),
-                    (Mode.TRAINING, Mode.INFERENCE),
-                ),
-                (
-                    "fused_recurrent_gated_delta_rule",
-                    "recurrent_gated_delta_rule",
-                    ("cuda", "rocm", "xpu"),
-                    (Mode.INFERENCE,),
-                ),
-                ("fused_recurrent_kda", "recurrent_kimi_delta_attention", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("RMSNormGated", "FusedRMSNormGated", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
-            ],
-        )
+        if _is_triton_kernel_usable():
+            # FLA: linear attn modules
+            add_kernels_community_layers(
+                "fla",
+                version=3,
+                entries=[
+                    (
+                        "chunk_gated_delta_rule",
+                        "chunk_gated_delta_rule",
+                        ("cuda", "rocm", "xpu"),
+                        (Mode.TRAINING, Mode.INFERENCE),
+                    ),
+                    (
+                        "fused_recurrent_gated_delta_rule",
+                        "recurrent_gated_delta_rule",
+                        ("cuda", "rocm", "xpu"),
+                        (Mode.INFERENCE,),
+                    ),
+                    (
+                        "fused_recurrent_kda",
+                        "recurrent_kimi_delta_attention",
+                        ("cuda", "rocm", "xpu"),
+                        (Mode.INFERENCE,),
+                    ),
+                    ("RMSNormGated", "FusedRMSNormGated", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ],
+            )
 
-        # XPU `chunk_kda` bwd relies on unsupported Intel 2D block-read intrinsics
-        kda = build_kernels_community_layer("fla", layer_name="chunk_kimi_delta_attention", version=3)
-        _KERNEL_MAPPING["chunk_kda"] = {
-            **for_devices_and_modes(("cuda", "rocm"), (Mode.TRAINING, Mode.INFERENCE), kda),
-            **for_devices_and_modes(("xpu",), (Mode.INFERENCE,), kda),
-        }
+            # XPU `chunk_kda` bwd relies on unsupported Intel 2D block-read intrinsics
+            kda = build_kernels_community_layer("fla", layer_name="chunk_kimi_delta_attention", version=3)
+            _KERNEL_MAPPING["chunk_kda"] = {
+                **for_devices_and_modes(("cuda", "rocm"), (Mode.TRAINING, Mode.INFERENCE), kda),
+                **for_devices_and_modes(("xpu",), (Mode.INFERENCE,), kda),
+            }
+
+            # RMS Norm
+            add_kernels_community_layers(
+                "liger-kernels",
+                version=4,
+                entries=[
+                    ("RMSNorm", "LigerRMSNorm", ("cuda", "rocm"), (Mode.TRAINING, Mode.INFERENCE)),
+                ],
+            )
 
         # Mamba: linear attn mamba modules
         add_kernels_community_layers(
@@ -222,15 +269,6 @@ if is_kernels_available():
                     "selective_scan_fn",
                     "selective_state_update",
                 )
-            ],
-        )
-
-        # RMS Norm
-        add_kernels_community_layers(
-            "liger-kernels",
-            version=4,
-            entries=[
-                ("RMSNorm", "LigerRMSNorm", ("cuda", "rocm"), (Mode.TRAINING, Mode.INFERENCE)),
             ],
         )
 
