@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2025-06-12 and contributed to Hugging Face Transformers on 2026-11-30.*
+*This model was published in HF papers on 2025-06-12 and contributed to Hugging Face Transformers on 2026-12-03.*
 
 # WeatherNext 2
 
@@ -29,21 +29,22 @@ noise vector that conditions the normalization layers.
 This model was contributed by the Hugging Face team. The original code can be found
 [here](https://github.com/google-deepmind/weathernext).
 
-Released checkpoints, all sharing this architecture:
+The converted Transformers checkpoints are available in the
+[WeatherNext2 collection](https://huggingface.co/collections/weathernext-community/weathernext2-6b116717b61e0de8575b5508).
 
 | Checkpoint | Resolution | Params | Notes |
 |---|---|---|---|
-| [kashif/weathernext2-mini](https://huggingface.co/kashif/weathernext2-mini) | 1° | 56.7M | runs on modest hardware; `main` and `<2023` revisions |
-| [kashif/weathernext2](https://huggingface.co/kashif/weathernext2) | 0.25° | 183.8M | also predicts 100m winds |
-| [kashif/weathernext-cyclones](https://huggingface.co/kashif/weathernext-cyclones) | 0.25° | 183.8M | operational cyclone model; `main`, `<2024`, `<2023` revisions |
+| [weathernext-community/weathernext2-mini](https://huggingface.co/weathernext-community/weathernext2-mini) | 1° | 56.7M | runs on modest hardware; `main` and `<2023` revisions |
+| [weathernext-community/weathernext2](https://huggingface.co/weathernext-community/weathernext2) | 0.25° | 183.8M | also predicts 100m winds |
+| [weathernext-community/weathernext-cyclones](https://huggingface.co/weathernext-community/weathernext-cyclones) | 0.25° | 183.8M | operational cyclone model; `main`, `<2024`, `<2023` revisions |
 
 Each 0.25° release has four independently trained checkpoints. The default repositories above serve run 1, and the
 numbered repositories serve runs 2–4. Load both the model and feature extractor from the same repository and revision.
 
 | Checkpoint | Training runs |
 |---|---|
-| WeatherNext 2 | [1 (default)](https://huggingface.co/kashif/weathernext2), [2](https://huggingface.co/kashif/weathernext2-model2), [3](https://huggingface.co/kashif/weathernext2-model3), [4](https://huggingface.co/kashif/weathernext2-model4) |
-| WeatherNext Cyclones | [1 (default)](https://huggingface.co/kashif/weathernext-cyclones), [2](https://huggingface.co/kashif/weathernext-cyclones-model2), [3](https://huggingface.co/kashif/weathernext-cyclones-model3), [4](https://huggingface.co/kashif/weathernext-cyclones-model4) |
+| WeatherNext 2 | [1 (default)](https://huggingface.co/weathernext-community/weathernext2), [2](https://huggingface.co/weathernext-community/weathernext2-model2), [3](https://huggingface.co/weathernext-community/weathernext2-model3), [4](https://huggingface.co/weathernext-community/weathernext2-model4) |
+| WeatherNext Cyclones | [1 (default)](https://huggingface.co/weathernext-community/weathernext-cyclones), [2](https://huggingface.co/weathernext-community/weathernext-cyclones-model2), [3](https://huggingface.co/weathernext-community/weathernext-cyclones-model3), [4](https://huggingface.co/weathernext-community/weathernext-cyclones-model4) |
 
 For a multi-model ensemble, load each run in turn and pool its forecasts. Each Cyclones run supports the same revisions
 as the default Cyclones repository. The examples below use the smaller Mini checkpoint.
@@ -60,7 +61,7 @@ Include the static fields `geopotential_at_surface` and `land_sea_mask`, and all
 import numpy as np
 from transformers import WeatherNext2FeatureExtractor
 
-processor = WeatherNext2FeatureExtractor.from_pretrained("kashif/weathernext2-mini")
+processor = WeatherNext2FeatureExtractor.from_pretrained("weathernext-community/weathernext2-mini")
 conditioning_times = np.array([["2024-10-06T18:00", "2024-10-07T00:00"]], dtype="datetime64[s]").astype(np.int64)
 forcings = processor.compute_forcings(conditioning_times)
 ```
@@ -113,8 +114,8 @@ def load_example(processor, resolution):
     return state, valid_time.astype("datetime64[s]").astype(np.int64)
 
 
-model = WeatherNext2ForWeatherForecasting.from_pretrained("kashif/weathernext2-mini", device_map="auto")
-processor = WeatherNext2FeatureExtractor.from_pretrained("kashif/weathernext2-mini")
+model = WeatherNext2ForWeatherForecasting.from_pretrained("weathernext-community/weathernext2-mini", device_map="auto")
+processor = WeatherNext2FeatureExtractor.from_pretrained("weathernext-community/weathernext2-mini")
 state, valid_time = load_example(processor, resolution="1.0")
 
 inputs = processor(
@@ -180,13 +181,13 @@ state = outputs.state
 
 ### Tropical cyclones
 
-`kashif/weathernext-cyclones` predicts 17 cyclone diagnostics, including existence probability, intensity and wind
-radii, alongside the weather fields. It uses the 0.25° HRES sample rather than the 1° Mini sample. With the imports
-and `load_example` from [Usage](#usage), the following generates one 6-hour forecast in physical units:
+`weathernext-community/weathernext-cyclones` predicts 17 cyclone diagnostics, including existence probability,
+intensity and wind radii, alongside the weather fields. With the imports and `load_example` from [Usage](#usage),
+the following uses the 0.25° HRES sample to generate one 6-hour forecast in physical units:
 
 ```python
-model = WeatherNext2ForWeatherForecasting.from_pretrained("kashif/weathernext-cyclones", device_map="auto")
-processor = WeatherNext2FeatureExtractor.from_pretrained("kashif/weathernext-cyclones")
+model = WeatherNext2ForWeatherForecasting.from_pretrained("weathernext-community/weathernext-cyclones", device_map="auto")
+processor = WeatherNext2FeatureExtractor.from_pretrained("weathernext-community/weathernext-cyclones")
 state, valid_time = load_example(processor, resolution="0.25")
 
 inputs = processor(
@@ -247,7 +248,7 @@ to use the PyTorch implementation.
 ```python
 from transformers import WeatherNext2ForWeatherForecasting
 
-model = WeatherNext2ForWeatherForecasting.from_pretrained("kashif/weathernext2", device_map="auto")
+model = WeatherNext2ForWeatherForecasting.from_pretrained("weathernext-community/weathernext2", device_map="auto")
 ```
 
 ## WeatherNext2Config

@@ -105,7 +105,7 @@ class WeatherNext2GraphConfig(PreTrainedConfig):
     aggregate_normalization: float | int | None = 4.0
 
 
-@auto_docstring(checkpoint="kashif/weathernext2")
+@auto_docstring(checkpoint="weathernext-community/weathernext2")
 @strict
 class WeatherNext2Config(WeatherNext2ChannelLayoutMixin, PreTrainedConfig):
     r"""

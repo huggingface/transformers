@@ -440,7 +440,7 @@ class WeatherNext2ModelTest(ModelTesterMixin, unittest.TestCase):
 @require_torch
 @slow
 class WeatherNext2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
-    checkpoint = "kashif/weathernext2-mini"
+    checkpoint = "weathernext-community/weathernext2-mini"
 
     def _prepare_model_and_inputs(self, num_members=1):
         model = WeatherNext2ForWeatherForecasting.from_pretrained(self.checkpoint).to(torch_device)
