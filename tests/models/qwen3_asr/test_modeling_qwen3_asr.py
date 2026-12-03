@@ -95,12 +95,6 @@ class Qwen3ASRForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase)
     def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return self.model_tester.encoder_layers
 
-    @unittest.skip(
-        reason="Like other audio LMs (Audio Flamingo, Voxtral) inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
-
 
 @require_torch
 class Qwen3ASRForConditionalGenerationIntegrationTest(unittest.TestCase):

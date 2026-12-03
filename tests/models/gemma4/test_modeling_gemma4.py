@@ -32,8 +32,10 @@ from transformers.testing_utils import (
     CaptureLogger,
     Expectations,
     cleanup,
+    is_tensor_parallel_test,
     require_deterministic_for_accelerator,
     require_deterministic_for_xpu,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     require_torch_multi_gpu,
@@ -43,8 +45,10 @@ from transformers.testing_utils import (
 
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...distributed_testing_utils import run_distributed
 from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
+from ...test_tensor_parallel_mixin import _test_tp_forward_impl
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -483,19 +487,48 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.skip_flash_attn_inference_equivalence_tests()
+        self.skip_flash_attn_tests()
 
-    def skip_flash_attn_inference_equivalence_tests(self):
+    def skip_flash_attn_tests(self):
         skippable_tests = [
+            "test_eager_matches_fa2_generate",
+            "test_eager_matches_fa3_generate",
+            "test_eager_matches_fa4_generate",
+            "test_flash_attention_2_continue_generate_with_position_ids",
+            "test_flash_attn_2_can_dispatch_composite_models",
+            "test_flash_attn_3_can_dispatch_composite_models",
+            "test_flash_attn_4_can_dispatch_composite_models",
+            "test_flash_attn_2_fp32_ln",
+            "test_flash_attn_2_from_config",
+            "test_flash_attn_3_from_config",
+            "test_flash_attn_4_from_config",
             "test_flash_attn_2_inference_equivalence",
             "test_flash_attn_3_inference_equivalence",
             "test_flash_attn_4_inference_equivalence",
+            "test_flash_attn_kernels_inference_equivalence",
         ]
         for test in skippable_tests:
             if self._testMethodName.startswith(test):
-                self.skipTest(
-                    reason="The base test does not pass image_position_ids and mm_token_type_ids required by Gemma4"
-                )
+                self.skipTest(reason="Flash Attention is refused with `use_bidirectional_attention='vision'`")
+
+    def test_vision_bidirectional_attention_refuses_flash_attention(self):
+        # Flash Attention would drop the bidirectional mask over image tokens
+        config = self.model_tester.get_config()
+        for model_class in self.all_model_classes:
+            with self.assertRaisesRegex(ValueError, "use_bidirectional_attention='vision'"):
+                model_class._from_config(config, attn_implementation="flash_attention_2")
+
+    @require_kernels
+    @require_torch_accelerator
+    def test_no_vision_bidirectional_attention_supports_flash_attention(self):
+        # E2B and E4B build no bidirectional mask over image tokens
+        config = self.model_tester.get_config()
+        config.text_config.use_bidirectional_attention = None
+        for model_class in self.all_model_classes:
+            model = model_class._from_config(
+                config, attn_implementation="kernels-community/flash-attn2", dtype=torch.bfloat16
+            )
+            self.assertEqual(model.config.get_text_config()._attn_implementation, "kernels-community/flash-attn2")
 
     def test_training(self):
         # Overwrite to test training with text-only samples, should not raise errors
@@ -546,6 +579,23 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
                 num_frames_per_video=num_frames_per_video,
             )
         torch.testing.assert_close(output.logits, expected.logits)
+
+    @is_tensor_parallel_test
+    def test_tp_forward_with_per_layer_inputs(self):
+        # Per-layer inputs built from input ids must not read `embed_tokens.weight`, which tensor parallelism shards
+        if torch_device != "cpu":
+            self.skipTest("The tensor parallel test spawns gloo ranks on CPU")
+        # Dense, like the checkpoints with per-layer inputs (E2B, E4B)
+        config = Gemma4Vision2TextModelTester(self, enable_moe_block=False).get_config()
+        text_config = config.text_config
+        text_config.vocab_size += text_config.vocab_size % 2
+        text_config.vocab_size_per_layer_input = text_config.vocab_size
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            set_seed(42)
+            Gemma4ForConditionalGeneration(config).save_pretrained(tmp_dir, save_original_format=True)
+            run_distributed(world_size=2, backend="gloo")(_test_tp_forward_impl)(
+                tmp_dir, Gemma4ForConditionalGeneration, 1e-5, 1e-5
+            )
 
     def test_vision_axial_rope(self):
         # override -> model shipped weirdly to from the start, pos IDs have actual batch dim
