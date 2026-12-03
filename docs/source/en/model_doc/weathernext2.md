@@ -17,19 +17,20 @@ rendered properly in your Markdown viewer.
 
 # WeatherNext 2
 
-[WeatherNext 2](https://huggingface.co/papers/2506.10772) is a global medium-range weather forecasting model
-from Google DeepMind and Google Research. It advances the state of the atmosphere by 6 hours per forward pass, on a 0.25° latitude/
-longitude grid (or 1° for the mini checkpoints), and predicts 13 pressure levels of temperature, geopotential, wind and
-humidity along with surface fields, precipitation and a set of tropical-cyclone diagnostics.
+Google DeepMind and Google Research developed WeatherNext 2, published the [technical report](https://arxiv.org/abs/2506.10772),
+and released the original JAX checkpoints on [Google Cloud Storage](https://console.cloud.google.com/storage/browser/dm_graphcast/weathernext2).
+The Transformers port is a community effort. This model was contributed by the Hugging Face team.
+
+WeatherNext 2 is a global medium-range weather forecasting model. It advances the atmosphere by 6 hours per forward pass
+on a 0.25° latitude/longitude grid (1° for Mini). It predicts temperature, geopotential, wind, and humidity at 13 pressure
+levels, along with surface fields, precipitation, and tropical cyclone diagnostics.
 
 The model encodes the grid, projects it onto an icosahedral mesh, applies local transformer attention, and decodes
 back onto the grid. Geometry carries positional information. Each ensemble member is defined by a 32-dimensional
 noise vector that conditions the normalization layers.
 
-This model was contributed by the Hugging Face team. The original code can be found
-[here](https://github.com/google-deepmind/weathernext).
-
-The converted Transformers checkpoints are available in the
+The [original code](https://github.com/google-deepmind/weathernext) is on GitHub. The converted PyTorch checkpoints
+are available in the
 [WeatherNext2 collection](https://huggingface.co/collections/weathernext-community/weathernext2-6b116717b61e0de8575b5508).
 
 | Checkpoint | Resolution | Params | Notes |
@@ -54,7 +55,9 @@ as the default Cyclones repository. The examples below use the smaller Mini chec
 The checkpoints are fine-tuned for ECMWF HRES analysis. For other initialization times,
 [Earth2Studio](https://github.com/NVIDIA/earth2studio) provides weather data sources. Supply two chronological
 frames six hours apart, on the checkpoint's grid with ascending latitude and the configured pressure levels.
-Include the static fields `geopotential_at_surface` and `land_sea_mask`, and all configured input variables.
+Include all configured input variables. Provide `geopotential_at_surface` and `land_sea_mask` once as static
+fields of shape `[latitudes, longitudes]`, aligned with the forecast inputs. The land-sea mask describes the
+surface on that grid. The feature extractor loads the model's separate mesh attention mask from the checkpoint.
 [`~WeatherNext2FeatureExtractor.compute_forcings`] derives the clock forcings; they do not need fetching.
 
 ```python
