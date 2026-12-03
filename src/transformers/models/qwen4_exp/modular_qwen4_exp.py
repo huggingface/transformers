@@ -25,12 +25,7 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernelized_func
-from ...masking_utils import create_compression_mask, create_recurrent_attention_mask
-from ...modeling_compression_utils import (
-    build_attention_mask_from_topk,
-    prepare_compression_groups,
-    select_compression_indices,
-)
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -39,6 +34,7 @@ from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_compression_indices
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
@@ -449,14 +445,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
         scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
 
-        return select_compression_indices(
-            scores,
-            attention_mask,
-            self.token_budget,
-            group_size=group_size,
-            # Always keep tail
-            include_tail=True,
-        )
+        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
 
 
 class Qwen4ExpTextAttention(Qwen3_5Attention):

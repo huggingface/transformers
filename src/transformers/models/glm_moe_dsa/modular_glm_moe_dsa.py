@@ -19,12 +19,7 @@ import torch.nn.functional as F
 from huggingface_hub.dataclasses import strict
 
 from ...cache_utils import Cache, DynamicCache
-from ...masking_utils import create_compression_mask
-from ...modeling_compression_utils import (
-    build_attention_mask_from_topk,
-    prepare_compression_groups,
-    select_compression_indices,
-)
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -44,6 +39,8 @@ from ..deepseek_v32.modeling_deepseek_v32 import (
     DeepseekV32Model,
     DeepseekV32PreTrainedModel,
     DeepseekV32RotaryEmbedding,
+    prepare_indexer_keys,
+    select_indexer_tokens,
 )
 from ..llama.modeling_llama import LlamaRMSNorm
 
@@ -184,11 +181,9 @@ class GlmMoeDsaIndexer(DeepseekV32Indexer):
         q = torch.cat([q_rot, q_pass], dim=-1)
         k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
 
-        # Get only the pools, as group size = 1 == raw token already
-        groups, _ = prepare_compression_groups(k, attention_mask)
-        k = groups.squeeze(2)
+        # Get the raw tokens
+        k = prepare_indexer_keys(k, attention_mask)
 
-        # No compression, as each token is taken raw
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
@@ -200,7 +195,8 @@ class GlmMoeDsaIndexer(DeepseekV32Indexer):
         weights = weights * self.n_heads**-0.5
         scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-        return select_compression_indices(scores, attention_mask, self.index_topk)
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk)
 
 
 class GlmMoeDsaAttention(AXK1Attention):
