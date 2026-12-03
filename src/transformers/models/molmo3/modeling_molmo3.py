@@ -1018,21 +1018,29 @@ class Molmo3GroundingEmbedding(nn.Module):
                 Index in `image_features` of the first pooled patch of each sequence.
         """
         pooled_patch_indices, subpatch_indices, location_indices = grounding_indices.unbind(-1)
-        inputs_embeds = inputs_embeds.clone()
+        adds_pooled_patch = (pooled_patch_indices >= 0) & (subpatch_indices < 0)
+        adds_subpatch = (subpatch_indices >= 0) & (location_indices < 0)
+        adds_location = location_indices >= 0
 
-        batch_idx, seq_idx = ((pooled_patch_indices >= 0) & (subpatch_indices < 0)).nonzero(as_tuple=True)
-        features = image_features[pooled_patch_offsets[batch_idx] + pooled_patch_indices[batch_idx, seq_idx]]
-        inputs_embeds[batch_idx, seq_idx] += features.to(inputs_embeds.dtype)
+        # Gather at every position with clamped indices and keep only the selected ones
+        pooled_patch_indices = pooled_patch_indices.clamp(min=0)
+        subpatch_indices = subpatch_indices.clamp(min=0)
+        image_feature_indices = (pooled_patch_offsets[:, None] + pooled_patch_indices).clamp(
+            max=image_features.shape[0] - 1
+        )
+        pooled_patch_embeds = image_features[image_feature_indices].to(inputs_embeds.dtype)
 
-        batch_idx, seq_idx = ((subpatch_indices >= 0) & (location_indices < 0)).nonzero(as_tuple=True)
-        features = subpatch_features[
-            batch_idx, pooled_patch_indices[batch_idx, seq_idx], subpatch_indices[batch_idx, seq_idx]
-        ]
-        inputs_embeds[batch_idx, seq_idx] += self.subpatch_embedding(features).to(inputs_embeds.dtype)
+        batch_indices = torch.arange(grounding_indices.shape[0], device=grounding_indices.device)[:, None]
+        subpatch_embeds = self.subpatch_embedding(
+            subpatch_features[batch_indices, pooled_patch_indices, subpatch_indices]
+        ).to(inputs_embeds.dtype)
 
-        batch_idx, seq_idx = (location_indices >= 0).nonzero(as_tuple=True)
-        features = self.location_embedding(location_indices[batch_idx, seq_idx])
-        inputs_embeds[batch_idx, seq_idx] += features.to(inputs_embeds.dtype)
+        location_embeds = self.location_embedding(location_indices.clamp(min=0)).to(inputs_embeds.dtype)
+
+        # The three selections are disjoint, so each position gets at most one of them.
+        inputs_embeds = inputs_embeds + torch.where(adds_pooled_patch[..., None], pooled_patch_embeds, 0)
+        inputs_embeds += torch.where(adds_subpatch[..., None], subpatch_embeds, 0)
+        inputs_embeds += torch.where(adds_location[..., None], location_embeds, 0)
         return inputs_embeds
 
 
@@ -1087,22 +1095,25 @@ class Molmo3GroundingImageEncoder(nn.Module):
         is_image = is_high_res | (input_ids == config.image_low_res_id)
         is_pooled_patch = (token_pooling >= 0).any(-1)
 
-        # Pooled patch rotary positions based on the index of the high-res image tokens in the sequence
-        # as each image token results in one pooled patch token.
-        # E.g. image tokens [low, low, high, high, low, high] -> positions [0, 0, 0, 1, 1, 2]
-        pooled_patch_positions = torch.zeros_like(is_pooled_patch, dtype=torch.long)
-        pooled_patch_positions[is_pooled_patch] = (is_high_res.cumsum(-1) - 1).clamp(min=0)[is_image]
+        # Each image token corresponds to one pooled patch
+        image_token_positions = torch.argsort(~is_image, dim=-1, stable=True)[:, :num_pooled_patches]
 
-        pooled_patch_hidden_states = hidden_states.new_zeros(batch_size, num_pooled_patches, hidden_states.shape[-1])
-        pooled_patch_hidden_states[is_pooled_patch] = hidden_states[is_image]
+        # Pooled patch rotary positions based on the index of the high-res image tokens in the sequence.
+        # E.g. image tokens [low, low, high, high, low, high] -> positions [0, 0, 0, 1, 1, 2]
+        pooled_patch_positions = (is_high_res.cumsum(-1) - 1).clamp(min=0).gather(-1, image_token_positions)
+        pooled_patch_positions = pooled_patch_positions * is_pooled_patch
+
+        pooled_patch_hidden_states = hidden_states.gather(
+            1, image_token_positions[..., None].expand(-1, -1, hidden_states.shape[-1])
+        )
+        pooled_patch_hidden_states = pooled_patch_hidden_states * is_pooled_patch[..., None].to(hidden_states.dtype)
 
         pooled_patch_keys = self.pooled_patch_k_proj(pooled_patch_hidden_states)
         cos, sin = self.rotary_emb(pooled_patch_keys, pooled_patch_positions, layer_type=self.rope_layer_type)
         pooled_patch_keys = apply_rotary_pos_emb_vision(pooled_patch_keys, cos, sin)
         pooled_patch_keys = pooled_patch_keys * is_pooled_patch[..., None].to(pooled_patch_keys.dtype)
 
-        is_high_res_pooled_patch = torch.zeros_like(is_pooled_patch)
-        is_high_res_pooled_patch[is_pooled_patch] = is_high_res[is_image]
+        is_high_res_pooled_patch = is_high_res.gather(-1, image_token_positions) & is_pooled_patch
         # Only the high-resolution tokens can be pointed at
         pointable_mask = (token_pooling >= 0) & is_high_res_pooled_patch[..., None]
 
@@ -1250,33 +1261,23 @@ class Molmo3GroundingMaskDecoder(nn.Module):
         self.subpatch_scaling = subpatch_dim**-0.5
         self.location_scaling = location_dim**-0.5
 
-    def forward(
-        self, last_input_ids: torch.Tensor, mask_queries: torch.Tensor, state: Molmo3GroundingState
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The batch indices of the sequences whose current token is `<|SEG_MASK|>`, and their
-        `(num_masks, num_pooled_patches, num_subpatches, num_locations)` mask probabilities, -1 where nothing can be
-        selected."""
+    def forward(self, mask_queries: torch.Tensor, state: Molmo3GroundingState) -> torch.Tensor:
+        """The `(batch_size, num_pooled_patches, num_subpatches, num_locations)` mask probabilities of each sequence, -1
+        where nothing can be selected. Only those of sequences whose current token is `<|SEG_MASK|>` are meaningful."""
         config = self.config
         image_encoder_output = state.image_encoder_output
-        batch_indices = (last_input_ids == config.seg_mask_id).nonzero(as_tuple=True)[0]
-
-        if not batch_indices.numel():
-            return batch_indices, torch.empty(
-                0, *image_encoder_output.location_keys.shape[1:-1], device=last_input_ids.device
-            )
-
-        queries = mask_queries[batch_indices].float()
+        queries = mask_queries.float()
         pooled_patch_query, subpatch_query, location_query = queries.split(config.point_query_dims, dim=-1)
 
         cos, sin = image_encoder_output.pooled_patch_position_embeddings
-        index = (batch_indices, state.pooled_patch_index[batch_indices])
+        index = (torch.arange(queries.shape[0], device=queries.device), state.pooled_patch_index)
         pooled_patch_query = apply_rotary_pos_emb_vision(pooled_patch_query, cos[index], sin[index])
 
-        pooled_patch_keys = image_encoder_output.pooled_patch_keys[batch_indices]
-        subpatch_keys = image_encoder_output.subpatch_keys[batch_indices]
-        location_keys = image_encoder_output.location_keys[batch_indices]
+        pooled_patch_keys = image_encoder_output.pooled_patch_keys
+        subpatch_keys = image_encoder_output.subpatch_keys
+        location_keys = image_encoder_output.location_keys
 
-        # Keys of shape (num_masks, ..., dim) times the query of each mask
+        # Keys of shape (batch_size, ..., dim) times the query of each sequence
         pooled_patch_logits = (pooled_patch_keys.float() @ pooled_patch_query[:, :, None])[..., 0]
         subpatch_logits = (subpatch_keys.float() @ subpatch_query[:, None, :, None])[..., 0]
         location_logits = (location_keys.float() @ location_query[:, None, None, :, None])[..., 0]
@@ -1287,22 +1288,28 @@ class Molmo3GroundingMaskDecoder(nn.Module):
 
         mask_logits = pooled_patch_logits[..., None, None] + subpatch_logits[..., None] + location_logits
 
-        # Diffuse on the grids of ViT patches, which `token_pooling` indexes across the whole batch.
-        token_pooling = image_encoder_output.token_pooling[batch_indices]
+        # Diffuse on the grids of ViT patches, which `token_pooling` indexes across the whole batch. The sequences
+        # have disjoint patches, so they share the grids.
+        token_pooling = image_encoder_output.token_pooling
         valid = token_pooling >= 0
         diffusion_weights = image_encoder_output.diffusion_weights
         num_patch_grids, _, height, width = diffusion_weights.shape
         num_locations = mask_logits.shape[-1]
 
-        patch_logits = mask_logits.new_zeros(num_patch_grids * height * width // num_locations, num_locations)
-        patch_logits[token_pooling[valid]] = mask_logits[valid]
+        # Padding subpatches are written to an extra last row, which is dropped before the diffusion
+        num_patches = num_patch_grids * height * width // num_locations
+        patch_logits = mask_logits.new_zeros(num_patches + 1, num_locations)
+        patch_logits[torch.where(valid, token_pooling, num_patches)] = mask_logits
 
-        patch_logits = self.diffusion(patch_logits.reshape(num_patch_grids, -1, num_locations), diffusion_weights)
+        patch_logits = self.diffusion(
+            patch_logits[:num_patches].reshape(num_patch_grids, -1, num_locations), diffusion_weights
+        )
 
-        mask_logits[valid] = patch_logits.reshape(-1, num_locations)[token_pooling[valid]]
+        diffused_logits = patch_logits.reshape(-1, num_locations)[token_pooling.clamp(min=0)]
+        mask_logits = torch.where(valid[..., None], diffused_logits, mask_logits)
 
-        pointable_mask = image_encoder_output.pointable_mask[batch_indices]
-        return batch_indices, torch.where(pointable_mask[..., None], mask_logits.sigmoid(), -1.0)
+        mask_probabilities = torch.where(image_encoder_output.pointable_mask[..., None], mask_logits.sigmoid(), -1.0)
+        return mask_probabilities
 
 
 class Molmo3GroundingPointDecoder(nn.Module):
@@ -1331,74 +1338,60 @@ class Molmo3GroundingPointDecoder(nn.Module):
         tokens that cannot end a list. Missing indices are -1.
         """
         config = self.config
-        grounding_indices = last_input_ids.new_full((last_input_ids.shape[0], 3), -1, dtype=torch.long)
-        end_of_list_probs = torch.full(last_input_ids.shape, -1.0, device=last_input_ids.device, dtype=torch.float32)
-
-        patch_batch_indices = is_patch_token(last_input_ids, config).nonzero(as_tuple=True)[0]
-        if patch_batch_indices.numel():
-            patch_ids = last_input_ids[patch_batch_indices]
-            patch_logits = self.pooled_patch_logits(patch_queries[patch_batch_indices], patch_batch_indices, state)
-            end_of_list_index = patch_logits.shape[-1] - 1
-            patch_end_probs = patch_logits.softmax(-1, dtype=torch.float32)[:, end_of_list_index]
-            is_point_patch = patch_ids == config.point_patch_id
-            is_center_patch = patch_ids == config.center_patch_id
-            end_of_list_probs[patch_batch_indices] = torch.where(is_center_patch, -1.0, patch_end_probs)
-
-            # A new list can end only if the end token holds at least half the probability mass.
-            continuing = is_point_patch & state.point_list_started[patch_batch_indices]
-            patch_logits[:, end_of_list_index].masked_fill_(
-                ~continuing & (patch_end_probs < 0.5), self.masked_logit_value
-            )
-
-            # A center must choose a patch, even if every patch is masked out.
-            patch_logits[:, end_of_list_index].masked_fill_(is_center_patch, -math.inf)
-            patch_indices = patch_logits.argmax(-1)
-            grounding_indices[patch_batch_indices, 0] = torch.where(
-                patch_indices == end_of_list_index, -1, patch_indices
-            )
-
+        is_patch = is_patch_token(last_input_ids, config)
+        is_point_patch = last_input_ids == config.point_patch_id
+        is_center_patch = last_input_ids == config.center_patch_id
         is_subpatch = last_input_ids == config.point_subpatch_id
-        subpatch_batch_indices = is_subpatch.nonzero(as_tuple=True)[0]
-        if subpatch_batch_indices.numel():
-            subpatch_logits = self.subpatch_logits(
-                subpatch_queries[subpatch_batch_indices], subpatch_batch_indices, state
-            )
-            subpatch_indices = subpatch_logits.argmax(-1)
-            patch_indices = state.pooled_patch_index[subpatch_batch_indices]
-            grounding_indices[subpatch_batch_indices, 0] = torch.where(
-                state.pooled_patch_resolved[subpatch_batch_indices], patch_indices, -1
-            )
-            grounding_indices[subpatch_batch_indices, 1] = subpatch_indices
-
         is_location = last_input_ids == config.point_loc_id
-        grounding_indices[is_location, 0] = state.pooled_patch_index[is_location]
-        grounding_indices[is_location, 1] = state.subpatch_index[is_location]
-        grounding_indices[is_location, 2] = location_logits[is_location].float().argmax(-1)
+
+        patch_logits = self.pooled_patch_logits(patch_queries, state)
+        end_of_list_index = patch_logits.shape[-1] - 1
+        patch_end_probs = patch_logits.softmax(-1, dtype=torch.float32)[:, end_of_list_index]
+        end_of_list_probs = torch.where(is_patch & ~is_center_patch, patch_end_probs, -1.0)
+
+        # A new list can end only if the end token holds at least half the probability mass.
+        continuing = is_point_patch & state.point_list_started
+        patch_logits[:, end_of_list_index].masked_fill_(~continuing & (patch_end_probs < 0.5), self.masked_logit_value)
+
+        # A center must choose a patch, even if every patch is masked out.
+        patch_logits[:, end_of_list_index].masked_fill_(is_center_patch, -math.inf)
+        patch_indices = patch_logits.argmax(-1)
+        patch_indices = torch.where(patch_indices == end_of_list_index, -1, patch_indices)
+
+        subpatch_indices = self.subpatch_logits(subpatch_queries, state).argmax(-1)
+        location_indices = location_logits.float().argmax(-1)
+
+        # A subpatch after an end-of-list has no pooled patch
+        previous_patch_indices = torch.where(
+            is_location | (is_subpatch & state.pooled_patch_resolved), state.pooled_patch_index, -1
+        )
+        grounding_indices = torch.stack(
+            [
+                torch.where(is_patch, patch_indices, previous_patch_indices),
+                torch.where(is_subpatch, subpatch_indices, torch.where(is_location, state.subpatch_index, -1)),
+                torch.where(is_location, location_indices, -1),
+            ],
+            dim=-1,
+        )
         return grounding_indices, end_of_list_probs
 
-    def pooled_patch_logits(
-        self, queries: torch.Tensor, batch_indices: torch.Tensor, state: Molmo3GroundingState
-    ) -> torch.Tensor:
-        """One logit per pooled patch and a final end-of-list logit for each sequence of `batch_indices`, whose
-        current token is a patch token."""
+    def pooled_patch_logits(self, queries: torch.Tensor, state: Molmo3GroundingState) -> torch.Tensor:
+        """One logit per pooled patch and a final end-of-list logit for each sequence."""
         image_encoder_output = state.image_encoder_output
         cos, sin = image_encoder_output.pooled_patch_position_embeddings
-        index = (batch_indices, state.rotate_by[batch_indices])
+        batch_indices = torch.arange(queries.shape[0], device=queries.device)
+        index = (batch_indices, state.rotate_by)
         queries = apply_rotary_pos_emb_vision(queries, cos[index], sin[index])
-        keys = image_encoder_output.pooled_patch_keys[batch_indices]
+        keys = image_encoder_output.pooled_patch_keys
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
         logits = logits * self.pooled_patch_scaling
-        logits = torch.where(
-            image_encoder_output.pointable_mask[batch_indices].any(-1), logits, self.masked_logit_value
-        )
+        logits = torch.where(image_encoder_output.pointable_mask.any(-1), logits, self.masked_logit_value)
         return F.pad(logits, [0, 1])
 
-    def subpatch_logits(
-        self, queries: torch.Tensor, batch_indices: torch.Tensor, state: Molmo3GroundingState
-    ) -> torch.Tensor:
-        """One logit per subpatch of the selected pooled patch for each sequence of `batch_indices`, whose current
-        token is `<|POINT_SUBPATCH|>`."""
-        keys = state.image_encoder_output.subpatch_keys[batch_indices, state.pooled_patch_index[batch_indices]]
+    def subpatch_logits(self, queries: torch.Tensor, state: Molmo3GroundingState) -> torch.Tensor:
+        """One logit per subpatch of the selected pooled patch for each sequence."""
+        batch_indices = torch.arange(queries.shape[0], device=queries.device)
+        keys = state.image_encoder_output.subpatch_keys[batch_indices, state.pooled_patch_index]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
         return logits * self.subpatch_scaling
 
@@ -1516,7 +1509,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
         special_image_mask = special_image_mask.unsqueeze(-1)
         torch_compilable_check(
             n_image_tokens * inputs_embeds.shape[-1] == image_features.numel(),
-            f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}",
+            lambda: f"Image features and image tokens do not match, tokens: {n_image_tokens}, features: {n_image_features}",
         )
         return special_image_mask
 

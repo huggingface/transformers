@@ -48,6 +48,15 @@ CENTER_PATCH = "<|CENTER_PATCH|>"
 CORRESPONDING_PATCH = "<|CORRESPONDING_PATCH|>"
 
 
+def generated_grounding(point_indices, mask_indices=(), mask_scores=()):
+    """A `Molmo3GroundingOutput` with tensor indices, as `generate` returns it."""
+    return Molmo3GroundingOutput(
+        point_indices=list(torch.tensor(point_indices, dtype=torch.long).reshape(-1, 3)),
+        mask_indices=list(torch.tensor(mask_indices, dtype=torch.long)),
+        mask_scores=list(mask_scores),
+    )
+
+
 def prompt_selections(processor, inputs, row=0):
     """The point and mask selections of a prompt, in order, read from its `grounding_indices`."""
     input_ids, grounding_indices = torch.as_tensor(inputs["input_ids"][row]), inputs["grounding_indices"][row]
@@ -133,7 +142,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             f'{POINT_PATCH}">cats</points> <seg coords="{POINT_PATCH}{SEG_MASK}">dog</seg>'
         )
         generated_ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
-        grounding = Molmo3GroundingOutput(point_indices=[(1, 0, 3), (5, 2, 7)], mask_indices=[4], mask_scores=[])
+        grounding = generated_grounding([(1, 0, 3), (5, 2, 7)], [4])
 
         message = processor.parse_response(generated_ids, prefix="", grounding=grounding)
         self.assertEqual(message["role"], "assistant")
@@ -169,8 +178,8 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         cut_off = f'Here: <points coords="{point}1{POINT_PATCH}">a</points> <points coords="{point}1'
         responses = [complete + "<|im_end|>", cut_off]
         groundings = [
-            Molmo3GroundingOutput(point_indices=[(1, 0, 3)], mask_indices=[], mask_scores=[]),
-            Molmo3GroundingOutput(point_indices=[(2, 1, 4), (3, 2, 5)], mask_indices=[], mask_scores=[]),
+            generated_grounding([(1, 0, 3)]),
+            generated_grounding([(2, 1, 4), (3, 2, 5)]),
         ]
         messages = processor.parse_response(responses, prefix="", grounding=groundings)
 
@@ -187,7 +196,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             f' <tracks coords="{CENTER_PATCH}{POINT_SUBPATCH}{POINT_LOC}1 0.5{CENTER_PATCH}">b</tracks>'
         )
         generated_ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
-        grounding = Molmo3GroundingOutput(point_indices=[(2, 1, 0), (6, 3, 15)], mask_indices=[], mask_scores=[])
+        grounding = generated_grounding([(2, 1, 0), (6, 3, 15)])
         message = processor.parse_response(generated_ids, prefix="", grounding=grounding)
 
         inputs = processor(
@@ -248,7 +257,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(point_indices, sorted(point_indices))
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
-        grounding = Molmo3GroundingOutput(point_indices=point_indices, mask_indices=[], mask_scores=[])
+        grounding = generated_grounding(point_indices)
         ((element,),) = processor.post_process_grounding(
             [generated_ids], [grounding], inputs, target_sizes=[[(120, 90)]]
         )
@@ -292,7 +301,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
         point_indices, _ = prompt_selections(processor, inputs)
-        grounding = Molmo3GroundingOutput(point_indices=point_indices, mask_indices=[], mask_scores=[])
+        grounding = generated_grounding(point_indices)
         ((element,),) = processor.post_process_grounding(
             [generated_ids], [grounding], inputs, target_sizes=[[(60, 80)]], video_metadata=inputs["video_metadata"]
         )
@@ -318,12 +327,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             return_metadata=True,
         )
         generated_ids = processor.tokenizer.encode(tag + "<|im_end|>", add_special_tokens=False)
-        groundings = [
-            Molmo3GroundingOutput(
-                point_indices=prompt_selections(processor, inputs, row)[0], mask_indices=[], mask_scores=[]
-            )
-            for row in range(3)
-        ]
+        groundings = [generated_grounding(prompt_selections(processor, inputs, row)[0]) for row in range(3)]
         (video_points,), text_only_grounding, (image_points,) = processor.post_process_grounding(
             [generated_ids, [], generated_ids],
             groundings,
@@ -357,10 +361,10 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         point_indices, _ = prompt_selections(processor, inputs)
         num_tokens, num_subpatches = inputs.image_token_pooling.shape
-        grounding = Molmo3GroundingOutput(
-            point_indices=point_indices,
-            mask_indices=[point_indices[-1][0]],
-            mask_scores=[torch.ones(num_tokens, num_subpatches, processor.subpatch_location_size**2)],
+        grounding = generated_grounding(
+            point_indices,
+            [point_indices[-1][0]],
+            [torch.ones(num_tokens, num_subpatches, processor.subpatch_location_size**2)],
         )
         mask_tag = f'<seg coords="{POINT_PATCH}{SEG_MASK}">last image</seg>'
         generated_ids = processor.tokenizer.encode(tag + mask_tag + "<|im_end|>", add_special_tokens=False)
@@ -517,10 +521,10 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
         generated_ids = processor.tokenizer.encode(answer, add_special_tokens=False)
         num_tokens, num_subpatches = inputs["image_token_pooling"].shape
-        grounding = Molmo3GroundingOutput(
-            point_indices=point_indices,
-            mask_indices=[point_indices[0][0]],
-            mask_scores=[torch.ones(num_tokens, num_subpatches, processor.subpatch_location_size**2)],
+        grounding = generated_grounding(
+            point_indices,
+            [point_indices[0][0]],
+            [torch.ones(num_tokens, num_subpatches, processor.subpatch_location_size**2)],
         )
         ((points, segmentation),) = processor.post_process_grounding(
             [generated_ids], [grounding], inputs, target_sizes=[[(120, 90)]]
@@ -561,9 +565,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             f'<points3d coords="{point}1 1 2.5{point}2 1 3.5{corresponding}3 1 4.5{POINT_PATCH}">dots</points3d>'
         )
         # The box consumes the first index. The middle depth point is not on an image.
-        grounding = Molmo3GroundingOutput(
-            point_indices=[second_index, first_index, (10**6, 0, 0), second_index], mask_indices=[], mask_scores=[]
-        )
+        grounding = generated_grounding([second_index, first_index, (10**6, 0, 0), second_index])
         ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
         ((element,),) = processor.post_process_grounding([ids], [grounding], inputs, target_sizes=[[(120, 90)]])
         self.assertEqual((element["type"], element["label"]), ("points_3d", "dots"))
@@ -587,9 +589,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "<camera hfov=90.00 vfov=90.00/>"
             f'<box3d coords="{point}{center} 0.00 0.5 0.6 0.7 0.00 2.00 0.00 3.00 5.00 0.00{POINT_PATCH}">cup</box3d>'
         )
-        grounding = Molmo3GroundingOutput(
-            point_indices=[reference_index, center_index], mask_indices=[], mask_scores=[]
-        )
+        grounding = generated_grounding([reference_index, center_index])
         ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
         ((boxes, camera),) = processor.post_process_grounding([ids], [grounding], inputs, target_sizes=[[(120, 90)]])
         self.assertEqual((boxes["type"], boxes["label"], camera["type"]), ("boxes_3d", "cup", "camera"))
@@ -625,10 +625,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             [point + "<|im_end|>", point + "<|im_end|>"], add_special_tokens=False, padding=True
         )["input_ids"]
         groundings = [
-            Molmo3GroundingOutput(
-                point_indices=[tuple(prompt_selections(processor, inputs, row)[0][0])], mask_indices=[], mask_scores=[]
-            )
-            for row in range(len(text))
+            generated_grounding([tuple(prompt_selections(processor, inputs, row)[0][0])]) for row in range(len(text))
         ]
         elements = processor.post_process_grounding(generated_ids, groundings, inputs, target_sizes=sizes)
         for (element,), points in zip(elements, coordinates):

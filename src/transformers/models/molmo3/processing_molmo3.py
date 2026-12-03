@@ -697,8 +697,8 @@ class Molmo3Processor(ProcessorMixin):
 
             if answer_grounding is not None and (num_points or num_masks):
                 message["grounding"] = {
-                    "point_indices": [list(point) for point in answer_grounding.point_indices[:num_points]],
-                    "mask_indices": answer_grounding.mask_indices[:num_masks],
+                    "point_indices": [point.tolist() for point in answer_grounding.point_indices[:num_points]],
+                    "mask_indices": [index.item() for index in answer_grounding.mask_indices[:num_masks]],
                 }
 
         return parsed

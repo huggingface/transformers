@@ -38,26 +38,27 @@ class Molmo3GroundingOutput(ModelOutput):
     The grounding of one generated sequence.
 
     Args:
-        point_indices (`list[tuple[int, int, int]]`):
-            One `(pooled_patch_index, subpatch_index, location)` triple per generated point, with the same indexing as
-            `grounding_indices`.
-        mask_indices (`list[int]`):
-            The pooled_patch_index of the pooled patch each generated segmentation mask is anchored on.
+        point_indices (`list[torch.LongTensor]`):
+            One `(pooled_patch_index, subpatch_index, location)` tensor of shape `(3,)` per generated point, with the
+            same indexing as `grounding_indices`.
+        mask_indices (`list[torch.LongTensor]`):
+            The pooled_patch_index of the pooled patch each generated segmentation mask is anchored on, as a 0-dim
+            tensor.
         mask_scores (`list[torch.Tensor]`):
             One `(num_image_tokens, num_subpatches, subpatch_location_size**2)` tensor of mask probabilities per generated
             segmentation mask (`-1` where nothing can be selected). Each image token has `num_subpatches` slots for ViT
             patches. Each subpatch contains a square grid of locations with side length `subpatch_location_size`.
-        grounding_end_prob (`float`, *optional*):
-            Softmax probability that the grounding head assigns to ending the current sequence of points or masks
-            before selecting another image patch. Recorded once per generated sequence, at the first
+        grounding_end_prob (`torch.Tensor`, *optional*):
+            Softmax probability, as a 0-dim tensor, that the grounding head assigns to ending the current sequence of
+            points or masks before selecting another image patch. Recorded once per generated sequence, at the first
             `<|POINT_PATCH|>` or `<|CORRESPONDING_PATCH|>`, before the patch selection rules are applied.
             `None` until either token is processed.
     """
 
-    point_indices: list[tuple[int, int, int]]
-    mask_indices: list[int] | None = None
+    point_indices: list[torch.LongTensor]
+    mask_indices: list[torch.LongTensor] | None = None
     mask_scores: list[torch.Tensor] | None = None
-    grounding_end_prob: float | None = None
+    grounding_end_prob: torch.Tensor | None = None
 
 
 @auto_docstring(
@@ -187,11 +188,15 @@ class Molmo3GroundingState:
         last_input_ids: torch.Tensor,
         grounding_indices: torch.Tensor,
         end_of_list_probs: torch.Tensor,
-        mask_batch_indices: torch.Tensor,
-        mask_scores: torch.Tensor,
+        mask_scores: torch.Tensor | None,
     ) -> None:
-        """Commit this step's selections and append completed points and masks to their sequence outputs."""
-        pooled_patch_index, subpatch_index, location = grounding_indices.unbind(-1)
+        """Commit this step's selections and append completed points and masks to their sequence outputs.
+
+        `mask_scores` holds the mask probabilities of every sequence, and must be given if a sequence's current token is
+        `<|SEG_MASK|>`."""
+        last_input_ids_cpu = last_input_ids.tolist()
+
+        pooled_patch_index, subpatch_index, _ = grounding_indices.unbind(-1)
         is_patch = is_patch_token(last_input_ids, config)
         is_point_patch = last_input_ids == config.point_patch_id
         is_center_patch = last_input_ids == config.center_patch_id
@@ -208,18 +213,17 @@ class Molmo3GroundingState:
         # A forced subpatch after end-of-list is remembered above but has no embedding.
         self.last_grounding_indices = grounding_indices.masked_fill(pooled_patch_index[:, None] < 0, -1)
 
-        probability_batch_indices = (end_of_list_probs != -1).nonzero(as_tuple=True)[0]
-        for batch_idx, probability in zip(
-            probability_batch_indices.tolist(), end_of_list_probs[probability_batch_indices].tolist()
-        ):
-            if self.grounding[batch_idx].grounding_end_prob is None:
-                self.grounding[batch_idx].grounding_end_prob = probability
-        point_batch_indices = (location >= 0).nonzero(as_tuple=True)[0]
-        for batch_idx, point in zip(point_batch_indices.tolist(), grounding_indices[point_batch_indices].tolist()):
-            self.grounding[batch_idx].point_indices.append(tuple(point))
-        for batch_idx, scores in zip(mask_batch_indices.tolist(), mask_scores.cpu()):
-            self.grounding[batch_idx].mask_indices.append(int(self.pooled_patch_index[batch_idx]))
-            self.grounding[batch_idx].mask_scores.append(scores)
+        for batch_idx, token_id in enumerate(last_input_ids_cpu):
+            grounding = self.grounding[batch_idx]
+            if token_id in (config.point_patch_id, config.corresponding_patch_id):
+                if grounding.grounding_end_prob is None:
+                    grounding.grounding_end_prob = end_of_list_probs[batch_idx]
+            elif token_id == config.point_loc_id:
+                grounding.point_indices.append(grounding_indices[batch_idx])
+            elif token_id == config.seg_mask_id:
+                grounding.mask_indices.append(self.pooled_patch_index[batch_idx])
+                # A copy, so that the scores of the whole batch are not kept alive
+                grounding.mask_scores.append(mask_scores[batch_idx].clone())
 
 
 class Molmo3GroundingLogitsProcessor(LogitsProcessor):
@@ -268,8 +272,7 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
 
         # If the model selects an image patch, the next token should be a grounding token.
         # If it ends the list of patches, block every grounding token for the next step.
-        processed_scores = scores.clone()
-        processed_scores[is_patch & pooled_patch_resolved] = -torch.inf
+        processed_scores = scores.masked_fill((is_patch & pooled_patch_resolved)[:, None], -torch.inf)
         ended = is_patch & ~pooled_patch_resolved
         processed_scores[:, self.grounding_ids] = torch.where(
             ended[:, None], -torch.inf, scores[:, self.grounding_ids]
@@ -278,14 +281,15 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
         is_subpatch = last_input_ids == self.point_subpatch_id
         is_location = last_input_ids == self.point_loc_id
         is_seg_mask = last_input_ids == self.seg_mask_id
-        processed_scores[is_subpatch] = -torch.inf
-        processed_scores[is_subpatch, self.point_loc_id] = 0
+        processed_scores.masked_fill_(is_subpatch[:, None], -torch.inf)
+        processed_scores[:, self.point_loc_id].masked_fill_(is_subpatch, 0)
         follows_center = state.last_patch_ids.to(scores.device) == self.center_patch_id
-        processed_scores[is_location & follows_center, self.center_patch_id] = -torch.inf
+        processed_scores[:, self.center_patch_id].masked_fill_(is_location & follows_center, -torch.inf)
 
         is_grounding = is_patch | is_subpatch | is_location | is_seg_mask
-        ordinary_batch_indices = (~is_grounding).nonzero(as_tuple=True)[0]
-        processed_scores[ordinary_batch_indices[:, None], self.dependent_ids] = -torch.inf
+        processed_scores[:, self.dependent_ids] = torch.where(
+            is_grounding[:, None], processed_scores[:, self.dependent_ids], -torch.inf
+        )
         return processed_scores
 
 
@@ -375,10 +379,11 @@ class Molmo3GenerationMixin(GenerationMixin):
         grounding_indices, end_of_list_probs = self.model.grounding_point_decoder(
             last_input_ids, patch_queries, subpatch_queries, location_logits, state
         )
-        mask_batch_indices, mask_scores = self.model.grounding_mask_decoder(last_input_ids, mask_queries, state)
-        state.update(
-            self.config, last_input_ids, grounding_indices, end_of_list_probs, mask_batch_indices, mask_scores
-        )
+
+        mask_scores = None
+        if (last_input_ids == self.config.seg_mask_id).any():
+            mask_scores = self.model.grounding_mask_decoder(mask_queries, state)
+        state.update(self.config, last_input_ids, grounding_indices, end_of_list_probs, mask_scores)
 
     def _update_model_kwargs_for_generation(self, outputs, model_kwargs, is_encoder_decoder=False, num_new_tokens=1):
         if (state := model_kwargs.get("grounding_state")) is not None:

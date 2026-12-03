@@ -474,7 +474,8 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             self.assertIs(state.image_encoder_output, output.grounding_outputs.image_encoder_output)
             scores = logits_processor(input_ids, output.logits[:, -1])
             self.assertEqual(state.last_grounding_indices.tolist(), [[3, -1, -1], [5, -1, -1], [-1, -1, -1]])
-            self.assertEqual([g.grounding_end_prob for g in state.grounding], [None, 0.5, 1.0])
+            self.assertIsNone(state.grounding[0].grounding_end_prob)
+            self.assertEqual([g.grounding_end_prob.item() for g in state.grounding[1:]], [0.5, 1.0])
             self.assertEqual(state.rotate_by.tolist(), [0, 5, 0])
             self.assertEqual(scores[:2, config.text_config.eos_token_id].tolist(), [-torch.inf, -torch.inf])
             self.assertEqual(scores[2, config.point_patch_id].item(), -torch.inf)
@@ -490,7 +491,7 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             self.assertEqual(state.last_grounding_indices[0].tolist(), [3, state.subpatch_index[0].item(), -1])
             self.assertEqual(state.last_grounding_indices[1:].tolist(), [[-1, -1, -1], [-1, -1, -1]])
             self.assertEqual(scores[[0, 2]].softmax(-1)[:, config.point_loc_id].tolist(), [1.0, 1.0])
-            self.assertEqual([g.mask_indices for g in state.grounding], [[], [5], []])
+            self.assertEqual([mask_indices(g) for g in state.grounding], [[], [5], []])
             self.assertEqual(len(state.grounding[1].mask_scores), 1)
 
             input_ids = input_ids.new_tensor(
@@ -499,9 +500,9 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
             output = model(input_ids=input_ids, cache=output.cache, grounding_state=state)
             model.update_grounding_state(output, state)
             scores = logits_processor(input_ids, output.logits[:, -1])
-            self.assertEqual(state.grounding[0].point_indices, [tuple(state.last_grounding_indices[0].tolist())])
-            self.assertEqual(state.grounding[1].point_indices, [])
-            self.assertEqual(state.grounding[2].point_indices, [])
+            self.assertEqual(point_indices(state.grounding[0]), [state.last_grounding_indices[0].tolist()])
+            self.assertEqual(point_indices(state.grounding[1]), [])
+            self.assertEqual(point_indices(state.grounding[2]), [])
             self.assertEqual(scores[0, config.center_patch_id].item(), -torch.inf)
             self.assertEqual(scores[2, config.seg_mask_id].item(), -torch.inf)
 
@@ -554,6 +555,16 @@ MOLMO3_REVISION = None
 
 
 # TODO: switch tests to use real video
+def point_indices(grounding) -> list[list[int]]:
+    """The point indices of a `Molmo3GroundingOutput`, which `generate` leaves on the device, as lists of ints."""
+    return [point.tolist() for point in grounding.point_indices]
+
+
+def mask_indices(grounding) -> list[int]:
+    """The mask anchors of a `Molmo3GroundingOutput` as ints."""
+    return [int(index) for index in grounding.mask_indices]
+
+
 def pan_video(image, seconds=10, fps=2):
     """A slow left-to-right pan across `image`, as `seconds * fps` frames."""
     array = np.asarray(image.resize((image.width * 2, image.height * 2)))
@@ -713,7 +724,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(
             self.processor.decode(generated_ids[0], skip_special_tokens=False), EXPECTED_COMPLETION.get_expectation()
         )
-        self.assertEqual(output.grounding[0].point_indices, [(578, 0, 1)])
+        self.assertEqual(point_indices(output.grounding[0]), [[578, 0, 1]])
 
         (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual((element["type"], element["label"]), ("points", "spoon."))
@@ -737,7 +748,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-15.25, -13.125, -14.0625, -12.0625, -15.6875]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_indices, [(554, 3, 7), (594, 1, 5)])
+        self.assertEqual(point_indices(output.grounding[0]), [[554, 3, 7], [594, 1, 5]])
 
         self.assertEqual(
             self.processor.decode(generated_ids[0], skip_special_tokens=True),
@@ -768,7 +779,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(
             self.processor.decode(generated_ids[0], skip_special_tokens=False), EXPECTED_COMPLETION.get_expectation()
         )
-        self.assertEqual(output.grounding[0].mask_indices, [276])
+        self.assertEqual(mask_indices(output.grounding[0]), [276])
 
         (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual((element["type"], element["label"]), ("segmentation", "cat"))
@@ -797,7 +808,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-11.9375, -9.25, -10.5625, -9.1875, -11.75]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_indices, [(319, 1, 5), (350, 0, 1), (1024, 0, 4)])
+        self.assertEqual(point_indices(output.grounding[0]), [[319, 1, 5], [350, 0, 1], [1024, 0, 4]])
 
         element = self.post_process_grounding(generated_ids, output, inputs)[0][0]
         self.assertEqual(element["image_index"].tolist(), [0, 0, 1])
@@ -832,7 +843,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-18.125, -15.0625, -16.375, -15.625, -17.75]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_indices, [(308, 3, 4), (320, 2, 6), (665, 2, 5)])
+        self.assertEqual(point_indices(output.grounding[0]), [[308, 3, 4], [320, 2, 6], [665, 2, 5]])
 
         (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual(element["type"], "points_3d")
@@ -849,7 +860,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             }
         ]
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=64)
-        self.assertEqual(output.grounding[0].mask_indices, [276])
+        self.assertEqual(mask_indices(output.grounding[0]), [276])
 
         prompt_ids = output.sequences[0, : -generated_ids.shape[1]]
         answer = self.processor.parse_response(generated_ids[0], prefix=prompt_ids, grounding=output.grounding[0])
@@ -861,7 +872,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-18.0, -15.0625, -15.8125, -15.125, -17.25]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_indices, [(439, 3, 3)])
+        self.assertEqual(point_indices(output.grounding[0]), [[439, 3, 3]])
 
         (element,) = self.post_process_grounding(generated_ids, output, inputs)[0]
         self.assertEqual(element["label"], "its nose")
@@ -891,7 +902,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {("cuda", 9): [[-18.0, -14.5, -15.5, -14.9375, -17.75]]}
         )  # fmt: skip
         self.assert_logits(output, EXPECTED_LOGITS.get_expectation(), atol=0.3)
-        self.assertEqual(output.grounding[0].point_indices, [(37, 7, 7), (50, 7, 3)])
+        self.assertEqual(point_indices(output.grounding[0]), [[37, 7, 7], [50, 7, 3]])
 
         ((element,),) = self.processor.post_process_grounding(
             generated_ids,
@@ -954,4 +965,4 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertTrue(caption.startswith(expected[0]), caption)
         pointing = self.processor.decode(generated_ids[1], skip_special_tokens=False).split("<|endoftext|>")[0]
         self.assertEqual(pointing, expected[1])
-        self.assertEqual(output.grounding[1].point_indices, [(578, 0, 1)])
+        self.assertEqual(point_indices(output.grounding[1]), [[578, 0, 1]])
