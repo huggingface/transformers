@@ -338,11 +338,19 @@ class Molmo3RMSNorm(Molmo2RMSNorm):
     pass
 
 
-def apply_grounding_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Applies the grounding rotary embedding to a pooled patch key or query, in float32 like `apply_rotary_pos_emb`."""
-    dtype = x.dtype
-    x = x.float()
-    return (x * cos + rotate_half(x) * sin).to(dtype)
+def apply_rotary_pos_emb_vision(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Applies Rotary Position Embedding to the pooled patch query or key tensor of the grounding head.
+
+    Args:
+        x (`torch.Tensor`): The query or key tensor.
+        cos (`torch.Tensor`): The cosine part of the rotary embedding.
+        sin (`torch.Tensor`): The sine part of the rotary embedding.
+    Returns:
+        `torch.Tensor` comprising of the query or key tensor rotated using the Rotary Position Embedding.
+    """
+    x_type = x.dtype
+    x_embed = (x * cos) + (rotate_half(x) * sin)
+    return x_embed.to(x_type)
 
 
 class Molmo3RotaryEmbedding(Olmo2RotaryEmbedding):
@@ -351,13 +359,13 @@ class Molmo3RotaryEmbedding(Olmo2RotaryEmbedding):
 
 class Molmo3VisionRotaryEmbedding(Olmo3RotaryEmbedding):
     """
-    Rotary embedding of the grounding head and the ViT patch positions, with one set of inverse frequencies per
-    rope-type label.
+    Rotary embedding of the grounding head or of the ViT patch positions. The two are separate: each module builds the
+    inverse frequencies of its own rope-type label (`layer_type`) from `config.rope_parameters[layer_type]`.
     """
 
-    def __init__(self, config: Molmo3Config, device=None):
-        super().__init__(config)
-        self.layer_types = list(config.rope_parameters)
+    def __init__(self, config: Molmo3Config, layer_type: str, device=None):
+        super().__init__(config, device)
+        self.layer_types = [layer_type]
         del self.max_seq_len_cached
         del self.original_max_seq_len
 
@@ -371,7 +379,8 @@ class Molmo3VisionRotaryEmbedding(Olmo3RotaryEmbedding):
             config ([`~transformers.PreTrainedConfig`]):
                 The model configuration.
             layer_type (`str`):
-                The rope-type label (`grounding` or `patch_position`).
+                The current layer type if the model has different RoPE parameters per type.
+
         Returns:
             Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
@@ -380,6 +389,7 @@ class Molmo3VisionRotaryEmbedding(Olmo3RotaryEmbedding):
         dim = config.rope_head_dims[layer_type]
 
         attention_factor = 1.0  # Unused in this type of RoPE
+        # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq.to(device), attention_factor
 
@@ -513,7 +523,7 @@ class Molmo3PatchPositionEmbedding(nn.Module):
 
     def __init__(self, config: Molmo3Config):
         super().__init__()
-        self.rotary_emb = Molmo3VisionRotaryEmbedding(config)
+        self.rotary_emb = Molmo3VisionRotaryEmbedding(config, layer_type=self.rope_layer_type)
         self.proj = nn.Linear(
             3 * config.patch_position_embedding_size,
             config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
@@ -755,7 +765,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
         self.config = config
         self.num_subpatch_locations = config.subpatch_location_size**2
         self.pooled_patch_k_proj = nn.Linear(config.text_config.hidden_size, config.point_query_dims[0])
-        self.rotary_emb = Molmo3VisionRotaryEmbedding(config)
+        self.rotary_emb = Molmo3VisionRotaryEmbedding(config, layer_type=self.rope_layer_type)
         self.subpatch_conv = Molmo3SubpatchConv(config)
         self.subpatch_location_k_mlp = Molmo3GroundingKeyMLP(config)
         self.mask_affinity = Molmo3MaskAffinity(
@@ -792,7 +802,7 @@ class Molmo3GroundingImageEncoder(nn.Module):
 
         pooled_patch_keys = self.pooled_patch_k_proj(pooled_patch_hidden_states)
         cos, sin = self.rotary_emb(pooled_patch_keys, pooled_patch_positions, layer_type=self.rope_layer_type)
-        pooled_patch_keys = apply_grounding_rotary_pos_emb(pooled_patch_keys, cos, sin)
+        pooled_patch_keys = apply_rotary_pos_emb_vision(pooled_patch_keys, cos, sin)
         pooled_patch_keys = pooled_patch_keys * is_pooled_patch[..., None].to(pooled_patch_keys.dtype)
 
         is_high_res_pooled_patch = torch.zeros_like(is_pooled_patch)
@@ -960,7 +970,7 @@ class Molmo3GroundingMaskDecoder(nn.Module):
 
         cos, sin = image_encoder_output.pooled_patch_position_embeddings
         index = (batch_indices, state.pooled_patch_index[batch_indices])
-        pooled_patch_query = apply_grounding_rotary_pos_emb(pooled_patch_query, cos[index], sin[index])
+        pooled_patch_query = apply_rotary_pos_emb_vision(pooled_patch_query, cos[index], sin[index])
 
         pooled_patch_keys = image_encoder_output.pooled_patch_keys[batch_indices]
         subpatch_keys = image_encoder_output.subpatch_keys[batch_indices]
@@ -1072,7 +1082,7 @@ class Molmo3GroundingPointDecoder(nn.Module):
         image_encoder_output = state.image_encoder_output
         cos, sin = image_encoder_output.pooled_patch_position_embeddings
         index = (batch_indices, state.rotate_by[batch_indices])
-        queries = apply_grounding_rotary_pos_emb(queries, cos[index], sin[index])
+        queries = apply_rotary_pos_emb_vision(queries, cos[index], sin[index])
         keys = image_encoder_output.pooled_patch_keys[batch_indices]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
         logits = logits / math.sqrt(keys.shape[-1])
