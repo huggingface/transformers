@@ -229,10 +229,13 @@ def get_pack_index_per_image(
     grid_size: int | None = None,
 ) -> list[torch.Tensor]:
     """For each image, the indices of its packed features in all images' patch tokens, `image_newline` past them. A
-    patch's features are a `grid_size` x `grid_size` grid, the vision tower's patch grid by default."""
+    patch's features are the vision tower's patch grid, its CLS token first with the `"full"` strategy, or a
+    `grid_size` x `grid_size` grid without one."""
+    num_cls_tokens = 0
     if grid_size is None:
         grid_size = config.vision_config.image_size // config.vision_config.patch_size
-    tokens_per_patch = grid_size**2 + (vision_feature_select_strategy == "full")
+        num_cls_tokens = int(vision_feature_select_strategy == "full")
+    tokens_per_patch = grid_size**2 + num_cls_tokens
     image_num_patches = [
         image_size_to_num_patches(image_size, config.image_grid_pinpoints, config.vision_config.image_size)
         for image_size in image_sizes

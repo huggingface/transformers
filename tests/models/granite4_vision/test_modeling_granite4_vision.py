@@ -20,6 +20,7 @@ from transformers import (
     Granite4VisionConfig,
     Granite4VisionForConditionalGeneration,
     Granite4VisionModel,
+    SiglipVisionConfig,
     is_torch_available,
 )
 from transformers.image_utils import load_image
@@ -114,6 +115,15 @@ class Granite4VisionModelTest(VLMModelTest, unittest.TestCase):
     test_attention_outputs = False
     has_attentions = False
     test_all_params_have_gradient = False
+
+    def test_siglip_vision_tower_with_full_strategy(self):
+        # As in the published checkpoints: a vision tower without CLS token, all of whose features are kept
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.vision_config = SiglipVisionConfig(**config.vision_config.to_diff_dict())
+        config.vision_feature_select_strategy = "full"
+        model = Granite4VisionModel(config).to(torch_device).eval()
+        with torch.no_grad():
+            model(**inputs_dict)
 
     @unittest.skip(
         "VLMs need lots of steps to prepare images/mask correctly to get pad-free inputs. Can be tested as part of LLM test"
