@@ -1599,6 +1599,8 @@ STATIC_LAYER_TYPE_MAPPING = {
     # Dummy layer type for shared KV layers, or layers with legacy name such as "moe" or "mlp" without attention
     "dummy": DummyLayer,
 }
+# All caches that use some sort of compression or indexing
+ALL_COMPRESSED_CACHES = {"indexed_attention", "compressed_sparse_attention", "heavily_compressed_attention"}
 
 
 class Cache:

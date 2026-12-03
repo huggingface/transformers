@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch._dynamo._trace_wrapped_higher_order_op import TransformGetItemToIndex
 
-from .cache_utils import Cache
+from .cache_utils import ALL_COMPRESSED_CACHES, Cache
 from .configuration_utils import PreTrainedConfig
 from .generation.continuous_batching.cache import PagedAttentionCache
 from .utils import is_torch_xpu_available, logging
@@ -1672,15 +1672,10 @@ def create_compression_mask(
     kv_length = query_length
     if cache is not None:
         if layer_idx is None:
-            compressed_layer_types = [
-                "indexed_attention",
-                "compressed_sparse_attention",
-                "heavily_compressed_attention",
-            ]
             layer_idx = next(
                 i
                 for i, layer_type in enumerate(config.get_text_config().layer_types)
-                if layer_type in compressed_layer_types
+                if layer_type in ALL_COMPRESSED_CACHES
             )
 
         q_offset = cache.get_query_offset(layer_idx)
