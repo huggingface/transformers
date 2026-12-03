@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     from .encoder_decoder import *
     from .eomt import *
     from .eomt_dinov3 import *
+    from .ergo import *
     from .ernie import *
     from .ernie4_5 import *
     from .ernie4_5_moe import *
@@ -284,6 +285,7 @@ if TYPE_CHECKING:
     from .lightglue import *
     from .lighton_ocr import *
     from .lilt import *
+    from .liquid_codec import *
     from .llama import *
     from .llama4 import *
     from .llava import *
@@ -313,6 +315,7 @@ if TYPE_CHECKING:
     from .mimi import *
     from .mimo_v2_flash import *
     from .minicpm3 import *
+    from .minicpm5_moe import *
     from .minicpm_ocr import *
     from .minicpmv4_6 import *
     from .minicpmv4_7 import *
@@ -389,6 +392,7 @@ if TYPE_CHECKING:
     from .paddleocr_vl import *
     from .paligemma import *
     from .parakeet import *
+    from .param2moe import *
     from .patchtsmixer import *
     from .patchtst import *
     from .pe_audio import *
@@ -450,7 +454,9 @@ if TYPE_CHECKING:
     from .qwen3_omni_moe import *
     from .qwen3_vl import *
     from .qwen3_vl_moe import *
+    from .qwen4 import *
     from .qwen4_exp import *
+    from .qwen4_moe import *
     from .radio import *
     from .rag import *
     from .recurrent_gemma import *
