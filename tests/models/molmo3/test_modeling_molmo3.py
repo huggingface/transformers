@@ -70,7 +70,6 @@ class Molmo3VisionText2TextModelTester(VLMModelTester):
         "image_end_token_id": 4,
         "image_patch_id": 5,
         "image_low_res_id": 6,
-        "image_col_id": 7,
         "low_res_image_start_token_id": 8,
         "frame_start_token_id": 9,
         "frame_end_token_id": 10,

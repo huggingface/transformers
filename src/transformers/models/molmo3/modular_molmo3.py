@@ -182,8 +182,6 @@ class Molmo3Config(Molmo2Config):
         Whether the model's input and output word embeddings should be tied.
     image_low_res_id (`int`, *optional*, defaults to 151942):
         Token ID of the low-resolution image tokens.
-    image_col_id (`int`, *optional*, defaults to 151939):
-        Token ID ending each row of high-resolution image tokens.
     point_patch_id (`int`, *optional*, defaults to 151950):
         Token ID after which the grounding head selects a pooled patch to point at (or ends the list of points).
     point_subpatch_id (`int`, *optional*, defaults to 151951):
@@ -228,7 +226,6 @@ class Molmo3Config(Molmo2Config):
     }
 
     image_low_res_id: int = 151942
-    image_col_id: int = 151939
     point_patch_id: int = 151950
     point_subpatch_id: int = 151951
     point_loc_id: int = 151952
