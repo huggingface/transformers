@@ -61,7 +61,11 @@ ORIGINAL_REVISIONS = {
     "ai4bharat/indictrans2-en-indic-1B": "89cd0007fd7b9e0693a2fd4404d187e07dac79fd",
 }
 # Tokenizer languages saved with each direction; users override them with `src_lang`/`tgt_lang`.
-DEFAULT_LANGUAGES = {"en-indic": ("eng_Latn", "hin_Deva"), "indic-en": ("hin_Deva", "eng_Latn")}
+DEFAULT_LANGUAGES = {
+    "en-indic": ("eng_Latn", "hin_Deva"),
+    "indic-en": ("hin_Deva", "eng_Latn"),
+    "indic-indic": ("hin_Deva", "tam_Taml"),
+}
 
 COPIED_KEYS = (
     "activation_dropout",
