@@ -74,6 +74,7 @@ class Beit3VisionEmbeddings(nn.Module):
         image_size = config.image_size if isinstance(config.image_size, (list, tuple)) else (config.image_size,) * 2
         patch_size = config.patch_size if isinstance(config.patch_size, (list, tuple)) else (config.patch_size,) * 2
         self.image_size = tuple(image_size)
+        self.patch_size = tuple(patch_size)
         self.num_patches = (image_size[0] // patch_size[0]) * (image_size[1] // patch_size[1])
         self.num_positions = self.num_patches + 1
 
@@ -85,10 +86,32 @@ class Beit3VisionEmbeddings(nn.Module):
         self.position_embedding = nn.Embedding(self.num_positions, config.hidden_size)
         self.position_ids = nn.Buffer(torch.arange(self.num_positions).expand((1, -1)), persistent=False)
 
-    def forward(self, pixel_values: torch.Tensor, bool_masked_pos: torch.BoolTensor | None = None) -> torch.Tensor:
-        if pixel_values.shape[-2:] != self.image_size:
+    def interpolate_pos_encoding(self, height: int, width: int) -> torch.Tensor:
+        """
+        Bicubically resample the position embeddings of the patches to a `height` x `width` image, the way the original
+        implementation does when fine-tuning at another resolution. The `[CLS]` position embedding is kept unchanged.
+        """
+        position_embeddings = self.position_embedding.weight
+        cls_position, patch_positions = position_embeddings[:1], position_embeddings[1:]
+        grid_height, grid_width = (size // patch for size, patch in zip(self.image_size, self.patch_size))
+        new_height, new_width = height // self.patch_size[0], width // self.patch_size[1]
+        patch_positions = patch_positions.reshape(1, grid_height, grid_width, -1).permute(0, 3, 1, 2)
+        patch_positions = nn.functional.interpolate(
+            patch_positions, size=(new_height, new_width), mode="bicubic", align_corners=False
+        )
+        patch_positions = patch_positions.permute(0, 2, 3, 1).reshape(new_height * new_width, -1)
+        return torch.cat([cls_position, patch_positions], dim=0).unsqueeze(0)
+
+    def forward(
+        self,
+        pixel_values: torch.Tensor,
+        bool_masked_pos: torch.BoolTensor | None = None,
+        interpolate_pos_encoding: bool = False,
+    ) -> torch.Tensor:
+        if not interpolate_pos_encoding and pixel_values.shape[-2:] != self.image_size:
             raise ValueError(
-                f"Input image size {tuple(pixel_values.shape[-2:])} doesn't match the model's image size {self.image_size}."
+                f"Input image size {tuple(pixel_values.shape[-2:])} doesn't match the model's image size "
+                f"{self.image_size}. Set `interpolate_pos_encoding=True` to run the model at another resolution."
             )
         embeddings = (
             self.patch_embedding(pixel_values.to(self.patch_embedding.weight.dtype)).flatten(2).transpose(1, 2)
@@ -101,6 +124,8 @@ class Beit3VisionEmbeddings(nn.Module):
             embeddings = embeddings * (1 - mask) + self.mask_token.expand_as(embeddings) * mask
 
         embeddings = torch.cat([self.cls_token.expand(embeddings.shape[0], -1, -1), embeddings], dim=1)
+        if interpolate_pos_encoding:
+            return embeddings + self.interpolate_pos_encoding(*pixel_values.shape[-2:])
         return embeddings + self.position_embedding(self.position_ids)
 
 
@@ -320,6 +345,7 @@ class Beit3Model(Beit3PreTrainedModel):
         bool_masked_pos: torch.BoolTensor | None = None,
         position_ids: torch.LongTensor | None = None,
         use_prefix_causal_mask: bool = False,
+        interpolate_pos_encoding: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutput:
         r"""
@@ -344,7 +370,7 @@ class Beit3Model(Beit3PreTrainedModel):
 
         embeddings, num_vision_tokens = [], 0
         if pixel_values is not None:
-            vision_embeds = self.vision_embeddings(pixel_values, bool_masked_pos)
+            vision_embeds = self.vision_embeddings(pixel_values, bool_masked_pos, interpolate_pos_encoding)
             num_vision_tokens = vision_embeds.shape[1]
             embeddings.append(vision_embeds)
         if input_ids is not None:
@@ -404,6 +430,7 @@ class Beit3ForImageClassification(Beit3PreTrainedModel):
         self,
         pixel_values: torch.FloatTensor | None = None,
         labels: torch.LongTensor | None = None,
+        interpolate_pos_encoding: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> ImageClassifierOutput:
         r"""
@@ -412,7 +439,7 @@ class Beit3ForImageClassification(Beit3PreTrainedModel):
             config.num_labels - 1]`. If `config.num_labels == 1` a regression loss is computed (Mean-Square loss), if
             `config.num_labels > 1` a classification loss is computed (Cross-Entropy).
         """
-        outputs = self.beit3(pixel_values=pixel_values, **kwargs)
+        outputs = self.beit3(pixel_values=pixel_values, interpolate_pos_encoding=interpolate_pos_encoding, **kwargs)
         pooled_output = self.fc_norm(outputs.last_hidden_state[:, 1:].mean(dim=1))
         logits = self.classifier(pooled_output)
 
@@ -471,6 +498,7 @@ class Beit3ForVisualQuestionAnswering(Beit3PreTrainedModel):
         pixel_values: torch.FloatTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         labels: torch.FloatTensor | None = None,
+        interpolate_pos_encoding: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> SequenceClassifierOutput:
         r"""
@@ -478,7 +506,13 @@ class Beit3ForVisualQuestionAnswering(Beit3PreTrainedModel):
             Soft target scores for each answer in the answer vocabulary. A binary cross-entropy loss (scaled by the
             number of answers, as in the original implementation) is computed when given.
         """
-        outputs = self.beit3(pixel_values=pixel_values, input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+        outputs = self.beit3(
+            pixel_values=pixel_values,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            interpolate_pos_encoding=interpolate_pos_encoding,
+            **kwargs,
+        )
         logits = self.classifier(self.pooler(outputs.last_hidden_state))
 
         loss = None
@@ -526,6 +560,7 @@ class Beit3ForVisualReasoning(Beit3PreTrainedModel):
         pixel_values: torch.FloatTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
+        interpolate_pos_encoding: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> SequenceClassifierOutput:
         r"""
@@ -541,9 +576,15 @@ class Beit3ForVisualReasoning(Beit3PreTrainedModel):
         if attention_mask is not None:
             attention_mask = attention_mask.repeat(2, 1)
 
-        outputs = self.beit3(pixel_values=pixel_values, input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+        outputs = self.beit3(
+            pixel_values=pixel_values,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            interpolate_pos_encoding=interpolate_pos_encoding,
+            **kwargs,
+        )
         hidden_states = outputs.last_hidden_state
-        num_vision_tokens = self.beit3.vision_embeddings.num_positions
+        num_vision_tokens = hidden_states.shape[1] - input_ids.shape[1]
         pair_states = torch.cat([hidden_states[:, 0], hidden_states[:, num_vision_tokens]], dim=-1)
         first, second = pair_states.split([batch_size, batch_size], dim=0)
         logits = self.classifier(torch.cat([first, second], dim=-1))
@@ -613,13 +654,18 @@ class Beit3ForImageTextRetrieval(Beit3PreTrainedModel):
     @can_return_tuple
     @auto_docstring
     def get_image_features(
-        self, pixel_values: torch.FloatTensor, **kwargs: Unpack[TransformersKwargs]
+        self,
+        pixel_values: torch.FloatTensor,
+        interpolate_pos_encoding: bool = False,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         r"""
         The `pooler_output` of the returned output holds the L2-normalized image embeddings of shape
         `(batch_size, hidden_size)`.
         """
-        outputs = self.beit3(pixel_values=pixel_values, return_dict=True, **kwargs)
+        outputs = self.beit3(
+            pixel_values=pixel_values, interpolate_pos_encoding=interpolate_pos_encoding, return_dict=True, **kwargs
+        )
         image_embeds = nn.functional.normalize(self.vision_projection(outputs.last_hidden_state[:, 0]), dim=-1)
         return BaseModelOutputWithPooling(
             last_hidden_state=outputs.last_hidden_state,
@@ -657,13 +703,16 @@ class Beit3ForImageTextRetrieval(Beit3PreTrainedModel):
         pixel_values: torch.FloatTensor,
         attention_mask: torch.Tensor | None = None,
         return_loss: bool | None = None,
+        interpolate_pos_encoding: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Beit3ImageTextRetrievalOutput:
         r"""
         return_loss (`bool`, *optional*):
             Whether to return the contrastive loss.
         """
-        vision_outputs = self.get_image_features(pixel_values, return_dict=True, **kwargs)
+        vision_outputs = self.get_image_features(
+            pixel_values, interpolate_pos_encoding=interpolate_pos_encoding, return_dict=True, **kwargs
+        )
         text_outputs = self.get_text_features(input_ids, attention_mask, return_dict=True, **kwargs)
         image_embeds, text_embeds = vision_outputs.pooler_output, text_outputs.pooler_output
 
@@ -696,7 +745,7 @@ class Beit3ForCaptioning(Beit3PreTrainedModel, GenerationMixin):
         self.post_init()
 
     def prepare_inputs_for_generation(
-        self, input_ids, pixel_values=None, attention_mask=None, **kwargs
+        self, input_ids, pixel_values=None, attention_mask=None, interpolate_pos_encoding=False, **kwargs
     ) -> dict[str, torch.Tensor | None]:
         # as in the original model, the next token is predicted at a trailing `[MASK]` token that is appended to the
         # tokens generated so far. There is no key/value cache: the whole sequence is recomputed at each step.
@@ -707,6 +756,7 @@ class Beit3ForCaptioning(Beit3PreTrainedModel, GenerationMixin):
             "input_ids": torch.cat([input_ids, mask_tokens], dim=1),
             "pixel_values": pixel_values,
             "attention_mask": attention_mask,
+            "interpolate_pos_encoding": interpolate_pos_encoding,
             "use_cache": False,
         }
 
@@ -718,6 +768,7 @@ class Beit3ForCaptioning(Beit3PreTrainedModel, GenerationMixin):
         pixel_values: torch.FloatTensor,
         attention_mask: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
+        interpolate_pos_encoding: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> CausalLMOutput:
         r"""
@@ -730,9 +781,10 @@ class Beit3ForCaptioning(Beit3PreTrainedModel, GenerationMixin):
             pixel_values=pixel_values,
             attention_mask=attention_mask,
             use_prefix_causal_mask=True,
+            interpolate_pos_encoding=interpolate_pos_encoding,
             **kwargs,
         )
-        num_vision_tokens = self.beit3.vision_embeddings.num_positions
+        num_vision_tokens = outputs.last_hidden_state.shape[1] - input_ids.shape[1]
         logits = self.lm_head(outputs.last_hidden_state[:, num_vision_tokens:])
 
         loss = None
@@ -763,7 +815,9 @@ class Beit3Backbone(BackboneMixin, Beit3PreTrainedModel):
     @can_return_tuple
     @filter_output_hidden_states
     @auto_docstring
-    def forward(self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> BackboneOutput:
+    def forward(
+        self, pixel_values: torch.Tensor, interpolate_pos_encoding: bool = False, **kwargs: Unpack[TransformersKwargs]
+    ) -> BackboneOutput:
         r"""
         Examples:
 
@@ -778,7 +832,7 @@ class Beit3Backbone(BackboneMixin, Beit3PreTrainedModel):
         ```"""
         batch_size, _, height, width = pixel_values.shape
         patch_size = self.config.patch_size if isinstance(self.config.patch_size, int) else self.config.patch_size[0]
-        outputs = self.beit3(pixel_values=pixel_values, **kwargs)
+        outputs = self.beit3(pixel_values=pixel_values, interpolate_pos_encoding=interpolate_pos_encoding, **kwargs)
 
         feature_maps = ()
         for stage, hidden_state in zip(self.stage_names, outputs.hidden_states):

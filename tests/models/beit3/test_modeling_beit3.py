@@ -221,6 +221,63 @@ class Beit3ModelTest(Beit3TestMixin, unittest.TestCase):
     def test_model(self):
         self.model_tester.create_and_check_model(*self.model_tester.prepare_config_and_inputs())
 
+    def test_interpolate_pos_encoding(self):
+        config, pixel_values, input_ids, _ = self.model_tester.prepare_config_and_inputs()
+        model = Beit3Model(config).to(torch_device).eval()
+        size = config.image_size
+        bigger = floats_tensor([pixel_values.shape[0], config.num_channels, size + 16, size + 16]).to(torch_device)
+        pixel_values = pixel_values.to(torch_device)
+        input_ids = input_ids.to(torch_device)
+
+        with torch.no_grad():
+            # another resolution requires the flag, which resamples the position embeddings of the patches
+            with self.assertRaises(ValueError):
+                model(pixel_values=bigger)
+            num_patches = ((size + 16) // config.patch_size) ** 2
+            image_out = model(pixel_values=bigger, interpolate_pos_encoding=True).last_hidden_state
+            self.assertEqual(image_out.shape[1], num_patches + 1)
+            joint_out = model(
+                pixel_values=bigger, input_ids=input_ids, use_prefix_causal_mask=True, interpolate_pos_encoding=True
+            ).last_hidden_state
+            self.assertEqual(joint_out.shape[1], num_patches + 1 + input_ids.shape[1])
+            # with the prefix-causal mask the image tokens do not see the text: they equal the image-only pass
+            torch.testing.assert_close(joint_out[:, : num_patches + 1], image_out)
+
+            # at the native resolution the interpolation is the identity
+            torch.testing.assert_close(
+                model(pixel_values=pixel_values, interpolate_pos_encoding=True).last_hidden_state,
+                model(pixel_values=pixel_values).last_hidden_state,
+            )
+
+    def test_heads_interpolate_pos_encoding(self):
+        config, pixel_values, input_ids, _ = self.model_tester.prepare_config_and_inputs()
+        size = config.image_size + 16
+        bigger = floats_tensor([pixel_values.shape[0], config.num_channels, size, size]).to(torch_device)
+        input_ids = input_ids.to(torch_device)
+        with torch.no_grad():
+            logits = (
+                Beit3ForImageClassification(config)
+                .to(torch_device)
+                .eval()(pixel_values=bigger, interpolate_pos_encoding=True)
+                .logits
+            )
+            self.assertEqual(logits.shape, (bigger.shape[0], config.num_labels))
+            logits = (
+                Beit3ForVisualQuestionAnswering(config)
+                .to(torch_device)
+                .eval()(pixel_values=bigger, input_ids=input_ids, interpolate_pos_encoding=True)
+                .logits
+            )
+            self.assertEqual(logits.shape, (bigger.shape[0], config.num_labels))
+            # the text part of the captioning logits does not depend on the number of image tokens
+            logits = (
+                Beit3ForCaptioning(config)
+                .to(torch_device)
+                .eval()(pixel_values=bigger, input_ids=input_ids, interpolate_pos_encoding=True)
+                .logits
+            )
+            self.assertEqual(logits.shape, (bigger.shape[0], input_ids.shape[1], config.vocab_size))
+
     def test_sdpa_can_dispatch_on_flash(self):
         # the captioning model always needs its prefix-causal mask, which the flash kernel cannot take
         all_model_classes = self.all_model_classes

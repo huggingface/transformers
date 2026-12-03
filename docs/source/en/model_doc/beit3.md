@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2022-08-22 and contributed to Hugging Face Transformers on 2026-11-30.*
+*This model was published in HF papers on 2022-08-22 and contributed to Hugging Face Transformers on 2026-12-03.*
 
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
@@ -63,7 +63,7 @@ Image and text embeddings can be computed separately, e.g. to index a large coll
 
 ## Notes
 
-- BEiT-3 checkpoints are specific to the image resolution they were fine-tuned at (224, 384, 480, ...). The `image_size` of the config has to match the processor's `size`.
+- BEiT-3 checkpoints are specific to the image resolution they were fine-tuned at (224, 384, 480, ...). The `image_size` of the config has to match the processor's `size`. To run a model at another resolution, set `interpolate_pos_encoding=True` in the forward pass: the position embeddings of the patches are then resampled bicubically, like the original implementation does when fine-tuning at a new resolution (the `[CLS]` position is unchanged).
 - The original checkpoints were trained with the fairseq convention of reserving the first two position embeddings. They are removed when converting the checkpoints with `convert_beit3_original_to_pytorch.py`, so `config.max_position_embeddings` is `1022`.
 - `Beit3Model` returns the hidden states of `[image tokens | text tokens]` (image tokens first, the first one being the image `[CLS]`) when given both `pixel_values` and `input_ids`, or those of one modality alone.
 

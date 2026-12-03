@@ -27,14 +27,14 @@ class Beit3Config(BackboneConfigMixin, PreTrainedConfig):
     max_position_embeddings (`int`, *optional*, defaults to 1022):
         The maximum number of text tokens the model can be used with. The original checkpoints have 1024 text
         position embeddings of which the first two are never used (fairseq convention), they are dropped on conversion.
+    use_final_layernorm (`bool`, *optional*, defaults to `True`):
+        Whether to apply a final (multiway) layer norm on the encoder output. The pretrained and the
+        retrieval / visual reasoning checkpoints use it, the image classification and VQA checkpoints do not.
     mask_token_id (`int`, *optional*, defaults to 64001):
         Id of the `[MASK]` token, appended to the generated tokens to predict the next one when generating captions.
     reshape_hidden_states (`bool`, *optional*, defaults to `True`):
         Whether to reshape the patch tokens of the feature maps of [`Beit3Backbone`] to `(batch_size, hidden_size, height,
         width)`.
-    use_final_layernorm (`bool`, *optional*, defaults to `True`):
-        Whether to apply a final (multiway) layer norm on the encoder output. The pretrained and the
-        retrieval / visual reasoning checkpoints use it, the image classification and VQA checkpoints do not.
 
     Example:
 
