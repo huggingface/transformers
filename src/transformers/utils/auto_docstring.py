@@ -2299,10 +2299,9 @@ class ModelArgs:
 
     mm_encoder_outputs = {
         "description": """
-    Dict where keys are supported modalities and values are encoded outputs for that modality. Each encoded output is a tuple
-    that consists of (`pooler_output`, *optional*: `last_hidden_states`, *optional*: `hidden_states`, *optional*: `attentions`)
-    `pooler_output` of shape `(batch_size, sequence_length, hidden_size)`, *optional*) is a sequence of
-    multimmodal features of the encoder merged into text embeddings.
+    Dict where keys are supported modalities ("image", "video") and values are pre-computed outputs of
+    `get_{modality}_embeds` (`MultimodalEmbeddingOutput`): its `embeds` replace the modality's placeholder
+    tokens in `inputs_embeds`, in order.
     """,
         "shape": None,
     }
@@ -3265,6 +3264,12 @@ def add_intro_docstring(func, class_name, indent_level=0):
         the latter silently ignores them.
 
         </Tip>
+
+        """
+        intro_docstring = equalize_indent(intro_docstring, indent_level + 4)
+    elif func.__name__ in ("get_image_embeds", "get_video_embeds", "get_audio_embeds"):
+        modality = func.__name__.split("_")[1]
+        intro_docstring = rf"""Computes the {modality} embeddings that replace the {modality} placeholder tokens in `inputs_embeds`.
 
         """
         intro_docstring = equalize_indent(intro_docstring, indent_level + 4)
