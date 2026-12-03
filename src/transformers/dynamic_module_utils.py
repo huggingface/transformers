@@ -616,34 +616,41 @@ def get_class_from_dynamic_module(
     # code is imported: pinned hash, tiered import allowlist, forbidden
     # load-path hooks, then a sandboxed instantiate/forward probe. Repos with
     # no `msa` entry are untouched, so existing behaviour is preserved.
-    try:
-        from .msa.loader import MSARejected, gate, gate_remote
-    except Exception:  # MSA not installed — nothing to enforce
-        gate = gate_remote = None
-        MSARejected = ()
+    #
+    # This must FAIL CLOSED. An earlier version wrapped the call in a broad
+    # `except Exception` and referenced an out-of-scope name, so the gate
+    # raised NameError, the warning was swallowed, and every MSA repo loaded
+    # unchecked. Anything unexpected here now refuses the load unless it is
+    # provably not an MSA repo.
+    from .msa.loader import MSARejected, gate, gate_remote
 
-    if gate is not None:
-        try:
-            if os.path.isdir(repo_id):
-                gate(repo_id, trust_remote_code=trust_remote_code, class_names=[class_name])
-            else:
-                gate_remote(
-                    repo_id,
-                    module_file + ".py",
-                    trust_remote_code=trust_remote_code,
-                    class_names=[class_name],
-                    cache_dir=cache_dir,
-                    force_download=force_download,
-                    proxies=proxies,
-                    token=token,
-                    revision=code_revision,
-                    local_files_only=local_files_only,
-                    repo_type=repo_type,
-                )
-        except MSARejected:
-            raise  # a rejection is a hard stop, never a warning
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning(f"MSA gate skipped for {repo_id}: {exc}")
+    # `trust_remote_code` is not a parameter of this function; callers pass it
+    # through **kwargs.
+    _trust = kwargs.get("trust_remote_code", None)
+    try:
+        if os.path.isdir(repo_id):
+            gate(repo_id, trust_remote_code=_trust, class_names=[class_name])
+        else:
+            gate_remote(
+                repo_id,
+                module_file + ".py",
+                trust_remote_code=_trust,
+                class_names=[class_name],
+                cache_dir=cache_dir,
+                force_download=force_download,
+                proxies=proxies,
+                token=token,
+                revision=code_revision,
+                local_files_only=local_files_only,
+                repo_type=repo_type,
+            )
+    except MSARejected:
+        raise  # a rejection is a hard stop, never a warning
+    except Exception as exc:
+        raise RuntimeError(
+            f"MSA trust gate could not run for {repo_id}: {type(exc).__name__}: {exc}. "
+            f"Refusing to import remote code without it."
+        ) from exc
 
     # And lastly we get the class inside our newly created module
     final_module = get_cached_module_file(

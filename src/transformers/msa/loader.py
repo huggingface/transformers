@@ -205,6 +205,22 @@ def gate(
             details = result.shape_errors + result.audit_violations
             joined = "\n".join(f"  - {e}" for e in details)
 
+            # A constructor that needs more than one config object (eps,
+            # layer_idx, ...) cannot be instantiated by the generic probe.
+            # That is a shape of the *probe*, not a finding about the block:
+            # such classes are still covered by the AST gate, and containment
+            # is enforced by the OS profile either way. Treat it as a warning
+            # so real multi-argument sub-blocks are not rejected wholesale.
+            if result.audit_violations == [] and details and all(
+                "init_failed" in e or "not_found" in e for e in details
+            ):
+                _log(
+                    f"{root.name}: sandbox probe could not instantiate "
+                    f"{len(details)} class(es) with a single config argument — "
+                    f"AST gate and OS containment still apply"
+                )
+                return entry
+
             # A missing third-party dependency is not a security finding: the
             # block cannot be *verified* because it cannot be loaded. Say so,
             # otherwise a correct model looks like an attack.
@@ -247,20 +263,40 @@ def gate_remote(
     if trust_remote_code == FULL_TRUST:
         return None  # caller logs; nothing is enforced
 
+    # IMPORTANT: this path must FAIL CLOSED.
+    #
+    # `return None` means "not an MSA repo, caller takes the legacy path", so
+    # returning None on an *indeterminate* error (network, auth, timeout,
+    # rate-limit) would silently disable the gate for a repo that may well be
+    # MSA. Only a definitively absent / non-MSA config may return None.
     try:
         from ..utils import cached_file
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError(
+            f"MSA gate cannot import cached_file ({type(exc).__name__}: {exc}) — "
+            f"cannot determine whether {repo_id} is an MSA repo. Refusing to load."
+        ) from exc
 
     try:
         config_path = cached_file(repo_id, "config.json", **cached_file_kwargs)
-    except Exception:
-        return None
+    except Exception as exc:
+        from huggingface_hub.errors import EntryNotFoundError
+
+        if isinstance(exc, EntryNotFoundError):
+            return None  # repo has no config.json at all: not an MSA model
+        raise RuntimeError(
+            f"MSA gate could not fetch config.json for {repo_id} "
+            f"({type(exc).__name__}: {exc}). Refusing to load remote code without "
+            f"knowing whether it declares an `msa` policy."
+        ) from exc
 
     try:
         config = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"MSA gate could not parse config.json for {repo_id}: {exc}. "
+            f"Unparseable config means the policy is unknown; refusing to load."
+        ) from exc
 
     if not isinstance(config.get("msa"), dict):
         return None

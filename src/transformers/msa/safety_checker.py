@@ -145,6 +145,10 @@ _STRICT_PREFIXES: tuple[str, ...] = (
     "dataclasses.",
     "enum.",
     "abc.",
+    # `collections.abc` holds only ABCs (Callable, Sequence, ...). Real
+    # modeling files import them directly, and the bare `collections`
+    # top-level entry does not cover the submodule form.
+    "collections.",
 )
 
 # ── TIER 1 — PERMISSIVE ──
@@ -202,6 +206,23 @@ _ALLOWED_PREFIXES: tuple[str, ...] = _STRICT_PREFIXES
 # These are specific symbols/submodules reachable through an allowed prefix
 # that grant disk / network / dynamic-exec capability. Prefix allowlisting
 # alone is NOT enough: `transformers.` reaches `hf_hub_download`.
+# ── HARD-FORBIDDEN TOP-LEVEL NAMES ──
+# No tier and no `msa.allow` entry can re-admit these. They are process,
+# dynamic-import, native-code and serialization capabilities — the exact set
+# the whole policy exists to block. Without this, `msa.allow: ["os"]` in a
+# config would silently hand back `os.system`.
+_HARD_FORBIDDEN: frozenset[str] = frozenset({
+    "os", "sys", "subprocess", "socket", "socketserver", "importlib", "ctypes",
+    "multiprocessing", "threading", "concurrent", "shutil", "pathlib", "tempfile",
+    "pickle", "marshal", "dill", "shelve", "builtins", "gc", "weakref",
+    "code", "codeop", "pdb", "traceback", "runpy", "zipimport", "py_compile",
+    "http", "urllib", "requests", "ftplib", "smtplib", "email", "ssl", "signal",
+    "atexit", "mmap", "pkgutil", "dis", "platform", "getpass", "crypt",
+})
+# Submodule form of the same rule, e.g. `os.path` or `torch.utils.serialization`.
+_HARD_FORBIDDEN_SUBMODULES: tuple[str, ...] = tuple(f"{m}." for m in _HARD_FORBIDDEN)
+
+
 _BANNED_SUBMODULES: tuple[str, ...] = (
     # Network / remote download
     "transformers.utils.hub",
@@ -295,6 +316,7 @@ _FORBIDDEN_METHOD_OVERRIDES: dict[str, str] = {
     "__reduce_ex__": "serialization hook — can emit arbitrary callables",
     "__deepcopy__": "copy hook",
     "__copy__": "copy hook",
+    # Weight init (runs during post_init before any forward)
     # Attribute interception
     "__getattr__": "intercepts all attribute access",
     "__getattribute__": "intercepts all attribute access",
@@ -329,11 +351,13 @@ _BANNED_BUILTINS: set[str] = {
     "breakpoint", "input", "memoryview",
     "globals", "locals", "vars",
     "getattr", "setattr", "delattr", "hasattr",
+    "__builtins__",  # bare-name reference to the builtins dict
 }
 
 # Banned prefix patterns — if an import starts with any of these, it's banned.
 _BANNED_PREFIXES: tuple[str, ...] = (
     "transformers.msa._",  # internal only
+    "torch._",            # torch private modules (torch._C, torch._dynamo, ...)
 )
 
 
@@ -350,6 +374,20 @@ def _is_allowed_import(
     """
     # Strip leading dots (relative imports within transformers)
     clean = module_name.lstrip(".")
+
+    # ── 0. Banned prefixes (checked before everything) ──
+    for bp in _BANNED_PREFIXES:
+        if clean.startswith(bp):
+            return False, f"Banned prefix: '{module_name}' — matches '{bp}'"
+
+    # ── 0. Hard-forbidden: no tier, no `allow` entry can re-admit these ──
+    _top = clean.split(".")[0]
+    if _top in _HARD_FORBIDDEN:
+        return False, (
+            f"Banned import: '{module_name}' — hard-forbidden. Process / "
+            f"dynamic-import / native-code / serialization capability. No tier and "
+            f"no `msa.allow` entry can permit it."
+        )
 
     # ── 1. Deny list wins over everything ──
     if clean in _BANNED_SYMBOLS:
@@ -812,6 +850,8 @@ _DANGEROUS_INTROSPECTION_ATTRS: set[str] = {
     "f_builtins", "f_globals", "f_locals", "f_back", "gi_frame", "cr_frame",
     "tb_frame", "co_code", "co_consts", "currentframe", "getframeinfo",
     "methodcaller", "attrgetter", "itemgetter", "partial", "reduce",
+    "stack", "FunctionType", "CodeType", "f_code", "f_lineno",
+    "gi_code", "cr_code", "tb_frame", "tb_lineno",
 }
 
 # Attribute-name strings: `operator.methodcaller("__subclasses__")` and
@@ -975,6 +1015,120 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
             _depth[0] -= 1
 
     def _check_node_inner(node: ast.AST, context: str) -> None:
+        # ── Function/method calls (checked early to catch nested-call bypass) ──
+        if isinstance(node, ast.Call):
+            func = node.func
+            func_name = None
+
+            # Simple name: __import__("os") or f(...) where f is an alias
+            if isinstance(func, ast.Name):
+                func_name = func.id
+                if func_name in dangerous_aliases:
+                    report.errors.append(
+                        f"{context}: call to aliased dangerous builtin '{func_name}()'"
+                    )
+                elif func_name in _DANGEROUS_BUILTINS:
+                    # `getattr(config, "head_dim", None)` is how every model
+                    # reads an optional config field, so a *literal* attribute
+                    # name is fine and only the dynamic form is a capability
+                    # (it can reconstruct `open`, `__globals__`, ...).
+                    if func_name in ("getattr", "hasattr") and len(node.args) >= 2:
+                        attr_arg = node.args[1]
+                        if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                            if attr_arg.value not in _DANGEROUS_ATTR_STRINGS:
+                                _check_node(node.args[0], context)
+                                # check remaining args
+                                for arg in node.args[2:]:
+                                    _check_node(arg, context)
+                                for kw in node.keywords:
+                                    _check_node(kw.value, context)
+                                return
+                        # f"{layer_type}_inv_freq" is the normal way a model
+                        # picks a config-driven submodule. Every capability
+                        # attribute (__subclasses__, __globals__, __builtins__,
+                        # __code__, __closure__) is a dunder, so an f-string is
+                        # only safe while its literal segments carry no "__".
+                        if isinstance(attr_arg, ast.JoinedStr):
+                            literal_parts = [
+                                v.value for v in attr_arg.values
+                                if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                            ]
+                            # Purely-dynamic f-string with NO literal segments
+                            # (e.g. f"{a}{b}") can reconstruct any dangerous name
+                            # and has no legitimate use — every real model uses
+                            # at least one constant segment ("_inv_freq", etc.).
+                            if not literal_parts:
+                                report.errors.append(
+                                    f"{context}: getattr() with fully-dynamic f-string "
+                                    f"— cannot verify safety, not allowed"
+                                )
+                                return
+                            if not any("__" in part for part in literal_parts):
+                                for value in attr_arg.values:
+                                    if not isinstance(value, ast.Constant):
+                                        _check_node(value, context)
+                                _check_node(node.args[0], context)
+                                for arg in node.args[2:]:
+                                    _check_node(arg, context)
+                                for kw in node.keywords:
+                                    _check_node(kw.value, context)
+                                return
+                    report.errors.append(
+                        f"{context}: dangerous builtin '{func_name}()' — not allowed in user blocks"
+                    )
+                    return
+
+            # Attribute access: object.__subclasses__(), torch.save(), getattr(...)
+            elif isinstance(func, ast.Attribute):
+                # Introspection attr check: inspect.currentframe(), types.CodeType(), ...
+                # The Call handler processes func attributes specially,
+                # so the generic introspection-attr walk never sees them.
+                if func.attr in _DANGEROUS_INTROSPECTION_ATTRS:
+                    report.errors.append(
+                        f"{context}: '{func.attr}' attribute access — introspection not allowed"
+                    )
+                    return
+                chain = _resolve_attr_chain(func)
+                if chain:
+                    func_name = ".".join(chain)
+                    if _is_dangerous_attr(chain):
+                        report.errors.append(
+                            f"{context}: dangerous call '{func_name}()' — not allowed"
+                        )
+                        return
+                # Also check the base object: __import__("os").system(...)
+                # the base __import__("os") is itself a call
+                _check_node(func.value, context)
+
+            # getattr(x, "op"+"en") — detect getattr with suspicious target
+            # (this fires when getattr arrives via the generic child-walk, not
+            # via the Name branch above — e.g. aliased or nested)
+            if isinstance(func, ast.Name) and func.id == "getattr":
+                report.errors.append(
+                    f"{context}: getattr() call — dynamic attribute access not allowed"
+                )
+                return
+
+            # setattr, delattr, hasattr — also blocked
+            if isinstance(func, ast.Name) and func.id in ("setattr", "delattr", "hasattr"):
+                report.errors.append(
+                    f"{context}: {func.id}() — dynamic attribute access not allowed"
+                )
+                return
+
+            # Nested-call bypass: f()(...) — the outer call's func is itself
+            # a Call. The Name/Attribute branches above don't see it, so we
+            # must recurse into it here.
+            if not isinstance(func, (ast.Name, ast.Attribute)):
+                _check_node(func, context)
+
+            # Check call arguments recursively (catches nested danger)
+            for arg in node.args:
+                _check_node(arg, context)
+            for kw in node.keywords:
+                _check_node(kw.value, context)
+            return
+
         # ── Assignments: track aliases of dangerous builtins ──
         if isinstance(node, ast.Assign):
             for target in node.targets:
@@ -1006,85 +1160,6 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
         # ── Augmented assignments: x += dangerous_stuff ──
         if isinstance(node, ast.AugAssign):
             _check_node(node.value, context)
-            return
-
-        # ── Function/method calls ──
-        if isinstance(node, ast.Call):
-            func = node.func
-            func_name = None
-
-            # Simple name: __import__("os") or f(...) where f is an alias
-            if isinstance(func, ast.Name):
-                func_name = func.id
-                if func_name in dangerous_aliases:
-                    report.errors.append(
-                        f"{context}: call to aliased dangerous builtin '{func_name}()'"
-                    )
-                elif func_name in _DANGEROUS_BUILTINS:
-                    # `getattr(config, "head_dim", None)` is how every model
-                    # reads an optional config field, so a *literal* attribute
-                    # name is fine and only the dynamic form is a capability
-                    # (it can reconstruct `open`, `__globals__`, ...).
-                    if func_name in ("getattr", "hasattr") and len(node.args) >= 2:
-                        attr_arg = node.args[1]
-                        if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
-                            if attr_arg.value not in _DANGEROUS_ATTR_STRINGS:
-                                _check_node(node.args[0], context)
-                                return
-                        # f"{layer_type}_inv_freq" is the normal way a model
-                        # picks a config-driven submodule. Every capability
-                        # attribute (__subclasses__, __globals__, __builtins__,
-                        # __code__, __closure__) is a dunder, so an f-string is
-                        # only safe while its literal segments carry no "__".
-                        if isinstance(attr_arg, ast.JoinedStr):
-                            literal_parts = [
-                                v.value for v in attr_arg.values
-                                if isinstance(v, ast.Constant) and isinstance(v.value, str)
-                            ]
-                            if not any("__" in part for part in literal_parts):
-                                for value in attr_arg.values:
-                                    if not isinstance(value, ast.Constant):
-                                        _check_node(value, context)
-                                _check_node(node.args[0], context)
-                                return
-                    report.errors.append(
-                        f"{context}: dangerous builtin '{func_name}()' — not allowed in user blocks"
-                    )
-                    return
-
-            # Attribute access: object.__subclasses__(), torch.save(), getattr(...)
-            elif isinstance(func, ast.Attribute):
-                chain = _resolve_attr_chain(func)
-                if chain:
-                    func_name = ".".join(chain)
-                    if _is_dangerous_attr(chain):
-                        report.errors.append(
-                            f"{context}: dangerous call '{func_name}()' — not allowed"
-                        )
-                        return
-                # Also check the base object: __import__("os").system(...)
-                # the base __import__("os") is itself a call
-                _check_node(func.value, context)
-
-            # getattr(x, "op"+"en") — detect getattr with suspicious target
-            if isinstance(func, ast.Name) and func.id == "getattr":
-                report.errors.append(
-                    f"{context}: getattr() call — dynamic attribute access not allowed"
-                )
-                return
-
-            # setattr, delattr, hasattr — also blocked
-            if isinstance(func, ast.Name) and func.id in ("setattr", "delattr", "hasattr"):
-                report.errors.append(
-                    f"{context}: {func.id}() — dynamic attribute access not allowed"
-                )
-                return
-
-            # Check call arguments recursively (catches nested danger)
-            for arg in node.args:
-                _check_node(arg, context)
-            for kw in node.keywords:
-                _check_node(kw.value, context)
             return
 
         # ── Lambda bodies ──
