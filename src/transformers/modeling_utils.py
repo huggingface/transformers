@@ -1116,8 +1116,8 @@ class DeprecatedFeaturesMethod:
         @functools.wraps(new_method)
         def alias(*args, **kwargs):
             logger.warning_once(
-                f"`{self.name}` is deprecated, use `{self.new_name}` instead. The `embeds` of its output are what "
-                "`pooler_output` held (which is now a deprecated property)."
+                f"`{self.name}` is deprecated and will be removed in v5.40, use `{self.new_name}` instead. The `embeds` of "
+                "its output are what `pooler_output` held (which is now a deprecated property)."
             )
             outputs = new_method(*args, **kwargs)
             if self.pooler_output_format == "tuple" or not isinstance(outputs, MultimodalEmbeddingOutput):
@@ -1145,14 +1145,14 @@ class MultimodalMixin:
     returns a [`~modeling_outputs.MultimodalEmbeddingOutput`] with the embeddings that replace the modality's
     placeholder tokens in the language model's `inputs_embeds`.
 
-    `get_{modality}_features` is the deprecated name of these methods.
+    `get_{modality}_features` is the deprecated name of these methods, and will be removed in v5.40.
     """
 
     get_image_embeds = BaseModelMethod()
     get_video_embeds = BaseModelMethod()
     get_audio_embeds = BaseModelMethod()
 
-    # TODO: when removing these, also remove the lines that set them again on base models (for their
+    # TODO (v5.40): when removing these, also remove the lines that set them again on base models (for their
     # `pooler_output_format`), the models' own `get_{modality}_features`, and the lines that keep the old names off
     # the PE models (`PeAudioModel`, `PeAudioVideoModel`: `get_{audio,video}_features = BaseModelMethod()`).
     get_image_features = DeprecatedFeaturesMethod("get_image_embeds")

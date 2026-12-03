@@ -553,8 +553,8 @@ class MultimodalEmbeddingOutput(ModelOutput):
     def pooler_output(self) -> tuple[torch.FloatTensor, ...] | torch.FloatTensor | None:
         """Deprecated: per-item split of `embeds`, the format `get_{modality}_features` used to return."""
         logger.warning_once(
-            "`pooler_output` of multimodal features is deprecated, use `embeds` (flat, all items) and "
-            "`num_tokens` (rows per item) instead."
+            "`pooler_output` of multimodal features is deprecated and will be removed in v5.40, use `embeds` (flat, all "
+            "items) and `num_tokens` (rows per item) instead."
         )
         if self.embeds is None or self.num_tokens is None:
             return self.embeds

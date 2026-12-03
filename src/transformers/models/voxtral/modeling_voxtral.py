@@ -368,7 +368,9 @@ class VoxtralMultiModalProjector(nn.Module):
 class VoxtralModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     @property
     def audio_hidden_states(self):
-        logger.warning_once("`audio_hidden_states` is deprecated, use `audio_outputs.embeds` instead.")
+        logger.warning_once(
+            "`audio_hidden_states` is deprecated and will be removed in v5.40, use `audio_outputs.embeds` instead."
+        )
         return self.audio_outputs.embeds if self.audio_outputs is not None else None
 
 
