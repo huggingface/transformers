@@ -26,16 +26,10 @@ from transformers import SeamlessM4Tv2Config, is_speech_available, is_torch_avai
 from transformers.testing_utils import require_speech, require_torch, slow, torch_device
 from transformers.trainer_utils import set_seed
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    _test_eager_matches_sdpa_inference,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 
 
 if is_torch_available():
@@ -326,9 +320,7 @@ class SeamlessM4Tv2ModelTester(ModelTesterConfigMixin):
 class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase):
     model_tester_class = SeamlessM4Tv2ModelTester
 
-    is_encoder_decoder = True
     test_missing_keys = False
-
     test_resize_embeddings = False
 
     all_model_classes = (
@@ -361,8 +353,8 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase)
         # `SeamlessM4Tv2Model` defaults to text and switches its `main_input_name` to `input_features` only at
         # generation. Pin it to speech so the generic helper feeds the speech encoder for every model class here.
         with patch.object(SeamlessM4Tv2Model, "main_input_name", "input_features"):
-            _test_eager_matches_sdpa_inference(
-                self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
+            self._test_eager_matches_sdpa_inference(
+                name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
             )
 
     def test_flex_attention_with_grads(self):
@@ -462,7 +454,7 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase)
             )
             out_len = len(outputs)
 
-            if self.is_encoder_decoder:
+            if config.is_encoder_decoder:
                 correct_outlen = 5
 
                 # loss is at first position
@@ -510,7 +502,7 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase)
 
             if hasattr(self.model_tester, "num_hidden_states_types"):
                 added_hidden_states = self.model_tester.num_hidden_states_types
-            elif self.is_encoder_decoder:
+            elif config.is_encoder_decoder:
                 added_hidden_states = 2
             else:
                 added_hidden_states = 1
@@ -532,7 +524,6 @@ class SeamlessM4Tv2ModelWithSpeechInputTest(ModelTesterMixin, unittest.TestCase)
 
 @require_torch
 class SeamlessM4Tv2ModelWithTextInputTest(ModelTesterMixin, unittest.TestCase):
-    is_encoder_decoder = True
     test_missing_keys = False
 
     test_resize_embeddings = True

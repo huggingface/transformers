@@ -14,7 +14,6 @@
 """Testing suite for the PyTorch FastSpeech2Conformer model."""
 
 import inspect
-import tempfile
 import unittest
 
 from transformers import (
@@ -32,8 +31,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -128,7 +128,6 @@ class FastSpeech2ConformerModelTest(ModelTesterMixin, unittest.TestCase):
 
     test_resize_embeddings = False
     test_torch_exportable = False  # data-dependent control flow in length regulator (`duration_labels.sum() == 0`)
-    is_encoder_decoder = True
 
     def setUp(self):
         self.model_tester = FastSpeech2ConformerModelTester(self)
@@ -193,15 +192,6 @@ class FastSpeech2ConformerModelTest(ModelTesterMixin, unittest.TestCase):
         config.output_hidden_states = True
 
         _check_hidden_states_output(inputs_dict, config, FastSpeech2ConformerModel)
-
-    def test_save_load_strict(self):
-        config, _ = self.model_tester.prepare_config_and_inputs()
-        model = FastSpeech2ConformerModel(config)
-
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            model.save_pretrained(tmpdirname)
-            _, info = FastSpeech2ConformerModel.from_pretrained(tmpdirname, output_loading_info=True)
-        self.assertEqual(info["missing_keys"], set())
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
@@ -548,7 +538,7 @@ class FastSpeech2ConformerWithHifiGanTest(ModelTesterMixin, unittest.TestCase):
     all_model_classes = (FastSpeech2ConformerWithHifiGan,) if is_torch_available() else ()
 
     test_resize_embeddings = False
-    is_encoder_decoder = True
+
     test_torch_exportable = False  # data-dependent control flow in length regulator (`duration_labels.sum() == 0`)
 
     def setUp(self):
@@ -613,15 +603,6 @@ class FastSpeech2ConformerWithHifiGanTest(ModelTesterMixin, unittest.TestCase):
         config.model_config.output_hidden_states = True
 
         _check_hidden_states_output(inputs_dict, config, FastSpeech2ConformerWithHifiGan)
-
-    def test_save_load_strict(self):
-        config, _ = self.model_tester.prepare_config_and_inputs()
-        model = FastSpeech2ConformerWithHifiGan(config)
-
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            model.save_pretrained(tmpdirname)
-            _, info = FastSpeech2ConformerWithHifiGan.from_pretrained(tmpdirname, output_loading_info=True)
-        self.assertEqual(info["missing_keys"], set())
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

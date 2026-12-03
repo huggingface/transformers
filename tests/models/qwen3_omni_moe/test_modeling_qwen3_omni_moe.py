@@ -48,15 +48,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
 from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
 
@@ -638,35 +635,12 @@ class Qwen3OmniMoeThinkerForConditionalGenerationModelTest(
 
             self.assertTrue(torch.equal(position_ids, expected_position_ids))
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         if model_tester is None:
             model_tester = self.model_tester
-        return model_tester.vision_config["depth"]
-
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.vision_config["depth"] + 1
-
-    def _audio_features_get_expected_num_attentions(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.audio_config["encoder_layers"]
-
-    def _audio_features_get_expected_num_hidden_states(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.audio_config["encoder_layers"] + 1
-
-    def _video_features_get_expected_num_attentions(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.vision_config["depth"]
-
-    def _video_features_get_expected_num_hidden_states(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.vision_config["depth"] + 1
+        return (
+            model_tester.vision_config["depth"] if modality != "audio" else model_tester.audio_config["encoder_layers"]
+        )
 
     def test_code_predictor_config_init(self):
         """

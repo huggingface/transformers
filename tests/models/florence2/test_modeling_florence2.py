@@ -31,11 +31,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -117,6 +118,7 @@ class Florence2VisionText2TextModelTester(ModelTesterConfigMixin):
             "eos_token_id": self.eos_token_id,
             "bos_token_id": self.bos_token_id,
             "pad_token_id": self.pad_token_id,
+            "is_encoder_decoder": True,
         }
 
         vision_config = {

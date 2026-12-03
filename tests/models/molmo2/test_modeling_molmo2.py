@@ -41,8 +41,8 @@ from transformers.testing_utils import (
 )
 from transformers.video_utils import load_video
 
+from ..._helpers import _set_subconfig_attributes, floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -194,10 +194,12 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
     def test_generate_compile_model_forward_fullgraph(self):
         pass
 
-    def _video_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         # The generic helper only renames `pixel_values`; Molmo2's `get_video_features` also needs the
-        # pooling index tensor under its video name and a `[num_frames, rows, cols]` grid per video, whose frames are
-        # the image crops.
+        # pooling index tensor under its video name and a `[num_frames, rows, cols]` grid per video.
+        if modality != "video":
+            return super()._features_prepare_config_and_inputs(modality)
+
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         batch_size = inputs_dict["image_grids"].shape[0]
         inputs_dict = {
@@ -279,7 +281,7 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(together[-1], alone[0], rtol=1e-4, atol=1e-12)
 
     def test_get_video_features_per_video(self):
-        config, inputs = self._video_features_prepare_config_and_inputs()
+        config, inputs = self._features_prepare_config_and_inputs(modality="video")
         model = Molmo2Model(config).to(torch_device).eval()
         num_frames, rows, cols = inputs["video_grids"][-1].tolist()
         with torch.no_grad():
@@ -317,8 +319,8 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         config.output_hidden_states = True
         config.output_attentions = self.has_attentions
-        self._set_subconfig_attributes(config, "output_hidden_states", True)
-        self._set_subconfig_attributes(config, "output_attentions", self.has_attentions)
+        _set_subconfig_attributes(config, "output_hidden_states", True)
+        _set_subconfig_attributes(config, "output_attentions", self.has_attentions)
 
         for model_class in self.all_model_classes:
             model = model_class._from_config(config, attn_implementation="eager").to(torch_device)

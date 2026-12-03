@@ -27,8 +27,9 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -107,7 +108,7 @@ class VideomtForUniversalSegmentationTester:
 class VideomtForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     all_model_classes = (VideomtForUniversalSegmentation,) if is_torch_available() else ()
     pipeline_model_mapping = {}
-    is_encoder_decoder = False
+
     test_missing_keys = False
 
     def setUp(self):

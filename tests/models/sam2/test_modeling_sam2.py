@@ -37,9 +37,10 @@ from transformers.testing_utils import (
 from transformers.utils import is_torch_available, is_vision_available
 from transformers.video_utils import load_video
 
+from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -703,15 +704,10 @@ class Sam2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     def test_sdpa_can_compile_dynamic(self):
         self.skipTest(reason="SAM2 model can't be compiled dynamic yet")
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         if model_tester is None:
             model_tester = self.model_tester
         return sum(model_tester.blocks_per_stage)
-
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
-        if model_tester is None:
-            model_tester = self.model_tester
-        return sum(model_tester.blocks_per_stage) + 1
 
 
 def prepare_image():

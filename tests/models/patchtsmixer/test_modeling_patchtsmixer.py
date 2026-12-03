@@ -16,7 +16,6 @@
 import inspect
 import itertools
 import random
-import tempfile
 import unittest
 
 import numpy as np
@@ -28,8 +27,9 @@ from transformers.models.auto import get_values
 from transformers.testing_utils import is_flaky, require_torch, slow, torch_device
 from transformers.utils import check_torch_load_is_safe
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -218,14 +218,12 @@ class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
         else ()
     )
     pipeline_model_mapping = {"feature-extraction": PatchTSMixerModel} if is_torch_available() else {}
-    is_encoder_decoder = False
 
     test_missing_keys = False
     test_inputs_embeds = False
 
     test_resize_embeddings = True
-    test_resize_position_embeddings = False
-    test_mismatched_shapes = True
+
     has_attentions = False
 
     def setUp(self):
@@ -266,16 +264,6 @@ class PatchTSMixerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
 
         inputs_dict["output_hidden_states"] = True
         return inputs_dict
-
-    def test_save_load_strict(self):
-        config, _ = self.model_tester.prepare_config_and_inputs()
-        for model_class in self.all_model_classes:
-            model = model_class(config)
-
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                model.save_pretrained(tmpdirname)
-                model2, info = model_class.from_pretrained(tmpdirname, output_loading_info=True)
-            self.assertEqual(info["missing_keys"], set())
 
     def test_hidden_states_output(self):
         def check_hidden_states_output(inputs_dict, config, model_class):

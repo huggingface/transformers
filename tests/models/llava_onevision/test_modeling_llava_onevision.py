@@ -37,15 +37,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -292,13 +289,16 @@ class LlavaOnevisionForConditionalGenerationModelTest(ModelTesterMixin, Generati
     def test_flash_attention_2_padding_matches_padding_free_with_position_ids(self):
         pass
 
-    def _video_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only video-related inputs from the full set of inputs, for testing `get_video_features`.
 
         The superclass method will rename "pixel_values" to "pixel_values_videos" automatically, but LlavaOnevision's
         `get_video_features` uses "pixel_values" as input, so we need to override the inputs accordingly.
         """
+        if modality != "video":
+            return super()._features_prepare_config_and_inputs(modality=modality)
+
         pixel_values_videos = floats_tensor(
             [
                 self.model_tester.batch_size,

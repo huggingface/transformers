@@ -108,9 +108,9 @@ class DeepseekOcr2ModelTest(VLMModelTest, unittest.TestCase):
     def test_disk_offload_safetensors(self):
         pass
 
-    def _image_features_prepare_config_and_inputs(self):
-        config, inputs_dict = super()._image_features_prepare_config_and_inputs()
-        # test_get_image_features_output expects vision_config.hidden_size, but ours is in encoder_config.
+    def _features_prepare_config_and_inputs(self, modality):
+        config, inputs_dict = super()._features_prepare_config_and_inputs(modality=modality)
+        # test_get_features_output expects vision_config.hidden_size, but ours is in encoder_config.
         config.vision_config.hidden_size = config.vision_config.encoder_config.hidden_size
         return config, inputs_dict
 

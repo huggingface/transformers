@@ -25,8 +25,8 @@ from transformers import (
 from transformers.testing_utils import cleanup, require_torch, slow, torch_device
 from transformers.utils import is_datasets_available, is_torch_available
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor
 
 
 if is_torch_available():
@@ -81,7 +81,7 @@ class GraniteSpeechPlusForConditionalGenerationModelTest(ALMModelTest, unittest.
     pipeline_model_mapping = {"any-to-any": GraniteSpeechPlusForConditionalGeneration} if is_torch_available() else {}
 
     # The cat path changes the encoder output feature dim, so the generic shape assertion in
-    # `test_get_audio_features_output` (which assumes hidden_dim) does not apply.
+    # `test_get_features_output` (which assumes hidden_dim) does not apply.
     skip_test_audio_features_output_shape = True
 
     # FIXME: @eustlb, re-enable once ibm-granite/granite-speech-4.1-2b-plus is re-uploaded without `.model.model`

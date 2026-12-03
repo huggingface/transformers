@@ -20,14 +20,11 @@ from transformers import AutoProcessor, CohereAsrConfig, CohereAsrForConditional
 from transformers.audio_utils import load_audio
 from transformers.testing_utils import Expectations, cleanup, require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor, random_attention_mask
+from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    GenerationTesterMixin,
-    ModelTesterMixin,
-    floats_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -168,7 +165,6 @@ class CohereAsrModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
 
     # CohereAsr's pos_emb layer is large relative to total model size
     model_split_percents = [0.5, 0.9, 0.95]

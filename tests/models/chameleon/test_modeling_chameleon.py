@@ -17,7 +17,6 @@ import copy
 import unittest
 
 import requests
-from parameterized import parameterized
 
 from transformers import BitsAndBytesConfig, ChameleonConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import (
@@ -28,10 +27,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -215,23 +215,6 @@ class ChameleonModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTester
     def test_batching_equivalence(self):
         pass
 
-    @parameterized.expand([True, False, None])
-    @unittest.skip("Skip get_image_features tests as those are tested via ChameleonVision2SeqModelTest instead")
-    def test_get_image_features_output(self, return_dict: bool | None):
-        pass
-
-    @unittest.skip("Skip get_image_features tests as those are tested via ChameleonVision2SeqModelTest instead")
-    def test_get_image_features_pooler_output(self):
-        pass
-
-    @unittest.skip("Skip get_image_features tests as those are tested via ChameleonVision2SeqModelTest instead")
-    def test_get_image_features_hidden_states(self):
-        pass
-
-    @unittest.skip("Skip get_image_features tests as those are tested via ChameleonVision2SeqModelTest instead")
-    def test_get_image_features_attentions(self):
-        pass
-
 
 class ChameleonVision2SeqModelTester(ChameleonModelTester):
     # `small_config_overrides` does not inherit, so the parent's values are this tester's defaults
@@ -339,13 +322,13 @@ class ChameleonVision2SeqModelTest(ModelTesterMixin, GenerationTesterMixin, Pipe
             pixel_values = torch.cat([pixel_values, pixel_values], dim=0)
             _ = model(input_ids=input_ids, pixel_values=pixel_values)
 
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
+    def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
         if model_tester is None:
             model_tester = self.model_tester
         # The number of ChameleonVQVAEEncoderResnetBlock instances, plus 1 for before the block
         return len(model_tester.vq_channel_multiplier) * model_tester.vq_num_res_blocks + 3
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         if model_tester is None:
             model_tester = self.model_tester
         # The number of ChameleonVQVAEEncoderAttnBlock instances

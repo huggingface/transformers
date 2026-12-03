@@ -37,8 +37,9 @@ from transformers.testing_utils import (
 from transformers.utils import is_torch_available, is_vision_available
 from transformers.video_utils import load_video
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin, floats_tensor
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -422,12 +423,9 @@ class EdgeTamModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase)
             dict_inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
             check_equivalence(model, tuple_inputs, dict_inputs)
 
-    @unittest.skip("Cannot set `output_attentions` for timm models.")
-    def test_get_image_features_attentions(self):
-        pass
-
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip("Cannot set `output_hidden_states` for this timm model.")
-    def test_get_image_features_hidden_states(self):
+    def test_get_features_hidden_states(self, modality):
         pass
 
 

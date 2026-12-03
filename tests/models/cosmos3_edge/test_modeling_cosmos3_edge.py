@@ -15,6 +15,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers import (
     AutoProcessor,
     Cosmos3EdgeConfig,
@@ -34,8 +36,9 @@ from transformers.testing_utils import (
 )
 from transformers.video_utils import load_video
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -196,17 +199,14 @@ class Cosmos3EdgeModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Cosmos3EdgeVisionText2TextModelTester
     test_torch_exportable = False  # packed patch spans require data-dependent shape handling
 
-    @unittest.skip("Packed vision attention outputs will be added in a follow-up.")
-    def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("Packed vision attention outputs will be added in a follow-up.")
-    def test_get_video_features_attentions(self):
-        pass
-
     def test_reverse_loading_mapping(self):
         # Native conversion mappings target the conditional model's `language_model` subtree, not the bare model.
         super().test_reverse_loading_mapping(skip_base_model=True)
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip(reason="Packed attention doesn't return attn weights yet")
+    def test_get_features_attentions(self, modality):
+        pass
 
 
 @slow

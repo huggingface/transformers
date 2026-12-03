@@ -24,15 +24,11 @@ from transformers import GroupViTConfig, GroupViTTextConfig, GroupViTVisionConfi
 from transformers.testing_utils import is_flaky, require_torch, require_vision, slow, torch_device
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -570,16 +566,17 @@ class GroupViTModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase
         model = GroupViTModel.from_pretrained(model_name)
         self.assertIsNotNone(model)
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
-        if model_tester is None:
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
+        if model_tester is None and modality != "text":
             model_tester = self.model_tester.vision_model_tester
         # GroupViT returns attention grouping of each stage
         return sum(g > 0 for g in self.model_tester.vision_model_tester.num_group_tokens)
 
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
-        if model_tester is None:
+    def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
+        if model_tester is None and modality != "text":
             model_tester = self.model_tester.vision_model_tester
-        return model_tester.expected_num_hidden_layers
+            return model_tester.expected_num_hidden_layers
+        return super()._features_get_expected_num_hidden_states(modality, model_tester)
 
 
 # We will verify our results on an image of cute cats

@@ -35,7 +35,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import _set_subconfig_attributes, floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -125,7 +125,6 @@ class PPFormulaNetModelTest(VLMModelTest, unittest.TestCase):
     )
 
     test_resize_embeddings = False
-    is_encoder_decoder = True
 
     def _check_encoder_attention_for_generate(self, attentions, batch_size, config, prompt_length):
         # Ignoring batch size for now as it is dynamically changed during window partitioning
@@ -176,7 +175,7 @@ class PPFormulaNetModelTest(VLMModelTest, unittest.TestCase):
             # check that output_attentions also work using config
             del inputs_dict["output_attentions"]
             config.output_attentions = True
-            self._set_subconfig_attributes(config, "output_attentions", True)
+            _set_subconfig_attributes(config, "output_attentions", True)
             model = model_class(config)
             model.to(torch_device)
             model.eval()
@@ -242,7 +241,7 @@ class PPFormulaNetModelTest(VLMModelTest, unittest.TestCase):
             # check that output_hidden_states also work using config
             del inputs_dict["output_hidden_states"]
             config.output_hidden_states = True
-            self._set_subconfig_attributes(config, "output_hidden_states", True)
+            _set_subconfig_attributes(config, "output_hidden_states", True)
             check_hidden_states_output(inputs_dict, config, model_class)
 
     @unittest.skip(reason="PPFormulaNet does not use inputs_embeds")

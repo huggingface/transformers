@@ -35,8 +35,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():
@@ -98,6 +98,10 @@ class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.Test
         if is_torch_available()
         else {}
     )
+
+    @unittest.skip("Model uses 2D axial rotatary embeddings but has `rope_type=default`")
+    def test_model_rope_scaling_frequencies(self):
+        pass
 
     def test_rotary_window_axis_resets_per_audio(self):
         config = self.model_tester.get_config()

@@ -29,7 +29,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ... import test_modeling_common
+from ... import test_input_agnostic_mixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -118,7 +118,7 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
             ]
 
         with patch.object(
-            test_modeling_common,
+            test_input_agnostic_mixin,
             "get_model_conversion_mapping",
             get_model_conversion_mapping_without_fp8_scale,
         ):
@@ -138,14 +138,7 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
     def test_training_gradient_checkpointing_use_reentrant_true(self):
         self._for_cond_gen_only(super().test_training_gradient_checkpointing_use_reentrant_true)
 
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
-        # Vision model has its own num_hidden_layers; the base class would use the
-        # text num_hidden_layers because vision_config is an object, not a dict.
-        if model_tester is None:
-            model_tester = self.model_tester
-        return model_tester.get_config().vision_config.num_hidden_layers + 1
-
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
         # Same reasoning as `_image_features_get_expected_num_hidden_states` above.
         if model_tester is None:
             model_tester = self.model_tester

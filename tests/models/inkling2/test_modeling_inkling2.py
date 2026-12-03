@@ -37,13 +37,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
-    _test_eager_matches_batched_and_grouped_inference,
-    floats_tensor,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -100,7 +97,7 @@ class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
         # batched_mm runs one matrix-vector product per token, whose float32 sums round differently in low precision
         if dtype in ("fp16", "bf16"):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
-        _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
+        self._test_eager_matches_batched_and_grouped_inference(name, dtype)
 
     @require_causal_conv1d
     @require_torch_accelerator
@@ -187,7 +184,7 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
         # batched_mm runs one matrix-vector product per token, whose float32 sums round differently in low precision
         if dtype in ("fp16", "bf16"):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
-        _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
+        self._test_eager_matches_batched_and_grouped_inference(name, dtype)
 
     @unittest.skip(
         "Inkling2Model does not support SDPA: text attention adds a relative position bias and a per-token sink"

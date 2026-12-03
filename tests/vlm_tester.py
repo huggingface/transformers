@@ -15,12 +15,9 @@
 import copy
 import unittest
 
+from ._helpers import floats_tensor
 from .multimodal_tester import MultiModalModelTest, MultiModalModelTester
-from .test_modeling_common import (
-    floats_tensor,
-    is_torch_available,
-    torch_device,
-)
+from .test_modeling_common import is_torch_available, torch_device
 
 
 if is_torch_available():

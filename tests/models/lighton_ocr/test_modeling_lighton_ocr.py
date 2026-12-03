@@ -32,10 +32,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -371,29 +372,6 @@ class LightOnOcrForConditionalGenerationModelTest(ModelTesterMixin, GenerationTe
 
             # Check output dimensions - should match text hidden size
             self.assertEqual(projected.shape[-1], config.text_config.hidden_size)
-
-    def test_get_image_features(self):
-        """
-        Test the get_image_features method.
-        """
-        config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        model = LightOnOcrModel(config).to(torch_device)
-        model.eval()
-
-        with torch.no_grad():
-            image_features_list = model.get_image_features(
-                pixel_values=input_dict["pixel_values"].to(torch_device),
-                image_sizes=input_dict["image_sizes"],
-            ).pooler_output
-
-            # Check that features are returned as a list
-            self.assertIsNotNone(image_features_list)
-            self.assertIsInstance(image_features_list, (list, tuple))
-
-            # Concatenate features and check shape
-            image_features = torch.cat(image_features_list, dim=0)
-            self.assertEqual(image_features.shape[-1], config.text_config.hidden_size)
 
     @unittest.skip("Pixtral backbone already overrides this test, no need to test again.")
     def test_vision_axial_rope(self):

@@ -44,12 +44,9 @@ if is_torch_available():
         torch_recurrent_gated_delta_rule,
     )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    _test_eager_matches_sdpa_inference,
-    ids_tensor,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION
 
 
 class Qwen3NextModelTester(CausalLMModelTester):
@@ -257,8 +254,7 @@ class Qwen3NextModelTest(CausalLMModelTest, unittest.TestCase):
         """
         if dtype == "fp16":
             self.skipTest("Not robust in fp16")
-        _test_eager_matches_sdpa_inference(
-            self,
+        self._test_eager_matches_sdpa_inference(
             name,
             dtype,
             padding_side,

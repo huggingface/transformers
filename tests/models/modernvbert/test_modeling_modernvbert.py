@@ -33,13 +33,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -271,7 +268,7 @@ class ModernVBertModelTest(ModelTesterMixin, unittest.TestCase):
     )
 
     _is_composite = True
-    test_mismatched_shapes = False
+
     skip_test_image_features_output_shape = True  # ModernVBert merges batch_size with num_images in index 0
     model_split_percents = [0.5, 0.8, 0.9]
     model_tester_class = ModernVBertModelTester

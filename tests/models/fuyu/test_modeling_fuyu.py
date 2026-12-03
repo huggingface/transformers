@@ -26,9 +26,10 @@ from parameterized import parameterized
 from transformers import FuyuConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -249,7 +250,7 @@ class FuyuModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
     def test_model_base_model_prefix(self):
         pass
 
-    def _image_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only image-related inputs from the full set of inputs, for testing `get_image_features`.
 
@@ -259,12 +260,14 @@ class FuyuModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
         inputs_dict = {"pixel_values": inputs_dict["image_patches"]}
         return config, inputs_dict
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip("Skip get_image_features tests as Fuyu's image features originate from a simple Linear")
-    def test_get_image_features_hidden_states(self):
+    def test_get_features_attentions(self, modality):
         pass
 
+    @parameterized.expand(["text", "image", "audio", "video"])
     @unittest.skip("Skip get_image_features tests as Fuyu's image features originate from a simple Linear")
-    def test_get_image_features_attentions(self):
+    def test_get_features_hidden_states(self, modality):
         pass
 
 

@@ -23,8 +23,9 @@ from huggingface_hub import hf_hub_download
 from transformers import ResNetConfig, TableTransformerConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import Expectations, require_timm, require_torch, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -202,7 +203,6 @@ class TableTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.
         if is_torch_available()
         else {}
     )
-    is_encoder_decoder = True
 
     test_missing_keys = False
     zero_init_hidden_state = True
@@ -317,7 +317,7 @@ class TableTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.
             )
             out_len = len(outputs)
 
-            if self.is_encoder_decoder:
+            if config.is_encoder_decoder:
                 correct_outlen = 5
 
                 # loss is at first position
@@ -365,7 +365,7 @@ class TableTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.
 
             if hasattr(self.model_tester, "num_hidden_states_types"):
                 added_hidden_states = self.model_tester.num_hidden_states_types
-            elif self.is_encoder_decoder:
+            elif config.is_encoder_decoder:
                 added_hidden_states = 2
             else:
                 added_hidden_states = 1

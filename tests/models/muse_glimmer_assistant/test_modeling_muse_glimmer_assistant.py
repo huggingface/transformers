@@ -24,11 +24,9 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import random_attention_mask
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -130,7 +128,6 @@ class MuseGlimmerAssistantModelTest(ModelTesterMixin, unittest.TestCase):
 
     # model has no embedding table of its own
     test_resize_embeddings = False
-    test_resize_position_embeddings = False
 
     def setUp(self):
         self.model_tester = MuseGlimmerAssistantModelTester(self)

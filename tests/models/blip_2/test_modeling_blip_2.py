@@ -36,15 +36,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -350,7 +345,6 @@ class Blip2TextModelDecoderOnlyTester:
         self.num_labels = num_labels
         self.type_sequence_label_size = type_sequence_label_size
         self.word_embed_proj_dim = word_embed_proj_dim
-        self.is_encoder_decoder = False
 
     def prepare_config_and_inputs(self):
         config = self.get_config()
@@ -1015,22 +1009,6 @@ class Blip2ModelTest(ModelTesterMixin, PipelineTesterMixin, GenerationTesterMixi
         model.eval()
         text_features = model.get_text_features(**inputs_dict)
         self.assertEqual(text_features[0].shape, (1, 10, config.text_config.hidden_size))
-
-    def test_get_image_features(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-
-        keys_to_pop = ["input_ids", "attention_mask", "decoder_input_ids", "decoder_attention_mask"]
-
-        for key in keys_to_pop:
-            inputs_dict.pop(key)
-
-        model = Blip2Model(config).to(torch_device)
-        model.eval()
-        image_features = model.get_image_features(**inputs_dict)
-        self.assertEqual(
-            image_features.pooler_output[0].shape,
-            (config.vision_config.hidden_size,),
-        )
 
     def test_get_qformer_features(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()

@@ -31,14 +31,11 @@ from transformers import (
 from transformers.testing_utils import cleanup, is_diffusers_available, require_diffusers, slow, torch_device
 from transformers.trainer_utils import set_seed
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -264,10 +261,6 @@ class VibeVoiceForConditionalGenerationTest(ModelTesterMixin, GenerationTesterMi
             # static-cache compilation. TODO: fix in a follow-up PR.
             "test_generate_with_static_cache",
             "test_static_cache_no_recompile_with_smaller_length",
-            # FIXME @eustlib: dummy inputs dont have audio inputs so we can't run multimodal tests
-            "test_get_audio_features_attentions",
-            "test_get_audio_features_hidden_states",
-            "test_get_audio_features_output",
             # Base model doesn't appear in AutoModel but rather a generatiev model is there
             # FIXME eustlib, model with gen head deserves to be in task-specific mapping
             "test_training",

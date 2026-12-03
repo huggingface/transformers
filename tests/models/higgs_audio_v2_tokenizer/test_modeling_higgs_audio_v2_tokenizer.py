@@ -18,9 +18,10 @@ import unittest
 
 import numpy as np
 
+from tests._helpers import _config_zero_init, floats_tensor, ids_tensor
 from tests.model_tester_config import ModelTesterConfigMixin
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, _config_zero_init, floats_tensor, ids_tensor
+from tests.test_modeling_common import ModelTesterMixin
 from transformers import DacConfig, HiggsAudioV2TokenizerConfig, HubertConfig
 from transformers.testing_utils import (
     is_torch_available,
@@ -104,7 +105,7 @@ class HiggsAudioV2TokenizerModelTest(ModelTesterMixin, unittest.TestCase):
     model_tester_class = HiggsAudioV2TokenizerModelTester
 
     all_model_classes = (HiggsAudioV2TokenizerModel,) if is_torch_available() else ()
-    is_encoder_decoder = True
+
     test_resize_embeddings = False
     test_can_init_all_missing_weights = False
     model_split_percents = [0.5, 0.9]

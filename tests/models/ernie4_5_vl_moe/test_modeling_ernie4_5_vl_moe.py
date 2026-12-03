@@ -35,7 +35,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -121,7 +121,7 @@ class Ernie4_5_VLMoeModelTest(VLMModelTest, unittest.TestCase):
     model_split_percents = [0.7, 0.9]  # model too big to split at 0.5
     test_all_params_have_gradient = False  # e score correction bias + moe
 
-    def _video_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only video-related inputs from the full set of inputs, for testing `get_video_features`.
 
@@ -129,6 +129,9 @@ class Ernie4_5_VLMoeModelTest(VLMModelTest, unittest.TestCase):
         but that method only prepared image inputs, i.e. where the temporal dimension in grid_thw is 1.
         This override prepares proper video inputs with 12 frames.
         """
+        if modality != "video":
+            return super()._features_prepare_config_and_inputs(modality)
+
         config = self.model_tester.get_config()
         patch_size = config.vision_config.patch_size
         batch_size = self.model_tester.batch_size

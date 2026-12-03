@@ -31,14 +31,9 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -588,7 +583,7 @@ class XCLIPModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         model = XCLIPModel.from_pretrained(model_name)
         self.assertIsNotNone(model)
 
-    def _video_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only video-related inputs from the full set of inputs, for testing `get_video_features`.
 
@@ -596,11 +591,13 @@ class XCLIPModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         where the batch size * time dimension is flattened. So, instead we use the model_tester.prepare_config_and_inputs()
         which prepares video inputs with shape (batch_size, num_frames, num_channels, height, width) instead.
         """
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        del inputs_dict["input_ids"]
-        del inputs_dict["attention_mask"]
-        del inputs_dict["return_loss"]
-        return config, inputs_dict
+        if modality == "video":
+            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            del inputs_dict["input_ids"]
+            del inputs_dict["attention_mask"]
+            del inputs_dict["return_loss"]
+            return config, inputs_dict
+        return super()._features_prepare_config_and_inputs(modality=modality)
 
 
 # We will verify our results on a spaghetti video

@@ -21,9 +21,10 @@ from transformers.backbone_utils import load_backbone
 from transformers.testing_utils import is_flaky, require_timm, require_torch, torch_device
 from transformers.utils.import_utils import is_torch_available
 
+from ..._helpers import floats_tensor
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -156,6 +157,10 @@ class TimmBackboneModelTest(ModelTesterMixin, BackboneTesterMixin, PipelineTeste
 
     @unittest.skip(reason="Only checkpoints on timm can be loaded into TimmBackbone")
     def test_save_load(self):
+        pass
+
+    @unittest.skip(reason="Only checkpoints on timm can be loaded into TimmBackbone")
+    def test_save_pretrained_roundtrip(self):
         pass
 
     @unittest.skip(reason="Only checkpoints on timm can be loaded into TimmBackbone")

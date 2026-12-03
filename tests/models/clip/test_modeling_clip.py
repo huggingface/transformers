@@ -33,17 +33,11 @@ from transformers.utils import (
     is_vision_available,
 )
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    is_flaky,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin, is_flaky
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -613,26 +607,6 @@ class CLIPModelTest(CLIPModelTesterMixin, PipelineTesterMixin, unittest.TestCase
     @pytest.mark.torch_compile_test
     def test_sdpa_can_compile_dynamic(self):
         self.skipTest(reason="CLIP model can't be compiled dynamic, error in clip_loss`")
-
-    @unittest.skip(reason="The CLIP family currently does not work with output_attentions.")
-    def test_get_text_features_attentions(self):
-        # This test should no longer be skipped once this architecture is refactored to work with output_attentions.
-        pass
-
-    @unittest.skip(reason="The CLIP family currently does not work with output_hidden_states.")
-    def test_get_text_features_hidden_states(self):
-        # This test should no longer be skipped once this architecture is refactored to work with output_hidden_states.
-        pass
-
-    @unittest.skip(reason="The CLIP family currently does not work with output_attentions.")
-    def test_get_image_features_attentions(self):
-        # This test should no longer be skipped once this architecture is refactored to work with output_attentions.
-        pass
-
-    @unittest.skip(reason="The CLIP family currently does not work with output_hidden_states.")
-    def test_get_image_features_hidden_states(self):
-        # This test should no longer be skipped once this architecture is refactored to work with output_hidden_states.
-        pass
 
 
 class CLIPForImageClassificationModelTester(CLIPModelTester):

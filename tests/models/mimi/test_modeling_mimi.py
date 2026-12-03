@@ -32,9 +32,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -151,7 +152,6 @@ class MimiModelTest(ModelTesterMixin, unittest.TestCase):
     model_tester_class = MimiModelTester
 
     all_model_classes = (MimiModel,) if is_torch_available() else ()
-    is_encoder_decoder = True
 
     test_resize_embeddings = False
     test_torch_exportable = False  # data-dependent guard in conv padding (`u0 + u1 + 2 < 7`)

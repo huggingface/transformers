@@ -36,9 +36,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -212,48 +212,6 @@ class InklingAudio2TextModelTest(ALMModelTest, unittest.TestCase):
     def test_reverse_loading_mapping(self):
         pass
 
-    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
-    def test_get_audio_features_hidden_states(self):
-        pass
-
-    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
-    def test_get_audio_features_attentions(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_multimodal_outputs_are_returned(self):
-        pass
-
-    @parameterized.expand([True, False, None])
-    @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_output(self, return_dict: bool | None):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_get_image_features_pooler_output(self):
-        pass
-
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_attentions(self):
-        pass
-
-    @parameterized.expand([True, False, None])
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_output(self, return_dict: bool | None):
-        pass
-
     @unittest.skip("The tester has no image in input dict")
     def test_generate_from_multimodal_encoder_outputs_and_raw_data(self):
         pass
@@ -300,6 +258,20 @@ class InklingAudio2TextModelTest(ALMModelTest, unittest.TestCase):
         reason="The audio tower and embeddings are non-splittable and hold almost all of the weights, so device_map='auto' can't split the model across GPUs"
     )
     def test_model_parallelism(self):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
+    def test_get_features_attentions(self, modality):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
+    def test_get_features_hidden_states(self, modality):
+        pass
+
+    @unittest.skip("The tester has no image in input dict")
+    def test_multimodal_outputs_are_returned(self):
         pass
 
 
@@ -389,40 +361,6 @@ class InklingVision2TextModelTest(VLMModelTest, unittest.TestCase):
         with torch.no_grad():
             model(**inputs_dict)
 
-    @unittest.skip("The tester has no audios in input dict")
-    def test_get_audio_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The tester has no audios in input dict")
-    def test_get_audio_features_attentions(self):
-        pass
-
-    @parameterized.expand([True, False, None])
-    @unittest.skip("The tester has no audios in input dict")
-    def test_get_audio_features_output(self, return_dict: bool | None):
-        pass
-
-    @unittest.skip("Inkling's HMLP vision tower has no attention or hidden-state outputs")
-    def test_get_image_features_hidden_states(self):
-        pass
-
-    @unittest.skip("Inkling's HMLP vision tower has no attention or hidden-state outputs")
-    def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_hidden_states(self):
-        pass
-
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_attentions(self):
-        pass
-
-    @parameterized.expand([True, False, None])
-    @unittest.skip("The tester has no videos in input dict")
-    def test_get_video_features_output(self, return_dict: bool | None):
-        pass
-
     @unittest.skip("We need 4 layers to correctly test cache sharing.")
     def test_num_layers_is_small(self):
         pass
@@ -463,6 +401,16 @@ class InklingVision2TextModelTest(VLMModelTest, unittest.TestCase):
         "Randomly starts failing after module order changed in the __init__ because accelertate is not robust enough"
     )
     def test_disk_offload_safetensors(self):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
+    def test_get_features_attentions(self, modality):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Inkling's audio tower is an embedding+norm module with no attention or hidden-state layers")
+    def test_get_features_hidden_states(self, modality):
         pass
 
 

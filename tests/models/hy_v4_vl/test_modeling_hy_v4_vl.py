@@ -27,8 +27,8 @@ from transformers import (
 )
 from transformers.testing_utils import Expectations, require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -193,12 +193,9 @@ class HYV4VLModelTest(VLMModelTest, unittest.TestCase):
     def test_assisted_decoding_matches_greedy_search_1_same(self):
         pass
 
-    @unittest.skip("Packed vision attention returns no attention matrix")
-    def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("Packed vision attention returns no attention matrix")
-    def test_get_video_features_attentions(self):
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip("Model doesn't return attentions for vision tower")
+    def test_get_features_attentions(self, modality):
         pass
 
     def test_reverse_loading_mapping(self, check_keys_were_modified=True, skip_base_model=True):

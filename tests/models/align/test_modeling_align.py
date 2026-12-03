@@ -27,14 +27,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -490,11 +486,13 @@ class AlignModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
             text_config = AlignTextConfig.from_pretrained(tmp_dir_name)
             self.assertDictEqual(config.text_config.to_dict(), text_config.to_dict())
 
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
-        return sum(
-            math.ceil(self.model_tester.vision_model_tester.depth_coefficient * repeat)
-            for repeat in self.model_tester.vision_model_tester.num_block_repeats
-        )
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
+        if modality != "text":
+            return sum(
+                math.ceil(self.model_tester.vision_model_tester.depth_coefficient * repeat)
+                for repeat in self.model_tester.vision_model_tester.num_block_repeats
+            )
+        return super()._features_get_expected_num_attentions(modality, model_tester=model_tester)
 
     @slow
     def test_model_from_pretrained(self):

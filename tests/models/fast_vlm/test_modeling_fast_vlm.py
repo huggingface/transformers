@@ -33,11 +33,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_coco_image, load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -224,15 +225,11 @@ class FastVlmForConditionalGenerationModelTest(ModelTesterMixin, GenerationTeste
     def test_can_be_initialized_on_meta(self):
         pass
 
-    @unittest.skip("Cannot set output_attentions on timm models.")
-    def test_get_image_features_attentions(self):
-        pass
-
     @unittest.skip(reason="The model has TimmWrapper backbone but doesn't apply any conversion")
     def test_reverse_loading_mapping(self, check_keys_were_modified=True):
         pass
 
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
+    def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
         # For models that rely on timm for their vision backend, it's hard to infer how many layers the model has
         # from the timm config alone. So, we're just hardcoding the expected number of hidden states here.
         return 2

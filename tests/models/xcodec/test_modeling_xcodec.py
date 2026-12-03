@@ -23,8 +23,9 @@ import numpy as np
 from datasets import Audio, load_dataset
 from parameterized import parameterized
 
+from tests._helpers import floats_tensor, ids_tensor
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from tests.test_modeling_common import ModelTesterMixin
 from tests.utils.test_audio_utils import compute_rmse
 from transformers import AutoFeatureExtractor, XcodecConfig
 from transformers.testing_utils import (
@@ -109,7 +110,6 @@ class XcodecModelTester:
 @require_torch
 class XcodecModelTest(ModelTesterMixin, unittest.TestCase):
     all_model_classes = (XcodecModel,) if is_torch_available() else ()
-    is_encoder_decoder = True
 
     test_resize_embeddings = False
     model_split_percents = [0.5, 0.9]

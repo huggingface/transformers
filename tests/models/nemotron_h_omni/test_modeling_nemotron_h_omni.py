@@ -43,8 +43,8 @@ from transformers.testing_utils import (
 )
 from transformers.video_utils import load_video
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 from ..nemotron_h import test_modeling_nemotron_h
 
@@ -254,39 +254,44 @@ class NemotronHOmniModelTestMixin:
     _get_recurrent_state_shape = test_modeling_nemotron_h.NemotronHModelTest._get_recurrent_state_shape
     _check_cache_for_generate = test_modeling_nemotron_h.NemotronHModelTest._check_cache_for_generate
 
-    def _image_features_prepare_config_and_inputs(self):
-        tester = self.model_tester
-        grid_size = tester.image_size // tester.patch_size
-        pixel_values = floats_tensor([tester.batch_size * grid_size**2, 3 * tester.patch_size**2])
-        image_grid_hw = torch.tensor([[grid_size, grid_size]] * tester.batch_size, device=torch_device)
-        return tester.get_config(), {"pixel_values": pixel_values, "image_grid_hw": image_grid_hw}
-
-    def _video_features_prepare_config_and_inputs(self):
-        # non-square frames, since the processor keeps the aspect ratio
+    def _features_prepare_config_and_inputs(self, modality):
         tester = self.model_tester
         config = tester.get_config()
-        num_tubelets, height, width = 2, tester.image_size, 2 * tester.image_size
-        pixel_values_videos = floats_tensor(
-            [tester.batch_size, num_tubelets, config.video_temporal_patch_size * 3, height, width]
+        if modality == "image":
+            grid_size = tester.image_size // tester.patch_size
+            pixel_values = floats_tensor([tester.batch_size * grid_size**2, 3 * tester.patch_size**2])
+            image_grid_hw = torch.tensor([[grid_size, grid_size]] * tester.batch_size, device=torch_device)
+            inputs = {"pixel_values": pixel_values, "image_grid_hw": image_grid_hw}
+        elif modality == "video":
+            # non-square frames, since the processor keeps the aspect ratio
+            num_tubelets, height, width = 2, tester.image_size, 2 * tester.image_size
+            pixel_values_videos = floats_tensor(
+                [tester.batch_size, num_tubelets, config.video_temporal_patch_size * 3, height, width]
+            )
+            inputs = {"pixel_values_videos": pixel_values_videos}
+        else:
+            input_features = floats_tensor([tester.batch_size, tester.feat_seq_length, tester.num_mel_bins])
+            input_features_mask = torch.ones(
+                tester.batch_size, tester.feat_seq_length, dtype=torch.long, device=torch_device
+            )
+            inputs = {"input_features": input_features, "input_features_mask": input_features_mask}
+        return config, inputs
+
+    def _features_get_expected_num_attentions(self, modality, model_tester=None):
+        return TINY_VISION_LAYERS if modality != "audio" else TINY_AUDIO_LAYERS
+
+    def _check_image_features_shape(self, model_class, config, inputs_dict, outputs):
+        last_hidden_state_shape = outputs.last_hidden_state.shape
+        self.assertEqual(
+            last_hidden_state_shape[0],
+            57,
+            f"batch_size mismatch, full shape: {last_hidden_state_shape}",
         )
-        return config, {"pixel_values_videos": pixel_values_videos}
-
-    def _audio_features_prepare_config_and_inputs(self):
-        tester = self.model_tester
-        input_features = floats_tensor([tester.batch_size, tester.feat_seq_length, tester.num_mel_bins])
-        input_features_mask = torch.ones(
-            tester.batch_size, tester.feat_seq_length, dtype=torch.long, device=torch_device
+        self.assertEqual(
+            last_hidden_state_shape[-1],
+            config.vision_config.hidden_size,
+            f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
         )
-        return tester.get_config(), {"input_features": input_features, "input_features_mask": input_features_mask}
-
-    def _image_features_get_expected_num_attentions(self, model_tester=None):
-        return TINY_VISION_LAYERS
-
-    def _video_features_get_expected_num_attentions(self, model_tester=None):
-        return TINY_VISION_LAYERS
-
-    def _audio_features_get_expected_num_attentions(self, model_tester=None):
-        return TINY_AUDIO_LAYERS
 
     def test_attention_outputs(self):
         # only the language model's attention layers return attention maps; the mamba and moe layers do not
@@ -334,14 +339,14 @@ class NemotronHOmniModelTestMixin:
     def test_reverse_loading_mapping(self):
         # The `vision_projector.vision_final_layernorm` rename only applies to MTP checkpoints, so build the MTP vision
         # norm here; otherwise the common test finds no saved key for that rule.
-        prepare = self.model_tester.prepare_config_and_inputs_for_common
+        prepare = self.model_tester.get_config
 
         def prepare_with_mtp_vision_norm():
-            config, inputs_dict = prepare()
+            config = prepare()
             config.text_config.num_nextn_predict_layers = 1
-            return config, inputs_dict
+            return config
 
-        with patch.object(self.model_tester, "prepare_config_and_inputs_for_common", prepare_with_mtp_vision_norm):
+        with patch.object(self.model_tester, "get_config", prepare_with_mtp_vision_norm):
             super().test_reverse_loading_mapping()
 
     @unittest.skip(reason="NemotronH needs at least 3 layers to test (mamba, moe, attention)")

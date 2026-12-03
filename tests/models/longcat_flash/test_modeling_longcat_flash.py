@@ -32,12 +32,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    _test_eager_matches_sdpa_inference,
-    ids_tensor,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION
 
 
 if is_torch_available():
@@ -196,8 +193,8 @@ class LongcatFlashModelTest(CausalLMModelTest, unittest.TestCase):
     def test_eager_matches_sdpa_inference(
         self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
     ):
-        _test_eager_matches_sdpa_inference(
-            self, name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
+        self._test_eager_matches_sdpa_inference(
+            name, dtype, padding_side, use_attention_mask, output_attentions, enable_kernels
         )
 
     @unittest.skip("LongcatFlash buffers include complex numbers, which breaks this test")

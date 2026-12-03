@@ -26,9 +26,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available
 
+from ..._helpers import _config_zero_init, floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_coco_image
-from ...test_modeling_common import ModelTesterMixin, _config_zero_init, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -107,7 +108,7 @@ class EomtDinov3ForUniversalSegmentationTester:
 class EomtDinov3ForUniversalSegmentationTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     all_model_classes = (EomtDinov3ForUniversalSegmentation,) if is_torch_available() else ()
     pipeline_model_mapping = {"image-segmentation": EomtDinov3ForUniversalSegmentation} if is_torch_available() else {}
-    is_encoder_decoder = False
+
     test_missing_keys = False
     test_torch_exportable = False  # data-dependent control flow in segmentation head
 

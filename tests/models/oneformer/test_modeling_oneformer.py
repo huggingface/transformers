@@ -20,7 +20,7 @@ from functools import cached_property
 
 import numpy as np
 
-from tests.test_modeling_common import floats_tensor
+from tests._helpers import floats_tensor
 from transformers import OneFormerConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import (
     Expectations,
@@ -225,8 +225,6 @@ class OneFormerModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCas
 
     all_model_classes = (OneFormerModel, OneFormerForUniversalSegmentation) if is_torch_available() else ()
     pipeline_model_mapping = {"feature-extraction": OneFormerModel} if is_torch_available() else {}
-
-    is_encoder_decoder = False
 
     test_missing_keys = False
 

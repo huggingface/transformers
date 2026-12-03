@@ -15,6 +15,8 @@
 
 import unittest
 
+from parameterized import parameterized
+
 from transformers import (
     AutoModelForMultimodalLM,
     AutoProcessor,
@@ -255,12 +257,9 @@ class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
     def test_sdpa_can_dispatch_on_flash(self):
         pass
 
-    def _audio_features_prepare_config_and_inputs(self):
-        self.skipTest("Audio features are covered by Dots3NoteAudio2TextModelTest")
-
-    def test_get_image_features_attentions(self, modality="image"):
+    def test_get_vision_features_attentions(self, modality="image"):
         """The reused GLM-OCR vision attention does not return weights, even when capture is requested."""
-        config, inputs = getattr(self, f"_{modality}_features_prepare_config_and_inputs")()
+        config, inputs = self._features_prepare_config_and_inputs(modality)
         config.vision_config.output_attentions = True
         for model_class in self.all_model_classes:
             model = model_class(config).base_model.to(torch_device).eval()
@@ -270,8 +269,10 @@ class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
                     outputs = getattr(model, f"get_{modality}_features")(**inputs, **kwargs)
                     self.assertIsNone(outputs.attentions)
 
-    def test_get_video_features_attentions(self):
-        self.test_get_image_features_attentions("video")
+    @parameterized.expand(["text", "image", "audio", "video"])
+    def test_get_features_attentions(self, modality):
+        if modality in ["image", "video"]:
+            self.test_get_vision_features_attentions(modality)
 
 
 @require_torch
@@ -288,15 +289,11 @@ class Dots3NoteAudio2TextModelTest(ALMModelTest, unittest.TestCase):
     def test_multimodal_outputs_are_returned(self):
         pass
 
-    def _image_features_prepare_config_and_inputs(self):
-        self.skipTest("Image features are covered by Dots3NoteVision2TextModelTest")
-
-    def _video_features_prepare_config_and_inputs(self):
-        self.skipTest("Video features are covered by Dots3NoteVision2TextModelTest")
-
-    def _audio_features_prepare_config_and_inputs(self):
-        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
-        return config, {key: inputs[key] for key in ("input_features", "chunk_sample_lengths")}
+    def _features_prepare_config_and_inputs(self, modality):
+        if modality == "audio":
+            config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+            return config, {key: inputs[key] for key in ("input_features", "chunk_sample_lengths")}
+        return super()._features_prepare_config_and_inputs(modality=modality)
 
 
 @slow

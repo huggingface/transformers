@@ -16,9 +16,9 @@ import unittest
 from transformers import AutoProcessor, UltraVBertConfig, is_torch_available
 from transformers.testing_utils import Expectations, require_torch, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_image_processing_common import load_test_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -135,7 +135,6 @@ class UltraVBertModelTest(VLMModelTest, unittest.TestCase):
         else {}
     )
 
-    test_mismatched_shapes = False
     skip_test_image_features_output_shape = True  # UltraVBert merges batch_size with num_images in index 0
     model_split_percents = [0.5, 0.8, 0.9]
 

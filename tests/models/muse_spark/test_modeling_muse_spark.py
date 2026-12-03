@@ -40,8 +40,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -113,13 +113,15 @@ class MuseSparkVision2TextModelTest(VLMModelTest, unittest.TestCase):
     # the common inputs are image-only, so the audio tower gets no gradient
     test_all_params_have_gradient = False
 
-    def _audio_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
+        if modality != "audio":
+            return super()._features_prepare_config_and_inputs(modality)
         config = self.model_tester.get_config()
         num_samples = self.model_tester.num_audio_tokens * config.audio_config.samples_per_token
         return config, {"input_values": floats_tensor([self.model_tester.batch_size, num_samples])}
 
     @unittest.skip("The audio tower is convolutional and has no attention layers")
-    def test_get_audio_features_attentions(self):
+    def test_get_features_attentions_2_audio(self):
         pass
 
 

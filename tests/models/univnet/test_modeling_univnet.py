@@ -28,12 +28,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -103,12 +101,11 @@ class UnivNetModelTest(ModelTesterMixin, unittest.TestCase):
     # related tests.
 
     test_resize_embeddings = False
-    test_resize_position_embeddings = False
     # UnivNetModel is not a sequence classification model.
-    test_mismatched_shapes = False
+
     # UnivNetModel does not have a base_model_prefix attribute.
     test_missing_keys = False
-    is_encoder_decoder = False
+
     has_attentions = False
 
     def setUp(self):

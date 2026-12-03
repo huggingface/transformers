@@ -18,14 +18,12 @@ import tempfile
 import unittest
 
 from huggingface_hub import download_bucket_files
-from parameterized import parameterized
 from safetensors.torch import load_file
 
 from transformers import (
     EmbeddingGemma2Config,
     EmbeddingGemma2TextConfig,
     is_torch_available,
-    set_seed,
 )
 from transformers.testing_utils import (
     CaptureLogger,
@@ -35,12 +33,13 @@ from transformers.testing_utils import (
     slow,
     torch_device,
 )
-from transformers.utils import ModelOutput, logging
+from transformers.utils import logging
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -186,6 +185,7 @@ class EmbeddingGemma2ModelTester(ModelTesterConfigMixin):
             "dropout": 0.1,
             "attention_dropout": 0.1,
             "initializer_range": 0.02,
+            "pooling_kernel_size": 2,
         },
         "audio_config": {
             "hidden_size": 32,
@@ -238,7 +238,6 @@ class EmbeddingGemma2ModelTester(ModelTesterConfigMixin):
 
     def prepare_config_and_inputs(self):
         config = self.get_config()
-        config.vision_config.pooling_kernel_size = 2
 
         # (num_images, max_num_patches, patch_size * patch_size * num_channels)
         patch_size = config.vision_config.patch_size
@@ -370,101 +369,64 @@ class EmbeddingGemma2ModelTest(ModelTesterMixin, unittest.TestCase):
         self.assertEqual(cos.shape[-1], inv_freq.shape[-1] * 4)  # the freq are `//4` of head dim
         self.assertEqual(cos.shape[0], 3)  # angles preserve batch
 
-    def _audio_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         config = self.model_tester.get_config()
-        input_features = floats_tensor([self.model_tester.batch_size, 16, 8])
-        input_features_mask = torch.ones(self.model_tester.batch_size, 16, dtype=torch.bool, device=torch_device)
-        return config, {"input_features": input_features, "input_features_mask": input_features_mask}
+        if modality == "audio":
+            input_features = floats_tensor([self.model_tester.batch_size, 16, 8])
+            input_features_mask = torch.ones(self.model_tester.batch_size, 16, dtype=torch.bool, device=torch_device)
+            inputs = {"input_features": input_features, "input_features_mask": input_features_mask}
+        elif modality == "video":
+            # Use a (2, 2) patch grid per frame with pooling_kernel_size=2 so each frame produces 1 pooled patch row,
+            # matching `ModelTesterMixin.test_get_features_output`'s `last_hidden_state.shape[0] == batch_size`.
+            batch_size = self.model_tester.batch_size
+            max_patches = self.model_tester.vision_config["image_size"]
+            patch_dim = config.vision_config.patch_size**2 * self.model_tester.vision_config["num_channels"]
+            pixel_values_videos = floats_tensor([batch_size, max_patches, patch_dim])
+            pixel_values_videos[:, 4:] = 0.0
+            video_position_ids = torch.full((batch_size, max_patches, 2), -1, dtype=torch.long, device=torch_device)
+            grid_2x2 = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=torch.long, device=torch_device)
+            video_position_ids[:, :4] = grid_2x2
+            num_frames_per_video = torch.ones(batch_size, dtype=torch.long, device=torch_device)
+            inputs = {
+                "pixel_values_videos": pixel_values_videos,
+                "video_position_ids": video_position_ids,
+                "num_frames_per_video": num_frames_per_video,
+            }
+        else:
+            config, inputs = super()._features_prepare_config_and_inputs(modality)
+        return config, inputs
 
-    def _video_features_prepare_config_and_inputs(self):
-        config, _, _ = self.model_tester.prepare_config_and_inputs()
-        # Use a (2, 2) patch grid per frame with pooling_kernel_size=2 so each frame produces 1 pooled patch row,
-        # matching `ModelTesterMixin.test_get_video_features_output`'s `last_hidden_state.shape[0] == batch_size`.
-        batch_size = self.model_tester.batch_size
-        max_patches = self.model_tester.vision_config["image_size"]
-        patch_dim = config.vision_config.patch_size**2 * self.model_tester.vision_config["num_channels"]
-        pixel_values_videos = floats_tensor([batch_size, max_patches, patch_dim])
-        pixel_values_videos[:, 4:] = 0.0
-        video_position_ids = torch.full((batch_size, max_patches, 2), -1, dtype=torch.long, device=torch_device)
-        grid_2x2 = torch.tensor([[0, 0], [1, 0], [0, 1], [1, 1]], dtype=torch.long, device=torch_device)
-        video_position_ids[:, :4] = grid_2x2
-        num_frames_per_video = torch.ones(batch_size, dtype=torch.long, device=torch_device)
-        return config, {
-            "pixel_values_videos": pixel_values_videos,
-            "video_position_ids": video_position_ids,
-            "num_frames_per_video": num_frames_per_video,
-        }
+    def _check_image_features_shape(self, model_class, config, inputs_dict, outputs):
+        last_hidden_state_shape = outputs.last_hidden_state.shape
+        batch_size = inputs_dict["pixel_values"].shape[0]
+        output_length = inputs_dict["pixel_values"].shape[-2] // (config.vision_config.pooling_kernel_size**2)
+        k_squared = int((inputs_dict["image_position_ids"].shape[1] // output_length) ** 0.5) ** 2
+        batch_size *= inputs_dict["image_position_ids"].shape[1] // k_squared
+        self.assertEqual(
+            last_hidden_state_shape[0],
+            batch_size,
+            f"batch_size mismatch, full shape: {last_hidden_state_shape}",
+        )
+        hidden_size = config.vision_config.hidden_size
+        self.assertEqual(
+            last_hidden_state_shape[-1],
+            hidden_size,
+            f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
+        )
 
-    @parameterized.expand([True, False, None])
-    def test_get_image_features_output(self, return_dict: bool | None):
-        "Override to infer last hidden states' `batch_size` from image position ids"
-        for model_class in self.all_model_classes:
-            if not hasattr(model_class, "get_image_features"):
-                continue
-
-            config, inputs_dict = self._image_features_prepare_config_and_inputs()
-            if return_dict is not None:
-                config.return_dict = return_dict
-
-            model = model_class(config).eval()
-            model = model.to(torch_device)
-
-            set_seed(42)
-            with torch.no_grad():
-                outputs = model.get_image_features(**inputs_dict)
-
-            if return_dict in (True, None):
-                self.assertTrue(isinstance(outputs, ModelOutput), "get_image_features() must return a BaseModelOutput")
-                self.assertTrue(
-                    hasattr(outputs, "last_hidden_state"),
-                    "get_image_features() must return a BaseModelOutput with last_hidden_state",
-                )
-                self.assertTrue(
-                    hasattr(outputs, "pooler_output"),
-                    "get_image_features() must return a BaseModelOutput with pooler_output",
-                )
-                self.assertTrue(
-                    hasattr(outputs, "hidden_states"),
-                    "get_image_features() must return a BaseModelOutput with hidden_states",
-                )
-                if self.has_attentions:
-                    self.assertTrue(
-                        hasattr(outputs, "attentions"),
-                        "get_image_features() must return a BaseModelOutput with attentions",
-                    )
-
-                last_hidden_state_shape = outputs.last_hidden_state.shape
-                batch_size = inputs_dict["pixel_values"].shape[0]
-                output_length = inputs_dict["pixel_values"].shape[-2] // (
-                    model.config.vision_config.pooling_kernel_size**2
-                )
-                k_squared = int((inputs_dict["image_position_ids"].shape[1] // output_length) ** 0.5) ** 2
-                batch_size *= inputs_dict["image_position_ids"].shape[1] // k_squared
-
-                self.assertEqual(
-                    last_hidden_state_shape[0],
-                    batch_size,
-                    f"batch_size mismatch, full shape: {last_hidden_state_shape}",
-                )
-                self.assertEqual(
-                    last_hidden_state_shape[-1],
-                    config.vision_config.hidden_size,
-                    f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
-                )
-
-                self.assertEqual(
-                    len(outputs.pooler_output),
-                    self.model_tester.batch_size,
-                    f"batch_size mismatch for `pooler_output`: {len(outputs.pooler_output)} != "
-                    f"{self.model_tester.batch_size}",
-                )
-                self.assertEqual(
-                    outputs.pooler_output[0].ndim,
-                    2,
-                    f"each sample in `pooler_output` should be a 2D array but got {outputs.pooler_output[0].ndim}",
-                )
-            else:
-                self.assertIsInstance(outputs, tuple, "get_image_features() must return a tuple if return_dict=False")
+    def _check_video_features_shape(self, model_class, config, inputs_dict, outputs):
+        last_hidden_state_shape = outputs.last_hidden_state.shape
+        self.assertEqual(
+            last_hidden_state_shape[0],
+            inputs_dict["pixel_values_videos"].shape[0],
+            f"batch_size mismatch, full shape: {last_hidden_state_shape}",
+        )
+        hidden_size = config.vision_config.hidden_size
+        self.assertEqual(
+            last_hidden_state_shape[-1],
+            hidden_size,
+            f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
+        )
 
 
 @slow
