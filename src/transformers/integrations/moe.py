@@ -28,6 +28,7 @@ from ..utils.import_utils import (
     is_torch_greater_or_equal,
     is_torch_less_or_equal,
     is_torchdynamo_compiling,
+    is_training,
 )
 from .deepgemm import deepgemm_bf16_experts_forward
 from .sonicmoe import sonicmoe_experts_forward
@@ -597,17 +598,16 @@ def get_best_experts_implementation(
         return "grouped_mm"
 
     compiling = is_torchdynamo_compiling()
-    # A CUDA graph only captures eager code
-    capturing = not compiling and is_cuda_stream_capturing()
-    training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
+    capturing = is_cuda_stream_capturing()
+    training = is_training(hidden_states, weight)
     tracing = is_exporting(hidden_states)
     return _best_experts_implementation(
-        device=weight.device,
-        dtype=weight.dtype,
         up_shape=tuple(weight.shape),
         down_shape=tuple(experts.down_proj.shape),
         num_tokens=hidden_states.shape[0],
         top_k=top_k_index.shape[-1],
+        device=weight.device,
+        dtype=weight.dtype,
         compiling=compiling,
         capturing=capturing,
         training=training,
@@ -617,12 +617,12 @@ def get_best_experts_implementation(
 
 @lru_cache(maxsize=1024)
 def _best_experts_implementation(
-    device: torch.device,
-    dtype: torch.dtype,
     up_shape: tuple[int, ...],
     down_shape: tuple[int, ...],
     num_tokens: int,
     top_k: int,
+    device: torch.device,
+    dtype: torch.dtype,
     compiling: bool,
     capturing: bool,
     training: bool,

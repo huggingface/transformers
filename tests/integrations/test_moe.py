@@ -209,12 +209,12 @@ class AutoExpertsTest(unittest.TestCase):
         _best_experts_implementation.cache_clear()
         with patch("torch.xpu.get_device_properties", return_value=properties):
             best = _best_experts_implementation(
-                device=torch.device("xpu"),
-                dtype=torch.bfloat16,
                 up_shape=(64, 1024, 1024),
                 down_shape=(64, 1024, 512),
                 num_tokens=1,
                 top_k=2,
+                device=torch.device("xpu"),
+                dtype=torch.bfloat16,
                 compiling=False,
                 capturing=False,
                 training=False,
