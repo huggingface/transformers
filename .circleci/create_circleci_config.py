@@ -404,6 +404,7 @@ sequence_parallel_ci_job = CircleCIJob(
     install_steps=["uv pip install ."],
     marker="is_sequence_parallel_test",
     parallelism=6,
+    pytest_num_workers=4,
 )
 
 fsdp_ci_job = CircleCIJob(
