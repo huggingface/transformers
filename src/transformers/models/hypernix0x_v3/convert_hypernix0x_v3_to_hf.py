@@ -90,7 +90,7 @@ def convert_config(native: dict) -> dict:
 
 
 def _eos_token(tokenizer_json: Path) -> str | None:
-    added = json.loads(tokenizer_json.read_text()).get("added_tokens") or []
+    added = json.loads(tokenizer_json.read_text(encoding="utf-8")).get("added_tokens") or []
     names = {token.get("content") for token in added}
     return next((name for name in END_OF_TEXT if name in names), None)
 
@@ -99,7 +99,7 @@ def convert(input_dir: str, output_dir: str) -> None:
     import transformers
 
     src, dst = Path(input_dir), Path(output_dir)
-    native = json.loads((src / "config.json").read_text())
+    native = json.loads((src / "config.json").read_text(encoding="utf-8"))
     arch = str(native.get("arch", "")).lower()
     if arch not in ARCHS:
         raise ValueError(f"{src} is not a HyperNix0xV3-family model (arch {arch!r})")
@@ -109,7 +109,9 @@ def convert(input_dir: str, output_dir: str) -> None:
     eos = _eos_token(tokenizer) if tokenizer.is_file() else None
     eos_id = None
     if eos is not None:
-        eos_id = next(t["id"] for t in json.loads(tokenizer.read_text())["added_tokens"] if t["content"] == eos)
+        eos_id = next(
+            t["id"] for t in json.loads(tokenizer.read_text(encoding="utf-8"))["added_tokens"] if t["content"] == eos
+        )
     config = getattr(transformers, config_name)(**convert_config(native), eos_token_id=eos_id, pad_token_id=eos_id)
     config.architectures = [model_name]
     config.save_pretrained(dst)
@@ -122,10 +124,16 @@ def convert(input_dir: str, output_dir: str) -> None:
         else:
             (dst / "tokenizer_config.json").write_text(
                 json.dumps(
-                    {"tokenizer_class": "PreTrainedTokenizerFast", "bos_token": None, "eos_token": eos,
-                     "pad_token": eos, "model_max_length": config.max_position_embeddings},
+                    {
+                        "tokenizer_class": "PreTrainedTokenizerFast",
+                        "bos_token": None,
+                        "eos_token": eos,
+                        "pad_token": eos,
+                        "model_max_length": config.max_position_embeddings,
+                    },
                     indent=2,
-                )
+                ),
+                encoding="utf-8",
             )
     # Loading it is the check: the renames, the config and the weights have to agree.
     model = getattr(transformers, model_name).from_pretrained(dst)
