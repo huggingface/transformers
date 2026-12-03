@@ -223,6 +223,7 @@ if is_accelerate_available():
         DistributedDataParallelKwargs,
         DistributedType,
         GradientAccumulationPlugin,
+        broadcast_object_list,
         load_fsdp_model,
         load_fsdp_optimizer,
         release_memory,
@@ -1494,6 +1495,7 @@ class Trainer:
         args = self.args
 
         self.is_in_train = True
+        self._jit_checkpoint_saved = False
 
         # Model re-init
         if self.model_init is not None:
@@ -1706,10 +1708,43 @@ class Trainer:
         epochs_trained = 0
         steps_trained_in_current_epoch = 0
 
-        if resume_from_checkpoint is not None and os.path.isfile(
+        has_saved_state = resume_from_checkpoint is not None and os.path.isfile(
             os.path.join(resume_from_checkpoint, TRAINER_STATE_NAME)
-        ):
+        )
+        if has_saved_state:
             self.state = TrainerState.load_from_json(os.path.join(resume_from_checkpoint, TRAINER_STATE_NAME))
+
+        if (
+            resume_from_checkpoint is not None
+            and self.args.world_size > 1
+            and self.args.metric_for_best_model is not None
+        ):
+            # Older per-node checkpoints may have tracked different best scores. Keep the checkpoint name but
+            # resolve a checkpoint stored next to the resume directory against each node's own mount.
+            best_path = self.state.best_model_checkpoint
+            is_sibling = best_path is not None and os.path.abspath(os.path.dirname(best_path)) == os.path.abspath(
+                os.path.dirname(resume_from_checkpoint)
+            )
+            self.state.best_metric, self.state.best_global_step, best_path, is_sibling, early_stopping = (
+                broadcast_object_list(
+                    [
+                        self.state.best_metric,
+                        self.state.best_global_step,
+                        best_path,
+                        is_sibling,
+                        self.state.stateful_callbacks.get("EarlyStoppingCallback"),
+                    ]
+                )
+            )
+            if is_sibling:
+                best_path = os.path.join(os.path.dirname(resume_from_checkpoint), os.path.basename(best_path))
+            self.state.best_model_checkpoint = best_path
+            if early_stopping is not None:
+                self.state.stateful_callbacks["EarlyStoppingCallback"] = early_stopping
+            else:
+                self.state.stateful_callbacks.pop("EarlyStoppingCallback", None)
+
+        if has_saved_state:
             if self.state.best_model_checkpoint is not None and not os.path.isdir(self.state.best_model_checkpoint):
                 logger.warning(
                     f"The best checkpoint {self.state.best_model_checkpoint} recorded in the resumed state does not "
@@ -2288,6 +2323,11 @@ class Trainer:
         learning_rate: float | None = None,
     ) -> None:
         """Log metrics, run evaluation, and save checkpoints if the current training state requires it."""
+        # An emergency checkpoint is complete. A later callback may have requested an evaluation or
+        # another save while the training loop unwinds, even after an intervening optimizer step.
+        if self.args.enable_jit_checkpoint and self._jit_checkpoint_saved:
+            return
+
         if self.control.should_log and self.state.global_step > self._globalstep_last_logged:
             if is_torch_xla_available():
                 xm.mark_step()
@@ -2317,10 +2357,17 @@ class Trainer:
         metrics = None
         if self.control.should_evaluate:
             metrics = self._evaluate(trial, ignore_keys_for_eval)
+            self._sync_best_metric(metrics)
             is_new_best_metric = self._determine_best_metric(metrics=metrics, trial=trial)
 
             if self.args.save_strategy == SaveStrategy.BEST:
                 self.control.should_save = is_new_best_metric
+            elif (
+                self.args.load_best_model_at_end
+                and self.args.save_strategy == SaveStrategy.STEPS
+                and is_new_best_metric
+            ):
+                self.control.should_save = True
 
         if self.control.should_save:
             self._save_checkpoint(model, trial)
@@ -2938,6 +2985,8 @@ class Trainer:
             )
         )
 
+        self._sync_best_metric(output.metrics)
+
         self.log(output.metrics)
 
         if DebugOption.TPU_METRICS_DEBUG in self.args.debug:
@@ -3476,6 +3525,32 @@ class Trainer:
                 best_model_checkpoint=self.state.best_model_checkpoint,
                 use_mtime=True,
             )
+
+    def _sync_best_metric(self, metrics: dict[str, float]) -> None:
+        if self.args.world_size > 1 and self.args.metric_for_best_model is not None:
+            best_key = "eval_" + self.args.metric_for_best_model.removeprefix("eval_")
+            # Callback decisions and timing metrics can be process-local. Use rank zero's inputs on every worker.
+            (
+                value,
+                self.state.best_metric,
+                self.state.best_global_step,
+                self.control.should_save,
+                self.control.should_training_stop,
+                self.control.should_epoch_stop,
+            ) = broadcast_object_list(
+                [
+                    metrics.get(best_key),
+                    self.state.best_metric,
+                    self.state.best_global_step,
+                    self.control.should_save,
+                    self.control.should_training_stop,
+                    self.control.should_epoch_stop,
+                ]
+            )
+            if value is None:
+                metrics.pop(best_key, None)
+            else:
+                metrics[best_key] = value
 
     def _determine_best_metric(self, metrics: dict[str, float], trial: "optuna.Trial | dict[str, Any] | None") -> bool:
         """
