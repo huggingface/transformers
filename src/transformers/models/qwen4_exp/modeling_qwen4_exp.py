@@ -293,6 +293,7 @@ def causal_conv1d_forward(
 
     # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
     if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
         return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
 
     if cache is not None:
@@ -1231,6 +1232,12 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
         previous_eos = torch.cat([eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]], dim=1)
         segment_start = previous_eos + 1
+        if kwargs.get("seq_idx") is not None:
+            # Packed sequences also start a new segment (`token_ids` is prefixed with the n-gram context)
+            seq_idx = kwargs["seq_idx"]
+            is_start = F.pad(seq_idx[:, 1:] != seq_idx[:, :-1], (seq_len - seq_idx.shape[1] + 1, 0))
+            packed_start = torch.cummax(torch.where(is_start, positions, 0), dim=1).values
+            segment_start = torch.maximum(segment_start, packed_start)
         position_in_segment = positions.unsqueeze(0) - segment_start
         source_positions = positions - shift
         gather_positions = source_positions.clamp_min(0).unsqueeze(0).expand(batch_size, -1)

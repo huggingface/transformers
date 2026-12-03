@@ -2734,7 +2734,7 @@ class ModelUtilsTest(TestCasePlus):
 
         The signature check is driven directly, so this needs neither the kernel nor the hardware to be available.
         """
-        from kernels.layer.layer import _validate_layer
+        from kernels._internals.layer.layer import _validate_layer
 
         from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
@@ -3270,6 +3270,38 @@ class TestAttentionImplementation(unittest.TestCase):
 
         self.assertIn("BaseModel does not support Flash Attention yet", str(cm.exception))
 
+    @require_kernels
+    @require_torch_gpu
+    def test_set_flash_kernel_on_sub_config(self):
+        # A Hub kernel set on a sub-config only must be loaded, as when it is passed to `from_pretrained`
+        from transformers import Gemma3Config, Gemma3ForConditionalGeneration
+
+        config = Gemma3Config(
+            text_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 16,
+                "vocab_size": 300,
+            },
+            vision_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "image_size": 28,
+                "patch_size": 14,
+            },
+            mm_tokens_per_image=1,
+        )
+        model = Gemma3ForConditionalGeneration(config)
+        kernel = FLASH_ATTN_KERNEL_FALLBACK["flash_attention_2"]
+        model.set_attn_implementation({"text_config": kernel})
+
+        self.assertEqual(model.config.text_config._attn_implementation, kernel)
+
     def test_registered_experts_implementation_is_valid(self):
         from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
 
@@ -3645,6 +3677,25 @@ class TestAttentionImplementation(unittest.TestCase):
             model.set_attn_implementation("sdpa")
             expected_logits = model(input_ids).logits
         torch.testing.assert_close(logits, expected_logits, atol=2e-2, rtol=2e-2)
+
+    def test_flash_upad_input_keeps_all_queries_for_cross_attention(self):
+        # Encoder-decoder cross-attention with fewer queries than (right-padded) keys: the key mask says nothing
+        # about the queries, so all of them must be kept. Only tensor bookkeeping, so it runs on CPU
+        from transformers.modeling_flash_attention_utils import _pad_input, _unpad_input, _upad_input
+
+        query, key, value = torch.randn(2, 3, 2, 4), torch.randn(2, 6, 2, 4), torch.randn(2, 6, 2, 4)
+        mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]])
+
+        query_unpad, _, _, indices_q, (cu_seqlens_q, cu_seqlens_k), _ = _upad_input(
+            query, key, value, mask, 3, _unpad_input, is_causal=False
+        )
+        self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 6])
+        self.assertEqual(cu_seqlens_k.tolist(), [0, 6, 10])
+        torch.testing.assert_close(_pad_input(query_unpad, indices_q, 2, 3), query)
+
+        # Causal (decoding with a cache) is unchanged: the queries are the last positions of the keys
+        _, _, _, _, (cu_seqlens_q, _), _ = _upad_input(query, key, value, mask, 3, _unpad_input, is_causal=True)
+        self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 4])
 
 
 @require_torch

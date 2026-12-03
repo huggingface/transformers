@@ -939,7 +939,7 @@ class Gemma4UnifiedModel(Gemma4UnifiedPreTrainedModel):
 
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
-    _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
+    _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
 
     def __init__(self, config: Gemma4UnifiedConfig):
         super().__init__(config)
@@ -1133,9 +1133,9 @@ class Gemma4UnifiedModel(Gemma4UnifiedPreTrainedModel):
         # Merge text and audio
         audio_outputs = None
         if input_features is not None and input_features_mask is not None:
-            audio_output = self.get_audio_features(input_features, input_features_mask, return_dict=True)
-            audio_features = audio_output.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
-            audio_mask_from_encoder = audio_output.attention_mask  # True = valid
+            audio_outputs = self.get_audio_features(input_features, input_features_mask, return_dict=True)
+            audio_features = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
+            audio_mask_from_encoder = audio_outputs.attention_mask  # True = valid
 
             # Strip padding tokens: only keep real (non-padding) audio soft tokens.
             # audio_mask_from_encoder is True for valid positions, False for padding tokens.
@@ -1224,6 +1224,19 @@ class Gemma4UnifiedModel(Gemma4UnifiedPreTrainedModel):
             pooler_output=audio_outputs,
             attention_mask=input_features_mask.to(audio_outputs.device) if input_features_mask is not None else None,
         )
+
+    def _check_and_adjust_attn_implementation(
+        self, attn_implementation: str | None, is_init_check: bool = False, allow_all_kernels: bool = False
+    ) -> str:
+        if self.config.get_text_config().use_bidirectional_attention == "vision" and is_flash_attention_requested(
+            requested_attention_implementation=attn_implementation
+        ):
+            raise ValueError(
+                f"{self.__class__.__name__} does not support Flash Attention with "
+                "`use_bidirectional_attention='vision'`, as it cannot represent the bidirectional mask over image "
+                "tokens. Use `'sdpa'` (default), `'eager'` or `'flex_attention'`."
+            )
+        return super()._check_and_adjust_attn_implementation(attn_implementation, is_init_check, allow_all_kernels)
 
     @can_return_tuple
     @auto_docstring(custom_intro="Projects video frames into language model space via the unified pipeline.")
@@ -1340,7 +1353,7 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4UnifiedPreTrainedModel, Genera
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 
-    _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
+    _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
     accepts_loss_kwargs = False
     base_model_prefix = "model"
 
@@ -1444,8 +1457,22 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4UnifiedPreTrainedModel, Genera
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             image_outputs=outputs.image_outputs,
+            audio_outputs=outputs.audio_outputs,
             shared_kv_states=outputs.shared_kv_states,
         )
+
+    def _check_and_adjust_attn_implementation(
+        self, attn_implementation: str | None, is_init_check: bool = False, allow_all_kernels: bool = False
+    ) -> str:
+        if self.config.get_text_config().use_bidirectional_attention == "vision" and is_flash_attention_requested(
+            requested_attention_implementation=attn_implementation
+        ):
+            raise ValueError(
+                f"{self.__class__.__name__} does not support Flash Attention with "
+                "`use_bidirectional_attention='vision'`, as it cannot represent the bidirectional mask over image "
+                "tokens. Use `'sdpa'` (default), `'eager'` or `'flex_attention'`."
+            )
+        return super()._check_and_adjust_attn_implementation(attn_implementation, is_init_check, allow_all_kernels)
 
     @staticmethod
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
