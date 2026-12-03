@@ -173,6 +173,31 @@ def test_host_port_blocking(cli):
         server_instance.run.assert_called_once()
 
 
+@require_serve
+@require_torch
+def test_multiple_api_servers_share_the_listener(tmp_path):
+    from transformers.models.qwen2 import Qwen2Tokenizer
+
+    tokenizer = Qwen2Tokenizer(vocab={"<|endoftext|>": 0, "h": 1, "i": 2})
+    tokenizer.save_pretrained(tmp_path)
+    model = tiny_qwen2(tokenizer)
+    model.generation_config.eos_token_id = tokenizer.eos_token_id
+    model.generation_config.pad_token_id = tokenizer.pad_token_id
+    model.save_pretrained(tmp_path)
+
+    server, port = _start_serve(force_model=str(tmp_path), api_server_count=2, device="cpu")
+    try:
+        response = httpx.post(
+            f"http://localhost:{port}/v1/completions",
+            json={"prompt": "hi", "max_tokens": 1, "temperature": 0},
+            timeout=30,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["usage"]["completion_tokens"] == 1
+    finally:
+        _stop_serve(server)
+
+
 class TestProcessorInputsFromMessages(unittest.TestCase):
     def test_llm_string_content(self):
         get_processor_inputs_from_messages = BaseHandler.get_processor_inputs_from_messages

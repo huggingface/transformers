@@ -181,7 +181,12 @@ class Serve:
         else:
             self.run()
 
-    def run(self, socket: "socket.socket | None" = None, engine_connection: tuple | None = None) -> None:
+    def run(
+        self,
+        socket: "socket.socket | None" = None,
+        engine_connection: tuple | None = None,
+        api_server_count: int | None = None,
+    ) -> None:
         """
         Serves the API: on `socket` if given, else on the command line's host and port. In an API server (see
         `run_api_servers`), `engine_connection` connects it to the process of the model of the command line: the
@@ -253,6 +258,7 @@ class Serve:
             host=self.host,
             port=self.port,
             log_level="info",
+            workers=api_server_count,  # Uvicorn uses the count to configure shared sockets on Windows.
             callback_notify=stop_if_an_engine_died,
             timeout_notify=5,
         )
@@ -299,7 +305,7 @@ class Serve:
         servers = [
             spawn.Process(
                 target=run_until_parent_exits,
-                args=(self.run, socket, (requests, results[index], index)),
+                args=(self.run, socket, (requests, results[index], index), count),
                 name=f"api-server-{index}",
             )
             for index in range(count)
