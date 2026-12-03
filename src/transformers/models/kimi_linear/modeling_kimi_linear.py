@@ -439,6 +439,7 @@ def causal_conv1d_forward(
 
     # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
     if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
         return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
 
     if cache is not None:
