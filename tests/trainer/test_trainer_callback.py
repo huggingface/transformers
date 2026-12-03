@@ -196,6 +196,37 @@ class TrainerCallbackTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.output_dir)
 
+    def test_callbacks_receive_the_accelerator_and_current_model_wrapper(self):
+        from torch import nn
+
+        callback = TrainerCallback()
+        callback.on_init_end = Mock(return_value=None)
+        callback.on_prediction_step = Mock(return_value=None)
+        callback.on_train_end = Mock(return_value=None)
+        trainer = self._create_trainer(
+            callbacks=[callback],
+            max_steps=1,
+            save_strategy="no",
+            eval_strategy="steps",
+            eval_steps=1,
+            report_to="none",
+        )
+        init_args = callback.on_init_end.call_args.kwargs
+        self.assertIs(init_args["accelerator"], trainer.accelerator)
+        self.assertIs(init_args["model_wrapped"], trainer.model)
+
+        wrapped_model = nn.DataParallel(trainer.model)
+        eval_model = nn.DataParallel(trainer.model)
+        with patch.object(
+            trainer, "_wrap_model", side_effect=lambda model, training=True: wrapped_model if training else eval_model
+        ):
+            trainer.train()
+        self.assertIs(callback.on_prediction_step.call_args.kwargs["model_wrapped"], eval_model)
+        end_args = callback.on_train_end.call_args.kwargs
+        self.assertIs(end_args["model"], trainer.model)
+        self.assertIs(end_args["model_wrapped"], wrapped_model)
+        self.assertIs(end_args["accelerator"], trainer.accelerator)
+
     def _create_trainer(self, callbacks=None, **kwargs):
         """
         Create a Trainer instance with a simple regression model.

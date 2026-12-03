@@ -16,9 +16,14 @@ Callbacks to use with the Trainer class and customize the training loop.
 """
 
 import dataclasses
+import inspect
 import json
 import math
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
+from types import FunctionType, MethodType
 
 import numpy as np
 from tqdm.auto import tqdm
@@ -307,6 +312,10 @@ class TrainerCallback:
             The object that is returned to the [`Trainer`] and can be used to make some decisions.
         model ([`PreTrainedModel`] or `torch.nn.Module`):
             The model being trained.
+        model_wrapped (`torch.nn.Module`):
+            The outermost model used for execution, including any distributed wrapper.
+        accelerator (`accelerate.Accelerator`):
+            The accelerator used by the trainer to prepare the model and gather its state.
         processing_class ([`PreTrainedTokenizer` or `BaseImageProcessor` or `ProcessorMixin` or `FeatureExtractionMixin`]):
             The processing class used for encoding the data. Can be a tokenizer, a processor, an image processor or a feature extractor.
         optimizer (`torch.optim.Optimizer`):
@@ -426,14 +435,41 @@ class TrainerCallback:
         """
 
 
+def _callback_context_names(method):
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        return ()
+    names = ("model_wrapped", "accelerator")
+    if any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return names
+    return tuple(
+        name
+        for name in names
+        if name in parameters
+        and parameters[name].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    )
+
+
+_cached_callback_context_names = lru_cache(maxsize=256)(_callback_context_names)
+
+
+@dataclass
+class _EvaluationCallbackContext:
+    capture_loop_model: bool
+    model: object = None
+
+
 class CallbackHandler(TrainerCallback):
     """Internal class that just calls the list of callbacks in order."""
 
-    def __init__(self, callbacks, model, processing_class, optimizer, lr_scheduler):
+    def __init__(self, callbacks, model, processing_class, optimizer, lr_scheduler, *, trainer=None):
         self.callbacks = []
         for cb in callbacks:
             self.add_callback(cb)
         self.model = model
+        self._trainer_ref = weakref.ref(trainer) if trainer is not None else None
+        self._evaluation_contexts = []
         self.processing_class = processing_class
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
@@ -447,6 +483,52 @@ class CallbackHandler(TrainerCallback):
                 + "callbacks is\n:"
                 + self.callback_list
             )
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_trainer_ref"] = self._trainer_ref() if self._trainer_ref is not None else None
+        state["_evaluation_contexts"] = []
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        trainer = state.get("_trainer_ref")
+        self._trainer_ref = weakref.ref(trainer) if trainer is not None else None
+        self._evaluation_contexts = []
+
+    @property
+    def accelerator(self):
+        trainer = self._trainer_ref() if self._trainer_ref is not None else None
+        return trainer.accelerator if trainer is not None else None
+
+    @property
+    def model_wrapped(self):
+        for context in reversed(self._evaluation_contexts):
+            if context.model is not None:
+                return context.model
+        trainer = self._trainer_ref() if self._trainer_ref is not None else None
+        if trainer is None:
+            return self.model
+        return (
+            trainer.deepspeed
+            if trainer.is_deepspeed_enabled and trainer.deepspeed is not None
+            else trainer.model_wrapped
+        )
+
+    @contextmanager
+    def evaluation_context(self, capture_loop_model):
+        self._evaluation_contexts.append(_EvaluationCallbackContext(capture_loop_model))
+        try:
+            yield
+        finally:
+            self._evaluation_contexts.pop()
+
+    def set_evaluation_model(self, model):
+        self._evaluation_contexts[-1].model = model
+        if len(self._evaluation_contexts) > 1:
+            parent = self._evaluation_contexts[-2]
+            if parent.capture_loop_model and parent.model is None:
+                parent.model = model
 
     def add_callback(self, callback):
         cb = callback() if isinstance(callback, type) else callback
@@ -541,8 +623,18 @@ class CallbackHandler(TrainerCallback):
         return self.call_event("on_push_begin", args, state, control, **kwargs)
 
     def call_event(self, event, args, state, control, **kwargs):
+        resources = {
+            "model_wrapped": kwargs.pop("model_wrapped", self.model_wrapped),
+            "accelerator": kwargs.pop("accelerator", self.accelerator),
+        }
         for callback in self.callbacks:
-            result = getattr(callback, event)(
+            method = getattr(callback, event)
+            if isinstance(method, MethodType) and isinstance(method.__func__, FunctionType):
+                names = _cached_callback_context_names(method.__func__)
+            else:
+                names = _callback_context_names(method)
+            context = {name: resources[name] for name in names}
+            result = method(
                 args,
                 state,
                 control,
@@ -552,7 +644,7 @@ class CallbackHandler(TrainerCallback):
                 lr_scheduler=self.lr_scheduler,
                 train_dataloader=self.train_dataloader,
                 eval_dataloader=self.eval_dataloader,
-                **kwargs,
+                **(context | kwargs),
             )
             # A Callback can skip the return of `control` if it doesn't change it.
             if result is not None:
