@@ -279,9 +279,9 @@ class HyperNix0xV3SparseMoeBlock(nn.Module):
         weights = (weights / weights.sum(-1, keepdim=True)).to(hidden_states.dtype)
         out = torch.zeros_like(flat)
         for index, expert in enumerate(self.experts):
+            # No branch on how many rows were routed here (it would stop torch.export): an empty selection adds nothing
             rows, slot = (chosen == index).nonzero(as_tuple=True)
-            if rows.numel():
-                out[rows] += expert(flat[rows]) * weights[rows, slot, None]
+            out[rows] += expert(flat[rows]) * weights[rows, slot, None]
         return out.reshape(batch, seq_len, hidden)
 
 
