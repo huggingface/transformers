@@ -344,7 +344,7 @@ def _write_at(fd: int, data: memoryview, offset: int) -> None:
 def _create_safetensors_file(path: str, header: bytes) -> int:
     """Create the file with its header, and return it open for writing the tensors at their planned offsets."""
     # `O_BINARY` only exists, and is needed, on Windows.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o666)
     try:
         _write_at(fd, memoryview(header), 0)
     except BaseException:
