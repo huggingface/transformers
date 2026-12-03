@@ -274,8 +274,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     ones by a few bfloat16 ulps, as its vision attention runs in float32.
     """
 
-    # TODO: update to the public ckpt
-    model_id = "mm-hf/molmo3-hf-prelease-v11"
+    model_id = "allenai/Molmo3-4B"
 
     @classmethod
     def setUpClass(cls):

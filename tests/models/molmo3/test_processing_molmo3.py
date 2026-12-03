@@ -60,8 +60,7 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Molmo3Processor
     videos_input_name = "pixel_values"
 
-    # TODO: update to the public ckpt
-    model_id = "mm-hf/molmo3-hf-prelease-v11"
+    model_id = "allenai/Molmo3-4B"
 
     @property
     def video_sampling_expectations(self):
