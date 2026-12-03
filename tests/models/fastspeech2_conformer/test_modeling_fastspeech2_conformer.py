@@ -14,7 +14,6 @@
 """Testing suite for the PyTorch FastSpeech2Conformer model."""
 
 import inspect
-import tempfile
 import unittest
 
 from transformers import (
@@ -192,15 +191,6 @@ class FastSpeech2ConformerModelTest(ModelTesterMixin, unittest.TestCase):
         config.output_hidden_states = True
 
         _check_hidden_states_output(inputs_dict, config, FastSpeech2ConformerModel)
-
-    def test_save_load_strict(self):
-        config, _ = self.model_tester.prepare_config_and_inputs()
-        model = FastSpeech2ConformerModel(config)
-
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            model.save_pretrained(tmpdirname)
-            _, info = FastSpeech2ConformerModel.from_pretrained(tmpdirname, output_loading_info=True)
-        self.assertEqual(info["missing_keys"], set())
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
@@ -612,15 +602,6 @@ class FastSpeech2ConformerWithHifiGanTest(ModelTesterMixin, unittest.TestCase):
         config.model_config.output_hidden_states = True
 
         _check_hidden_states_output(inputs_dict, config, FastSpeech2ConformerWithHifiGan)
-
-    def test_save_load_strict(self):
-        config, _ = self.model_tester.prepare_config_and_inputs()
-        model = FastSpeech2ConformerWithHifiGan(config)
-
-        with tempfile.TemporaryDirectory() as tmpdirname:
-            model.save_pretrained(tmpdirname)
-            _, info = FastSpeech2ConformerWithHifiGan.from_pretrained(tmpdirname, output_loading_info=True)
-        self.assertEqual(info["missing_keys"], set())
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()

@@ -596,11 +596,13 @@ class XCLIPModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         where the batch size * time dimension is flattened. So, instead we use the model_tester.prepare_config_and_inputs()
         which prepares video inputs with shape (batch_size, num_frames, num_channels, height, width) instead.
         """
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
-        del inputs_dict["input_ids"]
-        del inputs_dict["attention_mask"]
-        del inputs_dict["return_loss"]
-        return config, inputs_dict
+        if modality == "video":
+            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            del inputs_dict["input_ids"]
+            del inputs_dict["attention_mask"]
+            del inputs_dict["return_loss"]
+            return config, inputs_dict
+        return super()._features_prepare_config_and_inputs(modality=modality)
 
 
 # We will verify our results on a spaghetti video

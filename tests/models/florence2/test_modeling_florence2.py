@@ -117,6 +117,7 @@ class Florence2VisionText2TextModelTester(ModelTesterConfigMixin):
             "eos_token_id": self.eos_token_id,
             "bos_token_id": self.bos_token_id,
             "pad_token_id": self.pad_token_id,
+            "is_encoder_decoder": True,
         }
 
         vision_config = {

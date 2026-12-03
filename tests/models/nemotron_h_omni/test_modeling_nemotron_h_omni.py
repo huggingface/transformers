@@ -280,6 +280,19 @@ class NemotronHOmniModelTestMixin:
     def _features_get_expected_num_attentions(self, modality, model_tester=None):
         return TINY_VISION_LAYERS if modality != "audio" else TINY_AUDIO_LAYERS
 
+    def _check_image_features_shape(self, model_class, config, inputs_dict, outputs):
+        last_hidden_state_shape = outputs.last_hidden_state.shape
+        self.assertEqual(
+            last_hidden_state_shape[0],
+            57,
+            f"batch_size mismatch, full shape: {last_hidden_state_shape}",
+        )
+        self.assertEqual(
+            last_hidden_state_shape[-1],
+            config.vision_config.hidden_size,
+            f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
+        )
+
     def test_attention_outputs(self):
         # only the language model's attention layers return attention maps; the mamba and moe layers do not
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()

@@ -438,7 +438,9 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
                 # Save and load a second time: `from_pretrained` adds config fields that `model(config)` does not,
                 # and those fields must survive another save/load
-                reloaded = model_class.from_pretrained(tmp_dir)
+                reloaded, info = model_class.from_pretrained(tmp_dir, output_loading_info=True)
+                self.assertEqual(info["missing_keys"], set())
+
                 reloaded.save_pretrained(tmp_dir)
                 reloaded_twice = model_class.from_pretrained(tmp_dir)
                 self.assertTrue(compare_state_dicts(reloaded.state_dict(), reloaded_twice.state_dict()))
@@ -1785,6 +1787,15 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
             self.skipTest("This model does not support RoPE scaling")
         if not hasattr(text_config, "vocab_size"):
             self.skipTest("This model has no vocab size defined and the test doesn't yet support non-text modalities.")
+
+        n_required_args = sum(
+            p.default is inspect.Parameter.empty
+            and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY, p.POSITIONAL_ONLY)
+            and p.name != "self"
+            for p in inspect.signature(base_model_class.forward).parameters.values()
+        )
+        if n_required_args > 1:
+            self.skipTest("This model requires more than single main input, skip for now as it's not supported")
 
         short_input = ids_tensor([1, 10], text_config.vocab_size)
         long_input = ids_tensor([1, int(text_config.max_position_embeddings * 1.5)], text_config.vocab_size)

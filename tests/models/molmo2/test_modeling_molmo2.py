@@ -281,7 +281,7 @@ class Molmo2ModelTest(VLMModelTest, unittest.TestCase):
         torch.testing.assert_close(together[-1], alone[0], rtol=1e-4, atol=1e-12)
 
     def test_get_video_features_per_video(self):
-        config, inputs = self._video_features_prepare_config_and_inputs()
+        config, inputs = self._features_prepare_config_and_inputs(modality="video")
         model = Molmo2Model(config).to(torch_device).eval()
         num_frames, rows, cols = inputs["video_grids"][-1].tolist()
         with torch.no_grad():

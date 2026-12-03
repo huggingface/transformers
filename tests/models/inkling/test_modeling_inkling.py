@@ -270,6 +270,10 @@ class InklingAudio2TextModelTest(ALMModelTest, unittest.TestCase):
     def test_get_features_hidden_states(self, modality):
         pass
 
+    @unittest.skip("The tester has no image in input dict")
+    def test_multimodal_outputs_are_returned(self):
+        pass
+
 
 class InklingVision2TextModelTester(VLMModelTester):
     base_model_class = InklingModel

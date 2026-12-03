@@ -1398,7 +1398,7 @@ class Florence2Model(LlavaModel):
                 **kwargs,
             )
 
-        if decoder_input_ids is None:
+        if decoder_input_ids is None and decoder_inputs_embeds is None:
             decoder_start_token_id = self.config.text_config.decoder_start_token_id
             decoder_input_ids = torch.ones((inputs_embeds.size()[0], 1), dtype=torch.long, device=inputs_embeds.device)
             decoder_input_ids *= decoder_start_token_id

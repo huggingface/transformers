@@ -159,6 +159,10 @@ class TimmBackboneModelTest(ModelTesterMixin, BackboneTesterMixin, PipelineTeste
         pass
 
     @unittest.skip(reason="Only checkpoints on timm can be loaded into TimmBackbone")
+    def test_save_pretrained_roundtrip(self):
+        pass
+
+    @unittest.skip(reason="Only checkpoints on timm can be loaded into TimmBackbone")
     def test_load_contiguous_weights(self):
         pass
 

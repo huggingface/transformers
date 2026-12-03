@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
+from parameterized import parameterized
 
 from transformers import NeoMMEConfig, is_torch_available
 from transformers.modeling_outputs import BaseModelOutput
@@ -237,6 +238,16 @@ class NeoMMEModelTest(ModelTesterMixin, unittest.TestCase):
 
     def test_for_masked_lm(self):
         self.model_tester.create_and_check_for_masked_lm(*self.model_tester.prepare_config_and_inputs())
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip(reason="NeoMME's image feature extractor is a single patch MLP without intermediate states")
+    def test_get_features_hidden_states(self, modality):
+        pass
+
+    @parameterized.expand(["text", "image", "audio", "video"])
+    @unittest.skip(reason="NeoMME's image feature extractor is a patch MLP without attention layers")
+    def test_get_features_attentions(self, modality):
+        pass
 
     @unittest.skip(reason="NeoMME value embeddings require token IDs")
     def test_inputs_embeds(self):
