@@ -150,6 +150,21 @@ _BANNED_MODULES: set[str] = {
     "codeop",
     "traceback",
     "dis",  # bytecode disassembly — not needed for models
+    "code",
+    "codeop",
+    "pdb",
+    "pkgutil",
+    "runpy",
+    "zipimport",
+    "py_compile",
+    "textwrap",  # not dangerous but not needed
+    "platform",
+    "getpass",
+    "crypt",
+    "hashlib",
+    "hmac",
+    "secrets",
+    "ssl",
 }
 
 # Allowed prefix patterns — any import starting with these is allowed.
@@ -501,6 +516,9 @@ _DANGEROUS_BUILTINS: set[str] = {
     "breakpoint",
     "input",
     "memoryview",  # can be used with ctypes
+    "globals",    # access to module globals → can reach __builtins__
+    "locals",     # same
+    "vars",       # same
 }
 
 # Attribute access patterns that are suspicious.
@@ -541,6 +559,20 @@ _DANGEROUS_ATTR_CHAINS: tuple[tuple[str, ...], ...] = (
     ("torch", "hub"),
     ("torch", "utils", "data"),
     ("torch", "utils", "cpp_extension"),
+    ("torch", "jit"),
+    ("torch", "package"),
+    ("torch", "cuda", "cpp_extension"),
+    # Other dangerous packages
+    ("pkgutil",),
+    ("dill",),
+    ("pickle",),
+    ("marshal",),
+    ("runpy",),
+    ("zipimport",),
+    ("code",),
+    ("codeop",),
+    ("pdb",),
+    ("traceback",),
 )
 
 
@@ -593,13 +625,19 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
                                 f"{context}: '{target.id} = {node.value.id}' — "
                                 f"aliasing dangerous builtin not allowed"
                             )
-                    # Detect monkey-patching: torch.save = something
+                    # Detect monkey-patching: torch.xxx = something, nn.Module.__init__ = ...
                     if isinstance(target, ast.Attribute):
                         chain = _resolve_attr_chain(target)
-                        if chain and _is_dangerous_attr(chain):
-                            report.errors.append(
-                                f"{context}: monkey-patching '{'.'.join(chain)}' not allowed"
-                            )
+                        if chain:
+                            # Any assignment to torch.* or nn.* is suspicious
+                            if chain[0] in ("torch", "nn", "transformers"):
+                                report.errors.append(
+                                    f"{context}: monkey-patching '{'.'.join(chain)}' not allowed"
+                                )
+                            elif _is_dangerous_attr(chain):
+                                report.errors.append(
+                                    f"{context}: monkey-patching '{'.'.join(chain)}' not allowed"
+                                )
             # Also check the value expression for dangerous calls
             _check_node(node.value, context)
             return
@@ -681,8 +719,40 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
                 _check_node(node.elt, f"{context} (comprehension)")
             return
 
-        # ── Subscript access: x["op" + "en"] — not flagged but monitored ──
+        # ── Subscript access: detect __builtins__["open"], globals()["__builtins__"] ──
         if isinstance(node, ast.Subscript):
+            # Check if accessing dangerous dictionaries
+            slice_val = node.slice
+            key_str = None
+            if isinstance(slice_val, ast.Constant) and isinstance(slice_val.value, str):
+                key_str = slice_val.value
+            elif isinstance(slice_val, ast.BinOp) and isinstance(slice_val.op, ast.Add):
+                # String concatenation: "op" + "en"
+                if isinstance(slice_val.left, ast.Constant) and isinstance(slice_val.right, ast.Constant):
+                    key_str = slice_val.left.value + slice_val.right.value
+
+            if key_str:
+                # Check if key is a dangerous builtin name
+                if key_str in _DANGEROUS_BUILTINS:
+                    report.errors.append(
+                        f"{context}: accessing dangerous key '{key_str}' via subscript — not allowed"
+                    )
+                    return
+
+                # Check if key is a dangerous module name  
+                if key_str in _BANNED_MODULES or key_str in ("os", "subprocess", "sys", "socket", "ctypes"):
+                    report.errors.append(
+                        f"{context}: accessing banned module '{key_str}' via subscript — not allowed"
+                    )
+                    return
+
+            # Check if subscripting __builtins__ or vars()/globals() result
+            if isinstance(node.value, ast.Name) and node.value.id in ("__builtins__", "__dict__"):
+                report.errors.append(
+                    f"{context}: subscripting '{node.value.id}' — introspection not allowed"
+                )
+                return
+
             _check_node(node.value, context)
             return
 
