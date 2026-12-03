@@ -76,7 +76,7 @@ if is_torch_available():
 
             while current_token != end_of_text_token and len(response_tokens) < max_seq_len:
                 result = model.forward(
-                    input_ids=torch.tensor([[current_token]], dtype=torch.long),
+                    input_ids=torch.tensor([[current_token]], dtype=torch.long, device=prompt_tokens.device),
                 )
                 current_token = torch.argmax(result[:, -1, :], dim=-1).item()
                 response_tokens.append(current_token)
@@ -203,7 +203,7 @@ class Phi3IntegrationTest(unittest.TestCase):
         torch.testing.assert_close(EXPECTED_OUTPUT, output[0, :2, :30], rtol=1e-4, atol=1e-4)
 
     def test_phi3_mini_4k_instruct_generation(self):
-        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-4k-instruct")
+        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-4k-instruct", device_map=torch_device)
         tokenizer = AutoTokenizer.from_pretrained("microsoft/phi-3-mini-4k-instruct")
 
         messages = [
@@ -213,7 +213,9 @@ class Phi3IntegrationTest(unittest.TestCase):
             },
             {"role": "user", "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"},
         ]
-        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(
+            torch_device
+        )
 
         outputs = model.generate(**inputs, max_new_tokens=32)
         output_text = tokenizer.batch_decode(outputs)
@@ -222,14 +224,14 @@ class Phi3IntegrationTest(unittest.TestCase):
             {
                 (None, None): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious and healthy ways. Here are some creative ideas to enjoy these"],
                 ("cuda", 8): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious ways. Here are some creative and healthy recipes for you"],
-                ("xpu", 5): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious and nutritious ways. Here are some creative ideas to enjoy"],
+                ("xpu", 5): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious ways. Here are some ideas for incorporating these fruits into your"],
             }
         ).get_expectation()  # fmt: skip
 
         self.assertListEqual(output_text, EXPECTED_OUTPUT)
 
     def test_phi3_mini_4k_instruct_with_static_cache(self):
-        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-4k-instruct")
+        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-4k-instruct", device_map=torch_device)
         tokenizer = AutoTokenizer.from_pretrained("microsoft/phi-3-mini-4k-instruct")
 
         messages = [
@@ -239,7 +241,9 @@ class Phi3IntegrationTest(unittest.TestCase):
             },
             {"role": "user", "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"},
         ]
-        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(
+            torch_device
+        )
 
         response_tokens = Phi3MiniWithStaticCache.generate(model, inputs["input_ids"], 64)
 
@@ -249,7 +253,6 @@ class Phi3IntegrationTest(unittest.TestCase):
             {
                 (None, None): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious ways. Here are some"],
                 ("cuda", 8): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious and nutritious ways"],
-                ("xpu", 5): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious and nutritious ways"],
             }
         ).get_expectation()  # fmt: skip
 
@@ -279,7 +282,7 @@ class Phi3IntegrationTest(unittest.TestCase):
         torch.testing.assert_close(EXPECTED_OUTPUT, output[0, :2, :30], rtol=1e-4, atol=1e-4)
 
     def test_phi3_mini_128k_instruct_generation(self):
-        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-128k-instruct")
+        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-128k-instruct", device_map=torch_device)
         tokenizer = AutoTokenizer.from_pretrained("microsoft/phi-3-mini-128k-instruct")
 
         messages = [
@@ -289,7 +292,9 @@ class Phi3IntegrationTest(unittest.TestCase):
             },
             {"role": "user", "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"},
         ]
-        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(
+            torch_device
+        )
 
         outputs = model.generate(**inputs, max_new_tokens=32)
         output_text = tokenizer.batch_decode(outputs)
@@ -298,14 +303,13 @@ class Phi3IntegrationTest(unittest.TestCase):
             {
                 (None, None): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious and nutritious ways. Here are some creative and healthy"],
                 ("cuda", 8): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious and healthy ways. Here are some creative ideas for incorporating"],
-                ("xpu", 5): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious and healthy ways. Here are some creative ideas for incorporating"],
             }
         ).get_expectation()  # fmt: skip
 
         self.assertListEqual(output_text, EXPECTED_OUTPUT)
 
     def test_phi3_mini_128k_instruct_with_static_cache(self):
-        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-128k-instruct")
+        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-128k-instruct", device_map=torch_device)
         tokenizer = AutoTokenizer.from_pretrained("microsoft/phi-3-mini-128k-instruct")
 
         messages = [
@@ -315,7 +319,9 @@ class Phi3IntegrationTest(unittest.TestCase):
             },
             {"role": "user", "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"},
         ]
-        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(
+            torch_device
+        )
 
         response_tokens = Phi3MiniWithStaticCache.generate(model, inputs["input_ids"], 64)
 
