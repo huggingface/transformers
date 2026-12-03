@@ -371,11 +371,13 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
         "HYV4ForCausalLM": "Same invalid ONNX graph as `HYV4Model`.",
         "MistralLarge4Model": "Same invalid ONNX graph as `HYV4Model`.",
         "MistralLarge4ForCausalLM": "Same invalid ONNX graph as `HYV4Model`.",
+        "MistralLarge4ForConditionalGeneration": "ONNX Runtime rejects the exported graph due to missing node inputs.",
     },
     # ONNX, generation with a static cache.
     "onnx.static-cache": {
         "HYV4ForCausalLM": "Same invalid ONNX graph as under static shapes.",
         "MistralLarge4ForCausalLM": "Same invalid ONNX graph as under static shapes.",
+        "MistralLarge4ForConditionalGeneration": "Same invalid ONNX graph as under static shapes.",
     },
     # ExecuTorch — lowering failures grouped by root cause; see the first entry of each
     # `Same ... as` chain for the full description.
