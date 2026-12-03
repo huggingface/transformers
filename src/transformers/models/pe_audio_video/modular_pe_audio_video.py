@@ -21,7 +21,7 @@ import torch.nn as nn
 from ... import initialization as init
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_outputs import BaseModelOutputWithPooling, MaskedLMOutput
-from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, eager_attention_forward
+from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, BaseModelMethod, PreTrainedModel, eager_attention_forward
 from ...processing_utils import Unpack
 from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
@@ -548,6 +548,12 @@ class AudioVideoEmbeddings(ModelOutput):
 
 
 class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
+    # TODO: remove these two lines together with the deprecated `get_{audio,video}_features` aliases in `MultimodalMixin`.
+    # Those aliases point to `get_{audio,video}_embeds`, which here are not the multimodal getters: these lines keep
+    # them off this model.
+    get_audio_features = BaseModelMethod()
+    get_video_features = BaseModelMethod()
+
     _tied_weights_keys = {
         r"audio_model\.text_model\.(?!rotary_emb)": r"^text_model\.(?!rotary_emb)",
         r"video_model\.text_model\.(?!rotary_emb)": r"^text_model\.(?!rotary_emb)",

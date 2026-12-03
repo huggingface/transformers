@@ -88,6 +88,7 @@ from .modeling_flash_attention_utils import (
     FLASH_ATTN_KERNEL_FALLBACK,
     lazy_import_flash_attention,
 )
+from .modeling_outputs import BaseModelOutputWithPooling, MultimodalEmbeddingOutput
 from .modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from .monkey_patching import apply_patches, patch_output_recorders
 from .pytorch_utils import id_tensor_storage
@@ -1081,17 +1082,82 @@ class BaseModelMethod:
         return getattr(base_model, self.name)
 
 
+class DeprecatedFeaturesMethod:
+    """
+    Class attribute that keeps `get_{modality}_features`, the old name of `get_{modality}_embeds`: it warns and calls
+    the new method. The attribute only exists where the new method does, and a model with a head gets the one of its
+    base model.
+
+    Args:
+        new_name (`str`):
+            The name of the new method.
+        pooler_output_format (`str`, *optional*, defaults to `"tuple"`):
+            What `pooler_output` of the old method was. `"tuple"`: a tensor per item, which the deprecated
+            `pooler_output` of [`~modeling_outputs.MultimodalEmbeddingOutput`] still gives. A base model where it was
+            something else sets the attribute again with `"list"` (same, as a list), `"flat"` (`embeds`) or
+            `"stacked"` (`(num_items, tokens_per_item, hidden_size)`), and gets the old output back.
+    """
+
+    def __init__(self, new_name: str, pooler_output_format: str = "tuple"):
+        self.new_name = new_name
+        self.pooler_output_format = pooler_output_format
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, model, owner=None):
+        if model is None:
+            getattr(owner, self.new_name)
+            return self
+        if model.base_model is not model:
+            return getattr(model.base_model, self.name)
+        new_method = getattr(model, self.new_name)
+
+        @functools.wraps(new_method)
+        def alias(*args, **kwargs):
+            logger.warning_once(
+                f"`{self.name}` is deprecated, use `{self.new_name}` instead. The `embeds` of its output are what "
+                "`pooler_output` held (which is now a deprecated property)."
+            )
+            outputs = new_method(*args, **kwargs)
+            if self.pooler_output_format == "tuple" or not isinstance(outputs, MultimodalEmbeddingOutput):
+                return outputs
+
+            if self.pooler_output_format == "flat":
+                pooler_output = outputs.embeds
+            elif self.pooler_output_format == "stacked":
+                pooler_output = outputs.embeds.view(len(outputs.num_tokens), -1, outputs.embeds.shape[-1])
+            elif self.pooler_output_format == "list":
+                pooler_output = list(outputs.embeds.split(outputs.num_tokens.tolist()))
+            return BaseModelOutputWithPooling(
+                last_hidden_state=outputs.last_hidden_state,
+                pooler_output=pooler_output,
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+            )
+
+        return alias
+
+
 class MultimodalMixin:
     """
     Gives a model with a head the `get_{modality}_embeds` methods of its base model, when it defines them. Each
     returns a [`~modeling_outputs.MultimodalEmbeddingOutput`] with the embeddings that replace the modality's
     placeholder tokens in the language model's `inputs_embeds`.
+
+    `get_{modality}_features` is the deprecated name of these methods.
     """
 
     get_image_embeds = BaseModelMethod()
     get_video_embeds = BaseModelMethod()
     get_audio_embeds = BaseModelMethod()
 
+    # TODO: when removing these, also remove the lines that set them again on base models (for their
+    # `pooler_output_format`), the models' own `get_{modality}_features`, and the lines that keep the old names off
+    # the PE models (`PeAudioModel`, `PeAudioVideoModel`: `get_{audio,video}_features = BaseModelMethod()`).
+    get_image_features = DeprecatedFeaturesMethod("get_image_embeds")
+    get_video_features = DeprecatedFeaturesMethod("get_video_embeds")
+    get_audio_features = DeprecatedFeaturesMethod("get_audio_embeds")
 
 
 class PreTrainedModel(

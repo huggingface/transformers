@@ -22,6 +22,7 @@ from ... import initialization as init
 from ...configuration_utils import PreTrainedConfig
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_outputs import BaseModelOutputWithPooling, MaskedLMOutput
+from ...modeling_utils import BaseModelMethod
 from ...utils import ModelOutput, auto_docstring, can_return_tuple
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
@@ -207,6 +208,10 @@ class PeAudioOutput(ModelOutput):
 
 
 class PeAudioModel(PeAudioPreTrainedModel):
+    # TODO: remove this line together with the deprecated `get_audio_features` alias in `MultimodalMixin`.
+    # That alias points to `get_audio_embeds`, which here is not the multimodal getter: this line keeps it off this model.
+    get_audio_features = BaseModelMethod()
+
     def __init__(self, config: PeAudioConfig):
         super().__init__(config)
         self.text_model = AutoModel.from_config(config.text_config)
