@@ -22,7 +22,7 @@ from parameterized import parameterized
 
 from transformers import set_seed
 from transformers.generation.configuration_utils import ALL_CACHE_IMPLEMENTATIONS
-from transformers.modeling_compression_utils import prepare_compression_groups
+from transformers.models.deepseek_v4.modeling_deepseek_v4 import prepare_compression_groups
 from transformers.testing_utils import (
     CaptureStderr,
     Expectations,
