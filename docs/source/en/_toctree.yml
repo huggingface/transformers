@@ -1337,6 +1337,8 @@
         title: AudioFlamingo3
       - local: model_doc/aya_vision
         title: AyaVision
+      - local: model_doc/beit3
+        title: BEiT-3
       - local: model_doc/blip
         title: BLIP
       - local: model_doc/blip-2
