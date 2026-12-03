@@ -38,14 +38,7 @@ This model was contributed by [SeanPeppers](https://huggingface.co/SeanPeppers).
 
 ## Usage
 
-The Hub repositories above still hold the original remote-code checkpoints, so convert one first; the script writes the model and tokenizer files.
-
-<!-- TODO: load the Hub ids directly once the converted files are merged into the ai4bharat repositories, and drop the conversion step. -->
-
-```bash
-python src/transformers/models/indictrans2/convert_indictrans2_to_hf.py \
-  --model_id ai4bharat/indictrans2-en-indic-dist-200M --dst_dir indictrans2-en-indic-dist-200M
-```
+<!-- TODO: remove the revision once the Hub PR that adds the Transformers config keys is merged. -->
 
 [`IndicTrans2Tokenizer`] adds the language tags itself, so pass the text through AI4Bharat's `IndicProcessor` from [IndicTransToolkit](https://github.com/VarunGumma/IndicTransToolkit) with `is_target=True`, which skips the tag prefix, and give the languages to the tokenizer.
 
@@ -53,9 +46,10 @@ python src/transformers/models/indictrans2/convert_indictrans2_to_hf.py \
 from IndicTransToolkit.processor import IndicProcessor
 from transformers import AutoTokenizer, IndicTrans2ForConditionalGeneration
 
-checkpoint = "indictrans2-en-indic-dist-200M"  # the converted checkpoint
-tokenizer = AutoTokenizer.from_pretrained(checkpoint, src_lang="eng_Latn", tgt_lang="hin_Deva")
-model = IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint)
+checkpoint = "ai4bharat/indictrans2-en-indic-dist-200M"
+revision = "refs/pr/16"
+tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision, src_lang="eng_Latn", tgt_lang="hin_Deva")
+model = IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint, revision=revision)
 processor = IndicProcessor(inference=True)
 
 sentences = ["Hello.", "When I was young, I used to go to the park every day."]

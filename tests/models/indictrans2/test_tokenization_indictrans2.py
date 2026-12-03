@@ -39,10 +39,6 @@ LANGUAGE_TAGS = ["eng_Latn", "hin_Deva", "tam_Taml"]
 # The target dictionary is a prefix of the source one, so pieces past it are unknown on the target side only.
 TARGET_PIECES = 600
 
-# TODO: drop this variable and load `ai4bharat/indictrans2-*` with `revision="refs/pr/N"` once Hub PRs add the converted
-# tokenizer files; until then point it at the `convert_indictrans2_to_hf.py` outputs (`<dir>/ai4bharat/<name>`).
-CHECKPOINT_DIR = os.environ.get("INDICTRANS2_CHECKPOINT_DIR", "")
-
 
 @require_sentencepiece
 class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
@@ -162,13 +158,13 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
             self.assertEqual(tokenizer.convert_ids_to_tokens(ind), word)
 
     @slow
-    @unittest.skipUnless(CHECKPOINT_DIR, "set INDICTRANS2_CHECKPOINT_DIR to the converted checkpoints")
     def test_tokenizer_integration(self):
         # Ids from the original remote-code tokenizer on IndicProcessor output (the tags are passed as languages).
         # The original padded sources on the left; this tokenizer pads on the right. The languages are the defaults the
         # conversion script saved.
+        # TODO: remove the revisions once the Hub PRs are merged
         tokenizer = IndicTrans2Tokenizer.from_pretrained(
-            os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-dist-200M")
+            "ai4bharat/indictrans2-en-indic-dist-200M", revision="refs/pr/16"
         )
         batch = tokenizer(
             ["Hello .", "When I was young , I used to go to the park every day ."],
@@ -198,7 +194,7 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         # Indic to English with the languages the conversion script saved (`hin_Deva` to `eng_Latn`); here the source
         # side has the large vocabulary.
         tokenizer = IndicTrans2Tokenizer.from_pretrained(
-            os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-indic-en-dist-200M")
+            "ai4bharat/indictrans2-indic-en-dist-200M", revision="refs/pr/5"
         )
         batch = tokenizer(
             ["नमस्ते ।", "जब मैं छोटा था , तब मैं हर दिन पार्क जाया करता था ।"],

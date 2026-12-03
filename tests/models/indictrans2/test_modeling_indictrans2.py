@@ -191,9 +191,12 @@ class IndicTrans2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
             self.assertTrue(os.path.isfile(previous))
 
 
-# TODO: drop this variable and pin `revision="refs/pr/N"` once Hub PRs add converted checkpoints to the ai4bharat
-# repos; until then point it at the `convert_indictrans2_to_hf.py` outputs (`<dir>/ai4bharat/<name>`).
-CHECKPOINT_DIR = os.environ.get("INDICTRANS2_CHECKPOINT_DIR", "")
+# TODO: remove the revisions once the Hub PRs that add the Transformers config keys are merged.
+REVISIONS = {
+    "ai4bharat/indictrans2-en-indic-dist-200M": "refs/pr/16",
+    "ai4bharat/indictrans2-en-indic-1B": "refs/pr/20",
+    "ai4bharat/indictrans2-indic-en-dist-200M": "refs/pr/5",
+}
 
 
 # Inputs are IndicProcessor outputs (`preprocess_batch(..., is_target=True)` skips the tag prefix the tokenizer adds).
@@ -207,8 +210,11 @@ EN_SENTENCES = ["Hello .", "When I was young , I used to go to the park every da
 @slow
 class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def _load(self, checkpoint, **tokenizer_kwargs):
-        self.tokenizer = AutoTokenizer.from_pretrained(checkpoint, **tokenizer_kwargs)
-        self.model = IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint).to(torch_device).eval()
+        revision = REVISIONS[checkpoint]
+        self.tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision, **tokenizer_kwargs)
+        self.model = (
+            IndicTrans2ForConditionalGeneration.from_pretrained(checkpoint, revision=revision).to(torch_device).eval()
+        )
 
     def _logits_slice(self, sentences, decoder_input_ids):
         inputs = self.tokenizer(sentences, padding=True, return_tensors="pt").to(torch_device)
@@ -225,7 +231,7 @@ class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     def test_en_indic_200m(self):
         """Distilled checkpoint: tied head and embedding layer norm."""
-        self._load(os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-dist-200M"))
+        self._load("ai4bharat/indictrans2-en-indic-dist-200M")
         inputs, shape, logits = self._logits_slice(EN_SENTENCES, [[2, 24630, 6, 2], [2, 745, 137, 7814]])
         self.assertEqual(shape, torch.Size((2, 4, 122672)))
         expected_slice = Expectations(
@@ -244,7 +250,7 @@ class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     def test_en_indic_1b(self):
         """1B checkpoint: untied head, no embedding layer norm, and beam search as the authors decode."""
-        self._load(os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-1B"), tgt_lang="tam_Taml")
+        self._load("ai4bharat/indictrans2-en-indic-1B", tgt_lang="tam_Taml")
         # IndicProcessor replaced the amount with a placeholder and writes every Indic script in Devanagari;
         # `postprocess_batch` restores both.
         sentences = [
@@ -273,7 +279,7 @@ class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     def test_indic_en_200m(self):
         """Indic to English: the source vocabulary is larger than the target one."""
-        self._load(os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-indic-en-dist-200M"))
+        self._load("ai4bharat/indictrans2-indic-en-dist-200M")
         sentences = ["नमस्ते ।", "जब मैं छोटा था , तब मैं हर दिन पार्क जाया करता था ।"]
         inputs, shape, logits = self._logits_slice(sentences, [[2, 7926, 4, 2], [2, 397, 18, 24]])
         self.assertEqual(shape, torch.Size((2, 4, 32296)))
@@ -293,7 +299,7 @@ class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     def test_batch_matches_single_inputs(self):
         """Right padding in a batch must not change any sentence's logits or translation."""
-        self._load(os.path.join(CHECKPOINT_DIR, "ai4bharat/indictrans2-en-indic-dist-200M"))
+        self._load("ai4bharat/indictrans2-en-indic-dist-200M")
         batch = self.tokenizer(EN_SENTENCES, padding=True, return_tensors="pt").to(torch_device)
         self.assertEqual(batch.input_ids[0, -1].item(), self.tokenizer.pad_token_id)
         generated_ids = self.model.generate(**batch, num_beams=1, do_sample=False, max_new_tokens=64)
