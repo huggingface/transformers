@@ -381,10 +381,10 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    dilation = kwargs.get("dilation", 1)
     padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(

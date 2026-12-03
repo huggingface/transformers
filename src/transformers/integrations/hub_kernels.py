@@ -99,6 +99,12 @@ _PACKAGE_SUPPORTED_DEVICES = {
     "mamba_ssm": ("cuda",),
 }
 
+# Kwargs not supported by the original function but the hub kernels only
+_PACKAGE_NOT_SUPPORTED_KWARGS = {
+    # package: ((kwarg, default), ...)
+    "causal_conv1d": (("dilation", 1),),
+}
+
 
 if is_kernels_available():
     from kernels import (
@@ -584,6 +590,7 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
         # A boolean to track if the implementation is new, i.e. not the original torch function
         is_new_implementation = implementation is not torch_function
         supported_devices = _PACKAGE_SUPPORTED_DEVICES.get(package) if is_new_implementation else None
+        unsupported_kwargs = _PACKAGE_NOT_SUPPORTED_KWARGS.get(package, ()) if is_new_implementation else ()
 
         @functools.wraps(torch_function)
         def wrapped(*args, **kwargs):
@@ -594,13 +601,11 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
             # Original packages only run on some devices, so inputs on any other device (e.g. CPU) use the torch path
             device_type = get_input_device_type(args, kwargs) if supported_devices is not None else None
             unsupported_device = device_type is not None and device_type not in supported_devices
-            # An implementation without `dilation` (e.g. the original causal-conv1d) would drop it silently
-            unsupported_args = (
-                is_new_implementation and kwargs.get("dilation", 1) != 1 and "dilation" not in applicable_params
-            )
-            use_torch_function = unsupported_device or unsupported_args
+            # Fall back to the torch implementation if the original package does not support the requested arguments
+            unsupported_args = any(kwargs.get(name, default) != default for name, default in unsupported_kwargs)
+            unsupported_new_implementation = unsupported_device or unsupported_args
 
-            if (not is_new_implementation or use_torch_function) and (
+            if (not is_new_implementation or unsupported_new_implementation) and (
                 kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None
             ):
                 distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
@@ -609,7 +614,7 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
                     "installed or doesn't support the device or the arguments of the inputs."
                 )
 
-            if (not is_new_implementation or use_torch_function) and not is_torchdynamo_compiling():
+            if (not is_new_implementation or unsupported_new_implementation) and not is_torchdynamo_compiling():
                 distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
                 logger.warning_once(
                     f"`{func_name}` is falling back to its reference PyTorch implementation because "
@@ -617,7 +622,7 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
                     "inputs. This is correct but much slower."
                 )
 
-            if use_torch_function:
+            if unsupported_new_implementation:
                 return torch_function(*args, **kwargs)
 
             kwargs = {k: v for k, v in kwargs.items() if k in applicable_params}
