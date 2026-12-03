@@ -59,7 +59,6 @@ jobs:
     permissions:
       contents: read
     name: '[GPU] Test vLLM examples and weight mapping'
-    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     # aws-m8i-8xl-cache (128 GiB): needed for sufficient RAM and for the writable
     # shared cache mount (/mnt/cache). The 2xl runner has the same mount read-only.
@@ -115,12 +114,148 @@ jobs:
 
   # Mirrors vLLM's Buildkite CI: test_can_initialize_small_subset only.
   # See .buildkite/test_areas/models_basic.yaml in vllm-project/vllm.
+  vllm-test-init:
+    permissions:
+      contents: read
+    # The 2xl runner might have sufficient RAM for this small subset (excluding Gemma3n),
+    # but we use 8xl anyway in case we add a few larger tests in the future, and to avoid
+    # the read-only shared cache mount issue on the 2xl runner.
+    name: "[GPU] Test vLLM initialization (small subset, shard ${{ matrix.shard }} / 4)"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: --gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+      SHARD_ID: ${{ matrix.shard }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          extra-packages: pytest-shard open-clip-torch==2.32.0 albumentations==1.4.6
+
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+      - name: "Test: test_initialization (small subset, shard ${{ matrix.shard }} / 4)"
+        working-directory: vllm
+        run: |
+          # Gemma3nForCausalLM hangs indefinitely waiting for shared memory broadcast:
+          # "No available shared memory broadcast block found in 60 seconds" (shm_broadcast.py).
+          pytest -v -s tests/models/test_initialization.py::test_can_initialize_small_subset \
+            --num-shards=4 --shard-id=$SHARD_ID \
+            --deselect 'tests/models/test_initialization.py::test_can_initialize_small_subset[Gemma3nForCausalLM]'
+
+  vllm-test-transformers:
+    permissions:
+      contents: read
+    # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
+    name: "[GPU] Test vLLM transformers backend (shard ${{ matrix.shard }} / 4)"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: --gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+      SHARD_ID: ${{ matrix.shard }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          extra-packages: pytest-shard sentence-transformers open-clip-torch==2.32.0 albumentations==1.4.6
+
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+      - name: System info
+        run: |
+          echo "=== CPU ===" && lscpu | grep -E "^CPU\(s\)|^Model name|^Socket"
+          echo "=== Memory ===" && free -h
+          echo "=== Disk ===" && df -h
+
+      - name: Prepare HF memory budget plugin
+        # vLLM's test run doesn't load transformers' root conftest.py, so apply the same psutil cap here
+        # (loaded below via `pytest -p hf_ci_memory`).
+        run: |
+          cat > /tmp/hf_ci_memory.py << 'EOF'
+          import math
+
+          import psutil
+
+          from transformers.testing_utils import get_cpu_ram_total_gib, patch_psutil_cpu_memory
+
+
+          before = psutil.virtual_memory().total / 1024**3
+          limit = get_cpu_ram_total_gib()
+          if not math.isinf(limit):
+              patch_psutil_cpu_memory(int(limit * 1024**3))
+          after = psutil.virtual_memory().total / 1024**3
+          print(f"[HF memory patch] psutil total: {before:.1f} GiB -> {after:.1f} GiB", flush=True)
+          EOF
+
+      - name: "Test: test_transformers (shard ${{ matrix.shard }} / 4)"
+        working-directory: vllm
+        env:
+          PYTHONPATH: /tmp
+        run: |
+          # test_mtp_draft_loads_mtp_weights and test_mtp_draft_for_multimodal_model need a GPU ("Cannot access accelerator
+          # device when none is available"; vLLM runs test_backend.py on GPU only)
+          pytest -p hf_ci_memory -v -s tests/models/transformers/test_backend.py tests/models/transformers/test_layer_registry_e2e.py \
+            --num-shards=4 --shard-id=$SHARD_ID \
+            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_loads_mtp_weights \
+            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_for_multimodal_model || rc=$?
+          # On GPU, the fusers / layer registry / dynamic RoPE tests in a separate pytest run (they use CUDA in the pytest
+          # process, after which the engine processes forked by test_backend.py fail with "CUDA error: initialization error").
+          pytest -p hf_ci_memory -v -s tests/models/transformers/ \
+            --ignore=tests/models/transformers/test_backend.py \
+            --ignore=tests/models/transformers/test_layer_registry_e2e.py \
+            --num-shards=4 --shard-id=$SHARD_ID \
+            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_loads_mtp_weights \
+            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_for_multimodal_model
+          exit ${rc:-0}
+
+  # NOTE: This job was created to verify that the two mamba_mixer CPU bugs patched in
+  # vllm-test-init (conv1d weight 2D→3D, out_proj transpose non-contiguous) are indeed
+  # CPU-specific and pass on GPU without any patches.
+  # However, vLLM's compiled C extension `vllm._C_stable_libtorch` fails to load in the
+  # huggingface/transformers-all-latest-gpu container (torch 2.13.0+cu130): the .so IS
+  # present in the wheel but dlopen() fails due to an ABI/shared-library mismatch between
+  # the torch version vllm was compiled against and the one in the container. Python then
+  # surfaces this as ModuleNotFoundError, making vllm unimportable. We did not invest
+  # further in resolving this (would need a dedicated vLLM GPU docker or pinned torch),
+  # so the job is disabled for now. It only targeted FalconMambaForCausalLM for debugging;
+  # it was never intended to run the full test suite like the CPU vllm-test-init job.
   vllm-test-multimodal-processing:
     permissions:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM multimodal processing (shard ${{ matrix.shard }} / 4)"
-    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -169,7 +304,6 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM tokenizers, chat templates and configs"
-    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -261,7 +395,6 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM vs transformers outputs (shard ${{ matrix.shard }} / 4)"
-    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -444,12 +577,64 @@ jobs:
   # Multimodal generation with vLLM's Transformers modeling backend, compared with transformers (`hf_runner`): the
   # generation counterpart of `tests/models/transformers/` (run in `vllm-test-transformers`). One matrix entry per test
   # file (only ~12 tests in total, so `--num-shards` could leave a shard without tests).
+  vllm-test-multimodal-generation:
+    permissions:
+      contents: read
+    # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
+    name: "[GPU] Test vLLM Transformers backend multimodal generation (${{ matrix.modality }})"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: --gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/
+    strategy:
+      fail-fast: false
+      matrix:
+        modality: [image, video, audio, omni]
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+      MODALITY: ${{ matrix.modality }}
+      # Like vLLM's CPU CI (set by its run-cpu-test.sh): eager mode instead of inductor, no warmup.
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          # peft: the transformers reference model of granite-speech applies its audio LoRA (without peft, it runs
+          # without the adapter and doesn't match vLLM)
+          extra-packages: peft
+
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+      - name: "Test: Transformers backend multimodal generation (${{ matrix.modality }})"
+        working-directory: vllm
+        run: |
+          # gemma-3n / gemma-4 (omni) and VibeVoice-ASR (audio; test_transformers_audio_mixed_lengths only uses it): their
+          # audio encoder passes a transposed (non-contiguous) tensor to a linear layer, which vLLM's CPU linear kernels
+          # reject ("Expected a.stride(-1) == 1" / "mat1 must be contiguous at last dimension"). vLLM CPU limitation;
+          # vLLM runs these test files on GPU only.
+          pytest -v -s "tests/models/multimodal/generation/test_transformers_${MODALITY}.py" \
+            --deselect 'tests/models/multimodal/generation/test_transformers_audio.py::test_transformers_audio_generation[microsoft/VibeVoice-ASR-HF]' \
+            --deselect 'tests/models/multimodal/generation/test_transformers_audio.py::test_transformers_audio_mixed_lengths' \
+            --deselect 'tests/models/multimodal/generation/test_transformers_omni.py::test_transformers_omni_generation[google/gemma-3n-E2B-it]' \
+            --deselect 'tests/models/multimodal/generation/test_transformers_omni.py::test_transformers_omni_generation[google/gemma-4-E2B-it]'
+
+  # vLLM features built on transformers tokenizers / processors (the job above tests how vLLM loads them): structured
+  # output (the grammar backends build their vocabulary from the HF tokenizer), detokenization, reasoning / tool-call
+  # parsers (special tokens of the model's tokenizer) and video frame sampling (vs the HF video processors). Only the test
+  # files that use transformers objects; all pure Python (tokenizer / processor downloads, no model forward).
   vllm-test-tokenizer-features:
     permissions:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM structured output, detokenizer, parsers and video processing"
-    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -554,7 +739,6 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM vs transformers outputs, multimodal models (shard ${{ matrix.shard }} / 4)"
-    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -674,7 +858,6 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM vs transformers outputs, more multimodal models (shard ${{ matrix.shard }} / 8)"
-    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -729,7 +912,6 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM vs transformers outputs, other areas (basic correctness, prompt embeds, tensorizer, quantization)"
-    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -791,75 +973,6 @@ jobs:
         run: |
           pytest -v -s tests/quantization/test_compressed_tensors.py::test_compressed_tensors_w8a8_logprobs
 
-  # [Temporary] audit follow-up: verify the GPU-only failures of run 47152077131.
-  vllm-gpu-verify:
-    permissions:
-      contents: read
-    name: "[GPU] Verify parity failures"
-    needs: find-vllm-commit
-    runs-on:
-      group: aws-g5-4xlarge-cache
-    container:
-      image: huggingface/transformers-all-latest-gpu
-      options: --gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/
-    env:
-      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
-    steps:
-      - name: Checkout Transformers
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
-        with:
-          repository: huggingface/transformers
-          persist-credentials: false
-          path: transformers
-
-      - name: Set up vLLM, transformers and the test dependencies
-        uses: ./transformers/.github/actions/vllm-ci-setup
-        with:
-          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
-          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
-          extra-packages: pytest-asyncio sentence-transformers
-
-      # The "pooling API and logprobs" step of the CPU job, but one pytest run per test file (on GPU, the in-process tests
-      # of the earlier files keep ~2 GB of GPU memory, and the OpenAI server of test_cross_encoder_online.py then fails
-      # its gpu_memory_utilization=0.92 check).
-      - name: "Verify: pooling API and logprobs, one pytest per file"
-        if: ${{ !cancelled() }}
-        working-directory: vllm
-        run: |
-          pytest -v -s -rfEs \
-            tests/entrypoints/pooling/embed/test_online.py::test_completion_request \
-            tests/entrypoints/pooling/embed/test_online.py::test_completion_request_batched \
-            tests/entrypoints/pooling/embed/test_online.py::test_base64_embedding
-          pytest -v -s -rfEs tests/entrypoints/pooling/embed/test_online_dimensions.py::test_matryoshka
-          pytest -v -s -rfEs \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_offline.py::test_1_to_1 \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_offline.py::test_1_to_n \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_offline.py::test_n_to_n
-          pytest -v -s -rfEs \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_queries_str_1_documents_str_1 \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_queries_str_1_documents_str_n \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_queries_str_n_documents_str_n \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_queries_vs_items \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_text_1_vs_text_2 \
-            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_data_1_vs_data_2
-          pytest -v -s -rfEs tests/v1/sample/test_logprobs.py::test_get_logprobs_and_prompt_logprobs
-
-      - name: "Verify: beam search, 3 repeats"
-        if: ${{ !cancelled() }}
-        working-directory: vllm
-        run: |
-          for i in 1 2 3; do
-            pytest -q -rfE tests/samplers/test_beam_search.py::test_beam_search_single_input || true
-          done
-
-      - name: "Verify: gemma4 test_embed_patches_normalizes_channel_last_patches, 2 repeats"
-        if: ${{ !cancelled() }}
-        working-directory: vllm
-        run: |
-          for i in 1 2; do
-            pytest -q -rfE tests/models/multimodal/processing/test_gemma4.py::test_embed_patches_normalizes_channel_last_patches || true
-          done
-
   # Runs after all test jobs (even on failure) and produces structured JSON
   # reports of failing tests, new failures vs the previous main-branch run,
   # and a breakdown by error category. Reports are uploaded as an artifact.
@@ -873,11 +986,13 @@ jobs:
     if: ${{ !cancelled() }}
     needs:
       - find-vllm-commit
-      - vllm-gpu-verify
       - vllm-test-examples
+      - vllm-test-init
+      - vllm-test-transformers
       - vllm-test-multimodal-processing
       - vllm-test-tokenizers-configs
       - vllm-test-hf-comparison
+      - vllm-test-multimodal-generation
       - vllm-test-tokenizer-features
       - vllm-test-multimodal-hf-comparison
       - vllm-test-multimodal-hf-comparison-more
