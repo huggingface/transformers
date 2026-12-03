@@ -9,10 +9,8 @@ from .block_contract import (
 )
 from .safety_checker import (
     SafetyReport,
-    Tier,
     check_user_block_file,
     implements_block,
-    tier_allowlist,
 )
 from .meta_verify import (
     MetaVerifyResult,

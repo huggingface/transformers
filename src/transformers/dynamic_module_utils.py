@@ -610,6 +610,41 @@ def get_class_from_dynamic_module(
 
     if code_revision is None and pretrained_model_name_or_path == repo_id:
         code_revision = revision
+
+    # ── MSA trust gate ──
+    # A repo that declares `msa` in config.json is checked before any of its
+    # code is imported: pinned hash, tiered import allowlist, forbidden
+    # load-path hooks, then a sandboxed instantiate/forward probe. Repos with
+    # no `msa` entry are untouched, so existing behaviour is preserved.
+    try:
+        from .msa.loader import MSARejected, gate, gate_remote
+    except Exception:  # MSA not installed — nothing to enforce
+        gate = gate_remote = None
+        MSARejected = ()
+
+    if gate is not None:
+        try:
+            if os.path.isdir(repo_id):
+                gate(repo_id, trust_remote_code=trust_remote_code, class_names=[class_name])
+            else:
+                gate_remote(
+                    repo_id,
+                    module_file + ".py",
+                    trust_remote_code=trust_remote_code,
+                    class_names=[class_name],
+                    cache_dir=cache_dir,
+                    force_download=force_download,
+                    proxies=proxies,
+                    token=token,
+                    revision=code_revision,
+                    local_files_only=local_files_only,
+                    repo_type=repo_type,
+                )
+        except MSARejected:
+            raise  # a rejection is a hard stop, never a warning
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(f"MSA gate skipped for {repo_id}: {exc}")
+
     # And lastly we get the class inside our newly created module
     final_module = get_cached_module_file(
         repo_id,

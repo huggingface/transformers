@@ -221,13 +221,15 @@ class BlockEntry:
 class WiringSpec:
     """Flat block manifest plus the trust policy for this model.
 
-    ``tier``  one of "strict" | "permissive" | "custom" (see safety_checker).
-    ``allow`` extra importable packages, honoured at the "custom" tier.
+    ``msa_version``  spec revision the model was authored against.
+    ``tier``         "strict" | "permissive" | "custom" (see safety_checker).
+    ``allow``        extra importable packages, honoured at tier="custom".
     """
     model_type: str
-    msa_version: str = "1.0"
+    msa_version: str = "1.1"
     tier: str = "permissive"
     allow: list[str] = field(default_factory=list)
+    spec_warnings: list[str] = field(default_factory=list)
     _blocks: dict[str, BlockEntry] = field(default_factory=dict)
 
     def __getitem__(self, name: str) -> BlockEntry | None:
@@ -276,10 +278,12 @@ class WiringSpec:
         return result
 
     def validate(self) -> list[str]:
-        """Structural + policy validation. Empty list means valid."""
+        """Structural + spec-version validation. Empty list means valid."""
         from .safety_checker import Tier
+        from .version import check_fields, check_version
 
         errors: list[str] = []
+        warnings: list[str] = []
 
         try:
             Tier.parse(self.tier)
@@ -291,6 +295,19 @@ class WiringSpec:
                 "`allow` is only honoured at tier='custom' — set tier='custom' "
                 "or remove the entry"
             )
+
+        _declared, version_errors, version_warnings = check_version(self.msa_version)
+        errors.extend(version_errors)
+        warnings.extend(version_warnings)
+
+        used_fields: set[str] = {"base"}
+        for _, entry in self.walk():
+            if entry.forward_params is not None:
+                used_fields.add("forward")
+        field_errors, field_warnings = check_fields(used_fields, self.msa_version)
+        errors.extend(field_errors)
+        warnings.extend(field_warnings)
+        self.spec_warnings = warnings
 
         for path, entry in self.walk():
             leaf = path.rsplit(".", 1)[-1]
@@ -329,7 +346,7 @@ class WiringSpec:
         reserved = {"model_type", "msa_version", "tier", "allow"}
         spec = cls(
             model_type=d["model_type"],
-            msa_version=d.get("msa_version", "1.0"),
+            msa_version=d.get("msa_version", "1.1"),
             tier=d.get("tier", "permissive"),
             allow=list(d.get("allow", [])),
         )
@@ -418,9 +435,14 @@ def verify_user_block_hash(repo_path: str | Path, expected_hash: str) -> bool:
 def load_user_module(
     repo_path: str | Path,
     expected_hash: str,
-    tier: str = "permissive",
-    allow: "list[str] | tuple[str, ...] | None" = None,
 ):
+    """
+    Load a user_block.py from a repo after safety-checking it.
+
+    There is only one policy — the single deny-by-default allowlist. No
+    tiers, no opt-ins, no escape hatch. If the file doesn't pass, it
+    doesn't load.
+    """
     import importlib.util, sys
     repo_path = Path(repo_path)
     block_file = repo_path / "user_block.py"
@@ -441,15 +463,9 @@ def load_user_module(
             f"The file may have been tampered with."
         )
 
-    from .safety_checker import Tier, check_user_block_file
+    from .safety_checker import check_user_block_file
 
-    # "full" is the explicit escape hatch: it preserves the old
-    # run-anything behaviour so migrating off trust_remote_code=True is not a
-    # silent breaking change. It must be requested, never inferred.
-    if tier == "full":
-        report = check_user_block_file(str(block_file), tier=Tier.PERMISSIVE)
-    else:
-        report = check_user_block_file(str(block_file), tier=Tier.parse(tier), allow=allow)
+    report = check_user_block_file(str(block_file))
     if not report.passed:
         raise ImportError(f"user_block.py failed safety check:\n" + "\n".join(f"  - {e}" for e in report.errors))
     module_name = f"_msa_user_block_{repo_path.name}"

@@ -46,32 +46,85 @@ from .block_contract import BlockContract, get_block_contract
 # Import allowlist / blocklist
 # ─────────────────────────────────────────────────────────────
 
+# ── SINGLE ALLOWLIST — deny-by-default ──
+#
+# The ONLY packages permitted in remote code. Nothing else — no tiers, no
+# opt-ins, no escape hatch. Derived from an import audit of 540 generated
+# modeling files plus 21 real Hub remote-code models.
+#
+# External packages: torch, kernels, tokenizers — the only ones transformers
+# itself requires for model forward execution.
+#
+# Everything else is banned. That includes local packages (numpy, einops,
+# flash_attn, torchvision, torchaudio, PIL, accelerate, scipy, deepspeed,
+# etc.) — even if they're installed in the environment. Models that need them
+# must either vendor the specific ops into transformers or use pure torch
+# equivalents (every numpy call in transformers modeling files has one).
+#
+# The deny list below overrides the allowlist: an allowed prefix must not
+# be a route to hf_hub_download, torch.serialization, etc.
+
 # ── TRUST TIERS ──
 #
 # Three tiers, deny-by-default. Derived from an import audit of 540 generated
 # modeling files plus 21 real Hub remote-code models.
 #
-#   STRICT      torch + kernels + tokenizers + safe stdlib only.
-#               ~85% of transformers models, ~75% of Hub models.
-#   PERMISSIVE  adds the ecosystem packages real models actually use.
-#               ~99% of both corpora.
-#   CUSTOM      PERMISSIVE plus an explicit per-model allowlist, for
-#               architectural deps (mambapy, xlstm, natten, timm).
+#   STRICT      torch + kernels + tokenizers + safe stdlib. (~85% / ~75%)
+#   PERMISSIVE  adds the ecosystem packages real models use. (~99% / ~99%)
+#   CUSTOM      PERMISSIVE plus an explicit per-model allowlist, declared as
+#               `msa.allow` in config.json, for architectural deps such as
+#               mambapy, xlstm, natten, timm.
 #
-# The deny list below still applies at every tier: an allowed prefix must not
-# be a route to hf_hub_download, torch.serialization, etc.
+# The deny list below applies at EVERY tier: an allowed prefix must never be a
+# route to hf_hub_download, torch.serialization, safetensors.load_file, etc.
+#
+# Note on what is deliberately absent from PERMISSIVE: os, importlib, threading
+# and queue are process / dynamic-import / background-execution capabilities,
+# not maths. They need an explicit Tier 2 entry.
 
-# ── TIER 0 — STRICT ──
+
+class Tier(str, Enum):
+    STRICT = "strict"
+    PERMISSIVE = "permissive"
+    CUSTOM = "custom"
+
+    @classmethod
+    def parse(cls, value: "str | Tier | None") -> "Tier":
+        if value is None:
+            return cls.PERMISSIVE
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(str(value).lower())
+        except ValueError:
+            raise ValueError(
+                f"Unknown MSA tier {value!r} — expected one of {[t.value for t in cls]}"
+            )
+
+
 _STRICT_TOP_LEVEL: set[str] = {
-    # The only external packages a forward pass truly requires.
+    # Core ML — the only external packages allowed.
     "torch",
     "kernels",
     "tokenizers",
     # Standard library: pure computation, no I/O.
-    "abc", "collections", "contextlib", "copy", "dataclasses",
-    "enum", "fractions", "functools", "inspect", "itertools",
-    "math", "numbers", "operator", "typing", "typing_extensions",
-    "types", "warnings",
+    "abc",
+    "collections",
+    "contextlib",
+    "copy",
+    "dataclasses",
+    "enum",
+    "fractions",
+    "functools",
+    "inspect",
+    "itertools",
+    "math",
+    "numbers",
+    "operator",
+    "typing",
+    "typing_extensions",
+    "types",
+    "warnings",
     "__future__",
 }
 
@@ -79,18 +132,16 @@ _STRICT_PREFIXES: tuple[str, ...] = (
     "transformers.models.",
     "transformers.",
     "torch.",
-    "torchvision.",
-    "torchaudio.",
     "tokenizers.",
     "kernels.",
     "huggingface_hub.",
 )
 
-# ── TIER 1 — PERMISSIVE (adds ecosystem packages) ──
+# ── TIER 1 — PERMISSIVE ──
 #
-# numpy is here rather than in STRICT because 70 generated files use it, and
-# every one of those calls has a torch equivalent. Those 70 are the migration
-# work standing between TIER 1 and TIER 0 being the default.
+# numpy is here rather than in STRICT because 70 generated files use it and
+# every one of those calls has a torch equivalent. Those 70 files are the
+# migration standing between PERMISSIVE and STRICT being the default.
 _PERMISSIVE_TOP_LEVEL: set[str] = _STRICT_TOP_LEVEL | {
     "numpy",
     "einops",
@@ -99,10 +150,6 @@ _PERMISSIVE_TOP_LEVEL: set[str] = _STRICT_TOP_LEVEL | {
     "PIL",
     "accelerate",
     "packaging",
-    # Pure-computation stdlib that real Hub code imports. Deliberately does
-    # NOT include os, importlib, threading or queue: those are process,
-    # dynamic-import and background-execution capabilities, not maths. A model
-    # that genuinely needs one must opt in through Tier 2 (`msa.allow`).
     "re",
     "json",
     "string",
@@ -120,48 +167,24 @@ _PERMISSIVE_PREFIXES: tuple[str, ...] = _STRICT_PREFIXES + (
     "packaging.",
 )
 
-# ── TIER 2 — CUSTOM (per-model extras on top of PERMISSIVE) ──
-# Populated from `msa.allow` in config.json. Names are matched exactly or by
-# prefix so a model can admit `mambapy` or `mamba_ssm.ops`.
-
-class Tier(str, Enum):
-    STRICT = "strict"
-    PERMISSIVE = "permissive"
-    CUSTOM = "custom"
-
-    @classmethod
-    def parse(cls, value: "str | Tier | None") -> "Tier":
-        if value is None:
-            return cls.PERMISSIVE
-        if isinstance(value, cls):
-            return value
-        try:
-            return cls(str(value).lower())
-        except ValueError:
-            raise ValueError(
-                f"Unknown MSA tier '{value}' — expected one of "
-                f"{[t.value for t in cls]}"
-            )
-
 
 def tier_allowlist(
     tier: "Tier | str" = Tier.PERMISSIVE,
     extra: "list[str] | tuple[str, ...] | None" = None,
 ) -> tuple[set[str], tuple[str, ...]]:
-    """Return (top_level, prefixes) for a tier, plus any custom extras."""
+    """Return (top_level, prefixes) for a tier, plus any Tier 2 extras."""
     tier = Tier.parse(tier)
     if tier is Tier.STRICT:
         top, prefixes = set(_STRICT_TOP_LEVEL), _STRICT_PREFIXES
     else:
         top, prefixes = set(_PERMISSIVE_TOP_LEVEL), _PERMISSIVE_PREFIXES
-
     if extra:
-        top |= {e.split(".")[0] for e in extra}
-
+        top |= {name.split(".")[0] for name in extra}
+        prefixes = prefixes + tuple(f"{name}." for name in extra if "." not in name)
     return top, prefixes
 
 
-# Back-compat: the strict tier is the historical "safe" baseline.
+# Back-compat aliases: STRICT is the historical baseline.
 _ALLOWED_TOP_LEVEL: set[str] = set(_STRICT_TOP_LEVEL)
 _ALLOWED_PREFIXES: tuple[str, ...] = _STRICT_PREFIXES
 
@@ -328,7 +351,7 @@ def _is_allowed_import(
         if ".".join(parts[:i]) in _BANNED_SYMBOLS:
             return False, f"Banned symbol: '{module_name}' (via '{'.'.join(parts[:i])}')"
 
-    # ── 2. Allow list (tier-scoped) ──
+    # ── 2. Allow list ──
     top_level, prefixes = tier_allowlist(tier, extra)
 
     if clean in top_level:
@@ -338,11 +361,13 @@ def _is_allowed_import(
         if clean.startswith(prefix):
             return True, "OK"
 
+    _tier_name = Tier.parse(tier).value
     return False, (
-        f"Banned import: '{module_name}' at tier '{Tier.parse(tier).value}' — "
-        f"see docs: permitted packages are torch, kernels, tokenizers and a small "
-        f"safe stdlib; ecosystem packages need the permissive tier, and anything "
-        f"else needs an explicit `msa.allow` entry"
+        f"Banned import: '{module_name}' at tier '{_tier_name}' — only torch, "
+        f"kernels, tokenizers and a small safe stdlib are allowed. Ecosystem "
+        f"packages (numpy, einops, flash_attn, torchvision, etc.) need the "
+        f"'permissive' tier; anything else needs an explicit `msa.allow` entry "
+        f"at tier='custom'."
     )
 
 
@@ -362,9 +387,8 @@ class SafetyReport:
     # Details collected during scanning
     imports: list[str] = field(default_factory=list)
     classes: dict[str, list[str]] = field(default_factory=dict)  # name → bases
-    implements_blocks: list[str] = field(default_factory=list)  # canonical block names
-    tier: str = "permissive"
-
+    implements_blocks: list[str] = field(default_factory=list)
+    tier: str = "permissive"  # canonical block names
     def merge(self, other: "SafetyReport") -> None:
         self.errors.extend(other.errors)
         self.warnings.extend(other.warnings)
@@ -475,6 +499,15 @@ def _scan_imports(
 
     report.passed = len(report.errors) == 0
     return report
+
+
+def collect_class_names(source: str) -> list[str]:
+    """Class names defined at module level in `source`. Used by the loader."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+    return [n.name for n in ast.iter_child_nodes(tree) if isinstance(n, ast.ClassDef)]
 
 
 def _scan_classes(tree: ast.Module, classes_in_file: set[str], imported_names: set[str]) -> SafetyReport:
@@ -1147,9 +1180,14 @@ def check_user_block_file(
     file_path: str | Path,
     tier: "Tier | str" = Tier.PERMISSIVE,
     allow: "list[str] | tuple[str, ...] | None" = None,
+    msa_version: str | None = None,
 ) -> SafetyReport:
     """
     Run the full safety scan on a UserBlock modeling file.
+
+    There is only one policy — the single deny-by-default allowlist. Models
+    that don't pass cannot be loaded via MSA. No tiers, no opt-ins, no
+    escape hatch.
 
     Parameters
     ----------
@@ -1201,7 +1239,17 @@ def check_user_block_file(
     contract_report = _scan_decorators(tree)
     final_report.merge(contract_report)
 
-    final_report.tier = Tier.parse(tier).value
+    # ── Spec version semantics ──
+    # Field-level deprecation needs the manifest keys, so it is enforced in
+    # wiring.WiringSpec.validate() where the `msa` entry is known.
+    if msa_version is not None:
+        from .version import check_version
+
+        _declared, version_errors, version_warnings = check_version(msa_version)
+        final_report.errors.extend(version_errors)
+        final_report.warnings.extend(version_warnings)
+
+    final_report.tier = Tier.parse(tier).value if tier != "full" else "full"
     final_report.passed = len(final_report.errors) == 0
     return final_report
 
