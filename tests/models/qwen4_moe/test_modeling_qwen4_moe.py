@@ -76,7 +76,8 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
     model_split_percents = [0.5, 0.8, 0.9]
     # QSA indexer parameters are trained through a separate objective rather than the causal-LM loss.
     test_all_params_have_gradient = False
-    test_torch_exportable = False  # QSA index selection has data-dependent control flow
+    is_compression_based = True
+    test_torch_exportable = False  # TODO(vasqu): Needs investigation on what fails
 
     def prepare_config_and_inputs_for_generate(self, batch_size=2):
         config, inputs = super().prepare_config_and_inputs_for_generate(batch_size)
@@ -150,14 +151,6 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
                 hidden_states = model(**inputs_dict).hidden_states
             self.assertListEqual([state.shape for state in hidden_states], expected_shapes)
 
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
     @unittest.skip(
         "Cannot generate from random embeds since the ple embedding needs to revert them if input_ids are not provided"
     )
@@ -166,10 +159,6 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
 
     @unittest.skip("Qwen4 needs the eos token explicitly inside the modeling for the ple embedding")
     def test_model_forward_default_config_values(self):
-        pass
-
-    @unittest.skip("Indexer always forces a mask under SDPA")
-    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
 
@@ -277,7 +266,8 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Qwen4MoeVisionText2TextModelTester
     model_split_percents = [0.5, 0.8, 0.9]
     test_all_params_have_gradient = False
-    test_torch_exportable = False  # QSA index selection has data-dependent control flow
+    is_compression_based = True
+    test_torch_exportable = False  # TODO(vasqu): Needs investigation on what fails
 
     def prepare_config_and_inputs_for_generate(self, batch_size=2):
         config, inputs = super().prepare_config_and_inputs_for_generate(batch_size)
@@ -353,14 +343,6 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
                 )
             self.assertListEqual([hidden_state.shape for hidden_state in outputs.hidden_states], expected_shapes)
 
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
     @unittest.skip(
         "Cannot generate from random embeds since the ple embedding needs to revert them if input_ids are not provided"
     )
@@ -369,10 +351,6 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
 
     @unittest.skip("Qwen4 needs the eos token explicitly inside the modeling for the ple embedding")
     def test_model_forward_default_config_values(self):
-        pass
-
-    @unittest.skip("Indexer always forces a mask under SDPA")
-    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
     def test_video_forward(self):
