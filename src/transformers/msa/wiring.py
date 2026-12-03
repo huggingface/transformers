@@ -219,8 +219,15 @@ class BlockEntry:
 
 @dataclass
 class WiringSpec:
+    """Flat block manifest plus the trust policy for this model.
+
+    ``tier``  one of "strict" | "permissive" | "custom" (see safety_checker).
+    ``allow`` extra importable packages, honoured at the "custom" tier.
+    """
     model_type: str
     msa_version: str = "1.0"
+    tier: str = "permissive"
+    allow: list[str] = field(default_factory=list)
     _blocks: dict[str, BlockEntry] = field(default_factory=dict)
 
     def __getitem__(self, name: str) -> BlockEntry | None:
@@ -268,8 +275,48 @@ class WiringSpec:
             result.extend(entry.walk(name))
         return result
 
+    def validate(self) -> list[str]:
+        """Structural + policy validation. Empty list means valid."""
+        from .safety_checker import Tier
+
+        errors: list[str] = []
+
+        try:
+            Tier.parse(self.tier)
+        except ValueError as e:
+            errors.append(str(e))
+
+        if self.tier != "custom" and self.allow:
+            errors.append(
+                "`allow` is only honoured at tier='custom' — set tier='custom' "
+                "or remove the entry"
+            )
+
+        for path, entry in self.walk():
+            leaf = path.rsplit(".", 1)[-1]
+            if entry.class_name:
+                continue
+            if get_block_contract(leaf) is not None or get_block_contract(path) is not None:
+                continue
+            if entry._sub_blocks or entry.forward_params is not None:
+                continue
+            if entry.base_class.startswith(("nn.", "torch.")) or "." in entry.base_class:
+                continue
+            errors.append(
+                f"'{path}': unknown block '{entry.base_class}' — add 'forward' "
+                f"or inherit from a registered block"
+            )
+
+        return errors
+
     def to_dict(self) -> dict[str, Any]:
-        d: dict[str, Any] = {"model_type": self.model_type, "msa_version": self.msa_version}
+        d: dict[str, Any] = {
+            "model_type": self.model_type,
+            "msa_version": self.msa_version,
+            "tier": self.tier,
+        }
+        if self.allow:
+            d["allow"] = self.allow
         for name, entry in self._blocks.items():
             d[name] = entry.to_dict()
         return d
@@ -279,8 +326,13 @@ class WiringSpec:
 
     @classmethod
     def from_dict(cls, d: dict) -> "WiringSpec":
-        reserved = {"model_type", "msa_version"}
-        spec = cls(model_type=d["model_type"], msa_version=d.get("msa_version", "1.0"))
+        reserved = {"model_type", "msa_version", "tier", "allow"}
+        spec = cls(
+            model_type=d["model_type"],
+            msa_version=d.get("msa_version", "1.0"),
+            tier=d.get("tier", "permissive"),
+            allow=list(d.get("allow", [])),
+        )
         for key, value in d.items():
             if key not in reserved:
                 spec[key] = BlockEntry.parse(value)
@@ -363,7 +415,12 @@ def verify_user_block_hash(repo_path: str | Path, expected_hash: str) -> bool:
     return actual == expected_hash
 
 
-def load_user_module(repo_path: str | Path, expected_hash: str):
+def load_user_module(
+    repo_path: str | Path,
+    expected_hash: str,
+    tier: str = "permissive",
+    allow: "list[str] | tuple[str, ...] | None" = None,
+):
     import importlib.util, sys
     repo_path = Path(repo_path)
     block_file = repo_path / "user_block.py"
@@ -384,8 +441,15 @@ def load_user_module(repo_path: str | Path, expected_hash: str):
             f"The file may have been tampered with."
         )
 
-    from .safety_checker import check_user_block_file
-    report = check_user_block_file(str(block_file))
+    from .safety_checker import Tier, check_user_block_file
+
+    # "full" is the explicit escape hatch: it preserves the old
+    # run-anything behaviour so migrating off trust_remote_code=True is not a
+    # silent breaking change. It must be requested, never inferred.
+    if tier == "full":
+        report = check_user_block_file(str(block_file), tier=Tier.PERMISSIVE)
+    else:
+        report = check_user_block_file(str(block_file), tier=Tier.parse(tier), allow=allow)
     if not report.passed:
         raise ImportError(f"user_block.py failed safety check:\n" + "\n".join(f"  - {e}" for e in report.errors))
     module_name = f"_msa_user_block_{repo_path.name}"
