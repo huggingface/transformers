@@ -949,6 +949,10 @@ class Molmo3GroundingMaskDecoder(nn.Module):
         super().__init__()
         self.config = config
         self.diffusion = Molmo3MaskDiffusion(config)
+        pooled_patch_dim, subpatch_dim, location_dim = config.point_query_dims
+        self.pooled_patch_scaling = pooled_patch_dim**-0.5
+        self.subpatch_scaling = subpatch_dim**-0.5
+        self.location_scaling = location_dim**-0.5
 
     def forward(
         self, last_input_ids: torch.Tensor, mask_queries: torch.Tensor, state: Molmo3GroundingState
@@ -981,9 +985,9 @@ class Molmo3GroundingMaskDecoder(nn.Module):
         subpatch_logits = (subpatch_keys.float() @ subpatch_query[:, None, :, None])[..., 0]
         location_logits = (location_keys.float() @ location_query[:, None, None, :, None])[..., 0]
 
-        pooled_patch_logits = pooled_patch_logits / math.sqrt(pooled_patch_keys.shape[-1])
-        subpatch_logits = subpatch_logits / math.sqrt(subpatch_keys.shape[-1])
-        location_logits = location_logits / math.sqrt(location_keys.shape[-1])
+        pooled_patch_logits = pooled_patch_logits * self.pooled_patch_scaling
+        subpatch_logits = subpatch_logits * self.subpatch_scaling
+        location_logits = location_logits * self.location_scaling
 
         mask_logits = pooled_patch_logits[..., None, None] + subpatch_logits[..., None] + location_logits
 
@@ -1012,6 +1016,8 @@ class Molmo3GroundingPointDecoder(nn.Module):
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.config = config
+        self.pooled_patch_scaling = config.point_query_dims[0] ** -0.5
+        self.subpatch_scaling = config.point_query_dims[1] ** -0.5
         # Logit of the choices that are ruled out. Finite, so that a center can still choose a patch when all are masked.
         self.masked_logit_value = -1e6
 
@@ -1085,7 +1091,7 @@ class Molmo3GroundingPointDecoder(nn.Module):
         queries = apply_rotary_pos_emb_vision(queries, cos[index], sin[index])
         keys = image_encoder_output.pooled_patch_keys[batch_indices]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
-        logits = logits / math.sqrt(keys.shape[-1])
+        logits = logits * self.pooled_patch_scaling
         logits = torch.where(
             image_encoder_output.pointable_mask[batch_indices].any(-1), logits, self.masked_logit_value
         )
@@ -1098,7 +1104,7 @@ class Molmo3GroundingPointDecoder(nn.Module):
         token is `<|POINT_SUBPATCH|>`."""
         keys = state.image_encoder_output.subpatch_keys[batch_indices, state.pooled_patch_index[batch_indices]]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
-        return logits / math.sqrt(keys.shape[-1])
+        return logits * self.subpatch_scaling
 
 
 def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.LongTensor:
