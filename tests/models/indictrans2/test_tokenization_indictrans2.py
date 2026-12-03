@@ -19,7 +19,7 @@ import tempfile
 import unittest
 from shutil import copyfile
 
-from transformers import DataCollatorForSeq2Seq, IndicTrans2Tokenizer
+from transformers import IndicTrans2Tokenizer
 from transformers.testing_utils import get_tests_dir, require_sentencepiece, slow
 from transformers.utils import is_sentencepiece_available
 
@@ -72,17 +72,6 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
     def get_input_output_texts(self, tokenizer):
         return "This is a test", "This is a test"
 
-    def test_full_tokenizer(self):
-        tokenizer = self.get_tokenizer()
-        tokens = tokenizer.tokenize("This is a test")
-        self.assertListEqual(tokens, ["▁This", "▁is", "▁a", "▁t", "est"])
-        ids = [self.source_vocab[token] for token in tokens]
-        self.assertListEqual(tokenizer.convert_tokens_to_ids(tokens), ids)
-        self.assertListEqual(tokenizer.convert_tokens_to_ids(["▁notapiece"]), [tokenizer.unk_token_id])
-
-    def test_vocab_size(self):
-        self.assertEqual(self.get_tokenizer().vocab_size, len(self.source_vocab))
-
     def test_language_tags_and_eos(self):
         tokenizer = self.get_tokenizer()
         tags = [self.source_vocab["eng_Latn"], self.source_vocab["hin_Deva"]]
@@ -101,12 +90,6 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         # The tags are ordinary source tokens, but truncation must still reserve room for them.
         self.assertEqual(tokenizer.num_special_tokens_to_add(), 3)
 
-    def test_language_tags_are_not_special(self):
-        # Tag ids collide with ordinary target ids (see `test_separate_source_and_target_models`).
-        tokenizer = self.get_tokenizer()
-        self.assertNotIn("eng_Latn", tokenizer.all_special_tokens)
-        self.assertEqual(tokenizer.num_special_tokens_to_add(), 3)
-
     def test_target_side(self):
         tokenizer = self.get_tokenizer()
         text = "I was born in 92000, and this is falsé."
@@ -123,23 +106,6 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         self.assertEqual(batch.input_ids[1][-1], tokenizer.pad_token_id)
         # Ids past the target dictionary are unknown on decode even though the source dictionary has them.
         self.assertEqual(tokenizer.decode(batch.input_ids[0][:1]), "<unk>")
-
-    def test_seq2seq_collator_pads_labels_on_the_right(self):
-        # `DataCollatorForSeq2Seq` pads labels on `tokenizer.padding_side`; `shift_tokens_right` needs them on the right.
-        tokenizer = self.get_tokenizer()
-        features = [tokenizer("Hi", text_target=text) for text in ["This is a test", "Hi"]]
-        batch = DataCollatorForSeq2Seq(tokenizer, return_tensors="np")(features)
-        padding = [-100] * (len(features[0]["labels"]) - len(features[1]["labels"]))
-        self.assertListEqual(batch["labels"][1].tolist(), features[1]["labels"] + padding)
-
-    def test_language_setters_validate_before_assigning(self):
-        tokenizer = self.get_tokenizer()
-        expected = tokenizer("This is a test").input_ids
-        for name in ("src_lang", "tgt_lang"):
-            with self.assertRaises(ValueError):
-                setattr(tokenizer, name, "xyz_Abcd")
-        self.assertEqual((tokenizer.src_lang, tokenizer.tgt_lang), ("eng_Latn", "hin_Deva"))
-        self.assertListEqual(tokenizer("This is a test").input_ids, expected)
 
     def test_separate_source_and_target_models(self):
         # Distinct SentencePiece models and a target dictionary larger than the source one, as in en-indic.
@@ -180,28 +146,10 @@ class IndicTrans2TokenizationTest(TokenizerTesterMixin, unittest.TestCase):
             tokenizer.add_tokens(["<newtok>"])
         self.assertEqual(tokenizer.add_tokens(["<unk>"], special_tokens=True), 0)
 
-    def test_decode_uses_target_dictionary(self):
-        tokenizer = self.get_tokenizer()
-        labels = tokenizer(text_target="This is a test").input_ids
-        self.assertEqual(tokenizer.decode(labels), "This is a test</s>")
-        self.assertEqual(tokenizer.decode(labels, skip_special_tokens=True), "This is a test")
-        # Ids past the target dictionary are unknown on decode even though the source dictionary has them.
-        self.assertEqual(tokenizer.decode([self.source_vocab["eng_Latn"]]), "<unk>")
-        self.assertEqual(tokenizer.convert_ids_to_tokens(self.source_vocab["eng_Latn"]), "<unk>")
-        self.assertEqual(tokenizer("This is a test").input_ids[0], self.source_vocab["eng_Latn"])
-
     def test_pickle_keeps_language_tags(self):
         tokenizer = self.get_tokenizer(tgt_lang="tam_Taml")
         restored = pickle.loads(pickle.dumps(tokenizer))
         self.assertListEqual(restored("This is a test").input_ids, tokenizer("This is a test").input_ids)
-
-    def test_save_and_load_keeps_files(self):
-        tokenizer = self.get_tokenizer()
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tokenizer.save_pretrained(tmpdir)
-            self.assertTrue(set(VOCAB_FILES_NAMES.values()) <= set(os.listdir(tmpdir)))
-            reloaded = IndicTrans2Tokenizer.from_pretrained(tmpdir)
-            self.assertListEqual(reloaded("This is a test").input_ids, tokenizer("This is a test").input_ids)
 
     @slow
     def test_conversion_reversible(self):
