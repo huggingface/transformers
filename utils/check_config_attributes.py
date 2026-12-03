@@ -350,6 +350,8 @@ SPECIAL_CASES_TO_ALLOW = {
     # Use the GLM-4-MoE implementation, which the auto mappings point to
     "SarvamMoEConfig": True,
     "Param2MoeConfig": True,
+    # Read by `generation_molmo3.py` (grounding head decoding), which this check does not scan
+    "Molmo3Config": ["seg_mask_id"],
 }
 
 # Common and important attributes, even if they do not always appear in the modeling files (can be a regex pattern)
