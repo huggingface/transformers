@@ -17,7 +17,10 @@ from dataclasses import dataclass
 import torch
 
 from .cache_utils import Cache, EncoderDecoderCache
-from .utils import ModelOutput
+from .utils import ModelOutput, logging
+
+
+logger = logging.get_logger(__name__)
 
 
 @dataclass
@@ -509,6 +512,55 @@ class Seq2SeqModelOutput(ModelOutput):
     encoder_attentions: tuple[torch.Tensor, ...] | None = None
 
 
+@dataclass
+class MultimodalEmbeddingOutput(ModelOutput):
+    """
+    Output of `get_{modality}_embeds` (`modality` in image / video / audio): the embeddings that replace the
+    modality's placeholder tokens in the language model's `inputs_embeds`, along with the outputs of the modality model
+    that produced them (`vision_model`, `audio_model`).
+
+    Args:
+        embeds (`torch.FloatTensor` of shape `(num_tokens, text_hidden_size)`):
+            Embeddings of the whole batch at the language model's width, concatenated in placeholder order: row `i`
+            replaces the `i`-th placeholder token.
+        num_tokens (`torch.LongTensor` of shape `(num_items,)`, *optional*):
+            Number of rows of `embeds` for each input item, in order. An item is what the inputs of
+            `get_{modality}_embeds` delimit: an image, video or audio, or for some models a part or a group of them
+            (a tile, a chunk, a slice of a frame, a sample). `embeds.split(num_tokens.tolist())` gives one tensor per
+            item.
+        hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True` is passed or when `config.output_hidden_states=True`):
+            Tuple of `torch.FloatTensor` (one for the output of the embeddings, if the model has an embedding layer, +
+            one for the output of each layer) of shape `(batch_size, sequence_length, hidden_size)`.
+
+            Hidden-states of the modality model at the output of each layer plus the optional initial embedding outputs.
+        attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
+            Tuple of `torch.FloatTensor` (one for each layer) of shape `(batch_size, num_heads, sequence_length,
+            sequence_length)`.
+
+            Attentions weights of the modality model after the attention softmax.
+        last_hidden_state (`torch.FloatTensor` of shape `(batch_size, sequence_length, hidden_size)`, *optional*):
+            Sequence of hidden-states at the output of the last layer of the modality model. Kept for backward
+            compatibility with the output of `get_{modality}_features`.
+    """
+
+    embeds: torch.FloatTensor | None = None
+    num_tokens: torch.LongTensor | None = None
+    hidden_states: tuple[torch.FloatTensor, ...] | None = None
+    attentions: tuple[torch.FloatTensor, ...] | None = None
+    last_hidden_state: torch.FloatTensor | None = None  # kept for BC, but does not really make sense here
+
+    @property
+    def pooler_output(self) -> tuple[torch.FloatTensor, ...] | torch.FloatTensor | None:
+        """Deprecated: per-item split of `embeds`, the format `get_{modality}_features` used to return."""
+        logger.warning_once(
+            "`pooler_output` of multimodal features is deprecated, use `embeds` (flat, all items) and "
+            "`num_tokens` (rows per item) instead."
+        )
+        if self.embeds is None or self.num_tokens is None:
+            return self.embeds
+        return self.embeds.split(self.num_tokens.tolist())
+
+
 # NOTE: lives here rather than in `utils/generic.py` so that subclassing `ModelOutput` (which registers a torch pytree
 # node) doesn't happen at `import transformers` time.
 class MultimodalModelOutput(ModelOutput):
@@ -549,14 +601,17 @@ class MultimodalBaseModelOutputWithPast(MultimodalModelOutput):
         attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
             Tuple of `torch.FloatTensor` (one for each layer) of shape `(batch_size, num_heads, sequence_length,
             sequence_length)`. Attention weights of the language model backbone, after the attention softmax.
-        image_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the image encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        image_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_image_embeds`: the image embeddings merged into `inputs_embeds` and the image encoder
+            outputs.
             `None` if no images were processed.
-        video_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the video encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        video_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_video_embeds`: the video embeddings merged into `inputs_embeds` and the video encoder
+            outputs.
             `None` if no videos were processed.
-        audio_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the audio encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        audio_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_audio_embeds`: the audio embeddings merged into `inputs_embeds` and the audio encoder
+            outputs.
             `None` if no audio was processed.
     """
 
@@ -564,9 +619,9 @@ class MultimodalBaseModelOutputWithPast(MultimodalModelOutput):
     cache: Cache | None = None
     hidden_states: tuple[torch.FloatTensor, ...] | None = None
     attentions: tuple[torch.FloatTensor, ...] | None = None
-    image_outputs: BaseModelOutputWithPooling | None = None
-    video_outputs: BaseModelOutputWithPooling | None = None
-    audio_outputs: BaseModelOutputWithPooling | None = None
+    image_outputs: MultimodalEmbeddingOutput | None = None
+    video_outputs: MultimodalEmbeddingOutput | None = None
+    audio_outputs: MultimodalEmbeddingOutput | None = None
 
 
 @dataclass
@@ -593,14 +648,17 @@ class MultimodalCausalLMOutputWithPast(MultimodalModelOutput):
         attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True` is passed or when `config.output_attentions=True`):
             Tuple of `torch.FloatTensor` (one for each layer) of shape `(batch_size, num_heads, sequence_length,
             sequence_length)`. Attention weights of the language model backbone, after the attention softmax.
-        image_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the image encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        image_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_image_embeds`: the image embeddings merged into `inputs_embeds` and the image encoder
+            outputs.
             `None` if no images were processed.
-        video_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the video encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        video_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_video_embeds`: the video embeddings merged into `inputs_embeds` and the video encoder
+            outputs.
             `None` if no videos were processed.
-        audio_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the audio encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        audio_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_audio_embeds`: the audio embeddings merged into `inputs_embeds` and the audio encoder
+            outputs.
             `None` if no audio was processed.
     """
 
@@ -609,9 +667,9 @@ class MultimodalCausalLMOutputWithPast(MultimodalModelOutput):
     cache: Cache | None = None
     hidden_states: tuple[torch.FloatTensor, ...] | None = None
     attentions: tuple[torch.FloatTensor, ...] | None = None
-    image_outputs: BaseModelOutputWithPooling | None = None
-    video_outputs: BaseModelOutputWithPooling | None = None
-    audio_outputs: BaseModelOutputWithPooling | None = None
+    image_outputs: MultimodalEmbeddingOutput | None = None
+    video_outputs: MultimodalEmbeddingOutput | None = None
+    audio_outputs: MultimodalEmbeddingOutput | None = None
 
 
 @dataclass
@@ -641,14 +699,17 @@ class MultimodalMoeBaseModelOutputWithPast(MultimodalModelOutput):
             Tuple of `torch.Tensor` (one for each sparse layer) of shape `(batch_size * sequence_length, num_experts)`.
             Raw router logits computed by the MoE routers. They can be used to compute a load-balancing loss or to
             inspect how tokens are dispatched to experts.
-        image_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the image encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        image_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_image_embeds`: the image embeddings merged into `inputs_embeds` and the image encoder
+            outputs.
             `None` if no images were processed.
-        video_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the video encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        video_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_video_embeds`: the video embeddings merged into `inputs_embeds` and the video encoder
+            outputs.
             `None` if no videos were processed.
-        audio_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the audio encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        audio_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_audio_embeds`: the audio embeddings merged into `inputs_embeds` and the audio encoder
+            outputs.
             `None` if no audio was processed.
     """
 
@@ -657,9 +718,9 @@ class MultimodalMoeBaseModelOutputWithPast(MultimodalModelOutput):
     hidden_states: tuple[torch.FloatTensor, ...] | None = None
     attentions: tuple[torch.FloatTensor, ...] | None = None
     router_logits: tuple[torch.Tensor] | None = None
-    image_outputs: BaseModelOutputWithPooling | None = None
-    video_outputs: BaseModelOutputWithPooling | None = None
-    audio_outputs: BaseModelOutputWithPooling | None = None
+    image_outputs: MultimodalEmbeddingOutput | None = None
+    video_outputs: MultimodalEmbeddingOutput | None = None
+    audio_outputs: MultimodalEmbeddingOutput | None = None
 
 
 @dataclass
@@ -694,14 +755,17 @@ class MultimodalMoeCausalLMOutputWithPast(MultimodalModelOutput):
             Tuple of `torch.Tensor` (one for each sparse layer) of shape `(batch_size * sequence_length, num_experts)`.
             Raw router logits computed by the MoE routers. They can be used to compute a load-balancing loss or to
             inspect how tokens are dispatched to experts.
-        image_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the image encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        image_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_image_embeds`: the image embeddings merged into `inputs_embeds` and the image encoder
+            outputs.
             `None` if no images were processed.
-        video_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the video encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        video_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_video_embeds`: the video embeddings merged into `inputs_embeds` and the video encoder
+            outputs.
             `None` if no videos were processed.
-        audio_outputs (`BaseModelOutputWithPooling`, *optional*):
-            Output of the audio encoder: `last_hidden_state`, `pooler_output`, `hidden_states` and `attentions`.
+        audio_outputs (`MultimodalEmbeddingOutput`, *optional*):
+            Output of `get_audio_embeds`: the audio embeddings merged into `inputs_embeds` and the audio encoder
+            outputs.
             `None` if no audio was processed.
     """
 
@@ -712,9 +776,9 @@ class MultimodalMoeCausalLMOutputWithPast(MultimodalModelOutput):
     hidden_states: tuple[torch.Tensor, ...] | None = None
     attentions: tuple[torch.Tensor, ...] | None = None
     router_logits: tuple[torch.Tensor] | None = None
-    image_outputs: BaseModelOutputWithPooling | None = None
-    video_outputs: BaseModelOutputWithPooling | None = None
-    audio_outputs: BaseModelOutputWithPooling | None = None
+    image_outputs: MultimodalEmbeddingOutput | None = None
+    video_outputs: MultimodalEmbeddingOutput | None = None
+    audio_outputs: MultimodalEmbeddingOutput | None = None
 
 
 @dataclass
