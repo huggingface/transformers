@@ -21,7 +21,6 @@ if is_torch_available():
 
 from ..core_model_loading import ConversionOps, _IdentityOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
-from .hub_kernels import lazy_load_kernel
 
 
 logger = logging.get_logger(__name__)
@@ -427,12 +426,8 @@ class Mxfp4GptOssMLP(nn.Module):
         self.experts = experts
 
     def forward(self, hidden_states):
-        device_type = hidden_states.device.type
-        # Triton has no CPU backend, and MegaBlocks is faster on XPU
-        if device_type in ("cpu", "xpu") and (megablocks := lazy_load_kernel("megablocks")) is not None:
-            layers = megablocks.layers
-            layer = layers.CPUMegaBlocksMoeMLP if device_type == "cpu" else layers.MegaBlocksMoeMLP
-            return layer.forward(self, hidden_states)
+        if megablocks_kernel is not None and hidden_states.device.type in ("cpu", "xpu"):
+            return megablocks_moe_forward(self, hidden_states)
         batch_size = hidden_states.shape[0]
         hidden_states = hidden_states.reshape(-1, self.router.hidden_dim)
         if getattr(self.experts, "_is_hooked", False):
@@ -448,6 +443,16 @@ class Mxfp4GptOssMLP(nn.Module):
             routed_out = self.experts.forward_routed(hidden_states, routing_data, gather_idx, scatter_idx)
         routed_out = routed_out.reshape(batch_size, -1, self.router.hidden_dim)
         return routed_out, router_logits
+
+
+megablocks_kernel = None
+
+
+def megablocks_moe_forward(module, hidden_states):
+    """Run an MXFP4 MoE layer with the MegaBlocks kernel: `CPUMegaBlocksMoeMLP` on CPU, `MegaBlocksMoeMLP` on XPU."""
+    layers = megablocks_kernel.layers
+    layer = layers.CPUMegaBlocksMoeMLP if hidden_states.device.type == "cpu" else layers.MegaBlocksMoeMLP
+    return layer.forward(module, hidden_states)
 
 
 def dequantize_convertops(blocks, scales, dtype):
@@ -520,10 +525,13 @@ def replace_with_mxfp4_linear(model, quantization_config=None, modules_to_not_co
         return model
 
     from ..models.gpt_oss.modeling_gpt_oss import GptOssMLP
-    from .hub_kernels import get_kernel
+    from .hub_kernels import get_kernel, lazy_load_kernel
 
-    global triton_kernels_hub
+    global triton_kernels_hub, megablocks_kernel
     triton_kernels_hub = get_kernel("kernels-community/gpt-oss-triton-kernels", version=1)
+    # Triton has no CPU backend, and MegaBlocks is faster on XPU
+    if (get_current_accelerator() or torch.device("cpu")).type in ("cpu", "xpu"):
+        megablocks_kernel = lazy_load_kernel("megablocks")
 
     has_been_replaced = False
     for module_name, module in list(model.named_modules()):
