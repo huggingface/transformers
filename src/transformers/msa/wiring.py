@@ -175,7 +175,9 @@ class BlockEntry:
         return d
 
     @staticmethod
-    def parse(raw: str | dict) -> "BlockEntry":
+    def parse(raw: str | dict, _depth: int = 0) -> "BlockEntry":
+        if _depth > 100:
+            raise ValueError("MSA block tree nested deeper than 100 levels — rejected")
         if isinstance(raw, str):
             return BlockEntry(base_class=raw)
         reserved = {"base", "class", "file", "variants", "forward", "returns", "overrides"}
@@ -304,6 +306,22 @@ class WiringSpec:
 # Resolution
 # ─────────────────────────────────────────────────────────────
 
+def _validate_block_class(cls, class_name: str) -> type:
+    """A block must be a class, and an nn.Module subclass."""
+    import inspect as _inspect
+    import torch.nn as _nn
+
+    if not _inspect.isclass(cls):
+        raise ValueError(
+            f"Block '{class_name}' resolved to {type(cls).__name__}, not a class"
+        )
+    if not issubclass(cls, _nn.Module):
+        raise ValueError(
+            f"Block '{class_name}' is not an nn.Module subclass"
+        )
+    return cls
+
+
 def resolve_block_class(canonical_name: str, spec: WiringSpec | None = None, user_module=None) -> type:
     if spec is not None:
         entry = spec._blocks.get(canonical_name)
@@ -312,14 +330,14 @@ def resolve_block_class(canonical_name: str, spec: WiringSpec | None = None, use
             if user_module is not None:
                 cls = getattr(user_module, class_name, None)
                 if cls is not None:
-                    return cls
+                    return _validate_block_class(cls, class_name)
             for module_path in _BASE_MODULE.values():
                 import importlib
                 try:
                     mod = importlib.import_module(module_path)
                     cls = getattr(mod, class_name, None)
                     if cls is not None:
-                        return cls
+                        return _validate_block_class(cls, class_name)
                 except (ImportError, AttributeError):
                     continue
             raise ValueError(f"Cannot resolve class '{class_name}' for '{canonical_name}'")
@@ -345,21 +363,26 @@ def verify_user_block_hash(repo_path: str | Path, expected_hash: str) -> bool:
     return actual == expected_hash
 
 
-def load_user_module(repo_path: str | Path, expected_hash: str | None = None):
+def load_user_module(repo_path: str | Path, expected_hash: str):
     import importlib.util, sys
     repo_path = Path(repo_path)
     block_file = repo_path / "user_block.py"
     if not block_file.exists():
         return None
 
-    # Verify hash if provided
-    if expected_hash is not None:
-        if not verify_user_block_hash(repo_path, expected_hash):
-            raise ImportError(
-                f"user_block.py hash mismatch! Expected {expected_hash[:16]}..., "
-                f"got {hash_user_block(block_file)[:16]}... "
-                f"The file may have been tampered with."
-            )
+    # Integrity is mandatory: without the pinned hash there is no guarantee
+    # that the bytes executed are the bytes that were reviewed.
+    if not expected_hash:
+        raise ImportError(
+            "load_user_module() requires the pinned `msa.hash` from config.json — "
+            "refusing to execute an unverified user_block.py"
+        )
+    if not verify_user_block_hash(repo_path, expected_hash):
+        raise ImportError(
+            f"user_block.py hash mismatch! Expected {expected_hash[:16]}..., "
+            f"got {hash_user_block(block_file)[:16]}... "
+            f"The file may have been tampered with."
+        )
 
     from .safety_checker import check_user_block_file
     report = check_user_block_file(str(block_file))

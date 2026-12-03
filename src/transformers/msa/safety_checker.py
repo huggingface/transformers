@@ -429,10 +429,25 @@ def _scan_load_path_hooks(tree: ast.Module) -> SafetyReport:
     """
     report = SafetyReport(file_path="<ast>", passed=True)
 
+    def _all_class_stmts(body: list[ast.stmt]):
+        """Yield every statement in a class body, descending into compound
+        statements (if / try / with / for / while) and nested classes.
+        A hook hidden behind `if True:` is otherwise invisible."""
+        for s in body:
+            yield s
+            if isinstance(s, ast.ClassDef):
+                yield from _all_class_stmts(s.body)
+            elif isinstance(s, (ast.If, ast.For, ast.While, ast.With, ast.Try)):
+                yield from _all_class_stmts(getattr(s, "body", []))
+                yield from _all_class_stmts(getattr(s, "orelse", []))
+                for handler in getattr(s, "handlers", []):
+                    yield from _all_class_stmts(handler.body)
+                yield from _all_class_stmts(getattr(s, "finalbody", []))
+
     for node in ast.iter_child_nodes(tree):
         if not isinstance(node, ast.ClassDef):
             continue
-        for stmt in node.body:
+        for stmt in _all_class_stmts(node.body):
             # ── Forbidden method definitions ──
             if isinstance(stmt, ast.FunctionDef) and stmt.name in _FORBIDDEN_METHOD_OVERRIDES:
                 report.errors.append(
@@ -632,6 +647,32 @@ def _extract_params_from_ast(forward_node: ast.FunctionDef) -> set[str]:
 # Dangerous builtins (redundant with _BANNED_BUILTINS but kept for clarity in _DANGEROUS_BUILTINS references)
 _DANGEROUS_BUILTINS = _BANNED_BUILTINS.copy()
 
+# ── Frame / closure / introspection access ──
+# These names reach the interpreter's own frames and globals without any of
+# the primitives above: inspect.currentframe().f_builtins["open"], or
+# func.__globals__["__builtins__"], both yield open() without an import.
+_DANGEROUS_INTROSPECTION_ATTRS: set[str] = {
+    "__globals__", "__builtins__", "__dict__", "__subclasses__", "__bases__",
+    "__mro__", "__code__", "__closure__", "__self__", "__func__", "__wrapped__",
+    "f_builtins", "f_globals", "f_locals", "f_back", "gi_frame", "cr_frame",
+    "tb_frame", "co_code", "co_consts", "currentframe", "getframeinfo",
+    "methodcaller", "attrgetter", "itemgetter", "partial", "reduce",
+}
+
+# Attribute-name strings: `operator.methodcaller("__subclasses__")` and
+# `getattr(obj, "__globals__")` pass the capability as a plain string.
+_DANGEROUS_ATTR_STRINGS: set[str] = {
+    "__subclasses__", "__globals__", "__builtins__", "__bases__", "__mro__",
+    "__code__", "__closure__", "system", "popen", "exec", "eval", "open",
+    "spawn", "fork", "remove", "unlink", "rmtree", "hf_hub_download",
+    "cached_file", "load_file", "from_file",
+}
+
+# Modules that exist purely to reach those primitives.
+_BANNED_INTROSPECTION_MODULES: set[str] = {
+    "inspect", "operator", "types", "gc", "sys", "builtins", "weakref",
+}
+
 # Attribute access patterns that are suspicious.
 _DANGEROUS_ATTR_CHAINS: tuple[tuple[str, ...], ...] = (
     ("object", "__subclasses__"),
@@ -763,18 +804,33 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
                     return True
         return False
 
+    _depth = [0]
+
     def _check_node(node: ast.AST, context: str) -> None:
+        # Depth guard: a pathological chain must be reported, not crash the
+        # checker with RecursionError.
+        _depth[0] += 1
+        if _depth[0] > 200:
+            _depth[0] -= 1
+            report.errors.append(f"{context}: expression nested deeper than 200 levels — rejected")
+            return
+        try:
+            _check_node_inner(node, context)
+        finally:
+            _depth[0] -= 1
+
+    def _check_node_inner(node: ast.AST, context: str) -> None:
         # ── Assignments: track aliases of dangerous builtins ──
         if isinstance(node, ast.Assign):
             for target in node.targets:
+                # Alias tracking: f = open  ->  f is dangerous
                 if isinstance(target, ast.Name):
-                    if isinstance(node.value, ast.Name):
-                        if node.value.id in _DANGEROUS_BUILTINS:
-                            dangerous_aliases.add(target.id)
-                            report.errors.append(
-                                f"{context}: '{target.id} = {node.value.id}' — "
-                                f"aliasing dangerous builtin not allowed"
-                            )
+                    if isinstance(node.value, ast.Name) and node.value.id in _DANGEROUS_BUILTINS:
+                        dangerous_aliases.add(target.id)
+                        report.errors.append(
+                            f"{context}: '{target.id} = {node.value.id}' — "
+                            f"aliasing dangerous builtin not allowed"
+                        )
                     # Detect monkey-patching: torch.xxx = something, nn.Module.__init__ = ...
                     if isinstance(target, ast.Attribute):
                         chain = _resolve_attr_chain(target)
@@ -906,6 +962,19 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
 
             _check_node(node.value, context)
             return
+
+        # ── Introspection attribute access: func.__globals__, frame.f_builtins ──
+        if isinstance(node, ast.Attribute) and node.attr in _DANGEROUS_INTROSPECTION_ATTRS:
+            report.errors.append(
+                f"{context}: '{node.attr}' attribute access — introspection not allowed"
+            )
+
+        # ── String literal naming a capability (operator.methodcaller("__subclasses__")) ──
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in _DANGEROUS_ATTR_STRINGS:
+                report.errors.append(
+                    f"{context}: string literal '{node.value}' names a restricted capability — not allowed"
+                )
 
         # ── Recursively walk children ──
         for child in ast.iter_child_nodes(node):
