@@ -36,7 +36,6 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 
 from check_config_docstrings import CONFIG_CLASSES_TO_IGNORE_FOR_DOCSTRING_CHECKPOINT_CHECK, _re_checkpoint
-from huggingface_hub.errors import EntryNotFoundError, GatedRepoError, RepositoryNotFoundError
 
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING, CONFIG_MAPPING_NAMES
 
@@ -297,16 +296,20 @@ def compare_defaults(result: ConfigCheckResult, default_config, config_cls) -> C
     try:
         hub_config = config_cls.from_pretrained(result.checkpoint)
         hub_config = hub_config.to_diff_dict()
-    except GatedRepoError:  # must come before RepositoryNotFoundError, it's a subclass
-        result.status = CheckStatus.GATED_REPO
-        return result
-    except (RepositoryNotFoundError, EntryNotFoundError):
-        result.status = CheckStatus.CONFIG_NOT_FOUND
-        return result
+    # Check error message rather tha error type because from_pretrained always
+    # raises an OSError
     except Exception as error:
-        result.status = CheckStatus.FETCH_ERROR
-        result.detail = repr(error)[:200]
-        return result
+        error = repr(error)
+        if "gated repo" in error:
+            result.status = CheckStatus.GATED_REPO
+            return result
+        elif "is not a local folder and is not a valid model identifier" in error:
+            result.status = CheckStatus.CONFIG_NOT_FOUND
+            return result
+        else:
+            result.status = CheckStatus.FETCH_ERROR
+            result.detail = error[:200]
+            return result
 
     result.diffs = find_config_diffs(default_config, hub_config)
     result.status = CheckStatus.MISMATCH if result.diffs else CheckStatus.MATCH
