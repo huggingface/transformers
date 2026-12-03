@@ -170,6 +170,10 @@ class Qwen4TextConfig(PreTrainedConfig):
         if self.intermediate_size <= 0:
             raise ValueError(f"intermediate_size must be > 0, got {self.intermediate_size}.")
 
+    @property
+    def index_group_size(self) -> int:
+        return self.indexer_compress_ratio
+
 
 @auto_docstring(checkpoint="Qwen/Qwen4")
 @strict

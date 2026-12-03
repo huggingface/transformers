@@ -166,6 +166,10 @@ URLS_FOR_TESTING_DATA = [
     "https://huggingface.co/datasets/hf-internal-testing/test-videos/resolve/main/golden_gate_64x64.jpg",
     "https://huggingface.co/datasets/hf-internal-testing/test-videos/resolve/main/statue_of_liberty_64x64.jpg",
     "https://huggingface.co/datasets/hf-internal-testing/test-videos/resolve/main/view_64x64.jpg",
+    "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/astronaut.png",
+    "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/chelsea.png",
+    "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/coffee.png",
+    "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/rocket.jpg",
 ]
 
 
