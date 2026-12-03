@@ -18,13 +18,19 @@ import unittest
 from parameterized import parameterized
 
 from transformers import is_torch_available
-from transformers.testing_utils import require_torch, torch_device
+from transformers.testing_utils import cleanup, require_torch, slow, torch_device
 
 
 if is_torch_available():
     import torch
 
-    from transformers import HyperNix0xV32Config, HyperNix0xV32ForCausalLM, HyperNix0xV32Model
+    from transformers import (
+        AutoTokenizer,
+        HyperNix0xV3ForCausalLM,
+        HyperNix0xV32Config,
+        HyperNix0xV32ForCausalLM,
+        HyperNix0xV32Model,
+    )
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
@@ -141,3 +147,25 @@ class HyperNix0xV32ModelTest(CausalLMModelTest, unittest.TestCase):
         # Positions 1..4 still see token 0 in their window; position 5 does not, and position 6 (whose window
         # starts at 3) is the first to see chunk 0 (tokens 0-1) as a summary.
         self.assertFalse(torch.allclose(a[0, 6], b[0, 6]))
+
+
+@require_torch
+class HyperNix0xV32IntegrationTest(unittest.TestCase):
+    # hyperNix.4-nano's trained V3 layers, re-laid out as HyperNix0xV32: it computes the same function as the V3 checkpoint
+    checkpoint = "ray0rf1re/hyperNix.4-nano-v3-2-hf"
+    v3_checkpoint = "ray0rf1re/hyperNix.4-nano-hf"
+
+    def tearDown(self):
+        cleanup(torch_device, gc_collect=True)
+
+    @slow
+    def test_logits_match_v3(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.checkpoint)
+        input_ids = tokenizer("The tide pool is full of small creatures that", return_tensors="pt").input_ids.to(
+            torch_device
+        )
+        model = HyperNix0xV32ForCausalLM.from_pretrained(self.checkpoint, dtype=torch.float32).to(torch_device).eval()
+        v3 = HyperNix0xV3ForCausalLM.from_pretrained(self.v3_checkpoint, dtype=torch.float32).to(torch_device).eval()
+        with torch.no_grad():
+            logits, expected = model(input_ids).logits, v3(input_ids).logits
+        torch.testing.assert_close(logits, expected, rtol=0, atol=2e-4)
