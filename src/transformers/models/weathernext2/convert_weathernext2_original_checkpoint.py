@@ -13,20 +13,16 @@
 # limitations under the License.
 """Converts an original WeatherNext 2 checkpoint to the Transformers format.
 
-The upstream checkpoints are Haiku parameter trees saved as `.npz`, published alongside a Fiddle
-JSON config that carries both the architecture hyper-parameters and the normalization statistics.
-Both live in a public bucket:
+The source checkpoint is a Haiku `.npz` with a matching Fiddle JSON config. To convert a Hub
+repository containing one of each at its root:
 
 ```bash
-BASE=https://storage.googleapis.com/dm_graphcast/weathernext2
-curl -o params.npz  "$BASE/params/WeatherNextCyclones_Mini_%3C2024.npz"
-curl -o config.json "$BASE/configs/WeatherNextCyclones_Mini.json"   # or take it from the repo
-
-python src/transformers/models/weathernext2/convert_weathernext2_original_checkpoint.py \
-    --checkpoint_path params.npz \
-    --fiddle_config_path config.json \
+python -m transformers.models.weathernext2.convert_weathernext2_original_checkpoint \
+    --repo_id kashif/weathernext2-mini-jax \
     --output_dir weathernext2-mini
 ```
+
+For local source files, pass `--checkpoint_path` and `--fiddle_config_path`.
 
 Two structural differences are worth knowing about:
 
@@ -50,6 +46,7 @@ import numpy as np
 import scipy.sparse as sp
 import torch
 import trimesh
+from huggingface_hub import HfApi, hf_hub_download
 from scipy.sparse.csgraph import reverse_cuthill_mckee
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -783,10 +780,29 @@ def geometry_state_dict(
     return {f"model.geometry.{name}": torch.as_tensor(value) for name, value in tensors.items()}
 
 
+def download_source(repo_id: str, revision: str | None) -> tuple[str, str]:
+    info = HfApi().model_info(repo_id, revision=revision)
+    root_files = [file.rfilename for file in info.siblings if "/" not in file.rfilename]
+    checkpoints = [name for name in root_files if name.endswith(".npz")]
+    configs = [name for name in root_files if name.endswith(".json")]
+    if len(checkpoints) != 1 or len(configs) != 1:
+        raise ValueError(
+            f"{repo_id} must have one .npz checkpoint and one Fiddle .json config at its root. "
+            "For a different layout, download the desired files and pass --checkpoint_path and --fiddle_config_path."
+        )
+    return (
+        hf_hub_download(repo_id, checkpoints[0], revision=info.sha),
+        hf_hub_download(repo_id, configs[0], revision=info.sha),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint_path", required=True, help="Original `.npz` parameter file.")
-    parser.add_argument("--fiddle_config_path", required=True, help="Matching Fiddle JSON config.")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--repo_id", help="Hub repo with the original .npz checkpoint and matching Fiddle config.")
+    source.add_argument("--checkpoint_path", help="Local original .npz checkpoint.")
+    parser.add_argument("--revision", help="Source Hub revision. Defaults to main.")
+    parser.add_argument("--fiddle_config_path", help="Local Fiddle JSON config. Required with --checkpoint_path.")
     parser.add_argument("--output_dir", required=True, help="Where to save the converted model.")
     parser.add_argument(
         "--grid_latitudes", type=int, default=None, help="Defaults to 181 for the 1 degree mini model."
@@ -796,11 +812,22 @@ def main():
     parser.add_argument("--push_to_hub", default=None, help="Optional Hub repository id.")
     args = parser.parse_args()
 
-    archive = np.load(args.checkpoint_path, allow_pickle=True)
-    params = {key[len(PARAM_PREFIX) :]: archive[key] for key in archive.files if key.startswith(PARAM_PREFIX)}
+    if args.repo_id:
+        if args.fiddle_config_path:
+            parser.error("--fiddle_config_path is only used with --checkpoint_path")
+        checkpoint_path, fiddle_config_path = download_source(args.repo_id, args.revision)
+    else:
+        if not args.fiddle_config_path:
+            parser.error("--checkpoint_path requires --fiddle_config_path")
+        if args.revision:
+            parser.error("--revision requires --repo_id")
+        checkpoint_path, fiddle_config_path = args.checkpoint_path, args.fiddle_config_path
+
+    with np.load(checkpoint_path, allow_pickle=False) as archive:
+        params = {key[len(PARAM_PREFIX) :]: archive[key] for key in archive.files if key.startswith(PARAM_PREFIX)}
     print(f"Loaded {len(params)} parameter arrays ({sum(v.size for v in params.values()) / 1e6:.1f}M values).")
 
-    fiddle = load_fiddle_config(args.fiddle_config_path)
+    fiddle = load_fiddle_config(fiddle_config_path)
     # The mini model is trained at 1 degree, the rest at 0.25.
     is_mini = fiddle["predictor_kwargs"]["noisy_function_kwargs"]["mesh_num_splits"] < 6
     grid_latitudes = args.grid_latitudes or (181 if is_mini else 721)
