@@ -315,7 +315,11 @@ class HyperNix0xV33PackedStore:
             self.order = self.quantizer.channels(x)
         new = self.quantizer.quantize(x.detach(), self.order)
         if self.parts:
-            new = [{k: torch.cat([old[k], part[k]], 2) for k in part} for old, part in zip(self.parts, new)]
+            # The quantizer sets each tensor's dtype (codes uint8, norms float16): keep it, whatever the old parts hold
+            new = [
+                {k: torch.cat([old[k].to(part[k].dtype), part[k]], 2) for k in part}
+                for old, part in zip(self.parts, new)
+            ]
         self.parts = new
 
     def read(self) -> torch.Tensor | None:
