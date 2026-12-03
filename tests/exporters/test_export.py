@@ -170,6 +170,11 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "`decompose_prefill_decode` can't capture the full generate path reliably, causing flaky "
             "CUDAGraphs / export failures. TODO: handle in a follow-up PR."
         ),
+        "Molmo3ForConditionalGeneration": (
+            "With images, `generate()` passes a `Molmo3GroundingState` (mutable per-row Python state, read back "
+            "by `prepare_inputs_for_generation` at each decode step) to `forward`; `torch.export` can't take it "
+            "as an input."
+        ),
     },
     # Every backend, dynamic-shape only.
     "dynamic": {

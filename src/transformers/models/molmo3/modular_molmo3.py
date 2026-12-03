@@ -57,6 +57,7 @@ from ...utils import (
 )
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import no_inherit_decorator
+from ...utils.import_utils import requires
 from ...video_utils import VideoInput, VideoMetadata, get_video_size, make_batched_videos
 from ..llama.modeling_llama import LlamaDecoderLayer
 from ..molmo2.configuration_molmo2 import (
@@ -1634,6 +1635,7 @@ def get_image_position_ids(
 
 # Not a Molmo2Processor: Molmo3 has a single prompt format, and adds grounding
 @auto_docstring
+@requires(backends=("torch",))
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
     return_mm_token_type_ids = True
