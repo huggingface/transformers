@@ -474,9 +474,10 @@ class MiniMaxM3VLIndexer(nn.Module):
         scores = scores.masked_fill(~visible[:, None], float("-inf"))
 
         # Max-pool scores within each block.
-        if pad := -k_len % self.block_size:
+        num_blocks = -(-k_len // self.block_size)
+        if pad := num_blocks * self.block_size - k_len:
             scores = F.pad(scores, (0, pad), value=float("-inf"))
-        block_scores = scores.unflatten(-1, (-1, self.block_size)).amax(dim=-1)
+        block_scores = scores.unflatten(-1, (num_blocks, self.block_size)).amax(dim=-1)
 
         # Prioritize local blocks that contain at least one valid key.
         if self.local_blocks > 0:

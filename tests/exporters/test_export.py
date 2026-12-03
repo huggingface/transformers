@@ -198,13 +198,6 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
         "SeamlessM4TForSpeechToText": "Same `SymBool` `is_causal` as `SeamlessM4TForSpeechToSpeech`.",
         "SeamlessM4Tv2ForSpeechToSpeech": "Same `SymBool` `is_causal` as `SeamlessM4TForSpeechToSpeech`.",
         "SeamlessM4Tv2ForSpeechToText": "Same `SymBool` `is_causal` as `SeamlessM4TForSpeechToSpeech`.",
-        "MiniMaxM3VLModel": (
-            "Dynamic-shape export raises a symbolic shape constraint assertion "
-            "(`Expected a constraint on s29 instead of on 11`)."
-        ),
-        "MiniMaxM3SparseForConditionalGeneration": "Same as `MiniMaxM3VLModel`.",
-        "MiniMaxM3VLTextModel": "Same as `MiniMaxM3VLModel`.",
-        "MiniMaxM3VLForCausalLM": "Same as `MiniMaxM3VLModel`.",
     },
     # Generate path, dynamic-shape only — the multi-token decode (`_merge_decode_calls`) that keeps the
     # query axis symbolic. Backend-agnostic (it's in the shared decomposition). Static generate, which
@@ -364,18 +357,6 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
         "Swinv2Backbone": "Same `timeout` failure as `BigBirdModel`.",
         "Swinv2ForImageClassification": "Same `timeout` failure as `BigBirdModel`.",
         "Swinv2ForMaskedImageModeling": "Same `timeout` failure as `BigBirdModel`.",
-    },
-    # ONNX, static-shape only.
-    "onnx.static": {
-        "HYV4Model": ("ONNX Runtime rejects the exported graph due to missing node inputs."),
-        "HYV4ForCausalLM": "Same invalid ONNX graph as `HYV4Model`.",
-        "MistralLarge4Model": "Same invalid ONNX graph as `HYV4Model`.",
-        "MistralLarge4ForCausalLM": "Same invalid ONNX graph as `HYV4Model`.",
-    },
-    # ONNX, generation with a static cache.
-    "onnx.static-cache": {
-        "HYV4ForCausalLM": "Same invalid ONNX graph as under static shapes.",
-        "MistralLarge4ForCausalLM": "Same invalid ONNX graph as under static shapes.",
     },
     # ExecuTorch — lowering failures grouped by root cause; see the first entry of each
     # `Same ... as` chain for the full description.
