@@ -101,6 +101,10 @@ IGNORE_KEYS = {
     "problem_type",
 }
 
+# NOTE: skip your model from being checked ONLY if the repo is gated/404 due to day-0 release
+# otherwise fix the defaults in your config's code
+MODELS_TO_ALLOW = []
+
 _re_date = re.compile(re.escape("contributed to Hugging Face Transformers on ") + r"(\d{4}-\d{2}-\d{2})")
 
 
@@ -293,6 +297,10 @@ def run_checks(model_types, num_workers):
     pending_jobs = []
 
     for model_type in model_types:
+        # skip models that can't be tested, e.g. day0 releases
+        if model_type in MODELS_TO_ALLOW:
+            continue
+
         result, default_config = prepare_config_check(model_type)
         if default_config is None:
             skipped_results.append(result)
