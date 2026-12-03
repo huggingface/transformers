@@ -92,7 +92,7 @@ experts.1.w3.weight  ─┘
 
 ### Composite models (e.g., vision-language)
 
-A `PreTrainedModel` may contain other `PreTrainedModel` sub-modules. Each sub-model can have its own conversion mapping, registered against either its class name or its `model_type`. When the parent model is loaded, [`get_model_conversion_mapping`] walks the sub-models in depth-first order, collects their mappings, and **automatically scopes** each transform to the path of its sub-module via `scope_prefix`.
+A `PreTrainedModel` may contain other `PreTrainedModel` sub-modules. Each sub-model can have its own conversion mapping, registered against either its class name or its `model_type`. When the parent model is loaded, [`get_model_conversion_mapping`] walks the sub-models in depth-first order, collects their mappings, and **automatically scopes** each transform to the path of its sub-module via `scope`.
 
 ```
 Composite model:                              Per-submodel mappings (auto-scoped):
@@ -101,7 +101,7 @@ LlavaForConditionalGeneration
 └── language_model: LlamaForCausalLM   →     LlamaForCausalLM mapping  (scope="language_model")
 ```
 
-`scope_prefix` is the dotted path of the sub-module (`"vision_model"`, `"language_model.model"`, etc.). A scoped transform only fires on keys that start with `f"{scope_prefix}."`; the prefix is stripped before pattern matching and re-attached after substitution, so each sub-model's mapping is written *relative to the sub-model*, exactly as if it were the root.
+`scope` is the dotted path of the sub-module (`"model.vision_tower."`, `"model.language_model."`, etc.), set once when the mapping is collected. A scoped transform only fires on keys starting with it; the prefix is stripped before pattern matching and re-attached after substitution, so each sub-model's mapping is written *relative to the sub-model*, exactly as if it were the root. A base-model checkpoint stores its keys without the root's `base_model_prefix`; the loader retries the prefixed key when the unprefixed one does not map to the model. Root transforms are written in absolute keys and stay unscoped.
 
 ## Architecture
 
@@ -126,7 +126,7 @@ The base class that handles pattern matching and tensor collection:
 
 - **Pattern compilation**: Source patterns are full regular expressions matched with `re.search()`. The `*` wildcard matches any indexable component and groups all matches together for batch operations.
 - **Capturing groups & backreferences**: Capturing groups in source patterns can be referenced as `\1`, `\2`, ... in target patterns to preserve substrings (e.g. layer indices) across the rename.
-- **Scoping**: `scope_prefix` (set automatically per sub-model by [`get_model_conversion_mapping`]) restricts the transform to keys under that path. The prefix is stripped before matching and re-attached after substitution.
+- **Scoping**: `scope` (set automatically per sub-model by [`get_model_conversion_mapping`]) restricts the transform to keys under that path. The prefix is stripped before matching and re-attached after substitution.
 - **Key renaming**: `rename_source_key()` applies the regex (with scope handling) and returns `(renamed_key, source_pattern)` so the loader knows which converter, if any, claimed the key.
 - **Tensor collection**: `add_tensor()` accumulates resolved tensors (or `Future`s) under their `source_pattern` so that all tensors needed by a single conversion (e.g. all MoE expert weights) are batched together before the operation chain runs.
 - **Reversibility**: `reverse_transform()` swaps source ↔ target patterns and inverts each operation, so the same list reversed drives saving.
@@ -144,11 +144,11 @@ WeightRenaming("LayerNorm.gamma", "LayerNorm.weight")
 WeightRenaming(".block_sparse_moe.", ".mlp.")
 ```
 
-[`PrefixChange`] is a higher-level wrapper around [`WeightRenaming`] for the common case of stripping or adding an entire path component. The optional `model_prefix` scopes the operation to keys under that namespace:
+[`PrefixChange`] is a higher-level wrapper around [`WeightRenaming`] for the common case of stripping or adding an entire path component. Its patterns are relative to `scope`, which the compiled regex keeps outside of the match, so the namespace is preserved:
 
 ```py
 # "model.layers.bad_prefix.weight" → "model.layers.weight"
-PrefixChange(prefix_to_remove="bad_prefix", model_prefix="model.layers")
+PrefixChange(prefix_to_remove="bad_prefix", scope="model.layers.")
 # "layers.0.weight" → "model.layers.0.weight"
 PrefixChange(prefix_to_add="model")
 ```
@@ -329,10 +329,10 @@ After Concatenate(dim=1):
 
 ### Pattern matching rules
 
-- Source patterns are full regexes evaluated with `re.search()`. `^` anchors to the start of the **scoped** key (after `scope_prefix` stripping).
+- Source patterns are full regexes evaluated with `re.search()`. `^` anchors to the start of the **scoped** key (after the scope prefix is stripped).
 - `*` is a per-index wildcard that collects all matching tensors under the same source pattern (preserving checkpoint order for correct concatenation).
 - Capturing groups in source patterns can be referenced as `\1`, `\2`, ... in target patterns to keep parts of the original key (e.g. layer indices).
-- Scoped transforms (`scope_prefix` set) only match keys that start with `f"{scope_prefix}."`.
+- Scoped transforms (`scope` set) only match keys that start with that prefix.
 
 ## Registering a conversion mapping
 
@@ -366,10 +366,8 @@ Custom code models are skipped before any lookup happens. A sub-model counts as 
 For each sub-model that clears the custom code filter:
 
 1. **Class-name lookup is tried first**, then `model_type`. If both are registered for the same module, the **class-name mapping wins** and the `model_type` one is ignored for that module — this lets a task head (e.g. `LlavaForConditionalGeneration`) override the shared `model_type` baseline (`"llava"`).
-2. The selected mapping has `scope_prefix` set to the sub-module's dotted path (`""` for the root).
-3. **Ancestor-based deduplication** decides whether to keep the mapping:
-   - If an **ancestor** path has already claimed the same identifier (class name or `model_type`), the sub-module is **skipped** — the ancestor's unscoped or higher-scoped mapping already covers this subtree.
-   - If only a **sibling** has claimed it, the sub-module is **kept** with its own `scope_prefix`. Each sibling gets its own scoped mapping.
+2. The selected mapping has `scope` set to the sub-module's dotted path (`None` for the root).
+3. A sub-module that only resolves through the **same `model_type` as the root** is **skipped**: the root already applied that mapping, and re-applying it under the child's `scope` would transform the keys the root has just renamed a second time. A sub-model with its own class mapping is **kept** with its own `scope`; each sibling gets its own scoped mapping.
 
 The class-name and `model_type` seen-lists are tracked separately, with one subtlety: when a module is matched **via its class name**, its `model_type` is *not* added to the seen-list. This is so that other modules sharing the same `model_type` but without a class-specific mapping (e.g. `DetrModel` under `DetrForSegmentation`) remain reachable through the `model_type` lookup.
 
@@ -434,16 +432,12 @@ def get_packed_weights(param, empty_param, device_mesh, rank, dim):
     """
 ```
 
-The TP operation is stored in the [`WeightTransform`] and applied after conversion operations:
+TP sharding is not stored on the transform: it is a `sharding_op` picked per key (`DtensorShardOperation` when the
+parameter is a DTensor) and handed to the materialization, which applies it before the conversion operations run:
 
 ```python
-if matched_tp_pattern := tp_plan_alt.search(renamed_key):
-    tp_layer = ALL_PARALLEL_STYLES[model.tp_plan[matched_tp_pattern]]
-    mapping.distributed_operation = tp_layer(
-        device_mesh=device_mesh,
-        rank=device_mesh.get_local_rank(),
-        empty_param=empty_param.clone()
-    )
+sharding_op = DtensorShardOperation(empty_param) if is_dtensor(empty_param) else None
+future_or_tensor = spawn_materialize(thread_pool, tensor, param_device, dtype, sharding_op=sharding_op, ...)
 ```
 
 ## Quantization integration
@@ -602,7 +596,7 @@ Gemma3 has the canonical "different prefix logic for the head model than for the
 DFS walk for `Gemma3ForConditionalGeneration`:
 
 1. Root — class lookup misses (`Gemma3ForConditionalGeneration` is not registered), model_type lookup hits (`"gemma3"`) → the `"llava"` prefix-rewriting transforms are added **unscoped**, putting `language_model`, `vision_tower`, `multi_modal_projector` under `model.*`.
-2. Inner `model: Gemma3Model` — **class lookup hits** (`Gemma3Model` → `LlavaModel`) → only the `LlavaModel` mapping is applied, scoped to `"model"`. The much broader `"gemma3"` (=`"llava"`) prefix renames are **not** re-applied here, which is exactly what you want: the inner model lives in a namespace where the prefix is already correct.
+2. Inner `model: Gemma3Model` — **class lookup hits** (`Gemma3Model` → `LlavaModel`) → only the `LlavaModel` mapping is applied, scoped to `"model."`. The much broader `"gemma3"` (=`"llava"`) prefix renames are **not** re-applied here, which is exactly what you want: the inner model lives in a namespace where the prefix is already correct.
 
 The same pair shape is used by every Llava-family VLM (`PaliGemma`, `InternVL`, `Mistral3`, ...). The model_type entry handles the head model's prefix surgery; the class entry keeps the inner base model's mapping minimal.
 
@@ -628,10 +622,10 @@ Two mappings are involved (one per registered key):
 DFS walk:
 
 1. Root `DetrForSegmentation` matches by class → segmentation renames added **unscoped**.
-2. `detr: DetrForObjectDetection` is not registered → no transforms added; DFS continues into it.
-3. `detr.model: DetrModel` matches by class → base transforms added with `scope_prefix="detr.model"`.
+2. `detr: DetrForObjectDetection` matches by class → its mapping (DetrModel's transforms, baked in) is added with `scope="detr."`.
+3. `detr.model: DetrModel` matches by class → the same transforms, added with `scope="detr.model."`; only these match `detr.model.backbone.…` keys, since the inner mapping is written relative to the inner model.
 
-This is why `DetrForObjectDetection` does not need its own mapping: the only registered mapping in its subtree (`DetrModel`) is automatically scoped to the right path.
+Each level is scoped to its own path, so a parent's copy of a child's mapping can never fire on the child's keys.
 
 Class-keyed aliases reuse the base mapping without extra registration: `"MaskFormerDetrDecoder": "DetrModel"` makes a `MaskFormer` decoder pick up the same transforms under its own class name.
 

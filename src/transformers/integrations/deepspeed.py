@@ -420,7 +420,7 @@ def _apply_weight_conversions_to_state_dict(model, state_dict, weight_mapping):
                     operations=converter.operations,
                 )
                 mapping = conversion_mapping.setdefault(renamed_key, new_converter)
-                mapping.add_tensor(renamed_key, original_key, source_pattern, tensor)
+                mapping.add_tensor(source_pattern, tensor)
             else:
                 # No conversion needed - add tensor directly to new_state_dict
                 # (this handles keys like embed_tokens, lm_head, layernorm, attention)
