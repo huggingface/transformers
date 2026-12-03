@@ -28,18 +28,45 @@ tool-calling layer.
 - **Tool layer**: a per-token gate decides how much of the last layer each token uses; with `tool_token_ids` it is
   taught to open inside tool calls. It is skipped when no token wants it.
 
+### How it differs from other models in Transformers
+
+Its layers are HyperNix0xV3's. What is new is the depth: a looped core with shared weights, like a universal or
+recurrent-depth transformer, where every pass re-injects the prelude's output (normed and scaled) and adds a learned
+pass embedding. Each prelude, core and coda layer has a causal skip gate, a sigmoid over the running mean of the
+sequence so far, that scales its update; layers can be skipped per token at inference.
+
+[`ray0rf1re/hyperNix.4-nano-v3-2-hf`](https://huggingface.co/ray0rf1re/hyperNix.4-nano-v3-2-hf) is not separately
+trained: it is hyperNix.4-nano's four trained layers laid out as a 1-layer prelude, a 2-layer core run once and a
+1-layer coda, with skip gates held open, so it computes the same function as the V3 checkpoint.
+
 In training, the loss adds the early-exit, skip-gate and tool-gate terms. Like V3, this port keeps no KV cache
 ([HyperNix0xV3-3](hypernix0x_v3_3) adds one) and refuses padded batches.
 
-## Converting a HyperNix checkpoint
+## Usage
 
-HyperNix (`hnx brew`) saves a model as a folder with `config.json` and `model.safetensors`. Convert it with:
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model = AutoModelForCausalLM.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-2-hf")
+tokenizer = AutoTokenizer.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-2-hf")
+
+inputs = tokenizer("The tide pool is full of small creatures that", return_tensors="pt")
+out = model.generate(**inputs, max_new_tokens=20, do_sample=False)
+print(tokenizer.decode(out[0], skip_special_tokens=True))
+```
+
+## Loading HyperNix checkpoints
+
+HyperNix (`hnx brew`) saves a model as a folder with `config.json` and `model.safetensors`. Transformers renames
+HyperNix's tensor names (`blocks.0.tidepool.q_proj.weight`, `prelude.0.block.*`, `embed.weight`, ...) as it loads them,
+so the weights load as HyperNix saved them, and `save_pretrained` writes them back under the same names. Only a
+Transformers `config.json` (and tokenizer files) is needed; the conversion script writes them and copies the weights:
 
 ```bash
 python src/transformers/models/hypernix0x_v3/convert_hypernix0x_v3_to_hf.py --input_dir my-model --output_dir my-model-hf
 ```
 
-A `tokenizer.json` next to the weights is copied. The converted model gives the same logits as HyperNix's own.
+A `tokenizer.json` next to the weights is copied. The model gives the same logits as HyperNix's own implementation.
 
 ## HyperNix0xV32Config
 

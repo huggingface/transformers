@@ -24,7 +24,7 @@ from ...modeling_rope_utils import RopeParameters
 from ...utils import auto_docstring
 
 
-@auto_docstring(checkpoint="hypernix/hypernix0x-v3-33m")
+@auto_docstring(checkpoint="ray0rf1re/hyperNix.4-nano-hf")
 @strict
 class HyperNix0xV3Config(PreTrainedConfig):
     r"""

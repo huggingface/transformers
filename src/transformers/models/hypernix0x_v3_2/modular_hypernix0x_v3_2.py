@@ -41,7 +41,7 @@ from ..hypernix0x_v3.modeling_hypernix0x_v3 import (
 )
 
 
-@auto_docstring(checkpoint="hypernix/hypernix0x-v3-2-33m")
+@auto_docstring(checkpoint="ray0rf1re/hyperNix.4-nano-v3-2-hf")
 @strict
 class HyperNix0xV32Config(HyperNix0xV3Config):
     r"""
@@ -416,8 +416,8 @@ class HyperNix0xV32ForCausalLM(HyperNix0xV3ForCausalLM):
         ```python
         >>> from transformers import AutoTokenizer, HyperNix0xV32ForCausalLM
 
-        >>> model = HyperNix0xV32ForCausalLM.from_pretrained("hypernix/hypernix0x-v3-2-33m")
-        >>> tokenizer = AutoTokenizer.from_pretrained("hypernix/hypernix0x-v3-2-33m")
+        >>> model = HyperNix0xV32ForCausalLM.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-2-hf")
+        >>> tokenizer = AutoTokenizer.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-2-hf")
         >>> inputs = tokenizer("The tide pool", return_tensors="pt")
         >>> generate_ids = model.generate(inputs.input_ids, max_new_tokens=20, loops=4)
         ```"""

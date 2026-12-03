@@ -1112,8 +1112,8 @@ class HyperNix0xV33ForCausalLM(HyperNix0xV33PreTrainedModel, GenerationMixin):
         ```python
         >>> from transformers import AutoTokenizer, HyperNix0xV33ForCausalLM
 
-        >>> model = HyperNix0xV33ForCausalLM.from_pretrained("hypernix/hypernix0x-v3-3-33m")
-        >>> tokenizer = AutoTokenizer.from_pretrained("hypernix/hypernix0x-v3-3-33m")
+        >>> model = HyperNix0xV33ForCausalLM.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-3-hf")
+        >>> tokenizer = AutoTokenizer.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-3-hf")
         >>> inputs = tokenizer("The tide pool", return_tensors="pt")
         >>> out = model.generate(inputs.input_ids, max_new_tokens=20, return_dict_in_generate=True)
         >>> out.cache.stats()["compression"]  # how much smaller than an every-token cache
