@@ -36,8 +36,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_processing_common import url_to_local_path
 

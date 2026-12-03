@@ -27,8 +27,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import _set_subconfig_attributes
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import _set_subconfig_attributes
 
 
 if is_torch_available():

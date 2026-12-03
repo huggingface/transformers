@@ -37,7 +37,7 @@ from transformers.testing_utils import (
 )
 from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 

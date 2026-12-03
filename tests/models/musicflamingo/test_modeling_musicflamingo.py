@@ -35,8 +35,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():

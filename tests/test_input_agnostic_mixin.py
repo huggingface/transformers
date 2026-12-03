@@ -63,13 +63,9 @@ from transformers.testing_utils import (
     run_test_using_subprocess,
     torch_device,
 )
-from transformers.utils import (
-    SAFE_WEIGHTS_NAME,
-    is_torch_bf16_available_on_device,
-)
+from transformers.utils import SAFE_WEIGHTS_NAME, is_torch_bf16_available_on_device
 from transformers.utils.output_capturing import OutputRecorder
 
-from ..generation.test_utils import GenerationTesterMixin
 from ._helpers import (
     ModelTesterHost,
     _config_supports_rope_scaling,
@@ -82,6 +78,7 @@ from ._helpers import (
     seeded_weight_init,
     skip_weight_init,
 )
+from .generation.test_utils import GenerationTesterMixin
 
 
 if is_torch_available():
@@ -2093,3 +2090,12 @@ class TesterInterfaceMixin(ModelTesterHost):
                     "inheritance)"
                 ),
             )
+
+
+class InputAgnosticTesterMixin(
+    ModelWeightsIOTesterMixin,
+    ModelInterfaceTesterMixin,
+    AttnImplementationTesterMixin,
+    ModelRotaryEmbeddingTesterMixin,
+):
+    """Tests that only need a config and a model class, no dummy inputs."""

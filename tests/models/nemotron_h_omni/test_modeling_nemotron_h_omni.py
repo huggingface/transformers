@@ -43,8 +43,8 @@ from transformers.testing_utils import (
 )
 from transformers.video_utils import load_video
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 from ..nemotron_h import test_modeling_nemotron_h
 

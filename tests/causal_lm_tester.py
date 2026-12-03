@@ -29,6 +29,7 @@ from transformers.testing_utils import (
     slow,
 )
 
+from ._helpers import ids_tensor
 from .generation.test_utils import GenerationTesterMixin
 from .model_tester_config import ModelTesterConfigMixin
 from .test_configuration_common import ConfigTester
@@ -36,7 +37,6 @@ from .test_expert_parallel_mixin import ExpertParallelTesterMixin
 from .test_fsdp_mixin import FSDPTesterMixin
 from .test_modeling_common import (
     ModelTesterMixin,
-    ids_tensor,
     is_torch_available,
     require_torch,
     torch_device,

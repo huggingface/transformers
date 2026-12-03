@@ -36,12 +36,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_image_processing_common import load_coco_image, load_test_image
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 

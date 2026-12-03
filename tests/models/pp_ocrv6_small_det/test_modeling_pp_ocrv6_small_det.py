@@ -36,9 +36,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import _set_subconfig_attributes, floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, _set_subconfig_attributes, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 

@@ -111,23 +111,9 @@ from transformers.utils import (
 )
 from transformers.utils.output_capturing import CompileableContextVar
 
+from ._helpers import _set_subconfig_attributes, prepare_config_headdim
 from .exporters.test_export import ExportTesterMixin
-from .test_modeling_mixins._helpers import (
-    _config_zero_init,  # noqa
-    _set_subconfig_attributes,
-    floats_tensor,  # noqa
-    global_rng,  # noqa
-    ids_tensor,  # noqa
-    prepare_config_headdim,
-    random_attention_mask,  # noqa
-)
-from .test_modeling_mixins.test_pretraned_modeling import (
-    AttnImplementationTesterMixin,
-    ModelInterfaceTesterMixin,
-    ModelRotaryEmbeddingTesterMixin,
-    ModelWeightsIOTesterMixin,
-    TesterInterfaceMixin,
-)
+from .test_input_agnostic_mixin import InputAgnosticTesterMixin
 
 
 if is_torch_available():
@@ -214,14 +200,7 @@ UNSHIFTED_LM_HEADS = {
 
 
 @require_torch
-class ModelTesterMixin(
-    ExportTesterMixin,
-    AttnImplementationTesterMixin,
-    ModelInterfaceTesterMixin,
-    ModelRotaryEmbeddingTesterMixin,
-    TesterInterfaceMixin,
-    ModelWeightsIOTesterMixin,
-):
+class ModelTesterMixin(InputAgnosticTesterMixin, ExportTesterMixin):
     model_tester = None
     all_model_classes = ()
     test_resize_embeddings = True

@@ -35,7 +35,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import _set_subconfig_attributes, floats_tensor
+from ..._helpers import _set_subconfig_attributes, floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
