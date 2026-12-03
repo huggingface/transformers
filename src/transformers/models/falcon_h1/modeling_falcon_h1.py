@@ -356,6 +356,7 @@ def causal_conv1d_forward(
 
     # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
     if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
         return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
 
     if cache is not None:
@@ -651,9 +652,13 @@ def mamba2_scan_forward(
         C = C.view(batch_size, module.n_groups, module.ssm_state_size)
         D = module.D[:, None].expand(-1, module.head_dim)
         dt_bias = module.dt_bias[:, None].expand(-1, module.head_dim)
+        # We need to clone here because the kernel below updates it in-place, and we want out-of-place for the Cache in case
+        # we record the history
+        next_state = recurrent_state.clone()
         scan_output = mamba2_selective_state_update(
-            recurrent_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=True, **kwargs
+            next_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=True, **kwargs
         )
+        cache.update_recurrent_state(next_state, module.layer_idx)
         return scan_output.view(batch_size, 1, -1)
 
     # Chunked form
