@@ -64,7 +64,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM basic correctness and examples (GPU)"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -115,7 +114,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM transformers backend (GPU)"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -165,7 +163,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM Transformers backend multimodal generation (GPU, ${{ matrix.modality }})"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -208,7 +205,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM language models (GPU, core_model)"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -248,7 +244,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM multimodal models (GPU, core_model, ${{ matrix.group }})"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -301,7 +296,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM initialization (GPU, small subset)"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -431,6 +425,42 @@ jobs:
         run: |
           pytest -v -s -rfEs tests/models/language -m 'core_model and slow_test'
 
+  # vLLM's Buildkite steps "Language Models (Hybrid)" (35 GB H200 MIG slice) and "Granite Language Model Compatibility"
+  # (L4, 24 GB): the hybrid / state-space models vs transformers. vLLM's test image also has mamba-ssm and
+  # causal-conv1d built from source (tools/build_hybrid_test_wheels.sh), which the transformers reference models use
+  # when installed; they are not installed here, so the transformers reference runs its torch implementation.
+  vllm-gpu-test-language-hybrid:
+    permissions:
+      contents: read
+    name: "Test vLLM hybrid language models (GPU)"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+
+      - name: "Test: hybrid language models"
+        working-directory: vllm
+        run: |
+          pytest -v -s -rfEs tests/models/language/generation -m hybrid_model
+
   # Runs after all test jobs (even on failure) and produces structured JSON
   # reports of failing tests, new failures vs the previous main-branch run,
   # and a breakdown by error category. Reports are uploaded as an artifact.
@@ -442,7 +472,7 @@ jobs:
       image: huggingface/transformers-torch-light
     # Run when test jobs fail, but not when the run is cancelled (unlike `always()`).
     if: ${{ !cancelled() }}
-    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation, vllm-gpu-test-language, vllm-gpu-test-multimodal-models, vllm-gpu-test-init, vllm-gpu-test-multimodal-models-more, vllm-gpu-test-language-extra]
+    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation, vllm-gpu-test-language, vllm-gpu-test-multimodal-models, vllm-gpu-test-init, vllm-gpu-test-multimodal-models-more, vllm-gpu-test-language-extra, vllm-gpu-test-language-hybrid]
     # Override workflow-level permissions to add actions:read (needed to fetch job logs).
     permissions:
       actions: read
