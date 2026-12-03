@@ -210,6 +210,21 @@ class Inkling2LoopVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     def _image_features_get_expected_num_attentions(self, model_tester=None):
         return self.model_tester.num_hidden_layers
 
+    def test_prompt_lookup_does_not_draft_image_placeholders(self):
+        config = self.model_tester.get_config()
+        model = Inkling2LoopForConditionalGeneration(config).to(torch_device).eval()
+        # The final text bigram also occurs just before the image, so prompt lookup must stop there.
+        input_ids = torch.tensor([[9, 10, *([config.image_token_id] * 4), 11, 9, 10]], device=torch_device)
+        inputs = {
+            "input_ids": input_ids,
+            "pixel_values": self.model_tester.create_pixel_values(batch_size=1),
+            "image_grid_thw": torch.tensor([[1, 2, 2]], device=torch_device),
+        }
+        expected = model.generate(**inputs, do_sample=False, max_new_tokens=3)
+        actual = model.generate(**inputs, do_sample=False, max_new_tokens=3, prompt_lookup_num_tokens=4)
+
+        torch.testing.assert_close(actual, expected)
+
     def _get_conv_state_shape(self, batch_size: int, config):
         # key and value convolutions, then the attention output and MLP output convolutions
         kv_size = config.num_key_value_heads * config.head_dim
