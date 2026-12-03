@@ -1099,7 +1099,7 @@ class Qwen4MoeTextRotaryEmbedding(nn.Module):
         return torch.cat((freqs_thw, freqs_thw), dim=-1)
 
 
-def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = True) -> torch.Tensor:
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
     """Select the highest-scoring entries, returning -1 for masked selections."""
     k = min(budget, scores.shape[-1])
     if deterministic:
