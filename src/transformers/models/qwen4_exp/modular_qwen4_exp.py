@@ -769,7 +769,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
     def _short_conv(
         self, hidden_states: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
     ) -> torch.Tensor:
-        # TODO: Add update into the kernel so we can remove this private wrapper
+        # TODO: Add integration into the decode path (`update_conv1d`) so we can remove this private wrapper
         seq_len = hidden_states.shape[1]
         hidden_states = hidden_states.transpose(1, 2)
         weight = self.conv1d.weight.squeeze(1)
