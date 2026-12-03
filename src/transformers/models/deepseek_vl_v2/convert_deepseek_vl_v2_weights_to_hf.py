@@ -79,9 +79,21 @@ CHAT_TEMPLATE = (
 QKV = re.compile(r"^vision\.blocks\.(\d+)\.attn\.qkv\.(weight|bias)$")
 EXPERT = re.compile(r"^language\.model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
 
+# DeepseekV2Config defaults of the original code (deepseek_vl2/models/configuration_deepseek.py). The released
+# configs lean on them: deepseek-vl2-small omits its vocab size, MLA dims and special token ids, and deepseek-vl2
+# omits its layer and head counts.
+ORIGINAL_TEXT_DEFAULTS = {
+    "vocab_size": 102400, "num_hidden_layers": 30, "num_attention_heads": 32, "num_key_value_heads": 32,
+    "max_position_embeddings": 2048, "kv_lora_rank": 512, "q_lora_rank": 1536, "qk_nope_head_dim": 128,
+    "qk_rope_head_dim": 64, "v_head_dim": 128, "first_k_dense_replace": 0, "routed_scaling_factor": 1.0,
+    "norm_topk_prob": False, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "bos_token_id": 100000,
+    "eos_token_id": 100001,
+}  # fmt: skip
 
-def convert_config(original: dict) -> DeepseekVLV2Config:
-    language = original["language_config"]
+
+def convert_config(original: dict, image_token_id: int) -> DeepseekVLV2Config:
+    # A key the released config sets to null keeps its null (q_lora_rank: null means no query compression).
+    language = {**ORIGINAL_TEXT_DEFAULTS, **original["language_config"]}
     vision = original["vision_config"]
     if vision.get("model_name") != "siglip_so400m_patch14_384":
         raise ValueError(f"Only the SigLIP so400m/384 vision tower is supported, got {vision.get('model_name')}")
@@ -92,10 +104,10 @@ def convert_config(original: dict) -> DeepseekVLV2Config:
         "n_group", "topk_group", "topk_method", "max_position_embeddings", "bos_token_id", "eos_token_id",
     ]  # fmt: skip
     text_config = {key: language[key] for key in text_keys if language.get(key) is not None}
-    text_config["routed_scaling_factor"] = language.get("routed_scaling_factor") or 1.0
-    text_config["rms_norm_eps"] = language.get("rms_norm_eps", 1e-6)
-    text_config["rope_parameters"] = {"rope_type": "default", "rope_theta": language.get("rope_theta", 10000.0)}
-    num_dense = language.get("first_k_dense_replace", 0)
+    text_config["routed_scaling_factor"] = language["routed_scaling_factor"]
+    text_config["rms_norm_eps"] = language["rms_norm_eps"]
+    text_config["rope_parameters"] = {"rope_type": "default", "rope_theta": language["rope_theta"]}
+    num_dense = language["first_k_dense_replace"]
 
     if language.get("use_mla") is False:
         # deepseek-vl2-tiny: plain multi-head attention over a DeepSeek MoE, the text model DeepSeek-OCR-2 uses.
@@ -110,7 +122,7 @@ def convert_config(original: dict) -> DeepseekVLV2Config:
         for key in ["kv_lora_rank", "q_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim"]:
             text_config[key] = language.get(key)
         if text_config["model_type"] == "deepseek_v3":
-            text_config["norm_topk_prob"] = language.get("norm_topk_prob", True)
+            text_config["norm_topk_prob"] = language["norm_topk_prob"]
 
     # Spelled out: sub-config defaults only apply when no vision_config is passed at all.
     vision_config = {
@@ -126,7 +138,7 @@ def convert_config(original: dict) -> DeepseekVLV2Config:
     return DeepseekVLV2Config(
         vision_config=vision_config,
         text_config=text_config,
-        image_token_id=128815,
+        image_token_id=image_token_id,
     )
 
 
@@ -175,8 +187,11 @@ def convert_state_dict(input_dir: str) -> dict[str, torch.Tensor]:
 def convert(input_dir: str, output_dir: str, push_to_hub: str | None = None):
     if os.path.abspath(input_dir) == os.path.abspath(output_dir):
         raise ValueError("input_dir and output_dir must differ")
+    # deepseek-vl2-small ships the 102400-token DeepSeek-V2 vocabulary, tiny and deepseek-vl2 a 129280-token one,
+    # so the image token id differs per checkpoint.
+    tokenizer = AutoTokenizer.from_pretrained(input_dir)
     with open(os.path.join(input_dir, "config.json"), encoding="utf-8") as f:
-        config = convert_config(json.load(f))
+        config = convert_config(json.load(f), image_token_id=tokenizer.convert_tokens_to_ids("<image>"))
 
     with torch.device("meta"):
         model = DeepseekVLV2ForConditionalGeneration(config)
@@ -187,7 +202,6 @@ def convert(input_dir: str, output_dir: str, push_to_hub: str | None = None):
     model.to(torch.bfloat16)
     model.save_pretrained(output_dir)
 
-    tokenizer = AutoTokenizer.from_pretrained(input_dir)
     with open(os.path.join(input_dir, "processor_config.json"), encoding="utf-8") as f:
         candidate_resolutions = json.load(f)["candidate_resolutions"]
     processor = DeepseekVLV2Processor(

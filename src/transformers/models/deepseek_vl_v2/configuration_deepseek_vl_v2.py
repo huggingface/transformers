@@ -58,12 +58,33 @@ class DeepseekVLV2Config(PreTrainedConfig):
                 "vision_use_head": False,
             },
         ),
-        "text_config": SubConfigSpec(config_class=AutoConfig, model_type="deepseek_v2"),
+        "text_config": SubConfigSpec(
+            config_class=AutoConfig,
+            model_type="deepseek_v2",
+            # deepseek-vl2-small: MLA without query compression over a 64-expert MoE, DeepSeek-V2 vocabulary.
+            init_kwargs={
+                "vocab_size": 102400,
+                "hidden_size": 2048,
+                "intermediate_size": 10944,
+                "moe_intermediate_size": 1408,
+                "num_hidden_layers": 27,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 16,
+                "first_k_dense_replace": 1,
+                "num_experts_per_tok": 6,
+                "n_group": 1,
+                "topk_group": 1,
+                "q_lora_rank": None,
+                "max_position_embeddings": 4096,
+                "bos_token_id": 100000,
+                "eos_token_id": 100001,
+            },
+        ),
     }
 
     vision_config: dict | PreTrainedConfig | None = None
     text_config: dict | PreTrainedConfig | None = None
-    image_token_id: int = 128815
+    image_token_id: int = 100003
     downsample_ratio: int = 2
     projector_hidden_act: str = "gelu"
     tie_word_embeddings: bool = False

@@ -23,21 +23,14 @@ from ...test_processing_common import ProcessorTesterMixin
 if is_vision_available():
     from PIL import Image
 
-    from transformers import AutoTokenizer, DeepseekVLV2ImageProcessor, DeepseekVLV2Processor
-    from transformers.models.deepseek_vl_v2.convert_deepseek_vl_v2_weights_to_hf import CHAT_TEMPLATE
+    from transformers import DeepseekVLV2ImageProcessor, DeepseekVLV2Processor
 
 
 @require_torch
 @require_vision
 class DeepseekVLV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = DeepseekVLV2Processor
-
-    @classmethod
-    def _setup_tokenizer(cls):
-        tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer")
-        tokenizer.add_special_tokens({"additional_special_tokens": ["<image>", "<|User|>", "<|Assistant|>"]})
-        tokenizer.pad_token = tokenizer.eos_token
-        return tokenizer
+    model_id = "deepseek-community/deepseek-vl2-tiny"
 
     @classmethod
     def _setup_image_processor(cls):
@@ -45,10 +38,6 @@ class DeepseekVLV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         return DeepseekVLV2ImageProcessor(
             size={"height": 28, "width": 28}, candidate_resolutions=[[28, 28], [56, 28], [28, 56], [56, 56]]
         )
-
-    @staticmethod
-    def prepare_processor_dict():
-        return {"chat_template": CHAT_TEMPLATE}
 
     def test_image_token_count_follows_the_tile_grid(self):
         processor = self.get_processor()
