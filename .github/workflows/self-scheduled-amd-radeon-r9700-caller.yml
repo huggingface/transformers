@@ -64,10 +64,7 @@ jobs:
     uses: huggingface/hf-workflows/.github/workflows/transformers_amd_ci_scheduled_arc_scale_set.yaml@main
     with:
       job: run_models_gpu
-      # TODO: reporting is pinned to the dummy channel + dataset while we validate the
-      # lane. Switch to "#amd-hf-ci" and optimum-amd/transformers_daily_ci_radeon_r9700
-      # once the results are trusted.
-      slack_report_channel: "#transformers-ci-dummy"
+      slack_report_channel: "#amd-hf-ci"
       # DevLab Dispatch is label-addressed; runner_group kept only as the report gpu_name.
       runner_group: radeon-r9700
       runs_on: '["self-hosted", "Linux", "devlab-dispatch", "radeon-r9700"]'
@@ -75,7 +72,7 @@ jobs:
       hf_cache_dir: /mnt/scratch/cache/hf
       docker: huggingface/transformers-pytorch-amd-gpu-gfx1201
       ci_event: Scheduled CI (AMD) - radeon-r9700
-      report_repo_id: hf-transformers-bot/transformers-ci-dummy
+      report_repo_id: optimum-amd/transformers_daily_ci_radeon_r9700
       # Base skip list (big checkpoints + the flex-attention segfault) plus the gfx1201
       # test-level skips measured on the R9700 (#50192). --timeout is pytest-timeout's cap.
       pytest_k: >-
