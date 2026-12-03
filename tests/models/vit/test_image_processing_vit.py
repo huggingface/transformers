@@ -46,8 +46,12 @@ class ViTImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
 
     @require_torchvision
     def test_call_grayscale_uint8(self):
+        """
+        Check that uint8 grayscale inputs are broadcast to the 3 channels of the mean and std when they are not
+        converted to RGB. See https://github.com/huggingface/transformers/pull/51611
+        """
         image_processing_class = self.image_processing_classes["torchvision"]
-        image_processing = image_processing_class(**self.image_processor_dict)
+        image_processing = image_processing_class(**{**self.image_processor_dict, "do_convert_rgb": False})
         image = np.random.randint(0, 255, (18, 18), dtype=np.uint8)
         expected = image_processing(np.repeat(image[None], 3, axis=0), return_tensors="pt").pixel_values
         for image_input in [Image.fromarray(image), image[None], image[..., None]]:
