@@ -135,18 +135,16 @@ _STRICT_PREFIXES: tuple[str, ...] = (
     "tokenizers.",
     "kernels.",
     "huggingface_hub.",
-    # stdlib subpackages reachable from an allowed top-level name
-    "collections.",
+    # Safe stdlib: pure-type/metadata modules with zero dangerous members.
+    # Only these five — operator, types, functools, inspect, itertools,
+    # collections, contextlib, copy, math, numbers, fractions, warnings
+    # are deliberately absent (import them bare; attribute-check catches
+    # dangerous access).
     "typing.",
-    "functools.",
-    "itertools.",
+    "typing_extensions.",
     "dataclasses.",
-    "contextlib.",
-    "numbers.",
-    "fractions.",
-    "operator.",
     "enum.",
-    "types.",
+    "abc.",
 )
 
 # ── TIER 1 — PERMISSIVE ──
@@ -221,6 +219,12 @@ _BANNED_SUBMODULES: tuple[str, ...] = (
     "torch.serialization",
     "torch.utils.serialization",
     "torch.package",
+    # Subprocess / network / code-exec reachable through torch
+    "torch.utils.cpp_extension",
+    "torch.multiprocessing",
+    "torch.distributed",
+    "torch.jit",
+    "torch.hub",
 )
 
 # ── BANNED SYMBOLS — dotted names that grant capability even inside allowed modules ──
