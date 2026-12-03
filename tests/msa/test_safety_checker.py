@@ -64,7 +64,7 @@ class TestImportAllowlist:
     def test_unknown_import_rejected(self):
         ok, reason = _is_allowed_import("my_secret_hack_module")
         assert not ok
-        assert "Unknown" in reason
+        assert "Banned" in reason
 
 
 class TestInheritance:

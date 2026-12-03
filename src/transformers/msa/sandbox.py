@@ -154,7 +154,7 @@ def _audit_hook(event, args):
     blocked = {_BLOCKED_EVENTS}
     allowed = {_ALLOWED_EVENTS}
     if event in blocked and event not in allowed:
-        audit_violations.append(f"{{event}}: {{args[:3]}}")
+        audit_violations.append(f"{event}: {args[:3]}")
         if event in CRITICAL_EVENTS:
             os._exit(42)
 
@@ -171,7 +171,7 @@ try:
     import torch
     from torch import nn
 except Exception as e:
-    print(json.dumps({{"error": "import_failed", "detail": repr(e)}}))
+    print(json.dumps({"error": "import_failed", "detail": repr(e)}))
     sys.exit(1)
 
 _modules_before = set(sys.modules.keys())
@@ -185,11 +185,11 @@ start_time = time.monotonic()
 try:
     spec.loader.exec_module(module)
 except Exception as e:
-    print(json.dumps({{
+    print(json.dumps({
         "error": "load_failed",
         "detail": repr(e),
         "audit_violations": audit_violations
-    }}))
+    }))
     sys.exit(0)
 
 # ── Detect deferred imports ──
@@ -205,37 +205,44 @@ _deferred_imports = [
                          "__future__", "_"))
 ]
 
+# ── Resolve GradientCheckpointingLayer (for the backward probe) ──
+try:
+    from transformers.modeling_layers import GradientCheckpointingLayer as _GCL
+    _gcl = _GCL
+except Exception:
+    _gcl = None
+
 # ── NOW activate the audit hook ──
 _hook_active = True
 
-results = {{}}
+results = {}
 for class_name in class_names:
     cls = getattr(module, class_name, None)
     if cls is None:
-        results[class_name] = {{"status": "not_found"}}
+        results[class_name] = {"status": "not_found"}
         continue
 
     instance = None
     try:
         instance = cls(config_dict)
-        results[class_name] = {{
+        results[class_name] = {
             "status": "instantiated",
             "type": type(instance).__name__
-        }}
+        }
     except SystemExit:
-        results[class_name] = {{"status": "audit_killed"}}
+        results[class_name] = {"status": "audit_killed"}
         break
     except Exception as e:
-        results[class_name] = {{
+        results[class_name] = {
             "status": "init_failed",
             "detail": repr(e)
-        }}
+        }
         continue
 
     # ── Run forward with meta tensors to catch runtime I/O ──
     if instance is not None and class_name in forward_inputs:
         try:
-            inputs = {{}}
+            inputs = {}
             for k, v in forward_inputs[class_name].items():
                 if isinstance(v, list) and len(v) > 0 and isinstance(v[0], int):
                     inputs[k] = torch.empty(v, device="meta", dtype=torch.float32)
@@ -253,13 +260,13 @@ for class_name in class_names:
 
 elapsed = (time.monotonic() - start_time) * 1000
 
-print(json.dumps({{
+print(json.dumps({
     "status": "ok",
     "results": results,
     "audit_violations": audit_violations,
     "deferred_imports": _deferred_imports,
     "elapsed_ms": elapsed
-}}))
+}))
 """
 
 
@@ -276,21 +283,24 @@ def _build_os_sandbox_cmd(user_file: str) -> list[str]:
 
     # macOS sandbox-exec
     if platform.system() == "Darwin" and os.path.exists("/usr/bin/sandbox-exec"):
-        # Profile: deny file-write except to /tmp, deny network, deny process spawn
-        profile = f'''
-        (version 1)
-        (allow default)
-        (deny file-write*)
-        (allow file-write* (subpath "/private/tmp"))
-        (allow file-write* (subpath "/tmp"))
-        (deny file-read* (subpath "/etc/passwd"))
-        (deny file-read* (subpath "/etc/shadow"))
-        (deny network*)
-        (deny process-fork)
-        (deny process-exec)
-        (allow file-read* (subpath "{user_file}"))
-        (allow file-read* (subpath "/Users"))
-        '''
+        # Containment that actually lets torch import:
+        #   - all reads allowed (torch must mmap its .so files)
+        #   - all writes denied, except /tmp and the standard device nodes
+        #   - all network denied
+        # Reads are still governed by the AST import policy; the OS layer
+        # exists to stop writes and exfiltration, which static analysis
+        # cannot guarantee.
+        profile = (
+            "(version 1)"
+            "(allow default)"
+            "(deny file-write*)"
+            '(allow file-write* (subpath "/tmp"))'
+            '(allow file-write* (subpath "/private/tmp"))'
+            '(allow file-write* (literal "/dev/null"))'
+            '(allow file-write* (literal "/dev/urandom"))'
+            '(allow file-write* (literal "/dev/zero"))'
+            "(deny network*)"
+        )
         return ["/usr/bin/sandbox-exec", "-p", profile]
 
     # Linux: check for bubblewrap
@@ -432,7 +442,7 @@ def run_sandbox(
                 shape_errors=[f"{data['error']}: {data.get('detail', '')}"],
                 audit_violations=data.get("audit_violations", []),
                 stdout=stdout,
-                stdout_err=stderr,
+                stderr=stderr,
                 elapsed_ms=elapsed,
             )
 

@@ -45,135 +45,174 @@ from .block_contract import BlockContract, get_block_contract
 # Import allowlist / blocklist
 # ─────────────────────────────────────────────────────────────
 
-# Modules explicitly allowed for import.
-# A leading dot means "from the transformers package" (relative import).
-_ALLOWED_MODULES: set[str] = {
-    # Core ML
+# ── ALLOW LIST: the only imports permitted in user_block.py ──
+# Derived from analyzing ~500 modular files across all transformers models.
+# If it's not on this list, it's banned. Deny-by-default.
+
+_ALLOWED_TOP_LEVEL: set[str] = {
+    # Core ML — the only external packages allowed
     "torch",
-    "torch.nn",
-    "torch.nn.functional",
-    "torch.distributed",
-    "torch.cuda",
-    "torch.amp",
-    # Transformers
-    "transformers",
-    "transformers.activations",
-    "transformers.cache_utils",
-    "transformers.configuration_utils",
-    "transformers.generation",
-    "transformers.generation.utils",
-    "transformers.integrations",
-    "transformers.integrations.hub_kernels",
-    "transformers.masking_utils",
-    "transformers.modeling_layers",
-    "transformers.modeling_outputs",
-    "transformers.modeling_rope_utils",
-    "transformers.modeling_utils",
-    "transformers.processing_utils",
-    "transformers.utils",
-    "transformers.utils.generic",
-    "transformers.utils.deprecation",
-    "transformers.utils.output_capturing",
-    "transformers.msa",
-    "transformers.msa.block_contract",
-    # Kernels (external package for optimized implementations)
-    "kernels",
-    # Tokenizers
-    "tokenizers",
-    # Standard library — safe math / data / typing
+    "torchvision",     # vision models (transforms)
+    "torchaudio",      # audio models (mel spectrogram)
+    "tokenizers",      # tokenizer models
+    "kernels",         # optimized kernel dispatch
+    "huggingface_hub", # @strict decorator only
+    # Standard library — math, data structures, typing ONLY
     "abc",
     "collections",
-    "collections.abc",
+    "contextlib",
     "copy",
     "dataclasses",
     "enum",
+    "fractions",
     "functools",
     "inspect",
     "itertools",
     "math",
     "numbers",
     "operator",
-    "textwrap",
     "typing",
     "typing_extensions",
     "types",
     "warnings",
-    # Allowed dotted prefix patterns — anything under these is OK
-    # (handled separately in _is_allowed_import)
+    # __future__ (for annotations)
+    "__future__",
 }
 
-# Modules explicitly banned, even if they appear in the stdlib.
-_BANNED_MODULES: set[str] = {
-    "os",
-    "os.path",
-    "subprocess",
-    "sys",
-    "socket",
-    "socketserver",
-    "requests",
-    "urllib",
-    "urllib.request",
-    "urllib.parse",
-    "http",
-    "http.client",
-    "http.server",
-    "ftplib",
-    "smtplib",
-    "email",
-    "importlib",
-    "importlib.util",
-    "importlib.metadata",
-    "ctypes",
-    "multiprocessing",
-    "threading",
-    "concurrent.futures",
-    "asyncio",
-    "pathlib",
-    "shutil",
-    "tempfile",
-    "glob",
-    "fnmatch",
-    "pickle",
-    "marshal",
-    "shelve",
-    "json",  # I/O concern: could read arbitrary files. Allow with caution? For now, ban.
-    "yaml",
-    "toml",
-    "csv",
-    "io",
-    "builtins",  # open(), exec(), eval(), etc.
-    "signal",
-    "atexit",
-    "logging.handlers",  # logging is OK; handlers (file/socket) are not
-    "pdb",
-    "code",
-    "codeop",
-    "traceback",
-    "dis",  # bytecode disassembly — not needed for models
-    "code",
-    "codeop",
-    "pdb",
-    "pkgutil",
-    "runpy",
-    "zipimport",
-    "py_compile",
-    "textwrap",  # not dangerous but not needed
-    "platform",
-    "getpass",
-    "crypt",
-    "hashlib",
-    "hmac",
-    "secrets",
-    "ssl",
-}
-
-# Allowed prefix patterns — any import starting with these is allowed.
+# Allowed sub-packages — anything starting with these prefixes is OK.
+# transformers.models.* covers all relative imports from modular files.
 _ALLOWED_PREFIXES: tuple[str, ...] = (
-    "transformers.",
-    "transformers.models.",
-    "torch.",
-    "kernels.",
+    "transformers.models.",  # all model-specific imports
+    "transformers.",         # transformers internals (activations, cache_utils, etc.)
+    "torch.",                # torch subpackages (nn, cuda, distributed, etc.)
+    "torchvision.",          # torchvision subpackages
+    "torchaudio.",           # torchaudio subpackages
+    "tokenizers.",           # tokenizers subpackages
+    "kernels.",              # kernels subpackages
+    "huggingface_hub.",      # for @strict
 )
+
+# ── DENY LIST — overrides the allowlist above ──
+# These are specific symbols/submodules reachable through an allowed prefix
+# that grant disk / network / dynamic-exec capability. Prefix allowlisting
+# alone is NOT enough: `transformers.` reaches `hf_hub_download`.
+_BANNED_SUBMODULES: tuple[str, ...] = (
+    # Network / remote download
+    "transformers.utils.hub",
+    "transformers.utils.hub.",
+    "transformers.utils.download",
+    "transformers.dynamic_module_utils",
+    "transformers.utils.import_utils",  # has _LazyModule + import magic
+    "transformers.modeling_flash_attention_utils.telemetry",
+    "huggingface_hub.hf_api",
+    "huggingface_hub.file_download",
+    "huggingface_hub._snapshot_download",
+    "huggingface_hub.utils._http",
+    # Disk / serialization reachable through torch
+    "torch.serialization",
+    "torch.utils.serialization",
+    "torch.package",
+)
+
+# ── BANNED SYMBOLS — dotted names that grant capability even inside allowed modules ──
+_BANNED_SYMBOLS: set[str] = {
+    # transformers: file/network/reload
+    "transformers.utils.hub.hf_hub_download",
+    "transformers.utils.hub.cached_file",
+    "transformers.utils.hub.cached_files",
+    "transformers.utils.hub.get_cached_file",
+    "transformers.utils.cached_file",
+    "transformers.utils.dynamic_module_utils",
+    "transformers.dynamic_module_utils.get_class_from_dynamic_module",
+    "transformers.dynamic_module_utils.get_cached_module_file",
+    "transformers.dynamic_module_utils.custom_object_saver",
+    "transformers.utils.import_utils._LazyModule",
+    # torch: file-backed storage / serialization
+    "torch.from_file",
+    "torch.UntypedStorage.from_file",
+    "torch.TypedStorage.from_file",
+    "torch.ByteStorage.from_file",
+    "torch.storage.UntypedStorage.from_file",
+    "torch.serialization.save",
+    "torch.serialization.load",
+    "torch.utils.serialization.load",
+    "torch.jit.load",
+    "torch.jit.save",
+    "torch.distributed.checkpoint",
+    # huggingface_hub: network
+    "huggingface_hub.hf_hub_download",
+    "huggingface_hub.snapshot_download",
+    "huggingface_hub.HfApi",
+    "huggingface_hub.InferenceClient",
+}
+
+# ── LOAD-PATH HOOKS ──
+# These are called by torch/transformers DURING weight loading or backward,
+# not during forward. A forward-only sandbox never executes them, so a user
+# could supply an override that takes control at load/backward time — the
+# "my checkpointed weights were actually a payload" attack.
+#
+# A COMPLIANT block never needs any of these. So: hard block.
+_FORBIDDEN_METHOD_OVERRIDES: dict[str, str] = {
+    # Weight loading / serialization
+    "_load_from_state_dict": "runs during load_state_dict — can silently accept attacker weights",
+    "_save_to_state_dict": "runs during state_dict() — can alter persisted weights",
+    "load_state_dict": "runs at model load — executes before any forward",
+    "state_dict": "overrides weight serialization",
+    "_init_weights": "runs during post_init — executes weight init code",
+    "init_weights": "runs during post_init",
+    "from_pretrained": "overrides the load entry point",
+    # Module tree traversal
+    "apply": "walks and mutates every submodule",
+    "_apply": "walks and mutates every submodule",
+    # Device / dtype transfer
+    "to": "can hijack device transfer",
+    "cuda": "can hijack device transfer",
+    "half": "can hijack dtype transfer",
+    "float": "can hijack dtype transfer",
+    "_apply_with_hook_params": "module traversal hook",
+    # Pickle / copy protocol
+    "__setstate__": "unpickling hook — executes on deserialize",
+    "__getstate__": "serialization hook",
+    "__reduce__": "serialization hook — can emit arbitrary callables",
+    "__reduce_ex__": "serialization hook — can emit arbitrary callables",
+    "__deepcopy__": "copy hook",
+    "__copy__": "copy hook",
+    # Attribute interception
+    "__getattr__": "intercepts all attribute access",
+    "__getattribute__": "intercepts all attribute access",
+    "__setattr__": "intercepts all attribute writes",
+    "__delattr__": "intercepts all attribute deletes",
+    "__init_subclass__": "runs on subclass definition — can patch other classes",
+}
+
+# Attribute assignments that redirect execution at load/backward time.
+# Only `_gradient_checkpointing_func` is a hard block — it is set by
+# transformers, never by a compliant block.
+_FORBIDDEN_ATTR_ASSIGNMENTS: dict[str, str] = {
+    "_gradient_checkpointing_func": "runs only on BACKWARD — invisible to a forward-only sandbox",
+}
+
+# Attributes that are legitimate but weight-mapping sensitive.
+# Warn: these can silently drop or accept weights.
+_SENSITIVE_ATTR_ASSIGNMENTS: dict[str, str] = {
+    "_tied_weights_keys": "redirects weight tying during load — verify values are param names",
+    "_keys_to_ignore_on_load_missing": "silently drops weights on load",
+    "_keys_to_ignore_on_load_unexpected": "silently accepts unexpected weights",
+    "_keys_to_ignore_on_save": "silently drops weights on save",
+    "_no_split_modules": "alters sharding boundaries",
+    "_keep_in_fp32_modules": "alters dtype handling",
+    "_ddp_params_and_buffers_to_ignore": "hides params from distributed sync",
+    "gradient_checkpointing": "enables backward-path execution",
+}
+
+# Builtin functions that are always banned (even without import).
+_BANNED_BUILTINS: set[str] = {
+    "__import__", "eval", "exec", "compile", "open",
+    "breakpoint", "input", "memoryview",
+    "globals", "locals", "vars",
+    "getattr", "setattr", "delattr", "hasattr",
+}
 
 # Banned prefix patterns — if an import starts with any of these, it's banned.
 _BANNED_PREFIXES: tuple[str, ...] = (
@@ -183,43 +222,37 @@ _BANNED_PREFIXES: tuple[str, ...] = (
 
 def _is_allowed_import(module_name: str) -> tuple[bool, str]:
     """
-    Check if importing `module_name` is safe.
+    Strict allowlist check with deny-list override.
 
-    Returns (allowed, reason).
+    Order matters: deny list is checked FIRST so that an allowed prefix
+    (e.g. `transformers.`) cannot smuggle in `transformers.utils.hub`.
     """
-    # Strip leading dots (relative imports)
+    # Strip leading dots (relative imports within transformers)
     clean = module_name.lstrip(".")
 
-    # Exact match in allowlist
-    if clean in _ALLOWED_MODULES:
+    # ── 1. Deny list wins over everything ──
+    if clean in _BANNED_SYMBOLS:
+        return False, f"Banned symbol: '{module_name}' — grants disk/network/dynamic-import capability"
+
+    for banned in _BANNED_SUBMODULES:
+        if clean == banned.rstrip(".") or clean.startswith(banned):
+            return False, f"Banned submodule: '{module_name}' — grants disk/network/dynamic-import capability"
+
+    # Also deny if any dotted prefix of the import is a banned symbol
+    parts = clean.split(".")
+    for i in range(1, len(parts) + 1):
+        if ".".join(parts[:i]) in _BANNED_SYMBOLS:
+            return False, f"Banned symbol: '{module_name}' (via '{'.'.join(parts[:i])}')"
+
+    # ── 2. Allow list ──
+    if clean in _ALLOWED_TOP_LEVEL:
         return True, "OK"
 
-    # Exact match in blocklist
-    if clean in _BANNED_MODULES:
-        return False, f"Banned import: '{module_name}'"
-
-    # Banned prefix
-    for prefix in _BANNED_PREFIXES:
-        if clean.startswith(prefix):
-            return False, f"Banned import prefix '{prefix}': '{module_name}'"
-
-    # Allowed prefix (covers transformers.models.*, torch.*, kernels.*)
     for prefix in _ALLOWED_PREFIXES:
         if clean.startswith(prefix):
             return True, "OK"
 
-    # Standard library modules not explicitly banned — allow if they are in the stdlib
-    # We are conservative: unknown modules are banned.
-    if _is_stdlib(clean):
-        return True, "OK (stdlib)"
-
-    return False, f"Unknown import: '{module_name}'. Add it to the allowlist if safe."
-
-
-def _is_stdlib(module_name: str) -> bool:
-    """Check if a top-level module is in the stdlib."""
-    top = module_name.split(".")[0]
-    return top in sys.stdlib_module_names
+    return False, f"Banned import: '{module_name}' — only torch, transformers, tokenizers, kernels, and math stdlib are allowed"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -383,6 +416,96 @@ def _scan_classes(tree: ast.Module, classes_in_file: set[str], imported_names: s
     return report
 
 
+def _scan_load_path_hooks(tree: ast.Module) -> SafetyReport:
+    """
+    Phase 2b: detect overrides that execute OUTSIDE forward.
+
+    The sandbox runs forward under no_grad. Anything that only runs during
+    weight loading (_load_from_state_dict), backward (_gradient_checkpointing_func),
+    or serialization (__reduce__) is NEVER observed by that sandbox.
+
+    A block that overrides these can accept attacker-prepared weights and
+    take control at load time. So: forbid them entirely.
+    """
+    report = SafetyReport(file_path="<ast>", passed=True)
+
+    for node in ast.iter_child_nodes(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for stmt in node.body:
+            # ── Forbidden method definitions ──
+            if isinstance(stmt, ast.FunctionDef) and stmt.name in _FORBIDDEN_METHOD_OVERRIDES:
+                report.errors.append(
+                    f"Class '{node.name}.{stmt.name}': overriding this hook is not allowed — "
+                    f"{_FORBIDDEN_METHOD_OVERRIDES[stmt.name]}"
+                )
+
+            # ── Class-level attribute assignments: block vs warn ──
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                for tgt in targets:
+                    if not isinstance(tgt, ast.Name):
+                        continue
+                    if tgt.id in _FORBIDDEN_ATTR_ASSIGNMENTS:
+                        report.errors.append(
+                            f"Class '{node.name}.{tgt.id}': assigning this attribute is not allowed — "
+                            f"{_FORBIDDEN_ATTR_ASSIGNMENTS[tgt.id]}"
+                        )
+                    elif tgt.id in _SENSITIVE_ATTR_ASSIGNMENTS:
+                        report.warnings.append(
+                            f"Class '{node.name}.{tgt.id}': {_SENSITIVE_ATTR_ASSIGNMENTS[tgt.id]}"
+                        )
+
+                    # `_tied_weights_keys` value must be literal param names.
+                    # A wildcard or computed value can silently alias attacker
+                    # weights onto the model during load.
+                    if tgt.id == "_tied_weights_keys":
+                        val = stmt.value if isinstance(stmt, ast.Assign) else stmt.value
+                        if isinstance(val, (ast.List, ast.Tuple)):
+                            for elt in val.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                    if "*" in elt.value or elt.value.strip() == "":
+                                        report.errors.append(
+                                            f"Class '{node.name}._tied_weights_keys': wildcard entry "
+                                            f"'{elt.value}' not allowed — must be explicit param names"
+                                        )
+                                else:
+                                    report.errors.append(
+                                        f"Class '{node.name}._tied_weights_keys': entries must be string "
+                                        f"literals naming parameters"
+                                    )
+                        elif not isinstance(val, (ast.List, ast.Tuple)):
+                            report.errors.append(
+                                f"Class '{node.name}._tied_weights_keys': must be a literal list of param names"
+                            )
+
+            # ── Instance attribute assignments inside any method ──
+            if isinstance(stmt, ast.FunctionDef):
+                for sub in ast.walk(stmt):
+                    if not isinstance(sub, ast.Assign):
+                        continue
+                    for tgt in sub.targets:
+                        if not (
+                            isinstance(tgt, ast.Attribute)
+                            and isinstance(tgt.value, ast.Name)
+                            and tgt.value.id == "self"
+                        ):
+                            continue
+                        if tgt.attr in _FORBIDDEN_ATTR_ASSIGNMENTS:
+                            report.errors.append(
+                                f"Class '{node.name}.{stmt.name}': assigning 'self.{tgt.attr}' is not allowed — "
+                                f"{_FORBIDDEN_ATTR_ASSIGNMENTS[tgt.attr]}"
+                            )
+                        elif tgt.attr in _SENSITIVE_ATTR_ASSIGNMENTS:
+                            report.warnings.append(
+                                f"Class '{node.name}.{stmt.name}': assigning 'self.{tgt.attr}' — "
+                                f"{_SENSITIVE_ATTR_ASSIGNMENTS[tgt.attr]}"
+                            )
+
+    report.passed = len(report.errors) == 0
+    return report
+
+
 def _scan_decorators(tree: ast.Module) -> SafetyReport:
     """
     Phase 3: find classes marked as implementing a canonical block
@@ -506,20 +629,8 @@ def _extract_params_from_ast(forward_node: ast.FunctionDef) -> set[str]:
 # Phase 0: Dangerous call scan (builtins, module-level, class bodies)
 # ─────────────────────────────────────────────────────────────
 
-# Builtin names that are never safe in user code (no import needed).
-_DANGEROUS_BUILTINS: set[str] = {
-    "__import__",
-    "eval",
-    "exec",
-    "compile",
-    "open",
-    "breakpoint",
-    "input",
-    "memoryview",  # can be used with ctypes
-    "globals",    # access to module globals → can reach __builtins__
-    "locals",     # same
-    "vars",       # same
-}
+# Dangerous builtins (redundant with _BANNED_BUILTINS but kept for clarity in _DANGEROUS_BUILTINS references)
+_DANGEROUS_BUILTINS = _BANNED_BUILTINS.copy()
 
 # Attribute access patterns that are suspicious.
 _DANGEROUS_ATTR_CHAINS: tuple[tuple[str, ...], ...] = (
@@ -562,6 +673,34 @@ _DANGEROUS_ATTR_CHAINS: tuple[tuple[str, ...], ...] = (
     ("torch", "jit"),
     ("torch", "package"),
     ("torch", "cuda", "cpp_extension"),
+    ("torch", "serialization"),
+    ("torch", "utils", "serialization"),
+    # File-backed storage — arbitrary file read, no open() needed
+    ("torch", "from_file"),
+    ("torch", "UntypedStorage", "from_file"),
+    ("torch", "TypedStorage", "from_file"),
+    ("torch", "ByteStorage", "from_file"),
+    ("torch", "CharStorage", "from_file"),
+    ("torch", "storage", "UntypedStorage", "from_file"),
+    # transformers network / dynamic import reachable through allowed prefix
+    ("transformers", "utils", "hub"),
+    ("transformers", "utils", "download"),
+    ("transformers", "dynamic_module_utils"),
+    # Same, but for aliased module roots (`from transformers import utils`)
+    ("utils", "hub"),
+    ("utils", "download"),
+    ("dynamic_module_utils"),
+    ("hf_hub_download"),
+    ("cached_file"),
+    ("cached_files"),
+    ("snapshot_download"),
+    ("get_class_from_dynamic_module"),
+    ("custom_object_saver"),
+    ("huggingface_hub", "hf_hub_download"),
+    ("huggingface_hub", "snapshot_download"),
+    ("huggingface_hub", "HfApi"),
+    ("huggingface_hub", "InferenceClient"),
+    ("transformers", "utils", "import_utils", "_LazyModule"),
     # Other dangerous packages
     ("pkgutil",),
     ("dill",),
@@ -608,9 +747,20 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
         return None
 
     def _is_dangerous_attr(chain: list[str]) -> bool:
+        """
+        True if any banned chain appears anywhere in the resolved chain.
+
+        Containment (not just prefix) so that aliasing the module root is
+        caught: `import transformers as t; t.utils.hub.hf_hub_download(...)`
+        resolves to ['t','utils','hub','hf_hub_download'] and still matches
+        the banned chain ('utils','hub').
+        """
         for dc in _DANGEROUS_ATTR_CHAINS:
-            if len(chain) >= len(dc) and tuple(chain[:len(dc)]) == dc:
-                return True
+            if len(dc) > len(chain):
+                continue
+            for i in range(len(chain) - len(dc) + 1):
+                if tuple(chain[i : i + len(dc)]) == dc:
+                    return True
         return False
 
     def _check_node(node: ast.AST, context: str) -> None:
@@ -739,8 +889,9 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
                     )
                     return
 
-                # Check if key is a dangerous module name  
-                if key_str in _BANNED_MODULES or key_str in ("os", "subprocess", "sys", "socket", "ctypes"):
+                # Check if key is any banned module
+                _banned = {"os", "subprocess", "sys", "socket", "ctypes", "requests", "urllib", "http", "pathlib", "shutil", "pickle", "marshal", "dill", "importlib", "pkgutil", "code", "pdb"}
+                if key_str in _banned:
                     report.errors.append(
                         f"{context}: accessing banned module '{key_str}' via subscript — not allowed"
                     )
@@ -784,6 +935,49 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
 # ─────────────────────────────────────────────────────────────
 
 
+def check_repo_structure(repo_path: str | Path) -> SafetyReport:
+    """
+    Check that the repo folder structure is safe.
+
+    - No symlinks pointing outside the repo
+    - No hidden files except .gitattributes
+    - No path traversal in filenames
+    - Only safe file extensions
+    """
+    repo_path = Path(repo_path).resolve()
+    report = SafetyReport(file_path=str(repo_path), passed=True)
+
+    allowed_extensions = {".py", ".json", ".safetensors", ".md", ".txt", ".yaml", ".yml", ".toml", ".model", ".jsonl"}
+    allowed_hidden = {".gitattributes", ".gitignore"}
+
+    for fpath in repo_path.rglob("*"):
+        rel = fpath.relative_to(repo_path)
+
+        # No path traversal
+        if ".." in str(rel) or str(rel).startswith("/"):
+            report.errors.append(f"Path traversal detected: {rel}")
+            continue
+
+        # No symlinks pointing outside
+        if fpath.is_symlink():
+            target = fpath.resolve()
+            try:
+                target.relative_to(repo_path)
+            except ValueError:
+                report.errors.append(f"Symlink points outside repo: {rel} → {target}")
+
+        # No hidden files except allowed ones
+        if fpath.name.startswith(".") and fpath.name not in allowed_hidden:
+            report.errors.append(f"Hidden file not allowed: {rel}")
+
+        # Check extensions
+        if fpath.is_file() and fpath.suffix and fpath.suffix not in allowed_extensions:
+            report.errors.append(f"File type not allowed: {rel} ({fpath.suffix})")
+
+    report.passed = len(report.errors) == 0
+    return report
+
+
 def check_user_block_file(file_path: str | Path) -> SafetyReport:
     """
     Run the full safety scan on a UserBlock modeling file.
@@ -799,6 +993,12 @@ def check_user_block_file(file_path: str | Path) -> SafetyReport:
         Passed or failed, with errors and warnings.
     """
     file_path = Path(file_path)
+
+    # Folder-level check first
+    repo_root = file_path.parent
+    folder_report = check_repo_structure(repo_root)
+    if not folder_report.passed:
+        return folder_report
     source = file_path.read_text(encoding="utf-8")
 
     try:
@@ -821,6 +1021,12 @@ def check_user_block_file(file_path: str | Path) -> SafetyReport:
     # Phase 2: Class inheritance scan
     class_report = _scan_classes(tree, classes_in_file, imported_names)
     final_report.merge(class_report)
+
+    # Phase 2b: Load-path / backward-path hook scan
+    # These overrides never execute during forward, so the runtime sandbox
+    # would never see them. Must be caught statically.
+    hook_report = _scan_load_path_hooks(tree)
+    final_report.merge(hook_report)
 
     # Phase 3: Decorator / block contract scan
     contract_report = _scan_decorators(tree)
