@@ -26,11 +26,21 @@ from ..utils.import_utils import _make_compile_constant
 
 
 def _latents_can_save_flops(
-    query_length: int, key_length: int, max_length_k: int | None, kv_lora_rank: int, expanded_dim: int
+    query_length: int,
+    key_length: int,
+    max_length_q: int | None,
+    max_length_k: int | None,
+    kv_lora_rank: int,
+    expanded_dim: int,
 ) -> bool:
     """Returns True if using latents would save FLOPs compared to expanding the latents: latents save expanding the
     cached keys but cost `2 * kv_lora_rank - expanded_dim` more FLOPs per (query, key) pair."""
-    extra_flops = query_length * (max_length_k or key_length) * (2 * kv_lora_rank - expanded_dim)
+    # Those values may be None, worst case scenario they are equal to the query and key lengths
+    max_length_q = max_length_q or query_length
+    max_length_k = max_length_k or key_length
+
+    max_qk_pairs = min(query_length * max_length_k, max_length_q * key_length)
+    extra_flops = max_qk_pairs * (2 * kv_lora_rank - expanded_dim)
     saved_flops = (key_length - query_length) * kv_lora_rank * expanded_dim
     return extra_flops < saved_flops
 
@@ -76,7 +86,12 @@ def _weight_is_valid(weight: torch.Tensor) -> bool:
 
 
 def use_latents_for_attention(
-    module: torch.nn.Module, query_length: int, key_length: int, max_length_k: int | None = None, **kwargs
+    module: torch.nn.Module,
+    query_length: int,
+    key_length: int,
+    max_length_q: int | None = None,
+    max_length_k: int | None = None,
+    **kwargs,
 ) -> bool:
     """
     Returns True if the given module should use latents (as in MLA) for flash attention instead of expanding them. The
@@ -102,7 +117,9 @@ def use_latents_for_attention(
         and not torch.is_grad_enabled()  # no autograd: the FA3 backward ignores `qv` and the FA4 one asserts
         and isinstance(module.kv_b_proj, torch.nn.Linear)  # projection layer must be a linear layer
         and _weight_is_valid(module.kv_b_proj.weight)  # plain half-precision weight, not quantized nor offloaded
-        and _latents_can_save_flops(query_length, key_length, max_length_k, module.kv_lora_rank, expanded_dims)
+        and _latents_can_save_flops(
+            query_length, key_length, max_length_q, max_length_k, module.kv_lora_rank, expanded_dims
+        )
     )
 
 
