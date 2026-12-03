@@ -16,7 +16,6 @@ import importlib
 import inspect
 import os
 import re
-import shlex
 import shutil
 import sys
 from collections.abc import Callable
@@ -105,15 +104,12 @@ _PACKAGE_SUPPORTED_DEVICES = {
 
 def _has_c_compiler() -> bool:
     """Return whether a C compiler required by Triton JIT compilation is available."""
+    # Mirror Triton's compiler selection: when `CC` is set, Triton passes it directly as `argv[0]` without falling
+    # back to `gcc` or `clang` on `PATH`.
     cc = os.environ.get("CC")
-    if cc:
-        try:
-            parts = shlex.split(cc)
-        except ValueError:
-            parts = [cc]
-        if parts and shutil.which(parts[0]) is not None:
-            return True
-    compilers = ("cl", "gcc", "clang", "cc") if sys.platform == "win32" else ("gcc", "clang", "cc")
+    if cc is not None:
+        return bool(cc) and shutil.which(cc) is not None
+    compilers = ("cl", "gcc", "clang") if sys.platform == "win32" else ("gcc", "clang")
     return any(shutil.which(compiler) is not None for compiler in compilers)
 
 
@@ -529,6 +525,13 @@ def lazy_load_kernel(kernel_name: str, mapping: dict[str, ModuleType | None] = _
         "causal_conv1d_forward",
         "mamba_scan_forward",
         "mamba2_scan_forward",
+        # triton (gated out when triton or a C compiler is unavailable)
+        "RMSNorm",
+        "RMSNormGated",
+        "chunk_gated_delta_rule",
+        "fused_recurrent_gated_delta_rule",
+        "fused_recurrent_kda",
+        "chunk_kda",
     }
 )
 def kernelize(

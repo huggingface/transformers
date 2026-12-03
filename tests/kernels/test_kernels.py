@@ -1112,7 +1112,7 @@ class TestDefaultKernelMappingTritonGating(TestCasePlus):
         for layer in (*self._TRITON_LAYERS, *self._NON_TRITON_LAYERS):
             self.assertIn(layer, mapping_with_gcc)
 
-        # Custom `CC` env var (with flags) and `triton.knobs.build.impl` both enable Triton defaults.
+        # Valid `CC` executable path (without extra flags) and `triton.knobs.build.impl` both enable Triton defaults.
         with (
             patch.object(hub_kernels_pkg, "is_triton_available", return_value=True),
             patch.object(
@@ -1120,7 +1120,7 @@ class TestDefaultKernelMappingTritonGating(TestCasePlus):
                 "which",
                 side_effect=lambda name: "/opt/bin/custom-cc" if name == "/opt/bin/custom-cc" else None,
             ),
-            patch.dict(os.environ, {"CC": "/opt/bin/custom-cc -O2"}),
+            patch.dict(os.environ, {"CC": "/opt/bin/custom-cc"}),
         ):
             mapping_with_cc_env = hub_kernels_pkg._build_kernel_mapping()
 
@@ -1138,6 +1138,24 @@ class TestDefaultKernelMappingTritonGating(TestCasePlus):
             mapping_with_impl = hub_kernels_pkg._build_kernel_mapping()
 
         self.assertIn("RMSNorm", mapping_with_impl)
+
+    def test_default_mapping_omits_triton_kernels_when_cc_is_invalid_even_with_gcc_on_path(self):
+        fake_triton = types.ModuleType("triton")
+        fake_triton.knobs = SimpleNamespace(build=SimpleNamespace(impl=None))
+        for invalid_cc in ("/not-present/compiler", "/usr/bin/gcc -O2", ""):
+            with (
+                patch.object(hub_kernels_pkg, "is_triton_available", return_value=True),
+                patch.object(
+                    hub_kernels_pkg.shutil,
+                    "which",
+                    side_effect=lambda name: "/usr/bin/gcc" if name == "gcc" else None,
+                ),
+                patch.dict(sys.modules, {"triton": fake_triton}),
+                patch.dict(os.environ, {"CC": invalid_cc}),
+            ):
+                self.assertFalse(hub_kernels_pkg._has_c_compiler())
+                mapping = hub_kernels_pkg._build_kernel_mapping()
+            self.assertNotIn("RMSNorm", mapping)
 
     def test_has_c_compiler_checks_msvc_on_windows(self):
         with (
@@ -1177,6 +1195,7 @@ class TestDefaultKernelMappingTritonGating(TestCasePlus):
             patch.object(hub_kernels_pkg, "is_triton_available", return_value=False),
             patch.object(hub_kernels_pkg, "get_device_type", return_value="cuda"),
             patch("kernels._internals.layer.layer._get_layer_memoize", side_effect=AssertionError("should not load")),
+            self.assertNoLogs("kernels._internals.layer.layer", level="WARNING"),
         ):
             hub_kernels_pkg.register_kernel_mapping_transformers()
             hub_kernels_pkg.kernelize(model)
