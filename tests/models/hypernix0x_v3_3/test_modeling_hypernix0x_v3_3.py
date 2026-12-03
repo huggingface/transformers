@@ -18,13 +18,20 @@ import unittest
 from parameterized import parameterized
 
 from transformers import is_torch_available
-from transformers.testing_utils import require_torch, torch_device
+from transformers.testing_utils import cleanup, require_torch, slow, torch_device
 
 
 if is_torch_available():
     import torch
 
-    from transformers import HyperNix0xV33Cache, HyperNix0xV33Config, HyperNix0xV33ForCausalLM, HyperNix0xV33Model
+    from transformers import (
+        AutoTokenizer,
+        HyperNix0xV3ForCausalLM,
+        HyperNix0xV33Cache,
+        HyperNix0xV33Config,
+        HyperNix0xV33ForCausalLM,
+        HyperNix0xV33Model,
+    )
 
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
@@ -212,3 +219,61 @@ class HyperNix0xV33ModelTest(CausalLMModelTest, unittest.TestCase):
         # Positions 1..4 still see token 0 in their window; position 5 does not, and position 6 (whose window
         # starts at 3) is the first to see chunk 0 (tokens 0-1) as a summary.
         self.assertFalse(torch.allclose(a[0, 6], b[0, 6]))
+
+
+@require_torch
+class HyperNix0xV33IntegrationTest(unittest.TestCase):
+    # hyperNix.4-nano's trained V3 layers, re-laid out as HyperNix0xV33: it computes the same function as the V3 checkpoint
+    checkpoint = "ray0rf1re/hyperNix.4-nano-v3-3-hf"
+    v3_checkpoint = "ray0rf1re/hyperNix.4-nano-hf"
+
+    def tearDown(self):
+        cleanup(torch_device, gc_collect=True)
+
+    @slow
+    def test_logits_match_v3(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.checkpoint)
+        input_ids = tokenizer("The tide pool is full of small creatures that", return_tensors="pt").input_ids.to(
+            torch_device
+        )
+        model = HyperNix0xV33ForCausalLM.from_pretrained(self.checkpoint, dtype=torch.float32).to(torch_device).eval()
+        v3 = HyperNix0xV3ForCausalLM.from_pretrained(self.v3_checkpoint, dtype=torch.float32).to(torch_device).eval()
+        with torch.no_grad():
+            logits, expected = model(input_ids).logits, v3(input_ids).logits
+        torch.testing.assert_close(logits, expected, rtol=0, atol=2e-4)
+
+    LONG_PROMPT = (
+        "The tide pool is full of small creatures that live between the rocks. When the water goes out, crabs hide"
+        " under the seaweed, snails cling to the stone, and small fish wait in the warm shallow pools for the sea to"
+        " come back in the evening."
+    )
+
+    @slow
+    def test_lossless_cache_generation_matches_uncached(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.checkpoint)
+        model = HyperNix0xV33ForCausalLM.from_pretrained(self.checkpoint, dtype=torch.float32, kv_bits=0)
+        model = model.to(torch_device).eval()
+        input_ids = tokenizer(self.LONG_PROMPT, return_tensors="pt").input_ids.to(torch_device)
+        cached = model.generate(input_ids, max_new_tokens=30, do_sample=False)
+        uncached = model.generate(input_ids, max_new_tokens=30, do_sample=False, use_cache=False)
+        self.assertEqual(cached.tolist(), uncached.tolist())
+
+    @slow
+    def test_3bit_cache_top1_agrees_with_v3(self):
+        """Decoding through the 3-bit cache, teacher-forced on V3's greedy text, predicts V3's next token."""
+        tokenizer = AutoTokenizer.from_pretrained(self.checkpoint)
+        model = HyperNix0xV33ForCausalLM.from_pretrained(self.checkpoint, dtype=torch.float32).to(torch_device).eval()
+        v3 = HyperNix0xV3ForCausalLM.from_pretrained(self.v3_checkpoint, dtype=torch.float32).to(torch_device).eval()
+        prompt = tokenizer(self.LONG_PROMPT, return_tensors="pt").input_ids.to(torch_device)
+        sequence = v3.generate(prompt, max_new_tokens=60, do_sample=False)
+        start = prompt.shape[1]
+        with torch.no_grad():
+            expected = v3(sequence).logits[0, start - 1 : -1].argmax(-1)
+            out = model(sequence[:, :start], use_cache=True)
+            predicted = [out.logits[0, -1].argmax()]
+            for position in range(start, sequence.shape[1] - 1):
+                out = model(sequence[:, position : position + 1], cache=out.cache, use_cache=True)
+                predicted.append(out.logits[0, -1].argmax())
+        # 58 of 60 agree on CPU; the cache's recent tokens are exact, older ones 3-bit
+        agreement = (torch.stack(predicted) == expected).float().mean().item()
+        self.assertGreaterEqual(agreement, 0.9)
