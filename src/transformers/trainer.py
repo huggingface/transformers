@@ -523,8 +523,7 @@ class Trainer:
             )
 
         # Sequence Parallelism computes its own good_tokens count
-        pc = getattr(self.accelerator, "parallelism_config", None)
-        if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled:
+        if self._is_deepspeed_sp_enabled:
             self.model_accepts_loss_kwargs = False
 
         model_to_inspect = unwrap_peft_model(self.model)
@@ -775,7 +774,8 @@ class Trainer:
             args["parallelism_config"] = self.args.parallelism_config
 
         model_tp_size = getattr(self.model, "tp_size", None) or 1
-        if model_tp_size > 1 and self._model_sp_size == 1:
+        model_sp_size = getattr(self.model, "sp_size", None) or 1
+        if model_tp_size > 1 and model_sp_size == 1:
             # Sharded at load time (tensor/expert parallelism, optionally with FSDP2 or HSDP on more mesh
             # dimensions): accelerate has to know the TP size and the data parallel size, HSDP replicas included.
             # With SP, `dp_size` includes `sp_size`, so we set the dataloader mesh on `accelerator.state` after creation instead.
@@ -864,14 +864,15 @@ class Trainer:
         # create accelerator object
         self.accelerator = Accelerator(**args)
 
-        if self._model_sp_size > 1:
+        model_sp_size = getattr(self.model, "sp_size", None) or 1
+        if model_sp_size > 1:
             # Ranks in the same (sp, tp) group share a batch, so the dataloader shards only over `dp_shard`.
             # The SP axis is named "cp" because Accelerate's dataloader reads that dimension for shared batches.
             tp_size = getattr(self.model, "tp_size", None) or 1
-            dp_size = self.accelerator.num_processes // (self._model_sp_size * tp_size)
+            dp_size = self.accelerator.num_processes // (model_sp_size * tp_size)
             self.accelerator.state.device_mesh = dist.init_device_mesh(
                 self.accelerator.device.type,
-                (dp_size, self._model_sp_size, tp_size),
+                (dp_size, model_sp_size, tp_size),
                 mesh_dim_names=("dp_shard", "cp", "tp"),
             )
 
@@ -1829,8 +1830,7 @@ class Trainer:
                 dist.fsdp.register_fsdp_forward_method(self.model, "generate")
 
         # since DataLoader was Accelerate prepared w/o a model arg in the same call, we now have to complete the DL wrapping for ALST/UlyssesSP, after model has been prepared
-        pc = getattr(self.accelerator, "parallelism_config", None)
-        if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled:
+        if self._is_deepspeed_sp_enabled:
             train_dataloader = self.accelerator.deepspeed_ulysses_dl_adapter(train_dataloader, model)
 
             # `deepspeed_sp_compute_loss` relies on DeepSpeed scaling gradients over the SP group, which ZeRO-3 does
@@ -2206,9 +2206,10 @@ class Trainer:
         divides it by the number of gradient accumulation steps), `True` if you already normalized it over the whole
         accumulated batch.
         """
-        pc = getattr(self.accelerator, "parallelism_config", None)
-        if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled and self.model.training:
-            return deepspeed_sp_compute_loss(self.accelerator, model, inputs, return_outputs, pc)
+        if self._is_deepspeed_sp_enabled and self.model.training:
+            return deepspeed_sp_compute_loss(
+                self.accelerator, model, inputs, return_outputs, self.accelerator.parallelism_config
+            )
 
         if (self.label_smoother is not None or self.compute_loss_func is not None) and "labels" in inputs:
             labels = inputs.pop("labels")
@@ -2259,10 +2260,9 @@ class Trainer:
             and (self.model_accepts_loss_kwargs or self.compute_loss_func)
             and num_items_in_batch is not None
         ):
-            # TP ranks (and the expert-parallel ranks sharing their batch) see replicated batches; `num_processes`
-            # over-counts them by `tp_size`, and the ranks of an sp group by `sp_size` (the model already scales its
-            # gradient by `sp_size`). Mirror the divisor used in `_get_num_items_in_batch`.
-            loss_scale = self.accelerator.num_processes // (self.get_tp_size() * self._model_sp_size)
+            # TP ranks see replicated batches; `num_processes` over-counts them by `tp_size`, and the ranks of an sp
+            # group by `sp_size`. Mirror the divisor used in `_get_num_items_in_batch`.
+            loss_scale = self.accelerator.num_processes // (self.get_tp_size() * self.get_sp_size())
             loss *= loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu
 
         return (loss, outputs) if return_outputs else loss
@@ -2410,11 +2410,11 @@ class Trainer:
                 if self.args.n_gpu > 1 and num_items_in_batch.dim() == 0:
                     # In the DataParallel case, convert the scalar tensor into a 2-dim tensor with the same value repeated
                     num_items_in_batch = num_items_in_batch.unsqueeze(0).expand(self.args.n_gpu, -1)
-                # Divide by number of devices with the same batch; without gathering, local labels are not duplicated across SP ranks
-                model_sp_replicas = self._model_sp_size if self.args.average_tokens_across_devices else 1
-                num_items_in_batch = num_items_in_batch / (
-                    self.get_tp_size() * self.get_cp_size() * self.get_sp_size() * model_sp_replicas
-                )
+                if self.args.average_tokens_across_devices:
+                    # Divide by number of devices with the same batch
+                    num_items_in_batch = num_items_in_batch / (
+                        self.get_tp_size() * self.get_cp_size() * self.get_sp_size()
+                    )
 
         return num_items_in_batch
 
@@ -2464,10 +2464,6 @@ class Trainer:
             tuple: (context_manager, prepared_inputs) where context_manager is either
                    the context parallelism wrapper or a no-op context
         """
-        if self._model_sp_size > 1:
-            # a model loaded with `DistributedConfig(sp_size=N)` splits its own inputs
-            return contextlib.nullcontext, inputs
-
         if (
             getattr(self.accelerator, "parallelism_config", None) is not None
             and self.accelerator.parallelism_config.cp_enabled
@@ -2568,10 +2564,9 @@ class Trainer:
         len_dataloader = len(dataloader) if has_length(dataloader) else None
         total_train_batch_size = self.get_total_train_batch_size(args)
 
-        # Account for Sequence Parallelism (SP) dataloader adapter's effect
-        sp_size = self.get_sp_size()
-        if sp_size > 1 and len_dataloader is not None:
-            len_dataloader = len_dataloader * sp_size
+        # Account for DeepSpeed Sequence Parallelism (SP) dataloader adapter's effect
+        if self._is_deepspeed_sp_enabled and len_dataloader is not None:
+            len_dataloader = len_dataloader * self.get_sp_size()
 
         # Case 2: We have a dataloader length and can extrapolate
         if len_dataloader is not None:
@@ -2631,21 +2626,18 @@ class Trainer:
         - SP (Sequence Parallelism): Sequences split using ALST/Ulysses (DeepSpeed)
 
         All dimensions are separate and multiplicative: world_size = dp_size * tp_size * cp_size * sp_size
-        A model sharded at load time with `DistributedConfig(sp_size=N)` replicates each batch over its `sp` ranks too.
         """
 
-        dp_world_size = (
-            args.world_size // self.get_tp_size() // self.get_cp_size() // self.get_sp_size() // self._model_sp_size
-        )
+        dp_world_size = args.world_size // self.get_tp_size() // self.get_cp_size() // self.get_sp_size()
         return self._train_batch_size * args.gradient_accumulation_steps * dp_world_size
 
     def get_sp_size(self) -> int:
-        """Get the sequence parallel size"""
-        if getattr(self.accelerator, "parallelism_config", None) is None:
-            return 1
-        else:
-            pc = self.accelerator.parallelism_config
+        """Get the sequence parallel size from either the model (`DistributedConfig`) or Accelerate."""
+        if (model_sp := getattr(self.model, "sp_size", None) or 1) > 1:
+            return model_sp
+        if (pc := getattr(getattr(self, "accelerator", None), "parallelism_config", None)) is not None:
             return pc.sp_size
+        return 1
 
     def get_cp_size(self) -> int:
         """Get the context parallel size"""
@@ -2656,14 +2648,14 @@ class Trainer:
             return pc.cp_size
 
     @property
-    def _model_sp_size(self) -> int:
-        """Sequence parallel size from `DistributedConfig(sp_size=N)` (distinct from Accelerate/DeepSpeed `get_sp_size`), or 1."""
-        return getattr(self.model, "_sp_size", None) or 1
+    def _is_deepspeed_sp_enabled(self) -> bool:
+        pc = getattr(getattr(self, "accelerator", None), "parallelism_config", None)
+        return pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled
 
     @property
-    def _sp_batch_replicas(self) -> int:
-        """Number of ranks sharing a batch when SP is enabled (`sp_size * tp_size`), or 1 otherwise."""
-        return self._model_sp_size * self.get_tp_size() if self._model_sp_size > 1 else 1
+    def _batch_replicas(self) -> int:
+        """Number of ranks sharing the same batch (`tp_size * sp_size`), used to avoid over-counting tokens/flops."""
+        return self.get_tp_size() * (1 if self._is_deepspeed_sp_enabled else self.get_sp_size())
 
     def get_tp_size(self) -> int:
         """Get the tensor parallel size from either the model or DeepSpeed config."""
@@ -2822,7 +2814,7 @@ class Trainer:
 
         input_tokens = torch.as_tensor(input_tokens, device=self.args.device, dtype=torch.int64)
         total_tokens = self.accelerator.gather(input_tokens).sum().item()
-        self.state.num_input_tokens_seen += total_tokens // self._sp_batch_replicas
+        self.state.num_input_tokens_seen += total_tokens // self._batch_replicas
 
     def _mixed_mesh_grad_norm(self, model, max_norm):
         """
@@ -2995,7 +2987,7 @@ class Trainer:
 
         prediction_loss_only = prediction_loss_only if prediction_loss_only is not None else args.prediction_loss_only
 
-        if self._model_sp_size > 1 and not prediction_loss_only:
+        if self.get_sp_size() > 1 and not self._is_deepspeed_sp_enabled and not prediction_loss_only:
             raise ValueError(
                 "Sequence parallelism (`sp_size > 1`) only supports evaluating the loss: each rank only holds the "
                 "logits of its own slice of the sequences, and gathering them would repeat the batch of every sp "
@@ -4298,7 +4290,7 @@ class Trainer:
         """Store the number of floating-point operations that went into the model."""
         if self.args.parallel_mode == ParallelMode.DISTRIBUTED:
             total_flos = distributed_broadcast_scalars([self.current_flos], device=self.args.device).sum().item()
-            self.state.total_flos += total_flos / self._sp_batch_replicas
+            self.state.total_flos += total_flos / self._batch_replicas
             self.current_flos = 0
         else:
             self.state.total_flos += self.current_flos

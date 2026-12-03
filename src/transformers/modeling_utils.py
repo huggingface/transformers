@@ -4803,6 +4803,14 @@ class PreTrainedModel(
         return self._fsdp_size
 
     @property
+    def sp_size(self):
+        """
+        Returns the model's sequence parallelism degree.
+        """
+        # if None, the model didn't undergo sequence parallel sharding
+        return self._sp_size
+
+    @property
     def supports_pp_plan(self):
         # Check if model has a PP plan
         if self._pp_plan:
