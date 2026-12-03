@@ -15,7 +15,6 @@ TYPING_CHECKERS := types, modeling_structure
 CODE_QUALITY_CHECKERS := $(TYPING_CHECKERS), $(STYLE_CHECKERS)
 
 REPO_CONSISTENCY_CHECKERS := \
-	config_defaults, \
 	auto_mappings, \
 	imports, \
 	import_complexity, \
@@ -34,7 +33,8 @@ REPO_CONSISTENCY_CHECKERS := \
 	doctest_list, \
 	update_metadata, \
 	add_dates, \
-	deps_table
+	deps_table, \
+	config_defaults
 
 ALL_CHECKERS := $(CODE_QUALITY_CHECKERS), $(REPO_CONSISTENCY_CHECKERS)
 

@@ -231,7 +231,6 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("florence_vision", "Florence2VisionConfig"),
         ("fnet", "FNetConfig"),
         ("focalnet", "FocalNetConfig"),
-        ("foo", "FooConfig"),
         ("fsmt", "FSMTConfig"),
         ("fun_asr_nano", "FunAsrNanoConfig"),
         ("fun_asr_nano_encoder", "FunAsrNanoEncoderConfig"),
