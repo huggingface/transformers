@@ -252,9 +252,8 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
                         Raw audio at the correct sampling rate (no further check will be done)
                     - `dict` form can be used to pass raw audio sampled at arbitrary `sampling_rate` and let this
                       pipeline do the resampling. The dict must be in the format `{"sampling_rate": int, "raw":
-                      np.array}` with optionally a `"stride": (left: int, right: int)` than can ask the pipeline to
-                      treat the first `left` samples and last `right` samples to be ignored in decoding (but used at
-                      inference to provide more context to the model). Only use `stride` with CTC models.
+                      np.array}`. For CTC models, an optional `"stride": (left, right)` gives the number of samples
+                      at the input sampling rate to use as context at each end and exclude from decoding.
             return_timestamps (*optional*, `str` or `bool`):
                 Only available for pure CTC models (Wav2Vec2, HuBERT, etc) and the Whisper model. Not available for
                 other sequence-to-sequence models.
@@ -448,6 +447,8 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             # over leading axes, so it is not the step that breaks here.
             if isinstance(inputs, (np.ndarray, torch.Tensor)):
                 inputs = _to_mono(inputs)
+            if stride is not None and stride[0] + stride[1] > inputs.shape[0]:
+                raise ValueError("Stride is too large for input")
             if in_sampling_rate != self.feature_extractor.sampling_rate:
                 if is_torchaudio_available():
                     from torchaudio import functional as F
@@ -466,9 +467,6 @@ class AutomaticSpeechRecognitionPipeline(ChunkPipeline):
             else:
                 ratio = 1
             if stride is not None:
-                if stride[0] + stride[1] > inputs.shape[0]:
-                    raise ValueError("Stride is too large for input")
-
                 # Stride needs to get the chunk length here, it's going to get
                 # swallowed by the `feature_extractor` later, and then batching
                 # can add extra data in the inputs, so we need to keep track

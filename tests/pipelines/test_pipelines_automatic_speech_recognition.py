@@ -1666,6 +1666,18 @@ class AutomaticSpeechRecognitionPipelineTests(unittest.TestCase):
         output = speech_recognizer({"raw": waveform, "stride": (1000, 8000), "sampling_rate": 16_000})
         self.assertEqual(output, {"text": "XB"})
 
+    @require_torchaudio
+    def test_stride_with_resampling(self):
+        speech_recognizer = pipeline("automatic-speech-recognition", model="hf-internal-testing/tiny-random-wav2vec2")
+
+        audio = {"raw": np.zeros(48_000, dtype=np.float32), "sampling_rate": 48_000, "stride": (12_000, 12_000)}
+        processed = next(speech_recognizer.preprocess(audio))
+        self.assertEqual(processed["stride"], (16_000, 4_000, 4_000))
+
+        audio = {"raw": np.zeros(8_000, dtype=np.float32), "sampling_rate": 8_000, "stride": (5_000, 5_000)}
+        with self.assertRaisesRegex(ValueError, "Stride is too large for input"):
+            next(speech_recognizer.preprocess(audio))
+
     @slow
     @require_torch_accelerator
     def test_slow_unfinished_sequence(self):
