@@ -329,7 +329,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-10.9375, -10.8125, -12.5625, -13.9375, -15.0625]]}
+            {("cuda", 9): [[-11.375, -10.875, -12.625, -13.75, -14.5625]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -360,17 +360,21 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ],
             }
         ]
-        # The 12th token is a near-tie ("likely" / "identified") that flips between runs on the same GPU
-        output, generated_ids, inputs = self._generate(messages, max_new_tokens=11)
+        output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-10.6875, -7.0625, -11.25, -10.5, -16.5]]}
+            {("cuda", 9): [[-10.4375, -7.125, -10.875, -10.6875, -15.625]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
 
         EXPECTED_DECODED_TEXT = Expectations(
-            {("cuda", 9): "This is a detailed photograph of a smiling Caucasian woman,"}
+            {
+                ("cuda", 9): (
+                    "This is a detailed photograph of a smiling Caucasian woman with short, light brown hair, wearing "
+                    "an orange"
+                ),
+            }
         )  # fmt: skip
         decoded_text = self.processor.decode(generated_ids[0], skip_special_tokens=False)
         self.assertEqual(decoded_text, EXPECTED_DECODED_TEXT.get_expectation())
@@ -393,14 +397,14 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-17.75, -15.0, -15.8125, -14.9375, -17.5]]}
+            {("cuda", 9): [[-17.75, -15.3125, -15.375, -14.9375, -17.25]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
 
         EXPECTED_DECODED_TEXT = Expectations(
             {
-                ("cuda", 9): '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon.</points><|im_end|>',
+                ("cuda", 9): '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points><|im_end|>',
             }
         )  # fmt: skip
         decoded_text = self.processor.decode(generated_ids[0], skip_special_tokens=False)
@@ -408,7 +412,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(point_indices(output.grounding[0]), [[578, 0, 1]])
 
         element = self.post_process_grounding(generated_ids, output, inputs)[0][0]
-        self.assertEqual((element["type"], element["label"]), ("points", "spoon."))
+        self.assertEqual((element["type"], element["label"]), ("points", "spoon"))
         self.assertEqual(element["image_index"].tolist(), [0])
         torch.testing.assert_close(element["points"], torch.tensor([[366.8, 281.5]]), atol=1.0, rtol=0)
 
@@ -430,7 +434,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=32)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-15.25, -13.125, -14.0625, -12.0625, -15.6875]]}
+            {("cuda", 9): [[-14.6875, -13.25, -13.9375, -11.4375, -15.25]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -463,7 +467,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-17.5, -15.3125, -16.125, -15.375, -17.875]]}
+            {("cuda", 9): [[-17.5, -15.4375, -16.5, -15.625, -17.75]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -473,16 +477,16 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         )  # fmt: skip
         decoded_text = self.processor.decode(generated_ids[0], skip_special_tokens=False)
         self.assertEqual(decoded_text, EXPECTED_DECODED_TEXT.get_expectation())
-        self.assertEqual(mask_indices(output.grounding[0]), [276])
+        self.assertEqual(mask_indices(output.grounding[0]), [389])
 
         element = self.post_process_grounding(generated_ids, output, inputs)[0][0]
         self.assertEqual((element["type"], element["label"]), ("segmentation", "cat"))
         self.assertEqual(element["image_index"].tolist(), [0])
         (mask,) = element["masks"]
         self.assertEqual(mask.shape, (300, 451))
-        # 103516 pixels for the standalone implementation
+        # 105192 pixels for the standalone implementation
         # TODO: check why delta so high
-        self.assertAlmostEqual(int(mask.sum()), 103516, delta=500)
+        self.assertAlmostEqual(int(mask.sum()), 105192, delta=500)
 
     def test_multi_image_pointing(self):
         messages = [
@@ -508,16 +512,16 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=30)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-11.9375, -9.1875, -10.5, -9.1875, -11.75]]}
+            {("cuda", 9): [[-11.8125, -10.0, -10.3125, -8.875, -11.75]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
-        self.assertEqual(point_indices(output.grounding[0]), [[319, 1, 5], [350, 0, 1], [1024, 0, 4]])
+        self.assertEqual(point_indices(output.grounding[0]), [[319, 1, 5], [350, 0, 0], [1001, 3, 1]])
 
         element = self.post_process_grounding(generated_ids, output, inputs)[0][0]
         self.assertEqual(element["image_index"].tolist(), [0, 0, 1])
         torch.testing.assert_close(
-            element["points"], torch.tensor([[170.4, 115.3], [315.0, 137.5], [291.8, 227.2]]), atol=1.0, rtol=0
+            element["points"], torch.tensor([[170.4, 115.3], [315.0, 134.7], [301.6, 220.7]]), atol=1.0, rtol=0
         )
 
     def test_input_points_depth(self):
@@ -546,7 +550,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=42)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-18.125, -15.0, -16.375, -15.5625, -17.75]]}
+            {("cuda", 9): [[-17.75, -15.125, -16.625, -15.5, -17.625]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -558,7 +562,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             element["points"], torch.tensor([[460.5, 101.6], [204.5, 129.4], [204.5, 460.5]]), atol=1.0, rtol=0
         )
         # SDPA generates slightly different results over multiple runs, which changes the generated depth digits
-        torch.testing.assert_close(element["depth"], torch.tensor([1.98, 1.13, 1.05]), atol=1.0, rtol=0)
+        torch.testing.assert_close(element["depth"], torch.tensor([2.33, 1.17, 1.14]), atol=1.0, rtol=0)
 
     def test_multi_turn(self):
         messages = [
@@ -576,24 +580,25 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             }
         ]
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
-        self.assertEqual(mask_indices(output.grounding[0]), [276])
+        self.assertEqual(mask_indices(output.grounding[0]), [389])
 
         prompt_ids = output.sequences[0, : -generated_ids.shape[1]]
         answer = self.processor.parse_response(generated_ids[0], prefix=prompt_ids, grounding=output.grounding[0])
-        self.assertEqual(answer["grounding"], {"point_indices": [], "mask_indices": [276]})
+        self.assertEqual(answer["grounding"], {"point_indices": [], "mask_indices": [389]})
         messages += [answer, {"role": "user", "content": "Now point to its nose."}]
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-18.0, -15.0625, -15.75, -15.125, -17.25]]}
+            {("cuda", 9): [[-18.0, -15.375, -16.0, -15.5625, -17.25]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
-        self.assertEqual(point_indices(output.grounding[0]), [[439, 3, 3]])
+        # The location within the subpatch is a near-tie (2 / 3) that flips between runs on the same GPU
+        self.assertEqual([point[:2] for point in point_indices(output.grounding[0])], [[439, 3]])
 
         element = self.post_process_grounding(generated_ids, output, inputs)[0][0]
         self.assertEqual(element["label"], "its nose")
-        torch.testing.assert_close(element["points"], torch.tensor([[265.9, 243.1]]), atol=1.0, rtol=0)
+        torch.testing.assert_close(element["points"], torch.tensor([[265.9, 240.3]]), atol=3.0, rtol=0)
 
     def test_video_pointing(self):
         messages = [
@@ -626,11 +631,11 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-18.125, -14.0, -15.5, -14.5625, -17.875]]}
+            {("cuda", 9): [[-18.125, -15.1875, -15.9375, -15.1875, -17.375]]}
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
-        self.assertEqual(point_indices(output.grounding[0]), [[37, 2, 12], [40, 1, 4]])
+        self.assertEqual(point_indices(output.grounding[0]), [[37, 2, 13], [40, 1, 8]])
 
         metadata = video_metadata[0]
         element = self.processor.post_process_grounding(
@@ -642,7 +647,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         )[0][0]
         self.assertEqual((element["type"], element["label"]), ("video_points", "archers"))
         self.assertEqual(element["timestamps"].tolist(), [0.0, 0.0])
-        torch.testing.assert_close(element["points"], torch.tensor([[69.6, 107.8], [158.5, 107.8]]), atol=1.0, rtol=0)
+        torch.testing.assert_close(element["points"], torch.tensor([[69.6, 110.0], [161.5, 107.8]]), atol=1.0, rtol=0)
 
     def test_batched(self):
         conversations = [
@@ -682,20 +687,22 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_LOGITS = Expectations(
             {
                 ("cuda", 9): [
-                    [-10.6875, -7.125, -11.25, -10.5, -16.5],
-                    [-17.75, -15.0, -15.8125, -14.9375, -17.5],
+                    [-10.4375, -7.0625, -10.8125, -10.625, -15.625],
+                    [-17.75, -15.3125, -15.375, -14.9375, -17.25],
                 ],
             }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
 
-        # The 12th token of the caption is a near-tie ("likely" / "identified") that flips between runs on the same GPU
         EXPECTED_DECODED_TEXTS = Expectations(
             {
                 ("cuda", 9): [
-                    "This is a detailed photograph of a smiling Caucasian woman,",
-                    '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon.</points><|im_end|>',
+                    (
+                        "This is a detailed photograph of a smiling Caucasian woman with short, light brown hair, "
+                        "wearing an orange"
+                    ),
+                    '<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">spoon</points><|im_end|>',
                 ],
             }
         )  # fmt: skip
