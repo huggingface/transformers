@@ -1754,6 +1754,30 @@ class TrainerBestModelTest(TestCasePlus, TrainerIntegrationCommon):
         for k, v in model_state.items():
             assert torch.allclose(v, final_model_weights[k]), f"{k} is not the same"
 
+    def test_load_best_model_between_scheduled_saves(self):
+        tmp_dir = self.get_auto_remove_tmp_dir()
+        trainer = get_regression_trainer(
+            output_dir=tmp_dir,
+            eval_strategy="steps",
+            eval_steps=3,
+            save_steps=2,
+            save_total_limit=3,
+            load_best_model_at_end=True,
+            metric_for_best_model="accuracy",
+            compute_metrics=lambda _: {"accuracy": float(trainer.state.global_step == 3)},
+            max_steps=6,
+        )
+        trainer.train()
+
+        best = Path(tmp_dir) / "checkpoint-3"
+        self.assertEqual(Path(trainer.state.best_model_checkpoint), best)
+        self.assertEqual(
+            {p.name for p in best.parent.glob("checkpoint-*")}, {"checkpoint-3", "checkpoint-4", "checkpoint-6"}
+        )
+        weights = safetensors.torch.load_file(best / SAFE_WEIGHTS_NAME)
+        for key, value in trainer.model.state_dict().items():
+            torch.testing.assert_close(value.cpu(), weights[key])
+
     def test_save_best_checkpoint(self):
         freq = int(64 / self.batch_size)
         total = int(self.n_epochs * 64 / self.batch_size)
