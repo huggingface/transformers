@@ -1851,6 +1851,8 @@ class ClearMLCallback(TrainerCallback):
         ClearML task name.
     - **CLEARML_LOG_MODEL** (`bool`, *optional*, defaults to `False`):
         Whether to log models as artifacts during training.
+    - **CLEARML_LOG_PER_METRIC** (`bool`, *optional*, defaults to `False`):
+        Plot each scalar metric separately, with training, evaluation and test values as series.
     """
 
     log_suffix = ""
@@ -1883,6 +1885,7 @@ class ClearMLCallback(TrainerCallback):
         self._clearml_task = None
 
         self._log_model = False
+        self._log_per_metric = os.getenv("CLEARML_LOG_PER_METRIC", "FALSE").upper() in ENV_VARS_TRUE_VALUES
         self._checkpoints_saved = []
 
     def setup(self, args, state, model, processing_class, **kwargs):
@@ -2004,10 +2007,6 @@ class ClearMLCallback(TrainerCallback):
         if not self._initialized:
             self.setup(args, state, model, processing_class, **kwargs)
         if state.is_world_process_zero:
-            eval_prefix = "eval_"
-            eval_prefix_len = len(eval_prefix)
-            test_prefix = "test_"
-            test_prefix_len = len(test_prefix)
             single_value_scalars = [
                 "train_runtime",
                 "train_samples_per_second",
@@ -2022,24 +2021,16 @@ class ClearMLCallback(TrainerCallback):
                         self._clearml_task.get_logger().report_single_value(
                             name=k + ClearMLCallback.log_suffix, value=v
                         )
-                    elif k.startswith(eval_prefix):
-                        self._clearml_task.get_logger().report_scalar(
-                            title="eval" + ClearMLCallback.log_suffix,
-                            series=k[eval_prefix_len:],
-                            value=v,
-                            iteration=state.global_step,
-                        )
-                    elif k.startswith(test_prefix):
-                        self._clearml_task.get_logger().report_scalar(
-                            title="test" + ClearMLCallback.log_suffix,
-                            series=k[test_prefix_len:],
-                            value=v,
-                            iteration=state.global_step,
-                        )
                     else:
+                        if k.startswith(("eval_", "test_")):
+                            stage, metric = k.split("_", 1)
+                        else:
+                            stage, metric = "train", k
+                        stage += ClearMLCallback.log_suffix
+                        title, series = (metric, stage) if self._log_per_metric else (stage, metric)
                         self._clearml_task.get_logger().report_scalar(
-                            title="train" + ClearMLCallback.log_suffix,
-                            series=k,
+                            title=title,
+                            series=series,
                             value=v,
                             iteration=state.global_step,
                         )

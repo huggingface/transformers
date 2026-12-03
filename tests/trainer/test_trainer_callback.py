@@ -42,7 +42,12 @@ from transformers import (
     TrainingArguments,
     is_torch_available,
 )
-from transformers.integrations.integration_utils import KubeflowCallback, SwanLabCallback, TrackioCallback
+from transformers.integrations.integration_utils import (
+    ClearMLCallback,
+    KubeflowCallback,
+    SwanLabCallback,
+    TrackioCallback,
+)
 from transformers.testing_utils import require_ipython, require_torch
 from transformers.trainer_callback import CallbackHandler, ExportableState, TrainerControl
 
@@ -739,6 +744,49 @@ class TrainerStateTest(unittest.TestCase):
         self.assertEqual(state.logging_steps, 10)
         self.assertEqual(state.eval_steps, 20)
         self.assertEqual(state.save_steps, 50)
+
+
+class ClearMLCallbackTest(unittest.TestCase):
+    def test_log_per_metric(self):
+        state = TrainerState(global_step=3, is_world_process_zero=True)
+        for option, expected in (
+            ("false", [("eval", "accuracy_2"), ("eval_2", "accuracy"), ("train_2", "loss"), ("test_2", "loss")]),
+            ("true", [("accuracy_2", "eval"), ("accuracy", "eval_2"), ("loss", "train_2"), ("loss", "test_2")]),
+        ):
+            clearml = Mock()
+            clearml.utilities.proxy_object.flatten_dictionary.return_value = {}
+            args = TrainingArguments(output_dir="unused", report_to="none")
+            with (
+                self.subTest(option=option),
+                patch.dict(os.environ, CLEARML_LOG_PER_METRIC=option),
+                patch("transformers.integrations.integration_utils.is_clearml_available", return_value=True),
+                patch.dict("sys.modules", {"clearml": clearml}),
+                patch.multiple(
+                    ClearMLCallback,
+                    _train_run_counter=0,
+                    _model_connect_counter=0,
+                    _should_close_on_train_end=None,
+                    log_suffix="",
+                ),
+            ):
+                for logs in (
+                    {"eval_accuracy_2": 0.1},
+                    {"eval_accuracy": 0.2, "loss": 0.3, "test_loss": 0.4, "epoch": 1},
+                ):
+                    callback = ClearMLCallback()
+                    callback.on_train_begin(args, state, None)
+                    callback.on_log(args, state, None, logs=logs)
+                    callback.on_train_end(args, state, None)
+
+                logger = clearml.Task.current_task.return_value.get_logger.return_value
+                self.assertEqual(
+                    logger.report_scalar.call_args_list,
+                    [
+                        call(title=title, series=series, value=value, iteration=3)
+                        for (title, series), value in zip(expected, [0.1, 0.2, 0.3, 0.4])
+                    ],
+                )
+                logger.report_single_value.assert_called_once_with(name="epoch_2", value=1)
 
 
 class SwanLabCallbackTest(unittest.TestCase):
