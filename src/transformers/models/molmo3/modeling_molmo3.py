@@ -65,6 +65,7 @@ from .generation_molmo3 import (
 )
 
 
+@auto_docstring(custom_intro="Outputs of the Molmo3 grounding head for the last input position.")
 @dataclass
 class Molmo3GroundingModelOutput(ModelOutput):
     r"""
@@ -862,6 +863,7 @@ class Molmo3TextModel(Molmo3PreTrainedModel):
                 **kwargs,
             )
 
+        # Difference from Molmo2: also return pre-norm states for grounding
         return Molmo3TextModelOutputWithPast(
             last_hidden_state=self.norm(hidden_states),
             cache=cache,
@@ -1234,13 +1236,16 @@ class Molmo3MaskDiffusion(nn.Module):
         mask_grid_logits = F.pixel_shuffle(x, locations_per_side)
 
         height, width = mask_grid_logits.shape[-2:]
-        # Divide by 8 neighbors
-        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / 8
+        # Each 3x3 window is flattened row by row: the location itself is in the middle, surrounded by its neighbors
+        window_size = 3 * 3
+        center_index = window_size // 2
+        num_neighbors = window_size - 1
+        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / num_neighbors
 
         for _ in range(self.num_steps):
             padded_logits = F.pad(mask_grid_logits, (1, 1, 1, 1), mode="replicate")
-            window_logits = F.unfold(padded_logits, kernel_size=3).view(num_patch_grids, 9, height, width)
-            neighbor_logits = torch.cat([window_logits[:, :4], window_logits[:, 5:]], dim=1)
+            window_logits = F.unfold(padded_logits, kernel_size=3).view(num_patch_grids, window_size, height, width)
+            neighbor_logits = torch.cat([window_logits[:, :center_index], window_logits[:, center_index + 1 :]], dim=1)
 
             logit_update = (neighbor_weights * (neighbor_logits - mask_grid_logits)).sum(dim=1, keepdim=True)
             mask_grid_logits = mask_grid_logits + logit_update
@@ -1480,6 +1485,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
             image_token_pooling = torch.where(
                 image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
             )
+
         pooled_features = self.multi_modal_projector(patch_features, image_token_pooling).last_hidden_state
         return Molmo3ImageFeaturesOutput(
             last_hidden_state=image_outputs.last_hidden_state,

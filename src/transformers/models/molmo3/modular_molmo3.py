@@ -79,8 +79,6 @@ from ..molmo2.modeling_molmo2 import (
     Molmo2VisionModel,
 )
 from ..molmo2.video_processing_molmo2 import Molmo2VideoProcessor, Molmo2VideoProcessorKwargs
-
-# The generated attention applies the rotary embedding with Olmo2's function, which casts back from float32
 from ..olmo2.modeling_olmo2 import (
     Olmo2RotaryEmbedding,
     apply_rotary_pos_emb,  # noqa: F401
@@ -273,6 +271,7 @@ class Molmo3Config(Molmo2Config):
         return {"grounding": self.point_query_dims[0], "patch_position": self.patch_position_embedding_size}
 
 
+@auto_docstring(custom_intro="Outputs of the Molmo3 grounding head for the last input position.")
 @dataclass
 class Molmo3GroundingModelOutput(ModelOutput):
     r"""
@@ -604,6 +603,7 @@ class Molmo3TextModel(Molmo2TextModel):
                 **kwargs,
             )
 
+        # Difference from Molmo2: also return pre-norm states for grounding
         return Molmo3TextModelOutputWithPast(
             last_hidden_state=self.norm(hidden_states),
             cache=cache,
@@ -952,13 +952,16 @@ class Molmo3MaskDiffusion(nn.Module):
         mask_grid_logits = F.pixel_shuffle(x, locations_per_side)
 
         height, width = mask_grid_logits.shape[-2:]
-        # Divide by 8 neighbors
-        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / 8
+        # Each 3x3 window is flattened row by row: the location itself is in the middle, surrounded by its neighbors
+        window_size = 3 * 3
+        center_index = window_size // 2
+        num_neighbors = window_size - 1
+        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / num_neighbors
 
         for _ in range(self.num_steps):
             padded_logits = F.pad(mask_grid_logits, (1, 1, 1, 1), mode="replicate")
-            window_logits = F.unfold(padded_logits, kernel_size=3).view(num_patch_grids, 9, height, width)
-            neighbor_logits = torch.cat([window_logits[:, :4], window_logits[:, 5:]], dim=1)
+            window_logits = F.unfold(padded_logits, kernel_size=3).view(num_patch_grids, window_size, height, width)
+            neighbor_logits = torch.cat([window_logits[:, :center_index], window_logits[:, center_index + 1 :]], dim=1)
 
             logit_update = (neighbor_weights * (neighbor_logits - mask_grid_logits)).sum(dim=1, keepdim=True)
             mask_grid_logits = mask_grid_logits + logit_update
@@ -1194,6 +1197,7 @@ class Molmo3Model(Molmo2Model):
             image_token_pooling = torch.where(
                 image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
             )
+
         pooled_features = self.multi_modal_projector(patch_features, image_token_pooling).last_hidden_state
         return Molmo3ImageFeaturesOutput(
             last_hidden_state=image_outputs.last_hidden_state,
@@ -1682,6 +1686,7 @@ class Molmo3Processor(ProcessorMixin):
                 tokenizer.image_low_res_token,
             ]
         )
+        self.patch_token_ids = [tokenizer.point_patch_token_id, tokenizer.center_patch_token_id]
 
         # Each pattern captures the tag name, its `coords` and its label. Boxes and tracks may hold nested tags.
         self.grounding_tag_patterns = (
@@ -2084,7 +2089,7 @@ class Molmo3Processor(ProcessorMixin):
         """The `(pooled_patch_index, subpatch_index, location)` selected by each grounding token of each prompt, at the
         position after it (where the model adds it to the embedding), -1 elsewhere."""
         tokenizer = self.tokenizer
-        patch_token_ids = torch.tensor([tokenizer.point_patch_token_id, tokenizer.center_patch_token_id])
+        patch_token_ids = torch.tensor(self.patch_token_ids)
 
         if grounding is None:
             grounding = [[] for _ in input_ids]

@@ -210,9 +210,8 @@ class Molmo3GroundingState:
 
         for batch_idx, token_id in enumerate(last_input_ids_cpu):
             grounding = self.grounding[batch_idx]
-            if token_id == config.point_patch_id:
-                if grounding.grounding_end_prob is None:
-                    grounding.grounding_end_prob = end_of_list_probs[batch_idx]
+            if token_id == config.point_patch_id and grounding.grounding_end_prob is None:
+                grounding.grounding_end_prob = end_of_list_probs[batch_idx]
             elif token_id == config.point_loc_id:
                 grounding.point_indices.append(grounding_indices[batch_idx])
             elif token_id == config.seg_mask_id:
@@ -341,8 +340,9 @@ class Molmo3GenerationMixin(GenerationMixin):
         # Only the prompt has image tokens and grounding selections. At a decoding step, the selection of the previous
         # token comes from the grounding state and is added to the embedding of the current token.
         model_inputs["mm_token_type_ids"] = None
-        model_inputs.pop("image_position_ids", None)
-        model_inputs.pop("grounding_indices", None)
+        for key in ("image_position_ids", "grounding_indices"):
+            model_inputs.pop(key, None)
+
         grounding_state = kwargs.get("grounding_state")
         if grounding_state is not None and grounding_state.last_grounding_indices is not None:
             image_encoder_output = grounding_state.image_encoder_output

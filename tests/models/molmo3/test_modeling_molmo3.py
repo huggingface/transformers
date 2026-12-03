@@ -139,6 +139,31 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
     # The grounding head only runs during generation
     test_all_params_have_gradient = False
 
+    def setUp(self):
+        super().setUp()
+        self.skip_unsupported_generate()
+
+    def skip_unsupported_generate(self):
+        unsupported_tests = {
+            "test_assisted_decoding_matches_greedy_search_0_random",
+            "test_assisted_decoding_matches_greedy_search_1_same",
+            "test_assisted_decoding_sample",
+            "test_beam_sample_generate",
+            "test_beam_sample_generate_dict_output",
+            "test_beam_search_generate",
+            "test_beam_search_generate_dict_output",
+            "test_beam_search_generate_dict_outputs_use_cache",
+            "test_cached_decode_matches_cacheless",
+            "test_generate_from_inputs_embeds_1_beam_search",
+            "test_greedy_generate_dict_outputs",
+            "test_sample_generate_dict_output",
+        }
+        if self._testMethodName in unsupported_tests:
+            self.skipTest(
+                reason="With images, `generate` keeps a grounding state per batch row: beam search, "
+                "`num_return_sequences > 1`, assisted decoding and decoding without cache are not supported"
+            )
+
     def _video_features_prepare_config_and_inputs(self):
         # The generic helper only renames `pixel_values`; `get_video_features` also needs the pooling indices and patch
         # positions under their video names and a `[num_frames, rows, cols]` grid per video.
@@ -154,27 +179,6 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
         return config, inputs_dict
 
     @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_assisted_decoding_matches_greedy_search_0_random(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_assisted_decoding_matches_greedy_search_1_same(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_generate_from_inputs_embeds_1_beam_search(self):
-        pass
-
-    @unittest.skip(
         "With images, `generate` needs `input_ids` along with `inputs_embeds` (the grounding head reads the image "
         "token positions from them), and this test generates from `inputs_embeds` alone"
     )
@@ -184,69 +188,6 @@ class Molmo3ModelTest(VLMModelTest, unittest.TestCase):
     def test_generate_from_inputs_embeds_0_greedy(self):
         with self.assertRaisesRegex(ValueError, "needs `input_ids` along with `inputs_embeds`"):
             super().test_generate_from_inputs_embeds_0_greedy()
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_assisted_decoding_sample(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_beam_sample_generate(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_beam_sample_generate_dict_output(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_beam_search_generate(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_beam_search_generate_dict_output(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_beam_search_generate_dict_outputs_use_cache(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_greedy_generate_dict_outputs(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_cached_decode_matches_cacheless(self):
-        pass
-
-    @unittest.skip(
-        "With images, `generate` keeps a grounding state per batch row: beam search, `num_return_sequences > 1`, "
-        "assisted decoding and decoding without cache are not supported"
-    )
-    def test_sample_generate_dict_output(self):
-        pass
 
     @unittest.skip(
         reason="Molmo3 always builds an attention mask in the forward (block-sequence mask for images), and SDPA "
@@ -277,6 +218,7 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         cls.model = Molmo3ForConditionalGeneration.from_pretrained(
             cls.model_id, dtype=torch.bfloat16, device_map=torch_device
         ).eval()

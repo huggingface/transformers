@@ -46,6 +46,11 @@ collection.
 The example below demonstrates how to generate text based on an image with [`Pipeline`] or the [`AutoModel`] class.
 The other examples on this page reuse the `processor` and `model` of the [`AutoModel`] tab.
 
+> [!WARNING]
+> With images or videos, [`~GenerationMixin.generate`] supports greedy decoding and sampling, with one sequence per
+> prompt and `use_cache=True`. Beam search, `num_return_sequences > 1`, assisted decoding and `use_cache=False` raise
+> an error because the grounding head keeps a state for each sequence.
+
 <hfoptions id="usage">
 <hfoption id="Pipeline">
 
@@ -163,6 +168,15 @@ generated text. Each dict has a `type`, a `label` (the text inside the tag, or `
 `target_sizes` gives the `(height, width)` of each image and video of each prompt, in the order they appear in the
 prompt. Coordinates are then in pixels, and masks have that size. Without `target_sizes`, coordinates are fractions of
 the image size, in `[0, 1]`.
+
+> [!WARNING]
+> `post_process_grounding` does not decode 2D boxes (`<bboxes>` tags), and decodes segmentation masks for images only.
+> If `max_new_tokens` cuts an answer inside a grounding tag, `post_process_grounding` and `parse_response` drop that
+> tag.
+
+> [!TIP]
+> For batched generation, pass a list of conversations and `processor_kwargs={"padding": True}` to
+> [`~ProcessorMixin.apply_chat_template`], and give `target_sizes` one list per conversation.
 
 ### Multi-turn conversations
 
@@ -288,18 +302,6 @@ Molmo3 is not trained to track 3D boxes in a video. The prompt "Build 3D boxes f
 `video_boxes_3d` element, with `timestamps` and `object_ids` instead of `image_index`, and without `centers`. Its
 `points` change from frame to frame, but `depth`, `sizes` and `rotations` are the same in every frame of an object. For
 a 3D box in every frame, pass each frame as an image.
-
-## Notes
-
-- With images or videos, [`~GenerationMixin.generate`] supports greedy decoding and sampling, with one sequence per
-  prompt and `use_cache=True`. Beam search, `num_return_sequences > 1`, assisted decoding and `use_cache=False` raise
-  an error because the grounding head keeps a state for each sequence.
-- Flash Attention is not supported because the tokens of each image attend to each other in both directions.
-- For batched generation, pass a list of conversations and `processor_kwargs={"padding": True}` to
-  [`~ProcessorMixin.apply_chat_template`], and give `target_sizes` one list per conversation.
-- If `max_new_tokens` cuts an answer inside a grounding tag, `post_process_grounding` and `parse_response` drop that
-  tag.
-- `post_process_grounding` does not decode 2D boxes (`<bboxes>` tags), and decodes segmentation masks for images only.
 
 ## Molmo3Config
 

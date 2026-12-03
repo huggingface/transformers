@@ -127,6 +127,7 @@ class Molmo3Processor(ProcessorMixin):
                 tokenizer.image_low_res_token,
             ]
         )
+        self.patch_token_ids = [tokenizer.point_patch_token_id, tokenizer.center_patch_token_id]
 
         # Each pattern captures the tag name, its `coords` and its label. Boxes and tracks may hold nested tags.
         self.grounding_tag_patterns = (
@@ -529,7 +530,7 @@ class Molmo3Processor(ProcessorMixin):
         """The `(pooled_patch_index, subpatch_index, location)` selected by each grounding token of each prompt, at the
         position after it (where the model adds it to the embedding), -1 elsewhere."""
         tokenizer = self.tokenizer
-        patch_token_ids = torch.tensor([tokenizer.point_patch_token_id, tokenizer.center_patch_token_id])
+        patch_token_ids = torch.tensor(self.patch_token_ids)
 
         if grounding is None:
             grounding = [[] for _ in input_ids]
