@@ -2640,7 +2640,10 @@ class Trainer:
         else:
             self.model.set_requires_gradient_sync(False)
         try:
-            yield
+            # LoRA weights added after sharding have their own gradient hooks.
+            no_sync_adapters = getattr(self.model, "no_sync_adapter_gradients", contextlib.nullcontext)
+            with no_sync_adapters():
+                yield
         finally:
             self.model.set_requires_gradient_sync(True)
 
@@ -2666,6 +2669,9 @@ class Trainer:
 
         for param in model.parameters():
             if not param.requires_grad or isinstance(param.data, DTensor):
+                continue
+            # PEFT already broadcast this adapter and registered a hook on its replica groups.
+            if getattr(param, "_peft_fsdp_replicated", False):
                 continue
             with torch.no_grad():
                 dist.broadcast(param.data, src=0)
