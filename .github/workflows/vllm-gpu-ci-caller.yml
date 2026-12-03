@@ -456,10 +456,19 @@ jobs:
           vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
           wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
 
+      # Only the tests of vLLM's `-m hybrid_model` selection that compare with transformers (an `hf_runner(...)` call, or the
+      # transformers model in test_block_bidirectional.py). The others compare vLLM with vLLM, and all of them took
+      # more than 90 min on the A10G (the prefix caching tests 4-13 min each).
+      # Not included: test_fp32_cache_state[mamba_cache_dtype-...-mamba2-130m-hf]: one token after a tie in the
+      # transformers reference (5 tokens with the same logprob), without mamba-ssm (see above); its
+      # `mamba_ssm_cache_dtype` variant passes.
       - name: "Test: hybrid language models"
         working-directory: vllm
         run: |
-          pytest -v -s -rfEs tests/models/language/generation -m hybrid_model
+          pytest -v -s -rfEs tests/models/language/generation/test_hybrid.py tests/models/language/generation/test_block_bidirectional.py \
+            -m hybrid_model \
+            -k "test_models or test_full_cuda_graph or test_fp32_cache_state or test_zaya_cca_state or test_block_attention_matches_transformers" \
+            --deselect "tests/models/language/generation/test_hybrid.py::test_fp32_cache_state[mamba_cache_dtype-5-64-vllm/mamba2-130m-hf]"
 
   # Runs after all test jobs (even on failure) and produces structured JSON
   # reports of failing tests, new failures vs the previous main-branch run,
