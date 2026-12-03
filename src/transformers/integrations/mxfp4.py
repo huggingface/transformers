@@ -21,7 +21,7 @@ if is_torch_available():
 
 from ..core_model_loading import ConversionOps, _IdentityOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
-from .hub_kernels import use_kernel_forward_from_hub
+from .hub_kernels import lazy_load_kernel
 
 
 logger = logging.get_logger(__name__)
@@ -420,7 +420,6 @@ def routing_from_top_k(top_k_index, top_k_weights, num_experts):
     return RoutingData(gate_scal, hist, num_experts, num_top_k, expt_data), gather_indx, scatter_indx
 
 
-@use_kernel_forward_from_hub("MegaBlocksMoeMLP")
 class Mxfp4GptOssMLP(nn.Module):
     def __init__(self, router, experts):
         super().__init__()
@@ -428,6 +427,12 @@ class Mxfp4GptOssMLP(nn.Module):
         self.experts = experts
 
     def forward(self, hidden_states):
+        device_type = hidden_states.device.type
+        # Triton has no CPU backend, and MegaBlocks is faster on XPU
+        if device_type in ("cpu", "xpu") and (megablocks := lazy_load_kernel("megablocks")) is not None:
+            layers = megablocks.layers
+            layer = layers.CPUMegaBlocksMoeMLP if device_type == "cpu" else layers.MegaBlocksMoeMLP
+            return layer.forward(self, hidden_states)
         batch_size = hidden_states.shape[0]
         hidden_states = hidden_states.reshape(-1, self.router.hidden_dim)
         if getattr(self.experts, "_is_hooked", False):

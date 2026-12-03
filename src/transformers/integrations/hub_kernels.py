@@ -262,20 +262,6 @@ if is_kernels_available():
         )
         _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {"cuda": deformable_attn, "rocm": deformable_attn}
 
-        # MXFP4 GPT-OSS MoE on CPU/XPU, CUDA keeps the Triton kernels
-        _KERNEL_MAPPING["MegaBlocksMoeMLP"] = {
-            **for_devices_and_modes(
-                ("cpu",),
-                (Mode.INFERENCE,),
-                build_kernels_community_layer("megablocks", layer_name="CPUMegaBlocksMoeMLP", version=1),
-            ),
-            **for_devices_and_modes(
-                ("xpu",),
-                (Mode.INFERENCE,),
-                build_kernels_community_layer("megablocks", layer_name="MegaBlocksMoeMLP", version=1),
-            ),
-        }
-
         # Update every kernel for compile compatibility
         for devices in _KERNEL_MAPPING.values():
             for device, kernels in devices.items():
@@ -349,6 +335,7 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "deep-gemm": {"repo_id": "kernels-community/deep-gemm", "version": 2},
     "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "revision": "ep-support"},
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
+    "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
 }
 
 _KERNEL_MODULE_MAPPING: dict[str, ModuleType | None] = {}
