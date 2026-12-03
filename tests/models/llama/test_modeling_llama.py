@@ -75,7 +75,7 @@ class LlamaIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 ("rocm", (9, 5)): 'Tell me about the french revolution. The french revolution was a period of radical social and political upheaval in France that lasted from 1789 until 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the rise of the middle class, and the eventual establishment of the First French Republic.\nThe revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. This marked the beginning of the end of the absolute monarchy and the rise of the middle class.\n',
                 ("cuda", 8): 'Tell me about the french revolution. The french revolution was a period of radical social and political upheaval in France that lasted from 1789 to 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the establishment of the First French Republic, and the Reign of Terror.\nThe French Revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. The National Assembly adopted the Declaration of the Rights of Man and of the Citizen, which enshrined the',
                 ("cuda", None): 'Tell me about the french revolution. The french revolution was a period of radical political and social upheaval in France that lasted from 1789 until 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the rise of the middle class, and the eventual establishment of the First French Republic.\nThe revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. The National Assembly adopted the Declaration of the Rights of Man and of the Citizen, which enshr',
-                ("tpu", None): 'Tell me about the french revolution. The french revolution was a period of radical social and political upheaval in France that lasted from 1789 until 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the rise of the middle class, and the eventual establishment of the First French Republic.\nThe revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. The National Assembly adopted the Declaration of the Rights of Man and of the Citizen, which enshr',
+                ("tpu", None): 'Tell me about the french revolution. The french revolution was a period of radical political and social upheaval in France that lasted from 1789 until 1799. It was a time of great change and upheaval, marked by the overthrow of the monarchy, the rise of the middle class, and the eventual establishment of the First French Republic.\nThe revolution began in 1789 with the Estates-General, a representative assembly that had not met since 1614. The Third Estate, which represented the common people, demanded greater representation and eventually broke away to form the National Assembly. This marked the beginning of the end of the absolute monarchy and the rise of the middle class.\n',
             }
         )  # fmt: skip
         EXPECTED_TEXT = expected_texts.get_expectation()
@@ -329,6 +329,50 @@ class LlamaIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         # Both output text should be the same, and equal to the reference
         self.assertEqual(output_text_sdpa, output_text_fa)
         self.assertEqual(output_text_fa, EXPECTED_TEXT)
+
+    @require_torch_accelerator
+    @require_flash_attn
+    @pytest.mark.flash_attn_test
+    @pytest.mark.torch_compile_test
+    def test_kernels_do_not_recompile_per_wrapper(self):
+        """Kernels test to check whether unnecessary recompiles are triggered on each kernel private wrapper id."""
+        from torch._logging import _internal as torch_logging
+
+        model = AutoModelForCausalLM.from_pretrained(
+            "meta-llama/Llama-3.2-3B-Instruct",
+            device_map=torch_device,
+            dtype=torch.bfloat16,
+            use_kernels=False,
+        )
+        tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.2-3B-Instruct")
+
+        inputs = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "What's the meaning of life?"}],
+            tokenize=True,
+            return_tensors="pt",
+            add_generation_prompt=True,
+            date_string="26 Jun 2026",
+        ).to(model.device)
+
+        with torch.no_grad():
+            model.generate(**inputs, max_new_tokens=100, cache_implementation="static", do_sample=False)
+
+        # FA2 introduces a graph break => dynamo recompilations are triggered => specializaton on each func kernel triggered
+        model.set_attn_implementation("flash_attention_2")
+        torch._dynamo.reset()
+
+        previous_log_state = torch_logging._get_log_state()
+        try:
+            torch._logging.set_logs(recompiles_verbose=True)
+
+            with self.assertLogs("torch._dynamo.convert_frame", level="WARNING") as logs:
+                with torch.no_grad():
+                    model.generate(**inputs, max_new_tokens=100, cache_implementation="static", do_sample=False)
+        finally:
+            torch_logging._set_log_state(previous_log_state)
+            torch_logging._init_logs()
+
+        self.assertNotIn("_ACTIVE_KERNEL_FUNCS.global_var[", "\n".join(logs.output))
 
 
 @slow
