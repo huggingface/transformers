@@ -1768,10 +1768,7 @@ class Qwen4ExpForCausalLM(Qwen4ExpPreTrainedModel, GenerationMixin):
             loss = self.loss_function(logits, labels, self.vocab_size, **kwargs)
 
         aux_loss = None
-        if not (
-            outputs.router_logits is None
-            or (isinstance(outputs.router_logits, tuple) and len(outputs.router_logits) == 0)
-        ):
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,
@@ -2630,10 +2627,7 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
             )
 
         aux_loss = None
-        if not (
-            outputs.router_logits is None
-            or (isinstance(outputs.router_logits, tuple) and len(outputs.router_logits) == 0)
-        ):
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.config.text_config.num_experts,

@@ -1568,10 +1568,7 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
             )
 
         aux_loss = None
-        if not (
-            outputs.router_logits is None
-            or (isinstance(outputs.router_logits, tuple) and len(outputs.router_logits) == 0)
-        ):
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.config.text_config.num_experts,
