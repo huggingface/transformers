@@ -1902,7 +1902,10 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
                 linear_long = outputs["linear"][1]
                 for new_position in range(0, long_length, scaling_factor):
                     torch.testing.assert_close(
-                        linear_long[..., new_position, :], original_long[..., new_position // scaling_factor, :], atol=1e-04, rtol=1e-04
+                        linear_long[..., new_position, :],
+                        original_long[..., new_position // scaling_factor, :],
+                        atol=1e-04,
+                        rtol=1e-04,
                     )
 
                 # Dynamic NTK: scaling is only observed after a long input is fed, then `inv_freq` decreases

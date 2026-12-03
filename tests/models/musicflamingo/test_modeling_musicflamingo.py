@@ -102,7 +102,7 @@ class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.Test
     @unittest.skip("Model uses 2D axial rotatary embeddings but has `rope_type=default`")
     def test_model_rope_scaling_frequencies(self):
         pass
-    
+
     def test_rotary_window_axis_resets_per_audio(self):
         config = self.model_tester.get_config()
         pos_emb = MusicFlamingoForConditionalGeneration(config).model.pos_emb.to(torch_device)
