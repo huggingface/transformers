@@ -866,6 +866,12 @@ class Trainer:
 
         model_sp_size = getattr(self.model, "sp_size", None) or 1
         if model_sp_size > 1:
+            pc = getattr(self.accelerator, "parallelism_config", None)
+            if pc is not None and (pc.sp_enabled or pc.cp_enabled):
+                raise ValueError(
+                    "Cannot combine model-level sequence parallelism (`DistributedConfig(sp_size>1)`) with "
+                    "Accelerate's `ParallelismConfig` sequence or context parallelism (`sp_size > 1` or `cp_size > 1`)."
+                )
             # Ranks in the same (sp, tp) group share a batch, so the dataloader shards only over `dp_shard`.
             # The SP axis is named "cp" because Accelerate's dataloader reads that dimension for shared batches.
             tp_size = getattr(self.model, "tp_size", None) or 1
@@ -2260,8 +2266,9 @@ class Trainer:
             and (self.model_accepts_loss_kwargs or self.compute_loss_func)
             and num_items_in_batch is not None
         ):
-            # TP ranks see replicated batches; `num_processes` over-counts them by `tp_size`, and the ranks of an sp
-            # group by `sp_size`. Mirror the divisor used in `_get_num_items_in_batch`.
+            # TP ranks (and the expert-parallel ranks sharing their batch) see replicated batches; `num_processes`
+            # over-counts them by `tp_size`, and the ranks of an sp group by `sp_size` (the model already scales its
+            # gradient by `sp_size`). Mirror the divisor used in `_get_num_items_in_batch`.
             loss_scale = self.accelerator.num_processes // (self.get_tp_size() * self.get_sp_size())
             loss *= loss_scale if self.args.n_gpu <= 1 else self.args.n_gpu
 
