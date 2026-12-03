@@ -190,6 +190,15 @@ class SequenceParallelTesterMixin(ABC):
         config = self.model_tester.get_config()
         if getattr(config, "base_model_sp_plan", None) is None:
             self.skipTest("Model does not have a sequence parallel plan (base_model_sp_plan)")
+        if (
+            SEQUENCE_PARALLEL_TEST_MODEL_TYPES is not None
+            and config.model_type not in SEQUENCE_PARALLEL_TEST_MODEL_TYPES
+        ):
+            self.skipTest(
+                f"Sequence parallel tests are not enabled for model_type={config.model_type!r} "
+                f"(enabled: {sorted(SEQUENCE_PARALLEL_TEST_MODEL_TYPES)}). "
+                "Set SEQUENCE_PARALLEL_TEST_MODEL_TYPES = None to run all tests."
+            )
 
     def _get_sp_config(self):
         config = copy.deepcopy(self.model_tester.get_config())

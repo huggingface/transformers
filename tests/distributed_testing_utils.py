@@ -132,7 +132,11 @@ class WorkerGroup:
     _running: dict[tuple[int, str], "WorkerGroup"] = {}
 
     def __init__(self, world_size: int, backend: str):
-        ctx = mp.get_context("spawn")
+        if sys.platform == "linux" and backend == "gloo" and _get_distributed_device_type() == "cpu":
+            ctx = mp.get_context("forkserver")
+            ctx.set_forkserver_preload(["torch", "transformers"])
+        else:
+            ctx = mp.get_context("spawn")
         # held for as long as the workers live, so another xdist worker cannot claim its port
         self.store = dist.TCPStore("localhost", 0, world_size=None, is_master=True, wait_for_workers=False)
         self.pipes, self.processes = [], []
@@ -167,16 +171,34 @@ class WorkerGroup:
                 if error is not None:
                     raise RuntimeError(error)
 
+    def close(self):
+        """Ask every worker to exit and wait for it to finish, releasing its memory."""
+        for pipe in self.pipes:
+            pipe.close()
+        for process in self.processes:
+            process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join()
+
     def kill(self):
         """Kill the workers, e.g. when some may be stuck in a collective."""
         for process in self.processes:
             process.kill()
+        for process in self.processes:
+            process.join()
 
     @classmethod
     def get_or_start(cls, world_size: int, backend: str) -> "WorkerGroup":
-        if (world_size, backend) not in cls._running:
-            cls._running[world_size, backend] = cls(world_size, backend)
-        return cls._running[world_size, backend]
+        key = (world_size, backend)
+        if key not in cls._running:
+            # Keep at most one active group per pytest process so switching between 2/4/8-rank tests
+            # does not accumulate idle worker pools in memory.
+            for old_key, old_group in list(cls._running.items()):
+                del cls._running[old_key]
+                old_group.close()
+            cls._running[key] = cls(world_size, backend)
+        return cls._running[key]
 
 
 def run_distributed(world_size: int, backend: str | None = None):
