@@ -25,6 +25,7 @@ from .utils.deprecation import deprecate_kwarg
 from .utils.generic import GeneralInterface, is_flash_attention_requested
 from .utils.import_utils import (
     is_torch_flex_attn_available,
+    is_torchdynamo_compiling,
     is_torchdynamo_exporting,
     is_tracing,
 )
@@ -709,7 +710,8 @@ def flex_attention_mask(
         Q_LEN=q_length,
         KV_LEN=kv_length,
         device=device,
-        _compile=True,
+        # no compile inside a compile
+        _compile=not is_torchdynamo_compiling(),
     )
     return block_mask
 
