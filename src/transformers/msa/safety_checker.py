@@ -466,6 +466,8 @@ class SafetyReport:
 
 # Known safe base classes a UserBlock may inherit from (plain-name matches).
 _SAFE_BASE_CLASSES: set[str] = {
+    "object",   # builtin
+    "type",     # builtin (needed for metaclass definitions)
     "nn.Module",
     "Module",
     "nn.Embedding",
@@ -545,8 +547,13 @@ def _scan_imports(
                     report.errors.append(reason)
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
+            # Star imports are never safe — they bring an uncontrolled set of
+            # names into scope, any of which could be dangerous as a bare name.
+            if any(alias.name == "*" for alias in node.names):
+                report.errors.append(f"Star import 'from {module} import *' is not allowed")
+                continue
             for alias in node.names:
-                full_name = f"{module}.{alias.name}" if module and alias.name != "*" else (module or alias.name)
+                full_name = f"{module}.{alias.name}" if module else alias.name
                 report.imports.append(full_name)
                 ok, reason = _is_allowed_import(full_name, tier, extra)
                 if not ok:
@@ -1232,6 +1239,16 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
                     f"{context}: string literal '{node.value}' names a restricted capability — not allowed"
                 )
 
+        # ── Bare reference to a dangerous builtin ──
+        # Catches [open][0], {'f': open}, (f := open), etc.
+        # Calls to dangerous builtins are caught by the Call handler above;
+        # this catches non-call references that could be called later.
+        if isinstance(node, ast.Name) and node.id in _DANGEROUS_BUILTINS:
+            report.errors.append(
+                f"{context}: reference to dangerous builtin '{node.id}' — not allowed"
+            )
+            return
+
         # ── Recursively walk children ──
         for child in ast.iter_child_nodes(node):
             _check_node(child, context)
@@ -1239,12 +1256,25 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
     # Scan module-level statements and all nested code
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
+            # Check decorators on the class (e.g. @open)
+            for dec in node.decorator_list:
+                _check_node(dec, f"Class '{node.name}' decorator")
+            # Check class keywords (e.g. metaclass=open)
+            for kw in node.keywords:
+                _check_node(kw.value, f"Class '{node.name}' keyword '{kw.arg}'")
+            # Check class body
             for stmt in node.body:
                 if isinstance(stmt, ast.FunctionDef):
+                    # Check decorators on methods too
+                    for dec in stmt.decorator_list:
+                        _check_node(dec, f"Method '{node.name}.{stmt.name}' decorator")
                     _check_node(stmt, f"Method '{node.name}.{stmt.name}'")
                 else:
                     _check_node(stmt, f"Class '{node.name}' body")
         elif isinstance(node, ast.FunctionDef):
+            # Module-level function: check decorators
+            for dec in node.decorator_list:
+                _check_node(dec, f"Function '{node.name}' decorator")
             _check_node(node, f"Function '{node.name}'")
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             continue

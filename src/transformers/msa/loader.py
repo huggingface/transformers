@@ -164,24 +164,34 @@ def gate(
             )
 
     # 3. Integrity: if the repo pins a hash, the bytes must match.
+    #
+    # `msa.hash` is a manifest over every .py file, not just user_block.py:
+    # the file that is actually imported is usually modeling_*.py, and pinning
+    # only the block left that file swappable.
     block = root / BLOCK_FILENAME
     expected_hash = entry.get("hash")
-    if block.exists():
-        if expected_hash:
-            from .wiring import hash_user_block
+    if expected_hash:
+        from .wiring import hash_repo, hash_scope
 
-            actual = hash_user_block(block)
-            if actual != expected_hash:
-                raise MSARejected(
-                    f"{root.name}/{BLOCK_FILENAME}: hash mismatch. Pinned "
-                    f"{expected_hash[:16]}..., got {actual[:16]}... The file is not "
-                    f"the file that was reviewed."
-                )
-        else:
-            _log(
-                f"{root.name}: {BLOCK_FILENAME} has no pinned `msa.hash` — integrity "
-                f"cannot be checked against a reviewed revision."
+        scope = hash_scope(root, expected_hash)
+        if scope == "none":
+            raise MSARejected(
+                f"{root.name}: hash mismatch. Pinned {expected_hash[:16]}..., got "
+                f"{hash_repo(root)[:16]}... across "
+                f"{len(list(root.rglob('*.py')))} .py files. The repo is not the repo "
+                f"that was reviewed (an edited, added or removed file changes the digest)."
             )
+        if scope == "legacy":
+            _log(
+                f"{root.name}: pin uses the legacy single-file scheme (user_block.py "
+                f"only) — other .py files are NOT covered. Re-publish with the manifest "
+                f"hash; the legacy scheme is removed in msa_version 2.0."
+            )
+    elif block.exists():
+        _log(
+            f"{root.name}: {BLOCK_FILENAME} has no pinned `msa.hash` — integrity "
+            f"cannot be checked against a reviewed revision."
+        )
 
     # 4. Sandboxed probe before the real import.
     names = list(class_names or [])

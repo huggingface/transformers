@@ -33,7 +33,7 @@ removal version, so authors get one full minor cycle of notice.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable
 
 # The spec revision this checkout of transformers implements.
@@ -44,7 +44,12 @@ MSA_SPEC_VERSION = "1.1"
 # one above it is rejected as "needs a newer reader".
 SUPPORTED_MSA_VERSIONS: frozenset[str] = frozenset({"1.0", "1.1"})
 
-_VERSION_RE = re.compile(r"^(?P<major>\d+)\.(?P<minor>\d+)(?:\.(?P<patch>\d+))?$")
+# MAJOR.MINOR[.PATCH][-pre] where pre is a1 / b2 / rc1 / dev0 (PEP 440 style).
+_VERSION_RE = re.compile(
+    r"^(?P<major>\d+)\.(?P<minor>\d+)"
+    r"(?:\.(?P<patch>\d+))?"
+    r"(?:[-.]?(?P<pre>(?:a|b|rc|dev)\.?\d*))?$"
+)
 
 
 @dataclass(frozen=True, order=True)
@@ -52,6 +57,10 @@ class SpecVersion:
     major: int
     minor: int = 0
     patch: int = 0
+    # Prerelease tag (a1, b2, rc1, dev0). Excluded from ordering: a prerelease
+    # of 1.1 addresses the same contract set as 1.1, so compatibility is decided
+    # on (major, minor) alone and the tag only produces a stability warning.
+    pre: "str | None" = field(default=None, compare=False)
 
     @classmethod
     def parse(cls, raw: "str | SpecVersion | None") -> "SpecVersion":
@@ -64,16 +73,23 @@ class SpecVersion:
         match = _VERSION_RE.match(raw.strip())
         if match is None:
             raise ValueError(
-                f"Invalid `msa_version` {raw!r} — expected MAJOR.MINOR or MAJOR.MINOR.PATCH"
+                f"Invalid `msa_version` {raw!r} — expected MAJOR.MINOR[.PATCH] "
+                f"with an optional prerelease tag (a1 / b2 / rc1 / dev0)"
             )
         return cls(
             int(match.group("major")),
             int(match.group("minor")),
             int(match.group("patch") or 0),
+            match.group("pre") or None,
         )
 
+    @property
+    def is_prerelease(self) -> bool:
+        return self.pre is not None
+
     def __str__(self) -> str:
-        return f"{self.major}.{self.minor}.{self.patch}"
+        base = f"{self.major}.{self.minor}.{self.patch}"
+        return f"{base}-{self.pre}" if self.pre else base
 
 
 READER_VERSION = SpecVersion.parse(MSA_SPEC_VERSION)
@@ -147,6 +163,13 @@ def check_version(
             f"Upgrade transformers."
         )
         return declared, errors, warnings
+
+    if declared.is_prerelease:
+        warnings.append(
+            f"msa_version {declared} is a PRE-RELEASE spec revision. Accepted, but the "
+            f"contract set may still change before {declared.major}.{declared.minor} "
+            f"is final; pin a release version for published models."
+        )
 
     if declared.minor < reader.minor:
         # Additive releases must stay executable by a newer reader, so this is

@@ -421,15 +421,75 @@ def load_spec_from_config(config_dict: dict) -> WiringSpec | None:
 
 
 def hash_user_block(block_path: str | Path) -> str:
-    """SHA256 hash of user_block.py. Stored in config.json for integrity."""
+    """SHA256 of a single file. Retained for the legacy single-file pin."""
     import hashlib
+
     return hashlib.sha256(Path(block_path).read_bytes()).hexdigest()
 
 
-def verify_user_block_hash(repo_path: str | Path, expected_hash: str) -> bool:
-    """Verify user_block.py matches the hash in config.json."""
-    actual = hash_user_block(Path(repo_path) / "user_block.py")
-    return actual == expected_hash
+def iter_repo_python(repo_path: str | Path) -> list[Path]:
+    """Every executable .py in a repo, deterministically ordered."""
+    root = Path(repo_path)
+    return sorted(
+        (p for p in root.rglob("*.py") if "__pycache__" not in p.parts),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+
+
+def hash_repo(repo_path: str | Path) -> str:
+    """
+    SHA256 manifest over **every** .py file in the repo.
+
+    Hashing only `user_block.py` left the rest of the repo unpinned: a
+    `modeling_*.py` — the file that is actually imported — could be swapped
+    for different bytes that still passed the AST gate, and the pin would not
+    notice. The manifest binds each relative path to its bytes, so any added,
+    removed, renamed or edited file changes the digest.
+    """
+    import hashlib
+
+    root = Path(repo_path)
+    digest = hashlib.sha256()
+    for path in iter_repo_python(root):
+        rel = path.relative_to(root).as_posix().encode()
+        digest.update(rel)
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def verify_user_block_hash(
+    repo_path: str | Path, expected_hash: str, allow_legacy: bool = True
+) -> bool:
+    """
+    Verify the repo against the pin in config.json.
+
+    ``msa.hash`` is a manifest hash over all .py files. Repos pinned under the
+    old single-file scheme are still accepted — one deprecation cycle — but the
+    caller is expected to warn. Removal is scheduled for msa_version 2.0.
+    """
+    root = Path(repo_path)
+    if hash_repo(root) == expected_hash:
+        return True
+
+    if allow_legacy:
+        block = root / "user_block.py"
+        if block.exists() and hash_user_block(block) == expected_hash:
+            return True  # legacy single-file pin
+
+    return False
+
+
+def hash_scope(repo_path: str | Path, expected_hash: str) -> str:
+    """Which pin matched: 'manifest', 'legacy' or 'none'."""
+    root = Path(repo_path)
+    if hash_repo(root) == expected_hash:
+        return "manifest"
+    block = root / "user_block.py"
+    if block.exists() and hash_user_block(block) == expected_hash:
+        return "legacy"
+    return "none"
 
 
 def load_user_module(
