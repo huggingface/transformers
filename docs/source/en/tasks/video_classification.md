@@ -467,7 +467,6 @@ The simplest way to try out your fine-tuned model for inference is to use it in 
 
 ```py
 >>> from transformers import pipeline
->>> from accelerate import Accelerator
 
 >>> video_cls = pipeline(model="my_awesome_video_cls_model")
 >>> video_cls("https://huggingface.co/datasets/sayakpaul/ucf101-subset/resolve/main/v_BasketballDunk_g14_c06.avi")
@@ -481,6 +480,8 @@ The simplest way to try out your fine-tuned model for inference is to use it in 
 You can also manually replicate the results of the `pipeline` if you'd like.
 
 ```py
+>>> from accelerate import Accelerator
+
 >>> def run_inference(model, video):
 ...     # (num_frames, num_channels, height, width)
 ...     permuted_sample_test_video = video.permute(1, 0, 2, 3)
