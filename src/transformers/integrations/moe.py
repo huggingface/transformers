@@ -584,6 +584,48 @@ class ExpertsInterface(GeneralInterface):
 ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
 
 
+def _cuda_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
+    """
+    NVIDIA GPUs: memory bandwidth (bytes/s) from the memory clock (kHz) at double data rate, and a native grouped
+    matmul kernel on Hopper and Blackwell datacenter GPUs, in bf16.
+    """
+    properties = torch.cuda.get_device_properties(device)
+    bandwidth = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    native_grouped_mm = torch.cuda.get_device_capability(device)[0] in (9, 10) and dtype == torch.bfloat16
+    return bandwidth, native_grouped_mm
+
+
+def _rocm_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
+    """
+    AMD GPUs: memory bandwidth (bytes/s) from the memory clock (kHz), which ROCm reports at half the data rate, at a
+    quarter for HBM3 (MI300 and later, compute capability 9.4+) and at a sixteenth for GDDR6 (discrete Radeon, 10.0+).
+    No native grouped matmul kernel by default.
+    """
+    properties = torch.cuda.get_device_properties(device)
+    capability = torch.cuda.get_device_capability(device)
+    transfers_per_clock = 2
+    if capability >= (10, 0) and not properties.is_integrated:
+        transfers_per_clock = 16
+    elif (9, 4) <= capability < (10, 0):
+        transfers_per_clock = 4
+    bandwidth = transfers_per_clock * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    return bandwidth, False
+
+
+def _xpu_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
+    """
+    Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz) at double data rate, 0 on torch < 2.11 which
+    doesn't report it. No native grouped matmul kernel.
+    """
+    properties = torch.xpu.get_device_properties(device)
+    bandwidth = 2 * getattr(properties, "memory_clock_rate", 0) * 1e6 * getattr(properties, "memory_bus_width", 0) / 8
+    return bandwidth, False
+
+
+# Per device type: its memory bandwidth and whether `grouped_mm` runs a native kernel there
+_DEVICE_STRATEGIES = {"cuda": _cuda_strategy, "rocm": _rocm_strategy, "xpu": _xpu_strategy}
+
+
 def get_best_experts_implementation(
     experts: torch.nn.Module, hidden_states: torch.Tensor, top_k_index: torch.Tensor
 ) -> Literal["batched_mm", "grouped_mm"]:
@@ -594,7 +636,7 @@ def get_best_experts_implementation(
     - `grouped_mm` when traced (`torch.export`, `torch.jit`, `torch.fx`)
     """
     weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
-    if weight.device.type not in ("cuda", "xpu"):
+    if get_device_type(weight.device) not in _DEVICE_STRATEGIES:
         return "grouped_mm"
 
     compiling = is_torchdynamo_compiling()
@@ -644,34 +686,16 @@ def _best_experts_implementation(
     Before any estimate, a CUDA graph capture (which a sync breaks) forces `batched_mm` when `grouped_mm` syncs, and
     gradients, tracing or compilation (with no host work left to save) force `grouped_mm`.
     """
-    native_grouped_mm = (
-        get_device_type(device) == "cuda"
-        and torch.cuda.get_device_capability(device)[0] in (9, 10)
-        and dtype == torch.bfloat16
-    )
+    bandwidth, native_grouped_mm = _DEVICE_STRATEGIES[get_device_type(device)](device, dtype)
     grouped_mm_syncs = dtype.itemsize > 1 and not native_grouped_mm
     if grouped_mm_syncs and capturing:
         return "batched_mm"
     # `batched_mm`'s backward would keep the copies, and traced it would copy them at prefill sizes too
     if training or tracing or (compiling and not grouped_mm_syncs):
         return "grouped_mm"
-
-    properties = getattr(torch, device.type).get_device_properties(device)
-    # XPU reports its memory clock in MHz, CUDA and ROCm in kHz, and torch < 2.11 doesn't report it on XPU
-    memory_clock_hz = getattr(properties, "memory_clock_rate", 0) * (1e6 if device.type == "xpu" else 1e3)
-    if memory_clock_hz == 0:
+    if bandwidth == 0:
         return "grouped_mm"
-    # Transfers per memory clock over the bus (bits): 2 for double data rate memory, but ROCm reports HBM3's
-    # clock (MI300 and later, compute capability 9.4+) at a quarter of its data rate, and GDDR6's (discrete Radeon,
-    # 10.0+) at a sixteenth
-    transfers_per_clock = 2
-    if get_device_type(device) == "rocm":
-        capability = torch.cuda.get_device_capability(device)
-        if capability >= (10, 0) and not properties.is_integrated:
-            transfers_per_clock = 16
-        elif (9, 4) <= capability < (10, 0):
-            transfers_per_clock = 4
-    bandwidth = transfers_per_clock * memory_clock_hz * properties.memory_bus_width / 8
+
     num_experts = up_shape[0]
     # Biases and scales are negligible next to the projections
     expert_bytes = (math.prod(up_shape) + math.prod(down_shape)) * dtype.itemsize / num_experts
