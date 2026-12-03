@@ -105,6 +105,15 @@ class Molmo3VisionConfig(Molmo2VisionConfig):
     model_type = "molmo3_vision"
     base_config_key = "vision_config"
 
+    def __post_init__(self, **kwargs):
+        if self.image_size is None:
+            self.image_size = [378, 378]
+        if self.num_position_embeddings is None:
+            self.num_position_embeddings = (self.image_size[0] // self.patch_size) * (
+                self.image_size[1] // self.patch_size
+            )
+        PreTrainedConfig.__post_init__(self, **kwargs)
+
 
 @auto_docstring(checkpoint="allenai/Molmo3-4B")
 @strict
@@ -127,6 +136,11 @@ class Molmo3AdapterConfig(Molmo2AdapterConfig):
 
     num_pooling_positions: int = 9
 
+    def __post_init__(self, **kwargs):
+        if self.vision_feature_layer is None:
+            self.vision_feature_layer = [24, 18]
+        PreTrainedConfig.__post_init__(self, **kwargs)
+
 
 @auto_docstring(checkpoint="allenai/Molmo3-4B")
 @strict
@@ -139,6 +153,7 @@ class Molmo3TextConfig(Molmo2TextConfig):
 
     model_type = "molmo3_text"
     base_config_key = "text_config"
+    attribute_map = AttributeError()
 
     default_theta = 5_000_000.0
 
@@ -192,8 +207,6 @@ class Molmo3Config(Molmo2Config):
         Token ID after which the grounding head predicts a segmentation mask around the selected pooled patch.
     center_patch_id (`int`, *optional*, defaults to 151954):
         Token ID like `point_patch_id`, for a point that can never end a list of points.
-    corresponding_patch_id (`int`, *optional*, defaults to 151955):
-        Token ID like `point_patch_id`, for a point corresponding to an earlier one.
     point_query_dims (`list[int]`, *optional*, defaults to `[512, 512, 32]`):
         Dimensions of the grounding head's queries and keys for the pooled patches, the subpatches and the locations.
     subpatch_location_size (`int`, *optional*, defaults to 4):
@@ -204,6 +217,10 @@ class Molmo3Config(Molmo2Config):
         Kernel size of the convolution mixing each ViT patch with its neighbours.
     mask_diffusion_steps (`int`, *optional*, defaults to 2):
         Number of diffusion steps that smooth the segmentation mask logits.
+    presence_threshold (`float`, *optional*, defaults to 0.5):
+        Probability mass that the grounding head must assign to the pooled patches, rather than to ending the list,
+        for a new list of points or masks to select a patch. Below it, the list ends right away. A list that has
+        already selected a patch ends by plain argmax.
     rope_parameters (`dict`, *optional*):
         RoPE parameters keyed by `"grounding"` for the pooled patch positions of the grounding head and
         `"patch_position"` for the (time, row, column) coordinates of ViT patches. Defaults to
@@ -231,12 +248,12 @@ class Molmo3Config(Molmo2Config):
     point_loc_id: int = 151952
     seg_mask_id: int = 151953
     center_patch_id: int = 151954
-    corresponding_patch_id: int = 151955
     point_query_dims: list[int] | None = None
     subpatch_location_size: int = 4
     subpatch_hidden_size: int = 512
     subpatch_conv_kernel: int = 3
     mask_diffusion_steps: int = 2
+    presence_threshold: float = 0.5
     rope_parameters: dict[str, dict] | None = None
     _rope_type_labels = ("grounding", "patch_position")
     patch_position_embedding_size: int = 512
@@ -249,7 +266,7 @@ class Molmo3Config(Molmo2Config):
                 "grounding": {"rope_type": "default", "rope_theta": 50000.0},
                 "patch_position": {"rope_type": "default", "rope_theta": 10000.0},
             }
-        super().__post_init__(**kwargs)
+        PreTrainedConfig.__post_init__(self, **kwargs)
 
     @property
     def rope_head_dims(self) -> dict[str, int]:
@@ -704,7 +721,7 @@ class Molmo3GroundingEmbedding(nn.Module):
     ) -> torch.Tensor:
         """Adds the selection of each grounding token to the embedding of the token that follows it.
 
-        A point is a patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`) followed by
+        A point is a patch token (`<|POINT_PATCH|>` or `<|CENTER_PATCH|>`) followed by
         `<|POINT_SUBPATCH|><|POINT_LOC|>`, which select a pooled patch `k`, a subpatch `s` in it and a location `c` in
         that subpatch. A mask is a patch token followed by `<|SEG_MASK|>`, anchored on the pooled patch it selects. A
         patch token followed by neither ends a list of points or masks and selects nothing. `grounding_indices` holds,
@@ -1050,9 +1067,12 @@ class Molmo3GroundingPointDecoder(nn.Module):
         patch_end_probs = patch_logits.softmax(-1, dtype=torch.float32)[:, end_of_list_index]
         end_of_list_probs = torch.where(is_patch & ~is_center_patch, patch_end_probs, -1.0)
 
-        # A new list can end only if the end token holds at least half the probability mass.
-        continuing = is_point_patch & state.point_list_started
-        patch_logits[:, end_of_list_index].masked_fill_(~continuing & (patch_end_probs < 0.5), self.masked_logit_value)
+        # A new list selects a patch if the patches hold more than `presence_threshold` of the probability mass, and
+        # ends otherwise. A list under way ends by plain argmax.
+        new_list = ~is_center_patch & ~(is_point_patch & state.point_list_started)
+        points = 1.0 - patch_end_probs > config.presence_threshold
+        patch_logits[:, end_of_list_index].masked_fill_(new_list & points, self.masked_logit_value)
+        patch_logits[:, :end_of_list_index].masked_fill_((new_list & ~points)[:, None], self.masked_logit_value)
 
         # A center must choose a patch, even if every patch is masked out.
         patch_logits[:, end_of_list_index].masked_fill_(is_center_patch, -math.inf)
@@ -2064,9 +2084,7 @@ class Molmo3Processor(ProcessorMixin):
         """The `(pooled_patch_index, subpatch_index, location)` selected by each grounding token of each prompt, at the
         position after it (where the model adds it to the embedding), -1 elsewhere."""
         tokenizer = self.tokenizer
-        patch_token_ids = torch.tensor(
-            [tokenizer.point_patch_token_id, tokenizer.center_patch_token_id, tokenizer.corresponding_patch_token_id]
-        )
+        patch_token_ids = torch.tensor([tokenizer.point_patch_token_id, tokenizer.center_patch_token_id])
 
         if grounding is None:
             grounding = [[] for _ in input_ids]

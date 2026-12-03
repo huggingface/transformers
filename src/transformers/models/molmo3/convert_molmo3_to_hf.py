@@ -172,7 +172,6 @@ def convert(input_dir: str, output_dir: str, save_weights: bool = True):
         point_subpatch_token="<|POINT_SUBPATCH|>",
         point_location_token="<|POINT_LOC|>",
         center_patch_token="<|CENTER_PATCH|>",
-        corresponding_patch_token="<|CORRESPONDING_PATCH|>",
         segmentation_mask_token="<|SEG_MASK|>",
     )
     # save_pretrained writes the named tokens as top-level fields from the special tokens map.

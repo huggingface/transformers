@@ -78,7 +78,6 @@ class Molmo3VisionText2TextModelTester(VLMModelTester):
         "point_loc_id": 13,
         "seg_mask_id": 14,
         "center_patch_id": 15,
-        "corresponding_patch_id": 16,
         "vision_feature_layer": [1, 0],
         "point_query_dims": [16, 16, 8],
         "subpatch_hidden_size": 16,
@@ -96,7 +95,7 @@ class Molmo3VisionText2TextModelTester(VLMModelTester):
     @property
     def _special_token_ids(self):
         # All vision and grounding tokens: they never appear as random text tokens
-        return super()._special_token_ids | set(range(self.image_start_token_id, self.corresponding_patch_id + 1))
+        return super()._special_token_ids | set(range(self.image_start_token_id, self.center_patch_id + 1))
 
     def create_pixel_values(self, batch_size: int | None = None):
         batch_size = batch_size if batch_size is not None else self.batch_size

@@ -56,11 +56,6 @@ class Molmo3VisionConfig(PreTrainedConfig):
     initializer_range: float = 0.02
 
     def __post_init__(self, **kwargs):
-        # Keys of the released checkpoints' `config.json`.
-        kwargs.pop("model_type", None)
-        self.image_size = kwargs.pop("image_default_input_size", self.image_size)
-        self.patch_size = kwargs.pop("image_patch_size", self.patch_size)
-        self.num_position_embeddings = kwargs.pop("image_num_pos", self.num_position_embeddings)
         if self.image_size is None:
             self.image_size = [378, 378]
         if self.num_position_embeddings is None:
@@ -103,9 +98,6 @@ class Molmo3AdapterConfig(PreTrainedConfig):
     num_pooling_positions: int = 9
 
     def __post_init__(self, **kwargs):
-        # Keys of the released checkpoints' `config.json`.
-        kwargs.pop("model_type", None)
-        self.vision_feature_layer = kwargs.pop("vit_layers", self.vision_feature_layer)
         if self.vision_feature_layer is None:
             self.vision_feature_layer = [24, 18]
         super().__post_init__(**kwargs)
@@ -122,7 +114,6 @@ class Molmo3TextConfig(PreTrainedConfig):
 
     model_type = "molmo3_text"
     base_config_key = "text_config"
-    attribute_map = {"qkv_bias": "attention_bias", "layer_norm_eps": "rms_norm_eps"}
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
         "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
@@ -184,8 +175,6 @@ class Molmo3Config(PreTrainedConfig):
         Token ID after which the grounding head predicts a segmentation mask around the selected pooled patch.
     center_patch_id (`int`, *optional*, defaults to 151954):
         Token ID like `point_patch_id`, for a point that can never end a list of points.
-    corresponding_patch_id (`int`, *optional*, defaults to 151955):
-        Token ID like `point_patch_id`, for a point corresponding to an earlier one.
     point_query_dims (`list[int]`, *optional*, defaults to `[512, 512, 32]`):
         Dimensions of the grounding head's queries and keys for the pooled patches, the subpatches and the locations.
     subpatch_location_size (`int`, *optional*, defaults to 4):
@@ -196,6 +185,10 @@ class Molmo3Config(PreTrainedConfig):
         Kernel size of the convolution mixing each ViT patch with its neighbours.
     mask_diffusion_steps (`int`, *optional*, defaults to 2):
         Number of diffusion steps that smooth the segmentation mask logits.
+    presence_threshold (`float`, *optional*, defaults to 0.5):
+        Probability mass that the grounding head must assign to the pooled patches, rather than to ending the list,
+        for a new list of points or masks to select a patch. Below it, the list ends right away. A list that has
+        already selected a patch ends by plain argmax.
     rope_parameters (`dict`, *optional*):
         RoPE parameters keyed by `"grounding"` for the pooled patch positions of the grounding head and
         `"patch_position"` for the (time, row, column) coordinates of ViT patches. Defaults to
@@ -235,12 +228,12 @@ class Molmo3Config(PreTrainedConfig):
     point_loc_id: int = 151952
     seg_mask_id: int = 151953
     center_patch_id: int = 151954
-    corresponding_patch_id: int = 151955
     point_query_dims: list[int] | None = None
     subpatch_location_size: int = 4
     subpatch_hidden_size: int = 512
     subpatch_conv_kernel: int = 3
     mask_diffusion_steps: int = 2
+    presence_threshold: float = 0.5
     rope_parameters: dict[str, dict] | None = None
     _rope_type_labels = ("grounding", "patch_position")
     patch_position_embedding_size: int = 512
@@ -253,21 +246,7 @@ class Molmo3Config(PreTrainedConfig):
                 "grounding": {"rope_type": "default", "rope_theta": 50000.0},
                 "patch_position": {"rope_type": "default", "rope_theta": 10000.0},
             }
-        # Checkpoints serialized before the rename store the vision sub-config under `vit_config`.
-        legacy_vision_config = kwargs.pop("vit_config", None)
-        if self.vision_config is None and legacy_vision_config is not None:
-            self.vision_config = legacy_vision_config
-
         super().__post_init__(**kwargs)
-
-        # The hub `config.json` declares a 27-layer ViT, but the released weights stop at layer 24, the deepest one
-        # `vit_layers` reads. Without this trim, layers 25-26 are built with random weights. Do not remove.
-        if legacy_vision_config is not None:
-            num_vit_layers = self.vision_config.num_hidden_layers
-            self.adapter_config.vision_feature_layer = [
-                layer % num_vit_layers for layer in self.adapter_config.vision_feature_layer
-            ]
-            self.vision_config.num_hidden_layers = max(self.adapter_config.vision_feature_layer) + 1
 
     def validate_architecture(self):
         super().validate_architecture()

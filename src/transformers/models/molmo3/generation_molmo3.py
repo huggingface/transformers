@@ -24,12 +24,8 @@ from ...utils import ModelOutput, auto_docstring
 
 
 def is_patch_token(input_ids: torch.Tensor, config) -> torch.Tensor:
-    """Whether each token is a patch token: `<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`."""
-    return (
-        (input_ids == config.point_patch_id)
-        | (input_ids == config.center_patch_id)
-        | (input_ids == config.corresponding_patch_id)
-    )
+    """Whether each token is a patch token: `<|POINT_PATCH|>` or `<|CENTER_PATCH|>`."""
+    return (input_ids == config.point_patch_id) | (input_ids == config.center_patch_id)
 
 
 @dataclass
@@ -51,8 +47,7 @@ class Molmo3GroundingOutput(ModelOutput):
         grounding_end_prob (`torch.Tensor`, *optional*):
             Softmax probability, as a 0-dim tensor, that the grounding head assigns to ending the current sequence of
             points or masks before selecting another image patch. Recorded once per generated sequence, at the first
-            `<|POINT_PATCH|>` or `<|CORRESPONDING_PATCH|>`, before the patch selection rules are applied.
-            `None` until either token is processed.
+            `<|POINT_PATCH|>`, before the patch selection rules are applied. `None` until it is processed.
     """
 
     point_indices: list[torch.LongTensor]
@@ -131,8 +126,8 @@ class Molmo3GroundingState:
         image_encoder_output (`Molmo3GroundingImageEncoderOutput`, *optional*):
             The image-side tensors of the grounding head, built at prefill. `None` before it.
         pooled_patch_index (`torch.LongTensor` of shape `(batch_size,)`):
-            Index of the pooled patch selected by the last patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or
-            `<|CORRESPONDING_PATCH|>`) of each sequence.
+            Index of the pooled patch selected by the last patch token (`<|POINT_PATCH|>` or `<|CENTER_PATCH|>`) of
+            each sequence.
         subpatch_index (`torch.LongTensor` of shape `(batch_size,)`):
             Slot of the subpatch selected at the last `<|POINT_SUBPATCH|>`, in the pooling window of
             `pooled_patch_index`.
@@ -146,12 +141,12 @@ class Molmo3GroundingState:
             Whether the current `<|POINT_PATCH|>` list of each sequence (of points, or of masks anchored by
             `<|POINT_PATCH|><|SEG_MASK|>`) has selected at least one pooled patch. A `<|POINT_PATCH|>` sets it to
             whether it selected a pooled patch, rather than ending the list. It only picks how the next
-            `<|POINT_PATCH|>` can end the list: inside a list, by plain argmax, and otherwise only if the end-of-list
-            choice holds at least half the probability mass. `<|CORRESPONDING_PATCH|>` always uses that threshold
-            and `<|CENTER_PATCH|>` can never end a list, so neither of them reads or changes this flag.
+            `<|POINT_PATCH|>` can end the list: inside a list, by plain argmax, and otherwise exactly when the pooled
+            patches hold at most `config.presence_threshold` of the probability mass. `<|CENTER_PATCH|>` can never end
+            a list, so it neither reads nor changes this flag.
         last_patch_ids (`torch.LongTensor` of shape `(batch_size,)`):
-            The id of the last patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`) of
-            each sequence, `-1` before the first one.
+            The id of the last patch token (`<|POINT_PATCH|>` or `<|CENTER_PATCH|>`) of each sequence, `-1` before the
+            first one.
         last_input_ids (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
             The last input token of each sequence processed by `update_grounding_state`. `None` before the first update.
         last_grounding_indices (`torch.LongTensor` of shape `(batch_size, 3)`, *optional*):
@@ -215,7 +210,7 @@ class Molmo3GroundingState:
 
         for batch_idx, token_id in enumerate(last_input_ids_cpu):
             grounding = self.grounding[batch_idx]
-            if token_id in (config.point_patch_id, config.corresponding_patch_id):
+            if token_id == config.point_patch_id:
                 if grounding.grounding_end_prob is None:
                     grounding.grounding_end_prob = end_of_list_probs[batch_idx]
             elif token_id == config.point_loc_id:
@@ -248,9 +243,7 @@ class Molmo3GroundingLogitsProcessor(LogitsProcessor):
     """
 
     def __init__(self, config, grounding_state: Molmo3GroundingState, device: str | torch.device | None = None):
-        self.patch_ids = torch.tensor(
-            [config.point_patch_id, config.center_patch_id, config.corresponding_patch_id], device=device
-        )
+        self.patch_ids = torch.tensor([config.point_patch_id, config.center_patch_id], device=device)
         self.dependent_ids = torch.tensor(
             [config.seg_mask_id, config.point_subpatch_id, config.point_loc_id], device=device
         )

@@ -988,7 +988,7 @@ class Molmo3GroundingEmbedding(nn.Module):
     ) -> torch.Tensor:
         """Adds the selection of each grounding token to the embedding of the token that follows it.
 
-        A point is a patch token (`<|POINT_PATCH|>`, `<|CENTER_PATCH|>` or `<|CORRESPONDING_PATCH|>`) followed by
+        A point is a patch token (`<|POINT_PATCH|>` or `<|CENTER_PATCH|>`) followed by
         `<|POINT_SUBPATCH|><|POINT_LOC|>`, which select a pooled patch `k`, a subpatch `s` in it and a location `c` in
         that subpatch. A mask is a patch token followed by `<|SEG_MASK|>`, anchored on the pooled patch it selects. A
         patch token followed by neither ends a list of points or masks and selects nothing. `grounding_indices` holds,
@@ -1349,9 +1349,12 @@ class Molmo3GroundingPointDecoder(nn.Module):
         patch_end_probs = patch_logits.softmax(-1, dtype=torch.float32)[:, end_of_list_index]
         end_of_list_probs = torch.where(is_patch & ~is_center_patch, patch_end_probs, -1.0)
 
-        # A new list can end only if the end token holds at least half the probability mass.
-        continuing = is_point_patch & state.point_list_started
-        patch_logits[:, end_of_list_index].masked_fill_(~continuing & (patch_end_probs < 0.5), self.masked_logit_value)
+        # A new list selects a patch if the patches hold more than `presence_threshold` of the probability mass, and
+        # ends otherwise. A list under way ends by plain argmax.
+        new_list = ~is_center_patch & ~(is_point_patch & state.point_list_started)
+        points = 1.0 - patch_end_probs > config.presence_threshold
+        patch_logits[:, end_of_list_index].masked_fill_(new_list & points, self.masked_logit_value)
+        patch_logits[:, :end_of_list_index].masked_fill_((new_list & ~points)[:, None], self.masked_logit_value)
 
         # A center must choose a patch, even if every patch is masked out.
         patch_logits[:, end_of_list_index].masked_fill_(is_center_patch, -math.inf)
