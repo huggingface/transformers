@@ -64,6 +64,8 @@ DEFAULT_INPUT_VARIABLES = (
     "10m_v_component_of_wind",
     "10m_u_component_of_wind",
     "sea_surface_temperature",
+    "100m_u_component_of_wind",
+    "100m_v_component_of_wind",
     "geopotential_at_surface",
     "land_sea_mask",
     "year_progress_sin",
@@ -71,7 +73,26 @@ DEFAULT_INPUT_VARIABLES = (
     "day_progress_sin",
     "day_progress_cos",
 )
-DEFAULT_TARGET_VARIABLES = DEFAULT_INPUT_VARIABLES[:11] + ("total_precipitation_6hr",) + CYCLONE_VARIABLES
+DEFAULT_TARGET_VARIABLES = DEFAULT_INPUT_VARIABLES[:13] + ("total_precipitation_6hr",) + CYCLONE_VARIABLES
+# CRPS weights of the original checkpoint, keyed by target variable.
+DEFAULT_LOSS_WEIGHTS = {
+    "100m_u_component_of_wind": 0.05,
+    "100m_v_component_of_wind": 0.05,
+    "10m_u_component_of_wind": 0.05,
+    "10m_v_component_of_wind": 0.05,
+    "2m_temperature": 1.0,
+    "geopotential": 0.5,
+    "mean_sea_level_pressure": 0.1,
+    "sea_surface_temperature": 0.1,
+    "total_precipitation_6hr": 0.1,
+    **dict.fromkeys(CYCLONE_VARIABLES, 1.0),
+    "cyclone_exists_gaussian_unit_mode": 10.0,
+    "cyclone_all_wind_disc": 10.0,
+    "cyclone_usa_wind_disc": 10.0,
+    "cyclone_usa_pres_disc": 10.0,
+}
+# Cyclone diagnostics other than existence are only defined where a cyclone is present.
+DEFAULT_VARS_WITH_NAN_TARGETS = CYCLONE_VARIABLES[1:]
 DEFAULT_FORCING_VARIABLES = ("year_progress_sin", "year_progress_cos", "day_progress_sin", "day_progress_cos")
 DEFAULT_PRESSURE_LEVELS = (50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000)
 
@@ -126,7 +147,7 @@ class WeatherNext2Config(WeatherNext2ChannelLayoutMixin, PreTrainedConfig):
         within this many hops.
     ball_query_radius_fraction (`float`, *optional*, defaults to 0.6):
         Radius used to connect grid points to mesh nodes, as a fraction of the longest mesh edge.
-    num_grid_to_mesh_edges (`int`, *optional*, defaults to 1618824):
+    num_grid_to_mesh_edges (`int`, *optional*, defaults to 1618841):
         Number of grid-to-mesh edges the ball query produces. Follows from the mesh and the grid, but cannot be
         derived in closed form, so checkpoints record it: it is the shape the geometry buffers are allocated with
         before they are loaded.
@@ -161,10 +182,11 @@ class WeatherNext2Config(WeatherNext2ChannelLayoutMixin, PreTrainedConfig):
         Number of grid points per forecasting-head inference tile when `use_kernels=True`. `None` disables
         head tiling. Graph networks and conditioned encoders use `graph_config.chunk_size`.
     loss_weights (`dict[str, float]`, *optional*):
-        Per-variable CRPS weights from the original checkpoint. Unspecified variables have weight 1. An empty
-        dictionary explicitly requests uniform weights; `None` disables loss computation until weights are supplied.
+        Per-variable CRPS weights. Unspecified variables have weight 1, and an empty dictionary requests uniform
+        weights. Defaults to the original checkpoint's weights for the variables in `target_variables`.
     vars_with_nan_targets (`list[str]`, *optional*):
-        Variables whose missing targets are excluded from both CRPS terms.
+        Variables whose missing targets are excluded from both CRPS terms. Defaults to the cyclone diagnostics
+        other than existence that are in `target_variables`.
 
     ```python
     >>> from transformers import WeatherNext2Config, WeatherNext2Model
@@ -197,7 +219,7 @@ class WeatherNext2Config(WeatherNext2ChannelLayoutMixin, PreTrainedConfig):
     mesh_splits: int = 6
     attention_k_hop: int = 32
     ball_query_radius_fraction: float = 0.6
-    num_grid_to_mesh_edges: int = 1618824
+    num_grid_to_mesh_edges: int = 1618841
     attention_bandwidth: int = 10273
 
     grid_latitudes: int = 721
@@ -220,13 +242,17 @@ class WeatherNext2Config(WeatherNext2ChannelLayoutMixin, PreTrainedConfig):
     attention_dropout: float = 0.0
     chunk_size: int | None = positive_int_field(default=32768)
     loss_weights: dict[str, float | int] | None = None
-    vars_with_nan_targets: list[str] | tuple[str, ...] = ()
+    vars_with_nan_targets: list[str] | tuple[str, ...] | None = None
 
     def __post_init__(self, **kwargs):
         if self.sigmoid_shifted_outputs is None:
             self.sigmoid_shifted_outputs = {}
             if "cyclone_exists_gaussian_unit_mode" in self.target_variables:
                 self.sigmoid_shifted_outputs["cyclone_exists_gaussian_unit_mode"] = 2.0
+        if self.loss_weights is None:
+            self.loss_weights = {k: v for k, v in DEFAULT_LOSS_WEIGHTS.items() if k in self.target_variables}
+        if self.vars_with_nan_targets is None:
+            self.vars_with_nan_targets = tuple(v for v in DEFAULT_VARS_WITH_NAN_TARGETS if v in self.target_variables)
         super().__post_init__(**kwargs)
 
     def validate_architecture(self):

@@ -729,7 +729,7 @@ class WeatherNext2ForWeatherForecasting(WeatherNext2PreTrainedModel, WeatherNext
         >>> from transformers import WeatherNext2Config, WeatherNext2ForWeatherForecasting
 
         >>> config = WeatherNext2Config(
-        ...     mesh_splits=2, hidden_size=32, num_hidden_layers=2, num_attention_heads=2,
+        ...     mesh_splits=2, hidden_size=32, graph_config={"hidden_size": 32}, num_hidden_layers=2, num_attention_heads=2,
         ...     grid_latitudes=19, grid_longitudes=36,
         ...     num_grid_to_mesh_edges=2048, attention_bandwidth=64,
         ... )
@@ -742,7 +742,7 @@ class WeatherNext2ForWeatherForecasting(WeatherNext2PreTrainedModel, WeatherNext
         >>> noise = torch.randn(2, config.noise_channels, dtype=model.dtype)
         >>> outputs = model(grid_features=grid, global_features=global_features, attention_mask=mask, noise=noise)
         >>> list(outputs.prediction.shape)
-        [2, 101, 19, 36]
+        [2, 103, 19, 36]
         ```
         """
         outputs: WeatherNext2ModelOutput = self.model(
