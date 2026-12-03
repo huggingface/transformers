@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 from parameterized import parameterized
 
-from transformers.testing_utils import require_peft, require_torch, require_torch_greater_or_equal
+from transformers.testing_utils import require_peft, require_torch, require_torch_gpu, require_torch_greater_or_equal
 from transformers.utils import (
     ADAPTER_SAFE_WEIGHTS_NAME,
     SAFE_WEIGHTS_INDEX_NAME,
@@ -42,7 +42,9 @@ if is_torch_available():
     from transformers.core_model_loading import Chunk, WeightConverter
     from transformers.distributed import DistributedConfig
     from transformers.distributed.checkpoint import (
+        _create_safetensors_file,
         _load_model_checkpoint_distributed,
+        _SafetensorsWriter,
         consolidate_distributed_checkpoint,
         load_optimizer_distributed,
         save_optimizer_distributed,
@@ -252,6 +254,26 @@ def _test_optimizer_checkpoint(rank, directory):
             actual = get_optimizer_state_dict(restored, restored_optimizer, options=full_state_dict)
             torch.testing.assert_close(actual["state"], expected["state"])
             assert actual["param_groups"] == expected["param_groups"]
+
+
+class SafetensorsWriterTest(unittest.TestCase):
+    @require_torch_gpu
+    @require_torch_greater_or_equal("2.7")
+    def test_reuse_pinned_buffers(self):
+        # Five chunks exercise both buffers twice and finish with a partial chunk.
+        expected = torch.arange(37, dtype=torch.uint8)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("transformers.distributed.checkpoint._STAGING_BUFFER_BYTES", 8),
+        ):
+            path = Path(directory) / "weights"
+            fd = _create_safetensors_file(path, b"")
+            writer = _SafetensorsWriter({path.name: fd}, {"weight": (path.name, 0)}, torch.device("cuda"))
+            try:
+                writer.submit("weight", expected.cuda())
+            finally:
+                writer.close()
+            self.assertEqual(path.read_bytes(), expected.numpy().tobytes())
 
 
 @require_torch
