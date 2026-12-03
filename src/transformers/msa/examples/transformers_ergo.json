@@ -1,0 +1,26 @@
+{
+  "model_type": "ergo",
+  "msa_version": "1.0",
+  "rms_norm": "ErgoRMSNorm",
+  "rotary_embedding": "ErgoRotaryEmbedding",
+  "attention": "ErgoAttention",
+  "mlp": "ErgoMLP",
+  "moe_mlp": "ErgoMoE",
+  "decoder_layer": "ErgoDecoderLayer",
+  "decoder_model": "ErgoModel",
+  "causal_lm": "ErgoForCausalLM",
+  "token_embedding": "nn.Embedding",
+  "lm_head": "ErgoLinearWithFP32Output",
+  "shared_expert": {
+    "class": "ErgoSharedExpert",
+    "contract": "moe_mlp.shared_expert"
+  },
+  "residual_gate": {
+    "class": "ErgoResidualGate",
+    "forward": ["hidden_states", "residual"]
+  },
+  "expert_norm": {
+    "class": "ErgoExpertNorm",
+    "forward": ["hidden_states", "expert_ids"]
+  }
+}

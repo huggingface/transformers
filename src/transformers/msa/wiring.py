@@ -1,0 +1,357 @@
+# Copyright 2025 The HuggingFace Team. All rights reserved.
+"""
+Model Wiring — block manifest (config.json msa field).
+
+Every block entry has two reserved keys: ``base`` and ``class``.
+Everything else IS a sub-block override. No ``blocks`` wrapper.
+The nesting IS the path.
+
+┌──────────────────────────────────────────────────────────┐
+│  {                                                       │
+│    "model_type": "ergo",                                 │
+│    "msa": {                                              │
+│      "causal_lm": {                                      │
+│        "base": "DeepseekV3ForCausalLM",                  │
+│        "class": "ErgoForCausalLM",                       │
+│        "model": {                                        │
+│          "base": "DeepseekV3Model",                      │
+│          "class": "ErgoModel",                           │
+│          "embed_tokens": {                                │
+│            "base": "nn.Embedding",                       │
+│            "class": "ErgoTextScaledWordEmbedding"         │
+│          },                                              │
+│          "layers": {                                     │
+│            "base": "GradientCheckpointingLayer",          │
+│            "class": "ErgoDecoderLayer",                  │
+│            "self_attn": {                                │
+│              "base": "nn.Module",                        │
+│              "class": "ErgoAttention"                    │
+│            },                                            │
+│            "moe_mlp": {                                  │
+│              "base": "DeepseekV3MoE",                    │
+│              "class": "ErgoMoE",                         │
+│              "shared_expert": {                          │
+│                "base": "nn.Module",                      │
+│                "class": "ErgoSharedExpert"               │
+│              }                                           │
+│            }                                             │
+│          }                                               │
+│        }                                                 │
+│      }                                                   │
+│    }                                                     │
+│  }                                                       │
+└──────────────────────────────────────────────────────────┘
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import torch
+from .block_contract import BlockContract, get_block_contract
+
+# ── Reserved keys in a block entry ──
+_RESERVED = {"base", "class", "file", "variants", "forward", "returns"}
+
+# ── Canonical class map (per model family) ──
+
+CANONICAL_CLASS_MAP: dict[str, dict[str, str]] = {
+    "llama": {
+        "rms_norm": "LlamaRMSNorm", "rotary_embedding": "LlamaRotaryEmbedding",
+        "mlp": "LlamaMLP", "attention": "LlamaAttention",
+        "decoder_layer": "LlamaDecoderLayer", "decoder_model": "LlamaModel",
+        "causal_lm": "LlamaForCausalLM", "token_embedding": "nn.Embedding",
+        "lm_head": "nn.Linear",
+    },
+    "gemma": {
+        "rms_norm": "GemmaRMSNorm", "rotary_embedding": "GemmaRotaryEmbedding",
+        "mlp": "GemmaMLP", "attention": "GemmaAttention",
+        "decoder_layer": "LlamaDecoderLayer", "decoder_model": "GemmaModel",
+        "causal_lm": "GemmaForCausalLM", "token_embedding": "GemmaTextScaledWordEmbedding",
+        "lm_head": "nn.Linear",
+    },
+    "gemma2": {
+        "rms_norm": "Gemma2RMSNorm", "rotary_embedding": "Gemma2RotaryEmbedding",
+        "mlp": "Gemma2MLP", "attention": "Gemma2Attention",
+        "decoder_layer": "Gemma2DecoderLayer", "decoder_model": "Gemma2Model",
+        "causal_lm": "Gemma2ForCausalLM", "token_embedding": "Gemma2TextScaledWordEmbedding",
+        "lm_head": "nn.Linear",
+    },
+    "mistral": {
+        "rms_norm": "MistralRMSNorm", "rotary_embedding": "MistralRotaryEmbedding",
+        "mlp": "MistralMLP", "attention": "MistralAttention",
+        "decoder_layer": "MistralDecoderLayer", "decoder_model": "MistralModel",
+        "causal_lm": "MistralForCausalLM", "token_embedding": "nn.Embedding",
+        "lm_head": "nn.Linear",
+    },
+    "qwen2": {
+        "rms_norm": "Qwen2RMSNorm", "rotary_embedding": "Qwen2RotaryEmbedding",
+        "mlp": "Qwen2MLP", "attention": "Qwen2Attention",
+        "decoder_layer": "Qwen2DecoderLayer", "decoder_model": "Qwen2Model",
+        "causal_lm": "Qwen2ForCausalLM", "token_embedding": "nn.Embedding",
+        "lm_head": "nn.Linear",
+    },
+}
+
+_BASE_MODULE: dict[str, str] = {
+    "llama": "transformers.models.llama.modeling_llama",
+    "gemma": "transformers.models.gemma.modeling_gemma",
+    "gemma2": "transformers.models.gemma2.modeling_gemma2",
+    "mistral": "transformers.models.mistral.modeling_mistral",
+    "qwen2": "transformers.models.qwen2.modeling_qwen2",
+}
+
+
+# ─────────────────────────────────────────────────────────────
+# BlockEntry
+# ─────────────────────────────────────────────────────────────
+
+@dataclass
+class BlockEntry:
+    """
+    One block. ``base`` and ``class`` are metadata.
+    Every other key IS a sub-block override.
+    """
+    base_class: str = "nn.Module"
+    class_name: str | None = None
+    file: str | None = None
+    variants: list[str] = field(default_factory=list)
+    forward_params: list[str] | None = None
+    return_annotation: str | None = None
+    _sub_blocks: dict[str, "BlockEntry"] = field(default_factory=dict)
+
+    @property
+    def effective_class(self) -> str:
+        return self.class_name or self.base_class
+
+    @property
+    def sub_blocks(self) -> dict[str, "BlockEntry"]:
+        return self._sub_blocks
+
+    def walk(self, prefix: str = "") -> list[tuple[str, "BlockEntry"]]:
+        result = []
+        for name, child in self._sub_blocks.items():
+            child_path = f"{prefix}.{name}" if prefix else name
+            result.append((child_path, child))
+            result.extend(child.walk(child_path))
+        return result
+
+    def get_sub(self, path: str) -> "BlockEntry | None":
+        parts = path.split(".")
+        entry = self
+        for part in parts:
+            entry = entry._sub_blocks.get(part)
+            if entry is None:
+                return None
+        return entry
+
+    def to_dict(self) -> str | dict:
+        # Bare string: direct use, no custom class, no sub-blocks
+        if self.class_name is None and not self._sub_blocks and not self.forward_params:
+            return self.base_class
+
+        d: dict[str, Any] = {}
+        if self.base_class != "nn.Module" or self.class_name:
+            d["base"] = self.base_class
+        if self.class_name:
+            d["class"] = self.class_name
+        if self.file:
+            d["file"] = self.file
+        if self.variants:
+            d["variants"] = self.variants
+        if self.forward_params is not None:
+            d["forward"] = self.forward_params
+            if self.return_annotation:
+                d["returns"] = self.return_annotation
+        # Sub-blocks: directly in the dict
+        for name, child in self._sub_blocks.items():
+            d[name] = child.to_dict()
+        # If only base remains and it's nn.Module, optimize to bare string
+        if d == {"base": "nn.Module"}:
+            return self.base_class
+        return d
+
+    @staticmethod
+    def parse(raw: str | dict) -> "BlockEntry":
+        if isinstance(raw, str):
+            return BlockEntry(base_class=raw)
+        reserved = {"base", "class", "file", "variants", "forward", "returns"}
+        entry = BlockEntry(
+            base_class=raw.get("base", "nn.Module"),
+            class_name=raw.get("class"),
+            file=raw.get("file"),
+            variants=raw.get("variants", []),
+            forward_params=raw.get("forward"),
+            return_annotation=raw.get("returns"),
+        )
+        # Everything else IS a sub-block
+        for key, value in raw.items():
+            if key not in reserved:
+                entry._sub_blocks[key] = BlockEntry.parse(value)
+        return entry
+
+    def get_contract(self, name: str = "") -> BlockContract | None:
+        if self.forward_params is not None:
+            parsed: dict[str, type | None] = {}
+            for spec in self.forward_params:
+                if ":" in spec:
+                    nm, tn = spec.split(":", 1)
+                    parsed[nm] = {"bool": bool, "int": int, "float": float, "str": str}.get(tn.strip(), None)
+                else:
+                    parsed[spec] = torch.Tensor
+            return BlockContract(
+                canonical_name=name or "__inline__",
+                forward_params=parsed,
+                return_annotation=self.return_annotation,
+                inherits_from=(self.base_class,),
+            )
+        return None
+
+
+# ─────────────────────────────────────────────────────────────
+# WiringSpec — top-level block tree
+# ─────────────────────────────────────────────────────────────
+
+@dataclass
+class WiringSpec:
+    model_type: str
+    msa_version: str = "1.0"
+    _blocks: dict[str, BlockEntry] = field(default_factory=dict)
+
+    def __getitem__(self, name: str) -> BlockEntry | None:
+        return self._blocks.get(name)
+
+    def __setitem__(self, name: str, value: str | BlockEntry | dict):
+        if isinstance(value, BlockEntry):
+            self._blocks[name] = value
+        elif isinstance(value, dict):
+            self._blocks[name] = BlockEntry.parse(value)
+        else:
+            self._blocks[name] = BlockEntry(base_class=value)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self._blocks
+
+    def items(self):     return self._blocks.items()
+    def keys(self):      return self._blocks.keys()
+    def values(self):    return self._blocks.values()
+    def __iter__(self):  return iter(self._blocks)
+
+    def get_base(self, name: str) -> str | None:
+        e = self._blocks.get(name)
+        return e.base_class if e else None
+
+    def get_class_name(self, name: str) -> str | None:
+        e = self._blocks.get(name)
+        return e.effective_class if e else None
+
+    def get_sub(self, path: str) -> BlockEntry | None:
+        parts = path.split(".")
+        entry = self._blocks.get(parts[0])
+        if entry is None:
+            return None
+        for part in parts[1:]:
+            entry = entry._sub_blocks.get(part)
+            if entry is None:
+                return None
+        return entry
+
+    def walk(self) -> list[tuple[str, BlockEntry]]:
+        result = []
+        for name, entry in self._blocks.items():
+            result.append((name, entry))
+            result.extend(entry.walk(name))
+        return result
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"model_type": self.model_type, "msa_version": self.msa_version}
+        for name, entry in self._blocks.items():
+            d[name] = entry.to_dict()
+        return d
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), indent=2)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "WiringSpec":
+        reserved = {"model_type", "msa_version"}
+        spec = cls(model_type=d["model_type"], msa_version=d.get("msa_version", "1.0"))
+        for key, value in d.items():
+            if key not in reserved:
+                spec[key] = BlockEntry.parse(value)
+        return spec
+
+    @classmethod
+    def from_json(cls, json_str: str) -> "WiringSpec":
+        return cls.from_dict(json.loads(json_str))
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "WiringSpec":
+        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+
+    def to_file(self, path: str | Path) -> None:
+        Path(path).write_text(self.to_json(), encoding="utf-8")
+
+    @property
+    def blocks(self) -> dict[str, BlockEntry]:
+        return dict(self._blocks)
+
+
+# ─────────────────────────────────────────────────────────────
+# Resolution
+# ─────────────────────────────────────────────────────────────
+
+def resolve_block_class(canonical_name: str, spec: WiringSpec | None = None, user_module=None) -> type:
+    if spec is not None:
+        entry = spec._blocks.get(canonical_name)
+        if entry and entry.class_name:
+            class_name = entry.class_name
+            if user_module is not None:
+                cls = getattr(user_module, class_name, None)
+                if cls is not None:
+                    return cls
+            for module_path in _BASE_MODULE.values():
+                import importlib
+                try:
+                    mod = importlib.import_module(module_path)
+                    cls = getattr(mod, class_name, None)
+                    if cls is not None:
+                        return cls
+                except (ImportError, AttributeError):
+                    continue
+            raise ValueError(f"Cannot resolve class '{class_name}' for '{canonical_name}'")
+    raise KeyError(f"Block '{canonical_name}' not found")
+
+
+def load_spec_from_config(config_dict: dict) -> WiringSpec | None:
+    msa = config_dict.get("msa")
+    if msa is None:
+        return None
+    return WiringSpec.from_dict({"model_type": config_dict.get("model_type", "unknown"), **msa})
+
+
+def load_user_module(repo_path: str | Path):
+    import importlib.util, sys
+    repo_path = Path(repo_path)
+    block_file = repo_path / "user_block.py"
+    if not block_file.exists():
+        return None
+    from .safety_checker import check_user_block_file
+    report = check_user_block_file(str(block_file))
+    if not report.passed:
+        raise ImportError(f"user_block.py failed safety check:\n" + "\n".join(f"  - {e}" for e in report.errors))
+    module_name = f"_msa_user_block_{repo_path.name}"
+    spec = importlib.util.spec_from_file_location(module_name, block_file)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module from {block_file}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def list_base_models() -> list[str]:
+    return sorted(_BASE_MODULE.keys())

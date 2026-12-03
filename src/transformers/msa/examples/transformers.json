@@ -1,0 +1,9 @@
+{
+  "model_type": "llama_msa",
+  "msa_version": "1.0",
+  "attention": {
+    "class": "FlashLlamaAttention",
+    "file": "modeling_attention.py",
+    "variants": ["flash", "sdpa", "eager"]
+  }
+}
