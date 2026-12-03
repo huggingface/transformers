@@ -1485,6 +1485,10 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         LinearAttentionLayer.reset(self)
         StaticLayer.reset(self)
 
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticLayer.crop(self, tokens_to_remove)
+
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
         LinearAttentionLayer.reorder_cache(self, beam_idx)
@@ -1511,6 +1515,10 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         StaticSlidingWindowLayer.reset(self)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticSlidingWindowLayer.crop(self, tokens_to_remove)
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
@@ -2471,7 +2479,6 @@ class EncoderDecoderCache(Cache):
         """
         Remove `tokens_to_remove` tokens from the current cache layer.
         """
-        self.check_dynamic_cache(self.crop.__name__)
         self.self_attention_cache.crop(tokens_to_remove)
 
     def batch_repeat_interleave(self, repeats: int):
