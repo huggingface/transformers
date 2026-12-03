@@ -465,6 +465,44 @@ class Qwen3_5MoeModelTest(VLMModelTest, unittest.TestCase):
                 mm_token_type_ids=mm_token_type_ids,
             )
 
+    @torch.no_grad()
+    def test_resumed_image_generation_after_another_prefill(self):
+        config = self.model_tester.get_config()
+        model = Qwen3_5MoeForConditionalGeneration(config).eval().to(torch_device)
+        vision = config.vision_config
+        patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+
+        def image_prompt(side, trailing_tokens):
+            ids = [config.vision_start_token_id] + [config.image_token_id] * side**2 + [config.vision_end_token_id]
+            input_ids = torch.tensor([ids + trailing_tokens], device=torch_device)
+            inputs = {
+                "input_ids": input_ids,
+                "pixel_values": torch.zeros(side**2, patch_dim, device=torch_device),
+                "image_grid_thw": torch.tensor([[1, side, side]], device=torch_device),
+                "mm_token_type_ids": (input_ids == config.image_token_id).long(),
+            }
+            inputs["position_ids"] = mrope_position_ids(config, inputs)
+            return inputs
+
+        prefix = image_prompt(2, [8])
+        other = image_prompt(1, [8, 8, 8, 8])
+        full = image_prompt(2, [8, 9, 10])
+        expected = model(**full, use_cache=False).logits[:, -2:]
+        cache = model(**prefix, use_cache=True).cache
+        model(**other, use_cache=True)
+        output = model.generate(
+            input_ids=full["input_ids"][:, :-1],
+            position_ids=full["position_ids"][..., :-1],
+            cache=cache,
+            do_sample=False,
+            # Force the next text token so both raw logits have an uncached reference.
+            prefix_allowed_tokens_fn=lambda batch_id, input_ids: [10],
+            max_new_tokens=2,
+            return_dict_in_generate=True,
+            output_logits=True,
+        )
+        torch.testing.assert_close(torch.stack(output.logits, dim=1), expected, atol=1e-5, rtol=1e-4)
+
     def test_image_forward(self):
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
 
