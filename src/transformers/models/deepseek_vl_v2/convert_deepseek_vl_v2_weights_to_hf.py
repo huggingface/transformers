@@ -195,11 +195,16 @@ def convert(input_dir: str, output_dir: str, push_to_hub: str | None = None):
 
     with torch.device("meta"):
         model = DeepseekVLV2ForConditionalGeneration(config)
-    state_dict = convert_state_dict(input_dir)
+    # Everything is saved in bfloat16 except what the model always loads in float32: deepseek-vl2's router bias
+    # (`e_score_correction_bias`) is released in float32, and a bfloat16 round trip would lose its precision.
+    keep_fp32 = model._keep_in_fp32_modules_strict
+    state_dict = {
+        key: tensor if any(name in key for name in keep_fp32) else tensor.to(torch.bfloat16)
+        for key, tensor in convert_state_dict(input_dir).items()
+    }
     missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
     if missing or unexpected:
         raise ValueError(f"Conversion mismatch. Missing: {missing[:10]} Unexpected: {unexpected[:10]}")
-    model.to(torch.bfloat16)
     model.save_pretrained(output_dir)
 
     with open(os.path.join(input_dir, "processor_config.json"), encoding="utf-8") as f:
