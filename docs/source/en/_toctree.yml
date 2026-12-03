@@ -631,6 +631,8 @@
         title: ELECTRA
       - local: model_doc/encoder-decoder
         title: Encoder Decoder Models
+      - local: model_doc/ergo
+        title: Ergo
       - local: model_doc/ernie
         title: ERNIE
       - local: model_doc/ernie4_5
@@ -821,6 +823,8 @@
         title: MiMo-V2-Flash
       - local: model_doc/minicpm3
         title: MiniCPM3
+      - local: model_doc/minicpm5_moe
+        title: MiniCPM5-15B-A2.5B
       - local: model_doc/minimax
         title: MiniMax
       - local: model_doc/minimax_m2
@@ -893,6 +897,8 @@
         title: OpenAI Privacy Filter
       - local: model_doc/opt
         title: OPT
+      - local: model_doc/param2moe
+        title: Param2Moe
       - local: model_doc/pegasus
         title: Pegasus
       - local: model_doc/pegasus_x
@@ -1219,6 +1225,8 @@
         title: Kyutai Speech-To-Text
       - local: model_doc/lasr
         title: LASR
+      - local: model_doc/liquid_codec
+        title: Liquid Codec
       - local: model_doc/mimi
         title: Mimi
       - local: model_doc/mms
@@ -1499,6 +1507,8 @@
         title: LLaVa-NeXT-Video
       - local: model_doc/llava_onevision
         title: LLaVA-Onevision
+      - local: model_doc/llava_onevision1_5
+        title: LLaVA-OneVision-1.5
       - local: model_doc/lxmert
         title: LXMERT
       - local: model_doc/matcha
@@ -1537,6 +1547,8 @@
         title: OneFormer
       - local: model_doc/ovis2
         title: Ovis2
+      - local: model_doc/ovis2_5
+        title: Ovis2.5
       - local: model_doc/owlvit
         title: OWL-ViT
       - local: model_doc/owlv2

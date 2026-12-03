@@ -23,7 +23,6 @@ from torch import Tensor
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_bidirectional_mask, sliding_window_bidirectional_overlay
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import ModelOutput
@@ -32,7 +31,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ..auto import AutoModel
 from ..llama.modeling_llama import eager_attention_forward, rotate_half
-from ..nanochat.modeling_nanochat import NanoChatRMSNorm
+from ..llama4.modeling_llama4 import Llama4TextWeightlessRMSNorm
 from ..phi3.modeling_phi3 import Phi3MLP
 from .configuration_esmfold2 import EsmFold2AtomEncoderConfig, EsmFold2Config, EsmFold2DiffusionModuleConfig
 from .generation_esmfold2 import EsmFold2FoldingMixin
@@ -102,7 +101,7 @@ class EsmFold2LayerNorm(nn.LayerNorm):
         )
 
 
-class EsmFold2RMSNorm(NanoChatRMSNorm):
+class EsmFold2RMSNorm(Llama4TextWeightlessRMSNorm):
     """Weightless RMSNorm that computes in fp32 and returns its input dtype."""
 
 
@@ -984,7 +983,7 @@ class EsmFold2LanguageModelEncoder(nn.Module):
         return lm_pair_states
 
 
-@use_kernel_forward_from_hub("EsmFold2TriangleMultiplication")
+# @use_kernel_forward_from_hub("EsmFold2TriangleMultiplication")
 class EsmFold2TriangleMultiplicativeUpdate(nn.Module):
     """Triangle multiplicative update with gated signal routing and explicit orientation.
 
