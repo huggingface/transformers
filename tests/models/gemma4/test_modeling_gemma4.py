@@ -27,6 +27,7 @@ from transformers import (
     Gemma4TextConfig,
     is_torch_available,
     logging,
+    set_seed,
 )
 from transformers.testing_utils import (
     CaptureLogger,
