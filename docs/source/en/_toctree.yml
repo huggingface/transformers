@@ -745,8 +745,6 @@
         title: HunYuanVL
       - local: model_doc/hyperclovax
         title: HyperCLOVAX
-      - local: model_doc/hypernix0x_v2
-        title: HyperNix0xV2
       - local: model_doc/hypernix0x_v3
         title: HyperNix0xV3
       - local: model_doc/hypernix0x_v3_2

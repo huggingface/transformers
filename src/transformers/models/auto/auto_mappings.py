@@ -333,7 +333,6 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("hy_v4_vl_vision", "HYV4VLVisionConfig"),
         ("hyperclovax", "HyperCLOVAXConfig"),
         ("hyperclovax_vision_v2", "HyperCLOVAXVisionV2Config"),
-        ("hypernix0x_v2", "HyperNix0xV2Config"),
         ("hypernix0x_v3", "HyperNix0xV3Config"),
         ("hypernix0x_v3_2", "HyperNix0xV32Config"),
         ("hypernix0x_v3_3", "HyperNix0xV33Config"),

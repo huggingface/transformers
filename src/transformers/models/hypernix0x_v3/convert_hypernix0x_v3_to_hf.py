@@ -17,17 +17,15 @@
 python src/transformers/models/hypernix0x_v3/convert_hypernix0x_v3_to_hf.py --input_dir my-v3 --output_dir my-v3-hf
 ```
 
-The folder's `config.json` says which of the three it is (its `arch`). A `tokenizer.json` (and
-`tokenizer_config.json`) next to the weights is copied.
+The folder's `config.json` says which of the three it is (its `arch`). Only the config changes: `model.safetensors`
+is copied as it is, since Transformers renames HyperNix's tensor names as it loads them (see `conversion_mapping.py`).
+The tokenizer is copied, and given a `tokenizer_config.json` naming its end-of-text token if it has none.
 """
 
 import argparse
 import json
-import re
 import shutil
 from pathlib import Path
-
-from safetensors.torch import load_file
 
 
 ARCHS = {
@@ -36,49 +34,7 @@ ARCHS = {
     "hypernix0x-v3-3": ("HyperNix0xV33Config", "HyperNix0xV33ForCausalLM"),
 }
 
-# One V3 block: HyperNix's names → Transformers'.
-LAYER = [
-    (r"norm1\.weight$", "tidepool_norm.weight"),
-    (r"norm2\.weight$", "keel_norm.weight"),
-    (r"norm3\.weight$", "mlp_norm.weight"),
-    (r"gate1$", "tidepool_gate"),
-    (r"gate2$", "keel_gate"),
-    (r"tidepool\.", "self_attn."),
-    (r"keel\.", "keel."),
-    (r"ffn\.", "mlp."),
-]
-
-
-def _layer(rest: str) -> str:
-    for pattern, replacement in LAYER:
-        if re.match(pattern, rest):
-            return re.sub(pattern, replacement, rest, count=1)
-    raise ValueError(f"Unexpected tensor in a HyperNix0xV3 block: {rest}")
-
-
-def convert_key(key: str) -> str:
-    key = key.removeprefix("_orig_mod.")
-    fixed = {
-        "embed.weight": "model.embed_tokens.weight",
-        "norm_out.weight": "model.norm.weight",
-        "lm_head.weight": "lm_head.weight",
-        "inject_norm.weight": "model.inject_norm.weight",
-        "inject_scale": "model.inject_scale",
-        "loop_embed.weight": "model.loop_embed.weight",
-        "tool_gate.weight": "model.tool_gate.weight",
-        "tool_gate.bias": "model.tool_gate.bias",
-    }
-    if key in fixed:
-        return fixed[key]
-    if m := re.match(r"blocks\.(\d+)\.(.+)$", key):  # V3
-        return f"model.layers.{m[1]}.{_layer(m[2])}"
-    if m := re.match(r"(prelude|core|coda)\.(\d+)\.skip\.(weight|bias)$", key):  # V3-2, V3-3
-        return f"model.{m[1]}.{m[2]}.skip_gate.{m[3]}"
-    if m := re.match(r"(prelude|core|coda)\.(\d+)\.block\.(.+)$", key):
-        return f"model.{m[1]}.{m[2]}.layer.{_layer(m[3])}"
-    if m := re.match(r"tool\.(.+)$", key):
-        return f"model.tool_layer.{_layer(m[1])}"
-    raise ValueError(f"Unexpected tensor in a HyperNix0xV3-family checkpoint: {key}")
+END_OF_TEXT = ("<|endoftext|>", "</s>", "<eos>", "<|end_of_text|>")
 
 
 def convert_config(native: dict) -> dict:
@@ -133,6 +89,12 @@ def convert_config(native: dict) -> dict:
     return out
 
 
+def _eos_token(tokenizer_json: Path) -> str | None:
+    added = json.loads(tokenizer_json.read_text()).get("added_tokens") or []
+    names = {token.get("content") for token in added}
+    return next((name for name in END_OF_TEXT if name in names), None)
+
+
 def convert(input_dir: str, output_dir: str) -> None:
     import transformers
 
@@ -142,19 +104,32 @@ def convert(input_dir: str, output_dir: str) -> None:
     if arch not in ARCHS:
         raise ValueError(f"{src} is not a HyperNix0xV3-family model (arch {arch!r})")
     config_name, model_name = ARCHS[arch]
-    config = getattr(transformers, config_name)(**convert_config(native))
-    model = getattr(transformers, model_name)(config)
-    state = {convert_key(k): v for k, v in load_file(str(src / "model.safetensors")).items()}
-    missing, unexpected = model.load_state_dict(state, strict=False)
-    missing = [k for k in missing if not (k == "lm_head.weight" and config.tie_word_embeddings)]
-    if missing or unexpected:
-        raise ValueError(f"Checkpoint does not match its config: missing {missing}, unexpected {unexpected}")
-    model.tie_weights()
-    model.save_pretrained(dst)
-    for name in ("tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
-        if (src / name).is_file():
-            shutil.copy(src / name, dst / name)
-    print(f"Saved {model_name} to {dst}")
+    dst.mkdir(parents=True, exist_ok=True)
+    tokenizer = src / "tokenizer.json" if (src / "tokenizer.json").is_file() else src / "tokenizer" / "tokenizer.json"
+    eos = _eos_token(tokenizer) if tokenizer.is_file() else None
+    eos_id = None
+    if eos is not None:
+        eos_id = next(t["id"] for t in json.loads(tokenizer.read_text())["added_tokens"] if t["content"] == eos)
+    config = getattr(transformers, config_name)(**convert_config(native), eos_token_id=eos_id, pad_token_id=eos_id)
+    config.architectures = [model_name]
+    config.save_pretrained(dst)
+    shutil.copy(src / "model.safetensors", dst / "model.safetensors")
+    if tokenizer.is_file():
+        shutil.copy(tokenizer, dst / "tokenizer.json")
+        existing = tokenizer.parent / "tokenizer_config.json"
+        if existing.is_file():
+            shutil.copy(existing, dst / "tokenizer_config.json")
+        else:
+            (dst / "tokenizer_config.json").write_text(
+                json.dumps(
+                    {"tokenizer_class": "PreTrainedTokenizerFast", "bos_token": None, "eos_token": eos,
+                     "pad_token": eos, "model_max_length": config.max_position_embeddings},
+                    indent=2,
+                )
+            )
+    # Loading it is the check: the renames, the config and the weights have to agree.
+    model = getattr(transformers, model_name).from_pretrained(dst)
+    print(f"Saved {model_name} ({sum(p.numel() for p in model.parameters()):,} parameters) to {dst}")
 
 
 def main():
