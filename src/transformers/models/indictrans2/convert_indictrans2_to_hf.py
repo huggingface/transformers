@@ -160,7 +160,7 @@ def convert_generation_config(src_root: Path) -> GenerationConfig:
     )
 
 
-def write_model(src_root: Path, dst_root: Path) -> IndicTrans2ForConditionalGeneration:
+def build_model(src_root: Path) -> IndicTrans2ForConditionalGeneration:
     with open(src_root / "config.json", encoding="utf-8") as f:
         config = convert_config(json.load(f))
     model = IndicTrans2ForConditionalGeneration(config)
@@ -173,8 +173,6 @@ def write_model(src_root: Path, dst_root: Path) -> IndicTrans2ForConditionalGene
     model.load_state_dict(state_dict, strict=True)
 
     model.generation_config = convert_generation_config(src_root)
-    model.save_pretrained(dst_root)
-    logger.info("Model saved to %s", dst_root)
     return model
 
 
@@ -253,11 +251,13 @@ def main() -> None:
         default_src_lang, default_tgt_lang = default_languages(args.model_id or src_root.name)
         src_lang, tgt_lang = src_lang or default_src_lang, tgt_lang or default_tgt_lang
     dst_root = Path(args.dst_dir).resolve()
-    # Built first so a bad language code fails before anything in `dst_root` is touched.
+    # Built first so a bad language code, config or weight fails before anything in `dst_root` is touched.
     tokenizer = build_tokenizer(src_root, src_lang, tgt_lang)
+    model = build_model(src_root)
     prepare_destination(src_root, dst_root, args.overwrite)
 
-    model = write_model(src_root, dst_root)
+    model.save_pretrained(dst_root)
+    logger.info("Model saved to %s", dst_root)
     tokenizer.save_pretrained(dst_root)
     logger.info("Tokenizer saved to %s", dst_root)
 

@@ -14,11 +14,22 @@
 """Testing suite for the PyTorch IndicTrans2 model."""
 
 import copy
+import json
 import os
+import shutil
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from transformers import AutoTokenizer, IndicTrans2Config, is_torch_available
-from transformers.testing_utils import Expectations, require_sentencepiece, require_torch, slow, torch_device
+from transformers.testing_utils import (
+    Expectations,
+    get_tests_dir,
+    require_sentencepiece,
+    require_torch,
+    slow,
+    torch_device,
+)
 
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
@@ -152,6 +163,32 @@ class IndicTrans2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
         with torch.no_grad():
             logits = model(**inputs_dict).logits
         self.assertEqual(logits.shape[-1], config.vocab_size)
+
+    @require_sentencepiece
+    def test_conversion_validates_before_overwriting(self):
+        from transformers.models.indictrans2.convert_indictrans2_to_hf import main
+
+        with tempfile.TemporaryDirectory() as src_dir, tempfile.TemporaryDirectory() as dst_dir:
+            for name in ("model.SRC", "model.TGT"):
+                shutil.copyfile(get_tests_dir("fixtures/test_sentencepiece_bpe.model"), os.path.join(src_dir, name))
+            vocab = {token: i for i, token in enumerate(["<s>", "<pad>", "</s>", "<unk>", "eng_Latn", "hin_Deva"])}
+            files = {
+                "dict.SRC.json": vocab,
+                "dict.TGT.json": vocab,
+                "tokenizer_config.json": {"model_max_length": 256, "clean_up_tokenization_spaces": True},
+                "config.json": {"unknown_key": 1},
+            }
+            for name, content in files.items():
+                with open(os.path.join(src_dir, name), "w", encoding="utf-8") as f:
+                    json.dump(content, f)
+            previous = os.path.join(dst_dir, "config.json")
+            open(previous, "w", encoding="utf-8").close()
+
+            argv = ["convert", "--src_dir", src_dir, "--dst_dir", dst_dir, "--overwrite"]
+            argv += ["--src_lang", "eng_Latn", "--tgt_lang", "hin_Deva"]
+            with patch("sys.argv", argv), self.assertRaises(ValueError):
+                main()
+            self.assertTrue(os.path.isfile(previous))
 
 
 # TODO: drop this variable and pin `revision="refs/pr/N"` once Hub PRs add converted checkpoints to the ai4bharat
