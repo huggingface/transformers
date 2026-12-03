@@ -256,7 +256,8 @@ def causal_conv1d_fn(
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    dilation = kwargs.get("dilation", 1)
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -264,6 +265,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)

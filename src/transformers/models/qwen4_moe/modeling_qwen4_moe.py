@@ -161,7 +161,8 @@ def causal_conv1d_fn(
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    dilation = kwargs.get("dilation", 1)
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -169,6 +170,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -904,6 +906,7 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
         return self.ngram_embedding(ngram_ids.to(execution_device)).to(ngram_ids.device).flatten(-2)
 
 
+@use_kernelized_func(causal_conv1d_fn)
 class Qwen4MoeTextPLELayer(nn.Module):
     """Inject hashed n-gram features into every hyper-connection stream.
 
@@ -943,16 +946,26 @@ class Qwen4MoeTextPLELayer(nn.Module):
         seq_len = hidden_states.shape[1]
         hidden_states = hidden_states.transpose(1, 2)
 
-        if cache is not None:
-            hidden_states = cache.update_conv_state(
-                hidden_states, self.layer_idx, state_idx=1, conv_kernel_size=self.short_conv_state_len
+        # Without a cache, the kernel also keeps packed sequences (`seq_idx`) apart
+        if cache is None:
+            hidden_states = causal_conv1d_fn(
+                hidden_states,
+                self.conv1d.weight.squeeze(1),
+                activation="silu",
+                dilation=self.conv1d.dilation[0],
+                **kwargs,
             )
+            return hidden_states.transpose(1, 2)
+
+        hidden_states = cache.update_conv_state(
+            hidden_states, self.layer_idx, state_idx=1, conv_kernel_size=self.short_conv_state_len
+        )
 
         # We always pad and slice due to the dilation in the conv, to make sure we have enough states
         hidden_states = F.pad(hidden_states, (self.short_conv_state_len, 0))
         hidden_states = hidden_states[..., -(self.short_conv_state_len + seq_len) :]
 
-        # We cannot use the usual functions/kernels here for the short conv as the conv1d has dilation
+        # With a cache, the conv runs over the conv state, padded to the dilated history
         hidden_states = F.silu(self.conv1d(hidden_states))
 
         hidden_states = hidden_states.transpose(1, 2)
