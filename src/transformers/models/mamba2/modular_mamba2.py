@@ -25,6 +25,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import create_recurrent_attention_mask
+from ...modeling_layers import GenericForTokenClassification
 from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
@@ -774,4 +775,9 @@ class Mamba2ForCausalLM(MambaForCausalLM):
         )
 
 
-__all__ = ["Mamba2ForCausalLM", "Mamba2Model", "Mamba2PreTrainedModel"]
+class Mamba2ForTokenClassification(GenericForTokenClassification, Mamba2PreTrainedModel):
+    # the generic head would name the backbone "model", Mamba2 checkpoints use "backbone"
+    base_model_prefix = "backbone"
+
+
+__all__ = ["Mamba2ForCausalLM", "Mamba2ForTokenClassification", "Mamba2Model", "Mamba2PreTrainedModel"]

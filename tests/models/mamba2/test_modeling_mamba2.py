@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import tempfile
 import unittest
 
 from transformers import AutoTokenizer, Mamba2Config, is_torch_available
@@ -35,7 +36,7 @@ from ...test_pipeline_mixin import PipelineTesterMixin
 if is_torch_available():
     import torch
 
-    from transformers import DynamicCache, Mamba2ForCausalLM, Mamba2Model
+    from transformers import DynamicCache, Mamba2ForCausalLM, Mamba2ForTokenClassification, Mamba2Model
     from transformers.models.mamba2.modeling_mamba2 import Mamba2Mixer
 
 
@@ -295,12 +296,18 @@ class Mamba2ModelTester:
 
 @require_torch
 class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
-    all_model_classes = (Mamba2Model, Mamba2ForCausalLM) if is_torch_available() else ()
+    all_model_classes = (Mamba2Model, Mamba2ForCausalLM, Mamba2ForTokenClassification) if is_torch_available() else ()
     has_attentions = False  # Mamba does not support attentions
     test_missing_keys = False
 
     pipeline_model_mapping = (
-        {"feature-extraction": Mamba2Model, "text-generation": Mamba2ForCausalLM} if is_torch_available() else {}
+        {
+            "feature-extraction": Mamba2Model,
+            "text-generation": Mamba2ForCausalLM,
+            "token-classification": Mamba2ForTokenClassification,
+        }
+        if is_torch_available()
+        else {}
     )
 
     def setUp(self):
@@ -462,6 +469,18 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
             model.lm_head.weight.data_ptr(),
             model.backbone.embeddings.weight.data_ptr(),
         )
+
+    def test_token_classification_loads_causal_lm_weights(self):
+        config = self.model_tester.get_config()
+        causal_lm = Mamba2ForCausalLM(config)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            causal_lm.save_pretrained(tmp_dir)
+            model = Mamba2ForTokenClassification.from_pretrained(tmp_dir)
+
+        loaded = model.base_model.state_dict()
+        for name, weight in causal_lm.backbone.state_dict().items():
+            torch.testing.assert_close(loaded[name], weight.to(loaded[name].device), msg=name)
 
 
 @require_torch
