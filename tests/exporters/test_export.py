@@ -367,9 +367,7 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
     },
     # ONNX, static-shape only.
     "onnx.static": {
-        "HYV4Model": (
-            "ONNX Runtime rejects the exported graph due to missing node inputs."
-        ),
+        "HYV4Model": ("ONNX Runtime rejects the exported graph due to missing node inputs."),
         "HYV4ForCausalLM": "Same invalid ONNX graph as `HYV4Model`.",
         "MistralLarge4Model": "Same invalid ONNX graph as `HYV4Model`.",
         "MistralLarge4ForCausalLM": "Same invalid ONNX graph as `HYV4Model`.",
