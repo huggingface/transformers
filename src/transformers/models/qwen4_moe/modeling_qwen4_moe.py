@@ -990,7 +990,7 @@ class Qwen4MoePreTrainedModel(PreTrainedModel):
     _no_split_modules = None  # will be set on text and vision separately
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!
     _supports_sdpa = True
-    _keys_to_ignore_on_load_unexpected = [r"^mtp.*"]
+    _keys_to_ignore_on_load_unexpected = [r"^mtp\."]
     _can_record_outputs = None  # will be set on text and vision separately
     _can_compile_fullgraph = True
     _supports_flex_attn = False

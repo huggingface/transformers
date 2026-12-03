@@ -2617,6 +2617,12 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(source_patterns=r"^pre_fc_norm_embedding\.", target_patterns="layers.0.enorm."),
         WeightRenaming(source_patterns=r"^pre_fc_norm_hidden\.", target_patterns="layers.0.hnorm."),
         WeightRenaming(source_patterns=r"^norm\.", target_patterns="layers.0.post_norm."),
+        # Qwen4 checkpoint layout: separate embedding and hidden-state projections and a dedicated hyper-connection (HC) mixer
+        WeightRenaming(source_patterns=r"^fc_embedding\.", target_patterns="layers.0.e_proj."),
+        WeightRenaming(source_patterns=r"^fc_hidden\.", target_patterns="layers.0.h_proj."),
+        WeightRenaming(
+            source_patterns=r"^hyper_connection_mixer\.", target_patterns="layers.0.hyper_connection_mixer."
+        ),
     ]
 
     mapping["kimi_linear"] = [

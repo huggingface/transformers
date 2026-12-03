@@ -1355,7 +1355,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         """
         self.record_past = True
         self.recurrent_states_to_keep = recurrent_states_to_keep
-        self.recurrent_states_history = dict.fromkeys(range(self.number_of_states), [])
+        self.recurrent_states_history = {i: [] for i in range(self.number_of_states)}
 
     def crop(self, tokens_to_remove: int):
         """
@@ -1376,19 +1376,20 @@ class LinearAttentionCacheLayerMixin(ABC):
         # Update the length
         self.cumulative_length_linear.sub_(tokens_to_remove)
         for i in range(self.number_of_states):
-            # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
-            if tokens_to_remove == 0:
-                self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
-            # This both crop the last `tokens_to_remove`, as well as resize the conv states to `conv_kernel_size` as we never
-            # need more for the next forward
-            else:
-                # Crop the conv states
-                self.conv_states[i] = self.conv_states[i][
-                    ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
-                ]
-                # Reassign the recurrent states (if they exist, as recurrent state is optional)
-                if self.is_recurrent_states_initialized[i]:
-                    self.recurrent_states[i] = self.recurrent_states_history[i][-tokens_to_remove]
+            if self.is_conv_states_initialized[i]:
+                # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
+                if tokens_to_remove == 0:
+                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
+                # This both crops the last `tokens_to_remove`, as well as resizes the conv states to `conv_kernel_size` as we never
+                # need more for the next forward
+                else:
+                    self.conv_states[i] = self.conv_states[i][
+                        ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
+                    ]
+
+            # Reassign the recurrent states (if they exist, as recurrent state is optional)
+            if tokens_to_remove != 0 and self.is_recurrent_states_initialized[i]:
+                self.recurrent_states[i] = self.recurrent_states_history[i][-tokens_to_remove]
             # Drop all the history
             if self.is_recurrent_states_initialized[i]:
                 self.recurrent_states_history[i] = []
