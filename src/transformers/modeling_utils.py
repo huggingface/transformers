@@ -1065,8 +1065,43 @@ class EmbeddingAccessMixin:
             self.lm_head = new_embeddings
 
 
+class BaseModelMethod:
+    """
+    Class attribute that gives a model with a head a method of its base model: `head.method` is `head.base_model.method`.
+    The attribute only exists where the base model defines the method, so `hasattr` tells whether it is supported.
+    """
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, model, owner=None):
+        base_model = getattr(model, "base_model", model)
+        if base_model is model:
+            raise AttributeError(f"`{owner.__name__}` has no attribute `{self.name}`")
+        return getattr(base_model, self.name)
+
+
+class MultimodalMixin:
+    """
+    Gives a model with a head the `get_{modality}_embeds` methods of its base model, when it defines them. Each
+    returns a [`~modeling_outputs.MultimodalEmbeddingOutput`] with the embeddings that replace the modality's
+    placeholder tokens in the language model's `inputs_embeds`.
+    """
+
+    get_image_embeds = BaseModelMethod()
+    get_video_embeds = BaseModelMethod()
+    get_audio_embeds = BaseModelMethod()
+
+
+
 class PreTrainedModel(
-    nn.Module, EmbeddingAccessMixin, ModuleUtilsMixin, PushToHubMixin, PeftAdapterMixin, DistributedMixin
+    nn.Module,
+    EmbeddingAccessMixin,
+    MultimodalMixin,
+    ModuleUtilsMixin,
+    PushToHubMixin,
+    PeftAdapterMixin,
+    DistributedMixin,
 ):
     r"""
     Base class for all models.
