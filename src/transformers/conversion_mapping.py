@@ -164,15 +164,10 @@ _MODEL_TO_CONVERSION_PATTERN = {
 def _build_checkpoint_conversion_mapping():
     # These add `language_model` to the text weights only. A `ForConditionalGeneration` root has already renamed the
     # other towers under `model.`, so they must not be prefixed again (e.g. `model.visual` -> `model.language_model.visual`).
-    qwen2_vl_language_model = WeightRenaming(
-        source_patterns=r"^(?!(?:(?:model\.)?(?:language_model|visual))(?:\.|$))", target_patterns="language_model."
+    qwen2_vl_language_model = PrefixChange(prefix_to_add="language_model", scope="model.", exclude=("visual",))
+    qwen2_5_omni_language_model = PrefixChange(
+        prefix_to_add="language_model", scope="model.", exclude=("visual", "audio_tower")
     )
-    qwen2_vl_language_model.scope = "model."
-    qwen2_5_omni_language_model = WeightRenaming(
-        source_patterns=r"^(?!(?:(?:model\.)?(?:audio_tower|language_model|visual))(?:\.|$))",
-        target_patterns="language_model.",
-    )
-    qwen2_5_omni_language_model.scope = "model."
 
     mapping = {
         # Dory checkpoints store each decoder layer as an attention block followed by an mlp block
@@ -2816,7 +2811,6 @@ def _build_checkpoint_conversion_mapping():
     # `LlavaModel`'s `^language_model.model` applies to the keys the `llava` entry has just prefixed: unscoped, the
     # anchors must carry that prefix (and the bare form, for a `BaseModel` checkpoint loaded into a `ForXXX` one).
     llava_model_renames = [
-        WeightRenaming(r"^model\.language_model\.model", "model.language_model"),
         WeightRenaming(r"^language_model\.model", "language_model"),
     ]
     mapping["llava"] = mapping["llava"] + llava_model_renames
