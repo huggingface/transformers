@@ -550,7 +550,7 @@ IMAGE_URL = "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3
 # holds the config and processor of `convert_molmo3_to_hf.py --no_weights`; `MOLMO3_CHECKPOINT` can point to a local
 # conversion instead
 MOLMO3_CHECKPOINT = os.environ.get("MOLMO3_CHECKPOINT", "mm-hf/molmo3-hf-prelease-v11")
-MOLMO3_REVISION = "transformers-molmo3"
+MOLMO3_REVISION = None
 
 
 # TODO: switch tests to use real video

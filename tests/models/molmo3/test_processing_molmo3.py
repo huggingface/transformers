@@ -29,7 +29,7 @@ from ..molmo2 import test_processing_molmo2
 # TODO: the public checkpoint once released. Until then the prerelease checkpoint, whose `transformers-molmo3` branch
 # holds the processor of `convert_molmo3_to_hf.py --no_weights`
 MOLMO3_CHECKPOINT = "mm-hf/molmo3-hf-prelease-v11"
-MOLMO3_REVISION = "transformers-molmo3"
+MOLMO3_REVISION = None # "transformers-molmo3"
 
 
 if is_torch_available():

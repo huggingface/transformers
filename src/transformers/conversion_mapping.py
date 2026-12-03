@@ -1131,81 +1131,54 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Concatenate(dim=0)],
             ),
         ],
-        # TODO: cleanup
         "molmo3": [
-            WeightRenaming(source_patterns=r"(?<![a-z_])transformer\.ln_f\.", target_patterns="language_model.norm."),
+            WeightRenaming(source_patterns=r"vit\.", target_patterns="vision_tower."),
+            WeightRenaming(source_patterns=r"connector\.", target_patterns="multi_modal_projector."),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])transformer\.blocks\.", target_patterns="language_model.layers."
+                source_patterns=r"image_pooling_2d\.w([qkv])\.", target_patterns=r"image_pooling_2d.\1_proj."
             ),
-            WeightRenaming(source_patterns=r"(?<![a-z_])transformer\.wte\.", target_patterns="language_model.wte."),
-            WeightRenaming(
-                source_patterns=r"(?<![a-z_])vit\.(?!transformer\.resblocks\.)", target_patterns="vision_tower."
-            ),
-            WeightRenaming(
-                source_patterns=r"(?<![a-z_])vit\.transformer\.resblocks\.", target_patterns="vision_tower.layers."
-            ),
-            WeightRenaming(source_patterns=r"\.attention\.wq\.", target_patterns=".self_attn.q_proj."),
-            WeightRenaming(source_patterns=r"\.attention\.wk\.", target_patterns=".self_attn.k_proj."),
-            WeightRenaming(source_patterns=r"\.attention\.wv\.", target_patterns=".self_attn.v_proj."),
-            WeightRenaming(source_patterns=r"\.attention\.wo\.", target_patterns=".self_attn.o_proj."),
-            WeightRenaming(source_patterns=r"\.feed_forward\.w1\.", target_patterns=".mlp.fc1."),
-            WeightRenaming(source_patterns=r"\.feed_forward\.w2\.", target_patterns=".mlp.fc2."),
-            WeightRenaming(source_patterns=r"\.attention_norm\.", target_patterns=".layer_norm1."),
-            WeightRenaming(source_patterns=r"\.ffn_norm\.", target_patterns=".layer_norm2."),
-            WeightRenaming(source_patterns=r"(?<![a-z_])connector\.", target_patterns="multi_modal_projector."),
-            WeightRenaming(source_patterns=r"image_pooling_2d\.wq\.", target_patterns="image_pooling_2d.q_proj."),
-            WeightRenaming(source_patterns=r"image_pooling_2d\.wk\.", target_patterns="image_pooling_2d.k_proj."),
-            WeightRenaming(source_patterns=r"image_pooling_2d\.wv\.", target_patterns="image_pooling_2d.v_proj."),
             WeightRenaming(source_patterns=r"image_projector\.w1\.", target_patterns="image_projector.gate_proj."),
             WeightRenaming(source_patterns=r"image_projector\.w2\.", target_patterns="image_projector.down_proj."),
             WeightRenaming(source_patterns=r"image_projector\.w3\.", target_patterns="image_projector.up_proj."),
+            WeightRenaming(source_patterns=r"transformer\.blocks\.", target_patterns="language_model.layers."),
+            WeightRenaming(source_patterns=r"transformer\.ln_f\.", target_patterns="language_model.norm."),
+            WeightRenaming(source_patterns=r"transformer\.wte\.", target_patterns="language_model.wte."),
+            WeightRenaming(source_patterns=r"subpatch_pos_embed\.", target_patterns="patch_position_embedding."),
+            WeightRenaming(source_patterns=r"subpatch_hidden\.", target_patterns="grounding_subpatch_proj.proj."),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])subpatch_pos_embed\.", target_patterns="patch_position_embedding."
+                source_patterns=r"build_(subpatch|location)_embeddings\.",
+                target_patterns=r"grounding_embed.\1_embedding.",
             ),
-            # Grounding: the embedding of the selections
+            WeightRenaming(source_patterns=r"x_norm\.", target_patterns="grounding.norm."),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])subpatch_hidden\.", target_patterns="grounding.subpatch_proj."
-            ),
-            WeightRenaming(
-                source_patterns=r"(?<![a-z_])grounding\.subpatch_proj\.",
-                target_patterns="grounding_subpatch_proj.proj.",
-            ),
-            WeightRenaming(
-                source_patterns=r"(?<![a-z_])build_(subpatch|location)_embeddings\.",
-                target_patterns=r"grounding.embedding.\1_embedding.",
-            ),
-            WeightRenaming(source_patterns=r"(?<![a-z_])grounding\.embedding\.", target_patterns="grounding_embed."),
-            # Grounding: the image side
-            WeightRenaming(source_patterns=r"(?<![a-z_])x_norm\.", target_patterns="grounding.norm."),
-            WeightRenaming(
-                source_patterns=r"(?<![a-z_])(subpatch_conv|mask_affinity)\.",
-                target_patterns=r"grounding.image_encoder.\1.",
+                source_patterns=r"(subpatch_conv|mask_affinity)\.", target_patterns=r"grounding.image_encoder.\1."
             ),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])patch_k\.", target_patterns="grounding.image_encoder.pooled_patch_k_proj."
+                source_patterns=r"patch_k\.", target_patterns="grounding.image_encoder.pooled_patch_k_proj."
             ),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])subpatch_loc_k\.w_out\.",
-                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.down_proj.",
-            ),
-            WeightRenaming(
-                source_patterns=r"(?<![a-z_])subpatch_loc_k\.w_in1\.",
+                source_patterns=r"subpatch_loc_k\.w_in1\.",
                 target_patterns="grounding.image_encoder.subpatch_location_k_mlp.subpatch_gate_up_proj.",
             ),
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])subpatch_loc_k\.w_in2\.",
+                source_patterns=r"subpatch_loc_k\.w_in2\.",
                 target_patterns="grounding.image_encoder.subpatch_location_k_mlp.pooled_patch_gate_up_proj.",
             ),
-            # Grounding: the queries
             WeightRenaming(
-                source_patterns=r"(?<![a-z_])patch_q\.", target_patterns="grounding.head.pooled_patch_q_proj."
+                source_patterns=r"subpatch_loc_k\.w_out\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.down_proj.",
             ),
-            WeightRenaming(
-                source_patterns=r"(?<![a-z_])(subpatch|mask)_q\.", target_patterns=r"grounding.head.\1_q_proj."
-            ),
-            WeightRenaming(
-                source_patterns=r"(?<![a-z_])loc_q\.", target_patterns="grounding.head.location_classifier."
-            ),
+            # Before `patch_q`, which would also match `subpatch_q`
+            WeightRenaming(source_patterns=r"(subpatch|mask)_q\.", target_patterns=r"grounding.head.\1_q_proj."),
+            WeightRenaming(source_patterns=r"patch_q\.", target_patterns="grounding.head.pooled_patch_q_proj."),
+            WeightRenaming(source_patterns=r"loc_q\.", target_patterns="grounding.head.location_classifier."),
+        ],
+        "Molmo3VisionModel": [
+            WeightRenaming(source_patterns=r"^transformer\.resblocks\.", target_patterns="layers."),
+            WeightRenaming(source_patterns=r"\.attention\.w([qkvo])\.", target_patterns=r".self_attn.\1_proj."),
+            WeightRenaming(source_patterns=r"\.feed_forward\.w([12])\.", target_patterns=r".mlp.fc\1."),
+            WeightRenaming(source_patterns=r"\.attention_norm\.", target_patterns=".layer_norm1."),
+            WeightRenaming(source_patterns=r"\.ffn_norm\.", target_patterns=".layer_norm2."),
         ],
         # Scoped to the text model: its `self_attn.{q,k,v,o}_proj` targets also exist in the vision tower.
         "Molmo3TextModel": [
