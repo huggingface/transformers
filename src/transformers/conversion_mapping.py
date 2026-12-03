@@ -165,13 +165,13 @@ _MODEL_TO_CONVERSION_PATTERN = {
 def _hypernix0x_v3_layer_renames():
     """A HyperNix0xV3 block's names, as HyperNix saves them, to Transformers'."""
     return [
-        WeightRenaming(r"\.norm1\.", ".tidepool_norm."),
-        WeightRenaming(r"\.norm2\.", ".keel_norm."),
-        WeightRenaming(r"\.norm3\.", ".mlp_norm."),
-        WeightRenaming(r"\.gate1$", ".tidepool_gate"),
-        WeightRenaming(r"\.gate2$", ".keel_gate"),
-        WeightRenaming(r"\.tidepool\.", ".self_attn."),
-        WeightRenaming(r"\.ffn\.", ".mlp."),
+        WeightRenaming(r"\.norm1\.", r"\.tidepool_norm\."),
+        WeightRenaming(r"\.norm2\.", r"\.keel_norm\."),
+        WeightRenaming(r"\.norm3\.", r"\.mlp_norm\."),
+        WeightRenaming(r"\.gate1", r"\.tidepool_gate"),
+        WeightRenaming(r"\.gate2", r"\.keel_gate"),
+        WeightRenaming(r"\.tidepool\.", r"\.self_attn\."),
+        WeightRenaming(r"\.ffn\.", r"\.mlp\."),
     ]
 
 
@@ -183,12 +183,12 @@ def _hypernix0x_v3_2_renames():
         WeightRenaming(r"^prelude\.", "model.prelude."),
         WeightRenaming(r"^core\.", "model.core."),
         WeightRenaming(r"^coda\.", "model.coda."),
-        WeightRenaming(r"\.skip\.", ".skip_gate."),
-        WeightRenaming(r"\.block\.", ".layer."),
+        WeightRenaming(r"\.skip\.", r"\.skip_gate\."),
+        WeightRenaming(r"\.block\.", r"\.layer\."),
         WeightRenaming(r"^tool\.", "model.tool_layer."),
         WeightRenaming(r"^tool_gate\.", "model.tool_gate."),
         WeightRenaming(r"^inject_norm\.", "model.inject_norm."),
-        WeightRenaming(r"^inject_scale$", "model.inject_scale"),
+        WeightRenaming(r"^inject_scale", "model.inject_scale"),
         WeightRenaming(r"^loop_embed\.", "model.loop_embed."),
         *_hypernix0x_v3_layer_renames(),
     ]

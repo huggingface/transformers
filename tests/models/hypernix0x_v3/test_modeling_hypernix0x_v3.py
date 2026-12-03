@@ -59,6 +59,10 @@ class HyperNix0xV3ModelTest(CausalLMModelTest, unittest.TestCase):
     def is_pipeline_test_to_skip(self, *args):
         return True
 
+    def test_reverse_loading_mapping(self, check_keys_were_modified=True):
+        # HyperNix checkpoints have no base model prefix, so the names of the base model alone are not all mapped back
+        super().test_reverse_loading_mapping(check_keys_were_modified, skip_base_model=True)
+
     @parameterized.expand([("random",), ("same",)])
     @unittest.skip("HyperNix0xV3 keeps no KV cache, and assisted decoding needs one")
     def test_assisted_decoding_matches_greedy_search(self, assistant_type):
