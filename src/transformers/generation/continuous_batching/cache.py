@@ -483,7 +483,14 @@ class PagedAttentionCache:
         # large enough for the cache: hand them back to the device first
         if hasattr(device_module := torch.get_device_module(), "empty_cache"):
             device_module.empty_cache()
-        self.cache_tensor.untyped_storage().resize_(self.cache_tensor.numel())
+        # A tensor allocated during the pause and still alive can hold the memory the cache needs
+        try:
+            self.cache_tensor.untyped_storage().resize_(self.cache_tensor.numel())
+        except torch.OutOfMemoryError as error:
+            raise RuntimeError(
+                "Could not allocate the KV cache again after `pause(release_memory=True)`. Free the tensors allocated "
+                "during the pause before it ends."
+            ) from error
         self.cache_tensor.copy_(self._host_copy, non_blocking=True)
         # The copy runs on the current stream, while the forward may read the cache on the compute stream
         synchronize_device(self.device)

@@ -446,7 +446,10 @@ class ContinuousBatchProcessor:
             self.background_thread_status.pause_and_wait()
             # A thread may have released the cache during the pause, so make sure it is restored before resuming
             restored_at_same_address = self.cache.restore_memory()  # no-op if there was no release
-            if not restored_at_same_address and any(self.cb_config.cuda_graph_booleans):
+            # Under TP, the graphs run collectives, so all ranks drop them together if any rank's cache moved
+            same_address = torch.tensor(restored_at_same_address, dtype=torch.int32)
+            same_address_on_all_ranks = self.distributed_helper.tp_all_reduce_min(same_address, on_cpu=True).item()
+            if not same_address_on_all_ranks and any(self.cb_config.cuda_graph_booleans):
                 self.inputs_and_outputs.clear_graphs()
                 logger.warning_once(
                     "The KV cache came back at a different address after `pause(release_memory=True)`, so the captured "

@@ -387,7 +387,7 @@ with manager.pause(release_memory=True):
     ...  # the KV cache's memory is free for something else
 ```
 
-A tensor allocated during the pause and still alive when it ends can sit in the middle of the freed memory, so the cache no longer fits in one piece. Set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to avoid this.
+Free the tensors allocated during the pause, like gradients or optimizer states, before it ends. If they still hold the memory the cache needs, the generation loop stops with an error and every request in flight fails. A smaller tensor still alive when the pause ends can sit in the middle of the freed memory, so the cache no longer fits in one piece. Set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to avoid this.
 
 ### Tensor parallel timeout
 
