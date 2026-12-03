@@ -29,6 +29,7 @@ import inspect
 import json
 import os
 import re
+import subprocess
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -101,14 +102,12 @@ IGNORE_KEYS = {
     "problem_type",
 }
 
-# NOTE: skip your model from being checked ONLY if the repo is gated/404 due to day-0 release
-# otherwise fix the defaults in your config's code
-MODELS_TO_ALLOW = []
-
 _re_date = re.compile(re.escape("contributed to Hugging Face Transformers on ") + r"(\d{4}-\d{2}-\d{2})")
+_re_skip = re.compile(r"#\s*config-defaults-check:\s*skip\((gated|backward-compat)\)\s*(\S.*)")
 
 
 class CheckStatus(str, Enum):
+    SKIPPED_EXPLICITLY = "SKIPPED_EXPLICITLY"
     NO_CHECKPOINT = "NO_CHECKPOINT"
     SKIPPED_LEGACY_MODEL = "SKIPPED_LEGACY_MODEL"
     DEFAULT_INIT_ERROR = "DEFAULT_INIT_ERROR"
@@ -135,6 +134,20 @@ FAILING_STATUSES = (
     CheckStatus.CONFIG_NOT_FOUND,
     CheckStatus.DEFAULT_INIT_ERROR,
 )
+
+
+def get_new_model_types(base="origin/main"):
+    base = os.environ.get("BASE") or base
+    fork = subprocess.check_output(["git", "merge-base", base, "HEAD"], text=True, cwd=ROOT).strip()
+    added = subprocess.check_output(
+        ["git", "diff", "--name-only", "--diff-filter=A", fork], text=True, cwd=ROOT
+    ).splitlines()
+    untracked = subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"], text=True, cwd=ROOT
+    ).splitlines()
+
+    pattern = re.compile(r"src/transformers/models/([^/]+)/configuration_.*\.py$")
+    return {m[1] for f in added + untracked if (m := pattern.match(f))}
 
 
 def normalize(value):
@@ -244,10 +257,19 @@ def prepare_config_check(model_type: str) -> tuple[ConfigCheckResult, object | N
     """
     result = ConfigCheckResult(model_type=model_type)
     config_class = CONFIG_MAPPING[model_type]
+    source_code = inspect.getsource(config_class)
 
-    checkpoint_match = _re_checkpoint.search(inspect.getsource(config_class))
+    checkpoint_match = _re_checkpoint.search(source_code)
     if checkpoint_match:
         result.checkpoint = checkpoint_match.group(1)
+
+    match_skip = _re_skip.search(source_code)
+    match_skip = (match_skip.group(1), match_skip.group(2)) if match_skip else None
+    if match_skip:
+        reason, explanation = match_skip
+        result.status = CheckStatus.SKIPPED_EXPLICITLY
+        result.detail = f"{reason}: {explanation}"
+        return result, None
 
     # Legacy configs can't be changed because of backward compatibility, so skip them.
     is_legacy = is_model_old(config_class)
@@ -297,10 +319,6 @@ def run_checks(model_types, num_workers):
     pending_jobs = []
 
     for model_type in model_types:
-        # skip models that can't be tested, e.g. day0 releases
-        if model_type in MODELS_TO_ALLOW:
-            continue
-
         result, default_config = prepare_config_check(model_type)
         if default_config is None:
             skipped_results.append(result)
@@ -390,15 +408,18 @@ def build_failure_error(failed_results):
 def check_config_defaults_match_checkpoint():
     parser = argparse.ArgumentParser()
     parser.add_argument("--models-to-check", nargs="*", help="Only check these model types.")
+    parser.add_argument("--all-models", action="store_true", help="Check all model existing config above cutoff date")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--save-json", help="Write full report here.")
     parser.add_argument("--verbose", action="store_true", help="Print every diff for each mismatching model.")
     args = parser.parse_args()
 
-    model_types = sorted(CONFIG_MAPPING_NAMES)
-    if args.models_to_check:
-        requested = set(args.models_to_check)
-        model_types = [m for m in model_types if m in requested]
+    if args.all_models:
+        model_types = sorted(CONFIG_MAPPING_NAMES)
+    elif args.models_to_check:
+        model_types = set(args.models_to_check)
+    else:
+        model_types = get_new_model_types()
 
     all_results = run_checks(model_types, args.workers)
 
