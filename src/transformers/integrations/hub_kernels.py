@@ -102,11 +102,13 @@ _PACKAGE_SUPPORTED_DEVICES = {
 
 if is_kernels_available():
     from kernels import (
+        CUDAProperties,
         Device,
         KernelizeFallback,
         LayerRepository,
         LocalLayerRepository,
         Mode,
+        ROCMProperties,
         register_kernel_mapping,
         replace_kernel_forward_from_hub,
         use_kernel_forward_from_hub,
@@ -153,29 +155,28 @@ if is_kernels_available():
             #        ),
             #    },
             # },
-            # TODO: They are not compatible with the cache rename and no raise on bwd attempts  # noqa: NC002
-            ## GB10/SM121 GDN fast path; dense and MoE share it
-            # "Qwen3_5GatedDeltaNet": {
-            #    Device(
-            #        type="cuda",
-            #        properties=CUDAProperties(min_capability=121, max_capability=121),
-            #    ): LayerRepository(
-            #        repo_id="Atlas-Inference/gdn",
-            #        layer_name="Qwen3_5GatedDeltaNet",
-            #        revision="531ae679ab5c13a3bf49607e1b6e6459300772e9",
-            #        trust_remote_code=True,  # TODO: remove when publisher is trusted
-            #    ),
-            #    # AMD Strix Halo (gfx1151 / capability 11.5)
-            #    Device(
-            #        type="rocm",
-            #        properties=ROCMProperties(min_capability=115, max_capability=115),
-            #    ): LayerRepository(
-            #        repo_id="Atlas-Inference/gdn",
-            #        layer_name="Qwen3_5GatedDeltaNet",
-            #        revision="13462bf5e936315f341204ae06bf09068392d227",
-            #        trust_remote_code=True,  # TODO: remove when publisher is trusted
-            #    ),
-            # },
+            # GB10/SM121 GDN fast path
+            "Qwen3_5GatedDeltaNet": {
+                Device(
+                    type="cuda",
+                    properties=CUDAProperties(min_capability=121, max_capability=121),
+                ): LayerRepository(
+                    repo_id="Atlas-Inference/gdn",
+                    layer_name="Qwen3_5GatedDeltaNet",
+                    revision="7f064fcd95d78738918f1f52894699e6566249c3",
+                    trust_remote_code=True,  # TODO: remove when publisher is trusted
+                ),
+                # AMD Strix Halo (gfx1151 / capability 11.5)
+                Device(
+                    type="rocm",
+                    properties=ROCMProperties(min_capability=115, max_capability=115),
+                ): LayerRepository(
+                    repo_id="Atlas-Inference/gdn",
+                    layer_name="Qwen3_5GatedDeltaNet",
+                    revision="296e5199b15ea4f61458223ab3c38d85c5e68241",
+                    trust_remote_code=True,  # TODO: remove when publisher is trusted
+                ),
+            },
         }
 
         # FLA: linear attn modules
@@ -261,6 +262,22 @@ if is_kernels_available():
             "deformable-detr", layer_name="MultiScaleDeformableAttention", version=2
         )
         _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {"cuda": deformable_attn, "rocm": deformable_attn}
+
+        add_kernels_community_layers(
+            "weathernext2-banded-attention",
+            version=4,
+            entries=[
+                (name, name, ("cuda", "rocm", "xpu"), (Mode.INFERENCE,))
+                for name in (
+                    "WeatherNext2Attention",
+                    "WeatherNext2MeshEncoder",
+                    "WeatherNext2ConditionedMlp",
+                    "WeatherNext2GridToMesh",
+                    "WeatherNext2MeshToGrid",
+                    "WeatherNext2ForecastHead",
+                )
+            ],
+        )
 
         # Update every kernel for compile compatibility
         for devices in _KERNEL_MAPPING.values():
