@@ -143,6 +143,7 @@ class Molmo3Processor(ProcessorMixin):
         self.point_depth_pattern = re.compile(rf"\s*\d+\s+1\s+({decimal})")
         self.point_normal_pattern = re.compile(rf"\s*\d+\s+([12])\s+(-?{decimal})\s+(-?{decimal})\s+(-?{decimal})")
         self.camera_pattern = re.compile(rf"<camera\s+hfov=({decimal})\s+vfov=({decimal})\s*/?>")
+        self.box_id_pattern = re.compile(rf"(?<![\d.])([0-9]+) ?(?={re.escape(tokenizer.point_patch_token)})")
 
         super().__init__(image_processor, video_processor, tokenizer, chat_template=chat_template)
 
@@ -888,7 +889,7 @@ class Molmo3Processor(ProcessorMixin):
         points_per_box = 2 if has_reference else 1
 
         # The id of a tracked box is written before its first patch token
-        object_ids = re.findall(rf"(?<![\d.])([0-9]+) ?(?={re.escape(tokenizer.point_patch_token)})", coords)
+        object_ids = self.box_id_pattern.findall(coords)
 
         boxes = []
         box_parameters = coords.split(reference_block + center_block if has_reference else center_block)[1:]
