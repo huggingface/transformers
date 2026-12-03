@@ -469,7 +469,9 @@ class ResponseParser:
                     arguments[key] = _coerce(argument, types)
                 elif isinstance(raw_arguments.get(key), str) and not _matches_schema(argument, types):
                     # The value_parser's guess contradicts the schema (e.g. a string param read as a number)
-                    arguments[key] = _coerce(raw_arguments[key], types)
+                    recast = _coerce(raw_arguments[key], types)
+                    if _matches_schema(recast, types):
+                        arguments[key] = recast
                 elif isinstance(argument, list) and "array" not in types:
                     # duplicate keys collected by `merge_duplicates`
                     arguments[key] = [_coerce(item, types) if isinstance(item, str) else item for item in argument]

@@ -1972,6 +1972,12 @@ class ToolArgCoercionTest(unittest.TestCase):
             _first_tool_args(parse_response(model_out, qwen3_template, prefix="", tools=_SET_ALARM_TOOLS)),
             {"hour": 7, "label": "1.50"},
         )
+        # A guess the recast can't fit to the schema stands, e.g. null for an optional integer
+        model_out = "<tool_call>\n<function=set_alarm>\n<parameter=hour>\nnull\n</parameter>\n</tool_call>"
+        self.assertEqual(
+            _first_tool_args(parse_response(model_out, qwen3_template, prefix="", tools=_SET_ALARM_TOOLS)),
+            {"hour": None},
+        )
 
     def test_kv_lines_string_args_are_coerced(self):
         model_out = "<tool_call>\n<function=set_alarm>\nhour: 7\nenabled: true\n</tool_call>"
