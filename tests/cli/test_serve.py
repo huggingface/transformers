@@ -1565,6 +1565,23 @@ class TestResponseInputConversion(unittest.TestCase):
         self.assertEqual(msgs[1]["role"], "user")
         self.assertEqual(msgs[1]["content"], flat_input)
 
+    def test_input_starting_with_function_call(self):
+        history = [
+            {"type": "function_call", "call_id": "call_1", "name": "transfer_to_support", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "Order 42 needs a refund."},
+        ]
+        msgs = self._make_handler()._normalize_input({"input": history})
+        self.assertEqual(
+            msgs,
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "call_1", "function": {"name": "transfer_to_support", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "Order 42 needs a refund."},
+            ],
+        )
+
 
 @require_serve
 class TestResponseValidation(unittest.TestCase):
