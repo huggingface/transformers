@@ -216,13 +216,16 @@ class Inkling2RelativePositionBias(nn.Module):
         self.proj = nn.Parameter(torch.empty(config.d_rel, rel_extent))
 
     def forward(
-        self, hidden_states: torch.Tensor, relative_distance: torch.Tensor, position_ids: torch.Tensor
+        self, hidden_states: torch.Tensor, relative_distance: torch.Tensor | None, position_ids: torch.Tensor
     ) -> torch.Tensor:
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
 
         # relative_states: [batch, q_len, num_heads, d_rel] -> bias: [batch, num_heads, q_len, kv_len]
         rel_logits = (relative_states @ self.proj).transpose(1, 2)
+        if relative_distance is None:
+            # The bias of each backward distance: [batch, num_heads, q_len, rel_extent]
+            return rel_logits
         gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
         position_bias = rel_logits.gather(-1, gather_index)
         return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
@@ -623,7 +626,7 @@ class Inkling2SlidingAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        relative_distance: torch.Tensor,
+        relative_distance: torch.Tensor | None,
         conv_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         key_hidden_states: torch.Tensor | None = None,
@@ -632,8 +635,10 @@ class Inkling2SlidingAttention(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
-        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`):
-            Distance from each query position to each key position, see `get_relative_distance`.
+        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`, *optional*):
+            Distance from each query position to each key position, see `get_relative_distance`. If `None`, the
+            attention function gets the bias of each backward distance, of shape
+            `(batch_size, num_heads, query_length, rel_extent)`, and applies it itself.
         key_hidden_states (`torch.Tensor`, *optional*):
             Input of the key projection, `hidden_states` by default.
         value_hidden_states (`torch.Tensor`, *optional*):
@@ -718,15 +723,17 @@ class Inkling2FullAttention(nn.Module):
         key_hidden_states: torch.Tensor,
         value_hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        relative_distance: torch.Tensor,
+        relative_distance: torch.Tensor | None,
         conv_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         cache_offset: int = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
-        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`):
-            Distance from each query position to each key position, see `get_relative_distance`.
+        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`, *optional*):
+            Distance from each query position to each key position, see `get_relative_distance`. If `None`, the
+            attention function gets the bias of each backward distance, of shape
+            `(batch_size, num_heads, query_length, rel_extent)`, and applies it itself.
         key_hidden_states (`torch.Tensor`):
             Input of the key projection and of the key convolution weights.
         value_hidden_states (`torch.Tensor`):

@@ -102,6 +102,26 @@ class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
 
+    def test_relative_position_bias_of_each_distance(self):
+        """Without distances, the bias module returns the bias of each distance, for the attention to index."""
+        config = self.model_tester.get_config()
+        module = Inkling2TextModel(config).layers[1].self_attn.relative_position_bias
+        torch.nn.init.normal_(module.proj)
+        module = module.to(torch_device).eval()
+        hidden_states = floats_tensor([2, 5, config.hidden_size]).to(torch_device)
+        position_ids = torch.arange(3, 8, device=torch_device)[None].expand(2, -1)
+        # Queries at positions 3-7, keys at 0-7
+        distance = position_ids[0, :, None] - torch.arange(8, device=torch_device)[None, :]
+
+        with torch.no_grad():
+            per_distance = module(hidden_states, None, position_ids)
+            expected = module(hidden_states, distance, position_ids)
+
+        self.assertEqual(per_distance.shape, (2, module.num_heads, 5, module.rel_extent))
+        index = distance.clamp(0, module.rel_extent - 1).expand(*per_distance.shape[:2], -1, -1)
+        bias = per_distance.gather(-1, index).masked_fill((distance < 0) | (distance >= module.rel_extent), 0.0)
+        torch.testing.assert_close(bias, expected)
+
     @require_causal_conv1d
     @require_torch_accelerator
     def test_padding_free_matches_separate_sequences(self):
