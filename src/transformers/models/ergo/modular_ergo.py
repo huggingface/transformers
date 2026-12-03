@@ -43,7 +43,6 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3MoE,
 )
 from ..llama.modeling_llama import eager_attention_forward
-from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 
 
 @auto_docstring(checkpoint="Amazon-FMR/Ergo")
@@ -140,11 +139,22 @@ class ErgoConfig(PreTrainedConfig):
         return kwargs
 
 
-class ErgoRMSNorm(Olmo2RMSNorm):
-    def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
-        nn.Module.__init__(self)
+class ErgoRMSNorm(nn.Module):
+    def __init__(self, hidden_size: int, eps: float):
+        super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=torch.float32))
-        self.variance_epsilon = eps
+        self.eps = eps
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        # The weight is applied in float32 as well, before rounding to the input dtype
+        return (self.weight.float() * hidden_states).to(input_dtype)
+
+    def extra_repr(self):
+        return f"{tuple(self.weight.shape)}, eps={self.eps}"
 
 
 class ErgoRotaryEmbedding(BeamRotaryEmbedding):
