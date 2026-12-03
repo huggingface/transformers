@@ -34,7 +34,7 @@ The `"batched_mm"` and `"grouped_mm"` backends also run FP8 and FP4 (`int8`-pack
 
 ## Automatic backend
 
-`"auto"`, the default, picks `"batched_mm"` or `"grouped_mm"` on every forward from the tokens it runs on. `"batched_mm"` copies the weights of each token's experts, which only pays off when few tokens reach small experts: its few kernel launches then beat `"grouped_mm"`'s. On GPUs without a native grouped matmul kernel (before Hopper), `"grouped_mm"` also syncs with the host on every layer. `"auto"` weighs the bytes each backend moves, from the expert sizes and the GPU's memory bandwidth, against the kernels each launches, so decoding a small batch runs `"batched_mm"` and prefill or larger batches run `"grouped_mm"`. With gradients, and on CPU, it always runs `"grouped_mm"`.
+`"auto"`, the default, picks `"batched_mm"` or `"grouped_mm"` on every forward from the tokens it runs on. `"batched_mm"` copies the weights of each token's experts, which only pays off when few tokens reach small experts: its few kernel launches then beat `"grouped_mm"`'s. On GPUs without a native grouped matmul kernel (before Hopper), `"grouped_mm"` also syncs with the host on every layer. `"auto"` weighs the bytes each backend moves, from the expert sizes and the GPU's memory bandwidth, against the kernels each launches, so decoding a small batch runs `"batched_mm"` and prefill or larger batches run `"grouped_mm"`. It runs on CUDA, ROCm and XPU GPUs. With gradients, and on other devices, it always runs `"grouped_mm"`.
 
 ## Set an experts backend
 

@@ -203,6 +203,26 @@ class AutoExpertsTest(unittest.TestCase):
             self.assertEqual(self.best("cuda", num_tokens=4), "batched_mm")
         _best_experts_implementation.cache_clear()
 
+    def test_xpu_decode_runs_batched_mm(self):
+        # XPU reports its memory clock in MHz: read as kHz, the bandwidth would be 1000x too low to ever copy experts
+        properties = types.SimpleNamespace(memory_clock_rate=2375, memory_bus_width=192)
+        _best_experts_implementation.cache_clear()
+        with patch("torch.xpu.get_device_properties", return_value=properties):
+            best = _best_experts_implementation(
+                device=torch.device("xpu"),
+                dtype=torch.bfloat16,
+                up_shape=(64, 1024, 1024),
+                down_shape=(64, 1024, 512),
+                num_tokens=1,
+                top_k=2,
+                compiling=False,
+                capturing=False,
+                training=False,
+                tracing=False,
+            )
+        _best_experts_implementation.cache_clear()
+        self.assertEqual(best, "batched_mm")
+
     @require_torch_gpu
     def test_large_experts_run_grouped_mm(self):
         # Mixtral-8x7B-sized experts (352 MB each in bf16): at 16 tokens, `batched_mm` would copy ~11 GB per layer

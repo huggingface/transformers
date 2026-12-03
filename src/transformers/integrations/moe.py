@@ -593,7 +593,7 @@ def get_best_experts_implementation(
     - `grouped_mm` when traced (`torch.export`, `torch.jit`, `torch.fx`)
     """
     weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
-    if weight.device.type != "cuda":
+    if weight.device.type not in ("cuda", "xpu"):
         return "grouped_mm"
 
     compiling = is_torchdynamo_compiling()
@@ -656,8 +656,12 @@ def _best_experts_implementation(
     if training or tracing or (compiling and not grouped_mm_syncs):
         return "grouped_mm"
 
-    properties = torch.cuda.get_device_properties(device)
-    # Transfers per memory clock (kHz) over the bus (bits): 2 for double data rate memory, but ROCm reports HBM3's
+    properties = getattr(torch, device.type).get_device_properties(device)
+    # XPU reports its memory clock in MHz, CUDA and ROCm in kHz, and torch < 2.11 doesn't report it on XPU
+    memory_clock_hz = getattr(properties, "memory_clock_rate", 0) * (1e6 if device.type == "xpu" else 1e3)
+    if memory_clock_hz == 0:
+        return "grouped_mm"
+    # Transfers per memory clock over the bus (bits): 2 for double data rate memory, but ROCm reports HBM3's
     # clock (MI300 and later, compute capability 9.4+) at a quarter of its data rate, and GDDR6's (discrete Radeon,
     # 10.0+) at a sixteenth
     transfers_per_clock = 2
@@ -667,7 +671,7 @@ def _best_experts_implementation(
             transfers_per_clock = 16
         elif (9, 4) <= capability < (10, 0):
             transfers_per_clock = 4
-    bandwidth = transfers_per_clock * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    bandwidth = transfers_per_clock * memory_clock_hz * properties.memory_bus_width / 8
     num_experts = up_shape[0]
     # Biases and scales are negligible next to the projections
     expert_bytes = (math.prod(up_shape) + math.prod(down_shape)) * dtype.itemsize / num_experts
