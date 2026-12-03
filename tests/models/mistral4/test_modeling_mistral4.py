@@ -14,6 +14,7 @@
 """Testing suite for the PyTorch Mistral4 model."""
 
 import gc
+import tempfile
 import unittest
 
 import pytest
@@ -77,6 +78,16 @@ class Mistral4ModelTest(CausalLMModelTest, unittest.TestCase):
 
 @require_torch
 class Mistral4IntegrationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # The 119B MoE checkpoint does not fit on the runner, so `device_map="auto"` offloads part of it to disk;
+        # the re-saved expert weights need a folder to be written to.
+        cls.offload_dir = tempfile.TemporaryDirectory()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.offload_dir.cleanup()
+
     def tearDown(self):
         cleanup(torch_device, gc_collect=True)
 
@@ -84,7 +95,7 @@ class Mistral4IntegrationTest(unittest.TestCase):
     def test_mistral_small_4_logits(self):
         input_ids = [1, 306, 4658, 278, 6593, 310, 2834, 338]
         model = Mistral3ForConditionalGeneration.from_pretrained(
-            "mistralai/Mistral-Small-4-119B-2603", device_map="auto"
+            "mistralai/Mistral-Small-4-119B-2603", device_map="auto", offload_folder=self.offload_dir.name
         )
         input_ids = torch.tensor([input_ids]).to(model.device)
         with torch.no_grad():
@@ -119,7 +130,7 @@ class Mistral4IntegrationTest(unittest.TestCase):
         prompt = "My favourite condiment is "
         tokenizer = AutoTokenizer.from_pretrained("mistralai/Mistral-Small-4-119B-2603")
         model = Mistral3ForConditionalGeneration.from_pretrained(
-            "mistralai/Mistral-Small-4-119B-2603", device_map="auto"
+            "mistralai/Mistral-Small-4-119B-2603", device_map="auto", offload_folder=self.offload_dir.name
         )
         input_ids = tokenizer.encode(prompt, return_tensors="pt").to(model.device)
 
