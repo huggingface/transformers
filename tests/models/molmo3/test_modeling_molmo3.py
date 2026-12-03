@@ -270,7 +270,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-11.375, -10.875, -12.625, -13.75, -14.5625]]}
+            {
+                ("cuda", 8): [[-11.4375, -10.875, -12.6875, -13.8125, -14.5625]],
+                ("cuda", 9): [[-11.375, -10.875, -12.625, -13.75, -14.5625]],
+            }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -304,7 +307,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-10.4375, -7.125, -10.875, -10.6875, -15.625]]}
+            {
+                ("cuda", 8): [[-10.5, -7.125, -10.875, -10.6875, -15.6875]],
+                ("cuda", 9): [[-10.4375, -7.125, -10.875, -10.6875, -15.625]],
+            }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -338,7 +344,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-17.75, -15.3125, -15.375, -14.9375, -17.25]]}
+            {
+                ("cuda", 8): [[-17.625, -15.25, -15.375, -14.875, -17.25]],
+                ("cuda", 9): [[-17.75, -15.3125, -15.375, -14.9375, -17.25]],
+            }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -375,7 +384,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=32)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-14.6875, -13.25, -13.9375, -11.4375, -15.25]]}
+            {
+                ("cuda", 8): [[-14.8125, -13.3125, -14.0625, -11.5625, -15.375]],
+                ("cuda", 9): [[-14.6875, -13.25, -13.9375, -11.4375, -15.25]],
+            }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -453,7 +465,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=30)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-11.8125, -10.0, -10.3125, -8.875, -11.75]]}
+            {
+                ("cuda", 8): [[-11.875, -10.0, -10.3125, -8.9375, -11.75]],
+                ("cuda", 9): [[-11.8125, -10.0, -10.3125, -8.875, -11.75]],
+            }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -491,7 +506,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=42)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-17.75, -15.125, -16.625, -15.5, -17.625]]}
+            {
+                ("cuda", 8): [[-17.75, -15.0625, -16.625, -15.5, -17.625]],
+                ("cuda", 9): [[-17.75, -15.125, -16.625, -15.5, -17.625]],
+            }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -530,7 +548,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         output, generated_ids, inputs = self._generate(messages, max_new_tokens=20)
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-18.0, -15.375, -16.0, -15.5625, -17.25]]}
+            {
+                ("cuda", 8): [[-17.875, -15.3125, -16.0, -15.5625, -17.25]],
+                ("cuda", 9): [[-18.0, -15.375, -16.0, -15.5625, -17.25]],
+            }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -572,7 +593,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
 
         EXPECTED_LOGITS = Expectations(
-            {("cuda", 9): [[-18.125, -15.1875, -15.9375, -15.1875, -17.375]]}
+            {
+                ("cuda", 8): [[-18.125, -15.25, -15.9375, -15.25, -17.375]],
+                ("cuda", 9): [[-18.125, -15.1875, -15.9375, -15.1875, -17.375]],
+            }
         )  # fmt: skip
         expected_logits = torch.tensor(EXPECTED_LOGITS.get_expectation(), device=torch_device)
         torch.testing.assert_close(output.logits[0][:, :5].float(), expected_logits, atol=1e-4, rtol=0)
@@ -627,6 +651,10 @@ class Molmo3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         EXPECTED_LOGITS = Expectations(
             {
+                ("cuda", 8): [
+                    [-10.4375, -7.15625, -10.875, -10.6875, -15.6875],
+                    [-17.75, -15.25, -15.375, -14.875, -17.25],
+                ],
                 ("cuda", 9): [
                     [-10.4375, -7.0625, -10.8125, -10.625, -15.625],
                     [-17.75, -15.3125, -15.375, -14.9375, -17.25],
