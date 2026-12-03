@@ -22,32 +22,68 @@ rendered properly in your Markdown viewer.
 
 # Molmo3
 
-Molmo3 is a family of open vision-language models by AllenAI for images, multiple images and videos. It builds on
-[Molmo2](./molmo2): a SigLIP2 vision transformer, an attention-pooling adapter and a Qwen3-style decoder, with
-bidirectional attention between the tokens of each image. Molmo3 adds a grounding head: points, depths, tracks and
-segmentation masks are not written as numbers in the text, but picked by the head while generating. After each
-grounding token (`<|POINT_PATCH|>`, `<|POINT_SUBPATCH|>`, `<|POINT_LOC|>`, `<|SEG_MASK|>`), the head selects an image
-token, a ViT patch within it and a location within the patch (or predicts a mask around the selected token), and
-feeds the selection back into the embedding of the next token.
+[Molmo3](https://allenai.org/papers/molmo3) is a family of open vision-language models from the Allen Institute for AI
+(Ai2), focused on spatial and 3D understanding and grounding. It takes single images, multiple images and videos. The
+architecture is the one of [Molmo2](./molmo2): a vision transformer initialized from SigLIP 2, an adapter that pools
+patch features into image tokens, and a text decoder initialized from Qwen3.
+
+Molmo3 adds a grounding head. The model does not write coordinates as text. It generates grounding tokens, as
+introduced by [MolmoPoint](https://allenai.org/papers/molmopoint). After `<|POINT_PATCH|>`, the head selects an image
+token or ends the list of points. After `<|POINT_SUBPATCH|>`, it selects a ViT patch inside that image token. After
+`<|POINT_LOC|>`, it selects a location inside that patch. The features of each selection are added to the embedding of
+the next token. After `<|SEG_MASK|>`, the head predicts a segmentation mask around the selected image token.
+
+With this head, Molmo3 can point to objects in images and videos, track objects in videos, segment objects in images,
+estimate the depth or the surface normal at a point, and predict 3D boxes.
+
+You can find all the original Molmo3 checkpoints under the [Molmo3](https://huggingface.co/collections/allenai/molmo3)
+collection.
 
 ## Usage example
 
 ### Image-text-to-text generation
 
+The example below demonstrates how to generate text based on an image with [`Pipeline`] or the [`AutoModel`] class.
+The other examples on this page reuse the `processor` and `model` of the [`AutoModel`] tab.
+
+<hfoptions id="usage">
+<hfoption id="Pipeline">
+
 ```python
 import torch
 
-from transformers import AutoProcessor, Molmo3ForConditionalGeneration
+from transformers import pipeline
 
-model_id = "allenai/Molmo3-4B"
-processor = AutoProcessor.from_pretrained(model_id)
-model = Molmo3ForConditionalGeneration.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto")
+pipeline = pipeline(task="image-text-to-text", model="allenai/Molmo3-4B", dtype=torch.bfloat16, device_map="auto")
 
 messages = [
     {
         "role": "user",
         "content": [
-            {"type": "image", "url": "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3/skimage/data/astronaut.png"},
+            {"type": "image", "url": "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/astronaut.png"},
+            {"type": "text", "text": "Describe this image."},
+        ],
+    }
+]
+pipeline(text=messages, max_new_tokens=128, return_full_text=False)
+```
+
+</hfoption>
+<hfoption id="AutoModel">
+
+```python
+import torch
+
+from transformers import AutoModelForImageTextToText, AutoProcessor
+
+processor = AutoProcessor.from_pretrained("allenai/Molmo3-4B")
+model = AutoModelForImageTextToText.from_pretrained("allenai/Molmo3-4B", dtype=torch.bfloat16, device_map="auto")
+
+messages = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "image", "url": "https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/astronaut.png"},
             {"type": "text", "text": "Describe this image."},
         ],
     }
@@ -55,116 +91,215 @@ messages = [
 inputs = processor.apply_chat_template(
     messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
 ).to(model.device)
+
 generated_ids = model.generate(**inputs, max_new_tokens=128, do_sample=False)
 print(processor.decode(generated_ids[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True))
 ```
 
+</hfoption>
+</hfoptions>
+
 ### Pointing and segmentation
 
-Generate with `return_dict_in_generate=True` to get the selections of the grounding head (`output.grounding`, one
-[`Molmo3GroundingOutput`] per sequence), and turn them into pixel coordinates and masks with
-[`~Molmo3Processor.post_process_grounding`]:
+Pass `return_dict_in_generate=True` to [`~GenerationMixin.generate`] to also get `grounding`, one
+[`Molmo3GroundingOutput`] per sequence with the indices selected by the grounding head.
+[`~Molmo3Processor.post_process_grounding`] converts them to pixel coordinates and masks.
 
 ```python
 from transformers.image_utils import load_image
 
-image = load_image("https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3/skimage/data/coffee.png")
-messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "Point to the spoon."}]}]
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/coffee.png")
+messages = [
+    {
+        "role": "user",
+        "content": [{"type": "image", "image": image}, {"type": "text", "text": "Point to the spoon."}],
+    }
+]
 inputs = processor.apply_chat_template(
     messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
 ).to(model.device)
 
 output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
 generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
+print(processor.decode(generated_ids[0], skip_special_tokens=True))
+# <points coords="1">spoon</points>
 
-print(processor.decode(generated_ids[0], skip_special_tokens=True))  # <points coords="1">spoon.</points>
-groundings = processor.post_process_grounding(
+results = processor.post_process_grounding(
     generated_ids, output.grounding, inputs, target_sizes=[[(image.height, image.width)]]
 )
-print(groundings[0][0]["label"], groundings[0][0]["points"])  # spoon. tensor([[366.8, 281.5]])
+element = results[0][0]
+print(element["type"], element["label"], element["points"])
+# points spoon tensor([[366.8, 281.5]])
 ```
 
-[`~Molmo3Processor.post_process_grounding`] returns, for each sequence, one dict per grounding tag of its answer, in
-text order, with its `type`, its `label` (the text the tag encloses, if any) and the fields below. A tag pointing to
-both images and a video yields one element per consecutive group of image or video points.
+The prompt decides the type of the output. The prompts below are from the
+[model card](https://huggingface.co/allenai/Molmo3-4B).
 
-| `type` | Fields |
+| Prompt | Output `type` |
 |---|---|
-| `points`, `trace` | `image_index` `(num_points,)`, the image of each point, and `points` `(num_points, 2)`, its `(x, y)` |
-| `points_3d` | `image_index`, `points` and `depth` `(num_points,)` in meters, NaN where the model gives none |
-| `points_normal` | `image_index`, `points`, `normals` `(num_points, 3)`, NaN where unattainable, and `flags` `(num_points,)` |
-| `video_points` | `timestamps` `(num_points,)` in seconds and `points` |
-| `video_tracks` | `timestamps`, `points` and `object_ids` `(num_points,)` |
-| `segmentation` | `image_index` `(num_masks,)` and `masks`, one boolean tensor per mask |
-| `boxes_3d` | `image_index`, `points` (the `(x, y)` each box center projects to), `depth` `(num_boxes,)` in meters, `sizes` `(num_boxes, 3)` (width, height, length in meters), `rotations` `(num_boxes, 3, 3)` (object to camera), `reference_points` `(num_boxes, 2)` (the point on the object the model pointed at first, NaN where it gave none) and, with a predicted camera, `centers` `(num_boxes, 3)` in meters in the camera frame |
-| `video_boxes_3d` | as `boxes_3d`, with `timestamps` and `object_ids` instead of `image_index` |
-| `camera` | `image_index` and `fovs` `(num_cameras, 2)`, the horizontal and vertical field of view in degrees predicted for each image |
+| "Point to the cat's eyes." | `points` |
+| "Segment the cat." | `segmentation` |
+| "Point to the spoon and tell me how far each is from the camera." | `points_3d` |
+| "Point to the table and give the surface normal at each." | `points_normal` |
+| "Find the 3D boxes for cup." | `camera` and `boxes_3d` |
+| "Give the horizontal and vertical field of view of this image, in degrees." | `camera` |
+| "Track the penguin on the left." on a video | `video_tracks` |
 
-`target_sizes` holds the `(height, width)` of the images and videos of each
-prompt, in placeholder order. Without it, coordinates are fractions of the image size, in `[0, 1]`. For a prompt with
-a video, call the processor with `return_metadata=True` and pass its `video_metadata`, which gives the time of each
-frame.
+[`~Molmo3Processor.post_process_grounding`] returns a list of dicts for each sequence, in the order of the tags in the
+generated text. Each dict has a `type`, a `label` (the text inside the tag, or `None`) and the fields below.
 
-The processor gives videos to the model as images: it packs crops and frames into `pixel_values` in placeholder
-order and pads pooling windows to the widest in the batch. To precompute features, call
-[`~Molmo3ForConditionalGeneration.get_image_features`] on those packed inputs.
+| `type` | Tag | Fields |
+|---|---|---|
+| `points` | `<points>` on images | `points` `(num_points, 2)`, the `(x, y)` of each point, and `image_index` `(num_points,)`, the image of each point |
+| `trace` | `<trace>` on images | `points` and `image_index` |
+| `video_points` | `<points>` or `<trace>` on a video | `points` and `timestamps` `(num_points,)`, in seconds |
+| `video_tracks` | `<tracks>` on a video | `points`, `timestamps` and `object_ids` `(num_points,)` |
+| `points_3d` | `<points3d>` | `points`, `image_index` and `depth` `(num_points,)` in meters, NaN where the answer gives no depth |
+| `points_normal` | `<pointsn>` | `points`, `image_index`, `normals` `(num_points, 3)` and `flags` `(num_points,)`, 1 where the normal is missing or could not be estimated |
+| `segmentation` | `<seg>` on images | `masks`, a list with one boolean tensor per mask, and `image_index` `(num_masks,)` |
+| `boxes_3d`, `video_boxes_3d` | `<box3d>`, or `<tracks>` of boxes on a video | see [3D boxes](#3d-boxes) |
+| `camera` | `<camera>` | `fovs` `(num_cameras, 2)`, the horizontal and vertical field of view in degrees, and `image_index` |
 
-### 3D boxes
+`target_sizes` gives the `(height, width)` of each image and video of each prompt, in the order they appear in the
+prompt. Coordinates are then in pixels, and masks have that size. Without `target_sizes`, coordinates are fractions of
+the image size, in `[0, 1]`.
 
-Ask for 3D boxes with "Find the 3D boxes for {label}.", or on a video with "Build 3D boxes for {label} and track
-them.". [`~Molmo3Processor.post_process_grounding`] returns them as `boxes_3d` (or `video_boxes_3d`, with `timestamps`
-and `object_ids`): `points` is the pixel each box center projects to, `depth` its distance in meters, `sizes` the
-width, height and length in meters and `rotations` the object-to-camera rotation. When the model also predicts the
-camera (a `camera` element with the field of view of each image), `centers` holds the box centers in the camera frame.
+### Multi-turn conversations
 
-### Multi-turn chat
-
-To continue a chat, parse each answer into a message with [`~Molmo3Processor.parse_response`], which takes the prompt
-as `prefix`. The model's points and masks are tokens whose positions are not part of the text, so with the `grounding`
-of the answer the message also holds them, which [`~ProcessorMixin.apply_chat_template`] passes back to the model:
+To continue a conversation, convert each answer to a message with [`~Molmo3Processor.parse_response`] and pass the
+`grounding` of that answer. The message keeps the selected indices of its points and masks, and
+[`~ProcessorMixin.apply_chat_template`] passes them back to the model. The example below continues the pointing
+example.
 
 ```python
-messages += [
-    processor.parse_response(generated_ids[0], prefix=inputs["input_ids"][0], grounding=output.grounding[0]),
-    {"role": "user", "content": "Now point to the cup."},
-]
+answer = processor.parse_response(generated_ids[0], prefix=inputs["input_ids"][0], grounding=output.grounding[0])
+print(answer["grounding"])
+# {'point_indices': [[578, 0, 1]], 'mask_indices': []}
+
+messages += [answer, {"role": "user", "content": "Now point to the cup."}]
 inputs = processor.apply_chat_template(
     messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
 ).to(model.device)
+output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
 ```
 
-The `grounding` of a message is plain lists of image token indices, so a chat can be saved as JSON and continued later, with the same
-images and processor settings. A prompt formatted with `tokenize=False` loses it: pass the `grounding` of each answer
-to the processor instead, one list per text (`processor(text=[prompt], images=..., grounding=[[answer["grounding"]]])`).
+The `grounding` of a message is made of plain lists, so a conversation can be saved as JSON and continued later. The
+indices refer to the image tokens of the prompt, so keep the same images, in the same order, with the same processor
+settings.
 
-The processor gives the model these indices as `grounding_indices`, of shape `(batch_size, sequence_length, 3)`: the
-`(pooled_patch_index, subpatch_index, location)` selected by each grounding token of the prompt, at the position of the
-token after it, and -1 elsewhere. The model adds each selection to the embedding at its position.
+If you format the chat with `tokenize=False` and call the processor separately, pass the `grounding` of each answer to
+the processor, one list per text: `processor(text=[prompt], images=[image], grounding=[[answer["grounding"]]])`.
 
 ### Points in the prompt
 
-Give points in a `points` content block, in pixels of the image (`x`, `y`) or as fractions of its size (`x_norm`,
-`y_norm`), with the index of their image (`mm_ix`), or the `time` of their frame for a video. The chat template writes
-them as the model writes points, and the processor computes what they point at:
+A user message can contain points in a `points` block. Give each point in pixels (`x`, `y`) or as fractions of the
+image size (`x_norm`, `y_norm`), with `mm_ix`, the index of its image. On a video, give `time` in seconds instead of
+`mm_ix`. The chat template writes the points as grounding tokens, and the processor computes the image token, ViT patch
+and location of each point.
 
 ```python
-points = {"type": "points", "coordinates": [{"mm_ix": 0, "x": 205, "y": 128}, {"mm_ix": 0, "x": 460, "y": 102}]}
+image = load_image("https://huggingface.co/datasets/hf-internal-testing/test-images/resolve/main/skimage/astronaut.png")
+points = {
+    "type": "points",
+    "coordinates": [
+        {"mm_ix": 0, "x_norm": 0.4, "y_norm": 0.25},
+        {"mm_ix": 0, "x_norm": 0.9, "y_norm": 0.2},
+        {"mm_ix": 0, "x_norm": 0.4, "y_norm": 0.9},
+    ],
+}
 messages = [
     {
         "role": "user",
-        "content": [{"type": "image", "image": image}, {"type": "text", "text": "How far are these points from the camera? "}, points],
+        "content": [
+            {"type": "image", "image": image},
+            {"type": "text", "text": "How far are these points from the camera? "},
+            points,
+        ],
     }
 ]
 inputs = processor.apply_chat_template(
     messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
 ).to(model.device)
+
+output = model.generate(**inputs, max_new_tokens=64, do_sample=False, return_dict_in_generate=True)
+generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
+element = processor.post_process_grounding(
+    generated_ids, output.grounding, inputs, target_sizes=[[(image.height, image.width)]]
+)[0][0]
+print(element["type"], element["points"])
+# points_3d tensor([[460.5, 101.6], [204.5, 129.4], [204.5, 460.5]])
 ```
 
-### Notes
+`element["depth"]` is the depth of each point in meters. The processor sorts the points in image token order, row by
+row, so the prompt lists the point at `(0.9, 0.2)` first and the answer uses the same order.
 
-- With images or videos, the grounding head keeps a state per batch row across the decoding steps, so beam search,
-  `num_return_sequences > 1`, assisted decoding and decoding without cache are not supported.
-- Flash Attention is not supported: the tokens of each image attend to each other bidirectionally.
+### Video pointing
+
+Add a `video` block to the chat and pass `return_metadata=True` to the processor. The processor then returns the
+`video_metadata` that [`~Molmo3Processor.post_process_grounding`] needs to find the timestamp of each frame. Pop
+`video_metadata` from the inputs before calling [`~GenerationMixin.generate`].
+
+```python
+messages = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "video", "url": "https://storage.googleapis.com/oe-training-public/demo_videos/many_penguins.mp4"},
+            {"type": "text", "text": "Point to the penguins."},
+        ],
+    }
+]
+inputs = processor.apply_chat_template(
+    messages,
+    add_generation_prompt=True,
+    tokenize=True,
+    return_dict=True,
+    return_tensors="pt",
+    processor_kwargs={"return_metadata": True},
+)
+video_metadata = inputs.pop("video_metadata")
+inputs = inputs.to(model.device)
+
+output = model.generate(**inputs, max_new_tokens=512, do_sample=False, return_dict_in_generate=True)
+generated_ids = output.sequences[:, inputs["input_ids"].shape[1] :]
+results = processor.post_process_grounding(generated_ids, output.grounding, inputs, video_metadata=video_metadata)
+for element in results[0]:
+    print(element["type"], element["timestamps"], element["points"])
+```
+
+Without `target_sizes`, the points are fractions of the frame width and height.
+
+### 3D boxes
+
+Ask for 3D boxes with "Find the 3D boxes for {label}." on an image. A `boxes_3d` element has one row per box:
+
+- `points` `(num_boxes, 2)`: the pixel that the box center projects to.
+- `depth` `(num_boxes,)`: the depth of the box center, in meters.
+- `sizes` `(num_boxes, 3)`: the width, height and length of the box, in meters.
+- `rotations` `(num_boxes, 3, 3)`: the rotation from the object frame to the camera frame.
+- `reference_points` `(num_boxes, 2)`: the point on the object that the model gives before the box, NaN when there is
+  none.
+- `image_index` `(num_boxes,)`: the image of each box.
+
+When the answer also has a `<camera hfov=... vfov=...>` tag, the results include a `camera` element, and `boxes_3d`
+has `centers` `(num_boxes, 3)`: the box centers in meters, in the camera frame (X right, Y down, Z forward).
+
+Molmo3 is not trained to track 3D boxes in a video. The prompt "Build 3D boxes for {label} and track them." returns a
+`video_boxes_3d` element, with `timestamps` and `object_ids` instead of `image_index`, and without `centers`. Its
+`points` change from frame to frame, but `depth`, `sizes` and `rotations` are the same in every frame of an object. For
+a 3D box in every frame, pass each frame as an image.
+
+## Notes
+
+- With images or videos, [`~GenerationMixin.generate`] supports greedy decoding and sampling, with one sequence per
+  prompt and `use_cache=True`. Beam search, `num_return_sequences > 1`, assisted decoding and `use_cache=False` raise
+  an error because the grounding head keeps a state for each sequence.
+- Flash Attention is not supported because the tokens of each image attend to each other in both directions.
+- For batched generation, pass a list of conversations and `processor_kwargs={"padding": True}` to
+  [`~ProcessorMixin.apply_chat_template`], and give `target_sizes` one list per conversation.
+- If `max_new_tokens` cuts an answer inside a grounding tag, `post_process_grounding` and `parse_response` drop that
+  tag.
+- `post_process_grounding` does not decode 2D boxes (`<bboxes>` tags), and decodes segmentation masks for images only.
 
 ## Molmo3Config
 
