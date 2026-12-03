@@ -25,6 +25,8 @@ from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...masking_utils import (
     _preprocess_mask_arguments,
     blockwise_overlay,
+    create_bidirectional_mask,
+    create_bidirectional_sliding_window_mask,
     create_causal_mask,
     create_masks_for_generate,
     create_sliding_window_causal_mask,
@@ -114,7 +116,7 @@ class Gemma3TextConfig(Gemma2Config, PreTrainedConfig):
 
     def __post_init__(self, **kwargs):
         if self.use_bidirectional_attention:
-            self.sliding_window = (self.sliding_window // 2) + 1  # due to fa we set exclusive bounds
+            self.sliding_window = self.sliding_window // 2  # inclusive radius on each side
 
         # BC -> the pattern used to be a simple int, and it's still present in configs on the Hub
         self._sliding_window_pattern = kwargs.get("sliding_window_pattern", 6)
@@ -133,7 +135,7 @@ class Gemma3TextConfig(Gemma2Config, PreTrainedConfig):
         # instead of halving the already-halved window. Configs that inherit this one without the
         # flag never convert, hence the `False` fallback.
         if getattr(self, "use_bidirectional_attention", False):
-            output["sliding_window"] = (self.sliding_window - 1) * 2
+            output["sliding_window"] = self.sliding_window * 2
         return output
 
     def convert_rope_params_to_dict(self, **kwargs):
@@ -314,7 +316,13 @@ class Gemma3RotaryEmbedding(Gemma2RotaryEmbedding):
 class Gemma3Attention(Gemma2Attention):
     def __init__(self, config: Gemma3TextConfig, layer_idx: int):
         super().__init__(config, layer_idx)
-        self.sliding_window = config.sliding_window if self.layer_type == "sliding_attention" else None
+        # Flash Attention takes an exclusive bound, while bidirectional configs store the inclusive radius. Configs that
+        # inherit this one without the flag never convert, hence the `False` fallback.
+        self.sliding_window = (
+            config.sliding_window + int(getattr(config, "use_bidirectional_attention", False))
+            if self.layer_type == "sliding_attention"
+            else None
+        )
         self.is_sliding = self.layer_type == "sliding_attention"
         self.is_causal = not self.config.use_bidirectional_attention
 
@@ -441,19 +449,6 @@ class Gemma3PreTrainedModel(Gemma2PreTrainedModel):
                 init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), curr_inv_freq)
 
 
-def _bidirectional_window_overlay(sliding_window: int) -> Callable[[int, int, int, int], bool]:
-    """
-    Enables a bidirectional mask within the sliding window.
-    """
-
-    def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
-        """A token can attend to any other token if their absolute distance is within
-        the (exclusive) sliding window size (distance < sliding_window)."""
-        return abs(q_idx - kv_idx) < sliding_window
-
-    return inner_mask
-
-
 class Gemma3TextModel(Gemma2Model):
     config: Gemma3TextConfig
     input_modalities = ("text",)
@@ -501,17 +496,18 @@ class Gemma3TextModel(Gemma2Model):
                 "cache": cache,
                 "position_ids": position_ids,
             }
-            sliding_mask_kwargs = mask_kwargs.copy()
-
-            if self.config.use_bidirectional_attention:
-                mask_kwargs["or_mask_function"] = lambda *args: torch.tensor(True, dtype=torch.bool)
-                sliding_mask_kwargs["or_mask_function"] = _bidirectional_window_overlay(self.config.sliding_window)
 
             # Create the masks
-            causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**sliding_mask_kwargs),
-            }
+            if self.config.use_bidirectional_attention:
+                causal_mask_mapping = {
+                    "full_attention": create_bidirectional_mask(**mask_kwargs),
+                    "sliding_attention": create_bidirectional_sliding_window_mask(**mask_kwargs),
+                }
+            else:
+                causal_mask_mapping = {
+                    "full_attention": create_causal_mask(**mask_kwargs),
+                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                }
 
         # embed positions
         hidden_states = inputs_embeds
