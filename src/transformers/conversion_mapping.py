@@ -164,15 +164,10 @@ _MODEL_TO_CONVERSION_PATTERN = {
 def _build_checkpoint_conversion_mapping():
     # These add `language_model` to the text weights only. A `ForConditionalGeneration` root has already renamed the
     # other towers under `model.`, so they must not be prefixed again (e.g. `model.visual` -> `model.language_model.visual`).
-    qwen2_vl_language_model = WeightRenaming(
-        source_patterns=r"^(?!(?:(?:model\.)?(?:language_model|visual))(?:\.|$))", target_patterns="language_model."
+    qwen2_vl_language_model = PrefixChange(prefix_to_add="language_model", scope="model.", exclude=("visual",))
+    qwen2_5_omni_language_model = PrefixChange(
+        prefix_to_add="language_model", scope="model.", exclude=("visual", "audio_tower")
     )
-    qwen2_vl_language_model.scope = "model."
-    qwen2_5_omni_language_model = WeightRenaming(
-        source_patterns=r"^(?!(?:(?:model\.)?(?:audio_tower|language_model|visual))(?:\.|$))",
-        target_patterns="language_model.",
-    )
-    qwen2_5_omni_language_model.scope = "model."
 
     mapping = {
         # Dory checkpoints store each decoder layer as an attention block followed by an mlp block
@@ -1270,6 +1265,10 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
+        # The base model already stores `vision_model.`/`language_model.` at the root: the model_type mapping below
+        # rewrites a head checkpoint into `model.*` and must not run on the base model, where it would move base keys
+        # into a path that does not exist and hide them from the scoped child mappings on reload.
+        "Step3p7Model": [],
         "step3p7": [
             # ---- Pass 1: top-level prefix renames ----
             WeightRenaming(source_patterns=r"^vision_model\.", target_patterns="model.vision_model."),
@@ -1378,8 +1377,12 @@ def _build_checkpoint_conversion_mapping():
                 "rotary_embeddings.inv_freq",
             ),
         ],
-        "dinov3_convnext": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
-        "dinov3_vit": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
+        # Only the wrapper classes put the encoder under `model`: the encoder itself already has `layer.*`/`stages.*`
+        # keys, so this must not be a `model_type` mapping that would also apply to it as a root or nested model.
+        "DINOv3ConvNextModel": [WeightRenaming(r"^stages\.", r"model.stages.")],
+        "DINOv3ConvNextBackbone": [WeightRenaming(r"^stages\.", r"model.stages.")],
+        "DINOv3ViTModel": [WeightRenaming(r"^layer\.", r"model.layer.")],
+        "DINOv3ViTBackbone": [WeightRenaming(r"^layer\.", r"model.layer.")],
         "yolos": [
             WeightRenaming(r"encoder.mid_position_embeddings", r"encoder.interpolation.mid_position_embeddings")
         ],
@@ -2816,7 +2819,6 @@ def _build_checkpoint_conversion_mapping():
     # `LlavaModel`'s `^language_model.model` applies to the keys the `llava` entry has just prefixed: unscoped, the
     # anchors must carry that prefix (and the bare form, for a `BaseModel` checkpoint loaded into a `ForXXX` one).
     llava_model_renames = [
-        WeightRenaming(r"^model\.language_model\.model", "model.language_model"),
         WeightRenaming(r"^language_model\.model", "language_model"),
     ]
     mapping["llava"] = mapping["llava"] + llava_model_renames
@@ -2918,6 +2920,7 @@ def get_model_conversion_mapping(
         if module_name != "":
             for transform in conversions:
                 transform.scope = f"{module_name}."
+
         else:
             root_model_type = None if found_via_class else model_type
 

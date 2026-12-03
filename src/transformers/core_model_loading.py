@@ -1238,7 +1238,11 @@ class PrefixChange(WeightRenaming):
     __slots__ = ("prefix_to_add", "prefix_to_remove")
 
     def __init__(
-        self, prefix_to_add: str | None = None, prefix_to_remove: str | None = None, scope: str | None = None
+        self,
+        prefix_to_add: str | None = None,
+        prefix_to_remove: str | None = None,
+        scope: str | None = None,
+        exclude: tuple[str, ...] = (),
     ):
         if (prefix_to_add is None) ^ (prefix_to_remove is not None):
             raise ValueError("You must provide only one of `prefix_to_add` and `prefix_to_remove`")
@@ -1246,7 +1250,9 @@ class PrefixChange(WeightRenaming):
         self.prefix_to_add = prefix_to_add
         self.prefix_to_remove = prefix_to_remove
         if prefix_to_add is not None:
-            patterns = rf"^(?:(?!{prefix_to_add}\.))(.+)", rf"{prefix_to_add}.\1"
+            # `exclude` lists path components already at their final name (e.g. a sibling tower) that must not be prefixed again.
+            excluded = "|".join(re.escape(component) for component in (prefix_to_add, *exclude))
+            patterns = rf"^(?!(?:{excluded})(?:\.|$))(.+)", rf"{prefix_to_add}.\1"
         else:
             patterns = rf"^{prefix_to_remove}\.(.+)", r"\1"
         super().__init__(source_patterns=patterns[0], target_patterns=patterns[1])
@@ -1618,19 +1624,34 @@ def rename_source_key(
         (or `None` if no converter matched).
     """
 
-    # If `reverse` is False: apply all renamings in turns (if multiple match, it's the responsibility of the mappings to make sure
-    # they are coherent), then at most 1 converter
-    if not reverse:
-        renamed_key = apply_renamings(source_key, weight_renamings)
-        renamed_key, converter_source_pattern = apply_converters(renamed_key, weight_converters)
-    # In reverse mode, do the opposite: first at most 1 converter, then all renamings
-    else:
-        renamed_key, converter_source_pattern = apply_converters(source_key, weight_converters)
-        renamed_key = apply_renamings(renamed_key, weight_renamings)
+    def apply(key):
+        # If `reverse` is False: apply all renamings in turns (if multiple match, it's the responsibility of the mappings
+        # to make sure they are coherent), then at most 1 converter. In reverse mode, do the opposite.
+        if not reverse:
+            renamed = apply_renamings(key, weight_renamings)
+            renamed, pattern = apply_converters(renamed, weight_converters)
+        else:
+            renamed, pattern = apply_converters(key, weight_converters)
+            renamed = apply_renamings(renamed, weight_renamings)
+        # A checkpoint may or may not carry the root's `base_model_prefix`
+        if base_model_prefix is not None and meta_state_dict is not None:
+            renamed = match_model_prefix(renamed, base_model_prefix, meta_state_dict)
+        return renamed, pattern
 
-    # A checkpoint may or may not carry the root's `base_model_prefix`
-    if base_model_prefix is not None and meta_state_dict is not None:
-        renamed_key = match_model_prefix(renamed_key, base_model_prefix, meta_state_dict)
+    renamed_key, converter_source_pattern = apply(source_key)
+
+    # A base-model checkpoint stores its keys without the root's `base_model_prefix`, while the sub-model transforms are
+    # scoped to their module path (e.g. `model.vision_tower.`): retry on the prefixed path the model expects.
+    if (
+        not reverse
+        and base_model_prefix
+        and meta_state_dict is not None
+        and renamed_key not in meta_state_dict
+        and not source_key.startswith(f"{base_model_prefix}.")
+    ):
+        prefixed_key, prefixed_pattern = apply(f"{base_model_prefix}.{source_key}")
+        if prefixed_key in meta_state_dict:
+            renamed_key, converter_source_pattern = prefixed_key, prefixed_pattern
 
     return renamed_key, converter_source_pattern
 
@@ -1765,12 +1786,6 @@ def convert_and_load_state_dict_in_model(
     weight_mapping = load_config.weight_mapping or []
     meta_model_state_dict = model.state_dict()
     model_buffers = {k for k, _ in model.named_buffers()}
-
-    # A base-model checkpoint has no `base_model_prefix` in its keys. When a head loads one, prefix all keys once: the
-    # head knows it is a head, and the base model's config names the class that saved the checkpoint.
-    architectures = getattr(model.config, "architectures", None) or []
-    if base_model_prefix and architectures and type(model).__name__ not in architectures:
-        state_dict = {f"{base_model_prefix}.{key}": value for key, value in state_dict.items()}
 
     # We start from all missing keys, and we will remove/add them from the proper containers as loading advances
     loading_info = LoadStateDictInfo(

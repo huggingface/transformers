@@ -1772,6 +1772,15 @@ class TestConversionMapping(unittest.TestCase):
         self.assertEqual(len(transforms), 1)
         self.assertIsNone(transforms[0].scope)
 
+    def test_dinov3_wrapper_mapping_is_not_a_model_type_mapping(self):
+        """DINOv3's `layer.`/`stages.` -> `model.*` rename belongs to the wrapper that stores its encoder under `model`.
+        Keyed by model_type it would also hit the encoder itself, whose own keys are already `layer.*`/`stages.*`,
+        and would be applied twice when the wrapper is nested in another model (Deimv2, CHMv2)."""
+        for model_type in ("dinov3_vit", "dinov3_convnext"):
+            self.assertIsNone(get_checkpoint_conversion_mapping(model_type))
+        for class_name in ("DINOv3ViTModel", "DINOv3ViTBackbone", "DINOv3ConvNextModel", "DINOv3ConvNextBackbone"):
+            self.assertIsNotNone(get_checkpoint_conversion_mapping(class_name))
+
     def test_base_model_child_with_a_different_class_mapping_is_kept(self):
         """A base model with its own, different class mapping still needs it scoped to its path: the root's mapping
         only covers the head, so skipping the child would leave its weights untransformed."""
