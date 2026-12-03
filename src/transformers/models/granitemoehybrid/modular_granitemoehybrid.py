@@ -27,7 +27,7 @@ from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
-from ..bamba.modeling_bamba import BambaMixer, BambaRMSNormGated
+from ..bamba.modeling_bamba import BambaMixer
 from ..gemma2.modeling_gemma2 import Gemma2RotaryEmbedding
 from ..granitemoeshared.modeling_granitemoeshared import (
     GraniteFlashAttentionKwargs,
@@ -41,6 +41,7 @@ from ..granitemoeshared.modeling_granitemoeshared import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
+from ..mamba2.modeling_mamba2 import Mamba2RMSNormGated
 from .configuration_granitemoehybrid import GraniteMoeHybridConfig
 
 
@@ -97,7 +98,7 @@ class GraniteMoeHybridMambaLayer(BambaMixer):
     pass
 
 
-class GraniteMoeHybridRMSNormGated(BambaRMSNormGated):
+class GraniteMoeHybridRMSNormGated(Mamba2RMSNormGated):
     pass
 
 

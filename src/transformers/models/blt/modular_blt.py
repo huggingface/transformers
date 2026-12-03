@@ -30,16 +30,15 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_lo
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..cohere2.modeling_cohere2 import rotate_half  # noqa: F401
-from ..llama.modeling_llama import LlamaRotaryEmbedding
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 from ..mllama.modeling_mllama import (
     MllamaPreTrainedModel,
     MllamaSelfAttentionDecoderLayer,
     MllamaTextCrossAttention,
     MllamaTextMLP,
-    MllamaTextRMSNorm,
     MllamaTextSelfAttention,
     eager_attention_forward,
 )
@@ -269,7 +268,8 @@ class BltMLP(MllamaTextMLP):
     pass
 
 
-class BltRMSNorm(MllamaTextRMSNorm):
+@no_inherit_decorator
+class BltRMSNorm(LlamaRMSNorm):
     pass
 
 

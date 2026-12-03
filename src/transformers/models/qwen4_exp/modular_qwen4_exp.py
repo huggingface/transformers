@@ -31,13 +31,13 @@ from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
+from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
     Qwen3_5GatedDeltaNet,
-    Qwen3_5RMSNorm,
     Qwen3_5TextRotaryEmbedding,
     apply_mask_to_padding_states,
     rotate_half,
@@ -296,8 +296,7 @@ class Qwen4ExpTextRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
     pass
 
 
-@no_inherit_decorator
-class Qwen4ExpTextRMSNorm(Qwen3_5RMSNorm):
+class Qwen4ExpTextRMSNorm(GemmaRMSNorm):
     def __init__(self, hidden_size: int, group_size: int | None = None, eps: float = 1e-6):
         super().__init__(hidden_size, eps=eps)
         self.group_size = group_size

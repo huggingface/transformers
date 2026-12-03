@@ -63,7 +63,6 @@ from ..deepseek_v32.modeling_deepseek_v32 import (
     DeepseekV32Model,
     DeepseekV32MoE,
     DeepseekV32PreTrainedModel,
-    DeepseekV32RMSNorm,
     DeepseekV32TopkRouter,
 )
 from ..diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaTextRotaryEmbedding
@@ -74,7 +73,7 @@ from ..glm_ocr.modeling_glm_ocr import GlmOcrVisionAttention, GlmOcrVisionRotary
 from ..glmasr.configuration_glmasr import GlmAsrEncoderConfig
 from ..hy_v3.modeling_hy_v3 import HYV3TopKRouter
 from ..inkling.modeling_inkling import InklingModel
-from ..llama.modeling_llama import LlamaMLP
+from ..llama.modeling_llama import LlamaMLP, LlamaRMSNorm
 from ..mimo_v2_flash.modeling_mimo_v2_flash import MiMoV2FlashMoE
 from ..nemotron.modeling_nemotron import NemotronAttention
 from ..nemotron_asr_streaming.modeling_nemotron_asr_streaming import _mask_subsampled_frames
@@ -434,7 +433,7 @@ class Dots3NoteConfig(PreTrainedConfig):
 
 
 # Text decoder
-class Dots3NoteRMSNorm(DeepseekV32RMSNorm):
+class Dots3NoteRMSNorm(LlamaRMSNorm):
     pass
 
 

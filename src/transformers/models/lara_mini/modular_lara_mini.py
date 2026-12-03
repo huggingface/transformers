@@ -31,7 +31,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ..flint.modeling_flint import FlintSparseMoeBlock
 from ..glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
-from ..helium.modeling_helium import HeliumRMSNorm
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..qwen3.modeling_qwen3 import Qwen3Attention, Qwen3RotaryEmbedding, apply_rotary_pos_emb, eager_attention_forward
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5DecoderLayer,
@@ -137,7 +137,7 @@ class LaraMiniConfig(Qwen3NextConfig):
             raise ValueError("`linear_num_value_heads` must be a multiple of `linear_num_key_heads`.")
 
 
-class LaraMiniRMSNorm(HeliumRMSNorm):
+class LaraMiniRMSNorm(Olmo2RMSNorm):
     """RMSNorm that applies its weight in float32 and only then casts back to the input dtype."""
 
 

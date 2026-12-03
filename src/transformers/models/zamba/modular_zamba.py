@@ -36,12 +36,16 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import capture_outputs
 from ..jamba.modeling_jamba import JambaAttention
-from ..llama.modeling_llama import LlamaForCausalLM, LlamaForSequenceClassification, eager_attention_forward
+from ..llama.modeling_llama import (
+    LlamaForCausalLM,
+    LlamaForSequenceClassification,
+    LlamaRMSNorm,
+    eager_attention_forward,
+)
 from ..mamba.modeling_mamba import (
-    MambaRMSNorm,
     causal_conv1d_fn,
     causal_conv1d_forward,
     causal_conv1d_update,
@@ -56,7 +60,8 @@ from .configuration_zamba import ZambaConfig
 logger = logging.get_logger(__name__)
 
 
-class ZambaRMSNorm(MambaRMSNorm):
+@no_inherit_decorator
+class ZambaRMSNorm(LlamaRMSNorm):
     pass
 
 

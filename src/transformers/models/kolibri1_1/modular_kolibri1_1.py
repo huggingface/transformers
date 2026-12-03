@@ -33,11 +33,11 @@ from ..kolibri1.modeling_kolibri1 import (
     Kolibri1MLP,
     Kolibri1Model,
     Kolibri1PreTrainedModel,
-    Kolibri1RMSNorm,
     Kolibri1SparseMoeBlock,
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
+from ..llama.modeling_llama import LlamaRMSNorm
 
 
 @auto_docstring(checkpoint="Aleph-Alpha/Kolibri-1.1")
@@ -415,7 +415,7 @@ class Kolibri1_1MLP(Kolibri1MLP):
     pass
 
 
-class Kolibri1_1RMSNorm(Kolibri1RMSNorm):
+class Kolibri1_1RMSNorm(LlamaRMSNorm):
     pass
 
 
