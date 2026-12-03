@@ -185,29 +185,14 @@ class DeepseekV41RMSNorm(nn.Module):
 
 
 class DeepseekV41RotaryEmbedding(nn.Module):
-    """
-    Multi-layer-type rotary embedding (Laguna pattern: partial rotary on top of
-    Gemma3's per-layer-type buffers), specialised for V4's *interleaved* RoPE.
-    Interleaved RoPE: one `θ_i` per pair (`rope_head_dim // 2` entries),
-    DIFF no end-to-end duplication. Same shape as `inv_freq @ position_ids`.
-
-    V4 deliberately decouples its architecture `layer_types`
-    (`sliding_attention` / `compressed_sparse_attention` /
-    `heavily_compressed_attention`) from its rope-type labels (`main` /
-    `compress`) — the latter live as keys in `config.rope_parameters` and
-    only differ in their `rope_theta` base. So this override replaces
-    Laguna's `set(config.layer_types)` iteration with `rope_parameters.keys()`
-    when building the per-type inv_freq buffers.
-    """
+    """Interleaved RoPE with separate main and compression frequencies."""
 
     def __init__(self, config: DeepseekV41Config, device=None):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
         self.config = config
-        # Only the nested per-rope-type sub-dicts are real layer types — the top-level
-        # `rope_type` key that ``convert_rope_params_to_dict`` may leave on
-        # ``config.rope_parameters`` is a flat-shape leftover, not a layer.
+        # Ignore flat RoPE parameters left by config conversion.
         self.layer_types = [k for k, v in config.rope_parameters.items() if isinstance(v, dict)]
         self.rope_type = {}
         for layer_type in self.layer_types:
@@ -251,37 +236,22 @@ class DeepseekV41RotaryEmbedding(nn.Module):
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type=None):
-        # Key difference vs Laguna's forward: no `torch.cat([freqs, freqs], dim=-1)`
-        # duplication. V4's interleaved RoPE pairs consecutive channels, so we only need
-        # `rope_head_dim // 2` unique θ entries — the `apply_rotary_pos_emb` helper does
-        # the `repeat_interleave(2)` next to the rotation math, where the link between
-        # the doubled dim and `rotate_half` is local and obvious.
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
         freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * attention_scaling
         sin = freqs.sin() * attention_scaling
+
+        cos = self.recomposition_frequencies(cos)
+        sin = self.recomposition_frequencies(sin)
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+    def recomposition_frequencies(self, freq):
+        return freq.repeat_interleave(2, dim=-1)
 
 
 class DeepseekV41GroupedLinear(nn.Linear):
-    """Block-diagonal grouped linear used by the grouped output projection
-    The core attention's stacked output is `num_attention_heads* head_dim`-dim,
-    which is *very* large (V4-Flash: 32768; V4-Pro: 65536). A direct
-    `num_attention_heads*head_dim → hidden_size` projection would dominate the per-token cost.
-
-    The paper sidesteps that by splitting the heads into `g` groups, projecting
-    each `num_attention_heads * head_dim/g`-dim group independently to a `d_g`-dim intermediate output
-    (with `d_g < num_attention_heads * head_dim/g`), and then mixing the resulting `g·d_g` vector to
-    `hidden_size` through a single follow-up linear (`self_attn.o_b_proj`). This
-    module owns the per-group block (`self_attn.o_a_proj`).
-
-    For V4-Flash (num_attention_heads=64, head_dim=512, o_groups=8, o_lora_rank=1024,
-    hidden_size=4096), g=8 groups of 4096-dim each are projected to 1024-dim, then
-    mixed to 4096-dim; for V4-Pro (num_attention_heads=128, head_dim=512, o_groups=16,
-    o_lora_rank=1024, hidden_size=7168), g=16 groups of 4096-dim each are projected
-    to 1024-dim, then mixed to 7168-dim.
-    """
+    """Block-diagonal linear projection over groups of attention heads."""
 
     def __init__(self, in_features_per_group: int, out_features: int, n_groups: int, bias: bool = False):
         super().__init__(in_features_per_group, out_features, bias=bias)
@@ -408,21 +378,13 @@ def rotate_half(x):
 def apply_rotary_pos_emb(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1
 ) -> torch.Tensor:
-    """V4 interleaved RoPE applied to the *trailing* rope slice of `x`.
-
-    `cos` / `sin` come in half-sized (one entry per interleaved pair, from
-    `DeepseekV41RotaryEmbedding`); we expand them to the full rope dim with
-    `repeat_interleave`, then rotate the last `2 * cos.shape[-1]` channels of `x`
-    with the standard `x*cos + rotate_half(x)*sin` formula in fp32 and leave the
-    leading nope channels untouched. V4-Flash lays each head out as `[nope | rope]`,
-    matching the reference's `x[..., -rd:]` indexing.
-    """
-    cos = cos.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    sin = sin.repeat_interleave(2, dim=-1).unsqueeze(unsqueeze_dim)
-    rope_dim = cos.shape[-1]
-    nope, rope = x[..., :-rope_dim], x[..., -rope_dim:]
-    rotated = ((rope.float() * cos) + (rotate_half(rope).float() * sin)).to(x.dtype)
-    return torch.cat([nope, rotated], dim=-1)
+    """Apply interleaved RoPE to the trailing rotary dimensions of x."""
+    cos = cos.unsqueeze(unsqueeze_dim)
+    sin = sin.unsqueeze(unsqueeze_dim)
+    rotary_dim = cos.shape[-1]
+    x_pass, x_rot = x.split([x.shape[-1] - rotary_dim, rotary_dim], dim=-1)
+    x_rot = (x_rot.float() * cos + rotate_half(x_rot).float() * sin).to(x.dtype)
+    return torch.cat((x_pass, x_rot), dim=-1)
 
 
 # The low-precision formats that activations are rounded to, as (largest value, mantissa bits, lowest normal
@@ -939,24 +901,26 @@ class DeepseekV41Experts(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
-        final = torch.zeros_like(hidden_states)
+        final_hidden_states = torch.zeros_like(hidden_states)
         with torch.no_grad():
-            mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
-            hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
-        for expert_idx in hit:
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+        for expert_idx in expert_hit:
             expert_idx = expert_idx[0]
             if expert_idx == self.num_experts:
                 continue
-            top_k_pos, token_idx = torch.where(mask[expert_idx])
-            current = self._apply_gate(F.linear(hidden_states[token_idx], self.gate_up_proj[expert_idx]))
-            current = F.linear(current, self.down_proj[expert_idx]) * top_k_weights[token_idx, top_k_pos, None]
-            final.index_add_(0, token_idx, current.to(final.dtype))
-        return final
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_state = hidden_states[token_idx]
+            gate_up = F.linear(current_state, self.gate_up_proj[expert_idx])
+            current_hidden_states = self._apply_gate(gate_up)
+            current_hidden_states = F.linear(current_hidden_states, self.down_proj[expert_idx])
+            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
+
+        return final_hidden_states
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
-        # Lives on the class (like gpt-oss's _apply_gate) so the grouped_mm / batched_mm
-        # backends swapped in by `@use_experts_implementation` apply the same clamp +
-        # SiLU on top of their packed gate_up output instead of bypassing it.
         gate, up = gate_up.chunk(2, dim=-1)
         gate = gate.clamp(max=self.limit)
         up = up.clamp(min=-self.limit, max=self.limit)

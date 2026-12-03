@@ -292,6 +292,10 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
     def test_generate_from_random_inputs_embeds(self):
         pass
 
+    @unittest.skip(reason=INPUTS_EMBEDS_SKIP_REASON)
+    def test_generate_continue_from_inputs_embeds(self):
+        pass
+
     def test_training_gradient_checkpointing_use_reentrant_true(self):
         # Reentrant checkpointing only tracks the gradient of positional tensor arguments, so the compressed KV
         # that the layers share would silently lose theirs. The model refuses it instead.
