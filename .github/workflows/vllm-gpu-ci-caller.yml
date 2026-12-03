@@ -64,7 +64,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM basic correctness and examples (GPU)"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -115,7 +114,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM transformers backend (GPU)"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -165,7 +163,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM Transformers backend multimodal generation (GPU, ${{ matrix.modality }})"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -208,7 +205,6 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM language models (GPU, core_model)"
-    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
