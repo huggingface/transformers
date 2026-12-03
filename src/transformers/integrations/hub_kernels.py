@@ -263,6 +263,22 @@ if is_kernels_available():
         )
         _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {"cuda": deformable_attn, "rocm": deformable_attn}
 
+        add_kernels_community_layers(
+            "weathernext2-banded-attention",
+            version=4,
+            entries=[
+                (name, name, ("cuda", "rocm", "xpu"), (Mode.INFERENCE,))
+                for name in (
+                    "WeatherNext2Attention",
+                    "WeatherNext2MeshEncoder",
+                    "WeatherNext2ConditionedMlp",
+                    "WeatherNext2GridToMesh",
+                    "WeatherNext2MeshToGrid",
+                    "WeatherNext2ForecastHead",
+                )
+            ],
+        )
+
         # Update every kernel for compile compatibility
         for devices in _KERNEL_MAPPING.values():
             for device, kernels in devices.items():
