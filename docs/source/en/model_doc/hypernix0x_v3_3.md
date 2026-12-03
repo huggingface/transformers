@@ -34,22 +34,48 @@ With `kv_bits=0` the cache is lossless: decoding through it gives the full pass'
 ```python
 from transformers import AutoModelForCausalLM
 
-model = AutoModelForCausalLM.from_pretrained("path/to/hypernix0x-v3-3-hf")
+model = AutoModelForCausalLM.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-3-hf")
 out = model.generate(input_ids, max_new_tokens=100, return_dict_in_generate=True)
 print(out.cache.stats())  # bytes held, against an every-token cache
 ```
 
+### How it differs from other caches in Transformers
+
+`HyperNix0xV33Cache` is not a per-token key/value cache. It holds what Tidepool and Keel read: a rolling exact window,
+one summary per chunk, the partial chunk and the Keel slots, per layer and per loop pass. Unlike Transformers' quantized
+caches (quanto, HQQ), which quantize per group with stored scales and zero points, it uses TurboQuant's data-oblivious
+rotation and fixed codebook, keeping only one norm per vector.
+
+[`ray0rf1re/hyperNix.4-nano-v3-3-hf`](https://huggingface.co/ray0rf1re/hyperNix.4-nano-v3-3-hf) holds the same weights
+as the V3-2 checkpoint, with `kv_bits=3`.
+
 The cache cannot be cropped, so assisted decoding is not supported. Padded batches are refused.
 
-## Converting a HyperNix checkpoint
+## Usage
 
-HyperNix (`hnx brew`) saves a model as a folder with `config.json` and `model.safetensors`. Convert it with:
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model = AutoModelForCausalLM.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-3-hf")
+tokenizer = AutoTokenizer.from_pretrained("ray0rf1re/hyperNix.4-nano-v3-3-hf")
+
+inputs = tokenizer("The tide pool is full of small creatures that", return_tensors="pt")
+out = model.generate(**inputs, max_new_tokens=20, do_sample=False)
+print(tokenizer.decode(out[0], skip_special_tokens=True))
+```
+
+## Loading HyperNix checkpoints
+
+HyperNix (`hnx brew`) saves a model as a folder with `config.json` and `model.safetensors`. Transformers renames
+HyperNix's tensor names (`blocks.0.tidepool.q_proj.weight`, `prelude.0.block.*`, `embed.weight`, ...) as it loads them,
+so the weights load as HyperNix saved them, and `save_pretrained` writes them back under the same names. Only a
+Transformers `config.json` (and tokenizer files) is needed; the conversion script writes them and copies the weights:
 
 ```bash
 python src/transformers/models/hypernix0x_v3/convert_hypernix0x_v3_to_hf.py --input_dir my-model --output_dir my-model-hf
 ```
 
-A `tokenizer.json` next to the weights is copied. The converted model gives the same logits as HyperNix's own.
+A `tokenizer.json` next to the weights is copied. The model gives the same logits as HyperNix's own implementation.
 
 ## HyperNix0xV33Config
 

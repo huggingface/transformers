@@ -35,7 +35,7 @@ from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding, rotate_half
 
 
-@auto_docstring(checkpoint="hypernix/hypernix0x-v3-33m")
+@auto_docstring(checkpoint="ray0rf1re/hyperNix.4-nano-hf")
 @strict
 class HyperNix0xV3Config(PreTrainedConfig):
     r"""
@@ -446,8 +446,8 @@ class HyperNix0xV3ForCausalLM(HyperNix0xV3PreTrainedModel, GenerationMixin):
         ```python
         >>> from transformers import AutoTokenizer, HyperNix0xV3ForCausalLM
 
-        >>> model = HyperNix0xV3ForCausalLM.from_pretrained("hypernix/hypernix0x-v3-33m")
-        >>> tokenizer = AutoTokenizer.from_pretrained("hypernix/hypernix0x-v3-33m")
+        >>> model = HyperNix0xV3ForCausalLM.from_pretrained("ray0rf1re/hyperNix.4-nano-hf")
+        >>> tokenizer = AutoTokenizer.from_pretrained("ray0rf1re/hyperNix.4-nano-hf")
         >>> inputs = tokenizer("The tide pool", return_tensors="pt")
         >>> generate_ids = model.generate(inputs.input_ids, max_new_tokens=20)
         ```"""
