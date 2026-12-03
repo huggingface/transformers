@@ -24,11 +24,13 @@ from ...generation import GenerationMixin
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    CausalLMOutputWithPast,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
-from ...modeling_utils import slice_logits_to_keep
+from ...modeling_utils import DeprecatedFeaturesMethod, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
@@ -40,6 +42,9 @@ from ..qwen2_audio.modeling_qwen2_audio import (
     Qwen2AudioPreTrainedModel,
 )
 from .configuration_voxtral import VoxtralConfig, VoxtralEncoderConfig
+
+
+logger = logging.get_logger(__name__)
 
 
 class VoxtralAttention(Qwen2AudioAttention):
@@ -143,13 +148,11 @@ class VoxtralMultiModalProjector(nn.Module):
     """
 )
 @dataclass
-class VoxtralModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    audio_hidden_states (`torch.Tensor`, *optional*):
-        Projected audio hidden states.
-    """
-
-    audio_hidden_states: torch.Tensor | None = None
+class VoxtralModelOutputWithPast(MultimodalBaseModelOutputWithPast):
+    @property
+    def audio_hidden_states(self):
+        logger.warning_once("`audio_hidden_states` is deprecated, use `audio_outputs.embeds` instead.")
+        return self.audio_outputs.embeds if self.audio_outputs is not None else None
 
 
 @auto_docstring(
@@ -159,6 +162,8 @@ class VoxtralModelOutputWithPast(BaseModelOutputWithPast):
     """
 )
 class VoxtralModel(VoxtralPreTrainedModel):
+    get_audio_features = DeprecatedFeaturesMethod("get_audio_embeds", "flat")
+
     def __init__(self, config: VoxtralConfig):
         super().__init__(config)
         self.audio_tower = AutoModel.from_config(config.audio_config)
@@ -167,12 +172,10 @@ class VoxtralModel(VoxtralPreTrainedModel):
         self.post_init()
 
     @can_return_tuple
-    @auto_docstring(
-        custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram), meaning inferring the audio encoder and the multi-modal projector."
-    )
-    def get_audio_features(
+    @auto_docstring
+    def get_audio_embeds(
         self, input_features: torch.Tensor, **kwargs: Unpack[TransformersKwargs]
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         r"""
         input_features (`torch.Tensor`):
             Float values of mel features extracted from the raw speech waveform. Raw speech waveform can be
@@ -184,10 +187,17 @@ class VoxtralModel(VoxtralPreTrainedModel):
         audio_outputs = self.audio_tower(input_features, return_dict=True, **kwargs)
         audio_hidden_states = audio_outputs.last_hidden_state
         audio_hidden_states = audio_hidden_states.reshape(-1, self.config.audio_config.intermediate_size)
-        audio_embeds = self.multi_modal_projector(audio_hidden_states)
-        audio_outputs.pooler_output = audio_embeds
-
-        return audio_outputs
+        embeds = self.multi_modal_projector(audio_hidden_states)
+        # every 30s chunk of `input_features` gives the same number of embeddings
+        num_chunks = input_features.shape[0]
+        num_tokens = torch.full((num_chunks,), embeds.shape[0] // num_chunks, device=embeds.device)
+        return MultimodalEmbeddingOutput(
+            embeds=embeds,
+            num_tokens=num_tokens,
+            hidden_states=audio_outputs.hidden_states,
+            attentions=audio_outputs.attentions,
+            last_hidden_state=audio_outputs.last_hidden_state,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
@@ -230,17 +240,16 @@ class VoxtralModel(VoxtralPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-        audio_embeds = None
+        audio_outputs = None
         if input_features is not None and input_ids is not None:
-            audio_embeds = self.get_audio_features(input_features, return_dict=True).pooler_output
+            audio_outputs = self.get_audio_embeds(input_features, return_dict=True)
+            audio_embeds = audio_outputs.embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 
             # replace text-audio token placeholders with audio embeddings
             special_audio_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, audio_features=audio_embeds
             )
-            inputs_embeds = inputs_embeds.masked_scatter(
-                special_audio_mask, audio_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-            )
+            inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_embeds)
 
         outputs: BaseModelOutputWithPast = self.language_model(
             attention_mask=attention_mask,
@@ -251,13 +260,7 @@ class VoxtralModel(VoxtralPreTrainedModel):
             **kwargs,
         )
 
-        return VoxtralModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            audio_hidden_states=audio_embeds,
-        )
+        return VoxtralModelOutputWithPast(**outputs, audio_outputs=audio_outputs)
 
 
 @auto_docstring(
@@ -274,9 +277,6 @@ class VoxtralForConditionalGeneration(VoxtralPreTrainedModel, GenerationMixin):
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
         self.post_init()
 
-    def get_audio_features(self, *args, **kwargs):
-        return self.model.get_audio_features(*args, **kwargs)
-
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -292,7 +292,7 @@ class VoxtralForConditionalGeneration(VoxtralPreTrainedModel, GenerationMixin):
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | CausalLMOutputWithPast:
+    ) -> tuple | MultimodalCausalLMOutputWithPast:
         r"""
         Example:
 
@@ -347,12 +347,13 @@ class VoxtralForConditionalGeneration(VoxtralPreTrainedModel, GenerationMixin):
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return CausalLMOutputWithPast(
+        return MultimodalCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            audio_outputs=outputs.audio_outputs,
         )
 
 

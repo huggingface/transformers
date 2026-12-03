@@ -22,11 +22,11 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...modeling_outputs import (
-    BaseModelOutputWithPooling,
     MultimodalBaseModelOutputWithPast,
     MultimodalCausalLMOutputWithPast,
+    MultimodalEmbeddingOutput,
 )
-from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
+from ...modeling_utils import DeprecatedFeaturesMethod, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
@@ -46,9 +46,11 @@ class LlavaModelOutputWithPast(MultimodalBaseModelOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain pooled features."
         )
-        return self.image_outputs.pooler_output
+        if self.image_outputs is None:
+            return None
+        return self.image_outputs.embeds.split(self.image_outputs.num_tokens.tolist())
 
 
 @auto_docstring
@@ -58,9 +60,11 @@ class LlavaCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
     def image_hidden_states(self):
         logger.warning_once(
             "`image_hidden_states` is deprecated and will return a list of all hidden "
-            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+            "states per layer from v5.30; Use `out.image_outputs.embeds` to obtain pooled features."
         )
-        return self.image_outputs.pooler_output
+        if self.image_outputs is None:
+            return None
+        return self.image_outputs.embeds.split(self.image_outputs.num_tokens.tolist())
 
 
 class LlavaMultiModalProjector(nn.Module):
@@ -106,6 +110,8 @@ class LlavaPreTrainedModel(PreTrainedModel):
     """
 )
 class LlavaModel(LlavaPreTrainedModel):
+    get_image_features = DeprecatedFeaturesMethod("get_image_embeds", "list")
+
     def __init__(self, config: LlavaConfig):
         super().__init__(config)
         self.vision_tower = AutoModel.from_config(config.vision_config)
@@ -117,17 +123,15 @@ class LlavaModel(LlavaPreTrainedModel):
     @merge_with_config_defaults
     @can_return_tuple
     @select_hidden_states("vision_feature_layer")
-    @auto_docstring(
-        custom_intro="Obtains image last hidden states from the vision tower and apply multimodal projection."
-    )
-    def get_image_features(
+    @auto_docstring
+    def get_image_embeds(
         self,
         pixel_values: torch.Tensor,
         vision_feature_layer: int | list[int] | list[int] | None = None,
         vision_feature_select_strategy: str | None = None,
         image_sizes: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
+    ) -> tuple | MultimodalEmbeddingOutput:
         if image_sizes is not None:  # pass only when not-None, not all vision backbones accept it
             kwargs["image_sizes"] = image_sizes
         image_outputs = self.vision_tower(
@@ -150,21 +154,24 @@ class LlavaModel(LlavaPreTrainedModel):
             selected_image_feature = torch.cat(hs_pool, dim=-1)
 
         image_features = self.multi_modal_projector(selected_image_feature)
+        embeds = image_features.reshape(-1, image_features.shape[-1])
 
-        # If image_sizes is provided, we need to split the image features accordingly,
-        # but only if the image_sizes is not None (the default in this and related architectures)
+        # Backbones taking `image_sizes` (e.g. Pixtral) concatenate all images into one sequence of patches,
+        # otherwise every image has the same number of tokens
         if image_sizes is not None:
-            split_sizes = (
-                (torch.as_tensor(image_sizes, device=image_features.device) // self.vision_tower.patch_size)
-                .prod(dim=-1)
-                .tolist()
+            num_tokens = (torch.as_tensor(image_sizes, device=embeds.device) // self.vision_tower.patch_size).prod(
+                dim=-1
             )
-            image_features = torch.split(image_features.squeeze(0), split_sizes)
         else:
-            image_features = list(image_features)
-        image_outputs.pooler_output = image_features
+            num_tokens = torch.full((image_features.shape[0],), image_features.shape[1], device=embeds.device)
 
-        return image_outputs
+        return MultimodalEmbeddingOutput(
+            embeds=embeds,
+            num_tokens=num_tokens,
+            hidden_states=image_outputs.hidden_states,
+            attentions=image_outputs.attentions,
+            last_hidden_state=image_outputs.last_hidden_state,
+        )
 
     def get_placeholder_mask(
         self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, image_features: torch.Tensor
@@ -204,7 +211,7 @@ class LlavaModel(LlavaPreTrainedModel):
         vision_feature_layer: int | list[int] | list[int] | None = None,
         vision_feature_select_strategy: str | None = None,
         image_sizes: torch.Tensor | None = None,
-        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        mm_encoder_outputs: dict[str, MultimodalEmbeddingOutput] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | LlavaModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
@@ -218,7 +225,7 @@ class LlavaModel(LlavaPreTrainedModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(
+            mm_encoder_outputs["image"] = self.get_image_embeds(
                 pixel_values=pixel_values,
                 vision_feature_layer=vision_feature_layer,
                 vision_feature_select_strategy=vision_feature_select_strategy,
@@ -228,8 +235,7 @@ class LlavaModel(LlavaPreTrainedModel):
             )
 
         if mm_encoder_outputs.get("image") is not None:
-            image_features = mm_encoder_outputs["image"].pooler_output
-            image_features = torch.cat(image_features, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+            image_features = mm_encoder_outputs["image"].embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             special_image_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_features
             )
@@ -264,21 +270,6 @@ class LlavaForConditionalGeneration(LlavaPreTrainedModel, GenerationMixin):
     def get_output_embeddings(self) -> nn.Module:
         return self.lm_head
 
-    @auto_docstring
-    def get_image_features(
-        self,
-        pixel_values: torch.Tensor,
-        vision_feature_layer: int | list[int] | list[int] | None = None,
-        vision_feature_select_strategy: str | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPooling:
-        return self.model.get_image_features(
-            pixel_values=pixel_values,
-            vision_feature_layer=vision_feature_layer,
-            vision_feature_select_strategy=vision_feature_select_strategy,
-            **kwargs,
-        )
-
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -295,7 +286,7 @@ class LlavaForConditionalGeneration(LlavaPreTrainedModel, GenerationMixin):
         labels: torch.LongTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         image_sizes: torch.Tensor | None = None,
-        mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        mm_encoder_outputs: dict[str, MultimodalEmbeddingOutput] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | LlavaCausalLMOutputWithPast:
         r"""
