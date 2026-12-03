@@ -14,3 +14,8 @@ rendered properly in your Markdown viewer.
 
 -->
 *This model was contributed to Hugging Face Transformers on 2026-12-03.*
+
+
+## FooConfig
+
+[[autodoc]] FooConfig
