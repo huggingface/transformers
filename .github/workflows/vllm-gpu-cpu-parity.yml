@@ -59,6 +59,7 @@ jobs:
     permissions:
       contents: read
     name: '[GPU] Test vLLM examples and weight mapping'
+    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     # aws-m8i-8xl-cache (128 GiB): needed for sufficient RAM and for the writable
     # shared cache mount (/mnt/cache). The 2xl runner has the same mount read-only.
@@ -119,6 +120,7 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM multimodal processing (shard ${{ matrix.shard }} / 4)"
+    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -167,6 +169,7 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM tokenizers, chat templates and configs"
+    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -258,6 +261,7 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM vs transformers outputs (shard ${{ matrix.shard }} / 4)"
+    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -445,6 +449,7 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM structured output, detokenizer, parsers and video processing"
+    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -549,6 +554,7 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM vs transformers outputs, multimodal models (shard ${{ matrix.shard }} / 4)"
+    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -668,6 +674,7 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM vs transformers outputs, more multimodal models (shard ${{ matrix.shard }} / 8)"
+    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -722,6 +729,7 @@ jobs:
       contents: read
     # aws-m8i-8xl-cache: sufficient RAM + writable shared cache mount (2xl is read-only).
     name: "[GPU] Test vLLM vs transformers outputs, other areas (basic correctness, prompt embeds, tensorizer, quantization)"
+    if: false  # [Temporary] verify job only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -783,6 +791,75 @@ jobs:
         run: |
           pytest -v -s tests/quantization/test_compressed_tensors.py::test_compressed_tensors_w8a8_logprobs
 
+  # [Temporary] audit follow-up: verify the GPU-only failures of run 47152077131.
+  vllm-gpu-verify:
+    permissions:
+      contents: read
+    name: "[GPU] Verify parity failures"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: --gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+          extra-packages: pytest-asyncio sentence-transformers
+
+      # The "pooling API and logprobs" step of the CPU job, but one pytest run per test file (on GPU, the in-process tests
+      # of the earlier files keep ~2 GB of GPU memory, and the OpenAI server of test_cross_encoder_online.py then fails
+      # its gpu_memory_utilization=0.92 check).
+      - name: "Verify: pooling API and logprobs, one pytest per file"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: |
+          pytest -v -s -rfEs \
+            tests/entrypoints/pooling/embed/test_online.py::test_completion_request \
+            tests/entrypoints/pooling/embed/test_online.py::test_completion_request_batched \
+            tests/entrypoints/pooling/embed/test_online.py::test_base64_embedding
+          pytest -v -s -rfEs tests/entrypoints/pooling/embed/test_online_dimensions.py::test_matryoshka
+          pytest -v -s -rfEs \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_offline.py::test_1_to_1 \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_offline.py::test_1_to_n \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_offline.py::test_n_to_n
+          pytest -v -s -rfEs \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_queries_str_1_documents_str_1 \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_queries_str_1_documents_str_n \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_queries_str_n_documents_str_n \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_queries_vs_items \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_text_1_vs_text_2 \
+            tests/entrypoints/pooling/scoring/test_cross_encoder_online.py::test_score_api_data_1_vs_data_2
+          pytest -v -s -rfEs tests/v1/sample/test_logprobs.py::test_get_logprobs_and_prompt_logprobs
+
+      - name: "Verify: beam search, 3 repeats"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: |
+          for i in 1 2 3; do
+            pytest -q -rfE tests/samplers/test_beam_search.py::test_beam_search_single_input || true
+          done
+
+      - name: "Verify: gemma4 test_embed_patches_normalizes_channel_last_patches, 2 repeats"
+        if: ${{ !cancelled() }}
+        working-directory: vllm
+        run: |
+          for i in 1 2; do
+            pytest -q -rfE tests/models/multimodal/processing/test_gemma4.py::test_embed_patches_normalizes_channel_last_patches || true
+          done
+
   # Runs after all test jobs (even on failure) and produces structured JSON
   # reports of failing tests, new failures vs the previous main-branch run,
   # and a breakdown by error category. Reports are uploaded as an artifact.
@@ -796,6 +873,7 @@ jobs:
     if: ${{ !cancelled() }}
     needs:
       - find-vllm-commit
+      - vllm-gpu-verify
       - vllm-test-examples
       - vllm-test-multimodal-processing
       - vllm-test-tokenizers-configs
