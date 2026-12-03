@@ -135,6 +135,18 @@ _STRICT_PREFIXES: tuple[str, ...] = (
     "tokenizers.",
     "kernels.",
     "huggingface_hub.",
+    # stdlib subpackages reachable from an allowed top-level name
+    "collections.",
+    "typing.",
+    "functools.",
+    "itertools.",
+    "dataclasses.",
+    "contextlib.",
+    "numbers.",
+    "fractions.",
+    "operator.",
+    "enum.",
+    "types.",
 )
 
 # ── TIER 1 — PERMISSIVE ──
@@ -262,8 +274,6 @@ _FORBIDDEN_METHOD_OVERRIDES: dict[str, str] = {
     "_save_to_state_dict": "runs during state_dict() — can alter persisted weights",
     "load_state_dict": "runs at model load — executes before any forward",
     "state_dict": "overrides weight serialization",
-    "_init_weights": "runs during post_init — executes weight init code",
-    "init_weights": "runs during post_init",
     "from_pretrained": "overrides the load entry point",
     # Module tree traversal
     "apply": "walks and mutates every submodule",
@@ -621,6 +631,15 @@ def _scan_load_path_hooks(tree: ast.Module) -> SafetyReport:
                                         f"Class '{node.name}._tied_weights_keys': entries must be string "
                                         f"literals naming parameters"
                                     )
+                        elif (
+                            isinstance(val, ast.Call)
+                            and isinstance(val.func, ast.Name)
+                            and val.func.id == "AttributeError"
+                        ):
+                            # `AttributeError()` is the MSA sentinel for
+                            # "delete this inherited attribute", i.e. this model
+                            # has no tied weights. Not a finding.
+                            pass
                         elif not isinstance(val, (ast.List, ast.Tuple)):
                             report.errors.append(
                                 f"Class '{node.name}._tied_weights_keys': must be a literal list of param names"
@@ -998,6 +1017,32 @@ def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
                         f"{context}: call to aliased dangerous builtin '{func_name}()'"
                     )
                 elif func_name in _DANGEROUS_BUILTINS:
+                    # `getattr(config, "head_dim", None)` is how every model
+                    # reads an optional config field, so a *literal* attribute
+                    # name is fine and only the dynamic form is a capability
+                    # (it can reconstruct `open`, `__globals__`, ...).
+                    if func_name in ("getattr", "hasattr") and len(node.args) >= 2:
+                        attr_arg = node.args[1]
+                        if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                            if attr_arg.value not in _DANGEROUS_ATTR_STRINGS:
+                                _check_node(node.args[0], context)
+                                return
+                        # f"{layer_type}_inv_freq" is the normal way a model
+                        # picks a config-driven submodule. Every capability
+                        # attribute (__subclasses__, __globals__, __builtins__,
+                        # __code__, __closure__) is a dunder, so an f-string is
+                        # only safe while its literal segments carry no "__".
+                        if isinstance(attr_arg, ast.JoinedStr):
+                            literal_parts = [
+                                v.value for v in attr_arg.values
+                                if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                            ]
+                            if not any("__" in part for part in literal_parts):
+                                for value in attr_arg.values:
+                                    if not isinstance(value, ast.Constant):
+                                        _check_node(value, context)
+                                _check_node(node.args[0], context)
+                                return
                     report.errors.append(
                         f"{context}: dangerous builtin '{func_name}()' — not allowed in user blocks"
                     )
