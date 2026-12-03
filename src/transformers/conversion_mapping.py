@@ -116,6 +116,8 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "glm5_next_text": "glm5_next",
     "hy_v4_vl_text": "hy_v4",
     "qwen3_5_moe_text": "qwen3_5_text",
+    "qwen4_moe_text": "qwen4_exp_text",
+    "qwen4_text": "qwen3_5_text",
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
     "pi05": "pi0",
@@ -1596,6 +1598,27 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns="feed_forward.experts.down_proj",
                 operations=[MergeModulelist(dim=0)],
             ),
+        ],
+        "liquid_codec": [
+            # released keys: backbones under `lfm.`, STFT ends at top level, quantizer projections under `fsq.`
+            WeightRenaming(source_patterns=r"^_frontend\.out\.", target_patterns="encoder.subsampler.out_proj."),
+            WeightRenaming(source_patterns=r"^_frontend\.(in_proj|conv)\.", target_patterns=r"encoder.subsampler.\1."),
+            WeightRenaming(source_patterns=r"^to_quantizer\.", target_patterns="encoder.output_proj."),
+            WeightRenaming(
+                source_patterns=r"^quantizer\.fsq\.project_in\.", target_patterns="encoder.quantizer_in_proj."
+            ),
+            WeightRenaming(
+                source_patterns=r"^quantizer\.fsq\.project_out\.", target_patterns="decoder.quantizer_out_proj."
+            ),
+            WeightRenaming(
+                source_patterns=r"^encoder\.lfm\.(layers|embedding_norm)\.", target_patterns=r"encoder.\1."
+            ),
+            WeightRenaming(
+                source_patterns=r"^decoder\.lfm\.(layers|embedding_norm)\.", target_patterns=r"decoder.\1."
+            ),
+            WeightRenaming(source_patterns=r"^decoder\.lin\.", target_patterns="decoder.head.linear."),
+            WeightRenaming(source_patterns=r"^from_quantizer\.", target_patterns="decoder.upsampler.proj."),
+            WeightRenaming(source_patterns=r"\.self_attn\.gate_proj\.", target_patterns=".self_attn.g_proj."),
         ],
         "ernie4_5_vl_moe": [
             # vision

@@ -29,12 +29,12 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...feature_extraction_utils import BatchFeature
 from ...masking_utils import (
+    build_attention_mask_from_topk,
     create_bidirectional_mask,
     create_causal_mask,
     create_compression_mask,
     create_sliding_window_causal_mask,
 )
-from ...modeling_compression_utils import build_attention_mask_from_topk
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -539,6 +539,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
 
             attention_mask = build_attention_mask_from_topk(

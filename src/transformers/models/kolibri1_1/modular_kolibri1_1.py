@@ -20,11 +20,11 @@ from torch import nn
 
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig
-from ...masking_utils import create_compression_mask, create_sliding_window_causal_mask
-from ...modeling_compression_utils import (
+from ...masking_utils import (
     build_attention_mask_from_topk,
     build_selection_mask,
-    select_compression_indices,
+    create_compression_mask,
+    create_sliding_window_causal_mask,
 )
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
@@ -32,6 +32,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
+from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
 from ..kolibri1.configuration_kolibri1 import Kolibri1Config
 from ..kolibri1.modeling_kolibri1 import (
     Kolibri1ForCausalLM,
@@ -179,6 +180,71 @@ class Kolibri1_1Config(Kolibri1Config):
         return self.index_compression
 
 
+def select_compression_indices(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int = 1,
+    return_groups: bool = False,
+) -> torch.Tensor:
+    """
+    Select causal groups, allowing incomplete groups to compete within the budget
+    using their supplied score.
+
+    By default, the budget counts tokens and selected groups are expanded into physical KV indices.
+    With `return_groups=True`, the budget counts compressed entries instead.
+
+    Example with group_size=2 and budget=2:
+        Tokens:                     [PAD, A, B, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 3, 4, 5]
+        Complete groups:            [AB, CD]
+        Incomplete group:           [E0]
+        Selected group:             2 [E0]
+        Valid-token ranks in mask:  [4, -1]
+        Physical indices:           [5, -1]
+
+    With group_size=1, each candidate corresponds to an individual token.
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+
+    NOTE:
+        - Assumes left-padded or unpadded sequences.
+        - Selection is deterministic: ties are broken towards earlier groups or tokens.
+    """
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # Both complete and incomplete groups are visible
+    group_end = (query_counts + group_size - 1) // group_size
+
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    scores = scores.masked_fill(candidates >= group_end, float("-inf"))
+
+    group_budget = budget if return_groups else budget // group_size
+    groups = select_topk_indices(scores, group_budget, deterministic=True)
+
+    if return_groups:
+        return groups
+
+    # Expand groups into valid-token ranks, preserving -1 for invalid selections
+    offsets = torch.arange(group_size, device=scores.device)
+    indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+
+    # Exclude unavailable tokens from incomplete groups
+    indices = indices.masked_fill(indices >= query_counts, -1)
+
+    if indices.shape[-1] < budget:
+        indices = nn.functional.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
 def nvfp4_fake_quantize(hidden_states: torch.Tensor) -> torch.Tensor:
     """
     Round to NVFP4 and back: E2M1 values with one E4M3 scale per 16 consecutive values of the last dimension, rounded
@@ -225,6 +291,7 @@ class Kolibri1_1Indexer(nn.Module):
         key_states: torch.Tensor,
         attention_mask: torch.Tensor,
         index_pool: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         seq_length = query_states.shape[-2]
         kv_length = key_states.shape[-2]
@@ -263,8 +330,6 @@ class Kolibri1_1Indexer(nn.Module):
                 self.pool_size // group_size,
                 group_size=group_size,
                 return_groups=True,
-                allow_partial_groups=True,
-                deterministic=True,
             )
             index_pool = build_selection_mask(pool_indices, summaries.shape[1])
 
@@ -282,12 +347,7 @@ class Kolibri1_1Indexer(nn.Module):
         mandatory = (positions < self.num_sink_tokens) | (positions >= lengths - self.num_local_tokens)
         scores = scores.masked_fill(mandatory, float("inf"))
 
-        indices = select_compression_indices(
-            scores,
-            attention_mask,
-            budget,
-            deterministic=True,
-        )
+        indices = select_compression_indices(scores, attention_mask, budget)
         return indices, index_pool
 
 
@@ -353,7 +413,7 @@ class Kolibri1_1Attention(nn.Module):
             shared_kv_states[str(self.layer_idx)] = key_states, value_states
 
         if self.indexer is not None:
-            topk_indices, index_pool = self.indexer(query_states, key_states, attention_mask, index_pool)
+            topk_indices, index_pool = self.indexer(query_states, key_states, attention_mask, index_pool, **kwargs)
             attention_mask = build_attention_mask_from_topk(
                 self.config,
                 topk_indices=topk_indices,

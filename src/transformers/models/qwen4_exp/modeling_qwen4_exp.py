@@ -38,12 +38,7 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
-from ...masking_utils import create_compression_mask, create_recurrent_attention_mask
-from ...modeling_compression_utils import (
-    build_attention_mask_from_topk,
-    prepare_compression_groups,
-    select_compression_indices,
-)
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
@@ -726,6 +721,149 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         return output
 
 
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def prepare_compression_groups(
+    states: torch.Tensor,
+    attention_mask: torch.Tensor,
+    group_size: int,
+    tail: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Combine retained history with incoming valid tokens. The attention mask contains
+    cumulative valid-token counts, allowing us to group tokens independently of padding.
+
+    Example with group_size=4:
+        Tokens:         [A, B, C, D, E, F]
+        Groups:         [ABCD, EF00]
+        Tail:           [E, F, 0, 0]
+
+    On the subsequent update:
+        Previous tail:  [E, F, 0, 0]
+        Incoming:       [G, H, I]
+        Groups:         [EFGH]
+        New tail:       [I, 0, 0, 0]
+
+    Output shapes:
+        - Groups `(batch_size, ceil(seq_length / group_size), group_size, dim)`
+        - Tails `(batch_size, group_size, dim)`
+
+    NOTE:
+        - We keep incomplete groups into uniform shapes across the batch (unused slots == 0).
+          They will be filtered out later on in `select_compression_indices`.
+        - Packed sequences may introduce additional candidate groups at sequence boundaries.
+    """
+    batch_size, seq_length, dim = states.shape
+    device = states.device
+
+    # Packed masks reserve additional capacity in their negative prefix
+    candidate_length = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+    num_candidates = (candidate_length + group_size - 1) // group_size
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    past_groups = counts[:, :1] // group_size
+    new_groups = counts[:, -1:] // group_size - past_groups
+
+    if tail is None:
+        window = states.new_zeros(batch_size, (num_candidates + 1) * group_size, dim)
+    else:
+        window = F.pad(tail, (0, 0, 0, num_candidates * group_size))
+
+    # Append valid tokens without overwriting retained history
+    slots = (counts[:, 1:] - 1 - past_groups * group_size).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    window.scatter_add_(
+        1,
+        slots[..., None].expand_as(states),
+        states.masked_fill(~valid[..., None], 0),
+    )
+
+    # Split the window into non-overlapping compression groups
+    groups = window.unflatten(1, (-1, group_size))
+
+    batch_indices = torch.arange(batch_size, device=device)
+    tail = groups[batch_indices, new_groups.squeeze(1)]
+
+    return groups[:, :-1], tail
+
+
+def select_compression_indices(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    include_tail: bool = True,
+) -> torch.Tensor:
+    """
+    Select causal groups, excluding incomplete groups from the top-k selection.
+    The budget counts tokens and selected groups are expanded into physical KV indices.
+
+    With `include_tail=True`, up to `group_size-1` additional tokens are selected outside
+    the token budget.
+
+    Example with group_size=2, budget=2 and include_tail=True:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Complete groups:            [AB, CD]
+        Selected group:             1 [CD]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+        Tail indices:               [6]
+        Final selection:            [4, 5, 6]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_group = sequence_starts // group_size
+
+    # Only complete groups are visible
+    complete_groups = query_counts // group_size
+
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_group) | (candidates >= complete_groups)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    group_budget = budget // group_size
+    groups = select_topk_indices(scores, group_budget)
+
+    # Expand groups into valid-token ranks, preserving -1 for invalid selections
+    offsets = torch.arange(group_size, device=scores.device)
+    indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Optionally append the unfinished group outside the budget
+    if include_tail:
+        tail = complete_groups * group_size + offsets[:-1]
+        indices = torch.cat((indices, tail.masked_fill(tail >= query_counts, -1)), dim=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
     x1 = x[..., : x.shape[-1] // 2]
@@ -797,6 +935,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         batch_size, seq_length, _ = hidden_states.shape
         hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
@@ -837,14 +976,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
         scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
 
-        return select_compression_indices(
-            scores,
-            attention_mask,
-            self.token_budget,
-            group_size=group_size,
-            # Always keep tail
-            include_tail=True,
-        )
+        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -944,6 +1076,7 @@ class Qwen4ExpTextAttention(nn.Module):
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             cache=cache,
+            **kwargs,
         )
 
         attention_mask = build_attention_mask_from_topk(

@@ -30,8 +30,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
-from ...masking_utils import create_causal_mask, create_compression_mask
-from ...modeling_compression_utils import build_attention_mask_from_topk, select_topk_indices
+from ...masking_utils import build_attention_mask_from_topk, create_causal_mask, create_compression_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
@@ -362,7 +361,9 @@ class MiniMaxM3VLAttention(nn.Module):
 
         block_indices = None
         if self.indexer is not None:
-            block_indices, topk_indices = self.indexer(hidden_states, position_embeddings, attention_mask, cache)
+            block_indices, topk_indices = self.indexer(
+                hidden_states, position_embeddings, attention_mask, cache, **kwargs
+            )
             if topk_indices is not None:
                 attention_mask = build_attention_mask_from_topk(
                     self.config, topk_indices, query_states, key_states.shape[2]
@@ -394,6 +395,18 @@ class MiniMaxM3VLAttention(nn.Module):
         )
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         return self.o_proj(attn_output), attn_weights
+
+
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
 
 
 class MiniMaxM3VLIndexer(nn.Module):
@@ -434,6 +447,7 @@ class MiniMaxM3VLIndexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch, q_len, _ = hidden_states.shape
         idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)

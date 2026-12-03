@@ -23,12 +23,7 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
-from ...masking_utils import create_compression_mask
-from ...modeling_compression_utils import (
-    build_attention_mask_from_topk,
-    prepare_compression_groups,
-    select_compression_indices,
-)
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_rope_utils import dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -39,7 +34,12 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWithPast
 from ..auto import AutoConfig
-from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer, eager_attention_forward
+from ..deepseek_v32.modeling_deepseek_v32 import (
+    DeepseekV32Indexer,
+    eager_attention_forward,
+    prepare_indexer_keys,
+    select_indexer_tokens,
+)
 from ..glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 from ..glm_moe_dsa.modeling_glm_moe_dsa import (
     GlmMoeDsaAttention,
@@ -333,6 +333,7 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         """
         Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA).
@@ -374,11 +375,9 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
             k = torch.cat([k_rot, k_pass], dim=-1)  # [B, S, 1, D]
         k = k.squeeze(2)
 
-        # Get pools (here it's each token as groups of size 1)
-        groups, _ = prepare_compression_groups(k, attention_mask)
-        k = groups.squeeze(2)
+        # Get the raw tokens
+        k = prepare_indexer_keys(k, attention_mask)
 
-        # No compression, as each token is taken raw
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
@@ -390,8 +389,8 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
         weights = weights * self.n_heads**-0.5
         scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-        # Remap selected group mapping to actual tokens
-        return select_compression_indices(scores, attention_mask, self.index_topk)
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk)
 
 
 class MistralLarge4TextAttention(GlmMoeDsaAttention):
@@ -479,6 +478,7 @@ class MistralLarge4TextAttention(GlmMoeDsaAttention):
                 position_ids=position_ids,
                 attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
         else:
             if prev_topk_indices is None:

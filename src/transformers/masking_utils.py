@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 from torch._dynamo._trace_wrapped_higher_order_op import TransformGetItemToIndex
 
-from .cache_utils import Cache
+from .cache_utils import ALL_COMPRESSED_CACHES, Cache
 from .configuration_utils import PreTrainedConfig
 from .generation.continuous_batching.cache import PagedAttentionCache
 from .utils import is_torch_xpu_available, logging
@@ -1551,6 +1551,60 @@ def create_recurrent_attention_mask(
     return attention_mask[:, -inputs_embeds.shape[1] :].contiguous()
 
 
+def build_selection_mask(
+    topk_indices: torch.Tensor,
+    kv_length: int,
+) -> torch.Tensor:
+    """Convert selected indices into a boolean mask, ignoring unavailable entries."""
+    # -1 is invalid as per convention
+    topk_valid = topk_indices.ge(0) & topk_indices.lt(kv_length)
+
+    # Clamp only so scatter has a legal index
+    safe_indices = topk_indices.clamp(0, kv_length - 1)
+    selected_counts = torch.zeros(
+        *topk_indices.shape[:-1],
+        kv_length,
+        dtype=torch.int32,
+        device=topk_indices.device,
+    )
+    # On empty compression edge cases
+    if kv_length > 0:
+        selected_counts.scatter_add_(-1, safe_indices.long(), topk_valid.int())
+
+    # Final mask 0 == False (not visible), 1 == True (visible)
+    return selected_counts.ne(0)
+
+
+def build_attention_mask_from_topk(
+    config,
+    topk_indices: torch.Tensor,
+    query_states: torch.Tensor,
+    kv_length: int,
+) -> torch.Tensor | None:
+    """
+    Convert topk_indices into the mask expected by the active backend.
+    SDPA and Eager return a full 4D mask while FA(4) can consume the indices directly (no mask).
+
+    NOTE: Causality and padding are accounted for by previous modules, e.g. an indexer.
+    """
+    if is_flash_attention_requested(config):
+        return None
+
+    mask = build_selection_mask(topk_indices, kv_length)
+    if mask.ndim == 3:
+        mask = mask.unsqueeze(1)
+
+    # SDPA
+    if config._attn_implementation == "sdpa":
+        return mask
+
+    # Eager
+    min_dtype = torch.finfo(query_states.dtype).min
+    # we need 0s where the tokens should be taken into account, and -inf otherwise (mask is already of boolean type)
+    mask = torch.where(mask, torch.full((), 0.0, device=query_states.device, dtype=query_states.dtype), min_dtype)
+    return mask
+
+
 def _create_varlen_compression_mask(
     inputs_embeds: torch.Tensor,
     cu_seq_lens_q: torch.IntTensor,
@@ -1618,15 +1672,10 @@ def create_compression_mask(
     kv_length = query_length
     if cache is not None:
         if layer_idx is None:
-            compressed_layer_types = [
-                "indexed_attention",
-                "compressed_sparse_attention",
-                "heavily_compressed_attention",
-            ]
             layer_idx = next(
                 i
                 for i, layer_type in enumerate(config.get_text_config().layer_types)
-                if layer_type in compressed_layer_types
+                if layer_type in ALL_COMPRESSED_CACHES
             )
 
         q_offset = cache.get_query_offset(layer_idx)

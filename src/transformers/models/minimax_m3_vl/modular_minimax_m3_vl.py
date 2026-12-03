@@ -25,8 +25,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_backends import TorchvisionBackend
-from ...masking_utils import create_causal_mask, create_compression_mask
-from ...modeling_compression_utils import build_attention_mask_from_topk, select_topk_indices
+from ...masking_utils import build_attention_mask_from_topk, create_causal_mask, create_compression_mask
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_rope_utils import RopeParameters
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -39,6 +38,7 @@ from ...vision_utils import get_vision_attention_seqlens, get_vision_position_id
 from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWithPast
 from ..clip.modeling_clip import CLIPMLP, CLIPEncoderLayer
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts
+from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
 from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..laguna.modeling_laguna import LagunaSparseMoeBlock
 from ..llama.modeling_llama import eager_attention_forward
@@ -328,7 +328,9 @@ class MiniMaxM3VLAttention(MiniMaxM2Attention):
 
         block_indices = None
         if self.indexer is not None:
-            block_indices, topk_indices = self.indexer(hidden_states, position_embeddings, attention_mask, cache)
+            block_indices, topk_indices = self.indexer(
+                hidden_states, position_embeddings, attention_mask, cache, **kwargs
+            )
             if topk_indices is not None:
                 attention_mask = build_attention_mask_from_topk(
                     self.config, topk_indices, query_states, key_states.shape[2]
@@ -400,6 +402,7 @@ class MiniMaxM3VLIndexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch, q_len, _ = hidden_states.shape
         idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)

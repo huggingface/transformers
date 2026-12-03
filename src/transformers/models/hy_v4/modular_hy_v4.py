@@ -24,12 +24,7 @@ from huggingface_hub.dataclasses import strict
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
-from ...masking_utils import create_compression_mask
-from ...modeling_compression_utils import (
-    build_attention_mask_from_topk,
-    prepare_compression_groups,
-    select_compression_indices,
-)
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import RopeParameters
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -43,7 +38,7 @@ from ..deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4HyperHead,
     DeepseekV4UnweightedRMSNorm,
 )
-from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer
+from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer, prepare_indexer_keys, select_indexer_tokens
 from ..glm4_moe_lite.modeling_glm4_moe_lite import (
     Glm4MoeLiteForCausalLM,
     Glm4MoeLiteMLP,
@@ -222,6 +217,7 @@ class HYV4Indexer(DeepseekV32Indexer):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         batch_size, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings
@@ -240,8 +236,8 @@ class HYV4Indexer(DeepseekV32Indexer):
         q = torch.cat([q_pass, q_rot], dim=-1)  # [B, S, H, D]
         k = torch.cat([k_pass, k_rot], dim=-1).squeeze(2)  # [B, S, D]
 
-        groups, _ = prepare_compression_groups(k, attention_mask)
-        k = groups.squeeze(2)
+        # Get the raw tokens
+        k = prepare_indexer_keys(k, attention_mask)
 
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
@@ -258,7 +254,8 @@ class HYV4Indexer(DeepseekV32Indexer):
         )
         index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-        return select_compression_indices(index_scores, attention_mask, self.index_topk)
+        # Convert selection back to its token indices
+        return select_indexer_tokens(index_scores, attention_mask, self.index_topk)
 
 
 class HYV4Attention(GlmMoeDsaAttention):
@@ -314,6 +311,7 @@ class HYV4Attention(GlmMoeDsaAttention):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
         else:
             if prev_topk_indices is None:

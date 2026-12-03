@@ -23,12 +23,11 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache
 from ...configuration_utils import PreTrainedConfig
-from ...modeling_compression_utils import build_attention_mask_from_topk
-from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...masking_utils import build_attention_mask_from_topk
 from ...modeling_layers import GenericForSequenceClassification, GenericForTokenClassification
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import auto_docstring, logging
+from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ..clip.modeling_clip import CLIPMLP
 from ..deepseek_v3.modeling_deepseek_v3 import (
@@ -318,7 +317,7 @@ class AXK2Attention(DeepseekV32Attention):
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
         position_ids: torch.Tensor | None = None,
-        **kwargs: Unpack[FlashAttentionKwargs],
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch_size, seq_length = hidden_states.shape[:-1]
         query_gate_shape = (batch_size, seq_length, -1, self.qk_head_dim + self.v_head_dim)
@@ -358,6 +357,7 @@ class AXK2Attention(DeepseekV32Attention):
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             cache=cache,
+            **kwargs,
         )
 
         attention_mask = build_attention_mask_from_topk(

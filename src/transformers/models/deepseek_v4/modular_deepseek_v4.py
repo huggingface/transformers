@@ -20,12 +20,7 @@ from torch import nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
-from ...masking_utils import create_compression_mask, create_sliding_window_causal_mask
-from ...modeling_compression_utils import (
-    build_selection_mask,
-    prepare_compression_groups,
-    select_compression_indices,
-)
+from ...masking_utils import build_selection_mask, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
@@ -36,6 +31,7 @@ from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
 from ..glm.modeling_glm import rotate_half
 from ..gpt_oss.modeling_gpt_oss import eager_attention_forward
 from ..laguna.modeling_laguna import LagunaRotaryEmbedding
@@ -124,6 +120,123 @@ class DeepseekV4GroupedLinear(nn.Linear):
         x = x.reshape(-1, self.n_groups, hidden_dim).transpose(0, 1)
         y = torch.bmm(x, w).transpose(0, 1)
         return y.reshape(*input_shape, self.n_groups, -1)
+
+
+def prepare_compression_groups(
+    states: torch.Tensor,
+    attention_mask: torch.Tensor,
+    group_size: int,
+    overlap_groups: int = 0,
+    tail: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Combine retained history with incoming valid tokens. The attention mask contains
+    cumulative valid-token counts, allowing us to group tokens independently of padding.
+
+    HCA uses non-overlapping compression groups, while CSA retains the preceding group
+    alongside the current group.
+
+    Example with group_size=4:
+        Tokens:         [A, B, C, D, E, F]
+        Groups:         [ABCD, EF00]
+        Tail:           [E, F, 0, 0]
+
+    On the subsequent update:
+        Previous tail:  [E, F, 0, 0]
+        Incoming:       [G, H, I]
+        Groups:         [EFGH]
+        New tail:       [I, 0, 0, 0]
+
+    With overlap_groups=1 (CSA):
+        Tokens:         [A, B, C, D, E, F]
+        Groups:         [0000ABCD, ABCDEF00]
+        Tail:           [A, B, C, D, E, F, 0, 0]
+
+    On the subsequent update:
+        Previous tail:  [A, B, C, D, E, F, 0, 0]
+        Incoming:       [G, H, I]
+        Groups:         [ABCDEFGH]
+        New tail:       [E, F, G, H, I, 0, 0, 0]
+
+    Output shapes:
+        - Groups `(batch_size, ceil(seq_length / group_size), (1 + overlap_groups) * group_size, dim)`
+        - Tails `(batch_size, (1 + overlap_groups) * group_size, dim)`
+
+    NOTE:
+        - We keep incomplete groups into uniform shapes across the batch (unused slots == 0).
+          They will be filtered out later on during attention or in `select_compression_indices`.
+        - Packed sequences are not supported.
+    """
+    if attention_mask.ndim == 1:
+        raise NotImplementedError("Packed compression is not supported.")
+
+    batch_size, seq_length, dim = states.shape
+    device = states.device
+
+    num_candidates = (seq_length + group_size - 1) // group_size
+
+    counts = attention_mask[:, -(seq_length + 1) :]
+    history_length = (1 + overlap_groups) * group_size
+
+    past_groups = counts[:, :1] // group_size
+    new_groups = counts[:, -1:] // group_size - past_groups
+
+    if tail is None:
+        window = states.new_zeros(batch_size, history_length + num_candidates * group_size, dim)
+    else:
+        window = F.pad(tail, (0, 0, 0, num_candidates * group_size))
+
+    # Append valid tokens without overwriting retained history
+    slots = (counts[:, 1:] - 1 - (past_groups - overlap_groups) * group_size).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    window.scatter_add_(
+        1,
+        slots[..., None].expand_as(states),
+        states.masked_fill(~valid[..., None], 0),
+    )
+
+    # Ordinary and overlapping compression differ only in window width
+    groups = window.unfold(1, history_length, group_size).transpose(-1, -2)
+
+    batch_indices = torch.arange(batch_size, device=device)
+    tail = groups[batch_indices, new_groups.squeeze(1)]
+
+    return groups[:, :-1], tail
+
+
+def select_compression_indices(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+) -> torch.Tensor:
+    """
+    Select causal groups, excluding incomplete groups.
+    The budget counts compressed entries rather than individual tokens, as attention
+    is performed directly over the compressed KV states.
+
+    Example with group_size=2 and budget=1:
+        Tokens:             [A, B, C, D, E]
+        Cumulative mask:    [0, 1, 2, 3, 4, 5]
+        Complete groups:    [AB, CD]
+        Incomplete group:   [E0]
+        Selected group:     1 [CD]
+        Final selection:    [1]
+
+    Unavailable selections are represented by -1.
+    """
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # Only complete groups are visible
+    complete_groups = query_counts // group_size
+
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    scores = scores.masked_fill(candidates >= complete_groups, float("-inf"))
+
+    return select_topk_indices(scores, budget)
 
 
 def compress_kv(
@@ -231,6 +344,7 @@ class DeepseekV4Indexer(nn.Module):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.LongTensor:
         batch, seq_length, _ = hidden_states.shape
         tail = cache.get_compression_tail(self.layer_idx) if cache is not None else None
@@ -263,9 +377,7 @@ class DeepseekV4Indexer(nn.Module):
         q = apply_rotary_pos_emb(q, cos, sin).transpose(1, 2)
 
         scores = self.scorer(q, kv, hidden_states)
-        return select_compression_indices(
-            scores, attention_mask, self.index_topk, group_size=self.compress_rate, return_groups=True
-        )
+        return select_compression_indices(scores, attention_mask, self.index_topk, group_size=self.compress_rate)
 
 
 class DeepseekV4Compressor(nn.Module):
@@ -312,6 +424,7 @@ class DeepseekV4Compressor(nn.Module):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         seq_length = hidden_states.shape[1]
         tail = cache.get_compression_tail(self.layer_idx, name="compressor") if cache is not None else None
@@ -341,7 +454,7 @@ class DeepseekV4Compressor(nn.Module):
             )
 
         if self.indexer is not None:
-            topk_indices = self.indexer(hidden_states, q_residual, position_ids, attention_mask, cache)
+            topk_indices = self.indexer(hidden_states, q_residual, position_ids, attention_mask, cache, **kwargs)
             block_mask = build_selection_mask(topk_indices, kv.shape[1])
         else:
             # HCA attends to every completed group.
@@ -417,6 +530,7 @@ class DeepseekV4Attention(nn.Module):
                 position_ids,
                 attention_mask["compression"],
                 cache,
+                **kwargs,
             )
             kv = torch.cat([kv, compressed_kv], dim=2)
 
