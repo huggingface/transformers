@@ -3606,7 +3606,7 @@ class ModelTesterMixin(
                 sub_config = getattr(config, key)
                 if "Timm" in sub_config.__class__.__name__:
                     return True
-                if has_timm_config(sub_config):
+                if sub_config is not None and has_timm_config(sub_config):
                     return True
             return False
 

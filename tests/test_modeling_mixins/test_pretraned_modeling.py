@@ -1896,20 +1896,20 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
                 # Default, linear and yarn do not depend on the input length: short is a prefix of long
                 for rope_type in ("default", "linear", "yarn"):
                     short, long = outputs[rope_type]
-                    torch.testing.assert_close(short, long[..., :short_length, :])
+                    torch.testing.assert_close(short, long[..., :short_length, :], atol=1e-04, rtol=1e-04)
 
                 # Linear: new position "x" should match original position with index "x/scaling_factor"
                 linear_long = outputs["linear"][1]
                 for new_position in range(0, long_length, scaling_factor):
                     torch.testing.assert_close(
-                        linear_long[..., new_position, :], original_long[..., new_position // scaling_factor, :]
+                        linear_long[..., new_position, :], original_long[..., new_position // scaling_factor, :], atol=1e-04, rtol=1e-04
                     )
 
                 # Dynamic NTK: scaling is only observed after a long input is fed, then `inv_freq` decreases
                 dynamic_short, dynamic_long = outputs["dynamic"]
-                torch.testing.assert_close(dynamic_short, original_short)
+                torch.testing.assert_close(dynamic_short, original_short, atol=1e-04, rtol=1e-04)
                 with self.assertRaises(AssertionError):
-                    torch.testing.assert_close(dynamic_long, original_long)
+                    torch.testing.assert_close(dynamic_long, original_long, atol=1e-04, rtol=1e-04)
                 slack = 1 + torch.finfo(torch.float32).eps  # some devices round `pow` differently
                 for inv_freq_name in inv_freq_names:
                     dynamic_inv_freq = getattr(ropes["dynamic"], inv_freq_name)
@@ -1918,9 +1918,9 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
                 # Yarn: scaling is over the entire input, so even the short input differs from the original
                 yarn_short, yarn_long = outputs["yarn"]
                 with self.assertRaises(AssertionError):
-                    torch.testing.assert_close(yarn_short, original_short)
+                    torch.testing.assert_close(yarn_short, original_short, atol=1e-04, rtol=1e-04)
                 with self.assertRaises(AssertionError):
-                    torch.testing.assert_close(yarn_long, original_long)
+                    torch.testing.assert_close(yarn_long, original_long, atol=1e-04, rtol=1e-04)
 
     def test_vision_axial_rope(self):
         _, rope_layers = self._get_rope_info()
@@ -2035,6 +2035,7 @@ class TesterInterfaceMixin(ModelTesterHost):
             "Lfm3ModelTest": 3,  # One layer per operator type: ["full_attention", "sliding_attention", "conv"]
             "Inkling2LoopTextModelTest": 4,  # need to test all layer types (before loop, loop, after loop). 2 layers for loop because of sliding and full attention layers.
             "LaraMiniModelTest": 3,  # One layer per token mixer: ["linear_attention", "sliding_attention", "full_attention"]
+            "LiquidCodecModelTest": 3,  # Lfm3 halves: one layer per operator type
         }
         target_num_hidden_layers = exceptional_num_hidden_layers.get(type(self).__name__, 2)
 

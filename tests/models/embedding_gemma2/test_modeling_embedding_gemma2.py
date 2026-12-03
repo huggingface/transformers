@@ -415,13 +415,9 @@ class EmbeddingGemma2ModelTest(ModelTesterMixin, unittest.TestCase):
 
     def _check_video_features_shape(self, model_class, config, inputs_dict, outputs):
         last_hidden_state_shape = outputs.last_hidden_state.shape
-        batch_size = inputs_dict["pixel_values_videos"].shape[0]
-        output_length = inputs_dict["pixel_values_videos"].shape[-2] // (config.vision_config.pooling_kernel_size**2)
-        k_squared = int((inputs_dict["video_position_ids"].shape[1] // output_length) ** 0.5) ** 2
-        batch_size *= inputs_dict["video_position_ids"].shape[1] // k_squared
         self.assertEqual(
             last_hidden_state_shape[0],
-            batch_size,
+            inputs_dict["pixel_values_videos"].shape[0],
             f"batch_size mismatch, full shape: {last_hidden_state_shape}",
         )
         hidden_size = config.vision_config.hidden_size
