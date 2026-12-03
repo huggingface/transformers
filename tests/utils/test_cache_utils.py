@@ -22,6 +22,7 @@ from parameterized import parameterized
 
 from transformers import set_seed
 from transformers.generation.configuration_utils import ALL_CACHE_IMPLEMENTATIONS
+from transformers.models.deepseek_v4.modeling_deepseek_v4 import prepare_compression_groups
 from transformers.testing_utils import (
     CaptureStderr,
     Expectations,
@@ -914,7 +915,7 @@ class CacheTest(unittest.TestCase):
 
         self.assertIsNone(cache.get_compression_tail(1))
         self.assertIsNone(cache.get_compression_tail(1, name="compressor"))
-        self.assertFalse(cache.is_croppable)
+        self.assertTrue(cache.is_croppable)
 
         cached = cache.update_compressed_states(states, 1, attention_mask, 4, group_size=2, tail=tail)
         compressed = cache.update_compressed_states(
@@ -2389,6 +2390,8 @@ class SyntheticCacheTest(unittest.TestCase):
 ALL_DYNAMIC_LAYERS = (
     DynamicLayer,
     DynamicSlidingWindowLayer,
+    DynamicCompressedLayer,
+    DynamicSlidingWindowCompressedLayer,
     LinearAttentionLayer,
     LinearAttentionAndFullAttentionLayer,
     LinearAttentionAndSlidingWindowAttentionLayer,
@@ -2401,16 +2404,18 @@ class CacheCroppingTests(unittest.TestCase):
     conv_kernel_size = 4
     attention_shape = (2, 32, 45, 32)
     conv_state_shape = (2, 32, 45)
+    compression_state_shape = (2, 45, 32)
 
     def test_crop_with_past(self):
         """Test that `crop` works correctly for all general layer classes, even with past recording activated"""
         keys = torch.rand(*self.attention_shape)
         values = torch.rand(*self.attention_shape)
         conv_states = torch.rand(*self.conv_state_shape)
+        compression_states = torch.rand(*self.compression_state_shape)
+        attention_mask = torch.arange(self.seq_len + 1).expand(compression_states.shape[0], -1)
 
         layer_kwargs = {"sliding_window": self.sliding_window}
         for layer_cls in ALL_DYNAMIC_LAYERS:
-            print(layer_cls)
             layer = layer_cls(**layer_kwargs)
             # Trigger the recall of states
             if hasattr(layer, "activate_past_recording"):
@@ -2422,6 +2427,9 @@ class CacheCroppingTests(unittest.TestCase):
             # Update the conv part if any
             if hasattr(layer, "update_conv_state"):
                 layer.update_conv_state(conv_states=conv_states, conv_kernel_size=self.conv_kernel_size)
+            # Update the compression part if any
+            if hasattr(layer, "update_compressed_states"):
+                layer.update_compressed_states(compression_states, attention_mask, self.seq_len)
 
             # Make sure we recall all states correctly even for sliding/linear attention
             if hasattr(layer, "keys"):
@@ -2429,6 +2437,8 @@ class CacheCroppingTests(unittest.TestCase):
                 self.assertEqual(layer.values.shape[-2], self.seq_len)
             if hasattr(layer, "conv_states"):
                 self.assertEqual(layer.conv_states[0].shape[-1], self.seq_len)
+            if hasattr(layer, "compressed_states"):
+                self.assertEqual(layer.compressed_states["indexer"].shape[1], self.seq_len)
 
             # Crop the layer
             layer.crop(-3)
@@ -2450,12 +2460,17 @@ class CacheCroppingTests(unittest.TestCase):
             if hasattr(layer, "conv_states"):
                 self.assertEqual(layer.conv_states[0].shape[-1], self.conv_kernel_size)
                 self.assertTrue((layer.conv_states[0] == conv_states[..., -self.conv_kernel_size - 3 : -3]).all())
+            if hasattr(layer, "compressed_states"):
+                self.assertEqual(layer.compressed_states["indexer"].shape[1], self.seq_len - 3)
+                self.assertTrue((layer.compressed_states["indexer"] == compression_states[:, :-3]).all())
 
     def test_crop_with_zero_still_shrink_states(self):
         """Test that `crop` shrinks state size if called with `0`"""
         keys = torch.rand(*self.attention_shape)
         values = torch.rand(*self.attention_shape)
         conv_states = torch.rand(*self.conv_state_shape)
+        compression_states = torch.rand(*self.compression_state_shape)
+        attention_mask = torch.arange(self.seq_len + 1).expand(compression_states.shape[0], -1)
 
         layer_kwargs = {"sliding_window": self.sliding_window}
         for layer_cls in ALL_DYNAMIC_LAYERS:
@@ -2470,6 +2485,9 @@ class CacheCroppingTests(unittest.TestCase):
             # Update the conv part if any
             if hasattr(layer, "update_conv_state"):
                 layer.update_conv_state(conv_states=conv_states, conv_kernel_size=self.conv_kernel_size)
+            # Update the compression part if any
+            if hasattr(layer, "update_compressed_states"):
+                layer.update_compressed_states(compression_states, attention_mask, self.seq_len)
 
             # Make sure we recall all states correctly even for sliding/linear attention
             if hasattr(layer, "keys"):
@@ -2477,8 +2495,10 @@ class CacheCroppingTests(unittest.TestCase):
                 self.assertEqual(layer.values.shape[-2], self.seq_len)
             if hasattr(layer, "conv_states"):
                 self.assertEqual(layer.conv_states[0].shape[-1], self.seq_len)
+            if hasattr(layer, "compressed_states"):
+                self.assertEqual(layer.compressed_states["indexer"].shape[1], self.seq_len)
 
-            # Should not crop the
+            # Should not crop the sequence
             layer.crop(0)
 
             # Make sure we cropped correctly, and restricted length correctly
@@ -2498,12 +2518,17 @@ class CacheCroppingTests(unittest.TestCase):
             if hasattr(layer, "conv_states"):
                 self.assertEqual(layer.conv_states[0].shape[-1], self.conv_kernel_size)
                 self.assertTrue((layer.conv_states[0] == conv_states[..., -self.conv_kernel_size :]).all())
+            if hasattr(layer, "compressed_states"):
+                self.assertEqual(layer.compressed_states["indexer"].shape[1], self.seq_len)
+                self.assertTrue((layer.compressed_states["indexer"] == compression_states).all())
 
     def test_crop_outside_range(self):
         """Test that `crop` is correct outside of the range"""
         keys = torch.rand(*self.attention_shape)
         values = torch.rand(*self.attention_shape)
         conv_states = torch.rand(*self.conv_state_shape)
+        compression_states = torch.rand(*self.compression_state_shape)
+        attention_mask = torch.arange(self.seq_len + 1).expand(compression_states.shape[0], -1)
 
         layer_kwargs = {"sliding_window": self.sliding_window}
         for layer_cls in ALL_DYNAMIC_LAYERS:
@@ -2518,6 +2543,9 @@ class CacheCroppingTests(unittest.TestCase):
             # Update the conv part if any
             if hasattr(layer, "update_conv_state"):
                 layer.update_conv_state(conv_states=conv_states, conv_kernel_size=self.conv_kernel_size)
+            # Update the compression part if any
+            if hasattr(layer, "update_compressed_states"):
+                layer.update_compressed_states(compression_states, attention_mask, self.seq_len)
 
             # Make sure we recall all states correctly even for sliding/linear attention
             if hasattr(layer, "keys"):
@@ -2525,6 +2553,8 @@ class CacheCroppingTests(unittest.TestCase):
                 self.assertEqual(layer.values.shape[-2], self.seq_len)
             if hasattr(layer, "conv_states"):
                 self.assertEqual(layer.conv_states[0].shape[-1], self.seq_len)
+            if hasattr(layer, "compressed_states"):
+                self.assertEqual(layer.compressed_states["indexer"].shape[1], self.seq_len)
 
             # Crop more than what we have stored
             layer.crop(-self.seq_len - 1)
@@ -2535,6 +2565,8 @@ class CacheCroppingTests(unittest.TestCase):
                 self.assertEqual(layer.values.numel(), 0)
             if hasattr(layer, "conv_states"):
                 self.assertEqual(layer.conv_states[0].numel(), 0)
+            if hasattr(layer, "compressed_states"):
+                self.assertEqual(layer.compressed_states["indexer"].numel(), 0)
 
     def test_crop_with_positive_value_raises(self):
         """Test that `crop` raises when used with a positive value"""
@@ -2553,7 +2585,12 @@ class CacheCroppingTests(unittest.TestCase):
         values = torch.rand(*self.attention_shape)
         # `max_cache_len <= sliding_window`, so the sliding layer never slides and stays croppable
         layer_kwargs = {"max_cache_len": self.seq_len, "sliding_window": self.seq_len}
-        for layer_cls in (StaticLayer, StaticSlidingWindowLayer):
+        for layer_cls in (
+            StaticLayer,
+            StaticSlidingWindowLayer,
+            StaticCompressedLayer,
+            StaticSlidingWindowCompressedLayer,
+        ):
             layer = layer_cls(**layer_kwargs)
             self.assertTrue(layer.is_croppable)
 
@@ -2646,3 +2683,116 @@ class CacheCroppingTests(unittest.TestCase):
         self.assertEqual(kv_length, sliding_window)
         self.assertEqual(returned_keys.shape[-2], kv_length)
         self.assertEqual(returned_keys[0, 0, :, 0].tolist(), [2.0, 3.0, 4.0, 5.0])
+
+    @parameterized.expand(
+        [
+            ("dynamic", 1, 0),
+            ("dynamic", 4, 0),
+            ("static", 1, 0),
+            ("static", 4, 0),
+            ("dynamic_sliding", 4, 0),
+            ("dynamic_sliding", 4, 1),
+            ("static_sliding", 4, 0),
+            ("static_sliding", 4, 1),
+            ("static_sliding", 4, 1, 44),
+        ]
+    )
+    def test_crop_compressed_states(self, cache_implementation, group_size, overlap_groups, sliding_window=None):
+        """Test that `crop` restores compressed states and the incomplete group."""
+        layer_cls = {
+            "dynamic": DynamicCompressedLayer,
+            "static": StaticCompressedLayer,
+            "dynamic_sliding": DynamicSlidingWindowCompressedLayer,
+            "static_sliding": StaticSlidingWindowCompressedLayer,
+        }[cache_implementation]
+        sliding_window = sliding_window or self.sliding_window
+        layer = layer_cls(max_cache_len=self.seq_len, sliding_window=sliding_window)
+        self.assertTrue(layer.is_croppable)
+
+        states = torch.rand(*self.compression_state_shape)
+        history_length = (1 + overlap_groups) * group_size
+        streams = {"indexer": 1, "compressor": 2} if overlap_groups else {"indexer": 1}
+
+        def update(layer, states):
+            query_length = states.shape[1]
+            kv_length, kv_offset = layer.get_mask_sizes(query_length)
+            compression_length = getattr(layer, "max_compression_len", kv_length + kv_offset)
+            seq_length = layer.get_seq_length() + query_length
+            attention_mask = torch.arange(seq_length - compression_length, seq_length + 1).expand(states.shape[0], -1)
+
+            for name, scale in streams.items():
+                stream_states = states * scale
+                if group_size == 1:
+                    layer.update_compressed_states(stream_states, attention_mask, query_length, name=name)
+                else:
+                    groups, tail = prepare_compression_groups(
+                        stream_states,
+                        attention_mask,
+                        group_size=group_size,
+                        overlap_groups=overlap_groups,
+                        tail=layer.compression_tails.get(name),
+                    )
+                    layer.update_compressed_states(
+                        groups.mean(dim=2),
+                        attention_mask,
+                        query_length,
+                        group_size=group_size,
+                        name=name,
+                        tail=tail,
+                        groups=groups,
+                    )
+
+            returned_keys, returned_values = layer.update(states[:, None], 2 * states[:, None])
+            if layer.is_sliding:
+                self.assertEqual(returned_keys.shape[-2], kv_length)
+                self.assertEqual(returned_values.shape[-2], kv_length)
+
+        def check_states(states):
+            seq_length = states.shape[1]
+            num_groups = seq_length // group_size
+
+            # Only completed groups need to match, incomplete groups are overwritten on the next update
+            padded = torch.nn.functional.pad(states, (0, 0, overlap_groups * group_size, 0))
+            expected = padded[:, : num_groups * group_size + overlap_groups * group_size]
+            expected = expected.unfold(1, history_length, group_size).mean(dim=-1)
+
+            for name, scale in streams.items():
+                torch.testing.assert_close(layer.compressed_states[name][:, :num_groups], expected * scale)
+
+                if group_size > 1:
+                    remaining = padded[:, num_groups * group_size :]
+                    tail = torch.zeros(states.shape[0], history_length, states.shape[-1])
+                    tail[:, : remaining.shape[1]] = remaining
+                    torch.testing.assert_close(layer.compression_tails[name], tail * scale)
+
+            self.assertEqual(layer.get_seq_length(), seq_length)
+            self.assertFalse(layer.compression_history)
+
+            if layer.is_sliding:
+                # Static layers retain the full window, dynamic layers retain window - 1
+                window = sliding_window - int(cache_implementation == "dynamic_sliding")
+                live_length = min(seq_length, window)
+                expected_kv = states[:, None, -live_length:, :]
+                torch.testing.assert_close(layer.keys[..., :live_length, :], expected_kv)
+                torch.testing.assert_close(layer.values[..., :live_length, :], 2 * expected_kv)
+
+            if cache_implementation == "static_sliding":
+                self.assertFalse(layer.keys_history)
+                self.assertFalse(layer.values_history)
+
+        # Prefill, then draft across two forwards
+        update(layer, states[:, :-6])
+        layer.activate_past_recording()
+        update(layer, states[:, -6:-2])
+        update(layer, states[:, -2:])
+
+        # Crop across both a forward boundary and a compression group boundary
+        layer.crop(-3)
+        check_states(states[:, :-3])
+
+        # The next updates should correctly reuse the restored tail and KV write offset
+        new_states = torch.rand(states.shape[0], 3, states.shape[-1])
+        update(layer, new_states[:, :1])
+        update(layer, new_states[:, 1:])
+        layer.crop(0)
+        check_states(torch.cat((states[:, :-3], new_states), dim=1))

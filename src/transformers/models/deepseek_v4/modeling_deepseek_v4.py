@@ -331,7 +331,7 @@ def compress_kv(
     attention_mask: torch.Tensor,
     tail: torch.Tensor | None = None,
     overlap_groups: int = 0,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pool projected KV states and return the compressed entries, RoPE positions and new tail."""
     seq_length = kv.shape[1]
     group_size = position_bias.shape[0]
@@ -360,7 +360,7 @@ def compress_kv(
         gate = torch.cat((gate_a, gate_b[:, :, group_size:]), dim=2)
 
     compressed = (kv * gate.softmax(dim=2, dtype=torch.float32).to(kv.dtype)).sum(dim=2)
-    return compressed, positions, tail
+    return compressed, positions, tail, groups
 
 
 class DeepseekV4Indexer(nn.Module):
@@ -411,7 +411,7 @@ class DeepseekV4Indexer(nn.Module):
         batch, seq_length, _ = hidden_states.shape
         tail = cache.get_compression_tail(self.layer_idx) if cache is not None else None
 
-        kv, positions, tail = compress_kv(
+        kv, positions, tail, groups = compress_kv(
             self.kv_proj(hidden_states),
             self.gate_proj(hidden_states),
             self.position_bias,
@@ -425,7 +425,13 @@ class DeepseekV4Indexer(nn.Module):
 
         if cache is not None:
             kv = cache.update_compressed_states(
-                kv, self.layer_idx, attention_mask, seq_length, group_size=self.compress_rate, tail=tail
+                kv,
+                self.layer_idx,
+                attention_mask,
+                seq_length,
+                group_size=self.compress_rate,
+                tail=tail,
+                groups=groups,
             )
 
         cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type="compress")
@@ -485,7 +491,7 @@ class DeepseekV4Compressor(nn.Module):
         seq_length = hidden_states.shape[1]
         tail = cache.get_compression_tail(self.layer_idx, name="compressor") if cache is not None else None
 
-        kv, positions, tail = compress_kv(
+        kv, positions, tail, groups = compress_kv(
             self.kv_proj(hidden_states),
             self.gate_proj(hidden_states),
             self.position_bias,
@@ -506,6 +512,7 @@ class DeepseekV4Compressor(nn.Module):
                 group_size=self.compress_rate,
                 name="compressor",
                 tail=tail,
+                groups=groups,
             )
 
         if self.indexer is not None:

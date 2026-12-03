@@ -539,6 +539,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
 
             attention_mask = build_attention_mask_from_topk(

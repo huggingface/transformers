@@ -729,9 +729,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         # - assisted_decoding does not support `use_cache = False`
         # - assisted_decoding does not support `batch_size > 1`
 
-        if self.is_compression_based:
-            self.skipTest(reason="Indexer support with assisted decoding is not supported for now")
-
         for model_class in self.all_generative_model_classes:
             # Set seed for deterministic test - ensures reproducible model initialization and inputs
             set_seed(42)
@@ -907,9 +904,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         # In this test we don't check assisted vs non-assisted output -- seeded assisted decoding with sample will not
         # match sample for the same seed, as the forward pass does not return the exact same logits (due to matmul with
         # different shapes, see https://github.com/huggingface/transformers/issues/25420#issuecomment-1775317535).
-
-        if self.is_compression_based:
-            self.skipTest(reason="Indexer support with assisted decoding is not supported for now")
 
         for model_class in self.all_generative_model_classes:
             # enable cache

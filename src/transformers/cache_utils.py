@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections import UserDict
+from collections import UserDict, defaultdict
 from collections.abc import Iterable
 
 import torch
@@ -332,12 +332,16 @@ class DynamicCompressedLayer(DynamicLayer):
     Note that an incomplete pool as in the first case will not be selected at the end.
     """
 
-    is_croppable = False  # compression makes this impossible or we would need to track full raw states
-
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.compressed_states = {}
         self.compression_tails = {}
+        self.record_past = False
+        self.compression_history = defaultdict(list)
+
+    def activate_past_recording(self, **kwargs):
+        """Retain raw compression candidates until the next crop."""
+        self.record_past = True
 
     def update_compressed_states(
         self,
@@ -347,6 +351,7 @@ class DynamicCompressedLayer(DynamicLayer):
         group_size: int = 1,
         name: str = "indexer",
         tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Store compressed candidates after the previously completed groups and retain the new tail.
@@ -359,7 +364,13 @@ class DynamicCompressedLayer(DynamicLayer):
 
         Note that incomplete groups can be overwritten, but completed groups are never overwritten.
         If no tail is provided, the previous tail is left unchanged.
+        When recording the past, `groups` contains the raw candidates before pooling.
         """
+
+        if self.record_past and tail is not None:
+            counts = attention_mask[:, -(query_length + 1) :].clone()
+            raw_groups = torch.cat((groups, tail[:, None]), dim=1)
+            self.compression_history[name].append((group_size, counts, raw_groups))
 
         if tail is not None:
             self.compression_tails[name] = tail
@@ -387,8 +398,47 @@ class DynamicCompressedLayer(DynamicLayer):
 
         return compressed
 
+    def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore the incomplete group."""
+        if tokens_to_remove >= 0:
+            super().crop(tokens_to_remove)
+            self.compression_history.clear()
+            return
+
+        length = max(self.get_seq_length() + tokens_to_remove, 0)
+        for name, compressed in self.compressed_states.items():
+            if name not in self.compression_tails:
+                self.compressed_states[name] = compressed[:, :length]
+                continue
+
+            # Find the forward containing the accepted boundary.
+            remaining = abs(tokens_to_remove)
+            for group_size, counts, raw_groups in reversed(self.compression_history[name]):
+                if remaining < counts.shape[1]:
+                    break
+                remaining -= counts.shape[1] - 1
+            else:
+                raise RuntimeError("Cannot crop compressed states beyond the recorded history.")
+
+            accepted_counts = counts[:, -remaining - 1]
+            group_indices = accepted_counts // group_size - counts[:, 0] // group_size
+            batch_indices = torch.arange(counts.shape[0], device=counts.device)
+            tail = raw_groups[batch_indices, group_indices]
+
+            # Preserve overlapping history and clear rejected tokens.
+            slots = torch.arange(group_size - tail.shape[1], group_size, device=tail.device)
+            rejected = slots >= (accepted_counts % group_size)[:, None]
+            self.compression_tails[name] = tail.masked_fill(rejected[..., None], 0)
+
+            capacity = (length + group_size - 1) // group_size
+            self.compressed_states[name] = compressed[:, :capacity]
+
+        super().crop(tokens_to_remove)
+        self.compression_history.clear()
+
     def reset(self):
         super().reset()
+        self.compression_history.clear()
         self.compressed_states.clear()
         self.compression_tails.clear()
 
@@ -707,12 +757,21 @@ class StaticCompressedLayer(StaticLayer):
     Note that incomplete pools and unoccupied entries will not be selected at the end.
     """
 
-    is_croppable = False  # compression makes this impossible or we would need to track full raw states
-
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.compressed_states = {}
         self.compression_tails = {}
+        self.record_past = False
+        self.compression_history = defaultdict(list)
+
+    def activate_past_recording(self, **kwargs):
+        """Retain raw compression candidates until the next crop."""
+        self.record_past = True
+
+    @property
+    def is_compileable(self) -> bool:
+        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
+        return not self.record_past
 
     def update_compressed_states(
         self,
@@ -722,6 +781,7 @@ class StaticCompressedLayer(StaticLayer):
         group_size: int = 1,
         name: str = "indexer",
         tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Store compressed candidates after the previously completed groups and retain the new tail.
@@ -734,7 +794,13 @@ class StaticCompressedLayer(StaticLayer):
 
         Both compressed states and tails are updated in-place once initialized to preserve static addresses.
         If no tail is provided, the previous tail is left unchanged.
+        When recording the past, `groups` contains the raw candidates before pooling.
         """
+
+        if self.record_past and tail is not None:
+            counts = attention_mask[:, -(query_length + 1) :].clone()
+            raw_groups = torch.cat((groups, tail[:, None]), dim=1)
+            self.compression_history[name].append((group_size, counts, raw_groups))
 
         if tail is not None:
             if name not in self.compression_tails:
@@ -767,8 +833,41 @@ class StaticCompressedLayer(StaticLayer):
 
         return compressed
 
+    def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore the incomplete group."""
+        if tokens_to_remove >= 0:
+            super().crop(tokens_to_remove)
+            self.compression_history.clear()
+            return
+
+        # Streams without a tail do not need to be restored, as stale states
+        # are masked out and overwritten on the next update.
+        for name in self.compression_tails:
+            # Find the forward containing the accepted boundary.
+            remaining = -tokens_to_remove
+            for group_size, counts, raw_groups in reversed(self.compression_history[name]):
+                if remaining < counts.shape[1]:
+                    break
+                remaining -= counts.shape[1] - 1
+            else:
+                raise RuntimeError("Cannot crop compressed states beyond the recorded history.")
+
+            accepted_counts = counts[:, -remaining - 1]
+            group_indices = accepted_counts // group_size - counts[:, 0] // group_size
+            batch_indices = torch.arange(counts.shape[0], device=counts.device)
+            tail = raw_groups[batch_indices, group_indices]
+
+            # Preserve overlapping history and clear rejected tokens.
+            slots = torch.arange(group_size - tail.shape[1], group_size, device=tail.device)
+            rejected = slots >= (accepted_counts % group_size)[:, None]
+            self.compression_tails[name].copy_(tail.masked_fill(rejected[..., None], 0))
+
+        super().crop(tokens_to_remove)
+        self.compression_history.clear()
+
     def reset(self):
         super().reset()
+        self.compression_history.clear()
 
         for stream in (self.compressed_states, self.compression_tails):
             for tensor in stream.values():
@@ -790,7 +889,53 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
 
     def __init__(self, max_cache_len, **kwargs):
         super().__init__(max_cache_len=max_cache_len, **kwargs)
+        self._is_croppable = True  # Override SWA flag
         self.max_compression_len = max_cache_len
+        self.keys_history = []
+        self.values_history = []
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.record_past:
+            # Keep the initial window and all subsequent states until crop
+            if not self.keys_history and self.is_initialized:
+                length = min(self.get_seq_length(), self.max_cache_len)
+                self.keys_history.append(self.keys[..., :length, :].clone())
+                self.values_history.append(self.values[..., :length, :].clone())
+
+            self.keys_history.append(key_states.clone())
+            self.values_history.append(value_states.clone())
+
+        return super().update(key_states, value_states, *args, **kwargs)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore the sliding window."""
+        length = self.get_seq_length()
+        kv_length = min(length + tokens_to_remove, self.max_cache_len)
+
+        if tokens_to_remove < 0 and length > self.max_cache_len and kv_length > 0:
+            start = tokens_to_remove - kv_length
+            if sum(keys.shape[-2] for keys in self.keys_history) < -start:
+                raise RuntimeError("Cannot crop sliding window states beyond the recorded history.")
+
+            keys = torch.cat(self.keys_history, dim=-2)
+            values = torch.cat(self.values_history, dim=-2)
+
+            self.keys[..., :kv_length, :].copy_(keys[..., start:tokens_to_remove, :])
+            self.values[..., :kv_length, :].copy_(values[..., start:tokens_to_remove, :])
+
+        super().crop(tokens_to_remove)
+
+        # Restore the tensor write offset if we cropped below the window
+        self.cumulative_length.fill_(self.get_seq_length())
+        self.keys_history.clear()
+        self.values_history.clear()
+
+    def reset(self):
+        super().reset()
+        self.keys_history.clear()
+        self.values_history.clear()
 
 
 class BaseQuantizedLayer(DynamicLayer):
@@ -1198,6 +1343,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         be able to `crop` later: the conv states then grow, and they are assigned instead of copied in place, so they lose their
         static address and may alias a cudagraph output.
         """
+        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
         return not self.record_past
 
     def activate_past_recording(self, recurrent_states_to_keep: int = 0):
@@ -1485,6 +1631,10 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         LinearAttentionLayer.reset(self)
         StaticLayer.reset(self)
 
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticLayer.crop(self, tokens_to_remove)
+
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
         LinearAttentionLayer.reorder_cache(self, beam_idx)
@@ -1511,6 +1661,10 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         StaticSlidingWindowLayer.reset(self)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticSlidingWindowLayer.crop(self, tokens_to_remove)
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
@@ -1743,12 +1897,13 @@ class Cache:
         group_size: int = 1,
         name: str = "indexer",
         tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Updates the compressed states and optional tail for the given layer and stream."""
         layer = self.layers[layer_idx]
         if not isinstance(layer, (DynamicCompressedLayer, StaticCompressedLayer)):
             raise ValueError(f"Cannot update compressed states for non-compressed layer {layer_idx}.")
-        return layer.update_compressed_states(states, attention_mask, query_length, group_size, name, tail)
+        return layer.update_compressed_states(states, attention_mask, query_length, group_size, name, tail, groups)
 
     def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> torch.Tensor | None:
         """Returns the conv state `state_idx` for the layer `layer_idx`, or None if the layer is not initialized.
@@ -2471,7 +2626,6 @@ class EncoderDecoderCache(Cache):
         """
         Remove `tokens_to_remove` tokens from the current cache layer.
         """
-        self.check_dynamic_cache(self.crop.__name__)
         self.self_attention_cache.crop(tokens_to_remove)
 
     def batch_repeat_interleave(self, repeats: int):

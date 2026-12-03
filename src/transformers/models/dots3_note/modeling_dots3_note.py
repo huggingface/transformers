@@ -334,6 +334,7 @@ class Dots3NoteTextIndexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         """
         Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA).
@@ -682,6 +683,7 @@ class Dots3NoteTextAttention(nn.Module):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
 
             attention_mask = build_attention_mask_from_topk(

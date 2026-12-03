@@ -969,7 +969,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
 
         if cache is not None:
             k = cache.update_compressed_states(
-                k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail
+                k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
         # Score groups of tokens
