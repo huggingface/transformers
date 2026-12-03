@@ -782,14 +782,23 @@ def _run_openvino_decompositions(exported_program: ExportedProgram) -> ExportedP
     graph OV actually decodes — ``convert_model(exported_program)`` would re-run decompositions
     internally, regenerating node names and silently discarding those fixes. OpenVINO 2026.5
     dropped this pass and converts the raw graph, which its frontend can't (e.g. `tensor_split`
-    by symbolic indices), so we keep decomposing to core ATen, with SDPA left whole (decomposed,
-    it becomes the device-specific `_scaled_dot_product_*_attention` kernels) and `linear` too
-    (decomposed, it adds a reshape on each side of its matmul).
+    by symbolic indices), so we keep decomposing to core ATen, leaving whole the ops whose
+    decompositions it can't convert or that would bloat the graph: SDPA (into device-specific
+    `_scaled_dot_product_*_attention` kernels), `rms_norm` (into `_fused_rms_norm` on CUDA),
+    `col2im` (into `index_put` with `None` indices), `repeat_interleave` (into its `Tensor`
+    overload) and `linear` (a reshape on each side of its matmul).
     """
     decomp_table = CustomDecompTable()
     if is_openvino_greater_or_equal("2026.5", accept_dev=True):
-        decomp_table.pop(torch.ops.aten.scaled_dot_product_attention.default, None)
-        decomp_table.pop(torch.ops.aten.linear.default, None)
+        for op in (
+            torch.ops.aten.scaled_dot_product_attention.default,
+            torch.ops.aten.rms_norm.default,
+            torch.ops.aten.col2im.default,
+            torch.ops.aten.repeat_interleave.self_int,
+            torch.ops.aten.repeat_interleave.self_Tensor,
+            torch.ops.aten.linear.default,
+        ):
+            decomp_table.pop(op, None)
     else:
         for op in ops_to_not_decompose():
             decomp_table.pop(op, None)
