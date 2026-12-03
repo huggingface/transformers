@@ -424,6 +424,32 @@ class Wav2Vec2ModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
 
+    def test_output_attention_mask(self):
+        config, inputs, _ = self.model_tester.prepare_config_and_inputs()
+        inputs = inputs[:3]
+        valid_samples = inputs.shape[1] // 2
+        attention_mask = torch.ones_like(inputs, dtype=torch.long)
+        attention_mask[1, valid_samples:] = 0
+        attention_mask[2] = 0
+
+        for adapter_kernel_size in (None, 1, 2, 3):
+            with self.subTest(adapter_kernel_size=adapter_kernel_size):
+                config.add_adapter = adapter_kernel_size is not None
+                if config.add_adapter:
+                    config.adapter_kernel_size = adapter_kernel_size
+                model = Wav2Vec2Model(config).to(torch_device).eval()
+                with torch.no_grad():
+                    output = model(
+                        inputs, attention_mask=attention_mask, output_attention_mask=True, output_hidden_states=True
+                    )
+                    valid_frames = model(inputs[1:2, :valid_samples]).last_hidden_state.shape[1]
+                expected = torch.ones_like(output.last_hidden_state[:, :, 0], dtype=torch.bool)
+                expected[1, valid_frames:] = False
+                expected[2] = False
+                torch.testing.assert_close(output.attention_mask, expected)
+                self.assertIs(output.to_tuple()[-1], output.attention_mask)
+                self.assertIs(output.to_tuple()[-2], output.hidden_states)
+
     def test_model_with_adapter(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model_with_adapter(*config_and_inputs)
