@@ -495,7 +495,6 @@ class IndicTrans2Encoder(IndicTrans2PreTrainedModel):
 
     Args:
         config: IndicTrans2Config
-        embed_tokens (nn.Embedding): output embedding
     """
 
     _can_record_outputs = {
@@ -587,7 +586,6 @@ class IndicTrans2Decoder(IndicTrans2PreTrainedModel):
 
     Args:
         config: IndicTrans2Config
-        embed_tokens (nn.Embedding): output embedding
     """
 
     _can_record_outputs = {

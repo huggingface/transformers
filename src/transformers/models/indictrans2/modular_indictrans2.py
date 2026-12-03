@@ -122,6 +122,14 @@ class IndicTrans2PreTrainedModel(M2M100PreTrainedModel):
 
 
 class IndicTrans2Encoder(M2M100Encoder):
+    """
+    Transformer encoder consisting of *config.encoder_layers* self attention layers. Each layer is a
+    [`IndicTrans2EncoderLayer`].
+
+    Args:
+        config: IndicTrans2Config
+    """
+
     # Differs from M2M100: own source embedding table of `encoder_vocab_size` and an optional `layernorm_embedding`.
     def __init__(self, config: IndicTrans2Config):
         IndicTrans2PreTrainedModel.__init__(self, config)
@@ -203,6 +211,13 @@ class IndicTrans2Encoder(M2M100Encoder):
 
 
 class IndicTrans2Decoder(M2M100Decoder):
+    """
+    Transformer decoder consisting of *config.decoder_layers* layers. Each layer is a [`IndicTrans2DecoderLayer`]
+
+    Args:
+        config: IndicTrans2Config
+    """
+
     # Differs from M2M100: own target embedding table and an optional `layernorm_embedding`.
     def __init__(self, config: IndicTrans2Config):
         IndicTrans2PreTrainedModel.__init__(self, config)

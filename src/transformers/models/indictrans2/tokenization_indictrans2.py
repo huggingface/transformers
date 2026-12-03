@@ -84,9 +84,8 @@ class IndicTrans2Tokenizer(SentencePieceBackend):
     ```python
     >>> from transformers import IndicTrans2Tokenizer
 
-    >>> tokenizer = IndicTrans2Tokenizer.from_pretrained(
-    ...     "ai4bharat/indictrans2-en-indic-dist-200M", src_lang="eng_Latn", tgt_lang="hin_Deva"
-    ... )
+    >>> checkpoint = "indictrans2-en-indic-dist-200M"  # the converted checkpoint, see the model docs
+    >>> tokenizer = IndicTrans2Tokenizer.from_pretrained(checkpoint, src_lang="eng_Latn", tgt_lang="hin_Deva")
     >>> inputs = tokenizer(["Hello ."], text_target=["नमस्ते ।"], return_tensors="pt", padding=True)
     ```"""
 

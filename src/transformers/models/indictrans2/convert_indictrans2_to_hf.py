@@ -1,4 +1,4 @@
-# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+# Copyright 2026 AI4Bharat and The HuggingFace Inc. team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -170,9 +170,7 @@ def write_model(src_root: Path, dst_root: Path) -> IndicTrans2ForConditionalGene
         state_dict["lm_head.weight"], state_dict["model.decoder.embed_tokens.weight"]
     ):
         raise ValueError("The config ties the head to the decoder embeddings, but the stored weights differ")
-    load_result = model.load_state_dict(state_dict, strict=True)
-    if load_result.missing_keys or load_result.unexpected_keys:
-        raise ValueError(f"Missing: {load_result.missing_keys}, unexpected: {load_result.unexpected_keys}")
+    model.load_state_dict(state_dict, strict=True)
 
     model.generation_config = convert_generation_config(src_root)
     model.save_pretrained(dst_root)
@@ -197,7 +195,7 @@ def prepare_destination(src_root: Path, dst_root: Path, overwrite: bool) -> None
         shutil.rmtree(dst_root)
 
 
-def write_tokenizer(src_root: Path, dst_root: Path, src_lang: str, tgt_lang: str) -> None:
+def build_tokenizer(src_root: Path, src_lang: str, tgt_lang: str) -> IndicTrans2Tokenizer:
     with open(src_root / "tokenizer_config.json", encoding="utf-8") as f:
         original = json.load(f)
     tokenizer = IndicTrans2Tokenizer(
@@ -210,8 +208,7 @@ def write_tokenizer(src_root: Path, dst_root: Path, src_lang: str, tgt_lang: str
         model_max_length=original["model_max_length"],
         clean_up_tokenization_spaces=original["clean_up_tokenization_spaces"],
     )
-    tokenizer.save_pretrained(dst_root)
-    logger.info("Tokenizer saved to %s", dst_root)
+    return tokenizer
 
 
 def main() -> None:
@@ -256,10 +253,13 @@ def main() -> None:
         default_src_lang, default_tgt_lang = default_languages(args.model_id or src_root.name)
         src_lang, tgt_lang = src_lang or default_src_lang, tgt_lang or default_tgt_lang
     dst_root = Path(args.dst_dir).resolve()
+    # Built first so a bad language code fails before anything in `dst_root` is touched.
+    tokenizer = build_tokenizer(src_root, src_lang, tgt_lang)
     prepare_destination(src_root, dst_root, args.overwrite)
 
     model = write_model(src_root, dst_root)
-    write_tokenizer(src_root, dst_root, src_lang, tgt_lang)
+    tokenizer.save_pretrained(dst_root)
+    logger.info("Tokenizer saved to %s", dst_root)
 
     # Reload to check the checkpoint round-trips without remote code.
     IndicTrans2ForConditionalGeneration.from_pretrained(dst_root)

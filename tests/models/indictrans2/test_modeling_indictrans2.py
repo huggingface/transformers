@@ -1,4 +1,4 @@
-# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+# Copyright 2026 AI4Bharat and The HuggingFace Inc. team. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -176,7 +176,8 @@ class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def _logits_slice(self, sentences, decoder_input_ids):
         inputs = self.tokenizer(sentences, padding=True, return_tensors="pt").to(torch_device)
         decoder_input_ids = torch.tensor(decoder_input_ids, device=torch_device)
-        logits = self.model(**inputs, decoder_input_ids=decoder_input_ids).logits
+        with torch.no_grad():
+            logits = self.model(**inputs, decoder_input_ids=decoder_input_ids).logits
         return inputs, logits.shape, logits[:, 1, :10].cpu()
 
     def _translate(self, inputs, num_beams, max_new_tokens):
@@ -259,7 +260,8 @@ class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         batch = self.tokenizer(EN_SENTENCES, padding=True, return_tensors="pt").to(torch_device)
         self.assertEqual(batch.input_ids[0, -1].item(), self.tokenizer.pad_token_id)
         generated_ids = self.model.generate(**batch, num_beams=1, do_sample=False, max_new_tokens=64)
-        batch_logits = self.model(**batch, decoder_input_ids=generated_ids).logits
+        with torch.no_grad():
+            batch_logits = self.model(**batch, decoder_input_ids=generated_ids).logits
 
         for i, sentence in enumerate(EN_SENTENCES):
             single = self.tokenizer(sentence, return_tensors="pt").to(torch_device)
@@ -267,5 +269,6 @@ class IndicTrans2ModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             length = single_ids.shape[1]
             self.assertListEqual(single_ids[0].tolist(), generated_ids[i, :length].tolist())
             self.assertTrue(generated_ids[i, length:].eq(self.tokenizer.pad_token_id).all())
-            single_logits = self.model(**single, decoder_input_ids=single_ids).logits
+            with torch.no_grad():
+                single_logits = self.model(**single, decoder_input_ids=single_ids).logits
             torch.testing.assert_close(single_logits[0], batch_logits[i, :length], rtol=1e-3, atol=1e-3)
