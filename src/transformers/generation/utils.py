@@ -35,7 +35,7 @@ from ..cache_utils import (
     LinearAttentionCacheLayerMixin,
     QuantizedCache,
     StaticCache,
-    StaticIndexedLayer,
+    StaticCompressedLayer,
 )
 from ..configuration_utils import get_head_shapes
 from ..distributed.fsdp import is_fsdp_managed_module
@@ -477,7 +477,7 @@ class DeferredStopCheck(StopCheck):
         else:
             decoder_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
             return cache.is_croppable and not any(
-                isinstance(layer, (LinearAttentionCacheLayerMixin, StaticIndexedLayer))
+                isinstance(layer, (LinearAttentionCacheLayerMixin, StaticCompressedLayer))
                 for layer in decoder_cache.layers
             )
 
