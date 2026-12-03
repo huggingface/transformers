@@ -287,7 +287,7 @@ class BackgroundThreadStatus:
             return self._pauses_requested > 0
 
     def pause_and_wait(self) -> None:
-        """Called by the generation loop to open the pause window. The loop waits here until the all threads close the
+        """Called by the generation loop to open the pause window. The loop waits here until all threads close the
         pause window."""
         with self._condition:
             self._paused = True
@@ -906,16 +906,17 @@ class ContinuousBatchingManager:
         self.distributed_helper.destroy_cpu_comm_group()
 
     @contextmanager
-    def pause(self, release_memory: bool = False) -> int | None:
+    def pause(self, release_memory: bool = False) -> Generator[int | None]:
         """A context manager that pauses the generation loop, so the calling thread can use the model, typically to
         update it in place. The thread only enters this context once the loop is paused, and the loop resumes on exit,
         keeping its cache and its in-flight requests: nothing is drained and no request is lost.
         Several threads may hold the pause at the same time, and the loop resumes once the last one leaves.
         If TP is on, all ranks must enter this context, otherwise other ranks will hang forever.
-        If `release_memory` is True, the KV cache offloaded to host and the device memory is freed. When the generation
-        loop resumes, it copies it back to the device (this may detroy all captured graphs).
-        If `release_memory` is True, this returns the numbers of bytes released by this thread, or -1 if another thread
-        released the memory in between. If `release_memory` is False, this returns None.
+        If `release_memory` is True, the KV cache is offloaded to host and the device memory is freed. When the
+        generation loop resumes, it copies it back to the device (captured graphs are dropped and captured again if the
+        cache comes back at a different address). The host-side buffer is kept alive for future releases.
+        If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
+        already released. If `release_memory` is False, this yields None.
         """
         # Error out if the caller asks for a pause while no generation loop is running
         if not self.is_running():

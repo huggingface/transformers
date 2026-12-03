@@ -206,7 +206,6 @@ class PagedAttentionCache:
         non_trash_bytes = self.num_sectors * self.bytes_per_sector
         trash_bytes = 2 * self.bytes_per_sector
         self.cache_tensor = torch.zeros(non_trash_bytes + trash_bytes, dtype=torch.uint8, device=self.device)
-
         # Cache pool, which keeps track of the free sectors and their allocation
         self.pool = CachePool(self.num_sectors, len(self.cache_allocators))
         # Distribute the cache across all allocators
@@ -218,7 +217,7 @@ class PagedAttentionCache:
         allocators_can_share = all(ca.use_block_sharing for ca in self.cache_allocators.values())
         self.use_prefix_sharing = allocators_can_share and self.allow_block_sharing
 
-        # Cache release: those attributes are initiliazed as None and are not None only DURING the release
+        # Cache release, see `release_memory`: the host copy is allocated at the first release and kept afterwards
         self._host_copy: torch.Tensor | None = None  # where the cache waits while it is released, see release_memory
         self._released_address: int | None = None  # the cache's address before it was released, None if not released
         self._release_lock = threading.Lock()  # needed to prevent two threads copying the cache at the same time
@@ -460,11 +459,11 @@ class PagedAttentionCache:
     def release_memory(self) -> int:
         """Copies the cache tensor to host memory and frees its GPU memory, returning how much was released. The tensor
         and every view of it stay valid objects and the requests keep their blocks, but nothing may read or write the
-        cache until `restore_memory` copies it back. Does nothing and returns -1 if the cache is already released."""
+        cache until `restore_memory` copies it back. Does nothing and returns 0 if the cache is already released."""
         # Several threads holding the same pause may ask at once, so the release is in a lock
         with self._release_lock:
             if self._released_address is not None:
-                return -1
+                return 0
             if self._host_copy is None:
                 self._host_copy = torch.empty(self.cache_tensor.numel(), dtype=torch.uint8, pin_memory=True)
             self._host_copy.copy_(self.cache_tensor, non_blocking=True)

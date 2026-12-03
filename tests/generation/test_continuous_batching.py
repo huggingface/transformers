@@ -2147,8 +2147,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                     self._wait_until_generating(manager)
                     cache_tensor = manager.batch_processor.cache.cache_tensor
                     cache_address = cache_tensor.data_ptr()
-                    with manager.pause(release_memory=True):
+                    with manager.pause(release_memory=True) as released_bytes:
                         self.assertTrue(manager.batch_processor.scheduler.active_requests, "no request in flight")
+                        self.assertEqual(released_bytes, cache_tensor.numel())
                         self.assertEqual(cache_tensor.untyped_storage().nbytes(), 0, "the KV cache was not freed")
                         # Overwrite the freed memory: the requests only finish right if their cache comes back from
                         # host memory
