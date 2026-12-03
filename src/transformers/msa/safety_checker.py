@@ -345,13 +345,15 @@ _SENSITIVE_ATTR_ASSIGNMENTS: dict[str, str] = {
     "gradient_checkpointing": "enables backward-path execution",
 }
 
-# Builtin functions that are always banned (even without import).
+# Builtin / pseudo-builtin names that are always banned.
 _BANNED_BUILTINS: set[str] = {
     "__import__", "eval", "exec", "compile", "open",
     "breakpoint", "input", "memoryview",
     "globals", "locals", "vars",
     "getattr", "setattr", "delattr", "hasattr",
     "__builtins__",  # bare-name reference to the builtins dict
+    "__loader__",    # import machinery — load_module(), etc.
+    "__spec__",      # module spec — .loader, .submodule_search_locations
 }
 
 # Banned prefix patterns — if an import starts with any of these, it's banned.
