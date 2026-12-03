@@ -14,6 +14,7 @@
 
 
 import copy
+import tempfile
 import unittest
 from functools import cached_property
 
@@ -44,8 +45,10 @@ if is_torch_available():
     import torch.nn.functional as F
 
     from transformers import (
+        AutoModelForSequenceClassification,
         ByT5Tokenizer,
         GenerationConfig,
+        T5EncoderForSequenceClassification,
         T5EncoderModel,
         T5ForConditionalGeneration,
         T5ForQuestionAnswering,
@@ -875,6 +878,60 @@ class T5EncoderOnlyModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Tes
             return True
 
         return False
+
+
+class T5EncoderForSequenceClassificationTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
+    model_tester_class = T5EncoderOnlyModelTester
+
+    all_model_classes = (T5EncoderForSequenceClassification,) if is_torch_available() else ()
+
+    test_resize_embeddings = False
+    pipeline_model_mapping = (
+        {"text-classification": T5EncoderForSequenceClassification} if is_torch_available() else {}
+    )
+
+    def setUp(self):
+        self.model_tester = T5EncoderOnlyModelTester(self)
+
+    @unittest.skip(
+        reason="T5 always adds the relative position bias as a float attention mask, so SDPA can't dispatch to the flash-attention backend."
+    )
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
+
+    def test_load_with_mismatched_shapes(self):
+        # `AutoModel` loads T5 as the full encoder-decoder, which also needs `decoder_input_ids`
+        self.is_encoder_decoder = True
+        super().test_load_with_mismatched_shapes()
+
+    def test_padding_does_not_change_logits(self):
+        config, input_ids, _ = self.model_tester.prepare_config_and_inputs()
+        # large enough weights for a pooling mistake to be visible in the logits
+        config.initializer_factor = 1.0
+        model = T5EncoderForSequenceClassification(config).to(torch_device).eval()
+        attention_mask = torch.ones_like(input_ids)
+        padding = input_ids.new_full((input_ids.shape[0], 3), config.pad_token_id)
+
+        with torch.no_grad():
+            logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+            padded_logits = model(
+                input_ids=torch.cat([input_ids, padding], dim=-1),
+                attention_mask=torch.cat([attention_mask, torch.zeros_like(padding)], dim=-1),
+            ).logits
+
+        self.assertEqual(logits.shape, (input_ids.shape[0], config.num_labels))
+        torch.testing.assert_close(padded_logits, logits)
+
+    def test_auto_model_for_sequence_classification(self):
+        config = self.model_tester.prepare_config_and_inputs()[0]
+        # the encoder-decoder classifier stays the default
+        model = AutoModelForSequenceClassification.from_config(copy.deepcopy(config))
+        self.assertIsInstance(model, T5ForSequenceClassification)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            T5EncoderForSequenceClassification(config).save_pretrained(tmp_dir)
+            model = AutoModelForSequenceClassification.from_pretrained(tmp_dir)
+        self.assertIsInstance(model, T5EncoderForSequenceClassification)
 
 
 def use_task_specific_params(model, task):
