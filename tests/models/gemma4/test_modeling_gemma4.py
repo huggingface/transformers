@@ -665,6 +665,42 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
             return config, inputs_dict
         return super()._features_prepare_config_and_inputs(modality=modality)
 
+    def _check_image_features_shape(self, model_class, config, inputs_dict, outputs):
+        last_hidden_state_shape = outputs.last_hidden_state.shape
+        batch_size = inputs_dict["pixel_values"].shape[0]
+        output_length = inputs_dict["pixel_values"].shape[-2] // (config.vision_config.pooling_kernel_size**2)
+        k_squared = int((inputs_dict["image_position_ids"].shape[1] // output_length) ** 0.5) ** 2
+        batch_size *= inputs_dict["image_position_ids"].shape[1] // k_squared
+        self.assertEqual(
+            last_hidden_state_shape[0],
+            batch_size,
+            f"batch_size mismatch, full shape: {last_hidden_state_shape}",
+        )
+        hidden_size = config.vision_config.hidden_size
+        self.assertEqual(
+            last_hidden_state_shape[-1],
+            hidden_size,
+            f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
+        )
+
+    def _check_video_features_shape(self, model_class, config, inputs_dict, outputs):
+        last_hidden_state_shape = outputs.last_hidden_state.shape
+        batch_size = inputs_dict["pixel_values_videos"].shape[0]
+        output_length = inputs_dict["pixel_values_videos"].shape[-2] // (config.vision_config.pooling_kernel_size**2)
+        k_squared = int((inputs_dict["video_position_ids"].shape[1] // output_length) ** 0.5) ** 2
+        batch_size *= inputs_dict["video_position_ids"].shape[1] // k_squared
+        self.assertEqual(
+            last_hidden_state_shape[0],
+            batch_size,
+            f"batch_size mismatch, full shape: {last_hidden_state_shape}",
+        )
+        hidden_size = config.vision_config.hidden_size
+        self.assertEqual(
+            last_hidden_state_shape[-1],
+            hidden_size,
+            f"hidden_size mismatch, full shape: {last_hidden_state_shape}",
+        )
+
     @unittest.skip("We need 4 layers to correctly test cache sharing.")
     def test_num_layers_is_small(self):
         pass
