@@ -657,8 +657,11 @@ def _best_experts_implementation(
         return "grouped_mm"
 
     properties = torch.cuda.get_device_properties(device)
-    # Double data rate memory: two transfers per clock (kHz) over the bus (bits)
-    bandwidth = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    # Transfers per memory clock (kHz) over the bus (bits): 2 for double data rate memory, but ROCm reports HBM3's
+    # clock (MI300 and later, compute capability 9.4+) at a quarter of its data rate
+    is_hbm3_rocm = get_device_type(device) == "rocm" and torch.cuda.get_device_capability(device) >= (9, 4)
+    transfers_per_clock = 4 if is_hbm3_rocm else 2
+    bandwidth = transfers_per_clock * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
     num_experts = up_shape[0]
     # Biases and scales are negligible next to the projections
     expert_bytes = (math.prod(up_shape) + math.prod(down_shape)) * dtype.itemsize / num_experts
