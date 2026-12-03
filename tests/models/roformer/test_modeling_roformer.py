@@ -591,3 +591,38 @@ class RoFormerSelfAttentionRotaryPositionEmbeddingTest(unittest.TestCase):
             torch.allclose(key_layer[0, 0, :6, :8], desired_key_layer, atol=self.tolerance),
             msg=f"\nexp:\n{desired_key_layer}\ngot:\n{key_layer}\n",
         )
+
+
+@require_torch
+class RoFormerAttentionInterfaceTest(unittest.TestCase):
+    def test_attention_interface_is_used(self):
+        # Regression test for #46144: RoFormer must dispatch through ALL_ATTENTION_FUNCTIONS.
+        config = RoFormerConfig(
+            vocab_size=32,
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=32,
+            max_position_embeddings=16,
+        )
+        config._attn_implementation = "sdpa"
+        model = RoFormerModel(config).to(torch_device).eval()
+        input_ids = ids_tensor((2, 4), config.vocab_size)
+
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        original = ALL_ATTENTION_FUNCTIONS["sdpa"]
+        calls = []
+
+        def counting_sdpa(module, query, key, value, attention_mask=None, **kwargs):
+            calls.append(module.is_causal)
+            return original(module, query, key, value, attention_mask, **kwargs)
+
+        ALL_ATTENTION_FUNCTIONS["sdpa"] = counting_sdpa
+        try:
+            model(input_ids)
+        finally:
+            del ALL_ATTENTION_FUNCTIONS["sdpa"]
+
+        self.assertEqual(len(calls), config.num_hidden_layers)
+        self.assertTrue(not any(calls), "Cross-attention must not be causal")
