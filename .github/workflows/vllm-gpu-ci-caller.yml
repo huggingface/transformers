@@ -64,6 +64,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM basic correctness and examples (GPU)"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -114,6 +115,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM transformers backend (GPU)"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -163,6 +165,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM Transformers backend multimodal generation (GPU, ${{ matrix.modality }})"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -205,6 +208,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM language models (GPU, core_model)"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -244,6 +248,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM multimodal models (GPU, core_model, ${{ matrix.group }})"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -296,6 +301,7 @@ jobs:
     permissions:
       contents: read
     name: "Test vLLM initialization (GPU, small subset)"
+    if: false  # [Temporary] trial of the next jobs only
     needs: find-vllm-commit
     runs-on:
       group: aws-g5-4xlarge-cache
@@ -325,6 +331,106 @@ jobs:
         run: |
           pytest -v -s -rfEs tests/models/test_initialization.py::test_can_initialize_small_subset
 
+  # vLLM's Buildkite steps "Multimodal Models (Standard) 3: llava + qwen2_vl" and "4: other + whisper"
+  # (test_areas/models_multimodal.yaml). They run on a 35 GB H200 MIG slice in vLLM's CI (more than the A10G's 24 GB).
+  vllm-gpu-test-multimodal-models-more:
+    permissions:
+      contents: read
+    name: "Test vLLM multimodal models (GPU, core_model, ${{ matrix.group }})"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [llava-qwen2_vl, other-whisper]
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+      GROUP: ${{ matrix.group }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+          extra-packages: peft open-clip-torch==2.32.0 albumentations==1.4.6 mistral_common[audio]
+
+      - name: "Test: multimodal models (core_model, ${{ matrix.group }})"
+        working-directory: vllm
+        run: |
+          case "$GROUP" in
+            llava-qwen2_vl)
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_common.py -m core_model -k "not qwen2 and not qwen3 and not gemma"
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_qwen2_vl.py -m core_model
+              ;;
+            other-whisper)
+              # vLLM's command, without test_vit_cudagraph.py and test_memory_leak.py (vLLM only, no transformers), and
+              # without the files run by other jobs of this workflow (test_qwen3_vl.py, test_mapping.py,
+              # test_transformers_image.py).
+              pytest -v -s -rfEs tests/models/multimodal -m core_model \
+                --ignore tests/models/multimodal/generation/test_common.py \
+                --ignore tests/models/multimodal/generation/test_ultravox.py \
+                --ignore tests/models/multimodal/generation/test_unlimited_ocr.py \
+                --ignore tests/models/multimodal/generation/test_qwen2_5_vl.py \
+                --ignore tests/models/multimodal/generation/test_qwen2_vl.py \
+                --ignore tests/models/multimodal/generation/test_whisper.py \
+                --ignore tests/models/multimodal/generation/test_mm_prefix_lm.py \
+                --ignore tests/models/multimodal/generation/test_memory_leak.py \
+                --ignore tests/models/multimodal/generation/test_vit_cudagraph.py \
+                --ignore tests/models/multimodal/processing \
+                --ignore tests/models/multimodal/generation/test_qwen3_vl.py \
+                --ignore tests/models/multimodal/test_mapping.py \
+                --ignore tests/models/multimodal/generation/test_transformers_image.py
+              pytest -v -s -rfEs tests/models/multimodal/generation/test_whisper.py -m core_model
+              ;;
+          esac
+
+  # vLLM's Buildkite step "Language Models (Extra Standard)" (test_areas/models_language.yaml, 35 GB H200 MIG slice): the
+  # slow `core_model` language models.
+  vllm-gpu-test-language-extra:
+    permissions:
+      contents: read
+    name: "Test vLLM language models (GPU, core_model and slow_test)"
+    needs: find-vllm-commit
+    runs-on:
+      group: aws-g5-4xlarge-cache
+    container:
+      image: huggingface/transformers-all-latest-gpu
+      options: "--gpus all --shm-size=16gb --ipc host -v /mnt/cache/.cache/huggingface:/mnt/cache/"
+    env:
+      HF_TOKEN: ${{ secrets.HF_HUB_READ_TOKEN }}
+
+    steps:
+      - name: Checkout Transformers
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: huggingface/transformers
+          persist-credentials: false
+          path: transformers
+
+      - name: Set up vLLM, transformers and the test dependencies
+        uses: ./transformers/.github/actions/vllm-ci-setup
+        with:
+          vllm-commit: ${{ needs.find-vllm-commit.outputs.vllm_commit }}
+          wheel-variant: ${{ env.CUDA_WHEEL_VARIANT }}
+          extra-packages: sentence-transformers mteb[bm25s]>=2,<3 peft pytest-asyncio
+
+      - name: "Test: language models (core_model and slow_test)"
+        working-directory: vllm
+        run: |
+          pytest -v -s -rfEs tests/models/language -m 'core_model and slow_test'
+
   # Runs after all test jobs (even on failure) and produces structured JSON
   # reports of failing tests, new failures vs the previous main-branch run,
   # and a breakdown by error category. Reports are uploaded as an artifact.
@@ -336,7 +442,7 @@ jobs:
       image: huggingface/transformers-torch-light
     # Run when test jobs fail, but not when the run is cancelled (unlike `always()`).
     if: ${{ !cancelled() }}
-    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation, vllm-gpu-test-language, vllm-gpu-test-multimodal-models, vllm-gpu-test-init]
+    needs: [find-vllm-commit, vllm-gpu-test-basic, vllm-gpu-test-transformers, vllm-gpu-test-multimodal-generation, vllm-gpu-test-language, vllm-gpu-test-multimodal-models, vllm-gpu-test-init, vllm-gpu-test-multimodal-models-more, vllm-gpu-test-language-extra]
     # Override workflow-level permissions to add actions:read (needed to fetch job logs).
     permissions:
       actions: read
