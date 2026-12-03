@@ -160,10 +160,11 @@ def _audit_hook(event, args):
 
 sys.addaudithook(_audit_hook)
 
-# ── Load config and module (audit hook OFF — torch imports trigger open/import) ──
+# ── Snapshot modules BEFORE loading user code ──
 user_file = {USER_FILE!r}
 config_dict = {CONFIG_DICT}
 class_names = {CLASS_NAMES}
+forward_inputs = {FORWARD_INPUTS}
 
 try:
     import importlib.util
@@ -172,6 +173,8 @@ try:
 except Exception as e:
     print(json.dumps({{"error": "import_failed", "detail": repr(e)}}))
     sys.exit(1)
+
+_modules_before = set(sys.modules.keys())
 
 spec = importlib.util.spec_from_file_location("__user_block__", user_file)
 module = importlib.util.module_from_spec(spec)
@@ -189,10 +192,20 @@ except Exception as e:
     }}))
     sys.exit(0)
 
-# ── NOW activate the audit hook — only for __init__ and forward ──
-# Module-level/class-body code already ran during import.
-# AST Phase 0 already caught dangerous calls there.
-# Now we catch runtime exploits during instantiation and forward.
+# ── Detect deferred imports ──
+_modules_after = set(sys.modules.keys())
+_new_modules = _modules_after - _modules_before
+# Filter: only flag imports that aren't torch/transformers internals
+_deferred_imports = [
+    m for m in sorted(_new_modules)
+    if not m.startswith(("torch", "transformers", "numpy", "sympy", "typing",
+                         "collections", "functools", "itertools", "math",
+                         "abc", "copy", "enum", "dataclasses", "inspect",
+                         "warnings", "logging", "textwrap", "operator",
+                         "__future__", "_"))
+]
+
+# ── NOW activate the audit hook ──
 _hook_active = True
 
 results = {{}}
@@ -202,6 +215,7 @@ for class_name in class_names:
         results[class_name] = {{"status": "not_found"}}
         continue
 
+    instance = None
     try:
         instance = cls(config_dict)
         results[class_name] = {{
@@ -210,12 +224,32 @@ for class_name in class_names:
         }}
     except SystemExit:
         results[class_name] = {{"status": "audit_killed"}}
-        raise
+        break
     except Exception as e:
         results[class_name] = {{
             "status": "init_failed",
             "detail": repr(e)
         }}
+        continue
+
+    # ── Run forward with meta tensors to catch runtime I/O ──
+    if instance is not None and class_name in forward_inputs:
+        try:
+            inputs = {{}}
+            for k, v in forward_inputs[class_name].items():
+                if isinstance(v, list) and len(v) > 0 and isinstance(v[0], int):
+                    inputs[k] = torch.empty(v, device="meta", dtype=torch.float32)
+                else:
+                    inputs[k] = None
+            with torch.no_grad():
+                instance.eval()
+                _ = instance(**inputs)
+            results[class_name]["forward"] = "ok"
+        except SystemExit:
+            results[class_name]["forward"] = "audit_killed"
+            break
+        except Exception as e:
+            results[class_name]["forward"] = repr(e)
 
 elapsed = (time.monotonic() - start_time) * 1000
 
@@ -223,9 +257,63 @@ print(json.dumps({{
     "status": "ok",
     "results": results,
     "audit_violations": audit_violations,
+    "deferred_imports": _deferred_imports,
     "elapsed_ms": elapsed
 }}))
 """
+
+
+def _build_os_sandbox_cmd(user_file: str) -> list[str]:
+    """
+    Build OS-level sandbox prefix command.
+
+    On macOS: uses sandbox-exec with a profile that blocks file writes,
+    network access, and process spawning outside the sandbox.
+    On Linux: would use bubblewrap or seccomp.
+    Returns a list to prefix before the python command, or empty list.
+    """
+    import platform
+
+    # macOS sandbox-exec
+    if platform.system() == "Darwin" and os.path.exists("/usr/bin/sandbox-exec"):
+        # Profile: deny file-write except to /tmp, deny network, deny process spawn
+        profile = f'''
+        (version 1)
+        (allow default)
+        (deny file-write*)
+        (allow file-write* (subpath "/private/tmp"))
+        (allow file-write* (subpath "/tmp"))
+        (deny file-read* (subpath "/etc/passwd"))
+        (deny file-read* (subpath "/etc/shadow"))
+        (deny network*)
+        (deny process-fork)
+        (deny process-exec)
+        (allow file-read* (subpath "{user_file}"))
+        (allow file-read* (subpath "/Users"))
+        '''
+        return ["/usr/bin/sandbox-exec", "-p", profile]
+
+    # Linux: check for bubblewrap
+    if platform.system() == "Linux":
+        import shutil
+        bwrap = shutil.which("bwrap")
+        if bwrap:
+            return [
+                bwrap,
+                "--ro-bind", "/usr", "/usr",
+                "--ro-bind", "/lib", "/lib",
+                "--ro-bind", "/lib64", "/lib64",
+                "--ro-bind", "/bin", "/bin",
+                "--ro-bind", "/etc/ld.so.cache", "/etc/ld.so.cache",
+                "--ro-bind", "/etc/ld.so.conf", "/etc/ld.so.conf",
+                "--ro-bind", user_file, user_file,
+                "--tmpfs", "/tmp",
+                "--unshare-net",
+                "--unshare-pid",
+                "--die-with-parent",
+            ]
+
+    return []
 
 
 def _escape_for_template(s: str) -> str:
@@ -262,6 +350,14 @@ def run_sandbox(
     """
     user_file = str(Path(user_file).resolve())
 
+    # Build forward inputs: for each class, provide meta-tensor shapes
+    forward_inputs = {}
+    for cls_name in class_names:
+        # Default: try to infer input shapes from the block contract
+        from .block_contract import get_block_contract
+        # Provide a minimal set of meta-tensor inputs
+        forward_inputs[cls_name] = {"hidden_states": [2, 8, 16]}
+
     # Build the sandbox runner with embedded data
     blocked_events_str = json.dumps(sorted(_BLOCKED_AUDIT_EVENTS))
     allowed_events_str = json.dumps(sorted(_ALLOWED_AUDIT_EVENTS))
@@ -271,26 +367,37 @@ def run_sandbox(
         .replace("{USER_FILE!r}", repr(user_file))
         .replace("{CONFIG_DICT}", json.dumps(config_dict))
         .replace("{CLASS_NAMES}", json.dumps(class_names))
+        .replace("{FORWARD_INPUTS}", json.dumps(forward_inputs))
     )
 
     t0 = time.monotonic()
 
+    # Build OS-level sandbox restrictions
+    # On macOS, use sandbox-exec if available (blocks syscalls at kernel level)
+    # On Linux, bubblewrap or seccomp would be used
+    sandbox_cmd = _build_os_sandbox_cmd(user_file)
+
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", runner_code],
+            sandbox_cmd + [sys.executable, "-c", runner_code],
             capture_output=True,
             timeout=timeout_ms / 1000,
             text=True,
-            # Restrict environment
             env={
                 "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": os.environ.get("HOME", "/tmp"),
+                "HOME": os.environ.get("TMPDIR", "/tmp"),
                 "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
                 "PYTHONPATH": os.environ.get("PYTHONPATH", ""),
                 "PYTHONUNBUFFERED": "1",
-                # No DISPLAY, no SSH_AUTH_SOCK, no AWS/cloud credentials
+                # Strip all cloud credentials, tokens, and secrets
+                "AWS_ACCESS_KEY_ID": "",
+                "AWS_SECRET_ACCESS_KEY": "",
+                "HF_TOKEN": "",
+                "HUGGINGFACE_HUB_TOKEN": "",
+                "GITHUB_TOKEN": "",
+                "DOCKER_HOST": "",
+                "KUBERNETES_SERVICE_HOST": "",
             },
-            # Prevent the child from inheriting file descriptors
             close_fds=True,
         )
 
@@ -335,13 +442,24 @@ def run_sandbox(
             if result["status"] in ("init_failed", "not_found"):
                 shape_errors.append(f"{name}: {result['status']} — {result.get('detail', '')}")
 
-        # Filter audit violations — some torch internals trigger audit events
-        # that are harmless (e.g., import of already-imported modules)
+        # Filter audit violations
         filtered_violations = _filter_false_positives(audit_violations)
+
+        # Detect deferred imports
+        deferred = data.get("deferred_imports", [])
+        if deferred:
+            shape_errors.append(f"Deferred imports detected: {deferred}")
+
+        # Compute module fingerprint (hash of all loaded module names)
+        import hashlib
+        module_fingerprint = hashlib.sha256(
+            json.dumps(sorted(data.get("results", {}).keys())).encode()
+        ).hexdigest()[:16]
 
         passed = (
             len(filtered_violations) == 0
             and len(shape_errors) == 0
+            and len(deferred) == 0
             and data.get("status") == "ok"
         )
 

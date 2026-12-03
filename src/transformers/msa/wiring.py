@@ -54,7 +54,7 @@ import torch
 from .block_contract import BlockContract, get_block_contract
 
 # ── Reserved keys in a block entry ──
-_RESERVED = {"base", "class", "file", "variants", "forward", "returns"}
+_RESERVED = {"base", "class", "file", "variants", "forward", "returns", "overrides"}
 
 # ── Canonical class map (per model family) ──
 
@@ -121,6 +121,7 @@ class BlockEntry:
     variants: list[str] = field(default_factory=list)
     forward_params: list[str] | None = None
     return_annotation: str | None = None
+    overrides: dict[str, Any] = field(default_factory=dict)  # per-instance config overrides
     _sub_blocks: dict[str, "BlockEntry"] = field(default_factory=dict)
 
     @property
@@ -149,8 +150,7 @@ class BlockEntry:
         return entry
 
     def to_dict(self) -> str | dict:
-        # Bare string: direct use, no custom class, no sub-blocks
-        if self.class_name is None and not self._sub_blocks and not self.forward_params:
+        if self.class_name is None and not self._sub_blocks and not self.forward_params and not self.overrides:
             return self.base_class
 
         d: dict[str, Any] = {}
@@ -162,14 +162,14 @@ class BlockEntry:
             d["file"] = self.file
         if self.variants:
             d["variants"] = self.variants
+        if self.overrides:
+            d["overrides"] = self.overrides
         if self.forward_params is not None:
             d["forward"] = self.forward_params
             if self.return_annotation:
                 d["returns"] = self.return_annotation
-        # Sub-blocks: directly in the dict
         for name, child in self._sub_blocks.items():
             d[name] = child.to_dict()
-        # If only base remains and it's nn.Module, optimize to bare string
         if d == {"base": "nn.Module"}:
             return self.base_class
         return d
@@ -178,7 +178,7 @@ class BlockEntry:
     def parse(raw: str | dict) -> "BlockEntry":
         if isinstance(raw, str):
             return BlockEntry(base_class=raw)
-        reserved = {"base", "class", "file", "variants", "forward", "returns"}
+        reserved = {"base", "class", "file", "variants", "forward", "returns", "overrides"}
         entry = BlockEntry(
             base_class=raw.get("base", "nn.Module"),
             class_name=raw.get("class"),
@@ -186,8 +186,8 @@ class BlockEntry:
             variants=raw.get("variants", []),
             forward_params=raw.get("forward"),
             return_annotation=raw.get("returns"),
+            overrides=raw.get("overrides", {}),
         )
-        # Everything else IS a sub-block
         for key, value in raw.items():
             if key not in reserved:
                 entry._sub_blocks[key] = BlockEntry.parse(value)
@@ -333,12 +333,34 @@ def load_spec_from_config(config_dict: dict) -> WiringSpec | None:
     return WiringSpec.from_dict({"model_type": config_dict.get("model_type", "unknown"), **msa})
 
 
-def load_user_module(repo_path: str | Path):
+def hash_user_block(block_path: str | Path) -> str:
+    """SHA256 hash of user_block.py. Stored in config.json for integrity."""
+    import hashlib
+    return hashlib.sha256(Path(block_path).read_bytes()).hexdigest()
+
+
+def verify_user_block_hash(repo_path: str | Path, expected_hash: str) -> bool:
+    """Verify user_block.py matches the hash in config.json."""
+    actual = hash_user_block(Path(repo_path) / "user_block.py")
+    return actual == expected_hash
+
+
+def load_user_module(repo_path: str | Path, expected_hash: str | None = None):
     import importlib.util, sys
     repo_path = Path(repo_path)
     block_file = repo_path / "user_block.py"
     if not block_file.exists():
         return None
+
+    # Verify hash if provided
+    if expected_hash is not None:
+        if not verify_user_block_hash(repo_path, expected_hash):
+            raise ImportError(
+                f"user_block.py hash mismatch! Expected {expected_hash[:16]}..., "
+                f"got {hash_user_block(block_file)[:16]}... "
+                f"The file may have been tampered with."
+            )
+
     from .safety_checker import check_user_block_file
     report = check_user_block_file(str(block_file))
     if not report.passed:

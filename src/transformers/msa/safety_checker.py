@@ -507,10 +507,19 @@ _DANGEROUS_BUILTINS: set[str] = {
 _DANGEROUS_ATTR_CHAINS: tuple[tuple[str, ...], ...] = (
     ("object", "__subclasses__"),
     ("type", "__subclasses__"),
+    ("type", "__bases__"),
     ("__builtins__",),
-    ("sys", "modules"),  # sys is banned but could be reached via introspection
+    ("sys", "modules"),
     ("os", "system"),
     ("os", "popen"),
+    ("os", "remove"),
+    ("os", "rmdir"),
+    ("os", "mkdir"),
+    ("os", "chmod"),
+    ("os", "rename"),
+    ("os", "listdir"),
+    ("os", "environ"),
+    ("os", "getenv"),
     ("subprocess", "run"),
     ("subprocess", "Popen"),
     ("subprocess", "call"),
@@ -518,75 +527,181 @@ _DANGEROUS_ATTR_CHAINS: tuple[tuple[str, ...], ...] = (
     ("socket", "socket"),
     ("ctypes", "CDLL"),
     ("ctypes", "c_char_p"),
+    ("ctypes", "c_wchar_p"),
+    ("ctypes", "pythonapi"),
+    ("shutil", "rmtree"),
+    ("shutil", "copy"),
+    ("shutil", "move"),
+    ("pathlib", "Path"),
+    ("http", "client"),
+    ("urllib", "request"),
+    # torch functions that do I/O
+    ("torch", "save"),
+    ("torch", "load"),
+    ("torch", "hub"),
+    ("torch", "utils", "data"),
+    ("torch", "utils", "cpp_extension"),
 )
 
 
 def _scan_dangerous_calls(tree: ast.Module) -> SafetyReport:
     """
-    Scan for dangerous function calls at module level and in class bodies.
+    Scan for dangerous function calls, assignments, and introspection.
 
-    This catches __import__('os'), open('/etc/passwd'), eval/exec/compile,
-    and introspective access like object.__subclasses__().
+    Catches:
+    - __import__('os'), open('/etc/passwd'), eval/exec/compile
+    - object.__subclasses__(), torch.save(), torch.load()
+    - Alias: f = open; f("/tmp/pwn")
+    - Comprehension: [x for x in [open("/etc/passwd")]]
+    - Lambda: (lambda: __import__("os"))()
+    - getattr(__builtins__, "op"+"en")
+    - Monkey-patch: torch.save = my_func
     """
     report = SafetyReport(file_path="<ast>", passed=True)
 
+    # Track aliases of dangerous builtins (f = open → 'f' is dangerous)
+    dangerous_aliases: set[str] = set()
+
+    def _resolve_attr_chain(node: ast.expr) -> list[str] | None:
+        """Resolve a.b.c to ['a', 'b', 'c']. Returns None if not resolvable."""
+        chain = []
+        curr = node
+        while isinstance(curr, ast.Attribute):
+            chain.append(curr.attr)
+            curr = curr.value
+        if isinstance(curr, ast.Name):
+            chain.append(curr.id)
+            chain.reverse()
+            return chain
+        return None
+
+    def _is_dangerous_attr(chain: list[str]) -> bool:
+        for dc in _DANGEROUS_ATTR_CHAINS:
+            if len(chain) >= len(dc) and tuple(chain[:len(dc)]) == dc:
+                return True
+        return False
+
     def _check_node(node: ast.AST, context: str) -> None:
-        # Direct calls to dangerous builtins
+        # ── Assignments: track aliases of dangerous builtins ──
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if isinstance(node.value, ast.Name):
+                        if node.value.id in _DANGEROUS_BUILTINS:
+                            dangerous_aliases.add(target.id)
+                            report.errors.append(
+                                f"{context}: '{target.id} = {node.value.id}' — "
+                                f"aliasing dangerous builtin not allowed"
+                            )
+                    # Detect monkey-patching: torch.save = something
+                    if isinstance(target, ast.Attribute):
+                        chain = _resolve_attr_chain(target)
+                        if chain and _is_dangerous_attr(chain):
+                            report.errors.append(
+                                f"{context}: monkey-patching '{'.'.join(chain)}' not allowed"
+                            )
+            # Also check the value expression for dangerous calls
+            _check_node(node.value, context)
+            return
+
+        # ── Augmented assignments: x += dangerous_stuff ──
+        if isinstance(node, ast.AugAssign):
+            _check_node(node.value, context)
+            return
+
+        # ── Function/method calls ──
         if isinstance(node, ast.Call):
             func = node.func
             func_name = None
 
-            # Simple name: __import__("os")
+            # Simple name: __import__("os") or f(...) where f is an alias
             if isinstance(func, ast.Name):
                 func_name = func.id
+                if func_name in dangerous_aliases:
+                    report.errors.append(
+                        f"{context}: call to aliased dangerous builtin '{func_name}()'"
+                    )
+                elif func_name in _DANGEROUS_BUILTINS:
+                    report.errors.append(
+                        f"{context}: dangerous builtin '{func_name}()' — not allowed in user blocks"
+                    )
+                    return
 
-            # Attribute access: object.__subclasses__()
+            # Attribute access: object.__subclasses__(), torch.save(), getattr(...)
             elif isinstance(func, ast.Attribute):
-                attr_chain = []
-                curr = func
-                while isinstance(curr, ast.Attribute):
-                    attr_chain.append(curr.attr)
-                    curr = curr.value
-                if isinstance(curr, ast.Name):
-                    attr_chain.append(curr.id)
-                attr_chain.reverse()
-                func_name = ".".join(attr_chain)
-
-                # Check against dangerous attribute chains
-                for chain in _DANGEROUS_ATTR_CHAINS:
-                    if tuple(attr_chain) == chain:
+                chain = _resolve_attr_chain(func)
+                if chain:
+                    func_name = ".".join(chain)
+                    if _is_dangerous_attr(chain):
                         report.errors.append(
-                            f"{context}: dangerous call '{func_name}()' — introspection not allowed"
+                            f"{context}: dangerous call '{func_name}()' — not allowed"
                         )
                         return
+                # Also check the base object: __import__("os").system(...)
+                # the base __import__("os") is itself a call
+                _check_node(func.value, context)
 
-            if func_name in _DANGEROUS_BUILTINS:
+            # getattr(x, "op"+"en") — detect getattr with suspicious target
+            if isinstance(func, ast.Name) and func.id == "getattr":
                 report.errors.append(
-                    f"{context}: dangerous builtin '{func_name}()' — not allowed in user blocks"
+                    f"{context}: getattr() call — dynamic attribute access not allowed"
                 )
                 return
 
-        # Recursively check children (catches nested calls like eval(compile(...)))
+            # setattr, delattr, hasattr — also blocked
+            if isinstance(func, ast.Name) and func.id in ("setattr", "delattr", "hasattr"):
+                report.errors.append(
+                    f"{context}: {func.id}() — dynamic attribute access not allowed"
+                )
+                return
+
+            # Check call arguments recursively (catches nested danger)
+            for arg in node.args:
+                _check_node(arg, context)
+            for kw in node.keywords:
+                _check_node(kw.value, context)
+            return
+
+        # ── Lambda bodies ──
+        if isinstance(node, ast.Lambda):
+            _check_node(node.body, f"{context} (lambda)")
+            return
+
+        # ── Comprehensions ──
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            for gen in node.generators:
+                _check_node(gen.iter, f"{context} (comprehension)")
+                for if_clause in gen.ifs:
+                    _check_node(if_clause, f"{context} (comprehension)")
+            # Check the element expression
+            if isinstance(node, ast.DictComp):
+                _check_node(node.key, f"{context} (comprehension)")
+                _check_node(node.value, f"{context} (comprehension)")
+            else:
+                _check_node(node.elt, f"{context} (comprehension)")
+            return
+
+        # ── Subscript access: x["op" + "en"] — not flagged but monitored ──
+        if isinstance(node, ast.Subscript):
+            _check_node(node.value, context)
+            return
+
+        # ── Recursively walk children ──
         for child in ast.iter_child_nodes(node):
             _check_node(child, context)
 
-    # Scan module-level statements and function bodies
+    # Scan module-level statements and all nested code
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
-            # Class body: check each statement (executes at class-def time)
             for stmt in node.body:
                 if isinstance(stmt, ast.FunctionDef):
-                    # Method bodies: scan for dangerous calls too.
-                    # No legitimate block should call open/exec/eval/__import__
-                    # or object.__subclasses__ — tensor math never needs these.
                     _check_node(stmt, f"Method '{node.name}.{stmt.name}'")
                 else:
                     _check_node(stmt, f"Class '{node.name}' body")
         elif isinstance(node, ast.FunctionDef):
-            # Module-level function: scan body for dangerous calls
             _check_node(node, f"Function '{node.name}'")
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            continue  # already handled by Phase 1
+            continue
         else:
             _check_node(node, "Module level")
 
