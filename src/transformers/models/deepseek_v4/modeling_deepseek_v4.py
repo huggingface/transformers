@@ -406,6 +406,7 @@ class DeepseekV4Indexer(nn.Module):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.LongTensor:
         batch, seq_length, _ = hidden_states.shape
         tail = cache.get_compression_tail(self.layer_idx) if cache is not None else None
@@ -479,6 +480,7 @@ class DeepseekV4Compressor(nn.Module):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         seq_length = hidden_states.shape[1]
         tail = cache.get_compression_tail(self.layer_idx, name="compressor") if cache is not None else None
@@ -507,7 +509,7 @@ class DeepseekV4Compressor(nn.Module):
             )
 
         if self.indexer is not None:
-            topk_indices = self.indexer(hidden_states, q_residual, position_ids, attention_mask, cache)
+            topk_indices = self.indexer(hidden_states, q_residual, position_ids, attention_mask, cache, **kwargs)
             block_mask = build_selection_mask(topk_indices, kv.shape[1])
         else:
             # HCA attends to every completed group.
@@ -626,6 +628,7 @@ class DeepseekV4Attention(nn.Module):
                 position_ids,
                 attention_mask["compression"],
                 cache,
+                **kwargs,
             )
             kv = torch.cat([kv, compressed_kv], dim=2)
 

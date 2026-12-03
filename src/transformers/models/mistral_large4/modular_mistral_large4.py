@@ -333,6 +333,7 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         """
         Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA).
@@ -477,6 +478,7 @@ class MistralLarge4TextAttention(GlmMoeDsaAttention):
                 position_ids=position_ids,
                 attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
         else:
             if prev_topk_indices is None:

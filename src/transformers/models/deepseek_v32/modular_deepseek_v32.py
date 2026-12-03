@@ -32,7 +32,6 @@ from huggingface_hub.dataclasses import strict
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
-from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
@@ -312,6 +311,7 @@ class DeepseekV32Indexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         """
         Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA).
@@ -386,7 +386,7 @@ class DeepseekV32Attention(AXK1Attention):
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
         position_ids: torch.Tensor | None = None,
-        **kwargs: Unpack[FlashAttentionKwargs],
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch_size, seq_length = hidden_states.shape[:-1]
         query_shape = (batch_size, seq_length, -1, self.qk_head_dim)
@@ -418,6 +418,7 @@ class DeepseekV32Attention(AXK1Attention):
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             cache=cache,
+            **kwargs,
         )
 
         attention_mask = build_attention_mask_from_topk(

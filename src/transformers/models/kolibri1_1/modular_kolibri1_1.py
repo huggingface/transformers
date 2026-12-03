@@ -291,6 +291,7 @@ class Kolibri1_1Indexer(nn.Module):
         key_states: torch.Tensor,
         attention_mask: torch.Tensor,
         index_pool: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         seq_length = query_states.shape[-2]
         kv_length = key_states.shape[-2]
@@ -412,7 +413,7 @@ class Kolibri1_1Attention(nn.Module):
             shared_kv_states[str(self.layer_idx)] = key_states, value_states
 
         if self.indexer is not None:
-            topk_indices, index_pool = self.indexer(query_states, key_states, attention_mask, index_pool)
+            topk_indices, index_pool = self.indexer(query_states, key_states, attention_mask, index_pool, **kwargs)
             attention_mask = build_attention_mask_from_topk(
                 self.config,
                 topk_indices=topk_indices,

@@ -294,6 +294,7 @@ class Qwen4TextQSAIndexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         batch_size, seq_length, _ = hidden_states.shape
         hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
@@ -434,6 +435,7 @@ class Qwen4TextAttention(nn.Module):
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             cache=cache,
+            **kwargs,
         )
 
         attention_mask = build_attention_mask_from_topk(

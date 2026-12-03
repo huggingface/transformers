@@ -328,7 +328,9 @@ class MiniMaxM3VLAttention(MiniMaxM2Attention):
 
         block_indices = None
         if self.indexer is not None:
-            block_indices, topk_indices = self.indexer(hidden_states, position_embeddings, attention_mask, cache)
+            block_indices, topk_indices = self.indexer(
+                hidden_states, position_embeddings, attention_mask, cache, **kwargs
+            )
             if topk_indices is not None:
                 attention_mask = build_attention_mask_from_topk(
                     self.config, topk_indices, query_states, key_states.shape[2]
@@ -400,6 +402,7 @@ class MiniMaxM3VLIndexer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch, q_len, _ = hidden_states.shape
         idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)
