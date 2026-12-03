@@ -825,7 +825,14 @@ class ContinuousBatchingManager:
 
         # Wait for warmup to complete if it is enabled, and raise if it fails
         if warmup_event is not None:
-            warmup_event.wait()
+            try:
+                warmup_event.wait()
+            # Exceptions only reach this thread: if one does, tell the generation thread to stop once its warmup is done
+            except BaseException:
+                self.background_thread_status.request_stop(
+                    BackgroundThreadStatus.HARD_STOP, self.distributed_helper.global_rank
+                )
+                raise
             if self.background_thread_status.fatal_error is not None:
                 raise self.background_thread_status.fatal_error
 
@@ -1170,7 +1177,10 @@ class ContinuousBatchingManager:
             # All exceptions are caught here so we can shut down the thread and TP group as gracefully as possible
             except Exception as e:
                 logger.error(f"Error in generation loop: {e}", exc_info=True)
-                self._handle_critical_error(e, batch_processor)
+                # If this rank fails during warmup, exit without broadcasting the error to other ranks: that would hang
+                # and block the exit of the process. Here, the process exits fast, and torchrun kills other processes when it does.
+                in_warmup = warmup_event is not None and not warmup_event.is_set()
+                self._handle_critical_error(e, batch_processor, broadcast=not in_warmup)
             finally:
                 if warmup_event is not None:
                     warmup_event.set()
@@ -1245,8 +1255,11 @@ class ContinuousBatchingManager:
         )
         return batch_processor
 
-    def _handle_critical_error(self, error: Exception, batch_processor: ContinuousBatchProcessor | None) -> None:
-        """Handle critical errors that terminate the generation loop."""
+    def _handle_critical_error(
+        self, error: Exception, batch_processor: ContinuousBatchProcessor | None, broadcast: bool = True
+    ) -> None:
+        """Handle critical errors that terminate the generation loop. If `broadcast` is set, the stop is sent to the
+        other ranks of the TP group."""
         # Request a hard stop., only on this rank. Other ranks will be notified at the comm
         self.background_thread_status.request_stop(
             status=BackgroundThreadStatus.HARD_STOP, global_rank=self.distributed_helper.global_rank
@@ -1257,7 +1270,8 @@ class ContinuousBatchingManager:
         self.background_thread_status.record_fatal_error(error)
         # Communicate to other ranks in the TP group that the group is stopping (they could have not crashed)
         # Since the other processes need to reach the collective, it may take a few seconds to complete.
-        self.distributed_helper.tp_all_reduce_state(0, BackgroundThreadStatus.HARD_STOP)
+        if broadcast:
+            self.distributed_helper.tp_all_reduce_state(0, BackgroundThreadStatus.HARD_STOP)
 
     def _fail_all_remaining_requests(self, error: Exception, batch_processor: ContinuousBatchProcessor | None) -> None:
         """Fail all remaining requests in the input queue and active requests."""
