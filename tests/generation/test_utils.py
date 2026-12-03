@@ -1579,17 +1579,17 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             if "blip" in model_class.__name__.lower():
                 self.skipTest(reason="Won't fix: old model that adds image placeholders during `forward`")
 
-            if not any(
-                modality in model_class.input_modalities and hasattr(model_class, f"get_{modality}_features")
-                for modality in ["image", "video"]
-            ):
-                self.skipTest("Model is not a VLM and doesn't support mm-encoder-outputs")
-
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
             if config.is_encoder_decoder:
                 self.skipTest(reason="This model is encoder-decoder VLM which is usually different per model arch")
 
             model = model_class(config).to(torch_device).eval()
+            # Checked on the model, not on its class: a model with a head has the methods of its base model
+            if not any(
+                modality in model.input_modalities and hasattr(model, f"get_{modality}_embeds")
+                for modality in ["image", "video"]
+            ):
+                self.skipTest("Model is not a VLM and doesn't support mm-encoder-outputs")
             if not model._supports_mm_encoder_outputs():
                 self.skipTest(reason=f"{model_class.__name__}.forward does not accept `mm_encoder_outputs`")
             model.generation_config.pad_token_id = model.generation_config.eos_token_id = -1
@@ -1617,18 +1617,18 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             if "blip" in model_class.__name__.lower():
                 self.skipTest(reason="Won't fix: old model that adds image placeholders during `forward`")
 
-            if not any(
-                modality in model_class.input_modalities and hasattr(model_class, f"get_{modality}_features")
-                for modality in ["image", "video"]
-            ):
-                self.skipTest("Model is not a VLM and doesn't support mm-encoder-outputs")
-
             config, inputs_dict = self.prepare_config_and_inputs_for_generate()
             if config.is_encoder_decoder:
                 self.skipTest(reason="This model is encoder-decoder VLM which is usually different per model arch")
 
             original_inputs_dict = inputs_dict.copy()
             model = model_class(config).to(torch_device).eval()
+            # Checked on the model, not on its class: a model with a head has the methods of its base model
+            if not any(
+                modality in model.input_modalities and hasattr(model, f"get_{modality}_embeds")
+                for modality in ["image", "video"]
+            ):
+                self.skipTest("Model is not a VLM and doesn't support mm-encoder-outputs")
             model.generation_config.pad_token_id = model.generation_config.eos_token_id = -1
             generation_kwargs = {
                 "return_dict_in_generate": False,

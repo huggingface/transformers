@@ -1044,7 +1044,7 @@ class GenerationMixin(ContinuousMixin):
         for modality in ["image", "video"]:
             if (
                 modality in self.input_modalities
-                and (encoder_fn := getattr(self.base_model, f"get_{modality}_features", None)) is not None
+                and (encoder_fn := getattr(self.base_model, f"get_{modality}_embeds", None)) is not None
             ):
                 encoder_kwargs = {
                     key: model_kwargs[key]
@@ -1148,8 +1148,10 @@ class GenerationMixin(ContinuousMixin):
 
         for modality in ["image", "video"]:
             modalily_outputs = mm_encoder_output.get(modality)
-            if modalily_outputs is None or getattr(modalily_outputs, "pooler_output", None) is None:
+            if modalily_outputs is None:
                 continue
+            # the embeddings are flat: expand them as per-item views
+            items = modalily_outputs.embeds.split(modalily_outputs.num_tokens.tolist())
 
             # 1. compute cumulative number of placehlder tokens per sample and per each encoded mm-data
             token_id_key = f"{modality}_token_id"
@@ -1160,7 +1162,7 @@ class GenerationMixin(ContinuousMixin):
                 num_image_tokens_in_text = special_image_mask.all(-1).sum(-1)
             else:
                 num_image_tokens_in_text = (input_ids == getattr(self.config, token_id_key)).sum(-1)
-            num_image_tokens_in_vision = [len(out) for out in modalily_outputs.pooler_output]
+            num_image_tokens_in_vision = [len(out) for out in items]
             num_image_tokens_in_text = list(accumulate(num_image_tokens_in_text))
             num_image_tokens_in_vision = list(accumulate(num_image_tokens_in_vision))
 
@@ -1170,16 +1172,17 @@ class GenerationMixin(ContinuousMixin):
             offsets = [0] + [
                 i + 1 for i, num in enumerate(num_image_tokens_in_vision) if num in num_image_tokens_in_text
             ]
-            is_split_images = not isinstance(modalily_outputs.pooler_output, torch.Tensor)
-            modalily_outputs.pooler_output = [
+            expanded_items = [
                 out
                 for start, end in zip(offsets[:-1], offsets[1:])
-                for out in repeat_tensor_or_list(modalily_outputs.pooler_output[start:end], expand_size)
+                for out in repeat_tensor_or_list(items[start:end], expand_size)
             ]
 
-            # 3. if `pooler_output` was a tensor, cat it back to follow model expectations
-            if not is_split_images:
-                modalily_outputs.pooler_output = torch.stack(modalily_outputs.pooler_output, dim=0)
+            # 3. flatten the expanded items back
+            modalily_outputs.embeds = torch.cat(expanded_items)
+            modalily_outputs.num_tokens = torch.tensor(
+                [len(out) for out in expanded_items], device=modalily_outputs.num_tokens.device
+            )
 
             # 4. If there are deepstack features, expand them as well. Most models have deeptack features
             # per layer where each feature is a `list[torch.Tensor]`. GraniteVision has each feature as a
@@ -4434,9 +4437,9 @@ class GenerationMixin(ContinuousMixin):
 
 def _slice_mm_encoder_output(output: ModelOutput, rows: torch.LongTensor) -> ModelOutput:
     """
-    Keeps the given rows of the flattened `(num_placeholder_tokens, hidden_size)` features of a pre-encoded multimodal
-    output, in the container type the model expects: a single-item list, or a tensor with a batch of one. Only the
-    pooled and deepstack features are kept, as those are what the models read from pre-encoded outputs.
+    Keeps the given rows of the `(num_placeholder_tokens, hidden_size)` embeddings of a pre-encoded multimodal output,
+    as a single item. Only the embeddings and deepstack features are kept, as those are what the models read from
+    pre-encoded outputs.
     """
 
     def slice_features(features):
@@ -4445,7 +4448,7 @@ def _slice_mm_encoder_output(output: ModelOutput, rows: torch.LongTensor) -> Mod
             return rows_features.unsqueeze(0)
         return [rows_features]
 
-    sliced = {"pooler_output": slice_features(output["pooler_output"])}
+    sliced = {"embeds": output["embeds"][rows], "num_tokens": rows.new_tensor([len(rows)])}
     deepstack_features = output.get("deepstack_features")
     if deepstack_features is not None:
         if isinstance(deepstack_features[0][0], torch.Tensor):
