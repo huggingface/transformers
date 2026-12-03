@@ -903,8 +903,6 @@ class Molmo3MaskDiffusion(nn.Module):
     def __init__(self, config: Molmo3Config):
         super().__init__()
         self.num_steps = config.mask_diffusion_steps
-        # The 8 neighbours each mask location diffuses with
-        self.mask_edges = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
     def forward(self, patch_logits: torch.Tensor, diffusion_weights: torch.Tensor) -> torch.Tensor:
         """`(num_patch_grids, grid * grid, num_locations)` -> `(num_patch_grids, grid * grid, num_locations)`.
@@ -919,16 +917,15 @@ class Molmo3MaskDiffusion(nn.Module):
         mask_grid_logits = F.pixel_shuffle(x, locations_per_side)
 
         height, width = mask_grid_logits.shape[-2:]
-        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / len(self.mask_edges)
+        # Divide by 8 neighbors
+        neighbor_weights = diffusion_weights.to(mask_grid_logits.dtype).tanh() / 8
 
         for _ in range(self.num_steps):
             padded_logits = F.pad(mask_grid_logits, (1, 1, 1, 1), mode="replicate")
-            logit_update = torch.zeros_like(mask_grid_logits)
-            for edge_index, (row_offset, col_offset) in enumerate(self.mask_edges):
-                row_start, col_start = 1 + row_offset, 1 + col_offset
-                neighbor_logits = padded_logits[..., row_start : row_start + height, col_start : col_start + width]
-                edge_weight = neighbor_weights[:, edge_index : edge_index + 1]
-                logit_update = logit_update + edge_weight * (neighbor_logits - mask_grid_logits)
+            window_logits = F.unfold(padded_logits, kernel_size=3).view(num_patch_grids, 9, height, width)
+            neighbor_logits = torch.cat([window_logits[:, :4], window_logits[:, 5:]], dim=1)
+
+            logit_update = (neighbor_weights * (neighbor_logits - mask_grid_logits)).sum(dim=1, keepdim=True)
             mask_grid_logits = mask_grid_logits + logit_update
 
         x = F.pixel_unshuffle(mask_grid_logits, locations_per_side)
