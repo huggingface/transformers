@@ -187,6 +187,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
                 f"or could not be inferred. Defaulting to `fps={metadata.fps}`. Please provide `video_metadata` "
                 "for more accurate timestamps."
             )
+
         if metadata.duration is None:
             metadata.duration = metadata.total_num_frames / metadata.fps
 
@@ -199,6 +200,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
                 target_num_frames = min(target_num_frames, int(metadata.duration * max_fps))
 
         target_num_frames = max(min(target_num_frames, metadata.total_num_frames), 1)
+
         total = metadata.total_num_frames
         return torch.arange(0, total, total / target_num_frames).int()
 
