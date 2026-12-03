@@ -39,6 +39,9 @@ FALLBACK_DEFAULTS = {
 BOUNDS = {
     "page_size": (4, 2**32),
 }
+_NON_GRAPHABLE_MODELS = {
+    "mamba": "mamba scan reads the sequence lengths on the host, which cannot be captured"
+}
 
 
 def resolve_continuous_batching_config(
@@ -84,6 +87,12 @@ def resolve_continuous_batching_config(
     decide_use_cuda_graphs(
         cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed, cuda_graph_requested=cuda_graph_requested
     )
+    # Some models (e.g. mamba) are not CUDA graphable: turn the graphs off and warn the user
+    reason = _NON_GRAPHABLE_MODELS.get(config.model_type)
+    if reason is not None:
+        if any(cb_config.cuda_graph_booleans):
+            logger.warning(f"Turning off CUDA graphs for CB because the model type is {config.model_type}: {reason}")
+        cb_config.use_cuda_graph = (False, False)
 
     # Decide if asynchronous batching should be used. Should happen after CUDA graphs are decided.
     decide_use_async_batching(cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed)

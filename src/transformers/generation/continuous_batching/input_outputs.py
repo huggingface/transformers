@@ -22,7 +22,7 @@ from transformers.generation.configuration_utils import ContinuousBatchingConfig
 
 from ...utils import get_available_devices
 from .cache import PagedAttentionCache
-from .cache_allocators import FULL_ATTENTION, SLIDING_ATTENTION
+from .cache_allocators import FULL_ATTENTION, SLIDING_ATTENTION, LinearAttentionCacheAllocator
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .requests import TMP_TOKEN_ID, FutureRequestState
 from .utils import (
@@ -145,8 +145,8 @@ class ContinuousBatchingIOs:
         # Pin memory on CPU only when an accelerator is available, to speed up H2D transfers
         pin_memory = self.device.type == "cpu" and len(get_available_devices()) > 1
 
-        # Small inputs are allocated as slices in a larger tensor aligned to 128 bytes (32 * 4b). This reduces the
-        # reduces fragmentation, so it lowers the number of D2H transfers and speeds up transfers.
+        # Small inputs are allocated as slices in a larger tensor aligned to 128 bytes (32 * 4b). This reduces
+        # fragmentation, so it lowers the number of H2D transfers and speeds up transfers.
         bulk_lines = self.static_inputs + logit_processor.tensors_required
         bulk_columns = aligned_divide(max_batch_tokens + 1, 1, 32)
         self._bulk_input_tensor = torch.empty(
@@ -186,8 +186,8 @@ class ContinuousBatchingIOs:
         self.max_length_q = 0
         self.max_length_k: dict[str, int] = dict.fromkeys(self.cumulative_seqlens_k.keys(), 0)
 
-        # If the attention mask is needed, it is allocated separately
-        if attn_mask_is_needed(self.config):
+        # If the attention mask is needed, it is allocated separately. Models without attention layers need none.
+        if attn_mask_is_needed(self.config) and self.cumulative_seqlens_k:
             self.attention_mask = {}
             for layer_type in self.cumulative_seqlens_k.keys():
                 self.attention_mask[layer_type] = torch.empty(
@@ -470,6 +470,13 @@ class ContinuousBatchingIOs:
         self.cumulative_seqlens_q[: len(cumulative_seqlens_q)] = to_tensor(cumulative_seqlens_q)
         self.logits_indices[: len(logits_indices)] = to_tensor(logits_indices)
 
+        # # Padding sequences of linear attention layers start from blank states, and write them in the trash
+        # if self.linear_attention_allocator is not None:
+        #     state_index.extend(repeat(self.linear_attention_allocator.write_trash_index, fake_sequences))
+        #     has_previous_state.extend(repeat(0, fake_sequences))
+        #     self.state_index[: len(state_index)] = to_tensor(state_index)
+        #     self.has_previous_state[: len(has_previous_state)] = to_tensor(has_previous_state)
+
         # Those kwargs are either dict of tensors or tensors, so we need to handle both cases
         for layer_type, layer_type_seqlens_k in cumulative_seqlens_k.items():
             total_seqlen_k = layer_type_seqlens_k[-1]
@@ -536,14 +543,20 @@ class ContinuousBatchingIOs:
         kwargs["max_length_q"] = 1 if self.use_block_table else self.max_length_q
 
         # For the attributes that are lists of tensors, we construct list of tensor references
-        for i in range(len(self.cache.cache_allocators)):
-            write_index_size = q_size if use_padding else self.true_write_sizes[i]
-            kwargs["write_index"].append(self.write_index_storage[i, :write_index_size])
-            # If there is no cache to read, pass a list of empty tensors so `cache.update` uses the write-only fast path
-            if self.max_kv_read == 0:
-                read_index_size = 0
+        for i, cache_allocator in enumerate(self.cache.cache_allocators):
+
+            # For linear attention layers, the max number of states is the number of sequences
+            if isinstance(cache_allocator, LinearAttentionCacheAllocator):
+                read_index_size = write_index_size = num_sequences
+            # For others, the size of the indexes depends on padding, with no read index if there's nothing to read
+            elif use_padding:
+                write_index_size = q_size
+                read_index_size = kv_size * int(self.max_kv_read > 0)
             else:
-                read_index_size = kv_size if use_padding else self.true_read_sizes[i]
+                write_index_size = self.true_write_sizes[i]
+                read_index_size = self.true_read_sizes[i] * int(self.max_kv_read > 0)
+
+            kwargs["write_index"].append(self.write_index_storage[i, :write_index_size])
             kwargs["read_index"].append(self.read_index_storage[i, :read_index_size])
 
         # For the attributes that are dict of tensors, we first fill the dict with the actual values

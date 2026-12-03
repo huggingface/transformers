@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from math import prod
-from typing import Any
 
 import torch
 
@@ -24,8 +23,11 @@ from .cache_pool import CachePool
 
 class LinearAttentionCacheAllocator(CacheAllocator):
     """Cache allocator for a group of linear attention layers.
-    Each layer has two cached states: a conv state and a recurrent state, both with fixed shapes. The conv state has
-    shape [conv_kernel_size - 1, conv_dim] and the recurrent state has shape [num_v_heads, k_head_dim, v_head_dim].
+    Each layer has two cached states:
+    - a conv state with shape [conv_kernel_size - 1, conv_dim]
+    - a recurrent state with a shape dependant on the model type: [num_v_heads, k_head_dim, v_head_dim] for a gated
+      delta net, [intermediate_size, state_size] for Mamba, ...
+
     For a 3 layer model, with 2 blocks per sector, the cache is arranged this way:
 
         [ L0 CONV | L0 RECURRENT | L1 CONV | L1 RECURRENT | L2 CONV | L2 RECURRENT | L0 CONV | L0 RECURRENT | ... ]
@@ -46,25 +48,37 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         self,
         index: int,
         config: PreTrainedConfig,
+        cache_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         cache_dtype: torch.dtype,
         page_size: int,
         layer_indices: list[int],
-        **kwargs,
+        allow_block_sharing: bool,
     ) -> None:
-        """Initializes the cache allocator for a group of linear attention layers."""
+        """Initializes the cache allocator for a group of linear attention layers.
+
+        Args:
+            - config: the configuration of the model, unused here but kept so all allocators share one constructor
+            - cache_tensor_meta: the meta data of the cache tensors, formatted as layer_idx -> (shape, dtype, device).
+              For linear attention layers, it holds the conv state, as the regular cache stores it, then the recurrent
+              state, for a batch of one.
+            - cache_dtype: the dtype of the cache, also used to determine the number of bytes per page
+            - page_size: the number of tokens per page
+            - layer_indices: the indices of the layers which cache is handled by this allocator
+            - allow_block_sharing: unused, since linear attention states cannot be shared between requests
+        """
         self.cache_dtype = cache_dtype
 
-        # Size the conv and recurrent states
-        text_config = config.get_text_config()
-        num_k_heads = text_config.linear_num_key_heads
-        num_v_heads = text_config.linear_num_value_heads
-        k_head_dim = text_config.linear_key_head_dim
-        v_head_dim = text_config.linear_value_head_dim
-        conv_kernel_size = text_config.linear_conv_kernel_dim
-
-        conv_dim = 2 * num_k_heads * k_head_dim + num_v_heads * v_head_dim
+        # Infer the shapes of the states and make sure they are the same across all layers
+        state_shapes = {(cache_tensor_meta[i][0][0], cache_tensor_meta[i][1][0]) for i in layer_indices}
+        if len(state_shapes) != 1:
+            raise RuntimeError(f"The conv and recurrent state shapes differ between layers: {state_shapes = }")
+        conv_shape, recurrent_shape = state_shapes.pop()
+        # Captured conv_states have shape [batch_size, conv_dim, conv_kernel_size]. For the conv_states cache, we only
+        # need to keep the last (conv_kernel_size - 1) inputs, channels-last
+        _, conv_dim, conv_kernel_size = conv_shape
         self.conv_state_shape = (conv_kernel_size - 1, conv_dim)
-        self.recurrent_state_shape = (num_v_heads, k_head_dim, v_head_dim)
+        # Captured recurrent_states have shape [batch_size, *state_shape]
+        self.recurrent_state_shape = tuple(recurrent_shape[1:])
 
         bytes_per_page = cache_dtype.itemsize * (prod(self.conv_state_shape) + prod(self.recurrent_state_shape))
         self._before_cache_tensor_init(
@@ -93,6 +107,8 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         cache_tensor = cache_tensor.view(*cache_shape)
 
         self._after_cache_tensor_init(non_trash_bytes, bytes_per_sector, cache_tensor, pool)
+        # The states are indexed by block, not by token, so change the write trash index accordingly
+        self.write_trash_index = self.blocks_per_sector
 
         # Compute the strided views for the conv and recurrent states
         stride = self.pages_per_block  # the stride between pages for the same layer is pages_per_block
@@ -131,9 +147,9 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         return block_table[:]
 
     def get_write_indices(self, request_id: str, past_length: int, query_length: int) -> list[int]:
-        """Returns the physical indices for writing to the cache. For a group of linear attention layers, the write
-        indices are the same as the read indices.""" # TODO: de-duplicate
-        return self.get_read_indices(request_id, past_length, query_length)
+        """Since for a group of linear attention layer, the write indices are the same as the read indices, they are
+        re-purposed as a tensor indicating if there is a previous state."""
+        return [int(past_length > 0)]
 
     def fill_block_table(
         self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
@@ -156,6 +172,12 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         if state_idx != 0:
             raise ValueError(f"State index {state_idx} is not supported for CB.")
         return self._conv_state_views[layer_idx]
+
+    def get_recurrent_state(self, layer_idx: int, state_idx: int) -> torch.Tensor:
+        """Returns the recurrent states of all the blocks of a layer, of shape [num_blocks, *recurrent_state_shape]."""
+        if state_idx != 0:
+            raise ValueError(f"State index {state_idx} is not supported for CB.")
+        return self._recurrent_state_views[layer_idx]
 
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         raise NotImplementedError("Linear attention does not support block table.")

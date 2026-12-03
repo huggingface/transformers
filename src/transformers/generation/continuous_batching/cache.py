@@ -131,7 +131,7 @@ class PagedAttentionCache:
         cache_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         dtype: torch.dtype = torch.float16,
     ) -> None:
-        """Initialize a paged attention cache for efficient memory usage. Also turns in prefix sharing if the model has
+        """Initialize a paged attention cache for efficient memory usage. Also turns on prefix sharing if the model has
         only full attention layers.
 
         Args:
@@ -571,6 +571,13 @@ class PagedAttentionCache:
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
         return allocator.get_conv_state(layer_idx, state_idx)
 
+    def get_recurrent_state(self, layer_idx: int, state_idx: int) -> torch.Tensor:
+        """Returns the recurrent state for the given layer and state index."""
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        return allocator.get_recurrent_state(layer_idx, state_idx)
+
     # ______________________________________________ DEPRECATED METHODS ______________________________________________ #
 
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[int, torch.Tensor, torch.Tensor]:
@@ -612,6 +619,7 @@ class HookedDummyCache:
     def __init__(self) -> None:
         self.hooked = {}
 
+    # __________________________________ Update for full, sliding, MLA, ... layers ___________________________________ #
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, kwargs: dict[str, Any]
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -620,6 +628,36 @@ class HookedDummyCache:
             (value_states.shape, value_states.dtype, value_states.device),
         ]
         return key_states, value_states
+
+    # ___________________________________________ Update for linear layers ___________________________________________ #
+    def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> None:
+        """Returns None to exercise the prefill path, which updates the conv states."""
+        return None
+
+    def get_recurrent_state(self, layer_idx: int, state_idx: int = 0) -> None:
+        """Returns None to exercise the prefill path, which updates the recurrent states."""
+        return None
+
+    def update_conv_state(
+        self, conv_states: torch.Tensor, layer_idx: int, state_idx: int = 0, *, conv_kernel_size: int
+    ) -> torch.Tensor:
+        # Replace the last dim of the state (the sequence length, that does not matter) with the conv_kernel_size
+        conv_state_shape = torch.Size([*conv_states.shape[:-1], conv_kernel_size])
+        current_states = self.hooked.get(layer_idx, [None, None])
+        current_states[0] = (conv_state_shape, conv_states.dtype, conv_states.device)
+        self.hooked[layer_idx] = current_states
+        return conv_states
+
+    def update_recurrent_state(
+        self, recurrent_states: torch.Tensor, layer_idx: int, state_idx: int = 0
+    ) -> torch.Tensor:
+        recurrent_state_meta = (recurrent_states.shape, recurrent_states.dtype, recurrent_states.device)
+        self.hooked.setdefault(layer_idx, [None, None])[1] = recurrent_state_meta
+        return recurrent_states
+
+    # ____________________________________ Misc. methods used by the Cache object ____________________________________ #
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        return 0
 
     def get_query_offset(self, layer_idx: int = 0) -> int:
         return 0
