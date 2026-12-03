@@ -1417,6 +1417,9 @@ class MTPCandidateGenerator(CandidateGenerator):
         # Heuristic: use the device of the last layer of the main model for the MTP layers
         base_model = main_model.get_decoder()
         self.device = next(x.device for x in base_model.layers[-1].parameters())  # type: ignore
+        # Offloaded layers have parameters on the meta device go the other way around as fallback
+        if self.device.type == "meta":
+            self.device = main_model.device
         self.mtp_model = MtpModel.from_pretrained(main_model, device_map={"": self.device})
 
         # HC-based mtp layers require the hidden states before the final hyper-connection
