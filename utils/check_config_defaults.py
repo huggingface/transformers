@@ -343,7 +343,7 @@ def print_summary(all_results):
     else:
         print("\nno comparable configs")
     for status, count in sorted(status_counts.items()):
-        print(f"{status.value:25s} {count}")
+        print(f"{status.value:25s} {count} {all_results[0].detail}")
 
 
 def save_report(all_results, path):
