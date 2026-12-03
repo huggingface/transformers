@@ -275,6 +275,7 @@ class DeepseekV32Attention(AXK1Attention):
 
     def __init__(self, config: DeepseekV32Config, layer_idx: int):
         super().__init__(config, layer_idx)
+        self.is_mla = False  # DSA attention always expands the latents for now
         self.indexer = DeepseekV32Indexer(config, layer_idx)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -308,7 +309,7 @@ class DeepseekV32Attention(AXK1Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(seq_length, k_pass, k_rot, **kwargs)
 
         # The indexer scores against a 3D `[B, S, T]` mask; the attention mask is 4D `[B, 1, S, T]`.
         topk_indices = self.indexer(

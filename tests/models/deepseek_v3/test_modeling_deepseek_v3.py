@@ -14,6 +14,7 @@
 """Testing suite for the PyTorch DeepseekV3 model."""
 
 import unittest
+from unittest.mock import patch
 
 import pytest
 from parameterized import parameterized
@@ -23,9 +24,11 @@ from transformers.testing_utils import (
     cleanup,
     require_torch,
     require_torch_accelerator,
+    require_torch_gpu,
     slow,
     torch_device,
 )
+from transformers.utils import is_flash_attn_3_available, is_flash_attn_4_available
 
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
@@ -308,6 +311,42 @@ class DeepseekV3ModelTest(
         model.eval()
         result = model(input_ids, attention_mask=attention_mask, labels=sequence_labels)
         self.assertEqual(result.logits.shape, (self.model_tester.batch_size, self.model_tester.num_labels))
+
+    @require_torch_gpu
+    def test_flash_attention_kv_latents_match_expanded_kv(self):
+        """
+        When decoding with FA3 or FA4, MLA layers attend to their KV latents (using the `qv` input) instead of expanding
+        them. Checks both paths match.
+        """
+        # Only FA3 on Hopper and FA4 on Blackwell take the `qv` input
+        major = torch.cuda.get_device_capability()[0]
+        if major == 9 and is_flash_attn_3_available(kernels_fallback_ok=True):
+            attn_implementation = "flash_attention_3"
+        elif major in (10, 11) and is_flash_attn_4_available(kernels_fallback_ok=True):
+            attn_implementation = "flash_attention_4"
+        else:
+            self.skipTest("Attending to KV latents needs FA3 on Hopper or FA4 on Blackwell")
+
+        # The kernels only work with specific latent dims, like the ones of DeepSeek-V3
+        dims = {"kv_lora_rank": 512, "qk_rope_head_dim": 64, "qk_nope_head_dim": 128, "v_head_dim": 128}
+        cfg = DeepseekV3ModelTester(self, **dims).get_config()
+        model = DeepseekV3ForCausalLM._from_config(cfg, attn_implementation=attn_implementation, dtype=torch.bfloat16)
+        model = model.to(torch_device).eval()
+
+        # Aux function to run the model with or without attention from latents
+        def decode_logits(model, input_ids, use_latents):
+            gate = "transformers.integrations.latent_attention.use_latents_for_attention"
+            cache = model(input_ids[:, :-2], use_cache=True).cache
+            with patch(gate, lambda *args, **kwargs: use_latents):
+                return model(input_ids[:, -2:], cache=cache).logits
+
+        # Run the model with and without attention from latents
+        input_ids = ids_tensor([2, 8], cfg.vocab_size)
+        with torch.no_grad():
+            expected = decode_logits(model, input_ids, use_latents=False)
+            result = decode_logits(model, input_ids, use_latents=True)
+        # The two paths round differently in bf16
+        torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)
 
 
 @require_torch_accelerator

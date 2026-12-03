@@ -486,6 +486,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
         self.indexer = (
             Dots3NoteTextIndexer(config, layer_idx) if config.layer_types[layer_idx] == "indexed_attention" else None
         )
+        self.is_mla = config.layer_types[layer_idx] != "indexed_attention"  # DSA layers expand the latents for now
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -523,7 +524,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(seq_length, k_pass, k_rot, **kwargs)
 
         sparse_indices = None
         if self.indexer is not None:

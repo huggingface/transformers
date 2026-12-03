@@ -1100,7 +1100,7 @@ class Glm5NextTextAttention(GlmMoeDsaAttention):
         if cache is not None:
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(seq_length, k_pass, k_rot, **kwargs)
 
         if self.indexer is not None:
             topk_indices = self.indexer(

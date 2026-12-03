@@ -280,6 +280,7 @@ class AXK2Attention(DeepseekV32Attention):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = False  # DSA attention always expands the latents for now
         # Unlike DeepseekV3.2, this model does not use q_b_proj
         self.q_a_proj = nn.Linear(self.hidden_size, self.q_lora_rank, bias=config.attention_bias)
         self.q_a_layernorm = AXK2RMSNorm(self.q_lora_rank)
@@ -348,7 +349,7 @@ class AXK2Attention(DeepseekV32Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        key_states, value_states = self.expand_kv(seq_length, k_pass, k_rot, **kwargs)
 
         # The indexer scores against a 3D `[B, S, T]` mask; the attention mask is 4D `[B, 1, S, T]`.
         topk_indices = self.indexer(

@@ -2,6 +2,8 @@ import torch
 
 from ..modeling_flash_attention_utils import _flash_attention_forward, flash_attn_supports_top_left_mask
 from ..utils import logging
+from ..utils.generic import is_flash_attention_requested
+from .latent_attention import precompute_mla_tensors
 
 
 logger = logging.get_logger(__name__)
@@ -58,10 +60,17 @@ def flash_attention_forward(
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
 
-    # FlashAttention requires the query and value to share a head dim; pad `value` up to the
-    # query head dim (e.g. MLA, where `v_head_dim < qk_head_dim`) and crop the output below.
+    # If the module is an MLA layer and if the latents are not expanded, some tensors need to be precomputed
+    if getattr(module, "is_mla", False):
+        query, qv, value_weight = precompute_mla_tensors(module, query, key, value)
+    else:
+        qv, value_weight = None, None
+
+    # FA2 and FA3 (outside a few shapes) require the query and value to share a head dim, so pad `value` up to the query
+    # head dim. FA4 takes these shapes as they are.
     head_dim, v_head_dim = query.shape[-1], value.shape[-1]
-    if v_head_dim != head_dim:
+    pad_value = qv is None and head_dim > v_head_dim and not is_flash_attention_requested(module.config, version=4)
+    if pad_value:
         value = torch.nn.functional.pad(value, [0, head_dim - v_head_dim])
 
     # In PEFT, usually we cast the layer norms in float32 for training stability reasons
@@ -90,10 +99,15 @@ def flash_attention_forward(
         attn_implementation=module.config._attn_implementation,  # type: ignore <- the config is cached on the module
         layer_idx=module.layer_idx if hasattr(module, "layer_idx") else None,
         s_aux=(s_aux.to(query.dtype) if s_aux is not None else None),  # FA only accepts half precision
+        qv=qv,
         **kwargs,
     )
 
-    if v_head_dim != head_dim:
+    # The output of MLA layers is still a latent per head, which needs to be expanded to the original head dim
+    if value_weight is not None:
+        attn_output = torch.einsum("bshr,hvr->bshv", attn_output, value_weight)
+    # If we padded the value, crop the output to the original head dim
+    elif pad_value:
         attn_output = attn_output[..., :v_head_dim]
 
     return attn_output, None
