@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 import collections
 import copy
 import gc
@@ -25,6 +24,7 @@ import unittest
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -4423,6 +4423,63 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         # It must not crash above, and be the same here
         self.assertTrue(torch.equal(reference, assisted))
+
+    @parameterized.expand([(False,), (True,)])
+    def test_assisted_prefill_recurrent_state_recording(self, draft_on_prefill):
+        """Test that intermediate recurrent states are only recorded during prefill if there are drafts."""
+        config = Qwen3_5TextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            head_dim=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_conv_kernel_dim=4,
+            layer_types=["linear_attention", "full_attention"],
+        )
+        model = Qwen3_5ForCausalLM(config).to(torch_device).eval()
+
+        input_ids = torch.randint(1, 64, (1, 10), device=torch_device)
+        recurrent_states_to_keep = []
+
+        def record_cache_state(module, args, kwargs):
+            cache = kwargs["cache"]
+            recurrent_states_to_keep.append(cache.get_recurrent_states_to_keep())
+
+        def get_candidates(input_ids):
+            if not recurrent_states_to_keep and not draft_on_prefill:
+                return input_ids, None
+            return torch.cat([input_ids, input_ids[:, -1:]], dim=-1), None
+
+        candidate_generator = Mock(
+            num_drafting_tokens=1,
+            requires_model_outputs=False,
+        )
+        candidate_generator.get_candidates.side_effect = get_candidates
+
+        handle = model.register_forward_pre_hook(record_cache_state, with_kwargs=True)
+        try:
+            with patch.object(model, "_get_candidate_generator", return_value=candidate_generator):
+                model.generate(
+                    input_ids,
+                    attention_mask=torch.ones_like(input_ids),
+                    max_new_tokens=3,
+                    eos_token_id=-1,
+                    do_sample=False,
+                    prompt_lookup_num_tokens=1,
+                    disable_compile=True,
+                )
+        finally:
+            handle.remove()
+
+        self.assertGreaterEqual(len(recurrent_states_to_keep), 2)
+        self.assertEqual(recurrent_states_to_keep[0], int(draft_on_prefill))
+        self.assertTrue(all(n == 1 for n in recurrent_states_to_keep[1:]))
 
     def test_mtp_mask_creation_uses_per_layer_config(self):
         config = AutoConfig.for_model(
