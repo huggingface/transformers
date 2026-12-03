@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections import UserDict
+from collections import UserDict, defaultdict
 from collections.abc import Iterable
 
 import torch
@@ -313,91 +313,160 @@ class DynamicSlidingWindowLayer(DynamicLayer):
             self.cumulative_length = self.keys.shape[-2]
 
 
-class DynamicIndexedLayer(DynamicLayer):
+class DynamicCompressedLayer(DynamicLayer):
     """
-    A cache layer that extends `DynamicLayer` with an extra indexer key cache for Dynamic Sparse Attention (DSA)
-    models (e.g. GLM MoE DSA, DeepSeek V32).
+    Dynamic KV cache with compressed state streams. Note that a state is not necessarily only the key but
+    also anything needed to compress the groups afterwards, e.g. qwen4's RoPE cos/sin, glm 5 next's gates, etc.
 
-    The main K/V cache stores tensors of shape `[batch_size, num_heads, seq_len, head_dim]` (inherited).
-    The indexer key cache stores a tensor of shape `[batch_size, seq_len, index_head_dim]` (3D, single-head).
+    Each stream can have compressed states, and the remaining tail. On subsequent updates, the tail can become
+    new groups and we store the new tail.
+
+    Example with group_size=4:
+        Tokens:      A B C D E F
+        Compressed:  [pool(ABCD), pool(EF00)]
+        Tail:        [E, F, 0, 0]
+
+    With overlap_groups=1 (dsv4):
+        Tail:        [A, B, C, D, E, F, 0, 0]
+
+    Note that an incomplete pool as in the first case will not be selected at the end.
     """
 
     def __init__(self, **kwargs):
-        super().__init__()
-        self.indexer_keys: torch.Tensor | None = None
-        # Optional indexer positions, shaped [position_dims, batch_size, seq_len].
-        self.indexer_position_ids: torch.Tensor | None = None
-        self.is_indexer_initialized: bool = False
+        super().__init__(**kwargs)
+        self.compressed_states = {}
+        self.compression_tails = {}
+        self.record_past = False
+        self.compression_history = defaultdict(list)
 
-    def lazy_initialization_indexer(self, indexer_key_states: torch.Tensor) -> None:
-        self.indexer_dtype, self.indexer_device = indexer_key_states.dtype, indexer_key_states.device
-        self.indexer_keys = torch.tensor([], dtype=self.indexer_dtype, device=self.indexer_device)
-        self.is_indexer_initialized = True
+    def activate_past_recording(self, **kwargs):
+        """Retain raw compression candidates until the next crop."""
+        self.record_past = True
 
-    def update_indexer(self, indexer_key_states: torch.Tensor) -> torch.Tensor:
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        query_length: int,
+        group_size: int = 1,
+        name: str = "indexer",
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
-        Update the indexer key cache by concatenation, and return the full indexer keys.
+        Store compressed candidates after the previously completed groups and retain the new tail.
 
-        Args:
-            indexer_key_states (`torch.Tensor`): New indexer keys, shape `[batch_size, seq_len, index_head_dim]`.
+        Example with group_size=4:
+            Previous states: [pool(ABCD), pool(EF00)]
+            New candidates:  [pool(EFGH)]
+            Updated states:  [pool(ABCD), pool(EFGH), 0]
+            New tail:        [I, 0, 0, 0]
 
-        Returns:
-            `torch.Tensor`: The full cached indexer keys, shape `[batch_size, total_len, index_head_dim]`.
+        Note that incomplete groups can be overwritten, but completed groups are never overwritten.
+        If no tail is provided, the previous tail is left unchanged.
+        When recording the past, `groups` contains the raw candidates before pooling.
         """
-        if not self.is_indexer_initialized:
-            self.lazy_initialization_indexer(indexer_key_states)
-        self.indexer_keys = torch.cat([self.indexer_keys, indexer_key_states], dim=1)
-        return self.indexer_keys
 
-    def offload(self):
-        super().offload()
-        if self.is_indexer_initialized:
-            self.indexer_keys = self.indexer_keys.to("cpu", non_blocking=True)
+        if self.record_past and tail is not None:
+            counts = attention_mask[:, -(query_length + 1) :].clone()
+            raw_groups = torch.cat((groups, tail[:, None]), dim=1)
+            self.compression_history[name].append((group_size, counts, raw_groups))
 
-    def prefetch(self):
-        super().prefetch()
-        if self.is_indexer_initialized and self.indexer_keys.device != self.device:
-            self.indexer_keys = self.indexer_keys.to(self.device, non_blocking=True)
+        if tail is not None:
+            self.compression_tails[name] = tail
 
-    def reset(self) -> None:
-        super().reset()
-        # Dropped rather than zeroed, as `update_indexer` grows them by concatenation, like the main states
-        self.indexer_keys = None
-        self.indexer_position_ids = None
-        self.is_indexer_initialized = False
+        compressed = self.compressed_states.get(name)
 
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        if self.is_indexer_initialized and self.indexer_keys.numel() > 0:
-            self.indexer_keys = self.indexer_keys.index_select(0, beam_idx.to(self.indexer_keys.device))
-        if self.indexer_position_ids is not None:
-            self.indexer_position_ids = self.indexer_position_ids.index_select(
-                1, beam_idx.to(self.indexer_position_ids.device)
-            )
+        if compressed is None:
+            self.compressed_states[name] = states.contiguous()
+            self.device = states.device
+            return self.compressed_states[name]
+
+        capacity = (attention_mask.shape[1] + group_size - 2) // group_size
+
+        # Pre-allocate storage for next groups
+        if capacity > compressed.shape[1]:
+            compressed = torch.nn.functional.pad(compressed, (0, 0, 0, capacity - compressed.shape[1]))
+
+        past_groups = attention_mask[:, -(query_length + 1) : -query_length] // group_size
+
+        batch_indices = torch.arange(states.shape[0], device=states.device)[:, None]
+        group_indices = past_groups + torch.arange(states.shape[1], device=states.device)
+
+        compressed[batch_indices, group_indices] = states
+        self.compressed_states[name] = compressed
+
+        return compressed
 
     def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore the incomplete group."""
+        if tokens_to_remove >= 0:
+            super().crop(tokens_to_remove)
+            self.compression_history.clear()
+            return
+
+        length = max(self.get_seq_length() + tokens_to_remove, 0)
+        for name, compressed in self.compressed_states.items():
+            if name not in self.compression_tails:
+                self.compressed_states[name] = compressed[:, :length]
+                continue
+
+            # Find the forward containing the accepted boundary.
+            remaining = abs(tokens_to_remove)
+            for group_size, counts, raw_groups in reversed(self.compression_history[name]):
+                if remaining < counts.shape[1]:
+                    break
+                remaining -= counts.shape[1] - 1
+            else:
+                raise RuntimeError("Cannot crop compressed states beyond the recorded history.")
+
+            accepted_counts = counts[:, -remaining - 1]
+            group_indices = accepted_counts // group_size - counts[:, 0] // group_size
+            batch_indices = torch.arange(counts.shape[0], device=counts.device)
+            tail = raw_groups[batch_indices, group_indices]
+
+            # Preserve overlapping history and clear rejected tokens.
+            slots = torch.arange(group_size - tail.shape[1], group_size, device=tail.device)
+            rejected = slots >= (accepted_counts % group_size)[:, None]
+            self.compression_tails[name] = tail.masked_fill(rejected[..., None], 0)
+
+            capacity = (length + group_size - 1) // group_size
+            self.compressed_states[name] = compressed[:, :capacity]
+
         super().crop(tokens_to_remove)
-        if tokens_to_remove == 0:
-            return
-        if self.indexer_position_ids is not None:
-            self.indexer_position_ids = self.indexer_position_ids[..., : -abs(tokens_to_remove)]
-        if not self.is_indexer_initialized or self.indexer_keys.numel() == 0:
-            return
-        self.indexer_keys = self.indexer_keys[:, : -abs(tokens_to_remove), :]
+        self.compression_history.clear()
 
-    def batch_repeat_interleave(self, repeats: int) -> None:
+    def reset(self):
+        super().reset()
+        self.compression_history.clear()
+        self.compressed_states.clear()
+        self.compression_tails.clear()
+
+    def reorder_cache(self, beam_idx):
+        super().reorder_cache(beam_idx)
+
+        for stream in (self.compressed_states, self.compression_tails):
+            for name, tensor in stream.items():
+                stream[name] = tensor.index_select(0, beam_idx.to(tensor.device))
+
+    def batch_repeat_interleave(self, repeats):
         super().batch_repeat_interleave(repeats)
-        if self.is_indexer_initialized and self.indexer_keys.numel() > 0:
-            self.indexer_keys = self.indexer_keys.repeat_interleave(repeats, dim=0)
-        if self.indexer_position_ids is not None:
-            self.indexer_position_ids = self.indexer_position_ids.repeat_interleave(repeats, dim=1)
 
-    def batch_select_indices(self, indices: torch.Tensor) -> None:
+        for stream in (self.compressed_states, self.compression_tails):
+            for name, tensor in stream.items():
+                stream[name] = tensor.repeat_interleave(repeats, dim=0)
+
+    def batch_select_indices(self, indices):
         super().batch_select_indices(indices)
-        if self.is_indexer_initialized and self.indexer_keys.numel() > 0:
-            self.indexer_keys = self.indexer_keys[indices, ...]
-        if self.indexer_position_ids is not None:
-            self.indexer_position_ids = self.indexer_position_ids[:, indices, :]
+
+        for stream in (self.compressed_states, self.compression_tails):
+            for name, tensor in stream.items():
+                stream[name] = tensor[indices]
+
+
+# Compression and sliding-window methods compose through cooperative super() calls
+class DynamicSlidingWindowCompressedLayer(DynamicCompressedLayer, DynamicSlidingWindowLayer):
+    """Sliding-window KV storage with full-context compressed streams."""
 
 
 class StaticLayer(CacheLayerMixin):
@@ -667,89 +736,206 @@ class StaticSlidingWindowLayer(StaticLayer):
         return self._is_croppable
 
 
-class StaticIndexedLayer(StaticLayer):
+class StaticCompressedLayer(StaticLayer):
     """
-    A `StaticLayer` with an additional statically-allocated indexer key cache for Dynamic Sparse
-    Attention (DSA) models (e.g. GLM MoE DSA, DeepSeek V32). This is the static, `torch.compile`-friendly
-    counterpart of `DynamicIndexedLayer`: the indexer key buffer is preallocated once and mutated in-place.
+    Static KV cache with compressed state streams. Note that a state is not necessarily only the key but
+    also anything needed to compress the groups afterwards, e.g. qwen4's RoPE cos/sin, glm 5 next's gates, etc.
 
-    The main K/V cache is inherited from `StaticLayer` (`[batch_size, num_heads, max_cache_len, head_dim]`).
-    The indexer key cache stores a tensor of shape `[batch_size, max_cache_len, index_head_dim]` (3D, single-head).
+    Each stream can have compressed states, and the remaining tail. On subsequent updates, the tail can become
+    new groups and we store the new tail.
+
+    Unlike the dynamic cache, compressed states and tails are allocated once and updated in-place to preserve
+    their storage addresses.
+
+    Example with capacity=128 and group_size=4:
+        Compressed capacity: 32
+        Tail capacity:       4
+
+    With overlap_groups=1 (dsv4):
+        Tail capacity:       8
+
+    Note that incomplete pools and unoccupied entries will not be selected at the end.
     """
 
-    def __init__(self, max_cache_len: int, **kwargs):
-        super().__init__(max_cache_len=max_cache_len)
-        self.indexer_keys: torch.Tensor | None = None
-        # Optional indexer positions, shaped [position_dims, batch_size, seq_len].
-        self.indexer_position_ids: torch.Tensor | None = None
-        self.indexer_cumulative_length: torch.Tensor | None = None
-        self.is_indexer_initialized: bool = False
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.compressed_states = {}
+        self.compression_tails = {}
+        self.record_past = False
+        self.compression_history = defaultdict(list)
 
-    def lazy_initialization_indexer(self, indexer_key_states: torch.Tensor) -> None:
-        self.indexer_dtype, self.indexer_device = indexer_key_states.dtype, indexer_key_states.device
-        batch_size, _, index_head_dim = indexer_key_states.shape
-        self.indexer_keys = torch.zeros(
-            (batch_size, self.max_cache_len, index_head_dim),
-            dtype=self.indexer_dtype,
-            device=self.indexer_device,
-        )
-        self.indexer_cumulative_length = torch.zeros((), dtype=torch.long, device=self.indexer_device)
-        # Tag as static addresses for cudagraphs / compile, mirroring the main K/V buffers.
-        if not is_torchdynamo_compiling():
-            torch._dynamo.mark_static_address(self.indexer_keys)
-            torch._dynamo.mark_static_address(self.indexer_cumulative_length)
-        self.is_indexer_initialized = True
+    def activate_past_recording(self, **kwargs):
+        """Retain raw compression candidates until the next crop."""
+        self.record_past = True
 
-    def update_indexer(self, indexer_key_states: torch.Tensor) -> torch.Tensor:
+    @property
+    def is_compileable(self) -> bool:
+        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
+        return not self.record_past
+
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        query_length: int,
+        group_size: int = 1,
+        name: str = "indexer",
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
-        Update the indexer key cache in-place at the current positions, and return the full static buffer.
+        Store compressed candidates after the previously completed groups and retain the new tail.
 
-        Args:
-            indexer_key_states (`torch.Tensor`): New indexer keys, shape `[batch_size, seq_len, index_head_dim]`.
+        Example with max_cache_len=16 and group_size=4:
+            Previous states: [pool(ABCD), pool(EF00), 0, 0]
+            New candidates:  [pool(EFGH)]
+            Updated states:  [pool(ABCD), pool(EFGH), 0, 0]
+            New tail:        [I, 0, 0, 0]
 
-        Returns:
-            `torch.Tensor`: The full static indexer key cache, shape `[batch_size, max_cache_len, index_head_dim]`.
-                Unfilled positions are masked out downstream by the indexer's attention mask, exactly as the
-                main `StaticLayer` returns its full preallocated K/V.
+        Both compressed states and tails are updated in-place once initialized to preserve static addresses.
+        If no tail is provided, the previous tail is left unchanged.
+        When recording the past, `groups` contains the raw candidates before pooling.
         """
-        if not self.is_indexer_initialized:
-            self.lazy_initialization_indexer(indexer_key_states)
 
-        seq_len = indexer_key_states.shape[1]
-        cache_position = torch.arange(seq_len, device=self.indexer_device) + self.indexer_cumulative_length
-        # In-place to preserve the static data pointer (required for cudagraphs).
-        self.indexer_cumulative_length.add_(seq_len)
-        try:
-            self.indexer_keys.index_copy_(1, cache_position, indexer_key_states)
-        except NotImplementedError:
-            # Fallback for devices like MPS where index_copy_ might not be supported.
-            self.indexer_keys[:, cache_position] = indexer_key_states
+        if self.record_past and tail is not None:
+            counts = attention_mask[:, -(query_length + 1) :].clone()
+            raw_groups = torch.cat((groups, tail[:, None]), dim=1)
+            self.compression_history[name].append((group_size, counts, raw_groups))
 
-        return self.indexer_keys
+        if tail is not None:
+            if name not in self.compression_tails:
+                self.compression_tails[name] = tail
+
+                if not is_torchdynamo_compiling():
+                    torch._dynamo.mark_static_address(tail)
+            else:
+                self.compression_tails[name].copy_(tail)
+
+        compressed = self.compressed_states.get(name)
+
+        if compressed is None:
+            capacity = (attention_mask.shape[1] + group_size - 2) // group_size
+
+            # Pre-allocate storage for next groups
+            compressed = states.new_zeros(states.shape[0], capacity, states.shape[-1])
+            self.compressed_states[name] = compressed
+            self.device = states.device
+
+            if not is_torchdynamo_compiling():
+                torch._dynamo.mark_static_address(compressed)
+
+        past_groups = attention_mask[:, -(query_length + 1) : -query_length] // group_size
+
+        batch_indices = torch.arange(states.shape[0], device=states.device)[:, None]
+        group_indices = past_groups + torch.arange(states.shape[1], device=states.device)
+
+        compressed[batch_indices, group_indices] = states
+
+        return compressed
 
     def crop(self, tokens_to_remove: int) -> None:
-        """
-        Remove `tokens_to_remove` tokens from the current cache layer.
-        """
+        """Roll back speculative tokens and restore the incomplete group."""
+        if tokens_to_remove >= 0:
+            super().crop(tokens_to_remove)
+            self.compression_history.clear()
+            return
+
+        # Streams without a tail do not need to be restored, as stale states
+        # are masked out and overwritten on the next update.
+        for name in self.compression_tails:
+            # Find the forward containing the accepted boundary.
+            remaining = -tokens_to_remove
+            for group_size, counts, raw_groups in reversed(self.compression_history[name]):
+                if remaining < counts.shape[1]:
+                    break
+                remaining -= counts.shape[1] - 1
+            else:
+                raise RuntimeError("Cannot crop compressed states beyond the recorded history.")
+
+            accepted_counts = counts[:, -remaining - 1]
+            group_indices = accepted_counts // group_size - counts[:, 0] // group_size
+            batch_indices = torch.arange(counts.shape[0], device=counts.device)
+            tail = raw_groups[batch_indices, group_indices]
+
+            # Preserve overlapping history and clear rejected tokens.
+            slots = torch.arange(group_size - tail.shape[1], group_size, device=tail.device)
+            rejected = slots >= (accepted_counts % group_size)[:, None]
+            self.compression_tails[name].copy_(tail.masked_fill(rejected[..., None], 0))
+
         super().crop(tokens_to_remove)
-        if self.is_indexer_initialized:
-            self.indexer_cumulative_length.sub_(abs(tokens_to_remove))
+        self.compression_history.clear()
 
-    def reset(self) -> None:
+    def reset(self):
         super().reset()
-        self.indexer_position_ids = None
-        if self.is_indexer_initialized:
-            self.indexer_keys.zero_()
-            self.indexer_cumulative_length.zero_()
+        self.compression_history.clear()
 
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        if self.is_indexer_initialized and self.indexer_keys.numel() > 0:
-            self.indexer_keys = self.indexer_keys.index_select(0, beam_idx.to(self.indexer_keys.device))
-        if self.indexer_position_ids is not None:
-            self.indexer_position_ids = self.indexer_position_ids.index_select(
-                1, beam_idx.to(self.indexer_position_ids.device)
-            )
+        for stream in (self.compressed_states, self.compression_tails):
+            for tensor in stream.values():
+                tensor.zero_()
+
+    def reorder_cache(self, beam_idx):
+        if self.is_initialized:
+            self.keys.copy_(self.keys.index_select(0, beam_idx.to(self.keys.device)))
+            self.values.copy_(self.values.index_select(0, beam_idx.to(self.values.device)))
+
+        for stream in (self.compressed_states, self.compression_tails):
+            for tensor in stream.values():
+                tensor.copy_(tensor.index_select(0, beam_idx.to(tensor.device)))
+
+
+# Compression and sliding-window methods compose through cooperative super() calls
+class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
+    """Fixed-capacity sliding KV and full-context compressed streams."""
+
+    def __init__(self, max_cache_len, **kwargs):
+        super().__init__(max_cache_len=max_cache_len, **kwargs)
+        self._is_croppable = True  # Override SWA flag
+        self.max_compression_len = max_cache_len
+        self.keys_history = []
+        self.values_history = []
+
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.record_past:
+            # Keep the initial window and all subsequent states until crop
+            if not self.keys_history and self.is_initialized:
+                length = min(self.get_seq_length(), self.max_cache_len)
+                self.keys_history.append(self.keys[..., :length, :].clone())
+                self.values_history.append(self.values[..., :length, :].clone())
+
+            self.keys_history.append(key_states.clone())
+            self.values_history.append(value_states.clone())
+
+        return super().update(key_states, value_states, *args, **kwargs)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        """Roll back speculative tokens and restore the sliding window."""
+        length = self.get_seq_length()
+        kv_length = min(length + tokens_to_remove, self.max_cache_len)
+
+        if tokens_to_remove < 0 and length > self.max_cache_len and kv_length > 0:
+            start = tokens_to_remove - kv_length
+            if sum(keys.shape[-2] for keys in self.keys_history) < -start:
+                raise RuntimeError("Cannot crop sliding window states beyond the recorded history.")
+
+            keys = torch.cat(self.keys_history, dim=-2)
+            values = torch.cat(self.values_history, dim=-2)
+
+            self.keys[..., :kv_length, :].copy_(keys[..., start:tokens_to_remove, :])
+            self.values[..., :kv_length, :].copy_(values[..., start:tokens_to_remove, :])
+
+        super().crop(tokens_to_remove)
+
+        # Restore the tensor write offset if we cropped below the window
+        self.cumulative_length.fill_(self.get_seq_length())
+        self.keys_history.clear()
+        self.values_history.clear()
+
+    def reset(self):
+        super().reset()
+        self.keys_history.clear()
+        self.values_history.clear()
 
 
 class BaseQuantizedLayer(DynamicLayer):
@@ -1157,6 +1343,7 @@ class LinearAttentionCacheLayerMixin(ABC):
         be able to `crop` later: the conv states then grow, and they are assigned instead of copied in place, so they lose their
         static address and may alias a cudagraph output.
         """
+        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
         return not self.record_past
 
     def activate_past_recording(self, recurrent_states_to_keep: int = 0):
@@ -1444,6 +1631,10 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         LinearAttentionLayer.reset(self)
         StaticLayer.reset(self)
 
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticLayer.crop(self, tokens_to_remove)
+
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
         LinearAttentionLayer.reorder_cache(self, beam_idx)
@@ -1470,6 +1661,10 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         StaticSlidingWindowLayer.reset(self)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticSlidingWindowLayer.crop(self, tokens_to_remove)
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         """Reorders the cache for beam search, given the selected beam indices."""
@@ -1527,7 +1722,9 @@ DYNAMIC_LAYER_TYPE_MAPPING = {
     # From a cache point of view, sliding and chunked are the same in how they should behave, only the mask differs
     "sliding_attention": DynamicSlidingWindowLayer,
     "chunked_attention": DynamicSlidingWindowLayer,
-    "indexed_attention": DynamicIndexedLayer,
+    "indexed_attention": DynamicCompressedLayer,
+    "compressed_sparse_attention": DynamicSlidingWindowCompressedLayer,
+    "heavily_compressed_attention": DynamicSlidingWindowCompressedLayer,
     # Linear-attention-shaped placeholders (no per-token KV; recurrent state only).
     # "conv" reuses the same cache shape as linear attention but stores a conv state buffer rather than recurrent SSM state
     "conv": LinearAttentionLayer,
@@ -1544,7 +1741,9 @@ STATIC_LAYER_TYPE_MAPPING = {
     # From a cache point of view, sliding and chunked are the same in how they should behave, only the mask differs
     "sliding_attention": StaticSlidingWindowLayer,
     "chunked_attention": StaticSlidingWindowLayer,
-    "indexed_attention": StaticIndexedLayer,
+    "indexed_attention": StaticCompressedLayer,
+    "compressed_sparse_attention": StaticSlidingWindowCompressedLayer,
+    "heavily_compressed_attention": StaticSlidingWindowCompressedLayer,
     # LinearAttention layers are considered both static and dynamic (they are static, but are used as-is for any cache type)
     "conv": LinearAttentionLayer,
     "linear_attention": LinearAttentionLayer,
@@ -1554,6 +1753,8 @@ STATIC_LAYER_TYPE_MAPPING = {
     # Dummy layer type for shared KV layers, or layers with legacy name such as "moe" or "mlp" without attention
     "dummy": DummyLayer,
 }
+# All caches that use some sort of compression or indexing
+ALL_COMPRESSED_CACHES = {"indexed_attention", "compressed_sparse_attention", "heavily_compressed_attention"}
 
 
 class Cache:
@@ -1680,6 +1881,30 @@ class Cache:
 
         return keys, values
 
+    def get_compression_tail(self, layer_idx: int, name: str = "indexer") -> torch.Tensor | None:
+        """Returns the compression tail for the given layer and stream, or None if not allocated."""
+        layer = self.layers[layer_idx]
+        if not isinstance(layer, (DynamicCompressedLayer, StaticCompressedLayer)):
+            raise ValueError(f"Cannot get compression tail for non-compressed layer {layer_idx}.")
+        return layer.compression_tails.get(name)
+
+    def update_compressed_states(
+        self,
+        states: torch.Tensor,
+        layer_idx: int,
+        attention_mask: torch.Tensor,
+        query_length: int,
+        group_size: int = 1,
+        name: str = "indexer",
+        tail: torch.Tensor | None = None,
+        groups: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Updates the compressed states and optional tail for the given layer and stream."""
+        layer = self.layers[layer_idx]
+        if not isinstance(layer, (DynamicCompressedLayer, StaticCompressedLayer)):
+            raise ValueError(f"Cannot update compressed states for non-compressed layer {layer_idx}.")
+        return layer.update_compressed_states(states, attention_mask, query_length, group_size, name, tail, groups)
+
     def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> torch.Tensor | None:
         """Returns the conv state `state_idx` for the layer `layer_idx`, or None if the layer is not initialized.
         Raises if the layer is not a linear attention layer."""
@@ -1751,26 +1976,6 @@ class Cache:
             raise ValueError("Cannot call `update_conv_state` on a non-LinearAttention layer!")
         recurrent_states = self.layers[layer_idx].update_recurrent_state(recurrent_states, state_idx, **kwargs)
         return recurrent_states
-
-    def update_indexer(self, indexer_key_states: torch.Tensor, layer_idx: int) -> torch.Tensor:
-        """
-        Updates the indexer key cache for layer `layer_idx`.
-
-        Parameters:
-            indexer_key_states (`torch.Tensor`):
-                The new indexer key states to cache, shape `[batch_size, seq_len, index_head_dim]`.
-            layer_idx (`int`):
-                The index of the layer to cache the states for.
-
-        Return:
-            `torch.Tensor`: The updated indexer key states (full cache).
-        """
-        if not hasattr(self.layers[layer_idx], "update_indexer"):
-            raise ValueError(
-                f"Cannot call `update_indexer` on layer {layer_idx} which is a {type(self.layers[layer_idx]).__name__}; it has no "
-                "indexer key cache (expected a `DynamicIndexedLayer` or `StaticIndexedLayer`)."
-            )
-        return self.layers[layer_idx].update_indexer(indexer_key_states)
 
     def early_initialization(
         self,
@@ -2050,13 +2255,16 @@ def get_layer_types_and_kwargs(config: PreTrainedConfig) -> tuple[list[str], lis
     per_layer_kwargs = []
     for layer_type, layer_config in zip(layer_types, layer_configs):
         layer_kwargs = {}
-        if layer_type in ("sliding_attention", "hybrid_sliding", "reference_sliding_attention"):
+        if layer_type in (
+            "sliding_attention",
+            "hybrid_sliding",
+            "reference_sliding_attention",
+            "compressed_sparse_attention",
+            "heavily_compressed_attention",
+        ):
             layer_kwargs["sliding_window"] = layer_config.sliding_window
         elif layer_type == "chunked_attention":
             layer_kwargs["sliding_window"] = layer_config.attention_chunk_size
-        # In this case, we need to pass the config as well to properly __init__ the layer classes
-        elif layer_type in ("heavily_compressed_attention", "compressed_sparse_attention"):
-            layer_kwargs["config"] = layer_config
         # We may need more than 1 conv/recurrent state
         if layer_type in ("conv", "linear_attention", "hybrid", "hybrid_sliding"):
             layer_kwargs["number_of_states"] = getattr(layer_config, "number_of_conv_states", 1)
@@ -2418,7 +2626,6 @@ class EncoderDecoderCache(Cache):
         """
         Remove `tokens_to_remove` tokens from the current cache layer.
         """
-        self.check_dynamic_cache(self.crop.__name__)
         self.self_attention_cache.crop(tokens_to_remove)
 
     def batch_repeat_interleave(self, repeats: int):
