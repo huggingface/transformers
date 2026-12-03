@@ -1379,10 +1379,10 @@ def _build_checkpoint_conversion_mapping():
         ],
         # Only the wrapper classes put the encoder under `model`: the encoder itself already has `layer.*`/`stages.*`
         # keys, so this must not be a `model_type` mapping that would also apply to it as a root or nested model.
-        "DINOv3ConvNextModel": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
-        "DINOv3ConvNextBackbone": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
-        "DINOv3ViTModel": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
-        "DINOv3ViTBackbone": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
+        "DINOv3ConvNextModel": [WeightRenaming(r"^stages\.", r"model.stages.")],
+        "DINOv3ConvNextBackbone": [WeightRenaming(r"^stages\.", r"model.stages.")],
+        "DINOv3ViTModel": [WeightRenaming(r"^layer\.", r"model.layer.")],
+        "DINOv3ViTBackbone": [WeightRenaming(r"^layer\.", r"model.layer.")],
         "yolos": [
             WeightRenaming(r"encoder.mid_position_embeddings", r"encoder.interpolation.mid_position_embeddings")
         ],
