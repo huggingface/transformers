@@ -24,7 +24,6 @@ from transformers.distributed.sequence_parallel import ALL_SP_STYLES, SplitSeque
 from transformers.masking_utils import create_sliding_window_causal_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.mistral.modeling_mistral import MistralAttention, MistralRotaryEmbedding
-from transformers.testing_utils import is_fsdp_test
 
 from ..distributed_testing_utils import run_distributed
 
@@ -86,7 +85,6 @@ def _test_ulysses_matches_full_attention(rank):
     assert ALL_ATTENTION_FUNCTIONS["sdpa"] is sdpa
 
 
-@is_fsdp_test
 class TestUlyssesAttention(unittest.TestCase):
     def test_matches_full_attention(self):
         run_distributed(world_size=2, backend="gloo")(_test_ulysses_matches_full_attention)()
