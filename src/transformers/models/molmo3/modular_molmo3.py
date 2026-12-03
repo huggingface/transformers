@@ -1616,9 +1616,21 @@ def get_image_position_ids(
 class Molmo3Processor(ProcessorMixin):
     videos_kwargs = {"return_metadata": True}
     return_mm_token_type_ids = True
-
-    grounding_tags = ("points3d", "pointsn", "points", "trace", "tracks", "bboxes", "seg", "box3d", "dopoints")
-    point_tag_types = {"points": "points", "trace": "trace", "points3d": "points_3d", "pointsn": "points_normal"}
+    # Mapping from grounding tags the model may output to the `type` of the elements `post_process_grounding` decodes them to
+    # in images and in videos, `None` means they are not decoded.
+    grounding_tag_types = {
+        "points": ("points", "video_points"),
+        "trace": ("trace", "video_points"),
+        # points in videos are given as points of the first image without a timestamp
+        "points3d": ("points_3d", "points_3d"),
+        "pointsn": ("points_normal", "points_normal"),
+        "tracks": (None, "video_tracks"),
+        "seg": ("segmentation", None),
+        "box3d": ("boxes_3d", "video_boxes_3d"),
+        # only used to drop the tags, not to decode them
+        "bboxes": (None, None),
+        "dopoints": (None, None),
+    }
 
     def __init__(
         self,
@@ -2154,7 +2166,7 @@ class Molmo3Processor(ProcessorMixin):
     def _drop_cut_off_tag(self, text: str) -> str:
         """The text of an answer that was cut off, without the grounding tag that never closed."""
         cut = len(text)
-        for tag in self.grounding_tags:
+        for tag in self.grounding_tag_types:
             start = text.rfind(f'<{tag} coords="')
             if start >= 0 and f"</{tag}>" not in text[start:] and '"/>' not in text[start:]:
                 cut = min(cut, start)
@@ -2231,8 +2243,9 @@ class Molmo3Processor(ProcessorMixin):
         tags = (tag for pattern in self.grounding_tag_patterns for tag in pattern.finditer(text))
         for tag in sorted(tags, key=lambda tag: tag.start()):
             kind, coords, label = tag.groups()
-            if tag.start() < previous_end or kind == "bboxes":
+            if tag.start() < previous_end or self.grounding_tag_types[kind] == (None, None):
                 continue
+
             # The points and masks of a tag follow those of the text before it
             marker = tokenizer.segmentation_mask_token if kind == "seg" else tokenizer.point_location_token
             start = text.count(marker, 0, tag.start())
@@ -2241,13 +2254,19 @@ class Molmo3Processor(ProcessorMixin):
                 decoded = self._decode_masks(
                     grounding.mask_scores[start:end], grounding.mask_indices[start:end], visuals, mask_threshold
                 )
-            elif kind == "box3d" or tokenizer.center_patch_token in coords:
-                decoded = self._decode_boxes(kind, coords, grounding.point_indices[start:end], visuals, fovs)
+            elif kind == "box3d" or (kind == "tracks" and tokenizer.center_patch_token in coords):
+                kind = "box3d"
+                decoded = self._decode_boxes(coords, grounding.point_indices[start:end], visuals, fovs)
             else:
                 decoded = self._decode_points(kind, coords, grounding.point_indices[start:end], visuals)
-            if decoded:
-                elements.extend({"label": label or None, **element} for element in decoded)
-                previous_end = tag.end()
+
+            # Decoded elements have `timestamps` in videos and `image_index` in images
+            image_type, video_type = self.grounding_tag_types[kind]
+            for element in decoded:
+                element_type = video_type if "timestamps" in element else image_type
+                if element_type is not None:
+                    elements.append({"type": element_type, "label": label or None, **element})
+                    previous_end = tag.end()
         if fovs:
             elements.append(
                 {"type": "camera", "label": None, "image_index": torch.arange(len(fovs)), "fovs": torch.tensor(fovs)}
@@ -2281,27 +2300,24 @@ class Molmo3Processor(ProcessorMixin):
         elements = []
         for is_video, group in groupby(points, key=lambda point: "time" in point):
             group = list(group)
-            if kind == "tracks" and not is_video:
-                continue
             element = {"points": torch.tensor([[point["x"], point["y"]] for point in group], dtype=torch.float32)}
-            if is_video and kind in ("tracks", "points", "trace"):
-                element["type"] = "video_tracks" if kind == "tracks" else "video_points"
+            if is_video and kind not in ("points3d", "pointsn"):
                 element["timestamps"] = torch.tensor([point["time"] for point in group], dtype=torch.float32)
-                if kind == "tracks":
-                    element["object_ids"] = torch.tensor([point["object_id"] for point in group])
             else:
-                element["type"] = self.point_tag_types[kind]
                 element["image_index"] = torch.tensor([point.get("image", 0) for point in group])
-                if kind == "points3d":
-                    element["depth"] = torch.tensor([point["depth"] for point in group], dtype=torch.float32)
-                elif kind == "pointsn":
-                    element["normals"] = torch.tensor([point["normal"] for point in group], dtype=torch.float32)
-                    element["flags"] = torch.tensor([point["flag"] for point in group])
+
+            if kind == "tracks":
+                element["object_ids"] = torch.tensor([point["object_id"] for point in group])
+            elif kind == "points3d":
+                element["depth"] = torch.tensor([point["depth"] for point in group], dtype=torch.float32)
+            elif kind == "pointsn":
+                element["normals"] = torch.tensor([point["normal"] for point in group], dtype=torch.float32)
+                element["flags"] = torch.tensor([point["flag"] for point in group])
             elements.append(element)
         return elements
 
     def _decode_boxes(
-        self, kind: str, coords: str, point_indices: list, visuals: list[dict], fovs: list[tuple[float, float]]
+        self, coords: str, point_indices: list, visuals: list[dict], fovs: list[tuple[float, float]]
     ) -> list[dict]:
         """The 3D boxes of a `box3d` tag or of a track of boxes. Each box is an optional point on the object, the
         point its center projects to, then `log(depth) width height length` and a 6D rotation."""
@@ -2342,7 +2358,6 @@ class Molmo3Processor(ProcessorMixin):
             return []
 
         element = {
-            "type": "video_boxes_3d" if "time" in boxes[0] else "boxes_3d",
             "points": torch.tensor([[box["x"], box["y"]] for box in boxes], dtype=torch.float32),
             "depth": torch.tensor([box["depth"] for box in boxes], dtype=torch.float32),
             "sizes": torch.tensor([box["size"] for box in boxes], dtype=torch.float32),
@@ -2401,7 +2416,7 @@ class Molmo3Processor(ProcessorMixin):
             masks.append(score > threshold)
         if not masks:
             return []
-        return [{"type": "segmentation", "image_index": torch.tensor(image_indices), "masks": masks}]
+        return [{"image_index": torch.tensor(image_indices), "masks": masks}]
 
 
 __all__ = [
