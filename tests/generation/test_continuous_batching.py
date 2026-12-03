@@ -2124,9 +2124,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     @parameterized.expand([("eager", False, False), ("cuda_graphs", True, False), ("async", True, True)])
     @with_flush_memory
     def test_release_memory_during_generation(self, _, use_cuda_graph: bool, use_async_batching: bool) -> None:
-        """Frees the KV cache while requests are in flight, like a trainer that needs the memory for its step would,
-        then brings it back. The memory must really be freed, and every request must finish with the tokens it gets
-        without the release, since its cache went to host memory and back."""
+        """Frees the KV cache while requests are in flight and overwrites its memory, like a trainer that needs the
+        memory for its step would. The memory must really be freed, and every request must finish with the tokens it
+        gets without the release, since its cache went to host memory and back."""
         tokenizer, model = get_tokenizer_and_model("TinyLlama/TinyLlama-1.1B-Chat-v1.0", "sdpa", torch_device)
         input_ids = get_generation_inputs(_DEFAULT_USER_MESSAGES, tokenizer, for_continuous_batching=True)
         cb_config = ContinuousBatchingConfig(
@@ -2145,15 +2145,16 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             try:
                 if release:
                     self._wait_until_generating(manager)
-                    with self.assertRaises(RuntimeError):  # the loop is running
-                        manager.release_memory()
-                    with manager.pause():
+                    cache_tensor = manager.batch_processor.cache.cache_tensor
+                    cache_address = cache_tensor.data_ptr()
+                    with manager.pause(release_memory=True):
                         self.assertTrue(manager.batch_processor.scheduler.active_requests, "no request in flight")
-                        allocated = backend_memory_allocated(torch_device)
-                        released_bytes = manager.release_memory()
-                        self.assertGreater(released_bytes, 0)
-                        self.assertGreaterEqual(allocated - backend_memory_allocated(torch_device), released_bytes)
-                        manager.restore_memory()
+                        self.assertEqual(cache_tensor.untyped_storage().nbytes(), 0, "the KV cache was not freed")
+                        # Overwrite the freed memory: the requests only finish right if their cache comes back from
+                        # host memory
+                        filler = torch.full((cache_tensor.numel(),), 255, dtype=torch.uint8, device=torch_device)
+                        self.assertEqual(filler.data_ptr(), cache_address, "the freed memory was not reused")
+                        del filler  # so the cache can come back at its address
                 outputs = self._collect_finished(manager, len(input_ids))
             finally:
                 manager.stop(block=True)
