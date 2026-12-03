@@ -74,15 +74,12 @@ class HYV4VLVisionText2TextModelTester(VLMModelTester):
         "vision_num_hidden_layers": 2,
         "vision_hidden_act": "gelu",
         "vision_max_image_size": 64,
+        # The vision output projects into the text width (hidden_size).
+        "vision_out_hidden_size": 48,
+        # image_size // patch_size (VLMModelTester's 4), and its square.
+        "grid_hw": 4,
+        "num_image_patches": 16,
     }
-
-    @classmethod
-    def get_small_config_defaults(cls, **kwargs):
-        values = super().get_small_config_defaults(**kwargs)
-        values.setdefault("vision_out_hidden_size", values["hidden_size"])
-        values["grid_hw"] = values["image_size"] // values["patch_size"]
-        values["num_image_patches"] = values["grid_hw"] ** 2
-        return values
 
     @property
     def _special_token_ids(self):
@@ -288,12 +285,14 @@ class HYV4VLIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             {
                 ("cpu", None): [-0.0391, 0.0135, 0.0313, -0.0234, 0.0115, -0.0174, 0.0262, 0.0399, 0.0332, -0.0241],
                 ("cuda", None): [-0.0391, 0.0135, 0.0313, -0.0234, 0.0115, -0.0174, 0.0262, 0.0399, 0.0332, -0.0241],
+                ("xpu", None): [-0.0391, 0.0135, 0.0313, -0.0234, 0.0115, -0.0174, 0.0262, 0.0399, 0.0332, -0.0241],
             }
         ).get_expectation()  # fmt: skip
         expected_ids = Expectations(
             {
                 ("cpu", None): [16079, 84189, 20392, 17356, 59944, 48231, 55278, 119971, 84746, 97572],
                 ("cuda", None): [16079, 84189, 20392, 17356, 59944, 8939, 92382, 9537, 2002, 109634],
+                ("xpu", None): [16079, 84189, 20392, 17356, 59944, 8939, 92382, 9537, 2002, 109634],
             }
         ).get_expectation()  # fmt: skip
         self.check_logits_and_generation(

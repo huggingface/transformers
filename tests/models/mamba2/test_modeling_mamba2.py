@@ -218,6 +218,10 @@ class Mamba2ModelTester:
         model.to(device)
         model.eval()
 
+        # Enable kernels path
+        if device != "cpu":
+            model.use_kernels = True
+
         input_ids = input_ids[:1].to(device)
         prefill_len = input_ids.shape[1] // 2 + 1
         prompt = input_ids[:, :prefill_len]
@@ -251,8 +255,9 @@ class Mamba2ModelTester:
             model.activation_checkpointing_enable()
 
         token_emb = model.embeddings(input_ids)
-        outputs_fast = model.layers[0].mixer.cuda_kernels_forward(token_emb)
-        outputs_slow = model.layers[0].mixer.torch_forward(token_emb)
+        outputs_slow = model.layers[0].mixer(token_emb)
+        model.use_kernels = True
+        outputs_fast = model.layers[0].mixer(token_emb)
 
         self.parent.assertTrue(torch.allclose(outputs_fast, outputs_slow, atol=1e-3, rtol=1e-3))
 
@@ -335,15 +340,21 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
                 mixer.dt_bias[1::2].fill_(2.0)
 
                 full = model(input_ids, use_cache=True)
-                prefix = model(input_ids[:, :-1], use_cache=True)
-                decoded = model(input_ids[:, -1:], cache=prefix.cache, use_cache=True)
+                for suffix_length in (1, 3):
+                    with self.subTest(suffix_length=suffix_length):
+                        prefix = model(input_ids[:, :-suffix_length], use_cache=True)
+                        prefix.cache.activate_past_recording(recurrent_states_to_keep=2)
+                        decoded = model(input_ids[:, -suffix_length:], cache=prefix.cache, use_cache=True)
 
-                torch.testing.assert_close(
-                    decoded.last_hidden_state, full.last_hidden_state[:, -1:], atol=1e-3, rtol=1e-3
-                )
-                torch.testing.assert_close(
-                    decoded.cache.get_recurrent_state(0), full.cache.get_recurrent_state(0), atol=1e-3, rtol=1e-3
-                )
+                        torch.testing.assert_close(
+                            decoded.last_hidden_state, full.last_hidden_state[:, -suffix_length:], atol=1e-3, rtol=1e-3
+                        )
+                        torch.testing.assert_close(
+                            decoded.cache.get_recurrent_state(0),
+                            full.cache.get_recurrent_state(0),
+                            atol=1e-3,
+                            rtol=1e-3,
+                        )
 
     def test_mamba2_grouped_rmsnorm(self):
         config = self.model_tester.get_config()
@@ -432,14 +443,12 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
                     elif tuple_object is None:
                         return
                     else:
-                        self.assertTrue(
-                            torch.allclose(tuple_object, dict_object, atol=1e-5),
-                            msg=(
-                                "Tuple and dict output are not equal. Difference:"
-                                f" {torch.max(torch.abs(tuple_object - dict_object))}. Tuple has `nan`:"
-                                f" {torch.isnan(tuple_object).any()} and `inf`: {torch.isinf(tuple_object)}. Dict has"
-                                f" `nan`: {torch.isnan(dict_object).any()} and `inf`: {torch.isinf(dict_object)}."
-                            ),
+                        torch.testing.assert_close(
+                            tuple_object,
+                            dict_object,
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                         )
 
                 recursive_check(tuple_output, dict_output)
