@@ -1772,29 +1772,14 @@ class TestConversionMapping(unittest.TestCase):
         self.assertEqual(len(transforms), 1)
         self.assertIsNone(transforms[0].scope)
 
-    def test_child_with_same_model_type_as_a_mapped_ancestor_is_skipped(self):
-        """A mapping resolved through a model_type is scoped to the outermost model using it. A same-type model nested
-        inside it is already covered by that scope, so emitting it again would apply the renames twice (DINOv3 nested
-        inside Deimv2/CHMv2)."""
-
-        class _TstNestedChild(PreTrainedModel): ...
-
-        class _TstNestedParent(PreTrainedModel): ...
-
-        class _TstNestedRoot(PreTrainedModel): ...
-
-        register_checkpoint_conversion_mapping(
-            "_tst_nested_shared", [WeightRenaming(r"^w", "renamed_w")], overwrite=True
-        )
-
-        child = _TstNestedChild(PreTrainedConfig(model_type="_tst_nested_shared"))
-        parent = _TstNestedParent(PreTrainedConfig(model_type="_tst_nested_shared"))
-        parent.child = child
-        root = _TstNestedRoot(PreTrainedConfig(model_type="_tst_nested_root"))
-        root.parent = parent
-
-        transforms = get_model_conversion_mapping(root, add_legacy=False)
-        self.assertEqual([transform.scope for transform in transforms], ["parent."])
+    def test_dinov3_wrapper_mapping_is_not_a_model_type_mapping(self):
+        """DINOv3's `layer.`/`stages.` -> `model.*` rename belongs to the wrapper that stores its encoder under `model`.
+        Keyed by model_type it would also hit the encoder itself, whose own keys are already `layer.*`/`stages.*`,
+        and would be applied twice when the wrapper is nested in another model (Deimv2, CHMv2)."""
+        for model_type in ("dinov3_vit", "dinov3_convnext"):
+            self.assertIsNone(get_checkpoint_conversion_mapping(model_type))
+        for class_name in ("DINOv3ViTModel", "DINOv3ViTBackbone", "DINOv3ConvNextModel", "DINOv3ConvNextBackbone"):
+            self.assertIsNotNone(get_checkpoint_conversion_mapping(class_name))
 
     def test_base_model_child_with_a_different_class_mapping_is_kept(self):
         """A base model with its own, different class mapping still needs it scoped to its path: the root's mapping

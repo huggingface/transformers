@@ -1377,8 +1377,12 @@ def _build_checkpoint_conversion_mapping():
                 "rotary_embeddings.inv_freq",
             ),
         ],
-        "dinov3_convnext": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
-        "dinov3_vit": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
+        # Only the wrapper classes put the encoder under `model`: the encoder itself already has `layer.*`/`stages.*`
+        # keys, so this must not be a `model_type` mapping that would also apply to it as a root or nested model.
+        "DINOv3ConvNextModel": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
+        "DINOv3ConvNextBackbone": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
+        "DINOv3ViTModel": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
+        "DINOv3ViTBackbone": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
         "yolos": [
             WeightRenaming(r"encoder.mid_position_embeddings", r"encoder.interpolation.mid_position_embeddings")
         ],
@@ -2882,10 +2886,7 @@ def get_model_conversion_mapping(
     if key_mapping is not None:
         weight_conversions = [WeightRenaming(source_patterns=k, target_patterns=v) for k, v in key_mapping.items()]
 
-    # model_type -> module paths already mapped through that model_type. A nested model of the same type is inside one of
-    # them, so its keys were already renamed by the ancestor's mapping: applying it again would double-apply renames such
-    # as DINOv3's `layer.` -> `model.layer.` (Deimv2/CHMv2 nest a DINOv3 model inside another DINOv3 model).
-    mapped_model_type_paths: dict[str, list[str]] = {}
+    root_model_type = None
 
     for module_name, submodule in model.named_modules():
         # Skip if it's not a submodel
@@ -2910,21 +2911,19 @@ def get_model_conversion_mapping(
         if conversions is None:
             continue
 
-        # A model_type mapping belongs to the outermost model that used it. A nested model that only resolves through
-        # the same model_type would re-run the same renames on keys the ancestor already produced (e.g. `LagunaModel`
-        # under `model`, or DINOv3's inner `model` under a DINOv3 backbone).
-        if module_name != "" and not found_via_class:
-            ancestor_paths = mapped_model_type_paths.get(model_type, [])
-            if any(path == "" or module_name.startswith(f"{path}.") for path in ancestor_paths):
-                continue
+        # A model_type mapping belongs to the root that used it. A nested model that only resolves through the same
+        # model_type would re-run the same renames on keys the root already produced (e.g. `LagunaModel` under `model`).
+        if module_name != "" and not found_via_class and model_type == root_model_type:
+            continue
 
         # A sub-model's mapping is relative to itself, the root's is absolute: scope the former, not the latter
         if module_name != "":
             for transform in conversions:
                 transform.scope = f"{module_name}."
 
-        if not found_via_class:
-            mapped_model_type_paths.setdefault(model_type, []).append(module_name)
+        else:
+            root_model_type = None if found_via_class else model_type
+
         weight_conversions.extend(conversions)
 
     # WeightConverter matching stops at the first matching source pattern, so
