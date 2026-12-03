@@ -20,9 +20,10 @@
 from itertools import accumulate
 from typing import TYPE_CHECKING, Union
 
-from ...image_utils import ImageInput, is_valid_image
+from ...image_processing_utils import BatchFeature
+from ...image_utils import ImageInput, is_valid_image, make_flat_list_of_images
 from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
-from ...tokenization_utils_base import BatchEncoding, TextInput
+from ...tokenization_utils_base import TextInput
 from ...utils import auto_docstring
 
 
@@ -30,8 +31,21 @@ if TYPE_CHECKING:
     from ...tokenization_utils_base import PreTokenizedInput
 
 
+class GraniteDoclingProcessorKwargs(ProcessingKwargs, total=False):
+    """
+    fine_route (`bool`, *optional*, defaults to `False`):
+        Whether to build the prompt of the fine connector path, which has four times as many image tokens per tile.
+        Pass the same `fine_route` to the model.
+    """
+
+    fine_route: bool
+
+
 @auto_docstring
 class GraniteDoclingProcessor(ProcessorMixin):
+    valid_processor_kwargs = GraniteDoclingProcessorKwargs
+    fine_route = False
+
     # rows/cols build the prompt. They are ragged across a batch, so they stay Python lists and are dropped
     # before the processor returns.
     skip_tensor_conversion = ["video_metadata", "text_replacement_offsets", "rows", "cols"]
@@ -53,17 +67,48 @@ class GraniteDoclingProcessor(ProcessorMixin):
         super().__init__(image_processor, tokenizer, chat_template=chat_template, **kwargs)
 
     @auto_docstring
-    def __call__(self, images=None, text=None, **kwargs) -> BatchEncoding:
+    def __call__(self, images=None, text=None, **kwargs: Unpack[GraniteDoclingProcessorKwargs]) -> BatchFeature:
         r"""
         Returns:
-            [`BatchEncoding`]: The tokenized prompts with `pixel_values` and `pixel_attention_mask`, and
-            `tile_fine_mask` when `fine_route=True`. The tile grids only build the prompt and are not returned.
+            [`BatchFeature`]: The tokenized prompts with `pixel_values` and `pixel_attention_mask`. The tile grids
+            only build the prompt and are not returned.
         """
-        outputs = super().__call__(images=images, text=text, **kwargs)
-        # The tile grids only build the prompt
-        outputs.pop("rows", None)
-        outputs.pop("cols", None)
-        return outputs
+        images, text, *_ = self.prepare_inputs_layout(images=images, text=text, **kwargs)
+        self.validate_inputs(images=images, text=text, **kwargs)
+        merged_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
+
+        image_inputs, images_replacements = {}, []
+        if images is not None:
+            image_inputs, images_replacements = self._process_images(
+                images, fine_route=merged_kwargs["fine_route"], **merged_kwargs["images_kwargs"]
+            )
+            # The tile grids only build the prompt
+            image_inputs.pop("rows", None)
+            image_inputs.pop("cols", None)
+
+        text_inputs = {}
+        return_tensors = merged_kwargs["text_kwargs"].get("return_tensors", None)
+        if text is not None:
+            # text_kwargs has priority for backwards compatibility
+            return_mm_token_type_ids = merged_kwargs["text_kwargs"].pop(
+                "return_mm_token_type_ids", merged_kwargs["return_mm_token_type_ids"]
+            )
+            return_text_replacement_offsets = merged_kwargs["text_kwargs"].pop(
+                "return_text_replacement_offsets", merged_kwargs["return_text_replacement_offsets"]
+            )
+            text, text_replacement_offsets = self.get_text_with_replacements(text, images_replacements)
+            text_inputs = self.tokenizer(text, **merged_kwargs["text_kwargs"])
+            self._check_special_mm_tokens(text, text_inputs, modalities=["image"])
+            if return_text_replacement_offsets:
+                text_inputs["text_replacement_offsets"] = text_replacement_offsets
+            if return_mm_token_type_ids:
+                text_inputs["mm_token_type_ids"] = self.create_mm_token_type_ids(text_inputs["input_ids"])
+
+        return BatchFeature(
+            {**text_inputs, **image_inputs},
+            tensor_type=return_tensors,
+            skip_tensor_conversion=self.skip_tensor_conversion,
+        )
 
     def prepare_inputs_layout(self, images=None, text=None, videos=None, audio=None, **kwargs):
         """Idefics3's layout: one list of images per prompt, matched to the `<image>` placeholders."""
@@ -115,11 +160,10 @@ class GraniteDoclingProcessor(ProcessorMixin):
                     f" Found {n_images_in_text} {self.image_token} tokens and {n_images_in_images} images per sample."
                 )
 
-    def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
+    def replace_image_token(self, image_inputs: dict, image_idx: int, fine_route: bool = False, **kwargs) -> str:
         image_rows = [row for row_list in image_inputs["rows"] for row in row_list][image_idx]
         image_cols = [col for col_list in image_inputs["cols"] for col in col_list][image_idx]
-        # The image processor decides the route; the prompt follows the mask it returned
-        tokens_per_tile = self.image_seq_len * 4 if "tile_fine_mask" in image_inputs else self.image_seq_len
+        tokens_per_tile = self.image_seq_len * 4 if fine_route else self.image_seq_len
         image_tokens = self.image_token * tokens_per_tile
         text_split_images = ""
         for n_h in range(image_rows):
@@ -149,22 +193,27 @@ class GraniteDoclingProcessor(ProcessorMixin):
         if image_sizes is not None:
             num_image_tokens = []
             num_image_patches = []
-            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
-                **self._merge_kwargs(**kwargs)["images_kwargs"]
-            )
-            fine_route = images_kwargs["fine_route"]
+            merged_kwargs = self._merge_kwargs(**kwargs)
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(**merged_kwargs["images_kwargs"])
             for height, width in image_sizes:
                 num_rows, num_cols = self.image_processor.get_tile_grid(height, width, images_kwargs)
                 image_inputs = {"rows": [[num_rows]], "cols": [[num_cols]]}
-                if fine_route:
-                    image_inputs["tile_fine_mask"] = True
-                image_prompt = self.replace_image_token(image_inputs, 0)
+                image_prompt = self.replace_image_token(image_inputs, 0, fine_route=merged_kwargs["fine_route"])
                 num_image_tokens.append(len(self.tokenizer(image_prompt, add_special_tokens=False)["input_ids"]))
                 num_image_patches.append(
                     self.image_processor.get_number_of_image_patches(height, width, images_kwargs)
                 )
             vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
         return MultiModalData(**vision_data)
+
+    def _process_images(self, images: ImageInput, fine_route: bool = False, **kwargs):
+        processed_images = self.image_processor(images, **kwargs)
+        num_images = len(make_flat_list_of_images(images))
+        image_replacements = [
+            self.replace_image_token(processed_images, image_idx=idx, fine_route=fine_route)
+            for idx in range(num_images)
+        ]
+        return processed_images, image_replacements
 
 
 __all__ = ["GraniteDoclingProcessor"]

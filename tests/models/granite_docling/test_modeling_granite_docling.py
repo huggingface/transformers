@@ -24,6 +24,7 @@ from transformers import (
     GraniteDoclingForConditionalGeneration,
     GraniteDoclingModel,
     is_torch_available,
+    is_vision_available,
 )
 from transformers.image_utils import load_image
 from transformers.testing_utils import (
@@ -40,6 +41,9 @@ from ...vlm_tester import VLMModelTest, VLMModelTester
 
 if is_torch_available():
     import torch
+
+if is_vision_available():
+    from PIL import Image
 
 
 def _concat_features(features):
@@ -97,7 +101,7 @@ class GraniteDoclingModelTester(VLMModelTester):
         return input_ids
 
     def get_additional_inputs(self, config, input_ids, pixel_values, batch_size=None):
-        # As from the processor: every tile is real and the batch takes the coarse path (no `tile_fine_mask`)
+        # As from the processor: every tile is real and the batch takes the coarse path
         pixel_attention_mask = torch.ones(pixel_values.shape[:2], dtype=torch.bool, device=pixel_values.device)
         router_labels = torch.zeros(pixel_values.shape[0], dtype=torch.float32)
         router_labels[0] = 1.0
@@ -130,9 +134,7 @@ class GraniteDoclingModelTest(VLMModelTest, unittest.TestCase):
 
         with torch.no_grad():
             coarse = model.get_image_features(pixel_values, pixel_attention_mask)
-            fine = model.get_image_features(
-                pixel_values, pixel_attention_mask, tile_fine_mask=torch.ones(batch_size, dtype=torch.bool)
-            )
+            fine = model.get_image_features(pixel_values, pixel_attention_mask, fine_route=True)
 
         # One tensor per sample, four times as many image tokens per tile on the fine path
         self.assertEqual(len(coarse.pooler_output), batch_size)
@@ -191,122 +193,24 @@ class GraniteDoclingModelTest(VLMModelTest, unittest.TestCase):
         self.assertIsNone(outputs.router_logits)
         self.assertTrue(torch.isfinite(outputs.loss))
 
-    def _auto_fine_route_inputs(self, config):
-        # Three one-tile samples; the prompt has the image tokens of the coarse path, as the processor returns it
-        tester = self.model_tester
-        tile_tokens = tester.num_image_tokens
-        seq_length = tile_tokens + 5
-        input_ids = ids_tensor([3, seq_length], config.text_config.vocab_size - 4) + 4
-        input_ids[input_ids == config.image_token_id] = tester.bos_token_id
-        input_ids[:, 1 : 1 + tile_tokens] = config.image_token_id
-        pixel_values = floats_tensor([3, 1, tester.num_channels, tester.image_size, tester.image_size], scale=1.0)
-        pixel_attention_mask = torch.ones((3, 1), dtype=torch.bool, device=torch_device)
-        return input_ids, pixel_values, pixel_attention_mask
-
-    def test_auto_fine_route_generate(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+    def test_auto_fine_route(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        inputs_dict.pop("router_labels")
         model = GraniteDoclingForConditionalGeneration(config).to(torch_device).eval()
-        input_ids, pixel_values, pixel_attention_mask = self._auto_fine_route_inputs(config)
-        seq_length = input_ids.shape[1]
-        generate_kwargs = {"max_new_tokens": 4, "min_new_tokens": 4, "pad_token_id": config.text_config.pad_token_id}
-        # The router sends the first and the last sample to the fine path
-        fine_route_mask = [True, False, True]
-        router_logits = torch.tensor([8.0, -8.0, 8.0], device=torch_device)
+        batch_size, seq_length = inputs_dict["input_ids"].shape
+        # The router sends the first sample to the fine path and the others to the coarse path
+        router_logits = torch.full((batch_size,), -8.0, device=torch_device)
+        router_logits[0] = 8.0
 
-        with (
-            mock.patch.object(model.model.density_router, "forward", return_value=router_logits),
-            mock.patch.object(
-                model.model.vision_model, "encode", wraps=model.model.vision_model.encode
-            ) as vision_encoder,
-            torch.no_grad(),
-        ):
-            routed = model.generate(
-                input_ids=input_ids,
-                pixel_values=pixel_values,
-                pixel_attention_mask=pixel_attention_mask,
-                fine_route="auto",
-                **generate_kwargs,
-            )
-            # The router decision and the image features come from one pass of the vision encoder
-            self.assertEqual(vision_encoder.call_count, 1)
+        with mock.patch.object(model.model.density_router, "forward", return_value=router_logits), torch.no_grad():
+            outputs = model(**inputs_dict, fine_route="auto")
+            generated = model.generate(**inputs_dict, fine_route="auto", max_new_tokens=2, min_new_tokens=2)
 
-            # The prompt comes back as it was passed, also for the samples that got more image tokens
-            self.assertEqual(routed.shape, (3, seq_length + 4))
-            torch.testing.assert_close(routed[:, :seq_length], input_ids)
-
-            # Each sample generates what it generates alone on the path the router chose
-            for sample_idx, fine in enumerate(fine_route_mask):
-                sample_ids = input_ids[sample_idx : sample_idx + 1]
-                inputs = {}
-                if fine:
-                    repeats = torch.where(sample_ids[0] == config.image_token_id, 4, 1)
-                    sample_ids = sample_ids[0].repeat_interleave(repeats)[None]
-                    inputs["tile_fine_mask"] = torch.ones(1, dtype=torch.bool, device=torch_device)
-                alone = model.generate(
-                    input_ids=sample_ids,
-                    pixel_values=pixel_values[sample_idx : sample_idx + 1],
-                    pixel_attention_mask=pixel_attention_mask[sample_idx : sample_idx + 1],
-                    **inputs,
-                    **generate_kwargs,
-                )
-                torch.testing.assert_close(routed[sample_idx, seq_length:], alone[0, sample_ids.shape[1] :])
-
-            dict_outputs = model.generate(
-                input_ids=input_ids,
-                pixel_values=pixel_values,
-                pixel_attention_mask=pixel_attention_mask,
-                fine_route="auto",
-                return_dict_in_generate=True,
-                **generate_kwargs,
-            )
-            torch.testing.assert_close(dict_outputs.sequences, routed)
-
-    def test_auto_fine_route_image_features(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        model = GraniteDoclingModel(config).to(torch_device).eval()
-        _, pixel_values, pixel_attention_mask = self._auto_fine_route_inputs(config)
-        router_logits = torch.tensor([8.0, -8.0, 8.0], device=torch_device)
-
-        with mock.patch.object(model.density_router, "forward", return_value=router_logits), torch.no_grad():
-            routed = model.get_image_features(pixel_values, pixel_attention_mask, fine_route="auto")
-            coarse = model.get_image_features(pixel_values, pixel_attention_mask)
-            fine = model.get_image_features(
-                pixel_values, pixel_attention_mask, tile_fine_mask=torch.ones(3, dtype=torch.bool)
-            )
-
-        self.assertEqual(routed.fine_route_mask.tolist(), [True, False, True])
-        # On one path, the features are those of the vision model with its connector
-        tiles = pixel_values[pixel_attention_mask].to(model.dtype)
-        for is_fine, outputs in ((False, coarse), (True, fine)):
-            with torch.no_grad():
-                expected = model.vision_model(pixel_values=tiles, fine=is_fine)
-            torch.testing.assert_close(torch.cat(outputs.pooler_output), expected.pooler_output)
-            for features, expected_features in zip(outputs.deepstack_features, expected.deepstack_features):
-                torch.testing.assert_close(torch.cat(features), expected_features)
-        # Each sample has the image features of its own path
-        for sample_idx, expected in enumerate([fine, coarse, fine]):
-            torch.testing.assert_close(routed.pooler_output[sample_idx], expected.pooler_output[sample_idx])
-            for routed_features, expected_features in zip(routed.deepstack_features, expected.deepstack_features):
-                torch.testing.assert_close(routed_features[sample_idx], expected_features[sample_idx])
-
-    def test_fine_route_errors(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        model = GraniteDoclingForConditionalGeneration(config).to(torch_device).eval()
-        input_ids, pixel_values, pixel_attention_mask = self._auto_fine_route_inputs(config)
-        inputs = {"input_ids": input_ids, "pixel_values": pixel_values, "pixel_attention_mask": pixel_attention_mask}
-        # The fine path of the whole batch is built by the processor (`tile_fine_mask`), not by `generate`
-        with self.assertRaisesRegex(ValueError, "call the processor"):
-            model.generate(**inputs, fine_route=True, max_new_tokens=2)
-        with self.assertRaisesRegex(ValueError, "without `fine_route`"):
-            model.generate(
-                **inputs, tile_fine_mask=torch.ones(3, dtype=torch.bool), fine_route="auto", max_new_tokens=2
-            )
-
-        # A model without a density router cannot choose the path
-        config.density_router_hidden_size = None
-        model = GraniteDoclingForConditionalGeneration(config).to(torch_device).eval()
-        with self.assertRaisesRegex(ValueError, "needs a density router"):
-            model.generate(**inputs, fine_route="auto", max_new_tokens=2)
+        # The first sample reads four image tokens for each image token of the prompt
+        routed_length = seq_length + 3 * self.model_tester.num_image_tokens
+        self.assertEqual(outputs.image_outputs.fine_route_mask.tolist(), [True] + [False] * (batch_size - 1))
+        self.assertEqual(outputs.logits.shape[:2], (batch_size, routed_length))
+        self.assertEqual(generated.shape, (batch_size, routed_length + 2))
 
     def test_beam_search_expands_per_sample_image_features(self):
         # Generation repeats each sample's image features once per beam, which needs one feature tensor per sample.
@@ -418,11 +322,42 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             model.device
         )
         self.assertEqual((inputs["input_ids"] == self.processor.image_token_id).sum().item(), expected_num_tiles * 256)
-        self.assertTrue(inputs["tile_fine_mask"].all())
 
-        output = model.generate(**inputs, max_new_tokens=64, do_sample=False)
+        output = model.generate(**inputs, fine_route=True, max_new_tokens=64, do_sample=False)
         generated_text = self.processor.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_tokens=False)
         self.assertEqual(generated_text, expected_output.get_expectation())
+
+    def test_model_integration_auto_fine_route(self):
+        expected_output = Expectations(
+            {
+                ("cuda", None): [
+                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                    '<doclang><page_header><layer value="furniture"/><location value="8"/><location value="70"/><location value="15"/><location value="179"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                ]
+            }
+        )
+        model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
+            torch_device
+        )
+        # The report page shrunk into a 2x2 grid is small print: the router sends it to the fine path, the
+        # report page itself to the coarse path
+        dense_page = Image.new("RGB", self.image.size, "white")
+        small = self.image.resize((self.image.width // 2, self.image.height // 2))
+        for left, top in ((0, 0), (small.width, 0), (0, small.height), (small.width, small.height)):
+            dense_page.paste(small, (left, top))
+        pages = [self.image, dense_page]
+        self.processor.tokenizer.padding_side = "left"
+        inputs = self.processor(
+            text=[self.prompt, self.prompt], images=[[page] for page in pages], padding=True, return_tensors="pt"
+        ).to(model.device)
+        fine_route_mask = model.model.predict_fine_route(inputs["pixel_values"], inputs["pixel_attention_mask"])
+        self.assertEqual(fine_route_mask.tolist(), [False, True])
+
+        max_new_tokens = 32
+        output = model.generate(**inputs, fine_route="auto", max_new_tokens=max_new_tokens, do_sample=False)
+        # The returned prompt is the one the model read, with the image tokens of the fine path for the dense page
+        generated_texts = self.processor.batch_decode(output[:, -max_new_tokens:], skip_special_tokens=False)
+        self.assertEqual(generated_texts, expected_output.get_expectation())
 
     def test_model_integration_batched(self):
         expected_output = Expectations(

@@ -43,8 +43,8 @@ GraniteDocling is a different architecture from [granite-docling-258M](https://h
 
 - Prompt the model through the chat template. `<doclang>` converts the full page. Append a bracket list to request a subset of elements, for example `<doclang> [<ocr>]` or `<doclang> [<ocr>, <layout>, <picture>]`.
 - Decode with `skip_special_tokens=False` if you will parse the string as DocLang. Dedicated markup tokens are otherwise stripped.
-- On the 500M model, pass `fine_route=True` for dense pages (small print, long tables, multi-column text). That path uses four times as many image tokens, so the prompt is longer and inference is slower. The 2B model already uses that token density and has no second path, so `fine_route=True` raises an error for it.
-- The 500M model includes a density router, which decides that for you: pass `fine_route="auto"` to [`~GraniteDoclingForConditionalGeneration.generate`] and it gives each page the path the router chooses, from a single pass of the vision encoder. [`~GraniteDoclingModel.predict_fine_route`] returns the same decision for a batch.
+- On the 500M model, pass `fine_route=True` to the processor and the model for dense pages (small print, long tables, multi-column text). That path uses four times as many image tokens, so the prompt is longer and inference is slower. The 2B model already uses that token density and has no second path, so `fine_route=True` raises an error for it.
+- The 500M model includes a density router, which decides that for you: pass `fine_route="auto"` to the model or to `generate` and it gives each page the path the router chooses, from a single pass of the vision encoder. [`~GraniteDoclingModel.predict_fine_route`] returns the same decision for a batch.
 
 The examples below convert page 1 of the [Docling Technical Report](https://huggingface.co/papers/2408.09869) (`arXiv:2408.09869`). Change only the text prompt to switch task; the model returns DocLang filtered to the requested elements.
 
@@ -131,7 +131,7 @@ To convert only some elements, change the text prompt to one of the table above,
 
 ### Dense pages: the fine path
 
-The fine connector path spends four times as many image tokens per tile, which helps on small print, long tables and multi-column text. Select it per call with `fine_route=True`:
+The fine connector path spends four times as many image tokens per tile, which helps on small print, long tables and multi-column text. Select it per call with `fine_route=True`, passed to the processor (which builds the prompt) and to the model (which picks the connector):
 
 ```python
 inputs = processor.apply_chat_template(
@@ -142,10 +142,10 @@ inputs = processor.apply_chat_template(
     return_tensors="pt",
     processor_kwargs={"fine_route": True},
 ).to(model.device)
-output = model.generate(**inputs, max_new_tokens=4096)
+output = model.generate(**inputs, fine_route=True, max_new_tokens=4096)
 ```
 
-The 500M model (`config.density_router_hidden_size` is set) has a density router that predicts from the vision encoder output which pages need the fine path. Pass `fine_route="auto"` to `generate`: it runs the vision encoder once, asks the router and gives each page the image tokens of the path it chooses:
+The 500M model (`config.density_router_hidden_size` is set) has a density router that predicts from the vision encoder output which pages need the fine path. Call the processor without `fine_route` and pass `fine_route="auto"` to the model: it runs the vision encoder once, asks the router and gives each page the image tokens of the path it chooses:
 
 ```python
 inputs = processor.apply_chat_template(
@@ -156,10 +156,14 @@ inputs = processor.apply_chat_template(
     return_tensors="pt",
 ).to(model.device)
 output = model.generate(**inputs, fine_route="auto", max_new_tokens=4096)
-print(processor.decode(output[0, inputs["input_ids"].shape[1] :], skip_special_tokens=False))
+
+# The returned prompt is the one the model read: on the fine path it has four image tokens for each one of `inputs`
+image_token_id = processor.image_token_id
+prompt_length = inputs["input_ids"].shape[1] + (output[0] == image_token_id).sum() - (inputs["input_ids"][0] == image_token_id).sum()
+print(processor.decode(output[0, prompt_length:], skip_special_tokens=False))
 ```
 
-The prompt from the processor has the image tokens of the coarse path, and `generate` adds those of the fine path where the router chooses it. The returned sequences start with the prompt as it was passed, so the new tokens start at `inputs["input_ids"].shape[1]`. Only `generate` takes `"auto"`, because the route changes the length of the prompt. For a forward pass, [`~GraniteDoclingModel.predict_fine_route`] returns the router's decision, and the processor called with `fine_route=True` builds the inputs of the fine path:
+`"auto"` changes the length of the prompt, so it needs `input_ids` and an empty cache, and a forward pass returns logits for the longer sequence. [`~GraniteDoclingModel.predict_fine_route`] returns the router's decision without running the connector:
 
 ```python
 needs_fine = model.model.predict_fine_route(inputs["pixel_values"], inputs["pixel_attention_mask"])  # (batch_size,) bool
@@ -193,7 +197,7 @@ for row in output:
     print(doclang.removesuffix(processor.tokenizer.eos_token).strip())
 ```
 
-Add `"fine_route": True` to `processor_kwargs` to route the whole batch through the fine path; the processor then returns `tile_fine_mask`. With `"fine_route": True` a batch takes one path. With `fine_route="auto"` in `generate` the router chooses the path of each page, also within a batch.
+Add `"fine_route": True` to `processor_kwargs` and pass `fine_route=True` to `generate` to route the whole batch through the fine path. With `fine_route=True` a batch takes one path. With `fine_route="auto"` the router chooses the path of each page, also within a batch.
 
 ### Export DocLang with Docling
 
