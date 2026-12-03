@@ -73,7 +73,7 @@ print(translations)  # ['नमस्कार।', 'जब मैं छोट�
 - Set `src_lang` and `tgt_lang` on the tokenizer to change the translation direction; the conversion script saves defaults that match the checkpoint (`--src_lang`/`--tgt_lang` change them).
 - Build `labels` with `text_target`, which uses the target SentencePiece model and dictionary. `decode` always uses the target dictionary, because generated ids are target ids.
 - Call `preprocess_batch` before every `postprocess_batch`, because postprocessing restores the entities (URLs, emails, numbers) that preprocessing replaced.
-- [`~PreTrainedModel.resize_token_embeddings`] is not supported, because the encoder and decoder vocabularies are separate tables. The en-indic tokenizers also refuse new tokens, whose ids would collide with target ids.
+- [`~PreTrainedModel.resize_token_embeddings`] is not supported, because the encoder and decoder vocabularies are separate tables. Adding tokens is therefore not supported in any direction, because a new token has no embedding row. The en-indic tokenizers raise an error; the indic-en and indic-indic tokenizers accept the token, but the model then fails on its id.
 
 ## IndicTrans2Config
 
