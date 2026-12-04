@@ -46,6 +46,15 @@ class XGLMConfig(PreTrainedConfig):
         "num_hidden_layers": "num_layers",
     }
 
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.out_proj": "rowwise",
+        "layers.*.fc1": "colwise",
+        "layers.*.fc2": "rowwise",
+    }
+
     vocab_size: int = 256008
     max_position_embeddings: int = 2048
     d_model: int = 1024

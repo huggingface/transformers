@@ -32,6 +32,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
 
 if is_torch_available():
@@ -41,6 +42,9 @@ if is_torch_available():
 
 
 class XGLMModelTester(ModelTesterConfigMixin):
+    if is_torch_available():
+        causal_lm_class = XGLMForCausalLM
+
     defaults = {}
     small_config_overrides = {
         "batch_size": 14,
@@ -260,7 +264,9 @@ class XGLMModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class XGLMModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class XGLMModelTest(
+    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, unittest.TestCase
+):
     model_tester_class = XGLMModelTester
 
     all_model_classes = (XGLMModel, XGLMForCausalLM) if is_torch_available() else ()
