@@ -13,6 +13,7 @@
 # limitations under the License.
 import copy
 import json
+import math
 import re
 import tempfile
 import unittest
@@ -37,9 +38,9 @@ if is_torch_available():
         DynamicCache,
         FineGrainedFP8Config,
     )
+    from transformers.cache_utils import DynamicSlidingWindowCompressedLayer, DynamicSlidingWindowLayer
     from transformers.integrations import FP8Embedding, FP8Linear
     from transformers.models.deepseek_v41.modeling_deepseek_v41 import (
-        DeepseekV41CacheLayer,
         DeepseekV41Compressor,
         DeepseekV41NGramHasher,
         fake_quantize,
@@ -163,6 +164,8 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
 
     # The indexer parameters only influence which compressed entries are selected, which is not differentiable
     test_all_params_have_gradient = False
+    # We attend to compressed KV, so the common tests skip what that rules out, like custom 4D masks
+    is_compression_based = True
     # The Engram token map and n-gram tables are fixed to the vocabulary, so `resize_token_embeddings` raises
     test_resize_embeddings = False
     # Tolerance for our tests that compute the same logits in two ways. The model rounds its KV to FP8, so when
@@ -181,7 +184,8 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         self, batch_size, attentions, prompt_length, output_length, config, decoder_cache
     ):
         # The layers that attend to compressed KV have those entries after the window on the KV axis, one per
-        # complete group of `compress_ratio` tokens. So the KV length differs between layers.
+        # group of `compress_ratio` tokens. That includes the group that is still waiting for tokens, which no
+        # query can select yet. So the KV length differs between layers.
         config = config.get_text_config()
         self.assertIsInstance(attentions, tuple)
         self.assertEqual(len(attentions), output_length - prompt_length)
@@ -200,10 +204,13 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
                     batch_size,
                     config.num_attention_heads,
                     query_length,
-                    window_length + (seq_length // ratio if ratio else 0),
+                    window_length + (math.ceil(seq_length / ratio) if ratio else 0),
                 )
                 for ratio in config.compress_ratios
             ]
+            # TODO: check in review. These exact shapes are all that keeps us in the skip lists of the assisted
+            # decoding tests: `generate` cuts the attentions of assisted generation to one key per token, which
+            # drops the compressed entries. DeepSeek-V4 only checks the batch and head dims, and passes them.
             self.assertListEqual([layer_attention.shape for layer_attention in iter_attentions], expected_shapes)
 
     def _check_hidden_states_for_generate(
@@ -235,9 +242,10 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
             self.assertEqual(layer.values.shape, window_shape)
             if source == layer_idx:
                 # Only the layer that compresses the KV stores it. The KV-sharing layers read it from there.
-                self.assertEqual(layer.compressed_kv.shape, (batch_size, seq_length // ratio, config.head_dim))
+                compressed_kv = layer.compressed_states["compressor"]
+                self.assertEqual(compressed_kv.shape, (batch_size, math.ceil(seq_length / ratio), config.head_dim))
             else:
-                self.assertIsNone(layer.compressed_kv)
+                self.assertEqual(getattr(layer, "compressed_states", {}), {})
 
     def test_hidden_states_output(self):
         # Same as the common test, but the hidden states are `hc_mult` parallel streams until the final norm
@@ -396,6 +404,38 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
                     logits[row_idx, -row.shape[1] :], expected, atol=tolerance, rtol=tolerance, msg=f"Row {row_idx}"
                 )
 
+    def test_cropped_cache_matches_one_that_never_saw_the_tokens(self):
+        """
+        Assisted generation runs the model on draft tokens and takes the rejected ones out of the cache again.
+        After that, the cache has to give the logits of one that never saw them, wherever in a pooling group the
+        draft started and ended.
+        """
+        config, model = self._get_model()
+        tolerance = self.rounded_logits_tolerance
+        for prompt_length in range(5, 10):
+            for num_draft_tokens in (1, 2, 3):
+                input_ids = self.model_tester.prepare_text_ids(2, prompt_length + num_draft_tokens + 3)
+                prompt, rest = input_ids[:, :prompt_length], input_ids[:, prompt_length:]
+                draft, continuation = rest[:, :num_draft_tokens], rest[:, num_draft_tokens:]
+                with torch.no_grad():
+                    cache = model(input_ids=prompt, use_cache=True).cache
+                    expected = model(input_ids=continuation, cache=cache, use_cache=True).logits
+
+                    cache = DynamicCache(config=config.text_config)
+                    cache.activate_past_recording()
+                    cache = model(input_ids=prompt, cache=cache, use_cache=True).cache
+                    cache.crop(0)
+                    cache = model(input_ids=draft, cache=cache, use_cache=True).cache
+                    cache.crop(-num_draft_tokens)
+                    logits = model(input_ids=continuation, cache=cache, use_cache=True).logits
+                torch.testing.assert_close(
+                    logits,
+                    expected,
+                    atol=tolerance,
+                    rtol=tolerance,
+                    msg=lambda msg: f"{prompt_length=} {num_draft_tokens=}: {msg}",
+                )
+
     def test_compressed_attention_is_used(self):
         """Tokens outside the sliding window still reach the output, through the compressed KV."""
         config, model = self._get_model()
@@ -419,20 +459,14 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         offloaded_compressor = copy.deepcopy(compressor)
         cpu_offload(offloaded_compressor, execution_device=torch.device(torch_device))
         hidden_states = torch.randn(2, 6, config.hidden_size, device=torch_device)
-        # No padding and no cache, and the RoPE of the latents plays no part in the pooling
-        inputs = (
-            hidden_states,
-            (torch.ones(1, 6, 4, device=torch_device), torch.zeros(1, 6, 4, device=torch_device)),
-            torch.ones(2, 6, dtype=torch.bool, device=torch_device),
-            torch.zeros(2, dtype=torch.long, device=torch_device),
-        )
+        # No padding and no cache: the mask counts the real tokens of each row up to every position
+        attention_mask = torch.arange(7, device=torch_device).expand(2, -1)
         with torch.no_grad():
             # The offloaded one goes first. A weight that was not loaded is uninitialized memory, which could
             # otherwise still hold the result we are comparing with.
-            offloaded, _, _ = offloaded_compressor(*inputs)
-            expected, _, num_groups = compressor(*inputs)
+            offloaded = offloaded_compressor(hidden_states, attention_mask)[0]
+            expected = compressor(hidden_states, attention_mask)[0]
         self.assertEqual(expected.shape, (2, 3, config.head_dim))
-        self.assertEqual(num_groups.tolist(), [3, 3])
         torch.testing.assert_close(offloaded, expected)
 
     def test_kv_sharing_modes(self):
@@ -444,9 +478,16 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         # The cache gives a `DummyLayer` to the layers of a model that reuse all of their KV. Ours only reuse the
         # compressed KV, and still need a cache layer for their sliding window.
         cache = DynamicCache(config=config)
-        self.assertEqual([type(layer) for layer in cache.layers], [DeepseekV41CacheLayer] * 5)
+        self.assertEqual(
+            [type(layer) for layer in cache.layers],
+            [DynamicSlidingWindowLayer] + [DynamicSlidingWindowCompressedLayer] * 4,
+        )
 
         text_config = config.to_dict()
+        # The Engram token ids are cached with the compressed states, so they need a layer that has some
+        sliding_only = {"compress_ratios": [0] * 5, "kv_source_layer_ids": [], "index_source_layer_ids": []}
+        with self.assertRaisesRegex(StrictDataclassClassValidationError, "ple_layer_ids"):
+            DeepseekV41TextConfig.from_dict({**text_config, **sliding_only, "candidate_source_layer_id": None})
         # A layer cannot read compressed KV that no layer before it has made
         with self.assertRaisesRegex(StrictDataclassClassValidationError, "kv_source_layer_ids"):
             DeepseekV41TextConfig.from_dict(
@@ -499,9 +540,11 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
             [[13, 76, 139, 237], [58, 88, 202, 287]],
         ]
         # fmt: on
-        self.assertEqual(hasher(input_ids).tolist(), [expected])
+        # No padding: the mask counts the real tokens of the row up to every position
+        attention_mask = torch.arange(7).unsqueeze(0)
+        self.assertEqual(hasher(input_ids, attention_mask).tolist(), [expected])
         token_mask = torch.tensor([[True, True, True, False, True, True]])
-        self.assertEqual(hasher(input_ids, token_mask).tolist(), [expected_masked])
+        self.assertEqual(hasher(input_ids, attention_mask, token_mask).tolist(), [expected_masked])
 
     def test_ngram_token_map_must_be_set(self):
         """With merged tokens, the map comes from the tokenizer, and the model says so instead of guessing."""
@@ -605,7 +648,8 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         for layer_idx, (layer, source) in enumerate(zip(cache.layers, config.text_config.kv_source_layers)):
             self.assertTrue(torch.equal(fake_quantize(layer.keys, "fp8", block_size=32), layer.keys))
             if source == layer_idx:
-                self.assertTrue(torch.equal(fake_quantize(layer.index_keys, "fp4", block_size=32), layer.index_keys))
+                index_keys = layer.compressed_states["indexer"]
+                self.assertTrue(torch.equal(fake_quantize(index_keys, "fp4", block_size=32), index_keys))
 
     def test_select_candidate_blocks(self):
         scores = torch.tensor([[[0.1, 0.9, 0.3, 0.2, 0.8, float("-inf")]]])

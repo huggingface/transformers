@@ -22,14 +22,14 @@ from torch import nn
 from torchvision.transforms.v2 import functional as tvF
 
 from ... import initialization as init
-from ...cache_utils import Cache, DynamicCache, DynamicSlidingWindowLayer, KVSharingDict
+from ...cache_utils import Cache, DynamicCache, KVSharingDict
 from ...configuration_utils import PreTrainedConfig
 from ...generation import GenerationMixin
 from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
 from ...image_utils import ChannelDimension, ImageInput, ImageType, PILImageResampling, SizeDict, get_image_type
 from ...integrations import use_experts_implementation
-from ...masking_utils import create_recurrent_attention_mask, create_sliding_window_causal_mask
+from ...masking_utils import build_selection_mask, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
@@ -54,15 +54,21 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from ..deepseek_v4.modeling_deepseek_v4 import (
+    DeepseekV4Attention,
+    DeepseekV4DecoderLayer,
     DeepseekV4Experts,
     DeepseekV4GroupedLinear,
+    DeepseekV4HyperConnection,
     DeepseekV4MLP,
     DeepseekV4RMSNorm,
     DeepseekV4RotaryEmbedding,
     DeepseekV4TopKRouter,
     apply_rotary_pos_emb,
+    prepare_compression_groups,
 )
+from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
 from ..gpt_oss.modeling_gpt_oss import eager_attention_forward
+from ..qwen4_exp.modeling_qwen4_exp import _find_nth_prime_after
 
 
 logger = logging.get_logger(__name__)
@@ -111,8 +117,8 @@ class DeepseekV41TextConfig(DeepseekV4Config):
     rope_theta (`float`):
         RoPE base for the sliding-window-only layers.
     layer_types (`list[str]`):
-        Per-layer cache type. Every DeepSeek-V4.1 layer uses `"shared_compressed_attention"`, so this is filled in
-        automatically.
+        Per-layer attention type, which is filled in from `compress_ratios`: `"sliding_attention"` for a ratio of
+        0, and `"compressed_sparse_attention"` for the layers that also attend to compressed KV.
     compress_ratios (`list[int]`, *optional*):
         Per-layer KV compression ratio. 0 is sliding-window attention only, and `r > 0` adds attention over
         KV that are pooled `r`-to-1. The checkpoint's config lists the DSpark layers after the main ones, and
@@ -282,6 +288,14 @@ class DeepseekV41TextConfig(DeepseekV4Config):
                 f"`candidate_source_layer_id` ({self.candidate_source_layer_id}) must be one of "
                 f"`index_source_layer_ids` ({index_source_layer_ids})."
             )
+        if self.ple_layer_ids and not any(self.compress_ratios[: self.num_hidden_layers]):
+            raise ValueError(
+                "The token ids that the Engram layers hash are cached with the compressed states, in the cache of "
+                "the first layer that attends to compressed KV. So a model with `ple_layer_ids` needs at least one "
+                "layer with a compression ratio above 0.\n"
+                f"ple_layer_ids: {self.ple_layer_ids}\n"
+                f"compress_ratios: {self.compress_ratios}"
+            )
 
     def validate_fake_quantization(self):
         """Checks that the activations which are rounded to FP8 or FP4 split into whole blocks of 32 values."""
@@ -317,8 +331,11 @@ class DeepseekV41TextConfig(DeepseekV4Config):
         self.ple_layer_ids = list(self.ple_layer_ids or [])
         self.dspark_target_layer_ids = list(self.dspark_target_layer_ids or [])
 
-        # `layer_types` picks the cache class, and all layers keep their state in the same one
-        self.layer_types = ["shared_compressed_attention"] * n
+        # `layer_types` picks the cache class and the masks of each layer. The layers that read the compressed KV
+        # of another layer get a cache for compressed states too, which they leave empty.
+        self.layer_types = [
+            "sliding_attention" if ratio == 0 else "compressed_sparse_attention" for ratio in self.compress_ratios[:n]
+        ]
 
         # `partial_rotary_factor` = legacy `qk_rope_head_dim / head_dim` if given, else default.
         # `qk_rope_head_dim` is a runtime-only attr (never a dataclass field).
@@ -452,122 +469,6 @@ class DeepseekV41Config(PreTrainedConfig):
             self.quantization_config = {**defaults, **given}
 
 
-class DeepseekV41CacheLayer(DynamicSlidingWindowLayer):
-    r"""
-    Cache layer for DeepSeek-V4.1. Every layer keeps its sliding window of KV here. On top of that, a few layers
-    keep state that other layers read:
-
-      * `compressed_kv` / `index_keys` - the compressed KV entries that a layer which compresses its own KV has
-        emitted so far, and the index keys made from them. The KV-sharing layers after it attend to these too.
-        Entry `g` of a row is its `g`-th group of real tokens, so the rows of a padded batch do not have the
-        same number of entries. A row with fewer of them than the others has zeros after its last one.
-      * `pooling_buffer` - the KV and the gates of the last `compress_ratio - 1` real tokens of each row. The
-        last few of them are the tokens of a pooling group that is still filling up. The group only becomes a
-        compressed entry once its last token arrives.
-      * `token_history` - the last few token ids, which the Engram n-gram hashes look back at. Only the first
-        layer keeps it.
-    """
-
-    # TODO: #51202 adds cache layers for compressed states to `cache_utils` (`DynamicSlidingWindowCompressedLayer`,
-    # with the pooling groups, the compressed entries and the selection behind one API for every indexer model).
-    # We're watching for it to merge: the compressed states then move onto that class, and this one and its
-    # `"shared_compressed_attention"` layer type go away.
-    _layer_type = "shared_compressed_attention"
-    # The compressed entries, the pooling buffer and the token history only ever move forward, so this cache
-    # cannot go back to an earlier length. That rules out assisted generation and the other modes that crop it.
-    is_croppable = False
-
-    def __init__(self, config: "DeepseekV41TextConfig", **kwargs):
-        super().__init__(sliding_window=config.sliding_window)
-        self.compressed_kv: torch.Tensor | None = None
-        self.index_keys: torch.Tensor | None = None
-        self.pooling_buffer: torch.Tensor | None = None
-        self.token_history: torch.Tensor | None = None
-
-    def update(self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs):
-        """
-        Sliding-window update for shared KV: the keys and the values are the same tensor, so we only store it
-        once.
-        """
-        if not self.is_initialized:
-            self.lazy_initialization(key_states, value_states)
-            self.values = self.keys
-        self.cumulative_length += key_states.shape[-2]
-        full = torch.cat([self.keys, key_states], dim=-2)
-        self.keys = full[:, :, -self.sliding_window + 1 :, :]
-        self.values = self.keys
-        return full, full
-
-    def update_compressed_states(
-        self,
-        compressed_kv: torch.Tensor,
-        index_keys: torch.Tensor,
-        num_entries: torch.Tensor,
-        num_new_entries: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Write the new compressed KV entries and their index keys after the ones that each row already has, and
-        return all of them so far. Row `i` has `num_entries[i]` entries, and takes the first
-        `num_new_entries[i]` of the new ones.
-        """
-        if self.compressed_kv is None:
-            self.compressed_kv, self.index_keys = compressed_kv[:, :0], index_keys[:, :0]
-        num_entries_after = num_entries + num_new_entries
-        width = max(self.compressed_kv.shape[1], int(num_entries_after.max()))
-        # Each row writes at its own offset, as the rows of a padded batch do not complete their groups in the
-        # same calls. The new entries that a row does not take all land in one extra slot at the end, which we
-        # drop again.
-        slots = num_entries[:, None] + torch.arange(compressed_kv.shape[1], device=compressed_kv.device)
-        slots = torch.where(slots < num_entries_after[:, None], slots, width)
-        for name, new_states in (("compressed_kv", compressed_kv), ("index_keys", index_keys)):
-            states = getattr(self, name)
-            states = F.pad(states, (0, 0, 0, width + 1 - states.shape[1]))
-            states = states.scatter(1, slots[..., None].expand_as(new_states), new_states)
-            setattr(self, name, states[:, :width])
-        return self.compressed_kv, self.index_keys
-
-    def update_token_history(self, token_ids: torch.Tensor, history_length: int) -> torch.Tensor:
-        """
-        Return the new `token_ids` with the last `history_length` tokens before them, then remember the last
-        `history_length` of those for the next call. Before the start of the sequence, the history is `-1`.
-        """
-        if self.token_history is None:
-            self.token_history = token_ids.new_full((token_ids.shape[0], history_length), -1)
-        token_ids = torch.cat([self.token_history, token_ids], dim=1)
-        self.token_history = token_ids[:, -history_length:]
-        return token_ids
-
-    def _extra_state_names(self) -> tuple[str, ...]:
-        return ("compressed_kv", "index_keys", "pooling_buffer", "token_history")
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        for name in self._extra_state_names():
-            tensor = getattr(self, name)
-            if tensor is not None:
-                setattr(self, name, tensor.index_select(0, beam_idx.to(tensor.device)))
-
-    def batch_repeat_interleave(self, repeats: int) -> None:
-        super().batch_repeat_interleave(repeats)
-        for name in self._extra_state_names():
-            tensor = getattr(self, name)
-            if tensor is not None:
-                setattr(self, name, tensor.repeat_interleave(repeats, dim=0))
-
-    def batch_select_indices(self, indices: torch.Tensor) -> None:
-        super().batch_select_indices(indices)
-        for name in self._extra_state_names():
-            tensor = getattr(self, name)
-            if tensor is not None:
-                setattr(self, name, tensor[indices, ...])
-
-    def reset(self) -> None:
-        super().reset()
-        # Dropped rather than zeroed, as they grow by concatenation, like the main states
-        for name in self._extra_state_names():
-            setattr(self, name, None)
-
-
 class DeepseekV41RMSNorm(DeepseekV4RMSNorm):
     pass
 
@@ -688,15 +589,15 @@ class DeepseekV41Compressor(nn.Module):
     left-padded row gets the same latents as it would without the padding, but the rows of a batch do not
     complete their groups in the same calls.
 
-    Returns the latents of the groups that this call completes, *before* RoPE: the indexer makes its keys
-    from the unrotated latents, so the attention layer rotates them afterwards. The RoPE of each latent and
-    the number of groups that each row completes come back with them, and the latents after that number are
-    not real. A group whose last token has not arrived yet waits in the cache, or is dropped when there is no
-    cache.
+    Returns one latent per group that this call touches, *before* RoPE: the indexer makes its keys from the
+    unrotated latents, so the attention layer rotates them afterwards. The RoPE of each latent comes back with
+    them, and so do the tokens of the groups, which the cache keeps: a group whose last token has not arrived
+    yet is pooled again when it has. Until then its latent is not real, and no query can select it.
     """
 
     def __init__(self, config: DeepseekV41TextConfig, layer_idx: int):
         super().__init__()
+        self.layer_idx = layer_idx
         self.compress_ratio = config.compress_ratios[layer_idx]
         if self.compress_ratio > 1:
             # Several tokens per group, which are pooled in float32
@@ -707,65 +608,43 @@ class DeepseekV41Compressor(nn.Module):
             self.kv_proj = nn.Linear(config.hidden_size, config.head_dim, bias=False)
             self.gate_proj = None
         self.kv_norm = DeepseekV41RMSNorm(config.head_dim, eps=config.rms_norm_eps)
+        self.rotary_emb = DeepseekV41RotaryEmbedding(config)
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        is_real_token: torch.Tensor,
-        num_seen_tokens: torch.Tensor,
-        cache_layer: DeepseekV41CacheLayer | None = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
-        batch_size = hidden_states.shape[0]
-        ratio = self.compress_ratio
+        attention_mask: torch.Tensor,
+        cache: Cache | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+        seq_length = hidden_states.shape[1]
         # First, what the groups are made of. The KV and the gate of a token stay together until the pooling,
-        # so we keep them in one tensor. The same goes for the cos and sin of the RoPE: for each token, the
-        # model has computed the RoPE of the entry that the token completes, if it is the last one of a group.
+        # so we keep them in one tensor.
         if self.gate_proj is None:
             # One token per group, so no gate and no pooling
             states = self.kv_proj(hidden_states)
         else:
             # The reference promotes the pooling weights to float32, and pools in float32 too
             states = torch.cat([self.kv_proj(hidden_states), self.gate_proj(hidden_states)], dim=-1)
-        rope = torch.cat(position_embeddings, dim=-1).expand(batch_size, -1, -1)
 
-        if cache_layer is not None and ratio > 1:
-            # The tokens that are still waiting for their group to fill up go first. The cache keeps the last
-            # `ratio - 1` real tokens of each row, and the ones that are waiting are the last of those.
-            if cache_layer.pooling_buffer is None:
-                cache_layer.pooling_buffer = states.new_zeros((batch_size, ratio - 1, states.shape[-1]))
-            num_waiting = num_seen_tokens % ratio
-            is_waiting = torch.arange(ratio - 1, device=states.device) >= ratio - 1 - num_waiting[:, None]
-            states = torch.cat([cache_layer.pooling_buffer, states], dim=1)
-            is_real_token = torch.cat([is_waiting, is_real_token], dim=1)
-            rope = F.pad(rope, (0, 0, ratio - 1, 0))
+        # Next, we sort the real tokens of each row into its groups, after the tokens that were still waiting
+        # in the cache for their group to fill up. The last group is the one that is waiting now.
+        tail = cache.get_compression_tail(self.layer_idx, name="compressor") if cache is not None else None
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=self.compress_ratio, tail=tail)
 
-        # Next, we bring the real tokens of each row to the front, in the order that they came in. Group `g` of
-        # a row is then its real tokens `g * ratio` to `(g + 1) * ratio - 1`, whatever padding the row has,
-        # and all that is not real ends up after the row's last whole group.
-        order = (~is_real_token).long().argsort(dim=1, stable=True)
-        states = states.gather(1, order[..., None].expand_as(states))
-        rope = rope.gather(1, order[..., None].expand_as(rope))
-        num_real_tokens = is_real_token.sum(dim=1)
-
-        if cache_layer is not None and ratio > 1:
-            # The last `ratio - 1` real tokens of each row go back to the cache. A row with fewer of them reads
-            # its first token several times, but those copies come before the tokens that are waiting.
-            last_tokens = num_real_tokens[:, None] - (ratio - 1) + torch.arange(ratio - 1, device=states.device)
-            last_tokens = last_tokens.clamp(min=0)[..., None].expand(-1, -1, states.shape[-1])
-            cache_layer.pooling_buffer = states.gather(1, last_tokens)
-
-        # Finally, we pool the whole groups. The others are dropped here, and a row that has fewer real groups
-        # than the longest row gets latents that are made of padding, which the caller must not use.
-        usable = (states.shape[1] // ratio) * ratio
+        # Then we pool. A group that is not full yet has zeros for the tokens that it is missing.
         if self.gate_proj is None:
-            latents = self.kv_norm(states)
+            latents = self.kv_norm(groups.squeeze(2))
         else:
-            kv, gate = states[:, :usable].unflatten(1, (-1, ratio)).chunk(2, dim=-1)
+            kv, gate = groups.chunk(2, dim=-1)
             pooled = (kv * gate.softmax(dim=2)).sum(dim=2)
             latents = self.kv_norm(pooled.to(hidden_states.dtype))
-        cos, sin = rope[:, ratio - 1 : usable : ratio].chunk(2, dim=-1)
-        return latents, (cos, sin), num_real_tokens // ratio
+
+        # Finally, the RoPE. A latent stands for the first token of its group, so it rotates at the position of
+        # that token, which is the number of real tokens that the row has before it.
+        num_past_groups = attention_mask[:, -(seq_length + 1) : -seq_length] // self.compress_ratio
+        positions = (num_past_groups + torch.arange(groups.shape[1], device=groups.device)) * self.compress_ratio
+        cos, sin = self.rotary_emb(latents, position_ids=positions, layer_type="compress")
+        return latents, (cos, sin), tail, groups
 
 
 def select_candidate_blocks(
@@ -824,7 +703,9 @@ class DeepseekV41Indexer(nn.Module):
     from the compressor's latents, so only the indexer of a layer that compresses its own KV has the modules to
     make them (`k_proj` and `k_norm`). The other indexers read those same keys.
 
-    With a candidate source this is the second of two levels, see `select_candidate_blocks` for the first.
+    The selection comes back as the indices of the chosen entries, with -1 where a query can see fewer than
+    `index_topk` of them. With a candidate source this is the second of two levels, see
+    `select_candidate_blocks` for the first.
     """
 
     def __init__(self, config: DeepseekV41TextConfig, layer_idx: int):
@@ -851,16 +732,12 @@ class DeepseekV41Indexer(nn.Module):
         hidden_states: torch.Tensor,
         q_residual: torch.Tensor,
         index_keys: torch.Tensor,
-        num_real_tokens: torch.Tensor,
+        attention_mask: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         candidates: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch_size, seq_len, _ = hidden_states.shape
         num_entries = index_keys.shape[1]
-        if num_entries == 0:
-            # No group is complete yet, so there is nothing to select
-            empty = torch.zeros((batch_size, seq_len, 0), dtype=torch.bool, device=hidden_states.device)
-            return empty, empty if self.is_candidate_source else candidates
 
         cos, sin = position_embeddings
         queries = self.q_b_proj(q_residual).view(batch_size, seq_len, self.num_heads, self.head_dim)
@@ -873,7 +750,9 @@ class DeepseekV41Indexer(nn.Module):
 
         # A query sees a compressed entry once it has passed the last token of the entry's group. The groups are
         # made of real tokens only, so we count those, up to and including the query. This is also what hides
-        # the slots after the last entry of a row that has fewer entries than the others.
+        # the entries of the groups that are not full yet. A query that is padding sees nothing.
+        counts = attention_mask[:, -(seq_len + 1) :]
+        num_real_tokens = counts[:, 1:].masked_fill(counts.diff(dim=1) == 0, 0)
         num_visible = num_real_tokens // self.compress_ratio
         visible = torch.arange(num_entries, device=scores.device) < num_visible.unsqueeze(-1)
         scores = scores.masked_fill(~visible, float("-inf"))
@@ -887,13 +766,11 @@ class DeepseekV41Indexer(nn.Module):
             # Second level: we score with our own weights, but only inside the source's candidate blocks
             scores = scores.masked_fill(~candidates, float("-inf"))
 
-        top_scores, top_indices = scores.topk(min(self.index_topk, num_entries), dim=-1)
-        # Queries with fewer reachable entries than `index_topk` get `-inf` picks back, which we drop
-        selected = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, top_indices, top_scores > float("-inf"))
-        return selected, candidates
+        # Queries with fewer reachable entries than `index_topk` get -1 for the picks that they cannot fill
+        return select_topk_indices(scores, self.index_topk), candidates
 
 
-class DeepseekV41Attention(nn.Module):
+class DeepseekV41Attention(DeepseekV4Attention):
     r"""
     Attention over a sliding window, which is all that the layers with a compression ratio of 0 do. The other
     layers also attend to compressed KV entries, which go after the window on the KV axis. What they do for them
@@ -916,9 +793,7 @@ class DeepseekV41Attention(nn.Module):
     """
 
     def __init__(self, config: DeepseekV41TextConfig, layer_idx: int):
-        super().__init__()
-        self.config = config
-        self.layer_idx = layer_idx
+        super().__init__(config, layer_idx)
         self.compress_ratio = config.compress_ratios[layer_idx]
         self.is_sliding = self.compress_ratio == 0
         # TODO: one class that branches on the sharing mode is how the models on `main` do it. #50189 would
@@ -928,45 +803,29 @@ class DeepseekV41Attention(nn.Module):
         self.kv_source_layer = config.kv_source_layers[layer_idx]
         self.is_kv_shared_layer = kv_sharing_mode in ("reuse_compressed", "reuse_compressed_but_indexer")
         self.store_compressed_kv = kv_sharing_mode == "store"
-        # A layer that reads compressed KV uses their RoPE base for everything, its window included
-        self.rope_layer_type = "main" if self.is_sliding else "compress"
-        self.num_heads = config.num_attention_heads
-        self.num_key_value_groups = config.num_attention_heads  # single KV head, broadcast to all
-        self.head_dim = config.head_dim
-        self.sliding_window = config.sliding_window
-        self.attention_dropout = config.attention_dropout
-        self.is_causal = True
-        self.scaling = self.head_dim**-0.5
-
-        self.q_a_proj = nn.Linear(config.hidden_size, config.q_lora_rank, bias=False)
+        # Unlike DeepSeek-V4, the queries have no norm of their own, and the other norms are not kept in float32
+        del self.q_b_norm
         self.q_a_norm = DeepseekV41RMSNorm(config.q_lora_rank, eps=config.rms_norm_eps)
-        self.q_b_proj = nn.Linear(config.q_lora_rank, self.num_heads * self.head_dim, bias=False)
-        self.kv_proj = nn.Linear(config.hidden_size, self.head_dim, bias=False)
         self.kv_norm = DeepseekV41RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.o_a_proj = DeepseekV41GroupedLinear(
-            self.num_heads * self.head_dim // config.o_groups, config.o_groups * config.o_lora_rank, config.o_groups
+        # Only the layers that compress their own KV have a compressor. It is set in the place of DeepSeek-V4's
+        # compressor, which is before our own attributes exist, so we read the config directly.
+        self.compressor = (
+            DeepseekV41Compressor(config, layer_idx) if config.kv_source_layers[layer_idx] == layer_idx else None
         )
-        self.o_b_proj = nn.Linear(config.o_groups * config.o_lora_rank, config.hidden_size, bias=False)
-        self.sinks = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
-        # Only the layers that compress their own KV have a compressor. They index them too, and so do the
-        # KV-sharing layers that the config lists as index sources.
-        has_compressor = not self.is_sliding and not self.is_kv_shared_layer
-        has_indexer = has_compressor or kv_sharing_mode == "reuse_compressed_but_indexer"
+        # A layer with a compressor indexes its KV too, and so do the KV-sharing layers that the config lists as
+        # index sources
+        has_indexer = self.compressor is not None or kv_sharing_mode == "reuse_compressed_but_indexer"
         self.indexer = DeepseekV41Indexer(config, layer_idx) if has_indexer else None
-        self.compressor = DeepseekV41Compressor(config, layer_idx) if has_compressor else None
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
-        attention_mask: torch.Tensor,
-        is_real_token: torch.Tensor,
-        num_seen_tokens: torch.Tensor,
+        attention_mask: dict[str, torch.Tensor],
         cache: Cache | None = None,
         shared_kv_states: KVSharingDict | None = None,
         selected_entries: torch.Tensor | None = None,
         candidate_entries: torch.Tensor | None = None,
-        compressed_position_embeddings: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -986,20 +845,15 @@ class DeepseekV41Attention(nn.Module):
         if cache is not None:
             kv = cache.update(kv, kv, self.layer_idx)[0]
 
+        sliding_mask = attention_mask["sliding_attention"]
         if self.is_kv_shared_layer:
             # This layer reads the compressed KV of an earlier layer, and the index keys made from them
             compressed_kv, index_keys = shared_kv_states[str(self.kv_source_layer)]
         elif self.compressor is not None:
-            # This layer compresses the groups that this call completes. A row may complete none of them, e.g.
-            # when decoding a token that is not the last of its group.
-            cache_layer: DeepseekV41CacheLayer | None = cache.layers[self.layer_idx] if cache is not None else None
-            latents, (entry_cos, entry_sin), num_new_entries = self.compressor(
-                hidden_states,
-                compressed_position_embeddings[self.compress_ratio],
-                is_real_token,
-                num_seen_tokens,
-                cache_layer,
-            )
+            # This layer compresses the groups that this call adds tokens to. The last of them may still be
+            # waiting for tokens, e.g. when decoding a token that is not the last of its group.
+            compression_mask = attention_mask["compression"]
+            latents, (entry_cos, entry_sin), tail, groups = self.compressor(hidden_states, compression_mask, cache)
             # The index keys come from the latents before RoPE, so we make them before we rotate the latents
             index_keys = self.indexer.k_norm(self.indexer.k_proj(latents))
             index_keys = apply_rotary_pos_emb(index_keys.unsqueeze(1), entry_cos, entry_sin).squeeze(1)
@@ -1008,10 +862,22 @@ class DeepseekV41Attention(nn.Module):
             # values instead of 32, and an FP8 number instead of a power of two.
             index_keys = fake_quantize(index_keys, "fp4", block_size=32)
             compressed_kv = fake_quantize(compressed_kv, "fp4", block_size=16, scale_format="fp8")
-            if cache_layer is not None:
-                # Each row has one entry per whole group of the tokens that it had seen before this call
-                compressed_kv, index_keys = cache_layer.update_compressed_states(
-                    compressed_kv, index_keys, num_seen_tokens // self.compress_ratio, num_new_entries
+            if cache is not None:
+                # The cache writes the new entries of each row after the ones of its full groups, and hands
+                # back all of them. The tokens of the group that is still waiting go in with the compressed KV,
+                # and the index keys of that group are made again from the same latent when it is full.
+                stream_kwargs = {"query_length": input_shape[1], "group_size": self.compress_ratio}
+                compressed_kv = cache.update_compressed_states(
+                    compressed_kv,
+                    self.layer_idx,
+                    compression_mask,
+                    name="compressor",
+                    tail=tail,
+                    groups=groups,
+                    **stream_kwargs,
+                )
+                index_keys = cache.update_compressed_states(
+                    index_keys, self.layer_idx, compression_mask, name="indexer", **stream_kwargs
                 )
             if self.store_compressed_kv:
                 # The KV-sharing layers after us read both under our layer index. No other layer writes there,
@@ -1022,21 +888,17 @@ class DeepseekV41Attention(nn.Module):
             # This layer selects which compressed entries each query attends to, and the `"reuse_compressed"`
             # layers after it reuse the selection
             selected_entries, candidate_entries = self.indexer(
-                hidden_states,
-                q_residual,
-                index_keys,
-                num_seen_tokens[:, None] + is_real_token.cumsum(dim=-1),
-                (cos, sin),
-                candidate_entries,
+                hidden_states, q_residual, index_keys, attention_mask["compression"], (cos, sin), candidate_entries
             )
 
         if not self.is_sliding:
             # The compressed entries go after the window on the KV axis. The model built the mask for the
             # window only, so we extend it with the entries that each query selected.
             kv = torch.cat([kv, compressed_kv.unsqueeze(1).to(kv.dtype)], dim=2)
-            compressed_mask = torch.zeros_like(selected_entries, dtype=attention_mask.dtype)
-            compressed_mask = compressed_mask.masked_fill(~selected_entries, torch.finfo(attention_mask.dtype).min)
-            attention_mask = torch.cat([attention_mask, compressed_mask.unsqueeze(1)], dim=-1)
+            block_mask = build_selection_mask(selected_entries, compressed_kv.shape[1])
+            block_bias = torch.zeros_like(block_mask, dtype=sliding_mask.dtype)
+            block_bias = block_bias.masked_fill(~block_mask, torch.finfo(sliding_mask.dtype).min)
+            sliding_mask = torch.cat([sliding_mask, block_bias.unsqueeze(1)], dim=-1)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -1046,7 +908,7 @@ class DeepseekV41Attention(nn.Module):
             q,
             kv,
             kv,
-            attention_mask,
+            sliding_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
             sliding_window=self.sliding_window,
@@ -1066,7 +928,7 @@ class DeepseekV41Attention(nn.Module):
         return output, attn_weights, selected_entries, candidate_entries
 
 
-class DeepseekV41HyperConnection(nn.Module):
+class DeepseekV41HyperConnection(DeepseekV4HyperConnection):
     r"""
     Computes the hyper-connection weights of one sublayer (attention or MLP) from the `hc_mult` residual
     streams. As in DeepSeek-V4, there are three of them:
@@ -1082,19 +944,13 @@ class DeepseekV41HyperConnection(nn.Module):
     """
 
     def __init__(self, config: DeepseekV41TextConfig):
-        super().__init__()
-        self.hc_mult = config.hc_mult
-        self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
-        self.hc_eps = config.hc_eps
+        super().__init__(config)
+        # We scale the projected weights by the RMS statistic instead of normalizing the streams first
+        del self.input_norm
         self.norm_eps = config.rms_norm_eps
-        # The three weights come out of a single projection: pre and post have `hc_mult` entries each, and comb
-        # is a `hc_mult x hc_mult` matrix
-        concatenated_weights_size = (2 + self.hc_mult) * self.hc_mult
-        self.fn = nn.Parameter(torch.empty(concatenated_weights_size, self.hc_mult * config.hidden_size))
-        self.base = nn.Parameter(torch.empty(concatenated_weights_size))
-        self.scale = nn.Parameter(torch.empty(3))
 
     def forward(self, hidden_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return the pre, post and comb weights, without applying any of them."""
         hc = self.hc_mult
         # The streams are normalized together, with one statistic per token
         flattened = hidden_streams.flatten(2).float()
@@ -1167,34 +1023,18 @@ class DeepseekV41SparseMoeBlock(nn.Module):
         return routed.view(batch_size, seq_len, hidden_dim) + self.shared_experts(hidden_states)
 
 
-def _is_prime(number: int) -> bool:
-    if number < 2:
-        return False
-    if number % 2 == 0:
-        return number == 2
-    divisor = 3
-    while divisor * divisor <= number:
-        if number % divisor == 0:
-            return False
-        divisor += 2
-    return True
-
-
 def _ngram_bucket_sizes(config: DeepseekV41TextConfig) -> list[list[int]]:
     # Every (n-gram size, head) pair of every Engram layer hashes into its own range of buckets. The size of
-    # each range is a prime, and no prime is used twice across the whole model. For each n-gram size the
-    # search restarts just below `ngram_vocab_size_base`, so we end up handing out consecutive primes.
-    bucket_sizes, seen = [], set()
+    # each range is a prime, and no prime is used twice across the whole model. The reference restarts its
+    # search just below `ngram_vocab_size_base` for each n-gram size and skips the primes it has used, which
+    # comes down to handing out consecutive primes, like Qwen4-Exp does.
+    num_lookups = (config.ngram_size - 1) * config.heads_per_ngram
+    bucket_sizes, prime = [], config.ngram_vocab_size_base - 1
     for _ in config.ple_layer_ids:
         layer_sizes = []
-        for _ in range(config.ngram_size - 1):
-            candidate = config.ngram_vocab_size_base - 1
-            for _ in range(config.heads_per_ngram):
-                candidate += 1
-                while candidate in seen or not _is_prime(candidate):
-                    candidate += 1
-                seen.add(candidate)
-                layer_sizes.append(candidate)
+        for _ in range(num_lookups):
+            prime = _find_nth_prime_after(prime, 1)
+            layer_sizes.append(prime)
         bucket_sizes.append(layer_sizes)
     return bucket_sizes
 
@@ -1285,8 +1125,12 @@ class DeepseekV41NGramHasher(nn.Module):
     Maps each position to the hash ids of the n-grams that end there, for all Engram layers at once.
 
     Token ids first go through `token_map`, then each position is hashed together with the
-    `ngram_size - 1` tokens before it. The look-back stops at the start of the sequence and at any
-    masked token (padding or an image), so an n-gram never spans one.
+    `ngram_size - 1` tokens before it. The look-back stops at the start of the sequence and at an image, so
+    an n-gram never spans one. Padding takes no part in the n-grams at all.
+
+    The tokens before a call that continues from a cache are read from the cache. We keep the ids of all the
+    real tokens there as a stream of compressed states with a group size of 1, in the cache of the first layer
+    that attends to compressed KV.
     """
 
     def __init__(self, config: DeepseekV41TextConfig):
@@ -1295,6 +1139,11 @@ class DeepseekV41NGramHasher(nn.Module):
         self.ngram_size = config.ngram_size
         self.num_heads = config.heads_per_ngram
         self.pad_token_id = config.ngram_pad_token_id
+        # TODO: check in review. No other model keeps token ids in a stream of compressed states. Qwen4-Exp
+        # keeps the history of its n-grams as a conv state in the cache of each PLE layer, but none of our cache
+        # layers have conv states. So we use the first layer that has streams, which means that a config
+        # without such a layer cannot have Engram layers (see `validate_layer_type`).
+        self.cache_layer_idx = config.layer_types.index("compressed_sparse_attention")
         bucket_sizes = torch.tensor(_ngram_bucket_sizes(config))
         self.bucket_sizes = nn.Buffer(bucket_sizes, persistent=False)
         self.offsets = nn.Buffer(bucket_sizes.cumsum(-1) - bucket_sizes, persistent=False)
@@ -1307,9 +1156,11 @@ class DeepseekV41NGramHasher(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
         token_mask: torch.Tensor | None = None,
-        cache_layer: DeepseekV41CacheLayer | None = None,
+        cache: Cache | None = None,
     ) -> torch.Tensor:
+        seq_length = input_ids.shape[1]
         compressed_ids = self.token_map[input_ids]
         if (compressed_ids < 0).any():
             raise ValueError(
@@ -1317,26 +1168,37 @@ class DeepseekV41NGramHasher(nn.Module):
                 "not store this map, so it has to be built from the tokenizer once after loading the model:\n"
                 "`model.set_ngram_token_map(tokenizer)`"
             )
-        # A masked token takes no part in any n-gram. We mark it with -1, like the start of the sequence.
+        # A masked token ends the look-back of the tokens after it. We mark it with -1, like the start of the
+        # sequence.
         if token_mask is not None:
             compressed_ids = torch.where(token_mask, compressed_ids, -1)
-        history_length = self.ngram_size - 1
-        if cache_layer is not None:
-            compressed_ids = cache_layer.update_token_history(compressed_ids, history_length)
-        else:
-            compressed_ids = F.pad(compressed_ids, (history_length, 0), value=-1)
 
-        # One window per position: the token itself comes first, then the tokens before it, nearest first.
-        # Once the look-back hits a -1, that slot and all the ones behind it read as padding.
-        windows = compressed_ids.unfold(1, self.ngram_size, 1).flip(-1)
-        blocked = (windows == -1).cummax(dim=-1).values
+        # First, we line up the real tokens of each row, so that the token before a real token is always the
+        # real token before it. With a cache, they go after the real tokens that the row already has.
+        # TODO: check in review. Skipping the padding is what `prepare_compression_groups` does for the pooling
+        # groups, but Qwen4-Exp hashes padding as EOS, which ends the look-back there like an image does here.
+        # The two only differ when padding sits between real tokens, so never for a left-padded batch.
+        history = prepare_compression_groups(compressed_ids.unsqueeze(-1), attention_mask, group_size=1)[0]
+        history = history.flatten(1)
+        if cache is not None:
+            history = cache.update_compressed_states(
+                history.unsqueeze(-1), self.cache_layer_idx, attention_mask, seq_length, name="ngram_hasher"
+            ).squeeze(-1)
+
+        # Next, one window per position: the token itself comes first, then the tokens before it, nearest
+        # first. The mask counts the real tokens of the row up to and including each position, so a token sits
+        # in the history at its count minus one. Once the look-back hits a -1 or the start of the row, that
+        # slot and all the ones behind it read as padding.
+        look_back = attention_mask[:, -seq_length:, None] - 1 - torch.arange(self.ngram_size, device=history.device)
+        windows = history.gather(1, look_back.clamp(min=0).flatten(1)).view_as(look_back)
+        blocked = ((windows == -1) | (look_back < 0)).cummax(dim=-1).values
         windows = torch.where(blocked, self.token_map[self.pad_token_id], windows)
 
-        # We XOR the multiplied ids together one look-back at a time, so the running value after step `i` is
-        # the hash of the (i+1)-gram. Each one lands in its own prime-sized range of buckets.
+        # Finally, we XOR the multiplied ids together one look-back at a time, so the running value after step
+        # `i` is the hash of the (i+1)-gram. Each one lands in its own prime-sized range of buckets.
         products = windows.unsqueeze(2) * self.multipliers
         rolling, hash_ids = products[..., 0], []
-        for ngram_index in range(history_length):
+        for ngram_index in range(self.ngram_size - 1):
             rolling = torch.bitwise_xor(rolling, products[..., ngram_index + 1])
             sizes = self.bucket_sizes[:, ngram_index * self.num_heads : (ngram_index + 1) * self.num_heads]
             hash_ids.append(rolling.unsqueeze(-1) % sizes)
@@ -1394,7 +1256,7 @@ class DeepseekV41PLELayer(nn.Module):
         return (streams + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(hidden_streams.dtype)
 
 
-class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
+class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
     r"""
     DeepSeek-V4.1 decoder block. As in DeepSeek-V4, the residual is a stack of `hc_mult` parallel streams of
     shape `[B, S, hc_mult, D]`, which hyper-connections collapse into the input of each sublayer and expand
@@ -1407,14 +1269,11 @@ class DeepseekV41DecoderLayer(GradientCheckpointingLayer):
     """
 
     def __init__(self, config: DeepseekV41TextConfig, layer_idx: int):
-        super().__init__()
-        self.layer_idx = layer_idx
-        self.self_attn = DeepseekV41Attention(config, layer_idx)
+        super().__init__(config, layer_idx)
         self.mlp = DeepseekV41SparseMoeBlock(config)
+        # Unlike DeepSeek-V4, these norms are not kept in float32
         self.input_layernorm = DeepseekV41RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DeepseekV41RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.attn_hc = DeepseekV41HyperConnection(config).to(dtype=torch.float32)
-        self.ffn_hc = DeepseekV41HyperConnection(config).to(dtype=torch.float32)
         self.ple = DeepseekV41PLELayer(config, layer_idx) if layer_idx in config.ple_layer_ids else None
 
     def forward(
@@ -1578,8 +1437,8 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
     _supports_flash_attn = False
     _supports_sdpa = False
     _supports_flex_attn = False
-    # The compressed KV, the pooling buffers and the Engram token history live in `DeepseekV41CacheLayer`,
-    # which has no static version
+    # The cache layers that we use have static versions, but we have not run the model with them or under
+    # compilation yet, so we do not claim either
     _can_compile_fullgraph = False
     # Everything listed here is also created in float32 in its `__init__`. `from_pretrained` enforces this
     # list, but a model built straight from a config would otherwise get the default dtype
@@ -1826,47 +1685,43 @@ class DeepseekV41TextModel(DeepseekV41PreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         batch_size, seq_len, _ = inputs_embeds.shape
-        past_seen = cache.get_seq_length() if cache is not None else 0
+
+        # First, the masks. Every layer attends over a sliding window. The layers that attend to compressed KV
+        # also need to know which tokens are real: the pooling groups are made of consecutive real tokens, so
+        # their mask counts the real tokens of each row up to every position. It may already have been prepared
+        # by e.g. `generate`.
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs, allow_is_causal_skip=False)
+            }
+            if "compressed_sparse_attention" in self.config.layer_types:
+                causal_mask_mapping["compression"] = create_compression_mask(**mask_kwargs)
+        compression_mask = causal_mask_mapping.get("compression")
+
         if position_ids is None:
-            position_ids = torch.arange(seq_len, device=inputs_embeds.device) + past_seen
-            position_ids = position_ids.unsqueeze(0)
+            if compression_mask is not None:
+                # The compressed entries rotate at the position of the first token of their group, counted in
+                # real tokens. So the tokens have to count their positions in the same way.
+                position_ids = (compression_mask[:, -seq_len:] - 1).clamp_min(0)
+            else:
+                past_seen = cache.get_seq_length() if cache is not None else 0
+                position_ids = torch.arange(seq_len, device=inputs_embeds.device) + past_seen
+                position_ids = position_ids.unsqueeze(0)
 
-        # First, the padding. Attention only needs to mask it, but the n-gram hashes and the pooling groups are
-        # made of consecutive real tokens, so they need to know which tokens of this call are real, and how
-        # many real tokens each row had seen before it. As everywhere else, the mask of a call that continues
-        # from a cache covers the cached tokens too.
-        is_real_token = torch.ones((batch_size, seq_len), dtype=torch.bool, device=inputs_embeds.device)
-        num_seen_tokens = torch.full((batch_size,), past_seen, device=inputs_embeds.device)
-        if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2:
-            padding_mask = create_recurrent_attention_mask(self.config, inputs_embeds, attention_mask, cache)
-            if padding_mask is not None:
-                is_real_token = padding_mask.bool()
-            if attention_mask.shape[1] == past_seen + seq_len:
-                num_seen_tokens = attention_mask[:, :past_seen].bool().sum(dim=-1)
-
-        # Next, the n-gram hashes of all the Engram layers. A padded token must not end up in the n-grams of
-        # the tokens after it, and neither must an image token.
+        # Next, the n-gram hashes of all the Engram layers. Padding takes no part in the n-grams, and an image
+        # token must not end up in the n-grams of the tokens after it.
         ngram_hash_ids, ngram_mask = None, None
         if self.ngram_hasher is not None:
-            hash_mask = is_real_token
             if image_mask is not None:
                 ngram_mask = ~image_mask
-                hash_mask = hash_mask & ngram_mask
-            ngram_hash_ids = self.ngram_hasher(input_ids, hash_mask, cache.layers[0] if cache is not None else None)
-
-        # `generate()` may pass a per-layer-type mask dict already built by `create_masks_for_generate`. All
-        # layers use the same sliding-window mask, so we use the prebuilt one directly.
-        if isinstance(attention_mask, dict):
-            causal_mask = next(iter(attention_mask.values()))
-        else:
-            causal_mask = create_sliding_window_causal_mask(
-                config=self.config,
-                inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                cache=cache,
-                position_ids=position_ids,
-                allow_is_causal_skip=False,
-            )
+            ngram_hash_ids = self.ngram_hasher(input_ids, compression_mask, ngram_mask, cache)
 
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         # The first attention reads the first stream as it is
@@ -1876,24 +1731,10 @@ class DeepseekV41TextModel(DeepseekV41PreTrainedModel):
             "main": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="main"),
             "compress": self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type="compress"),
         }
-        # The compressed entries get RoPE as well. An entry stands for the first token of its group, so it
-        # rotates at the position of that token. It only comes to exist with the last token of the group
-        # though, and by then the first one may be a call behind us. So we go back from the last token: for
-        # each token, this is the RoPE of the entry that it completes if it is the last one of a group of
-        # `ratio`, and the compressor keeps the ones of the tokens that are.
-        compressed_position_embeddings = {}
-        for layer_idx, source in enumerate(self.config.kv_source_layers):
-            ratio = self.config.compress_ratios[layer_idx]
-            if source == layer_idx and ratio not in compressed_position_embeddings:
-                compressed_position_embeddings[ratio] = self.rotary_emb(
-                    inputs_embeds, position_ids=position_ids - (ratio - 1), layer_type="compress"
-                )
         # What the attention layers share instead of recomputing, for this forward only. A layer that compresses
         # its own KV leaves them in this dict with their index keys, for the KV-sharing layers after it.
         shared_kv_states = KVSharingDict()
-        # The selection of the last indexer and the candidate blocks go from layer to layer instead.
-        # TODO: #51202 has the cache layer hand the selection out as top-k indices (`select_indices`), where we
-        # pass boolean masks. We're watching for it to merge, to pass the selection the same way.
+        # The selection of the last indexer and the candidate blocks go from layer to layer instead
         selected_entries, candidate_entries = None, None
 
         for layer_idx, layer in enumerate(self.layers):
@@ -1908,10 +1749,7 @@ class DeepseekV41TextModel(DeepseekV41PreTrainedModel):
                 ngram_mask=ngram_mask,
                 image_mask=image_mask,
                 position_embeddings=position_embeddings,
-                compressed_position_embeddings=compressed_position_embeddings,
-                is_real_token=is_real_token,
-                num_seen_tokens=num_seen_tokens,
-                attention_mask=causal_mask,
+                attention_mask=causal_mask_mapping,
                 cache=cache,
                 shared_kv_states=shared_kv_states,
                 selected_entries=selected_entries,
