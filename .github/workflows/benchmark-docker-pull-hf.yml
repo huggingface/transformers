@@ -1,0 +1,69 @@
+name: "[Temporary] Benchmark docker pull: Docker Hub vs cr.hf.co"
+
+# [Temporary] Pulls the same images from Docker Hub and from cr.hf.co, 5 times each, with nothing cached
+# locally before each pull (all images and build cache removed), and reports the times.
+
+on:
+  push:
+    branches:
+      - mirror_docker_images_to_hf*
+
+permissions: {}
+
+env:
+  IMAGES: "transformers-quality transformers-torch-light"
+  REPEATS: 5
+
+jobs:
+  pull:
+    permissions:
+      contents: read
+    name: "docker pull from ${{ matrix.registry.name }}"
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        registry:
+          - { name: docker-hub, prefix: "huggingface" }
+          - { name: cr-hf-co, prefix: "cr.hf.co/hf-internal-testing" }
+    steps:
+      # Only Docker Hub: logged in, its pulls are not rate limited by IP. cr.hf.co is pulled without login.
+      - name: Login to DockerHub
+        if: ${{ matrix.registry.name == 'docker-hub' }}
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - name: Pull ${{ env.REPEATS }} times each
+        env:
+          PREFIX: ${{ matrix.registry.prefix }}
+          REGISTRY: ${{ matrix.registry.name }}
+        run: |
+          docker version --format 'Docker {{.Server.Version}}'
+          docker info --format 'Storage driver: {{.Driver}}'
+          {
+            echo "### docker pull from \`$PREFIX\` (seconds)"
+            echo
+            echo "| image | size | runs | mean | min | max |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for name in $IMAGES; do
+            image="$PREFIX/$name:latest"
+            times=()
+            for i in $(seq 1 "$REPEATS"); do
+              # Nothing cached: no image, no layer, no build cache
+              docker system prune --all --force > /dev/null
+              start=$(date +%s.%N)
+              docker pull --quiet "$image" > /dev/null
+              end=$(date +%s.%N)
+              t=$(echo "$end - $start" | bc)
+              times+=("$t")
+              echo "$REGISTRY $name run $i: ${t}s"
+            done
+            size=$(docker image inspect "$image" --format '{{.Size}}' | awk '{printf "%.2f GB", $1/1e9}')
+            stats=$(printf '%s\n' "${times[@]}" | awk '{s+=$1; if(NR==1||$1<mn)mn=$1; if($1>mx)mx=$1} END {printf "%.1f | %.1f | %.1f", s/NR, mn, mx}')
+            runs=$(printf '%.1f ' "${times[@]}")
+            echo "| $name | $size | $runs | $stats |" >> "$GITHUB_STEP_SUMMARY"
+            echo "$REGISTRY $name: mean | min | max = $stats"
+          done
