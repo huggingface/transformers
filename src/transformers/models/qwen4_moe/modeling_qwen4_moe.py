@@ -158,10 +158,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -169,6 +170,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -906,6 +908,7 @@ class Qwen4MoeTextNGramEmbedding(nn.Module):
         return self.ngram_embedding(ngram_ids.to(execution_device)).to(ngram_ids.device).flatten(-2)
 
 
+@use_kernelized_func(causal_conv1d_fn)
 class Qwen4MoeTextPLELayer(nn.Module):
     """Inject hashed n-gram features into every hyper-connection stream.
 
@@ -942,23 +945,25 @@ class Qwen4MoeTextPLELayer(nn.Module):
     def _short_conv(
         self, hidden_states: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
     ) -> torch.Tensor:
+        # TODO: Add integration into the decode path (`update_conv1d`) so we can remove this private wrapper
         seq_len = hidden_states.shape[1]
         hidden_states = hidden_states.transpose(1, 2)
+        weight = self.conv1d.weight.squeeze(1)
+        dilation = self.conv1d.dilation[0]
 
         if cache is not None:
             hidden_states = cache.update_conv_state(
                 hidden_states, self.layer_idx, state_idx=1, conv_kernel_size=self.short_conv_state_len
             )
 
-        # We always pad and slice due to the dilation in the conv, to make sure we have enough states
-        hidden_states = F.pad(hidden_states, (self.short_conv_state_len, 0))
-        hidden_states = hidden_states[..., -(self.short_conv_state_len + seq_len) :]
+        hidden_states = causal_conv1d_fn(
+            hidden_states, weight, self.conv1d.bias, activation="silu", dilation=dilation, **kwargs
+        )
+        # Drop the previous states prepended by the cache
+        if cache is not None:
+            hidden_states = hidden_states[:, :, -seq_len:]
 
-        # We cannot use the usual functions/kernels here for the short conv as the conv1d has dilation
-        hidden_states = F.silu(self.conv1d(hidden_states))
-
-        hidden_states = hidden_states.transpose(1, 2)
-        return hidden_states
+        return hidden_states.transpose(1, 2)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
