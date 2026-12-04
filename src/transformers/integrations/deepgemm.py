@@ -679,8 +679,8 @@ def deepgemm_bf16_experts_forward(
     out = _unpad_from_deepgemm_contiguous_layout(out, sorted_to_padded)
 
     # Apply optional post expert norm
-    if self.has_post_expert_norm:
-        out = self._apply_post_expert_norm(out, expert_ids_g)
+    if hasattr(self, "post_expert_norm"):
+        out = self._call_post_expert_norm(out, expert_ids_g)
 
     return _combine_routed_output(
         out,
@@ -783,8 +783,8 @@ def deepgemm_fp8_fp4_experts_forward(
     out = _unpad_from_deepgemm_contiguous_layout(out, sorted_to_padded)
 
     # Apply optional post expert norm
-    if self.has_post_expert_norm:
-        out = self._apply_post_expert_norm(out, expert_ids_g)
+    if hasattr(self, "post_expert_norm"):
+        out = self._call_post_expert_norm(out, expert_ids_g)
 
     return _combine_routed_output(
         out,
@@ -900,7 +900,7 @@ def deepgemm_fp8_fp4_megamoe_experts_forward(
             "DeepGEMM Mega MoE has no backward: run it under `torch.no_grad()` or `torch.inference_mode()`."
         )
 
-    if self.has_post_expert_norm:
+    if hasattr(self, "post_expert_norm"):
         raise NotImplementedError(
             "DeepGEMM Mega MoE fuses the top-k reduction, leaving no room for a post-expert norm."
         )

@@ -292,7 +292,7 @@ class ErgoExpertNorm(nn.Module):
         return (normalized * weight[expert_ids]).to(hidden_states.dtype)
 
 
-@use_experts_implementation(has_gate=False, is_transposed=True, has_post_expert_norm=True)
+@use_experts_implementation(has_gate=False, is_transposed=True)
 class ErgoExperts(MuseSparkExperts):
     def __init__(self, config: ErgoConfig) -> None:
         super().__init__()
@@ -300,8 +300,28 @@ class ErgoExperts(MuseSparkExperts):
         self.up_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size))
         self.post_expert_norm = ErgoExpertNorm(config)
 
-    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-        return self.post_expert_norm(proj_out, expert_ids)
+    def forward(
+        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
+    ) -> torch.Tensor:
+        num_tokens, num_top_k = top_k_index.shape
+        proj_out = hidden_states.new_zeros(num_tokens, num_top_k, hidden_states.size(-1))
+        with torch.no_grad():
+            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1)
+            expert_mask = expert_mask.permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+        for expert_idx in expert_hit:
+            expert_idx = expert_idx[0]
+            if expert_idx == self.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_hidden_states = self.act_fn(hidden_states[token_idx] @ self.up_proj[expert_idx])
+            proj_out[token_idx, top_k_pos] = current_hidden_states @ self.down_proj[expert_idx]
+
+        expert_ids = top_k_index.reshape(-1).clamp(max=self.num_experts - 1)
+        proj_out = self.post_expert_norm(proj_out.view(num_tokens * num_top_k, -1), expert_ids)
+        final_hidden_states = (proj_out.view(num_tokens, num_top_k, -1) * top_k_weights.unsqueeze(-1)).sum(1)
+        return final_hidden_states.to(hidden_states.dtype)
 
 
 class ErgoLinearWithFP32Output(nn.Linear):

@@ -1439,9 +1439,9 @@ def _tiled_experts_forward(self, hidden_states, top_k_index, top_k_weights):
     proj_out = proj_out.view(self.num_experts, num_tokens, hidden_dim)
 
     # Apply optional post expert norm
-    if self.has_post_expert_norm:
+    if hasattr(self, "post_expert_norm"):
         expert_ids = torch.arange(self.num_experts, device=hidden_states.device).unsqueeze(-1)
-        proj_out = self._apply_post_expert_norm(proj_out, expert_ids)
+        proj_out = self._call_post_expert_norm(proj_out, expert_ids)
 
     # Apply routing weights: zero for the experts a token isn't routed to
     routing_weights = torch.zeros(num_tokens, self.num_experts, dtype=dtype, device=hidden_states.device)
