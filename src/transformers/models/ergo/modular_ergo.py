@@ -42,7 +42,7 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3MoE,
 )
 from ..llama.modeling_llama import eager_attention_forward
-from ..muse_spark import MuseSparkExperts
+from ..muse_spark.modeling_muse_spark import MuseSparkExperts
 from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding
 
 

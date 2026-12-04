@@ -39,6 +39,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_greater_or_equal
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..muse_spark.modeling_muse_spark import MuseSparkExperts
 from .configuration_ergo import ErgoConfig
 
 
