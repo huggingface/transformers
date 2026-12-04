@@ -102,7 +102,7 @@ jobs:
       - name: Copy ${{ matrix.image.src }} -> cr.hf.co/${{ env.HF_CR_NAMESPACE }}/${{ matrix.image.name }}:${{ matrix.image.tag }}
         if: ${{ env.SELECTED == 'true' }}
         env:
-          HF_TOKEN: ${{ secrets.HF_CR_WRITE_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_CR_WRITE_TOKEN_TEMP }}  # [Temporary] test secret
           SRC: ${{ matrix.image.src }}
           DST: cr.hf.co/${{ env.HF_CR_NAMESPACE }}/${{ matrix.image.name }}:${{ matrix.image.tag }}
         run: hf-containers copy "$SRC" "$DST"
