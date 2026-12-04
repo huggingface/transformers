@@ -698,12 +698,12 @@ def mamba2_scan_forward(
 
     # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
     intermediate_recurrent_states = []
-    # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-    if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-        intermediate_recurrent_states.append(chunked_last_recurrent_state)
     last_recurrent_state = (
         last_scan_recurrent_state if last_scan_recurrent_state is not None else A.new_zeros(B.shape[0], *A.shape)
     )
+    # Keep the state at the scan/recurrent boundary to allow rolling back all sequential tokens
+    if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
+        intermediate_recurrent_states.append(last_recurrent_state.clone())
     for i in range(num_intermediate_recurrent_states):
         local_output = mamba2_selective_state_update(
             last_recurrent_state,

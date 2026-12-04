@@ -605,7 +605,6 @@ class Qwen4MoeTextGatedDeltaNet(nn.Module):
             # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
             if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
                 intermediate_recurrent_states.append(chunked_last_recurrent_state)
-
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
