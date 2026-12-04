@@ -3589,9 +3589,7 @@ class GenerationIntegrationTests(unittest.TestCase):
 
         expected_scores = scores.gather(1, generated_tokens)
         transition_scores = model.compute_transition_scores(outputs.sequences, outputs.scores)
-        normalized_scores = model.compute_transition_scores(
-            outputs.sequences, outputs.scores, normalize_logits=True
-        )
+        normalized_scores = model.compute_transition_scores(outputs.sequences, outputs.scores, normalize_logits=True)
         expected_normalized_scores = torch.nn.functional.log_softmax(scores, dim=-1).gather(1, generated_tokens)
 
         torch.testing.assert_close(transition_scores, expected_scores)
