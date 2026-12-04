@@ -22,6 +22,7 @@ from huggingface_hub.dataclasses import strict
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...integrations import use_kernelized_func
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -420,6 +421,7 @@ class Inkling2LoopPreTrainedModel(Inkling2PreTrainedModel):
 
 
 @auto_docstring
+@use_kernelized_func(get_relative_distance)
 class Inkling2LoopTextModel(Inkling2TextModel):
     def __init__(self, config: Inkling2LoopTextConfig):
         super().__init__(config)
@@ -480,8 +482,8 @@ class Inkling2LoopTextModel(Inkling2TextModel):
                 "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
         relative_distance_mapping = {
-            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False),
-            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True),
+            "full_attention": get_relative_distance(inputs_embeds, cache, is_sliding=False, **kwargs),
+            "sliding_attention": get_relative_distance(inputs_embeds, cache, is_sliding=True, **kwargs),
         }
 
         loop_start = self.config.loop_layer_index_start
