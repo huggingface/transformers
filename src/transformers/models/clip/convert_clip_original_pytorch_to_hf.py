@@ -15,9 +15,8 @@
 import argparse
 
 import torch
-from clip import load
 
-from transformers import CLIPConfig, CLIPModel
+from transformers import CLIPConfig, CLIPModel, CLIPTextConfig, CLIPVisionConfig
 
 
 def copy_attn_layer(hf_attn_layer, pt_attn_layer):
@@ -104,40 +103,89 @@ def copy_vison_model_and_projection(hf_model, pt_model):
     copy_layers(hf_model.vision_model.encoder.layers, pt_model.visual.transformer.resblocks)
 
 
+def load_open_clip_checkpoint(checkpoint_path, model_config):
+    """Load a training checkpoint for the standard OpenCLIP ViT and causal text towers."""
+    from open_clip import CLIP, CLIPTextCfg, CLIPVisionCfg, load_checkpoint
+
+    vision_cfg = model_config["vision_cfg"]
+    text_cfg = model_config["text_cfg"]
+    unsupported = (
+        (model_config.keys() - {"embed_dim", "vision_cfg", "text_cfg", "quick_gelu"})
+        | (vision_cfg.keys() - {"layers", "width", "head_width", "mlp_ratio", "patch_size", "image_size"})
+        | (text_cfg.keys() - {"context_length", "vocab_size", "width", "heads", "layers", "mlp_ratio"})
+    )
+    if unsupported:
+        raise ValueError(f"Unsupported OpenCLIP configuration options: {sorted(unsupported)}")
+    vision, text = CLIPVisionCfg(**vision_cfg), CLIPTextCfg(**text_cfg)
+    if not isinstance(vision.layers, int) or not isinstance(vision.image_size, int):
+        raise ValueError("OpenCLIP conversion requires a ViT with square image inputs.")
+
+    activation = "quick_gelu" if model_config.get("quick_gelu") else "gelu"
+    projection_dim = model_config["embed_dim"]
+    config = CLIPConfig(
+        projection_dim=projection_dim,
+        text_config=CLIPTextConfig(
+            hidden_size=text.width,
+            num_hidden_layers=text.layers,
+            num_attention_heads=text.heads,
+            intermediate_size=int(text.width * text.mlp_ratio),
+            projection_dim=projection_dim,
+            hidden_act=activation,
+            max_position_embeddings=text.context_length,
+            vocab_size=text.vocab_size,
+            bos_token_id=text.vocab_size - 2,
+            eos_token_id=text.vocab_size - 1,
+            pad_token_id=text.pad_id,
+        ),
+        vision_config=CLIPVisionConfig(
+            hidden_size=vision.width,
+            num_hidden_layers=vision.layers,
+            num_attention_heads=vision.width // vision.head_width,
+            intermediate_size=int(vision.width * vision.mlp_ratio),
+            projection_dim=projection_dim,
+            hidden_act=activation,
+            image_size=vision.image_size,
+            patch_size=vision.patch_size,
+        ),
+    )
+    pt_model = CLIP(**model_config)
+    load_checkpoint(pt_model, checkpoint_path, weights_only=True)
+    return config, pt_model
+
+
 @torch.no_grad()
 def convert_clip_checkpoint(checkpoint_path, pytorch_dump_folder_path, config_path=None):
-    """
-    Copy/paste/tweak model's weights to transformers design.
-    """
-    if config_path is not None:
-        config = CLIPConfig.from_pretrained(config_path)
+    """Convert an OpenAI CLIP checkpoint or an OpenCLIP ViT training checkpoint."""
+    config_dict = CLIPConfig.get_config_dict(config_path)[0] if config_path is not None else {}
+    if "vision_cfg" in config_dict and "text_cfg" in config_dict:
+        config, pt_model = load_open_clip_checkpoint(checkpoint_path, config_dict)
+        reference_logits = pt_model.get_logits
     else:
-        config = CLIPConfig(projection_dim=512, text_config={}, vision_config={})
+        from clip import load
 
+        config = CLIPConfig.from_dict(config_dict)
+        pt_model, _ = load(checkpoint_path, device="cpu", jit=False)
+        reference_logits = pt_model
+
+    pt_model.eval()
     hf_model = CLIPModel(config).eval()
-
-    pt_model, _ = load(checkpoint_path, device="cpu", jit=False)
-    pt_model = pt_model.eval()
 
     copy_text_model_and_projection(hf_model, pt_model)
     copy_vison_model_and_projection(hf_model, pt_model)
     hf_model.logit_scale = pt_model.logit_scale
 
-    # Use `eos_token` so the example is more meaningful
-    input_ids = torch.tensor(
-        [
-            [config.text_config.bos_token_id]
-            + list(range(3, 77))
-            + [config.text_config.eos_token_id]
-            + [config.text_config.pad_token_id]
-        ]
-    )
-    pixel_values = torch.randn(1, 3, 224, 224)
+    text_config = config.text_config
+    input_ids = torch.randint(min(77, text_config.vocab_size), (2, text_config.max_position_embeddings))
+    input_ids[:, 0] = text_config.bos_token_id
+    input_ids[:, -2] = text_config.eos_token_id
+    input_ids[:, -1] = text_config.pad_token_id
+    image_size = config.vision_config.image_size
+    pixel_values = torch.randn(2, 3, image_size, image_size)
 
     hf_outputs = hf_model(input_ids=input_ids, pixel_values=pixel_values, return_dict=True)
     hf_logits_per_image = hf_outputs.logits_per_image
     hf_logits_per_text = hf_outputs.logits_per_text
-    pt_logits_per_image, pt_logits_per_text = pt_model(pixel_values, input_ids)
+    pt_logits_per_image, pt_logits_per_text = reference_logits(pixel_values, input_ids)
 
     assert torch.allclose(hf_logits_per_image, pt_logits_per_image, atol=1e-3)
     assert torch.allclose(hf_logits_per_text, pt_logits_per_text, atol=1e-3)
@@ -148,8 +196,16 @@ def convert_clip_checkpoint(checkpoint_path, pytorch_dump_folder_path, config_pa
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--pytorch_dump_folder_path", default=None, type=str, help="Path to the output PyTorch model.")
-    parser.add_argument("--checkpoint_path", default=None, type=str, help="Path to OpenAI checkpoint")
-    parser.add_argument("--config_path", default=None, type=str, help="Path to hf config.json of model to convert")
+    parser.add_argument("--checkpoint_path", default=None, type=str, help="Path to the CLIP checkpoint")
+    parser.add_argument(
+        "--config_path",
+        default=None,
+        type=str,
+        help=(
+            "Transformers config or the OpenCLIP ViT architecture used for training (requires open_clip_torch). "
+            'If training used --force-quick-gelu, set "quick_gelu": true in the OpenCLIP JSON.'
+        ),
+    )
     args = parser.parse_args()
 
     convert_clip_checkpoint(args.checkpoint_path, args.pytorch_dump_folder_path, args.config_path)

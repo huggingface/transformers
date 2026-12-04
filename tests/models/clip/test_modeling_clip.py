@@ -14,8 +14,10 @@
 """Testing suite for the PyTorch CLIP model."""
 
 import inspect
+import json
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -529,6 +531,35 @@ class CLIPModelTest(CLIPModelTesterMixin, PipelineTesterMixin, unittest.TestCase
     def test_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model(*config_and_inputs)
+
+    def test_convert_open_clip_training_checkpoint(self):
+        open_clip = pytest.importorskip("open_clip")
+        from transformers.models.clip.convert_clip_original_pytorch_to_hf import convert_clip_checkpoint
+
+        model_config = {
+            "embed_dim": 16,
+            "vision_cfg": {"image_size": 32, "patch_size": 8, "width": 32, "head_width": 16, "layers": 1},
+            "text_cfg": {"context_length": 8, "vocab_size": 128, "width": 32, "heads": 4, "layers": 2},
+        }
+        source = open_clip.CLIP(**model_config).eval()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            directory = Path(tmpdir)
+            config_path, checkpoint = directory / "model.json", directory / "epoch_1.pt"
+            config_path.write_text(json.dumps(model_config))
+            state_dict = {f"module.{key}": value for key, value in source.state_dict().items()}
+            torch.save({"epoch": 1, "state_dict": state_dict}, checkpoint)
+            convert_clip_checkpoint(checkpoint, directory / "converted", config_path)
+            converted = CLIPModel.from_pretrained(directory / "converted").eval()
+
+        pixel_values = torch.randn(2, 3, 32, 32)
+        input_ids = torch.tensor([[126, 4, 127, 0, 0, 0, 0, 0], [126, 3, 9, 5, 127, 0, 0, 0]])
+        with torch.no_grad():
+            torch.testing.assert_close(
+                converted.get_image_features(pixel_values).pooler_output, source.encode_image(pixel_values)
+            )
+            torch.testing.assert_close(
+                converted.get_text_features(input_ids).pooler_output, source.encode_text(input_ids)
+            )
 
     def test_config(self):
         self.config_tester.run_common_tests()
