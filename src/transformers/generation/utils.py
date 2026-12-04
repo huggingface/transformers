@@ -1862,9 +1862,7 @@ class GenerationMixin(ContinuousMixin):
 
         # 3. Optionally normalize the logits (across the vocab dimension)
         if normalize_logits:
-            stacked_scores = stacked_scores.reshape(
-                -1, self.config.get_text_config().vocab_size, stacked_scores.shape[-1]
-            )
+            stacked_scores = stacked_scores.reshape(-1, scores[0].shape[-1], stacked_scores.shape[-1])
             stacked_scores = torch.nn.functional.log_softmax(stacked_scores, dim=1)
             stacked_scores = stacked_scores.reshape(-1, stacked_scores.shape[-1])
 
@@ -1878,7 +1876,7 @@ class GenerationMixin(ContinuousMixin):
         beam_indices[beam_indices_mask] = 0
 
         # 6. multiply beam_indices with vocab size to gather correctly from scores
-        beam_sequence_indices = beam_indices * self.config.get_text_config().vocab_size
+        beam_sequence_indices = beam_indices * scores[0].shape[-1]
 
         # 7. Define which indices contributed to scores
         cut_idx = sequences.shape[-1] - max_beam_length

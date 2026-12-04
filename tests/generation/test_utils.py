@@ -78,6 +78,8 @@ if is_torch_available():
         GPT2LMHeadModel,
         GPT2Tokenizer,
         ImageGPTForCausalImageModeling,
+        InklingForCausalLM,
+        InklingTextConfig,
         LlamaConfig,
         LlamaForCausalLM,
         Mamba2Config,
@@ -3558,6 +3560,43 @@ def floats_tensor(shape, scale=1.0, rng=None, name=None):
 @pytest.mark.generate
 @require_torch
 class GenerationIntegrationTests(unittest.TestCase):
+    def test_compute_transition_scores_with_trimmed_vocabulary(self):
+        config = InklingTextConfig(
+            vocab_size=32,
+            unpadded_vocab_size=29,
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            layer_types=["hybrid"],
+            mlp_layer_types=["dense"],
+            intermediate_size=32,
+            pad_token_id=0,
+            eos_token_id=None,
+        )
+        model = InklingForCausalLM(config).to(torch_device).eval()
+        input_ids = torch.tensor([[1, 3], [1, 4]], device=torch_device)
+        outputs = model.generate(
+            input_ids,
+            max_new_tokens=1,
+            do_sample=False,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+        scores = outputs.scores[0]
+        generated_tokens = outputs.sequences[:, -1:]
+
+        expected_scores = scores.gather(1, generated_tokens)
+        transition_scores = model.compute_transition_scores(outputs.sequences, outputs.scores)
+        normalized_scores = model.compute_transition_scores(
+            outputs.sequences, outputs.scores, normalize_logits=True
+        )
+        expected_normalized_scores = torch.nn.functional.log_softmax(scores, dim=-1).gather(1, generated_tokens)
+
+        torch.testing.assert_close(transition_scores, expected_scores)
+        torch.testing.assert_close(normalized_scores, expected_normalized_scores)
+
     def test_prefix_constraints_with_multiple_sampled_returns(self):
         config = AutoConfig.for_model(
             "gpt2",
