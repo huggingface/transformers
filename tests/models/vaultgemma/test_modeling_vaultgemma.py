@@ -74,10 +74,18 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
 
     def test_model_bf16(self):
         model_id = "google/vaultgemma-1b"
-        EXPECTED_TEXTS = [
-            "<bos>Hello I am doing a project on a 1990 240sx. I have a 1",
-            "<pad><pad><bos>Hi today I am going to show you how to make a simple 3D model of a 3D",
-        ]
+        EXPECTED_TEXTS = Expectations(
+            {
+                (None, None): [
+                    "<bos>Hello I am doing a project on a 1990 240sx. I have a 1",
+                    "<pad><pad><bos>Hi today I am going to show you how to make a simple 3D model of a 3D",
+                ],
+                ("xpu", 5): [
+                    "<bos>Hello I am doing a project on a 1990 240sx. I have a 2",
+                    "<pad><pad><bos>Hi today I am going to show you how to make a simple 3D model of a 3D",
+                ],
+            }
+        ).get_expectation()
 
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16, attn_implementation="eager").to(
             torch_device
@@ -94,10 +102,18 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
     def test_model_pipeline_bf16(self):
         model_id = "google/vaultgemma-1b"
         # EXPECTED_TEXTS should match the same non-pipeline test, minus the special tokens
-        EXPECTED_TEXTS = [
-            "Hello I am doing a project on a 1990 240sx. I have a 2",
-            "Hi today I am going to show you how to make a simple 3D model of a 3D",
-        ]
+        EXPECTED_TEXTS = Expectations(
+            {
+                (None, None): [
+                    "Hello I am doing a project on a 1990 240sx. I have a 2",
+                    "Hi today I am going to show you how to make a simple 3D model of a 3D",
+                ],
+                ("xpu", 5): [
+                    "Hello I am doing a project on a 1990 240sx. I have a 1",
+                    "Hi today I am going to show you how to make a simple 3D model of a 3D",
+                ],
+            }
+        ).get_expectation()
 
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.bfloat16).to(torch_device)
         tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -117,12 +133,7 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
 
         model_id = "google/vaultgemma-1b"
         tokenizer = AutoTokenizer.from_pretrained(model_id, pad_token="</s>", padding_side="right")
-        EXPECTED_TEXT_COMPLETIONS = Expectations(
-            {
-                ("cuda", 8): ["Hello I am doing a project on a 1990 240sx. I have a 1"],
-            }
-        )
-        EXPECTED_TEXT_COMPLETION = EXPECTED_TEXT_COMPLETIONS.get_expectation()
+        EXPECTED_TEXT_COMPLETION = ["Hello I am doing a project on a 1990 240sx. I have a 1"]
         max_generation_length = tokenizer(EXPECTED_TEXT_COMPLETION, return_tensors="pt", padding=True)[
             "input_ids"
         ].shape[-1]
@@ -190,6 +201,16 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
             " place pretty place pretty place. place pretty place pretty place. place pretty place pretty place. place pretty",
             ", green, yellow, orange, purple, black, white, and gray.\n\nA list of",
         ]
+        if attn_implementation == "eager":
+            EXPECTED_COMPLETIONS = Expectations(
+                {
+                    (None, None): EXPECTED_COMPLETIONS,
+                    ("xpu", 5): [
+                        " place pretty place pretty place. place pretty nice place. pretty place pretty place pretty place. place pretty",
+                        ", green, yellow, orange, purple, black, white, and gray.\n\nA list of",
+                    ],
+                }
+            ).get_expectation()
 
         input_text = [
             "This is a nice place. " * 800 + "I really enjoy the scenery,",  # This is larger than 4096 tokens
@@ -236,6 +257,16 @@ class VaultGemmaIntegrationTest(unittest.TestCase):
             " place pretty place pretty place. place pretty place pretty place. place pretty place pretty place. place pretty",
             ", green, yellow, orange, purple, black, white, and gray.\n\nA list of",
         ]
+        if attn_implementation == "eager":
+            EXPECTED_COMPLETIONS = Expectations(
+                {
+                    (None, None): EXPECTED_COMPLETIONS,
+                    ("xpu", 5): [
+                        " place pretty place pretty place. place pretty nice place. pretty place pretty place pretty place. place pretty",
+                        ", green, yellow, orange, purple, black, white, and gray.\n\nA list of",
+                    ],
+                }
+            ).get_expectation()
 
         input_text = [
             "This is a nice place. " * 800 + "I really enjoy the scenery,",  # This is larger than 4096 tokens
