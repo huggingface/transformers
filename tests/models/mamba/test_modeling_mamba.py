@@ -319,14 +319,12 @@ class MambaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
                     elif tuple_object is None:
                         return
                     else:
-                        self.assertTrue(
-                            torch.allclose(tuple_object, dict_object, atol=1e-5),
-                            msg=(
-                                "Tuple and dict output are not equal. Difference:"
-                                f" {torch.max(torch.abs(tuple_object - dict_object))}. Tuple has `nan`:"
-                                f" {torch.isnan(tuple_object).any()} and `inf`: {torch.isinf(tuple_object)}. Dict has"
-                                f" `nan`: {torch.isnan(dict_object).any()} and `inf`: {torch.isinf(dict_object)}."
-                            ),
+                        torch.testing.assert_close(
+                            tuple_object,
+                            dict_object,
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                         )
 
                 recursive_check(tuple_output, dict_output)
@@ -354,15 +352,6 @@ class MambaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixi
 
     @unittest.skip("The `inputs_embeds` when fed don't produce the same results.")
     def test_beam_sample_generate(self):
-        pass
-
-    @unittest.skip(
-        "Mamba1's conv path has no chunked-continuation support: on a cached multi-token forward it "
-        "rebuilds conv_state from the zero-padded current chunk instead of bridging the previous window "
-        "(and multiplies the raw full-history mask against the local chunk), so the split-vs-single "
-        "comparison cannot match regardless of padding masking — the scenario is out of Mamba1's contract."
-    )
-    def test_recurrent_layers_mask_padding_on_continued_forward(self):
         pass
 
 

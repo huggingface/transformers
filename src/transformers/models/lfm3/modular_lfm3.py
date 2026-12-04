@@ -40,7 +40,6 @@ from ..lfm2.modeling_lfm2 import (
     Lfm2Model,
     Lfm2PreTrainedModel,
     Lfm2RMSNorm,
-    Lfm2ShortConv,
 )
 from ..lfm2_moe.modeling_lfm2_moe import Lfm2MoeMLP
 from ..llama.modeling_llama import eager_attention_forward
@@ -128,7 +127,7 @@ class Lfm3RMSNorm(Lfm2RMSNorm):
 
 
 class Lfm3RotaryEmbedding(Olmo3RotaryEmbedding):
-    def __init__(self, config: Lfm3Config, device=None):
+    def __init__(self, config: Lfm3Config):
         nn.Module.__init__(self)
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -141,7 +140,7 @@ class Lfm3RotaryEmbedding(Olmo3RotaryEmbedding):
             rope_init_fn: Callable = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
@@ -205,10 +204,6 @@ class Lfm3Attention(Qwen3Attention):
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
-
-
-class Lfm3ShortConv(Lfm2ShortConv):
-    pass
 
 
 class Lfm3DecoderLayer(Lfm2DecoderLayer):

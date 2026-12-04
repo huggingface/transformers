@@ -50,9 +50,9 @@ from ..glm4v.modeling_glm4v import (
     Glm4vTextModel,
     Glm4vTextRotaryEmbedding,
     Glm4vVisionModel,
-    Glm4vVisionRotaryEmbedding,
 )
 from ..gpt_neox.modeling_gpt_neox import apply_rotary_pos_emb
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen3_vl_moe.modeling_qwen3_vl_moe import (
     load_balancing_loss_func,
 )
@@ -198,8 +198,7 @@ class Glm4vMoeTextAttention(Glm4Attention):
 
 
 class Glm4vMoeTextTopkRouter(Glm4MoeTopkRouter, nn.Module):
-    def __init__(self, config: Glm4vMoeTextConfig):
-        super().__init__(config)
+    pass
 
 
 class Glm4vMoeTextExperts(DeepseekV3Experts):
@@ -222,8 +221,7 @@ class Glm4vMoeTextMLP(Glm4MoeMLP):
 
 
 class Glm4vMoeTextDecoderLayer(Glm4MoeDecoderLayer):
-    def __init__(self, config: Glm4vMoeTextConfig, layer_idx: int):
-        super().__init__(config, layer_idx)
+    pass
 
 
 class Glm4vMoePreTrainedModel(Glm4MoePreTrainedModel):
@@ -234,7 +232,7 @@ class Glm4vMoePreTrainedModel(Glm4MoePreTrainedModel):
     _can_record_outputs = {}
 
 
-class Glm4vMoeVisionRotaryEmbedding(Glm4vVisionRotaryEmbedding):
+class Glm4vMoeVisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     pass
 
 
