@@ -2596,12 +2596,6 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(source_patterns=".mtp_block.hnorm.", target_patterns=".hnorm."),
         WeightRenaming(source_patterns=".mtp_block.eh_proj.", target_patterns=".eh_proj."),
         WeightRenaming(source_patterns=".mtp_block.post_norm.", target_patterns=".post_norm."),
-        # Hyper-connection MTP layers (`MtpLayerHC`, e.g. Qwen4)
-        WeightRenaming(source_patterns=".mtp_block.e_proj.", target_patterns=".e_proj."),
-        WeightRenaming(source_patterns=".mtp_block.h_proj.", target_patterns=".h_proj."),
-        WeightRenaming(
-            source_patterns=".mtp_block.hyper_connection_mixer.", target_patterns=".hyper_connection_mixer."
-        ),
         # Inkling checkpoint layout: per-depth extras sit at `layers.{k}.` while the decoder block
         # is nested under `layers.{k}.transformer_block.`; the main-model conversions (applied after)
         # rename the block internals

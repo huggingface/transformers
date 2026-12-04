@@ -1640,10 +1640,6 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         if hasattr(text_config, "first_k_dense_replace"):
             text_config.first_k_dense_replace = 0
 
-        # Per-layer embedding (PLE) ids index the main decoder stack, MTP layers never have PLE (e.g. Qwen4)
-        if getattr(text_config, "ple_layer_ids", None):
-            text_config.ple_layer_ids = []
-
         # MTP uses independent per-layer overrides
         text_config.per_layer_config = getattr(text_config, "mtp_per_layer_config", None)
 
