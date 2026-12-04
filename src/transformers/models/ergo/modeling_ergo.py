@@ -279,7 +279,7 @@ class ErgoMLP(nn.Module):
         super().__init__()
         self.up_proj = nn.Linear(config.hidden_size, config.first_dense_intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.first_dense_intermediate_size, config.hidden_size, bias=False)
-        self.act_fn = ACT2FN["relu2"]
+        self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.up_proj(hidden_states)))
@@ -292,7 +292,7 @@ class ErgoSharedExpert(nn.Module):
         super().__init__()
         self.up_proj = nn.Linear(config.hidden_size, config.shared_intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.shared_intermediate_size, config.hidden_size, bias=False)
-        self.act_fn = ACT2FN["relu2"]
+        self.act_fn = ACT2FN[config.hidden_act]
         self.norm = ErgoRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -314,15 +314,11 @@ class ErgoExpertNorm(nn.Module):
 
 
 @use_experts_implementation(has_gate=False, is_transposed=True)
-class ErgoExperts(nn.Module):
+class ErgoExperts(MuseSparkExperts):
     def __init__(self, config: ErgoConfig) -> None:
-        super().__init__()
-        self.num_experts = config.num_experts
+        super().__init__(config)
+        del self.gate_up_proj
         self.up_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size))
-        self.down_proj = nn.Parameter(
-            torch.empty(config.num_experts, config.moe_intermediate_size, config.hidden_size)
-        )
-        self.act_fn = ACT2FN["relu2"]
         self.post_expert_norm = ErgoExpertNorm(config)
 
     def forward(

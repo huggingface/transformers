@@ -295,7 +295,7 @@ class ErgoExpertNorm(nn.Module):
 @use_experts_implementation(has_gate=False, is_transposed=True)
 class ErgoExperts(MuseSparkExperts):
     def __init__(self, config: ErgoConfig) -> None:
-        super().__init__()
+        super().__init__(config)
         del self.gate_up_proj
         self.up_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size))
         self.post_expert_norm = ErgoExpertNorm(config)
