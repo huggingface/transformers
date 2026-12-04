@@ -479,6 +479,30 @@ def read_field(reader, field):
 
 
 # modified from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/model_executor/model_loader/loader.py#L1115-L1147
+def _get_checkpoint_name_fn(hf_model):
+    """
+    Return a function giving the checkpoint name of a parameter, as `save_pretrained` writes it: the model's weight
+    renames reversed. Identity for modules that are not a `PreTrainedModel`.
+    """
+    from .conversion_mapping import get_model_conversion_mapping
+    from .core_model_loading import PrefixChange, WeightConverter, WeightRenaming, rename_source_key
+    from .modeling_utils import PreTrainedModel
+
+    if not isinstance(hf_model, PreTrainedModel):
+        return lambda name: name
+    # `PrefixChange` renames no module
+    reverse = [
+        c.reverse_transform() for c in get_model_conversion_mapping(hf_model)[::-1] if not isinstance(c, PrefixChange)
+    ]
+    renamings = [c for c in reverse if isinstance(c, WeightRenaming)]
+    converters = [c for c in reverse if isinstance(c, WeightConverter)]
+
+    def checkpoint_name(name):
+        return rename_source_key(name, renamings, converters, reverse=True)[0]
+
+    return checkpoint_name
+
+
 def get_gguf_hf_weights_map(
     hf_model,
     processor: TensorProcessor,
@@ -540,6 +564,7 @@ def get_gguf_hf_weights_map(
     # hf => gguf and gguf => hf mappings are reversed
     gguf_to_hf_name_map = {}
     state_dict = hf_model.state_dict()
+    checkpoint_name = _get_checkpoint_name_fn(hf_model)
     for hf_name in state_dict:
         hf_name = processor.preprocess_name(hf_name)
 
@@ -549,6 +574,10 @@ def get_gguf_hf_weights_map(
             suffix = "." + suffix
 
         gguf_name = name_map.get_name(name)
+        if gguf_name is None:
+            # gguf-py names tensors after the checkpoint names, from before a module was renamed in Transformers (e.g.
+            # Bloom's `mlp.dense_h_to_4h`, now `mlp.up_proj`)
+            gguf_name = name_map.get_name(checkpoint_name(hf_name).removesuffix(suffix))
         if gguf_name is None:
             processor.perform_fallback_tensor_mapping(gguf_to_hf_name_map, suffix, qual_name, hf_name)
             continue

@@ -201,7 +201,7 @@ class GPTQTest(unittest.TestCase):
             backend=self.quantization_config.backend,
             pack=True,
         )
-        self.assertEqual(self.quantized_model.transformer.h[0].mlp.dense_4h_to_h.__class__, QuantLinear)
+        self.assertEqual(self.quantized_model.transformer.h[0].mlp.down_proj.__class__, QuantLinear)
 
     def check_inference_correctness(self, model):
         r"""
@@ -219,7 +219,7 @@ class GPTQTest(unittest.TestCase):
         self.assertIn(self.tokenizer.decode(output_sequences[0], skip_special_tokens=True), self.EXPECTED_OUTPUTS)
 
     def check_quantized_layers_type(self, model, value):
-        self.assertEqual(model.transformer.h[0].mlp.dense_4h_to_h.QUANT_TYPE, value)
+        self.assertEqual(model.transformer.h[0].mlp.down_proj.QUANT_TYPE, value)
 
     def test_generate_quality(self):
         """
