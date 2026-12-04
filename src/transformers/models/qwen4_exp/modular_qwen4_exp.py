@@ -427,7 +427,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
 
         # Get pools and tails (of keys, cos, and sin) of size compress_ratio
-        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
 
         # Compress pools by mean -> norm -> (grouped) rope
         keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
@@ -446,7 +446,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
         scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
 
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
+        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size, **kwargs)
 
 
 class Qwen4ExpTextAttention(Qwen3_5Attention):
@@ -617,6 +617,35 @@ def _find_nth_prime_after(start: int, count: int) -> int:
     return prime
 
 
+def shift_right_ignore_eos(
+    token_ids: torch.Tensor, shift: int, eos_token_id: int, **kwargs: Unpack[TransformersKwargs]
+) -> torch.Tensor:
+    """
+    Shift `token_ids` right by `shift` within each segment, filling with `eos_token_id`. A segment starts after each EOS
+    and, for packed sequences, where `seq_idx` changes.
+    """
+    if shift == 0:
+        return token_ids
+    batch_size, seq_len = token_ids.shape
+    positions = torch.arange(seq_len, device=token_ids.device, dtype=torch.long)
+    eos_positions = torch.where(token_ids == eos_token_id, positions, -1)
+    previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
+    previous_eos = torch.cat([eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]], dim=1)
+    segment_start = previous_eos + 1
+    if kwargs.get("seq_idx") is not None:
+        # Packed sequences also start a new segment (`token_ids` is prefixed with the n-gram context)
+        seq_idx = kwargs["seq_idx"]
+        is_start = F.pad(seq_idx[:, 1:] != seq_idx[:, :-1], (seq_len - seq_idx.shape[1] + 1, 0))
+        packed_start = torch.cummax(torch.where(is_start, positions, 0), dim=1).values
+        segment_start = torch.maximum(segment_start, packed_start)
+    position_in_segment = positions.unsqueeze(0) - segment_start
+    source_positions = positions - shift
+    gather_positions = source_positions.clamp_min(0).unsqueeze(0).expand(batch_size, -1)
+    shifted = token_ids.gather(dim=1, index=gather_positions)
+    valid = (position_in_segment >= shift) & (source_positions.unsqueeze(0) >= 0)
+    return torch.where(valid, shifted, token_ids.new_full((), eos_token_id))
+
+
 class Qwen4ExpTextNGramEmbedding(nn.Module):
     def __init__(self, config: Qwen4ExpTextConfig, embedding_dim: int, layer_idx: int, ple_layer_index: int = 0):
         super().__init__()
@@ -651,30 +680,6 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         padded_vocab_size = math.ceil(self.total_vocab_size / ngram_vocab_divisor) * ngram_vocab_divisor
         self.ngram_embedding = nn.Embedding(padded_vocab_size, head_dim_per_ngram)
 
-    def _shift_right_ignore_eos(
-        self, token_ids: torch.Tensor, shift: int, **kwargs: Unpack[TransformersKwargs]
-    ) -> torch.Tensor:
-        if shift == 0:
-            return token_ids
-        batch_size, seq_len = token_ids.shape
-        positions = torch.arange(seq_len, device=token_ids.device, dtype=torch.long)
-        eos_positions = torch.where(token_ids == self.eos_token_id, positions, -1)
-        previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
-        previous_eos = torch.cat([eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]], dim=1)
-        segment_start = previous_eos + 1
-        if kwargs.get("seq_idx") is not None:
-            # Packed sequences also start a new segment (`token_ids` is prefixed with the n-gram context)
-            seq_idx = kwargs["seq_idx"]
-            is_start = F.pad(seq_idx[:, 1:] != seq_idx[:, :-1], (seq_len - seq_idx.shape[1] + 1, 0))
-            packed_start = torch.cummax(torch.where(is_start, positions, 0), dim=1).values
-            segment_start = torch.maximum(segment_start, packed_start)
-        position_in_segment = positions.unsqueeze(0) - segment_start
-        source_positions = positions - shift
-        gather_positions = source_positions.clamp_min(0).unsqueeze(0).expand(batch_size, -1)
-        shifted = token_ids.gather(dim=1, index=gather_positions)
-        valid = (position_in_segment >= shift) & (source_positions.unsqueeze(0) >= 0)
-        return torch.where(valid, shifted, token_ids.new_full((), self.eos_token_id))
-
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self, input_ids: torch.Tensor, cache: Cache | None, **kwargs: Unpack[TransformersKwargs]
@@ -705,7 +710,8 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         # Get full token history
         token_history = torch.cat([previous_context, input_ids], dim=-1)
         shifted_tokens = [
-            self._shift_right_ignore_eos(token_history, shift, **kwargs) for shift in range(self.ngram_size)
+            shift_right_ignore_eos(token_history, shift, self.eos_token_id, **kwargs)
+            for shift in range(self.ngram_size)
         ]
 
         blocks = []
