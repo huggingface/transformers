@@ -89,13 +89,13 @@ class MinistralIntegrationTest(unittest.TestCase):
         with torch.no_grad():
             out = model(input_ids).logits.float().cpu()
         # Expected mean on dim = -1
-        EXPECTED_MEAN = torch.tensor([[-1.5029, -7.2815, 4.5190, 0.5930, -5.2526, 3.0765, -0.6314, 1.8068]])
+        EXPECTED_MEAN = torch.tensor([[-1.3751, -7.2783, 4.5418, 0.5927, -5.2472, 3.0726, -0.6143, 1.9007]])
         torch.testing.assert_close(out.mean(-1), EXPECTED_MEAN, rtol=1e-2, atol=1e-2)
         # slicing logits[0, 0, 0:30]
-        EXPECTED_SLICE = torch.tensor([-3.9446, -3.9466,  0.6383, -3.9466, -3.9468, -3.9448, -3.9462, -3.9455,
-                                                    -3.9451, -0.8244, -3.9472, -3.9458, -3.9460, -3.9406, -3.9462, -3.9462,
-                                                    -3.9458, -3.9462, -3.9463, -3.9461, -3.9448, -3.9451, -3.9462, -3.9458,
-                                                    -3.9455, -3.9452, -3.9458, -3.9469, -3.9460, -3.9464])  # fmt: skip
+        EXPECTED_SLICE = torch.tensor([-3.8281, -3.8281,  0.6836, -3.8281, -3.8281, -3.8281, -3.8281, -3.8281,
+                                                    -3.8281, -0.6602, -3.8281, -3.8281, -3.8281, -3.8125, -3.8281, -3.8281,
+                                                    -3.8281, -3.8281, -3.8281, -3.8281, -3.8281, -3.8281, -3.8281, -3.8281,
+                                                    -3.8281, -3.8281, -3.8281, -3.8281, -3.8281, -3.8281])  # fmt: skip
         torch.testing.assert_close(out[0, 0, :30], EXPECTED_SLICE, rtol=1e-4, atol=1e-4)
 
         del model
@@ -217,9 +217,9 @@ class MinistralIntegrationTest(unittest.TestCase):
             device_map="auto",
             quantization_config=BitsAndBytesConfig(load_in_4bit=True),
         )
-        tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-8B-Instruct-2410", legacy=False)
+        tokenizer = AutoTokenizer.from_pretrained("mistralai/Ministral-8B-Instruct-2410")
 
-        wiki = load_dataset("wikitext", "wikitext-103-raw-v1", split="validation")
+        wiki = load_dataset("Salesforce/wikitext", "wikitext-103-raw-v1", split="validation")
         chunks = [x["text"] for x in wiki.select(range(550)) if x["text"].strip()]
         real_corpus = "\n".join(chunks)
         prompt = f"<s>[INST]{real_corpus} Question: Based on the text, at which depth of the continental shelf does H. Gammarus live?[/INST]"

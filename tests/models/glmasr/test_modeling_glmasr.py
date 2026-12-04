@@ -44,9 +44,9 @@ class GlmAsrModelTester(ALMModelTester):
 
     audio_mask_key = "input_features_mask"
 
-    def __init__(self, parent, **kwargs):
-        kwargs.setdefault("head_dim", 8)
-        super().__init__(parent, **kwargs)
+    small_config_overrides = {
+        "head_dim": 8,
+    }
 
     def create_audio_mask(self, batch_size: int | None = None):
         # Deterministic full-length mask: the base default randomizes lengths in [1, feat_seq_length],
@@ -74,12 +74,6 @@ class GlmAsrForConditionalGenerationModelTest(ALMModelTest, unittest.TestCase):
 
     model_tester_class = GlmAsrModelTester
     pipeline_model_mapping = {"audio-text-to-text": GlmAsrForConditionalGeneration} if is_torch_available() else {}
-
-    @unittest.skip(
-        reason="This test does not apply to GlmAsr since inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @require_torch

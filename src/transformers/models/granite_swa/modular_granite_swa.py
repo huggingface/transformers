@@ -48,9 +48,8 @@ from ..granite.modeling_granite import (
     GraniteForCausalLM,
     GraniteModel,
     GranitePreTrainedModel,
-    GraniteRotaryEmbedding,
 )
-from ..llama.modeling_llama import LlamaAttention, apply_rotary_pos_emb, repeat_kv
+from ..llama.modeling_llama import LlamaAttention, LlamaRotaryEmbedding, apply_rotary_pos_emb, repeat_kv
 
 
 logger = logging.get_logger(__name__)
@@ -236,14 +235,13 @@ class GraniteSWAPreTrainedModel(GranitePreTrainedModel):
         "attentions": GraniteSWAAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, GraniteSWAAttention):
             init.zeros_(module.sinks)
 
 
-class GraniteSWARotaryEmbedding(GraniteRotaryEmbedding):
+class GraniteSWARotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 

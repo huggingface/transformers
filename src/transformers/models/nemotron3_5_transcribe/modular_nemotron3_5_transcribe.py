@@ -40,8 +40,9 @@ from ..audioflamingo3.modeling_audioflamingo3 import (
     AudioFlamingo3ModelOutputWithPast,
     AudioFlamingo3PreTrainedModel,
 )
-from ..auto import AutoConfig, AutoModelForAudioFrameClassification
+from ..auto import AutoConfig, AutoModel, AutoModelForAudioFrameClassification
 from ..glmasr.modeling_glmasr import apply_rotary_pos_emb, eager_attention_forward
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
 from ..nemotron3_diarization.configuration_nemotron3_diarization import Nemotron3DiarizationAudioConfig
 from ..nemotron3_diarization.modeling_nemotron3_diarization import (
     Nemotron3DiarizationAttention,
@@ -49,7 +50,6 @@ from ..nemotron3_diarization.modeling_nemotron3_diarization import (
     Nemotron3DiarizationAudioModel,
     Nemotron3DiarizationFeatureStacking,
     Nemotron3DiarizationMLP,
-    Nemotron3DiarizationRotaryEmbedding,
 )
 from .generation_nemotron3_5_transcribe import Nemotron3_5TranscribeGenerateOutput
 
@@ -318,7 +318,6 @@ class Nemotron3_5TranscribeAudioModelOutput(BaseModelOutputWithPooling):
 
 class Nemotron3_5TranscribePreTrainedModel(AudioFlamingo3PreTrainedModel):
     _no_split_modules = None
-    _is_stateful = True
     _keys_to_ignore_on_load_unexpected = [
         r"^llm\.mtp\.",
         r"^perception\.preprocessor\.",
@@ -330,7 +329,6 @@ class Nemotron3_5TranscribePreTrainedModel(AudioFlamingo3PreTrainedModel):
         r"^ctc_timestamp\.tokenizer\.model_proto$",
     ]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         if isinstance(module, Nemotron3_5TranscribeSpeakerEmbedding):
@@ -342,7 +340,7 @@ class Nemotron3_5TranscribeFeatureStacking(Nemotron3DiarizationFeatureStacking):
         super().__init__(config)
 
 
-class Nemotron3_5TranscribeRotaryEmbedding(Nemotron3DiarizationRotaryEmbedding):
+class Nemotron3_5TranscribeRotaryEmbedding(GPTNeoXRotaryEmbedding):
     def __init__(self, config: Nemotron3_5TranscribeAsrAudioConfig):
         super().__init__(config)
 
@@ -632,7 +630,10 @@ class Nemotron3_5TranscribeModel(AudioFlamingo3Model):
 
     def __init__(self, config: Nemotron3_5TranscribeConfig):
         super().__init__(config)
-        self.multi_modal_projector = nn.Linear(config.audio_config.hidden_size, config.text_config.hidden_size)
+        self.audio_tower = AutoModel.from_config(config.audio_config).to(dtype=torch.float32)
+        self.multi_modal_projector = nn.Linear(
+            config.audio_config.hidden_size, config.text_config.hidden_size, dtype=torch.float32
+        )
         self.word_timestamp_encoder = Nemotron3_5TranscribeWordTimestampModel(config.word_timestamp_config)
 
     def _embed_input_ids(self, input_ids: torch.LongTensor) -> torch.Tensor:

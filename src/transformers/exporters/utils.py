@@ -477,9 +477,11 @@ def openvino_feed(ov_model: Any, sample) -> dict[str, Any]:
     """`sample`'s forward kwargs as the converted model's inputs: tensor leaves by port name (folded state takes none),
     the identity `beam_idx`, and scalars as they are."""
     leaves = {path: openvino_input_value(tensor) for path, tensor in get_leaf_tensors(sample).items()}
-    # `beam_idx` reorders the cache's batch axis: read it off a cache tensor (not a sliding layer's 0-d counter).
+    # `beam_idx` reorders the cache's batch axis: read it off the highest-rank cache tensor, not a counter
+    # (a sliding layer's 0-d tensor, xLSTM's 1-d `seqlen_offset`) whose leading dim is not the batch.
     batched = [path for path, value in leaves.items() if len(value.shape)]
-    batch_path = next((path for path in batched if path.startswith("cache.")), batched[0] if batched else None)
+    cache_paths = [path for path in batched if path.startswith("cache.")]
+    batch_path = max(cache_paths, key=lambda path: len(leaves[path].shape), default=batched[0] if batched else None)
     batch = leaves[batch_path].shape[0] if batch_path is not None else 1
 
     def port_value(name: str) -> Any:
@@ -629,6 +631,9 @@ def _prepare_grid_thw_vision_inputs(model: torch.nn.Module, inputs: dict[str, An
     # Encoders opt into 3-axis (t, h, w) positions with an explicit attribute; default to 2-axis (h, w).
     include_temporal = getattr(model, "include_temporal", False)
     inputs["position_ids"] = get_vision_position_ids(grid_thw, spatial_merge_size, include_temporal=include_temporal)
+
+    if hasattr(module, "get_vision_frame_lengths"):
+        inputs["frame_lengths"] = module.get_vision_frame_lengths(grid_thw)
 
     window_size = _find_submodule_attr(model, "window_size")
     patch_size = _find_submodule_attr(model, "patch_size")

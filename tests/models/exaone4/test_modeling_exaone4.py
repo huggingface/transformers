@@ -23,10 +23,15 @@ from transformers import (
     is_torch_available,
 )
 from transformers.testing_utils import (
+    Expectations,
+    backend_device_count,
+    get_cpu_ram_total_gib,
     require_flash_attn,
     require_torch,
     require_torch_accelerator,
+    skip_tpu,
     slow,
+    torch_device,
 )
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
@@ -46,12 +51,12 @@ class Exaone4ModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = Exaone4Model
 
-    def __init__(self, parent):
-        super().__init__(parent=parent)
+    small_config_overrides = {
         # NOTE(3outeille): must be 0.0 for TP backward tests. In train mode, non-zero dropout causes
         # different RNG states between the non-TP and TP model forward passes (they run sequentially),
         # leading to different dropout masks and mismatched losses.
-        self.attention_probs_dropout_prob = 0.0
+        "attention_probs_dropout_prob": 0.0,
+    }
 
 
 @require_torch
@@ -65,6 +70,7 @@ class Exaone4ModelTest(CausalLMModelTest, unittest.TestCase):
 
 
 @require_torch
+@skip_tpu("the 32B checkpoint offloaded to the CPU intermittently aborts the process")
 class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     TEST_MODEL_ID = "LGAI-EXAONE/EXAONE-4.0-32B"
 
@@ -80,10 +86,22 @@ class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         with torch.no_grad():
             out = model(input_ids).logits.float().cpu()
 
-        EXPECTED_MEAN = torch.tensor([[22.1993, 8.5845, 10.0401, 12.4262, 9.3112, 29.7933, 8.2628]])
-        EXPECTED_SLICE = torch.tensor(
-            [20.6250, 19.6250, 14.5000, 21.1250, 24.5000, 22.1250, 24.0000, 24.8750, 25.0000, 25.3750]
-        )
+        EXPECTED_MEAN = Expectations(
+            {
+                ("cuda", None): torch.tensor([[22.1993, 8.5845, 10.0401, 12.4262, 9.3112, 29.7933, 8.2628]]),
+                ("xpu", None): torch.tensor([[22.2139, 8.4230, 10.0247, 11.9252, 9.2355, 29.5519, 7.8491]]),
+            }
+        ).get_expectation()
+        EXPECTED_SLICE = Expectations(
+            {
+                ("cuda", None): torch.tensor(
+                    [20.6250, 19.6250, 14.5000, 21.1250, 24.5000, 22.1250, 24.0000, 24.8750, 25.0000, 25.3750]
+                ),
+                ("xpu", None): torch.tensor(
+                    [20.6250, 19.6250, 14.5625, 21.1250, 24.5000, 22.1250, 24.0000, 25.0000, 25.0000, 25.3750]
+                ),
+            }
+        ).get_expectation()
 
         torch.testing.assert_close(out.mean(-1), EXPECTED_MEAN, atol=1e-2, rtol=1e-2)
         torch.testing.assert_close(out[0, 0, :10], EXPECTED_SLICE, atol=1e-4, rtol=1e-4)
@@ -125,8 +143,19 @@ class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def test_model_generation_long_flash(self):
         EXPECTED_OUTPUT_TOKEN_IDS = [433, 9055]
         input_ids = [433, 9055] * 2048
+        # `device_map="auto"` fills the GPUs, leaving no room for the activations of this long (4096 tokens) input on
+        # multi-GPU runners: keep 30% of each GPU free
+        n = backend_device_count(torch_device)
+        torch_accel = getattr(torch, torch_device)
+        per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+        max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+        max_memory["cpu"] = f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"
         model = Exaone4ForCausalLM.from_pretrained(
-            self.TEST_MODEL_ID, device_map="auto", dtype=torch.bfloat16, attn_implementation="flash_attention_2"
+            self.TEST_MODEL_ID,
+            device_map="auto",
+            max_memory=max_memory,
+            dtype=torch.bfloat16,
+            attn_implementation="flash_attention_2",
         )
         input_ids = torch.tensor([input_ids]).to(model.model.embed_tokens.weight.device)
 

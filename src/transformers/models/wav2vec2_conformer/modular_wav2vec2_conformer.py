@@ -112,7 +112,7 @@ class Wav2Vec2ConformerPositionalConvEmbedding(Wav2Vec2PositionalConvEmbedding):
     pass
 
 
-class Wav2Vec2ConformerRotaryPositionalEmbedding(nn.Module):
+class Wav2Vec2ConformerRotaryEmbedding(nn.Module):
     """Rotary positional embedding
     Reference : https://blog.eleuther.ai/rotary-embeddings/ Paper: https://huggingface.co/papers/2104.09864
     """
@@ -480,7 +480,7 @@ class Wav2Vec2ConformerEncoder(nn.Module):
         if config.position_embeddings_type == "relative":
             self.embed_positions = Wav2Vec2ConformerRelPositionalEmbedding(config)
         elif config.position_embeddings_type == "rotary":
-            self.embed_positions = Wav2Vec2ConformerRotaryPositionalEmbedding(config)
+            self.embed_positions = Wav2Vec2ConformerRotaryEmbedding(config)
         else:
             self.embed_positions = None
 
@@ -561,7 +561,6 @@ class Wav2Vec2ConformerPreTrainedModel(PreTrainedModel):
         "attentions": OutputRecorder(Wav2Vec2ConformerSelfAttention, index=1, layer_name="encoder"),
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         """Initialize the weights"""
         super()._init_weights(module)
@@ -596,7 +595,7 @@ class Wav2Vec2ConformerPreTrainedModel(PreTrainedModel):
             if module.bias is not None:
                 k = math.sqrt(module.groups / (module.in_channels * module.kernel_size[0]))
                 init.uniform_(module.bias, a=-k, b=k)
-        elif isinstance(module, Wav2Vec2ConformerRotaryPositionalEmbedding):
+        elif isinstance(module, Wav2Vec2ConformerRotaryEmbedding):
             dim = self.config.hidden_size // self.config.num_attention_heads
             base = self.config.rotary_embedding_base
             inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
@@ -676,8 +675,7 @@ class Wav2Vec2ConformerModel(Wav2Vec2ConformerPreTrainedModel, Wav2Vec2Model):
 
 
 class Wav2Vec2ConformerForPreTraining(Wav2Vec2ForPreTraining):
-    def __init__(self, config: Wav2Vec2ConformerConfig):
-        super().__init__(config)
+    pass
 
 
 class Wav2Vec2ConformerForCTC(Wav2Vec2ForCTC):
@@ -698,18 +696,15 @@ class Wav2Vec2ConformerForCTC(Wav2Vec2ForCTC):
 
 
 class Wav2Vec2ConformerForSequenceClassification(Wav2Vec2ForSequenceClassification):
-    def __init__(self, config: Wav2Vec2ConformerConfig):
-        super().__init__(config)
+    pass
 
 
 class Wav2Vec2ConformerForAudioFrameClassification(Wav2Vec2ForAudioFrameClassification):
-    def __init__(self, config: Wav2Vec2ConformerConfig):
-        super().__init__(config)
+    pass
 
 
 class Wav2Vec2ConformerForXVector(Wav2Vec2ForXVector):
-    def __init__(self, config: Wav2Vec2ConformerConfig):
-        super().__init__(config)
+    pass
 
 
 __all__ = [
