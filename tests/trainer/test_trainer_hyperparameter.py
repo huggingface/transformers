@@ -42,6 +42,40 @@ class TrainerHyperParameterOptunaIntegrationTest(unittest.TestCase):
         self.n_epochs = args.num_train_epochs
         self.batch_size = args.train_batch_size
 
+    def test_select_best_objective_per_trial(self):
+        import optuna
+
+        for direction, expected_values in [("maximize", [9.0, 4.0]), ("minimize", [1.0, 2.0])]:
+            with self.subTest(direction=direction), tempfile.TemporaryDirectory() as tmp_dir:
+                scores = iter([9.0, 1.0, 2.0, 4.0])
+                storage = optuna.storages.InMemoryStorage()
+                trainer = get_regression_trainer(
+                    output_dir=tmp_dir,
+                    model_init=lambda: RegressionPreTrainedModel(RegressionModelConfig(a=0, b=0)),
+                    compute_metrics=lambda _: {"score": next(scores)},
+                    train_len=2,
+                    eval_len=2,
+                    max_steps=2,
+                    eval_strategy="steps",
+                    eval_steps=1,
+                    save_strategy="no",
+                    report_to=[],
+                )
+                best = trainer.hyperparameter_search(
+                    backend="optuna",
+                    n_trials=2,
+                    hp_space=lambda _: {},
+                    compute_objective=lambda metrics: metrics["eval_score"],
+                    direction=direction,
+                    use_best_objective=True,
+                    storage=storage,
+                    study_name="best-objective",
+                )
+                trials = optuna.load_study(storage=storage, study_name="best-objective").trials
+                self.assertEqual([trial.value for trial in trials], expected_values)
+                self.assertEqual([trial.intermediate_values for trial in trials], [{1: 9.0, 2: 1.0}, {1: 2.0, 2: 4.0}])
+                self.assertEqual((best.run_id, best.objective), ("0", expected_values[0]))
+
     def test_hyperparameter_search(self):
         class MyTrialShortNamer(TrialShortNamer):
             DEFAULTS = {"a": 0, "b": 0}
