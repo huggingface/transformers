@@ -693,7 +693,7 @@ class Mxfp4KernelsModelTest(unittest.TestCase):
         from transformers.integrations.mxfp4 import Mxfp4GptOssExperts, Mxfp4GptOssMLP
 
         model = GptOssForCausalLM.from_pretrained(self.model_name, dtype=torch.bfloat16, device_map=torch_device)
-        self.assertIsNotNone(mxfp4.megablocks_kernel)
+        self.assertIsNotNone(mxfp4.load_megablocks_kernel())
         for layer in model.model.layers:
             self.assertIsInstance(layer.mlp, Mxfp4GptOssMLP)
             self.assertIsInstance(layer.mlp.experts, Mxfp4GptOssExperts)

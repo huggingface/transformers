@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
+from dataclasses import dataclass
+
 from ..utils import get_current_accelerator, is_torch_available, logging
+from ..utils.import_utils import is_kernels_available
+from .hub_kernels import _MISSING_KERNELS_MESSAGE, lazy_load_kernel
 
 
 if is_torch_available():
@@ -426,7 +431,8 @@ class Mxfp4GptOssMLP(nn.Module):
         self.experts = experts
 
     def forward(self, hidden_states):
-        if megablocks_kernel is not None and hidden_states.device.type in ("cpu", "xpu"):
+        # Triton has no CPU backend, and MegaBlocks is faster on XPU
+        if hidden_states.device.type in ("cpu", "xpu"):
             return megablocks_moe_forward(self, hidden_states)
         batch_size = hidden_states.shape[0]
         hidden_states = hidden_states.reshape(-1, self.router.hidden_dim)
@@ -445,14 +451,67 @@ class Mxfp4GptOssMLP(nn.Module):
         return routed_out, router_logits
 
 
-megablocks_kernel = None
+@dataclass(frozen=True)
+class MegaBlocks:
+    """Entry points exposed by the `kernels-community/megablocks` kernel."""
+
+    cpu_moe_forward: Callable
+    moe_forward: Callable
+
+
+# Cache the loaded kernel but not failures, like `_FINEGRAINED_FP8` in `finegrained_fp8.py`.
+_MEGABLOCKS: MegaBlocks | None = None
+
+
+@torch._dynamo.allow_in_graph
+def _load_megablocks_kernel() -> None:
+    """
+    Load the MegaBlocks kernel once into the `_MEGABLOCKS` module global.
+
+    `@allow_in_graph` makes `torch.compile` treat the hub download + dynamic import as a single opaque node.
+    It must return `None`: an `@allow_in_graph` fx node's return has to be proxyable.
+
+    Raises `ImportError` if the `kernels` package is missing, hub kernels are disabled, or the kernel or
+    required symbols cannot be found.
+    """
+    global _MEGABLOCKS
+    if _MEGABLOCKS is not None:
+        return
+
+    if not is_kernels_available():
+        raise ImportError(f"megablocks kernel unavailable: {_MISSING_KERNELS_MESSAGE}")
+
+    kernel = lazy_load_kernel("megablocks")
+    if kernel is None:
+        raise ImportError(
+            "Failed to load the megablocks kernel, which MXFP4 needs on CPU and XPU. Check that hub kernels are "
+            "enabled (`USE_HUB_KERNELS`) and that `kernels-community/megablocks` has a build matching the current torch."
+        )
+
+    layers = getattr(kernel, "layers", None)
+    cpu_layer = getattr(layers, "CPUMegaBlocksMoeMLP", None)
+    layer = getattr(layers, "MegaBlocksMoeMLP", None)
+    missing = [
+        name
+        for name, attr in [("layers.CPUMegaBlocksMoeMLP", cpu_layer), ("layers.MegaBlocksMoeMLP", layer)]
+        if attr is None
+    ]
+    if missing:
+        raise ImportError(f"megablocks kernel is missing required symbols: {', '.join(missing)}.")
+
+    _MEGABLOCKS = MegaBlocks(cpu_moe_forward=cpu_layer.forward, moe_forward=layer.forward)
+
+
+def load_megablocks_kernel() -> MegaBlocks:
+    _load_megablocks_kernel()
+    return _MEGABLOCKS
 
 
 def megablocks_moe_forward(module, hidden_states):
     """Run an MXFP4 MoE layer with the MegaBlocks kernel: `CPUMegaBlocksMoeMLP` on CPU, `MegaBlocksMoeMLP` on XPU."""
-    layers = megablocks_kernel.layers
-    layer = layers.CPUMegaBlocksMoeMLP if hidden_states.device.type == "cpu" else layers.MegaBlocksMoeMLP
-    return layer.forward(module, hidden_states)
+    megablocks = load_megablocks_kernel()
+    forward = megablocks.cpu_moe_forward if hidden_states.device.type == "cpu" else megablocks.moe_forward
+    return forward(module, hidden_states)
 
 
 def dequantize_convertops(blocks, scales, dtype):
@@ -525,13 +584,10 @@ def replace_with_mxfp4_linear(model, quantization_config=None, modules_to_not_co
         return model
 
     from ..models.gpt_oss.modeling_gpt_oss import GptOssMLP
-    from .hub_kernels import get_kernel, lazy_load_kernel
+    from .hub_kernels import get_kernel
 
-    global triton_kernels_hub, megablocks_kernel
+    global triton_kernels_hub
     triton_kernels_hub = get_kernel("kernels-community/gpt-oss-triton-kernels", version=1)
-    # Triton has no CPU backend, and MegaBlocks is faster on XPU
-    if (get_current_accelerator() or torch.device("cpu")).type in ("cpu", "xpu"):
-        megablocks_kernel = lazy_load_kernel("megablocks")
 
     has_been_replaced = False
     for module_name, module in list(model.named_modules()):
