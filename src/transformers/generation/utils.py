@@ -811,15 +811,24 @@ class GenerationMixin(ContinuousMixin):
 
         # BC for remote code models only: create `cache_position` on the fly here, as we don't want to maintain them in kwargs
         # between `forward`s
-        if self.is_remote_code() and "cache_position" in set(inspect.signature(self.forward).parameters):
-            logger.warning_once(
-                "The remote code model you are currently using seems to expect `cache_position`. This arg has been "
-                "removed from the Transformers library, and will stop being created in `generate` even for remote code models "
-                "in a future release. Please open a PR on the remote code hub repo to remove any usage of `cache_position`."
-            )
-            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
-            cache_position = torch.arange(sequence_length, device=input_ids.device) + past_seen_tokens
-            model_inputs["cache_position"] = cache_position
+        if self.is_remote_code():
+            forward_params = inspect.signature(self.forward).parameters
+            if "cache" in model_inputs and "cache" not in forward_params and "past_key_values" in forward_params:
+                logger.warning_once(
+                    "The remote code model you are currently using expects `past_key_values` instead of `cache`. "
+                    "Mapping `cache` to `past_key_values` for backward compatibility. Please open a PR on the remote "
+                    "code hub repo to accept `cache`."
+                )
+                model_inputs["past_key_values"] = model_inputs.pop("cache")
+            if "cache_position" in forward_params:
+                logger.warning_once(
+                    "The remote code model you are currently using seems to expect `cache_position`. This arg has been "
+                    "removed from the Transformers library, and will stop being created in `generate` even for remote code models "
+                    "in a future release. Please open a PR on the remote code hub repo to remove any usage of `cache_position`."
+                )
+                past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+                cache_position = torch.arange(sequence_length, device=input_ids.device) + past_seen_tokens
+                model_inputs["cache_position"] = cache_position
 
         # 6. Move the tensors the forward consumes onto the model device, right before the call.
         # It lets the caller intentionally keep inputs on a different device (e.g. Neuron/TPU) so
