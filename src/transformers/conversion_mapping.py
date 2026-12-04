@@ -2612,7 +2612,7 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(source_patterns=r"^mtp_linear_proj\.(\d+)\.", target_patterns=r"layers.\1.eh_proj."),
         # Mellum checkpoint layout: single MTP layer with `fc`, `pre_fc_norm_*` and `norm` stored one level up.
         WeightRenaming(
-            source_patterns=r"^layers\.(\d+)\.(?!(?:mtp_block|enorm|hnorm|eh_proj|post_norm)\.)",
+            source_patterns=r"^layers\.(\d+)\.(?!(?:mtp_block|enorm|hnorm|eh_proj|e_proj|h_proj|hyper_connection_mixer|post_norm)\.)",
             target_patterns=r"layers.\1.mtp_block.",
         ),
         WeightRenaming(source_patterns=r"^fc\.", target_patterns="layers.0.eh_proj."),
