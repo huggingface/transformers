@@ -1,0 +1,119 @@
+name: Mirror docker images to cr.hf.co
+
+# Copies the images that the build workflows push to Docker Hub (`huggingface/...`) to the Hugging Face
+# container registry (`cr.hf.co`, stored on Xet). Docker Hub stays the source of truth: nothing here
+# changes the builds, the Wiz scans or the Docker Hub pushes.
+#
+# `hf-containers copy` streams registry to registry (no `docker pull`, no containerd image store needed),
+# and skips the layers cr.hf.co already has, so an image that did not change costs only its manifests.
+#
+# The container repositories must exist before the first run (`utils/create_hf_container_repos.sh`).
+
+on:
+  # `Build docker images (Nightly CI)` is not listed: it only runs through `workflow_call`, which does not
+  # trigger `workflow_run`. The schedule below picks its image up.
+  workflow_run:
+    workflows: ["Build docker images (scheduled)", "Build pr ci-docker"]
+    branches: ["main"]
+    types: [completed]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      images:
+        description: "Comma-separated subset of the cr.hf.co names to mirror, e.g. `transformers-quality,transformers-torch-light` (empty: all)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: mirror-docker-images-to-hf
+  cancel-in-progress: false
+
+env:
+  # The Hugging Face org that owns the container repositories.
+  HF_CR_NAMESPACE: hf-internal-testing
+
+permissions: {}
+
+jobs:
+  mirror:
+    permissions:
+      contents: read
+    name: "Mirror ${{ matrix.image.name }}:${{ matrix.image.tag }}"
+    runs-on: ubuntu-22.04
+    # A build that ended in `failure` still pushed most of its images (its jobs are independent).
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'cancelled' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # `src` is the Docker Hub image, `name:tag` its copy at `cr.hf.co/$HF_CR_NAMESPACE/`.
+        image:
+          # build-docker-images.yml
+          - { src: "huggingface/transformers-all-latest-gpu:latest", name: transformers-all-latest-gpu, tag: latest }
+          - { src: "huggingface/transformers-all-latest-gpu:flash-attn", name: transformers-all-latest-gpu, tag: flash-attn }
+          - { src: "huggingface/transformers-pytorch-deepspeed-latest-gpu:latest", name: transformers-pytorch-deepspeed-latest-gpu, tag: latest }
+          - { src: "huggingface/transformers-doc-builder:latest", name: transformers-doc-builder, tag: latest }
+          - { src: "huggingface/transformers-pytorch-amd-gpu:latest", name: transformers-pytorch-amd-gpu, tag: latest }
+          - { src: "huggingface/transformers-pytorch-amd-gpu-gfx1151:latest", name: transformers-pytorch-amd-gpu-gfx1151, tag: latest }
+          - { src: "huggingface/transformers-pytorch-amd-gpu-gfx1201:latest", name: transformers-pytorch-amd-gpu-gfx1201, tag: latest }
+          - { src: "huggingface/transformers-pytorch-deepspeed-amd-gpu:latest", name: transformers-pytorch-deepspeed-amd-gpu, tag: latest }
+          - { src: "huggingface/transformers-quantization-latest-gpu:latest", name: transformers-quantization-latest-gpu, tag: latest }
+          # Named after its dockerfile (`docker/transformers-pytorch-xpu`), like the other images.
+          - { src: "huggingface/xpu_ci:latest", name: transformers-pytorch-xpu, tag: latest }
+          - { src: "huggingface/transformers-intel-cpu:latest", name: transformers-intel-cpu, tag: latest }
+          - { src: "huggingface/transformers-pytorch-tpu:latest", name: transformers-pytorch-tpu, tag: latest }
+          # build-nightly-ci-docker-images.yml
+          - { src: "huggingface/transformers-all-latest-torch-nightly-gpu:latest", name: transformers-all-latest-torch-nightly-gpu, tag: latest }
+          # build-ci-docker-images.yml (not the `:dev` tags)
+          - { src: "huggingface/transformers-quality:latest", name: transformers-quality, tag: latest }
+          - { src: "huggingface/transformers-consistency:latest", name: transformers-consistency, tag: latest }
+          - { src: "huggingface/transformers-custom-tokenizers:latest", name: transformers-custom-tokenizers, tag: latest }
+          - { src: "huggingface/transformers-torch-light:latest", name: transformers-torch-light, tag: latest }
+          - { src: "huggingface/transformers-exotic-models:latest", name: transformers-exotic-models, tag: latest }
+    env:
+      SELECTED: ${{ github.event_name != 'workflow_dispatch' || inputs.images == '' || contains(format(',{0},', inputs.images), format(',{0},', matrix.image.name)) }}
+    steps:
+      - name: Login to DockerHub (to avoid Docker Hub pull rate limits on the source)
+        if: ${{ env.SELECTED == 'true' }}
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - name: Set up Python
+        if: ${{ env.SELECTED == 'true' }}
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      # The `hf-containers` command is the CLI that `hf extensions install hf-containers` adds as `hf containers`,
+      # installed here at a pinned commit (`hf extensions install` takes no version).
+      - name: Install hf-containers
+        if: ${{ env.SELECTED == 'true' }}
+        run: |
+          python -m pip install --no-cache-dir "huggingface_hub==2.6.0" \
+            "hf-containers @ git+https://github.com/huggingface/hf-containers@818b0238339e944d84d99b5a897a5c9853b0d7d4"  # v1.1.0
+
+      - name: Copy ${{ matrix.image.src }} -> cr.hf.co/${{ env.HF_CR_NAMESPACE }}/${{ matrix.image.name }}:${{ matrix.image.tag }}
+        if: ${{ env.SELECTED == 'true' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_CR_WRITE_TOKEN }}
+          SRC: ${{ matrix.image.src }}
+          DST: cr.hf.co/${{ env.HF_CR_NAMESPACE }}/${{ matrix.image.name }}:${{ matrix.image.tag }}
+        run: hf-containers copy "$SRC" "$DST"
+
+  notify:
+    permissions: {}
+    name: Post to Slack
+    runs-on: ubuntu-22.04
+    needs: mirror
+    if: ${{ always() && needs.mirror.result != 'skipped' }}
+    steps:
+      - name: Post to Slack
+        uses: huggingface/hf-workflows/.github/actions/post-slack@63657f571a92cc9759159442936061c51d6d9ae4 # main
+        with:
+          slack_channel: ${{ secrets.CI_SLACK_CHANNEL_DOCKER }}
+          title: 🤗 Results of the cr.hf.co mirror
+          status: ${{ needs.mirror.result }}
+          slack_token: ${{ secrets.SLACK_CIFEEDBACK_BOT_TOKEN }}
