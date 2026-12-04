@@ -85,7 +85,7 @@ _deps = [
     "fugashi>=1.0",
     "GitPython<3.1.19",
     "hf-doc-builder>=0.6.0",
-    "huggingface-hub>=2.4.0,<3.0",
+    "huggingface-hub==2.6.0.rc0",
     "ipadic>=1.0.0,<2.0",
     "jinja2>=3.1.6",
     "kernels>=0.19.1,<0.20",
