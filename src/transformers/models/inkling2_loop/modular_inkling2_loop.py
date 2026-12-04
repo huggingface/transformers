@@ -386,6 +386,8 @@ class Inkling2LoopPreTrainedModel(Inkling2PreTrainedModel):
         "Inkling2LoopSlidingLoopDecoderLayer",
         "Inkling2LoopFullLoopDecoderLayer",
     ]
+    # The message gates cast their input to the dtype of `down_proj`'s weight, which is `uint8` once quantized
+    _keep_in_fp32_modules = ["message_gate.down_proj"]
     _keep_in_fp32_modules_strict = [
         "e_score_correction_bias",
         "mlp.gate.weight",
