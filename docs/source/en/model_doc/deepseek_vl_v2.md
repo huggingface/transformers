@@ -26,7 +26,7 @@ rendered properly in your Markdown viewer.
 
 [DeepSeek-VL2](https://huggingface.co/papers/2412.10302) is a family of Mixture-of-Experts vision-language models from DeepSeek AI. A [SigLIP](./siglip) so400m encoder reads each image twice: once as a padded global view, and once as 384 x 384 tiles cut from the best of 23 candidate canvases, so high-resolution and extreme-aspect images keep their detail. A projector merges every 2 x 2 block of patches into one token, and learned newline and view-separator tokens tell the language model where each row and each view ends.
 
-The Transformers checkpoints are [deepseek-community/deepseek-vl2-tiny](https://huggingface.co/deepseek-community/deepseek-vl2-tiny) and [deepseek-community/deepseek-vl2-small](https://huggingface.co/deepseek-community/deepseek-vl2-small), converted from DeepSeek's [original releases](https://huggingface.co/collections/deepseek-ai/deepseek-vl2-675c22accc456d3beb4613ab).
+The Transformers checkpoints are [deepseek-community/deepseek-vl2-tiny](https://huggingface.co/deepseek-community/deepseek-vl2-tiny), [deepseek-community/deepseek-vl2-small](https://huggingface.co/deepseek-community/deepseek-vl2-small) and [deepseek-community/deepseek-vl2](https://huggingface.co/deepseek-community/deepseek-vl2), converted from DeepSeek's [original releases](https://huggingface.co/collections/deepseek-ai/deepseek-vl2-675c22accc456d3beb4613ab).
 
 The example below generates a description of an image.
 
