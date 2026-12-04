@@ -635,6 +635,8 @@
         title: Ergo
       - local: model_doc/ernie
         title: ERNIE
+      - local: model_doc/ernie5_5_moe
+        title: ERNIE 5.5
       - local: model_doc/ernie4_5
         title: Ernie4_5
       - local: model_doc/ernie4_5_moe

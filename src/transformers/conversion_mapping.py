@@ -838,6 +838,106 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
+        "ernie5_5_moe": [
+            # Every renaming is a bijection, so `save_pretrained` writes the original checkpoint layout back.
+            # HCA and DSA layers share `q_a_proj`/`q_b_proj`/`o_proj` names in the checkpoint, so the HCA ones keep
+            # distinct names in the model and the kv renames are anchored on `self_attn.` to skip the compressor.
+            # Dense layers are already stored as `mlp.*`, so only the MoE children are renamed
+            WeightRenaming(
+                source_patterns=r"\.block_sparse_moe\.(experts|shared_experts|gate|fc1_latent_proj|fc2_latent_proj|latent_norm)\.",
+                target_patterns=r"\.mlp\.\1\.",
+            ),
+            WeightRenaming(
+                source_patterns=r"\.block_sparse_moe\.e_score_correction_bias",
+                target_patterns=r"\.mlp\.gate\.e_score_correction_bias",
+            ),
+            WeightRenaming(source_patterns=r"\.core_attention\.compressor\.", target_patterns=r"\.compressor\."),
+            WeightRenaming(source_patterns=r"\.core_attention\.indexer\.", target_patterns=r"\.indexer\."),
+            WeightRenaming(source_patterns=r"\.core_attention\.attn_sink", target_patterns=r"\.sinks"),
+            WeightRenaming(source_patterns=r"\.core_attention\.softmax_offset", target_patterns=r"\.softmax_offset"),
+            WeightRenaming(source_patterns=r"\.self_attn\.gate_proj\.", target_patterns=r"\.self_attn\.o_gate\."),
+            # HCA compressor
+            WeightRenaming(source_patterns=r"\.compressor\.ape", target_patterns=r"\.compressor\.position_bias"),
+            WeightRenaming(source_patterns=r"\.compressor\.linear_wkv\.", target_patterns=r"\.compressor\.kv_proj\."),
+            WeightRenaming(
+                source_patterns=r"\.compressor\.linear_wgate\.", target_patterns=r"\.compressor\.gate_proj\."
+            ),
+            WeightRenaming(source_patterns=r"\.compressor\.norm\.", target_patterns=r"\.compressor\.kv_norm\."),
+            # HCA attention
+            WeightRenaming(source_patterns=r"\.linear_q_down_proj\.", target_patterns=r"\.q_down_proj\."),
+            WeightRenaming(source_patterns=r"\.q_layernorm\.", target_patterns=r"\.q_norm\."),
+            WeightRenaming(source_patterns=r"\.linear_q_up_proj\.", target_patterns=r"\.q_up_proj\."),
+            WeightRenaming(
+                source_patterns=r"\.self_attn\.linear_kv_proj\.", target_patterns=r"\.self_attn\.kv_proj\."
+            ),
+            WeightRenaming(source_patterns=r"\.self_attn\.kv_layernorm\.", target_patterns=r"\.self_attn\.kv_norm\."),
+            # A single renaming for the weight and its FP8 `_scale_inv`, so that BF16 models also exercise it
+            WeightRenaming(
+                source_patterns=r"\.linear_o_group_proj(_scale_inv|)", target_patterns=r"\.o_a_proj\.weight\1"
+            ),
+            WeightRenaming(source_patterns=r"\.vha_postmix_U", target_patterns=r"\.vha\.U"),
+            WeightRenaming(source_patterns=r"\.vha_postmix_V", target_patterns=r"\.vha\.V"),
+            # Hyper-connections
+            WeightRenaming(
+                source_patterns=r"\.self_attention_hyper_connection\.bias", target_patterns=r"\.attn_hc\.base"
+            ),
+            WeightRenaming(source_patterns=r"\.mlp_hyper_connection\.bias", target_patterns=r"\.ffn_hc\.base"),
+            WeightRenaming(source_patterns=r"mhc_contract\.hc_head_base", target_patterns=r"hc_head\.hc_base"),
+            WeightRenaming(source_patterns=r"mhc_contract\.hc_head_scale", target_patterns=r"hc_head\.hc_scale"),
+            WeightRenaming(source_patterns=r"^model\.lm_head\.multimax_", target_patterns=r"lm_head\.multimax_"),
+            # MoE
+            WeightRenaming(
+                source_patterns=r"\.shared_experts\.w1\.", target_patterns=r"\.shared_experts\.gate_proj\."
+            ),
+            WeightRenaming(
+                source_patterns=r"\.shared_experts\.w2\.", target_patterns=r"\.shared_experts\.down_proj\."
+            ),
+            WeightRenaming(source_patterns=r"\.shared_experts\.w3\.", target_patterns=r"\.shared_experts\.up_proj\."),
+            WeightConverter(
+                source_patterns=[r"\.experts.*.w1.weight", r"\.experts.*.w3.weight"],
+                target_patterns=r"\.experts\.gate_up_proj",
+                operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
+            ),
+            WeightConverter(
+                source_patterns=r"\.experts.*.w2.weight",
+                target_patterns=r"\.experts\.down_proj",
+                operations=[MergeModulelist(dim=0)],
+            ),
+            # The mHC projections are stored `[in, out]`
+            WeightConverter(
+                source_patterns=r"mhc_contract\.hc_head_fn",
+                target_patterns=r"hc_head\.hc_fn",
+                operations=[Transpose(0, 1)],
+            ),
+            WeightConverter(
+                source_patterns=r"\.self_attention_hyper_connection\.mapping_proj\.weight",
+                target_patterns=r"\.attn_hc\.fn",
+                operations=[Transpose(0, 1)],
+            ),
+            WeightConverter(
+                source_patterns=[
+                    r"\.self_attention_hyper_connection\.alpha_pre",
+                    r"\.self_attention_hyper_connection\.alpha_post",
+                    r"\.self_attention_hyper_connection\.alpha_res",
+                ],
+                target_patterns=r"\.attn_hc\.scale",
+                operations=[Concatenate(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns=r"\.mlp_hyper_connection\.mapping_proj\.weight",
+                target_patterns=r"\.ffn_hc\.fn",
+                operations=[Transpose(0, 1)],
+            ),
+            WeightConverter(
+                source_patterns=[
+                    r"\.mlp_hyper_connection\.alpha_pre",
+                    r"\.mlp_hyper_connection\.alpha_post",
+                    r"\.mlp_hyper_connection\.alpha_res",
+                ],
+                target_patterns=r"\.ffn_hc\.scale",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
         "glm5_next": [
             WeightRenaming(
                 source_patterns=r"self_attn\.f_a_proj\.",
