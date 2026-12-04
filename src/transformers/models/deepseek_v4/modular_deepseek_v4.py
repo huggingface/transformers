@@ -373,8 +373,8 @@ class DeepseekV4Indexer(nn.Module):
             )
 
         cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type="compress")
-        q = self.q_b_proj(q_residual).view(batch, seq_length, self.num_heads, self.head_dim).transpose(1, 2)
-        q = apply_rotary_pos_emb(q, cos, sin).transpose(1, 2)
+        q = self.q_b_proj(q_residual).view(batch, seq_length, self.num_heads, self.head_dim)
+        q = apply_rotary_pos_emb(q, cos, sin, unsqueeze_dim=2)
 
         scores = self.scorer(q, kv, hidden_states)
         return select_compression_indices(scores, attention_mask, self.index_topk, group_size=self.compress_rate)
@@ -512,9 +512,9 @@ class DeepseekV4Attention(nn.Module):
         cos, sin = position_embeddings[self.rope_layer_type]
 
         q_residual = self.q_a_norm(self.q_a_proj(hidden_states))
-        q = self.q_b_proj(q_residual).view(*hidden_shape).transpose(1, 2)
+        q = self.q_b_proj(q_residual).view(*hidden_shape)
         q = self.q_b_norm(q)
-        q = apply_rotary_pos_emb(q, cos, sin)
+        q = apply_rotary_pos_emb(q, cos, sin, unsqueeze_dim=2).transpose(1, 2)
 
         kv = self.kv_norm(self.kv_proj(hidden_states)).view(*hidden_shape).transpose(1, 2)
         kv = apply_rotary_pos_emb(kv, cos, sin)
@@ -556,7 +556,7 @@ class DeepseekV4Attention(nn.Module):
         )
 
         # Undo the query-position rotation on the output (K and V share RoPE).
-        attn_output = apply_rotary_pos_emb(attn_output.transpose(1, 2), cos, -sin).transpose(1, 2)
+        attn_output = apply_rotary_pos_emb(attn_output, cos, -sin, unsqueeze_dim=2)
 
         grouped = attn_output.reshape(*input_shape, self.config.o_groups, -1)
         grouped = self.o_a_proj(grouped).flatten(2)
