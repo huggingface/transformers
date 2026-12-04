@@ -147,6 +147,7 @@ if TYPE_CHECKING:
     from .encoder_decoder import *
     from .eomt import *
     from .eomt_dinov3 import *
+    from .ergo import *
     from .ernie import *
     from .ernie4_5 import *
     from .ernie4_5_moe import *
@@ -284,6 +285,7 @@ if TYPE_CHECKING:
     from .lightglue import *
     from .lighton_ocr import *
     from .lilt import *
+    from .liquid_codec import *
     from .llama import *
     from .llama4 import *
     from .llava import *
@@ -340,6 +342,7 @@ if TYPE_CHECKING:
     from .modernbert_decoder import *
     from .modernvbert import *
     from .molmo2 import *
+    from .molmo3 import *
     from .moonshine import *
     from .moonshine_streaming import *
     from .moshi import *
@@ -452,7 +455,9 @@ if TYPE_CHECKING:
     from .qwen3_omni_moe import *
     from .qwen3_vl import *
     from .qwen3_vl_moe import *
+    from .qwen4 import *
     from .qwen4_exp import *
+    from .qwen4_moe import *
     from .radio import *
     from .rag import *
     from .recurrent_gemma import *
@@ -569,6 +574,7 @@ if TYPE_CHECKING:
     from .wav2vec2_with_lm import *
     from .wavlm import *
     from .wavtokenizer import *
+    from .weathernext2 import *
     from .whisper import *
     from .x_clip import *
     from .xcodec import *
