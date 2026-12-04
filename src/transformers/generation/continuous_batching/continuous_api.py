@@ -804,18 +804,37 @@ class ContinuousBatchingManager:
         """Returns True if the background generation thread has been started and is still alive."""
         return self._generation_thread is not None and self._generation_thread.is_alive()
 
-    def start(self) -> None:
-        """Start the background generation thread."""
+    def start(self, warmup: bool = False) -> None:
+        """Start the background generation thread. If the `warmup` flag is set, the generation thread starts by calling
+        `warmup` and this call returns only once it is done."""
         if self.is_running():
             logger.warning("Manager thread is already running.")
             return None
         self.background_thread_status.clear()
+
         # Inference mode is thread-local: run the generation loop with the same inference mode as the caller
         use_inference_mode = torch.is_inference_mode_enabled()
+        # If the generation loop runs warmup, pass an event to wait for its end
+        warmup_event = threading.Event() if warmup else None
+
         self._generation_thread = threading.Thread(
-            target=self._run_generation_loop, kwargs={"use_inference_mode": use_inference_mode}
+            target=self._run_generation_loop,
+            kwargs={"use_inference_mode": use_inference_mode, "warmup_event": warmup_event},
         )
         self._generation_thread.start()
+
+        # Wait for warmup to complete if it is enabled, and raise if it fails
+        if warmup_event is not None:
+            try:
+                warmup_event.wait()
+            # Exceptions only reach this thread: if one does, tell the generation thread to stop once its warmup is done
+            except BaseException:
+                self.background_thread_status.request_stop(
+                    BackgroundThreadStatus.HARD_STOP, self.distributed_helper.global_rank
+                )
+                raise
+            if self.background_thread_status.fatal_error is not None:
+                raise self.background_thread_status.fatal_error
 
     def stop(
         self,
@@ -1109,8 +1128,9 @@ class ContinuousBatchingManager:
             self._wake_up_loop.clear()
             return True
 
-    def _run_generation_loop(self, use_inference_mode: bool) -> None:
-        """Main processing loop running in the background thread, in the caller's inference mode."""
+    def _run_generation_loop(self, use_inference_mode: bool, warmup_event: threading.Event | None) -> None:
+        """Main processing loop running in the background thread, in the caller's inference mode. If a `warmup_event`
+        event is passed, the loop starts with the warmup and sets `warmup_event` once warmup finishes or fails."""
         batch_processor = None
 
         with torch.inference_mode(use_inference_mode):
@@ -1124,6 +1144,13 @@ class ContinuousBatchingManager:
                 batch_processor = self._create_batch_processor()
                 self.batch_processor = batch_processor  # register the batch processor for main thread access
                 self.current_batch = 0
+
+                # Run the warmup if the warmup_event event is passed, unless the warmup has already been run
+                if warmup_event is not None:
+                    if not self.warmed_up:
+                        batch_processor.warmup(self.model)
+                        self.warmed_up = True
+                    warmup_event.set()
 
                 # If using the async API, we bootstrap the first batch w/out update
                 if batch_processor.use_async_batching:
@@ -1150,8 +1177,13 @@ class ContinuousBatchingManager:
             # All exceptions are caught here so we can shut down the thread and TP group as gracefully as possible
             except Exception as e:
                 logger.error(f"Error in generation loop: {e}", exc_info=True)
-                self._handle_critical_error(e, batch_processor)
+                # If this rank fails during warmup, exit without broadcasting the error to other ranks: that would hang
+                # and block the exit of the process. Here, the process exits fast, and torchrun kills other processes when it does.
+                in_warmup = warmup_event is not None and not warmup_event.is_set()
+                self._handle_critical_error(e, batch_processor, broadcast=not in_warmup)
             finally:
+                if warmup_event is not None:
+                    warmup_event.set()
                 self.background_thread_status.mark_as_stopped()
                 logger.info("Generation loop finished and background thread exited successfully.")
 
@@ -1223,8 +1255,11 @@ class ContinuousBatchingManager:
         )
         return batch_processor
 
-    def _handle_critical_error(self, error: Exception, batch_processor: ContinuousBatchProcessor | None) -> None:
-        """Handle critical errors that terminate the generation loop."""
+    def _handle_critical_error(
+        self, error: Exception, batch_processor: ContinuousBatchProcessor | None, broadcast: bool = True
+    ) -> None:
+        """Handle critical errors that terminate the generation loop. If `broadcast` is set, the stop is sent to the
+        other ranks of the TP group."""
         # Request a hard stop., only on this rank. Other ranks will be notified at the comm
         self.background_thread_status.request_stop(
             status=BackgroundThreadStatus.HARD_STOP, global_rank=self.distributed_helper.global_rank
@@ -1235,7 +1270,8 @@ class ContinuousBatchingManager:
         self.background_thread_status.record_fatal_error(error)
         # Communicate to other ranks in the TP group that the group is stopping (they could have not crashed)
         # Since the other processes need to reach the collective, it may take a few seconds to complete.
-        self.distributed_helper.tp_all_reduce_state(0, BackgroundThreadStatus.HARD_STOP)
+        if broadcast:
+            self.distributed_helper.tp_all_reduce_state(0, BackgroundThreadStatus.HARD_STOP)
 
     def _fail_all_remaining_requests(self, error: Exception, batch_processor: ContinuousBatchProcessor | None) -> None:
         """Fail all remaining requests in the input queue and active requests."""
@@ -1356,14 +1392,13 @@ class ContinuousMixin:
             continuous_batching_config=continuous_batching_config,
             workload_hints=workload_hints,
         )
-        if warmup and not manager.warmed_up:
-            # TODO: have a progress bar for the warmup as well, like other inference engine
-            logger.info("Warming up for continuous batching...")
-            start = perf_counter()
-            manager.warmup()
-            logger.info(f"Warming up completed in {perf_counter() - start:.2f}s.")
-        manager.start()
+        # Start is inside the try so a failed or interrupted warmup still stops the manager
         try:
+            # TODO: have a progress bar for the warmup as well, like other inference engine
+            start = perf_counter()
+            manager.start(warmup=warmup)
+            if warmup:
+                logger.info(f"Continuous batching started and warmed up in {perf_counter() - start:.2f}s.")
             yield manager
         finally:
             # This is a dummy log needed for the logs of stop to show. It won't show.

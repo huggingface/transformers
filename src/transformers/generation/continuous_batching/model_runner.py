@@ -276,8 +276,10 @@ class ModelRunner:
             # Switch to the other IO pair if this is async
             if isinstance(self.inputs_and_outputs, ContinuousBatchingAsyncIOs):
                 self.inputs_and_outputs.swap_io_pairs()
-        # Warmup requests pull all sectors into their allocators, so reset the cache toreturn them to the global pool
+        # Warmup requests pull all sectors into their allocators, so reset the cache to return them to the global pool
         self.cache.reset()
+        # The IO buffers still hold the warmup requests
+        self.inputs_and_outputs.reset()
         logger.info(f"Warmup completed in {total_duration:.2f}s")
 
     def run_one_warmup(self, model: nn.Module, num_q_tokens: int, max_kv_read: int | None) -> float:
