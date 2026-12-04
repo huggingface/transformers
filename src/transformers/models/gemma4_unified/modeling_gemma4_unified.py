@@ -175,40 +175,35 @@ class Gemma4UnifiedRMSNorm(nn.Module):
 
 
 class Gemma4UnifiedTextRotaryEmbedding(nn.Module):
-    def __init__(self, config: Gemma4UnifiedTextConfig, device=None):
+    def __init__(self, config: Gemma4UnifiedTextConfig):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
 
         self.config = config
         self.layer_types = sorted(set(config.layer_types))
-        self.rope_init_fns: dict[str, Callable[..., tuple[torch.Tensor, float]]] = {}
-        self.rope_type: dict[str, str] = {}
-
+        self.rope_type = {}
+        self.rope_init_fns = {}  # diff with Gemma3: kept for `_init_weights`
         for layer_type in self.layer_types:
             rope_params = self.config.rope_parameters[layer_type]
             if rope_params is None:
                 continue
 
-            if (rope_type := rope_params["rope_type"]) != "default":
-                rope_init_fn = ROPE_INIT_FUNCTIONS[rope_type]
-            else:
-                rope_init_fn = self.compute_default_rope_parameters
-
+            self.rope_type[layer_type] = rope_params["rope_type"]
+            rope_init_fn: Callable = self.compute_default_rope_parameters
+            if self.rope_type[layer_type] != "default":
+                rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
             self.rope_init_fns[layer_type] = rope_init_fn
-            self.rope_type[layer_type] = rope_type
-
-            # `inv_freq` depends on the head dim, which varies by layer type, so initialise
-            # from a config resolved for this layer type rather than the global one.
+            # diff with Gemma3: the head dim varies by layer type, so use the config resolved for this layer type
             rope_config = config.per_layer_config[layer_type]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(rope_config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(rope_config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: Gemma4UnifiedTextConfig, device=None, layer_type: str | None = None, **kwargs
+        config: Gemma4UnifiedTextConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -230,7 +225,7 @@ class Gemma4UnifiedTextRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
@@ -939,7 +934,7 @@ class Gemma4UnifiedModel(Gemma4UnifiedPreTrainedModel):
 
     # we are filtering the logits/labels so we shouldn't divide the loss based on num_items_in_batch
     accepts_loss_kwargs = False
-    _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
+    _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
 
     def __init__(self, config: Gemma4UnifiedConfig):
         super().__init__(config)
@@ -1225,6 +1220,19 @@ class Gemma4UnifiedModel(Gemma4UnifiedPreTrainedModel):
             attention_mask=input_features_mask.to(audio_outputs.device) if input_features_mask is not None else None,
         )
 
+    def _check_and_adjust_attn_implementation(
+        self, attn_implementation: str | None, is_init_check: bool = False, allow_all_kernels: bool = False
+    ) -> str:
+        if self.config.get_text_config().use_bidirectional_attention == "vision" and is_flash_attention_requested(
+            requested_attention_implementation=attn_implementation
+        ):
+            raise ValueError(
+                f"{self.__class__.__name__} does not support Flash Attention with "
+                "`use_bidirectional_attention='vision'`, as it cannot represent the bidirectional mask over image "
+                "tokens. Use `'sdpa'` (default), `'eager'` or `'flex_attention'`."
+            )
+        return super()._check_and_adjust_attn_implementation(attn_implementation, is_init_check, allow_all_kernels)
+
     @can_return_tuple
     @auto_docstring(custom_intro="Projects video frames into language model space via the unified pipeline.")
     def get_video_features(
@@ -1340,7 +1348,7 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4UnifiedPreTrainedModel, Genera
     _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_gather_output"}
 
-    _supports_flash_attn = False  # Flash Attention drops the bidirectional mask over image tokens
+    _supports_flash_attn = True  # refused below with use_bidirectional_attention="vision" (bidirectional image mask)
     accepts_loss_kwargs = False
     base_model_prefix = "model"
 
@@ -1447,6 +1455,19 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4UnifiedPreTrainedModel, Genera
             audio_outputs=outputs.audio_outputs,
             shared_kv_states=outputs.shared_kv_states,
         )
+
+    def _check_and_adjust_attn_implementation(
+        self, attn_implementation: str | None, is_init_check: bool = False, allow_all_kernels: bool = False
+    ) -> str:
+        if self.config.get_text_config().use_bidirectional_attention == "vision" and is_flash_attention_requested(
+            requested_attention_implementation=attn_implementation
+        ):
+            raise ValueError(
+                f"{self.__class__.__name__} does not support Flash Attention with "
+                "`use_bidirectional_attention='vision'`, as it cannot represent the bidirectional mask over image "
+                "tokens. Use `'sdpa'` (default), `'eager'` or `'flex_attention'`."
+            )
+        return super()._check_and_adjust_attn_implementation(attn_implementation, is_init_check, allow_all_kernels)
 
     @staticmethod
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
