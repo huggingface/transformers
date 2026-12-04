@@ -43,6 +43,7 @@ import copy
 import inspect
 import sys
 import types
+from collections import defaultdict
 from collections.abc import MutableMapping
 from contextlib import contextmanager
 from typing import Any
@@ -84,6 +85,8 @@ class DynamoExporter(HfExporter):
     export_format = ExportFormat.DYNAMO
     config_class = DynamoConfig
     program_suffix = ".pt2"
+    # `torch.export.load` unpickles the program
+    requires_trust_remote_code = True
 
     required_packages = ["torch"]
     min_versions = {"torch": "2.11.0"}
@@ -415,6 +418,7 @@ def _reshaped_vision_attention_forward(
     # Combined `qkv` + `(cos, sin)` rotary + `.proj`
     "transformers.models.qwen2_vl.modeling_qwen2_vl.VisionAttention.forward",
     "transformers.models.qwen2_5_vl.modeling_qwen2_5_vl.Qwen2_5_VLVisionAttention.forward",
+    "transformers.models.llava_onevision1_5.modeling_llava_onevision1_5.LlavaOnevision15VisionAttention.forward",
     "transformers.models.qwen3_vl.modeling_qwen3_vl.Qwen3VLVisionAttention.forward",
     "transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe.Qwen3VLMoeVisionAttention.forward",
     "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5VisionAttention.forward",
@@ -438,6 +442,7 @@ def _reshaped_vision_attention_forward(
     # Separate `_proj` + `(cos, sin)` rotary + `.out_proj` (tuple return)
     "transformers.models.lfm3_vl.modeling_lfm3_vl.Lfm3VlVisionAttention.forward",
     "transformers.models.video_llama_3.modeling_video_llama_3.VideoLlama3VisionAttention.forward",
+    "transformers.models.ovis2_5.modeling_ovis2_5.Ovis2_5VisionAttention.forward",
     "transformers.models.paddleocr_vl.modeling_paddleocr_vl.PaddleOCRVisionAttention.forward",
     "transformers.models.minimax_m3_vl.modeling_minimax_m3_vl.MiniMaxM3VLVisionAttention.forward",
     "transformers.models.inkling2.modeling_inkling2.Inkling2VisionAttention.forward",
@@ -540,12 +545,15 @@ def _flatten_to_context(obj: Any, tensors: list) -> Any:
 
     # --- Generic Python objects (by structural category) ---
     cls = type(obj)
-    if isinstance(obj, dict):  # dict subclasses (OrderedDict, etc.)
-        return {
+    if isinstance(obj, dict):  # dict subclasses (OrderedDict, defaultdict, etc.)
+        ctx = {
             "_t": "map",
             "p": _class_to_path(cls),
             "v": {k: _flatten_to_context(v, tensors) for k, v in obj.items()},
         }
+        if isinstance(obj, defaultdict):
+            ctx["f"] = _flatten_to_context(obj.default_factory, tensors)
+        return ctx
     if isinstance(obj, (tuple, list, set, frozenset)):  # sequences/sets incl. NamedTuple
         return {
             "_t": "seq",
@@ -600,7 +608,10 @@ def _unflatten_from_context(ctx: Any, tensors: list) -> Any:
     # --- Generic Python objects ---
     if t == "map":
         cls = _path_to_class(ctx["p"])
-        return cls({k: _unflatten_from_context(v, tensors) for k, v in ctx["v"].items()})
+        items = {k: _unflatten_from_context(v, tensors) for k, v in ctx["v"].items()}
+        if "f" in ctx:
+            return cls(_unflatten_from_context(ctx["f"], tensors), items)
+        return cls(items)
     if t == "seq":
         cls = _path_to_class(ctx["p"])
         items = [_unflatten_from_context(i, tensors) for i in ctx["v"]]

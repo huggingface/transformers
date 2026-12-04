@@ -13,8 +13,10 @@
 # limitations under the License.
 """PyTorch Qwen3-VL model."""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
@@ -27,10 +29,15 @@ from ...configuration_utils import PreTrainedConfig
 from ...image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD, PILImageResampling, SizeDict
 from ...masking_utils import create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
+from ...modeling_outputs import (
+    BaseModelOutputWithPast,
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_rope_utils import RopeParameters
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
-from ...processing_utils import ProcessingKwargs, Unpack, VideosKwargs
+from ...processing_utils import _UNMARKED, ProcessingKwargs, ProcessorMixin, Unpack, VideosKwargs
 from ...utils import auto_docstring, is_torchvision_available, logging
 from ...utils.deprecation import deprecate_attr, deprecate_kwarg
 from ...utils.generic import (
@@ -142,6 +149,7 @@ class Qwen3VLTextConfig(PreTrainedConfig):
 
     model_type = "qwen3_vl_text"
     base_config_key = "text_config"
+    base_model_tp_plan = {"embed_tokens": "embedding_rowwise"}
     default_theta = 500000.0
     ignore_keys_at_rope_validation = {"mrope_section", "mrope_interleaved"}
 
@@ -193,7 +201,6 @@ class Qwen3VLConfig(PreTrainedConfig):
         "vision_config": Qwen3VLVisionConfig,
         "text_config": Qwen3VLTextConfig,
     }
-    keys_to_ignore_at_inference = ["cache"]
 
     text_config: dict | PreTrainedConfig | None = None
     vision_config: dict | PreTrainedConfig | None = None
@@ -275,10 +282,8 @@ class Qwen3VLTextRotaryEmbedding(Qwen2_5_VLRotaryEmbedding):
         super().__init__()
         self.mrope_section = config.rope_parameters.get("mrope_section", [24, 20, 20])
 
-    def compute_default_rope_parameters(
-        config: Qwen3VLTextConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
-        return super().compute_default_rope_parameters(config, device, **kwargs)
+    def compute_default_rope_parameters(config: Qwen3VLTextConfig, **kwargs) -> tuple[torch.Tensor, float]:
+        return super().compute_default_rope_parameters(config, **kwargs)
 
     def recomposition_frequencies(self, freq):
         """
@@ -399,7 +404,7 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
         self.interpolation_align_corners = True
         self.interpolation_mode = "bilinear"
 
-        self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(config)
+        self.rotary_emb = Qwen3VLVisionRotaryEmbedding(config)
 
         self.blocks = nn.ModuleList([Qwen3VLVisionBlock(config) for _ in range(config.depth)])
         self.merger = Qwen3VLVisionPatchMerger(
@@ -451,7 +456,7 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
         hidden_states = self.patch_embed(hidden_states)
         pos_embeds = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
         hidden_states = hidden_states + pos_embeds.to(hidden_states.dtype)
-        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         seq_len, _ = hidden_states.size()
         hidden_states = hidden_states.reshape(seq_len, -1)
@@ -680,7 +685,7 @@ class Qwen3VLModel(Qwen2VLModel):
         mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPast:
+    ) -> tuple | MultimodalBaseModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -773,7 +778,9 @@ class Qwen3VLModel(Qwen2VLModel):
             **kwargs,
         )
 
-        return outputs
+        return MultimodalBaseModelOutputWithPast(
+            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
+        )
 
 
 class Qwen3VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
@@ -802,7 +809,7 @@ class Qwen3VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | CausalLMOutputWithPast:
+    ) -> tuple | MultimodalCausalLMOutputWithPast:
         r"""
         Example:
 
@@ -867,12 +874,14 @@ class Qwen3VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return CausalLMOutputWithPast(
+        return MultimodalCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
         )
 
 
@@ -931,6 +940,36 @@ class Qwen3VLProcessor(Qwen2VLProcessor):
             video_placeholder += f"<{curr_time:.1f} seconds>"
             video_placeholder += self.vision_start_token + self.video_token * frame_seqlen + self.vision_end_token
         return video_placeholder
+
+    def get_text_with_replacements(
+        self,
+        text: list[str],
+        images_replacements: list[str] = [],
+        videos_replacements: list[str] = [],
+        audio_replacements: list[str] = [],
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        # `replace_video_token` already wraps every frame in `<|vision_start|>...<|vision_end|>`, so collapse the chat
+        # template's outer wrapper into a bare video token to avoid an extra vision start/end pair around all frames
+        wrapper = self.vision_start_token + self.video_token + self.vision_end_token
+        pattern = re.compile(_UNMARKED + re.escape(wrapper) if len(videos_replacements) > 0 else r"(?!)")
+        wrapper_starts = [{m.start() for m in pattern.finditer(sample)} for sample in text]
+        text = [pattern.sub(self.video_token, sample) for sample in text]
+        text, batch_offsets = ProcessorMixin.get_text_with_replacements(
+            self, text, images_replacements, videos_replacements, audio_replacements
+        )
+
+        # Map the spans back to the uncollapsed text, which is what `return_assistant_tokens_mask` aligns against
+        removed = len(wrapper) - len(self.video_token)
+        for starts, offsets in zip(wrapper_starts, batch_offsets):
+            shift = 0
+            for offset in offsets:
+                start, end = offset["span"]
+                is_wrapper = start + shift in starts
+                offset["span"] = (start + shift, end + shift + removed * is_wrapper)
+                if is_wrapper:
+                    offset["text"] = wrapper
+                    shift += removed
+        return text, batch_offsets
 
     def _calculate_timestamps(self, indices: list[int] | np.ndarray, video_fps: float, merge_size: int = 2):
         if not isinstance(indices, list):
@@ -1009,6 +1048,7 @@ class Qwen3VLVideoProcessor(Qwen2VLVideoProcessor):
         factor: int,
         temporal_factor: int,
         cap_pixels_per_frame: bool | None = None,
+        max_video_tokens: int | None = None,
         **kwargs,
     ) -> "torch.Tensor":
         """Resize dynamically based on input video aspect ratio."""
@@ -1019,7 +1059,8 @@ class Qwen3VLVideoProcessor(Qwen2VLVideoProcessor):
         max_pixels = size.longest_edge
         if cap_pixels_per_frame:
             # per-frame pixels are capped at `max_video_tokens` patches or the budget's even share per frame
-            frame_cap = self.max_video_tokens * factor * factor
+            max_video_tokens = self.max_video_tokens if max_video_tokens is None else max_video_tokens
+            frame_cap = max_video_tokens * factor * factor
             pixels_per_frame = max(min(frame_cap, size.longest_edge // num_frames), int(size.shortest_edge * 1.05))
             max_pixels = pixels_per_frame * num_frames
 
@@ -1056,19 +1097,21 @@ class Qwen3VLVideoProcessor(Qwen2VLVideoProcessor):
         Returns:
             `int`: Number of video patches per video.
         """
-        videos_kwargs = videos_kwargs if videos_kwargs is not None else {}
-        size = videos_kwargs.get("size", None) or self.size
+        videos_kwargs = self._merge_and_standardize_kwargs(**(videos_kwargs or {}))
+        size = videos_kwargs["size"]
         min_pixels = size["shortest_edge"]
         max_pixels = size["longest_edge"]
-        patch_size = videos_kwargs.get("patch_size", None) or self.patch_size
-        merge_size = videos_kwargs.get("merge_size", None) or self.merge_size
-        temporal_patch_size = videos_kwargs.get("temporal_patch_size", None) or self.temporal_patch_size
-        cap_pixels_per_frame = videos_kwargs.get("cap_pixels_per_frame", None) or self.cap_pixels_per_frame
+        patch_size = videos_kwargs["patch_size"]
+        merge_size = videos_kwargs["merge_size"]
+        temporal_patch_size = videos_kwargs["temporal_patch_size"]
+        cap_pixels_per_frame = videos_kwargs["cap_pixels_per_frame"]
 
         factor = patch_size * merge_size
         if cap_pixels_per_frame:
             # Keep the count in sync with `resize` when the per-frame cap is active.
-            frame_cap = self.max_video_tokens * factor * factor
+            max_video_tokens = videos_kwargs["max_video_tokens"]
+            max_video_tokens = self.max_video_tokens if max_video_tokens is None else max_video_tokens
+            frame_cap = max_video_tokens * factor * factor
             pixels_per_frame = max(min(frame_cap, max_pixels // num_frames), int(min_pixels * 1.05))
             max_pixels = pixels_per_frame * num_frames
 

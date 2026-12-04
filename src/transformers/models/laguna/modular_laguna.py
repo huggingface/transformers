@@ -36,9 +36,9 @@ from ...utils.generic import TransformersKwargs, no_inherit_decorator
 from ..afmoe.modeling_afmoe import AfmoeAttention
 from ..gemma3.modeling_gemma3 import Gemma3RotaryEmbedding
 from ..glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteDecoderLayer
-from ..llama.modeling_llama import LlamaModel, eager_attention_forward
+from ..llama.modeling_llama import LlamaModel, LlamaRMSNorm, eager_attention_forward
 from ..qwen2_moe.configuration_qwen2_moe import Qwen2MoeConfig
-from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeForCausalLM, Qwen2MoeMLP, Qwen2MoePreTrainedModel, Qwen2MoeRMSNorm
+from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeForCausalLM, Qwen2MoeMLP, Qwen2MoePreTrainedModel
 from ..qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTopKRouter, apply_rotary_pos_emb
 from ..qwen3_moe.modeling_qwen3_moe import Qwen3MoeExperts, Qwen3MoeSparseMoeBlock
 
@@ -90,9 +90,6 @@ class LagunaConfig(Qwen2MoeConfig):
         "layers.*.mlp.gate_proj": "colwise",
         "layers.*.mlp.up_proj": "colwise",
         "layers.*.mlp.down_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -180,16 +177,16 @@ class LagunaConfig(Qwen2MoeConfig):
             )
 
 
-class LagunaRMSNorm(Qwen2MoeRMSNorm):
+class LagunaRMSNorm(LlamaRMSNorm):
     pass
 
 
 class LagunaRotaryEmbedding(Gemma3RotaryEmbedding):
-    def __init__(self, config: LagunaConfig, device=None):
+    def __init__(self, config: LagunaConfig):
         super().__init__(config)
 
     def compute_default_rope_parameters(
-        config: LagunaConfig, device=None, layer_type: str | None = None, **kwargs
+        config: LagunaConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -213,7 +210,7 @@ class LagunaRotaryEmbedding(Gemma3RotaryEmbedding):
 
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
 
 class LagunaMLP(Qwen2MoeMLP):
@@ -360,7 +357,6 @@ class LagunaDecoderLayer(Glm4MoeLiteDecoderLayer):
 
 
 class LagunaPreTrainedModel(Qwen2MoePreTrainedModel):
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, LagunaTopKRouter):

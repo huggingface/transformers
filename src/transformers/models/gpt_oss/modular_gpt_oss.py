@@ -38,7 +38,7 @@ from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..llama.modeling_llama import (
     LlamaDecoderLayer,
     LlamaPreTrainedModel,
-    LlamaRMSNorm,
+    LlamaRotaryEmbedding,
     repeat_kv,
 )
 from ..mixtral.modeling_mixtral import (
@@ -47,20 +47,16 @@ from ..mixtral.modeling_mixtral import (
     MixtralForTokenClassification,
     MixtralModel,
 )
-from ..qwen2.modeling_qwen2 import Qwen2Attention, Qwen2RotaryEmbedding
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
+from ..qwen2.modeling_qwen2 import Qwen2Attention
 from .configuration_gpt_oss import GptOssConfig
 
 
 logger = logging.get_logger(__name__)
 
 
-class GptOssRMSNorm(LlamaRMSNorm):
-    def forward(self, hidden_states):
-        input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return (self.weight * hidden_states).to(input_dtype)  # main diff with Llama
+class GptOssRMSNorm(Olmo2RMSNorm):
+    pass
 
 
 @use_experts_implementation(is_concatenated=False, is_transposed=True, has_bias=True)
@@ -128,7 +124,6 @@ class GptOssTopKRouter(nn.Module):
         return router_logits, router_scores, router_indices
 
 
-@use_kernel_forward_from_hub("MegaBlocksMoeMLP")
 class GptOssMLP(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -144,8 +139,7 @@ class GptOssMLP(nn.Module):
         return hidden_states, router_scores
 
 
-class GptOssRotaryEmbedding(Qwen2RotaryEmbedding):
-    @torch.no_grad()
+class GptOssRotaryEmbedding(LlamaRotaryEmbedding):
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -153,7 +147,7 @@ class GptOssRotaryEmbedding(Qwen2RotaryEmbedding):
         cos = emb.cos() * self.attention_scaling
         sin = emb.sin() * self.attention_scaling
 
-        return cos.to(x.dtype), sin.to(x.dtype)
+        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
 def _apply_rotary_emb(
@@ -325,7 +319,6 @@ class GptOssPreTrainedModel(LlamaPreTrainedModel):
         "attentions": GptOssAttention,
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
         std = self.config.initializer_range
