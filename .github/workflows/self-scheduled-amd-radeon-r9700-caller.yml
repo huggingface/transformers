@@ -1,0 +1,104 @@
+name: Self-hosted runner scale set (AMD radeon-r9700 scheduled CI caller)
+
+# gfx1201 (AMD Radeon AI Pro R9700) daily CI, same shape as the Strix Halo / MI300 callers.
+# The DevLab Dispatch pool is label-addressed, so we pass runs_on (the label set) instead
+# of runner_group for runner selection; runner_group is kept only as the report gpu_name.
+#
+# Do not pin the reusable to a SHA: AMD runner groups only route jobs for workflows
+# referenced at @main (a SHA makes jobs wait for a runner until the 24h timeout).
+
+on:
+  workflow_run:
+    workflows: ["Self-hosted runner (AMD scheduled CI caller)"]
+    branches: ["main"]
+    types: [completed]
+  push:
+    branches:
+      - run_amd_scheduled_ci_caller*
+  workflow_dispatch:
+    inputs:
+      prev_workflow_run_id:
+        description: 'previous workflow run id to compare'
+        type: string
+        required: false
+        default: ""
+      other_workflow_run_id:
+        description: 'other workflow run id to compare'
+        type: string
+        required: false
+        default: ""
+
+
+# Used for `push` to easily modify the target workflow runs to compare against
+env:
+    prev_workflow_run_id: ""
+    other_workflow_run_id: ""
+
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    permissions: {}
+    name: Setup
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Setup
+        env:
+          prev_workflow_run_id: ${{ inputs.prev_workflow_run_id || env.prev_workflow_run_id }}
+          other_workflow_run_id: ${{ inputs.other_workflow_run_id || env.other_workflow_run_id }}
+        run: |
+          mkdir "setup_values"
+          echo "$prev_workflow_run_id" > "setup_values/prev_workflow_run_id.txt"
+          echo "$other_workflow_run_id" > "setup_values/other_workflow_run_id.txt"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: setup_values
+          path: setup_values
+
+  model-ci:
+    name: Model CI
+    uses: huggingface/hf-workflows/.github/workflows/transformers_amd_ci_scheduled_arc_scale_set.yaml@main
+    with:
+      job: run_models_gpu
+      slack_report_channel: "#amd-hf-ci"
+      # DevLab Dispatch is label-addressed; runner_group kept only as the report gpu_name.
+      runner_group: radeon-r9700
+      runs_on: '["self-hosted", "Linux", "devlab-dispatch", "radeon-r9700"]'
+      machine_types: '["1gpu"]'
+      hf_cache_dir: /mnt/scratch/cache/hf
+      docker: huggingface/transformers-pytorch-amd-gpu-gfx1201
+      ci_event: Scheduled CI (AMD) - radeon-r9700
+      report_repo_id: optimum-amd/transformers_daily_ci_radeon_r9700
+      # Base skip list (big checkpoints + the flex-attention segfault) plus the gfx1201
+      # test-level skips measured on the R9700 (#50192). --timeout is pytest-timeout's cap.
+      pytest_k: >-
+        not test_flex_attention_with_grads
+        and not AriaForConditionalGenerationIntegrationTest
+        and not Cohere2IntegrationTest and not Cohere2MoeIntegrationTest
+        and not DeepseekV32IntegrationTest and not DeepseekV4IntegrationTest
+        and not DeepseekV4FlashIntegrationTest and not DeepseekV4FlashBaseIntegrationTest
+        and not Ernie4_5_VLMoeIntegrationTest and not Exaone4_5_IntegrationTest
+        and not Glm4MoeIntegrationTest and not Glm4vMoeIntegrationTest
+        and not HunYuanMoEV1IntegrationTest and not HyperCLOVAXVisionV2IntegrationTest
+        and not KimiLinearIntegrationTest and not Llama4IntegrationTest
+        and not LongcatFlashIntegrationTest and not MiniMaxM3VLIntegrationTest
+        and not Mistral4IntegrationTest and not NemotronH_Omni_Reasoning_V3IntegrationTest
+        and not PhimoeIntegrationTest and not Qwen3MoeIntegrationTest
+        and not Qwen3OmniModelIntegrationTest and not Qwen3VLMoeIntegrationTest
+        and not SeedOssIntegrationTest and not test_cwm_sliding_window_long_sequence
+        and not DeepseekV2IntegrationTest and not DiffusionGemmaIntegrationTest
+        and not Exaone4IntegrationTest
+        and not (LlavaForConditionalGenerationIntegrationTest and not VideoLlava and not VipLlava)
+        and not Mistral3IntegrationTest and not MuseGlimmerIntegrationTest
+        and not (GemmaIntegrationTest and test_model_7b_fp16)
+        and not (Gemma2IntegrationTest and (test_model_9b_fp16 or test_model_9b_pipeline_bf16))
+        and not ((Glm4vIntegrationTest or Glm46VIntegrationTest) and (test_small_model_integration_test_batch_wo_image or test_small_model_integration_test_expand))
+        and not (Mamba2IntegrationTest and test_simple_generate)
+        and not (Qwen2MoeIntegrationTest and test_speculative_generation)
+      extra_pytest_args: "--timeout=1200 --timeout-method=signal"
+      commit_sha: ${{ github.event.workflow_run.head_sha || github.sha }}
+    secrets: inherit
