@@ -313,7 +313,7 @@ class ErgoExpertNorm(nn.Module):
         return (normalized * weight[expert_ids]).to(hidden_states.dtype)
 
 
-@use_experts_implementation(has_gate=False, is_transposed=True, has_post_expert_norm=True)
+@use_experts_implementation(has_gate=False, is_transposed=True)
 class ErgoExperts(nn.Module):
     def __init__(self, config: ErgoConfig) -> None:
         super().__init__()
@@ -344,12 +344,9 @@ class ErgoExperts(nn.Module):
             proj_out[token_idx, top_k_pos] = current_hidden_states @ self.down_proj[expert_idx]
 
         expert_ids = top_k_index.reshape(-1).clamp(max=self.num_experts - 1)
-        proj_out = self._apply_post_expert_norm(proj_out.view(num_tokens * num_top_k, -1), expert_ids)
+        proj_out = self.post_expert_norm(proj_out.view(num_tokens * num_top_k, -1), expert_ids)
         final_hidden_states = (proj_out.view(num_tokens, num_top_k, -1) * top_k_weights.unsqueeze(-1)).sum(1)
         return final_hidden_states.to(hidden_states.dtype)
-
-    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-        return self.post_expert_norm(proj_out, expert_ids)
 
 
 class ErgoLinearWithFP32Output(nn.Linear):
