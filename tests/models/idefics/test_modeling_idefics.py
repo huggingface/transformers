@@ -802,7 +802,7 @@ class IdeficsForVisionText2TextTest(IdeficsModelTest, GenerationTesterMixin, uni
             set_config_for_less_flaky_test(config)
 
             # Ensure left padding in the mask because otherwise position ids will
-            # not be consecutive. Randomly mask leftmost tokens
+            # not be consecutive. Mask the first token (first row) or the first 2 tokens (other rows)
             if (
                 (attention_mask := inputs.get("attention_mask")) is not None
                 and attention_mask.ndim == 2
