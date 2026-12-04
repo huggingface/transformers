@@ -5,8 +5,9 @@ name: vLLM Integration Tests (GPU)
 
 on:
   schedule:
-    # Run every night at 3 AM UTC
-    - cron: "0 3 * * *"
+    # Temporarily running once a week (Sunday, 3 AM UTC) to observe its behavior compared to the CPU version + avoid
+    # exhausting the g5 runners
+    - cron: "0 3 * * 0"
   workflow_dispatch:
   push:
     branches:
@@ -1068,7 +1069,7 @@ jobs:
           TRANSFORMERS_COMMIT_DATE=$(TZ=UTC git -c safe.directory='*' -C transformers log -1 --format=%cd --date=format-local:'%Y/%m/%d %H:%M:%S UTC' || true)
           python3 transformers/utils/ci_report_notify.py \
             --reports-dir ./vllm-ci-reports \
-            --hub-repo hf-internal-testing/TODO_GPU_REPO \
+            --hub-repo hf-internal-testing/transformers_vllm_ci_gpu \
             --slack-channel "#transformers-ci-vllm" \
             --commit "vllm=vllm-project/vllm@$VLLM_COMMIT" \
             --commit-date "transformers=$TRANSFORMERS_COMMIT_DATE" \
