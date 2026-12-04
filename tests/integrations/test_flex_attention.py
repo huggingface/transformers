@@ -17,7 +17,7 @@ import unittest
 from transformers.testing_utils import (
     is_torch_available,
     require_flex_attention,
-    require_torch_accelerator,
+    require_torch_gpu,
     torch_device,
 )
 
@@ -30,17 +30,13 @@ if is_torch_available():
 
 
 @require_flex_attention
-@require_torch_accelerator
+@require_torch_gpu
 class FlexAttentionForwardTest(unittest.TestCase):
     def test_head_dim_512_forward_and_backward(self):
-        # Gemma 4 global layers use head_dim 512, where the default flex block sizes fault on Blackwell. The 32-row
-        # blocks only apply on Hopper and datacenter Blackwell, elsewhere flex attention keeps the default blocks
-        if (
-            torch_device != "cuda"
-            or torch.version.hip is not None
-            or torch.cuda.get_device_capability()[0] not in (9, 10)
-        ):
-            self.skipTest("The 32-row blocks only apply on Hopper and datacenter Blackwell GPUs")
+        # Gemma 4 global layers use head_dim 512, where the default flex block sizes fault on Blackwell and need more
+        # shared memory than consumer GPUs have
+        if torch.version.hip is not None:
+            self.skipTest("The 32-row blocks only apply on CUDA, ROCm keeps the default blocks")
         torch.manual_seed(0)
         batch_size, num_heads, num_kv_heads, seq_len, head_dim = 1, 8, 2, 1024, 512
         query = torch.randn(batch_size, num_heads, seq_len, head_dim, device=torch_device, dtype=torch.bfloat16)
