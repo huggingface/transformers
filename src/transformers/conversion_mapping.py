@@ -2869,6 +2869,7 @@ def get_model_conversion_mapping(
     model: PreTrainedModel,
     key_mapping: dict[str, str] | None = None,
     add_legacy: bool = True,
+    mapping: list[WeightTransform] | None = None,
 ) -> list[WeightTransform]:
     """
     Collect the ordered list of weight transforms for `model` (used during
@@ -2880,10 +2881,17 @@ def get_model_conversion_mapping(
     sub-module is processed, both its class name and `model_type` are marked
     seen to prevent `XForY` / `XModel` pairs from applying the same mapping
     twice via different lookup paths.
+
+    Args:
+        mapping: If provided, returned as-is — the model's own mapping is skipped. GGUF
+            checkpoints use this to supply their architecture-specific converters.
     """
     from .modeling_utils import PreTrainedModel
 
     # note: this function is used in PEFT, so changing the API requires coordination
+    if mapping is not None:
+        return list(mapping)
+
     weight_conversions = []
 
     # Load models with explicit, user-provided key mapping

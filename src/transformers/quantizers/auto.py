@@ -538,12 +538,10 @@ class MixQuantizationQuantizer(HfQuantizer):
         self.matched.add(pattern)  # a pattern no name ever resolves to names no module, see `postprocess_model`
         return quantizer
 
+    # TODO: remove once every method works through weight_converter
     def update_weight_conversions(self, weight_conversions, model):
         """Rename a plan written in the checkpoint's module names, and add each format's own converters, for the params
         that no model converter matches (a serialized companion is one of them, e.g. `…q_proj.weight_scale_inv`)."""
-        # TODO: remove update_weight_conversions entirely once every method works through weight_converter
-        if self.quantizer is not None:
-            return self.quantizer.update_weight_conversions(weight_conversions, model)
         self.map_module_to_quantizer(model, weight_conversions)
         return [weight_conversions]
 

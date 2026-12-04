@@ -4457,7 +4457,8 @@ class PreTrainedModel(
         dtype_plan = model._get_dtype_plan(dtype)
 
         # Obtain the weight conversion mapping for this model if any are registered and apply to all submodels recursively
-        weight_conversions = get_model_conversion_mapping(model, key_mapping)
+        gguf_mapping = hf_quantizer.quantizer.mapping if gguf_file else None
+        weight_conversions = get_model_conversion_mapping(model, key_mapping, mapping=gguf_mapping)
 
         if distributed_config is not None:
             model = cls.maybe_distribute_model(model, distributed_config, mesh_manager)

@@ -145,6 +145,19 @@ class GgufHfQuantizer(HfQuantizer):
         if not self.supported:
             return
         self.mapping = get_gguf_conversion_mapping(self.header.architecture, model.config)
+        # Keys no converter claims get a bare one — the load op is attached by weight_converter later
+        from ..integrations.gguf.utils import get_unconverted_keys
+        unconverted = get_unconverted_keys(self.mapping, self.header)
+        if unconverted:
+            from ..core_model_loading import WeightConverter, _IdentityOp
+            import re
+            self.mapping = self.mapping + [
+                WeightConverter(
+                    source_patterns=[f"({re.escape(name)})" for name in unconverted],
+                    target_patterns=[r"\1"],
+                    operations=[_IdentityOp()],  # placeholder — weight_converter adds the real load op
+                )
+            ]
         self.quantized, packable, self.input_permutations = get_gguf_plan(self.header, self.mapping)
         if self.quantization_config.dequantize:
             return
@@ -185,28 +198,6 @@ class GgufHfQuantizer(HfQuantizer):
         """
         from ..integrations.gguf.gguf_conversion_mapping import GgufDequantize
         return {"dequantize": GgufDequantize, "deserialize": GgufDequantize}
-
-    def update_weight_conversions(self, weight_conversions, model):
-        """Swap in this file's conversions, dropping the model's own.
-
-        The model's describe a safetensors checkpoint, and match nothing in a GGUF.
-        """
-        if not self.supported:
-            return weight_conversions
-        # The load op is attached by weight_converter per param — no manual op insertion here
-        from ..integrations.gguf.utils import get_unconverted_keys
-        unconverted = get_unconverted_keys(self.mapping, self.header)
-        if unconverted:
-            from ..core_model_loading import WeightConverter, _IdentityOp
-            import re
-            return self.mapping + [
-                WeightConverter(
-                    source_patterns=[f"({re.escape(name)})" for name in unconverted],
-                    target_patterns=[r"\1"],
-                    operations=[_IdentityOp()],  # placeholder: weight_converter adds the real load op
-                )
-            ]
-        return self.mapping
 
     def param_needs_quantization(self, model, param_name: str, **kwargs) -> bool:
         return False
