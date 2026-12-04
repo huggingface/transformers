@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import numpy as np
 import torch
 
 from .cache_allocator import CacheAllocator
@@ -182,14 +183,13 @@ class FullAttentionCacheAllocator(CacheAllocator):
             physical_indices.extend(range(physical_start + local_start, physical_start + local_end))
         return physical_indices
 
-    def fill_block_table(
-        self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
-    ) -> None:
-        """Fills the request's row of the kernel block table: the first page of each block in the row's page array,
-        the layer's shift being applied through the view the kernel reads."""
+    def fill_block_table(self, request_id: str, past_length: int, query_length: int, block_table: np.ndarray) -> None:
+        """Fills the request's row of the kernel block table, through numpy on the host: the first page of each block in
+        the row's page array, the layer's shift being applied through the view the kernel reads."""
         block_ids = self.block_table[request_id]
-        entries = torch.tensor(block_ids, dtype=block_table.dtype) * (len(self.rows) * self.pages_per_block)
-        block_table[: len(block_ids)].copy_(entries, non_blocking=True)
+        row = block_table[: len(block_ids)]
+        row[:] = block_ids
+        row *= len(self.rows) * self.pages_per_block
 
     # ________________________________________________ RUNTIME UPDATE ________________________________________________ #
 
