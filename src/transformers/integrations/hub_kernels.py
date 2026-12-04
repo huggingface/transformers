@@ -99,6 +99,12 @@ _PACKAGE_SUPPORTED_DEVICES = {
     "mamba_ssm": ("cuda",),
 }
 
+# Kwargs not supported by the original function but the hub kernels only
+_PACKAGE_NOT_SUPPORTED_KWARGS = {
+    # package: ((kwarg, default), ...)
+    "causal_conv1d": (("dilation", 1),),
+}
+
 
 if is_kernels_available():
     from kernels import (
@@ -144,17 +150,18 @@ if is_kernels_available():
         # NOTE:   Every entry here has to be compatible with torch compile otherwise it is not added to the list
         # REASON: We cannot just swap kernels implementations during runtime (e.g. a simple forward)
         _KERNEL_MAPPING: dict[str, dict[Device | str, LayerRepository | dict[Mode, LayerRepository]]] = {
-            "EsmFold2TriangleMultiplication": {
-                "cuda": {
-                    Mode.INFERENCE: LayerRepository(
-                        repo_id="biohub/esmfold2-trimul",
-                        layer_name="EsmFold2TriangleMultiplication",
-                        revision="ab10a577bf38f385871eb9fc7c916ceadf3089a5",
-                        trust_remote_code=True,
-                    ),
-                },
-            },
-            # GB10/SM121 GDN fast path; dense and MoE share it
+            # TODO: No raise on bwd attempts  # noqa: NC001, NC002
+            # "EsmFold2TriangleMultiplication": {
+            #    "cuda": {
+            #        Mode.INFERENCE: LayerRepository(
+            #            repo_id="biohub/esmfold2-trimul",
+            #            layer_name="EsmFold2TriangleMultiplication",
+            #            revision="ab10a577bf38f385871eb9fc7c916ceadf3089a5",
+            #            trust_remote_code=True,
+            #        ),
+            #    },
+            # },
+            # GB10/SM121 GDN fast path
             "Qwen3_5GatedDeltaNet": {
                 Device(
                     type="cuda",
@@ -162,7 +169,7 @@ if is_kernels_available():
                 ): LayerRepository(
                     repo_id="Atlas-Inference/gdn",
                     layer_name="Qwen3_5GatedDeltaNet",
-                    revision="531ae679ab5c13a3bf49607e1b6e6459300772e9",
+                    revision="7f064fcd95d78738918f1f52894699e6566249c3",
                     trust_remote_code=True,  # TODO: remove when publisher is trusted
                 ),
                 # AMD Strix Halo (gfx1151 / capability 11.5)
@@ -172,7 +179,7 @@ if is_kernels_available():
                 ): LayerRepository(
                     repo_id="Atlas-Inference/gdn",
                     layer_name="Qwen3_5GatedDeltaNet",
-                    revision="13462bf5e936315f341204ae06bf09068392d227",
+                    revision="296e5199b15ea4f61458223ab3c38d85c5e68241",
                     trust_remote_code=True,  # TODO: remove when publisher is trusted
                 ),
             },
@@ -210,7 +217,7 @@ if is_kernels_available():
         # Mamba: linear attn mamba modules
         add_kernels_community_layers(
             "mamba-ssm",
-            version=5,
+            version=7,
             entries=[
                 (name, name, ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE))
                 for name in (
@@ -237,14 +244,14 @@ if is_kernels_available():
         # Activation functions
         add_kernels_community_layers(
             "activation",
-            version=1,
+            version=2,
             entries=[
-                ("FastGELU", "FastGELU", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("QuickGELU", "QuickGELU", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("NewGELU", "NewGELU", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("SiLU", "Silu", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("GeLU", "Gelu", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
-                ("GeluTanh", "GeluTanh", ("cuda", "rocm", "xpu"), (Mode.INFERENCE,)),
+                ("FastGELU", "FastGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("QuickGELU", "QuickGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("NewGELU", "NewGELU", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("SiLU", "Silu", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("GeLU", "Gelu", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
+                ("GeluTanh", "GeluTanh", ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE)),
             ],
         )
 
@@ -253,7 +260,7 @@ if is_kernels_available():
         aiter_rope = build_kernels_community_layer("aiter-rope", layer_name="apply_rotary_transformers", version=3)
         _KERNEL_MAPPING["rotary_pos_emb"] = {
             **for_devices_and_modes(("cuda", "xpu"), (Mode.TRAINING, Mode.INFERENCE), rope),
-            **for_devices_and_modes(("rocm",), (Mode.INFERENCE,), aiter_rope),
+            **for_devices_and_modes(("rocm",), (Mode.TRAINING, Mode.INFERENCE), aiter_rope),
         }
 
         # Deformable Attention
@@ -261,6 +268,22 @@ if is_kernels_available():
             "deformable-detr", layer_name="MultiScaleDeformableAttention", version=2
         )
         _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {"cuda": deformable_attn, "rocm": deformable_attn}
+
+        add_kernels_community_layers(
+            "weathernext2-banded-attention",
+            version=4,
+            entries=[
+                (name, name, ("cuda", "rocm", "xpu"), (Mode.INFERENCE,))
+                for name in (
+                    "WeatherNext2Attention",
+                    "WeatherNext2MeshEncoder",
+                    "WeatherNext2ConditionedMlp",
+                    "WeatherNext2GridToMesh",
+                    "WeatherNext2MeshToGrid",
+                    "WeatherNext2ForecastHead",
+                )
+            ],
+        )
 
         # Update every kernel for compile compatibility
         for devices in _KERNEL_MAPPING.values():
@@ -333,7 +356,7 @@ else:
 _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "finegrained-fp8": {"repo_id": "kernels-community/finegrained-fp8", "version": 4},
     "deep-gemm": {"repo_id": "kernels-community/deep-gemm", "version": 2},
-    "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "revision": "ep-support"},
+    "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "version": 4},
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
 }
 
@@ -584,6 +607,7 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
         # A boolean to track if the implementation is new, i.e. not the original torch function
         is_new_implementation = implementation is not torch_function
         supported_devices = _PACKAGE_SUPPORTED_DEVICES.get(package) if is_new_implementation else None
+        unsupported_kwargs = _PACKAGE_NOT_SUPPORTED_KWARGS.get(package, ()) if is_new_implementation else ()
 
         @functools.wraps(torch_function)
         def wrapped(*args, **kwargs):
@@ -594,25 +618,28 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
             # Original packages only run on some devices, so inputs on any other device (e.g. CPU) use the torch path
             device_type = get_input_device_type(args, kwargs) if supported_devices is not None else None
             unsupported_device = device_type is not None and device_type not in supported_devices
+            # Fall back to the torch implementation if the original package does not support the requested arguments
+            unsupported_args = any(kwargs.get(name, default) != default for name, default in unsupported_kwargs)
+            unsupported_new_implementation = unsupported_device or unsupported_args
 
-            if (not is_new_implementation or unsupported_device) and (
+            if (not is_new_implementation or unsupported_new_implementation) and (
                 kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None
             ):
                 distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
                 raise ValueError(
                     f"`{func_name}` can't keep packed sequences apart without `{distribution}`, which is either not "
-                    "installed or doesn't support the device of the inputs."
+                    "installed or doesn't support the device or the arguments of the inputs."
                 )
 
-            if (not is_new_implementation or unsupported_device) and not is_torchdynamo_compiling():
+            if (not is_new_implementation or unsupported_new_implementation) and not is_torchdynamo_compiling():
                 distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
                 logger.warning_once(
                     f"`{func_name}` is falling back to its reference PyTorch implementation because "
-                    f"`{distribution}` is either not installed or doesn't support the device of the inputs. This is "
-                    "correct but much slower."
+                    f"`{distribution}` is either not installed or doesn't support the device or the arguments of the "
+                    "inputs. This is correct but much slower."
                 )
 
-            if unsupported_device:
+            if unsupported_new_implementation:
                 return torch_function(*args, **kwargs)
 
             kwargs = {k: v for k, v in kwargs.items() if k in applicable_params}
