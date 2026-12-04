@@ -81,10 +81,6 @@ class Qwen2AudioForConditionalGenerationModelTest(ALMModelTest, unittest.TestCas
     model_tester_class = Qwen2AudioModelTester
     pipeline_model_mapping = {"any-to-any": Qwen2AudioForConditionalGeneration} if is_torch_available() else {}
 
-    @unittest.skip(reason="inputs_embeds is the audio-fused path; can't match raw token-only embeddings.")
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
-
 
 @require_torch
 @require_librosa
