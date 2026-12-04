@@ -541,11 +541,11 @@ class MixQuantizationQuantizer(HfQuantizer):
     def update_weight_conversions(self, weight_conversions, model):
         """Rename a plan written in the checkpoint's module names, and add each format's own converters, for the params
         that no model converter matches (a serialized companion is one of them, e.g. `…q_proj.weight_scale_inv`)."""
+        # TODO: remove update_weight_conversions entirely once every method works through weight_converter
+        if self.quantizer is not None:
+            return self.quantizer.update_weight_conversions(weight_conversions, model)
         self.map_module_to_quantizer(model, weight_conversions)
-        general = [
-            converter for quantizer in self.all_quantizers for converter in quantizer.get_weight_conversions(model)
-        ]
-        return [*weight_conversions, *general]
+        return [weight_conversions]
 
     def weight_converter(self, transform, model, param_name):
         """
@@ -651,7 +651,6 @@ class MixQuantizationQuantizer(HfQuantizer):
     def preprocess_model(self, model, **kwargs):
         for quantizer in self.all_quantizers:
             quantizer.plan_module_names = [pattern for pattern in self.quantizers if "*" not in pattern]
-        self.map_module_to_quantizer(model)
         super().preprocess_model(model, **kwargs)
 
     def replace_modules(self, model):

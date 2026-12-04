@@ -25,7 +25,6 @@ if is_torch_available():
     from ..integrations.gguf.kernels import get_gguf_kernel
     from ..integrations.gguf.reader import GgufHeader, load_gguf_state_dict, read_gguf_metadata
     from ..integrations.gguf.utils import (
-        add_gguf_load_ops,
         get_gguf_conversion_mapping,
         get_gguf_plan,
         is_gguf_arch_supported,
@@ -175,6 +174,18 @@ class GgufHfQuantizer(HfQuantizer):
         model._weight_conversions = None
         return model
 
+    serialized_names = {"weight": ["weight"]}
+
+    def get_load_operations(self):
+        """The dequantize op unpacks GGUF blocks and casts to the model's dtype.
+
+        ``"dequantize"`` runs before the model's converters (unpack blocks first, then merge experts).
+        ``"deserialize"`` runs after them, for packed mode: blocks stay packed, non-block tensors are cast.
+        Both point to the same op class — it passes through uint8 (blocks) and casts the rest.
+        """
+        from ..integrations.gguf.gguf_conversion_mapping import GgufDequantize
+        return {"dequantize": GgufDequantize, "deserialize": GgufDequantize}
+
     def update_weight_conversions(self, weight_conversions, model):
         """Swap in this file's conversions, dropping the model's own.
 
@@ -182,8 +193,19 @@ class GgufHfQuantizer(HfQuantizer):
         """
         if not self.supported:
             return weight_conversions
-        needs_unpacking = {name: t for name, t in self.quantized.items() if name not in self.packed_modules}
-        return add_gguf_load_ops(self.mapping, needs_unpacking, self.header, self.dtype)
+        # The load op is attached by weight_converter per param — no manual op insertion here
+        from ..integrations.gguf.utils import get_unconverted_keys
+        unconverted = get_unconverted_keys(self.mapping, self.header)
+        if unconverted:
+            from ..core_model_loading import WeightConverter
+            import re
+            return self.mapping + [
+                WeightConverter(
+                    source_patterns=[f"({re.escape(name)})" for name in unconverted],
+                    target_patterns=[r"\1"],
+                )
+            ]
+        return self.mapping
 
     def param_needs_quantization(self, model, param_name: str, **kwargs) -> bool:
         return False

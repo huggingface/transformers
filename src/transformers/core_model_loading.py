@@ -1867,7 +1867,8 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
-    if hasattr(hf_quantizer, "update_weight_conversions"):
+    if hasattr(hf_quantizer, "update_weight_conversions"): 
+        # TODO: will be replaced by hf_quantizer.weight_convert once all methods support
         weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
 
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
@@ -1918,8 +1919,6 @@ def convert_and_load_state_dict_in_model(
                 new_converter = WeightRenaming(original_key, renamed_key)  # TODO: these do not have load ops
                 source_pattern = original_key
             if hf_quantizer is not None and renamed_key not in param_name_to_load:
-                # TODO: checking if it needs the renamed key or not would allow skipping it on the fly (per convert not per key!)
-                # This is probably a bit costly, and not ideal in terms of understanding.
                 new_converter = hf_quantizer.weight_converter(new_converter, model, renamed_key)
             mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 
