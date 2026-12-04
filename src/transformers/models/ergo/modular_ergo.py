@@ -36,6 +36,7 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_to
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..cohere2_moe.modeling_cohere2_moe import apply_rotary_pos_emb
+from ..muse_spark import MuseSparkExperts
 from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3ForCausalLM,
     DeepseekV3Model,
@@ -117,6 +118,7 @@ class ErgoConfig(PreTrainedConfig):
     pad_token_id: int | None = 0
     eos_token_id: int | list[int] | None = 1
     bos_token_id: int | None = 2
+    hidden_act: str = "relu2"
 
     def __post_init__(self, **kwargs):
         if self.layer_types is None:
@@ -256,7 +258,7 @@ class ErgoMLP(nn.Module):
         super().__init__()
         self.up_proj = nn.Linear(config.hidden_size, config.first_dense_intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.first_dense_intermediate_size, config.hidden_size, bias=False)
-        self.act_fn = ACT2FN["relu2"]
+        self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.down_proj(self.act_fn(self.up_proj(hidden_states)))
@@ -269,7 +271,7 @@ class ErgoSharedExpert(nn.Module):
         super().__init__()
         self.up_proj = nn.Linear(config.hidden_size, config.shared_intermediate_size, bias=False)
         self.down_proj = nn.Linear(config.shared_intermediate_size, config.hidden_size, bias=False)
-        self.act_fn = ACT2FN["relu2"]
+        self.act_fn = ACT2FN[config.hidden_act]
         self.norm = ErgoRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -291,39 +293,12 @@ class ErgoExpertNorm(nn.Module):
 
 
 @use_experts_implementation(has_gate=False, is_transposed=True, has_post_expert_norm=True)
-class ErgoExperts(nn.Module):
+class ErgoExperts(MuseSparkExperts):
     def __init__(self, config: ErgoConfig) -> None:
         super().__init__()
-        self.num_experts = config.num_experts
+        del self.gate_up_proj
         self.up_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size))
-        self.down_proj = nn.Parameter(
-            torch.empty(config.num_experts, config.moe_intermediate_size, config.hidden_size)
-        )
-        self.act_fn = ACT2FN["relu2"]
         self.post_expert_norm = ErgoExpertNorm(config)
-
-    def forward(
-        self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
-    ) -> torch.Tensor:
-        num_tokens, num_top_k = top_k_index.shape
-        proj_out = hidden_states.new_zeros(num_tokens, num_top_k, hidden_states.size(-1))
-        with torch.no_grad():
-            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1)
-            expert_mask = expert_mask.permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
-
-        for expert_idx in expert_hit:
-            expert_idx = expert_idx[0]
-            if expert_idx == self.num_experts:
-                continue
-            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
-            current_hidden_states = self.act_fn(hidden_states[token_idx] @ self.up_proj[expert_idx])
-            proj_out[token_idx, top_k_pos] = current_hidden_states @ self.down_proj[expert_idx]
-
-        expert_ids = top_k_index.reshape(-1).clamp(max=self.num_experts - 1)
-        proj_out = self._apply_post_expert_norm(proj_out.view(num_tokens * num_top_k, -1), expert_ids)
-        final_hidden_states = (proj_out.view(num_tokens, num_top_k, -1) * top_k_weights.unsqueeze(-1)).sum(1)
-        return final_hidden_states.to(hidden_states.dtype)
 
     def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
         return self.post_expert_norm(proj_out, expert_ids)
