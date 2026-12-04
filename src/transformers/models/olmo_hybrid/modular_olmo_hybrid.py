@@ -38,7 +38,8 @@ from ...utils.output_capturing import capture_outputs
 from ..llama.configuration_llama import LlamaConfig
 from ..llama.modeling_llama import LlamaDecoderLayer
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
-from ..olmo2.modeling_olmo2 import Olmo2RMSNorm, Olmo2RotaryEmbedding
+from ..olmo.modeling_olmo import OlmoRotaryEmbedding
+from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..olmo3.modeling_olmo3 import (
     Olmo3Attention,
     Olmo3DecoderLayer,
@@ -247,19 +248,12 @@ class OlmoHybridAttention(Olmo3Attention):
         return attn_output, attn_weights
 
 
-class OlmoHybridRotaryEmbedding(Olmo2RotaryEmbedding):
+class OlmoHybridRotaryEmbedding(OlmoRotaryEmbedding):
     """
     RoPE for OLMo Hybrid that returns float32 cos/sin to match OLMo-core.
     """
 
-    def forward(self, x, position_ids):
-        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * self.attention_scaling
-        sin = emb.sin() * self.attention_scaling
-
-        # KEY difference from parent: return float32, don't cast to x.dtype
-        return cos, sin
+    pass
 
 
 @use_kernelized_func(
@@ -435,6 +429,9 @@ class OlmoHybridGatedDeltaNet(nn.Module):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
+            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
+            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
+                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_output, last_recurrent_state = torch_recurrent_gated_delta_rule(

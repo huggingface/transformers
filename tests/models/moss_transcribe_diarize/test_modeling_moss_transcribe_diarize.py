@@ -96,12 +96,6 @@ class MossTranscribeDiarizeForConditionalGenerationModelTest(ALMModelTest, unitt
         {"audio-text-to-text": MossTranscribeDiarizeForConditionalGeneration} if is_torch_available() else {}
     )
 
-    @unittest.skip(
-        reason="This test does not apply to MossTranscribeDiarize since inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
-
     # Overridden because MossTranscribeDiarize describes audio chunks via `input_features_mask`/`padding_mask`
     # instead of a single `audio_mask_key`, so the two extra keys must be resized together with `input_features`.
     def test_mismatching_num_audio_tokens(self):

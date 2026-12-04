@@ -1745,7 +1745,8 @@ class ContinuousBatchingConfig:
         seed (`int | None`, *optional*):
             An optional seed for generation. If not specified, the internal seed will be set to a random value.
         auto_switch_to_flash (`bool`, *optional*, defaults to `True`):
-            Whether to automatically switch to flash attention (if available) when the implementation is SDPA or eager.
+            Whether to automatically switch to flash attention (if available) when the implementation is SDPA or eager
+            and the model is in float16 or bfloat16.
             Default is True, because flash is much better for continuous batching.
         cpu_offload_space (`float`, *optional*, defaults to 0.0):
             CPU swap space in GiB for KV cache offloading. A pre-allocated pinned CPU buffer of this size is

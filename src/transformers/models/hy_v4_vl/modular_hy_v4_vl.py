@@ -24,7 +24,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_utils import BatchFeature
 from ...image_utils import PILImageResampling, SizeDict
-from ...masking_utils import create_causal_mask
+from ...masking_utils import create_compression_mask
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
@@ -302,21 +302,20 @@ class HYV4VLTextModel(HYV4Model):
             position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
 
         # As in Qwen2-VL, an optional leading text axis is used to build the causal mask
-        text_position_ids = None
         if position_ids.shape[0] == 4:
-            text_position_ids, position_ids = position_ids[0], position_ids[1:]
+            _, position_ids = position_ids[0], position_ids[1:]
 
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": text_position_ids,
-                "allow_is_causal_skip": False,  # Always force creation to account for causality in the indexer
-            }
-            causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
+            attention_mask = create_compression_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                **kwargs,
+            )
+
+            causal_mask_mapping = {"indexed_attention": attention_mask}
 
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids=position_ids)
         # Prepare HC connections
@@ -979,10 +978,11 @@ class HYV4VLProcessor(Qwen2VLProcessor):
         """
         Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
         """
+        merged_kwargs = self._merge_kwargs(**kwargs)
         vision_data = {}
         if image_sizes is not None:
-            images_kwargs = {**kwargs, **kwargs.get("images_kwargs", {})}
-            merge_size = images_kwargs.get("merge_size") or self.image_processor.merge_size
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(**merged_kwargs["images_kwargs"])
+            merge_size = images_kwargs["merge_size"]
             grids = [
                 self.image_processor.get_number_of_image_patches(height, width, images_kwargs)
                 for height, width in image_sizes
@@ -990,8 +990,8 @@ class HYV4VLProcessor(Qwen2VLProcessor):
             vision_data["num_image_patches"] = [grid_h * grid_w for grid_h, grid_w in grids]
             vision_data["num_image_tokens"] = [self._num_frame_tokens(*grid, merge_size) for grid in grids]
         if video_sizes is not None:
-            videos_kwargs = {**kwargs, **kwargs.get("videos_kwargs", {})}
-            merge_size = videos_kwargs.get("merge_size") or self.video_processor.merge_size
+            videos_kwargs = self.video_processor._merge_and_standardize_kwargs(**merged_kwargs["videos_kwargs"])
+            merge_size = videos_kwargs["merge_size"]
             num_video_tokens = []
             for num_frames, height, width in video_sizes:
                 _, grid_t, grid_h, grid_w = self.video_processor.get_num_of_video_patches(

@@ -48,7 +48,6 @@ from ..deepseek_ocr2.modeling_deepseek_ocr2 import DeepseekOcr2ForConditionalGen
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts, DeepseekV4MLP
 from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..gemma3.modeling_gemma3 import Gemma3TextModel, _bidirectional_window_overlay
-from ..kimi_k25.modeling_kimi_k25 import Kimi_K25VisionRotaryEmbedding
 from ..laguna.modeling_laguna import (
     LagunaAttention,
     LagunaDecoderLayer,
@@ -62,6 +61,7 @@ from ..minimax_m3_vl.modeling_minimax_m3_vl import (
     MiniMaxM3VLTopKRouter,
     MiniMaxM3VLVisionMLP,
 )
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import apply_rotary_pos_emb_vision
 from ..siglip.configuration_siglip import SiglipVisionConfig
 from ..siglip.modeling_siglip import SiglipVisionEmbeddings
@@ -154,9 +154,9 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
         Scaling factor applied to the MoE block's routed-expert output (`routed_scaling_factor` in
         `Step3p7SparseMoeBlock`).
     swiglu_limits (`list[float | None]`, *optional*):
-        Per-layer gate/up clamping bound; `None` means no clamping.
+        Per-layer gate/up clamping bound; zero or `None` disables clamping.
     swiglu_limits_shared (`list[float | int | None]`, *optional*):
-        Per-layer gate/up clamping bound for the always-active shared expert; `None` means no clamping.
+        Per-layer gate/up clamping bound for the always-active shared expert; zero or `None` disables clamping.
     mtp_layer_types (`list[str]`, *optional*):
         Per-MTP-layer attention type; split off `layer_types`'s legacy trailing pad instead of being
         discarded, so `Step3p7Config.get_mtp_config()` can build the MTP layers for `generate(use_mtp=True)`.
@@ -227,6 +227,11 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
     mtp_layer_types: list[str] | None = None
     mtp_mlp_layer_types: list[str] | None = None
 
+    @property
+    def limit_after_act(self) -> bool:
+        """Clipping order is fixed by the architecture and is not serialized."""
+        return True
+
     def __post_init__(self, **kwargs):
         # Legacy hub configs pad these per-layer lists with `num_nextn_predict_layers` trailing MTP
         # entries. Split each into `mtp_*` (used by `Step3p7Config.get_mtp_config()` for
@@ -258,18 +263,22 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
             if num_nextn_predict_layers:
                 self.mtp_layer_types = ["full_attention"] * num_nextn_predict_layers
 
+        # Legacy hub-config aliases for `mlp_layer_types`
+        moe_layers_enum = kwargs.pop("moe_layers_enum", None)
+        moe_layer_freq = kwargs.pop("moe_layer_freq", None)
         if self.mlp_layer_types is None:
-            # `moe_layers_enum` is the legacy hub-config alias for `mlp_layer_types`, read here only
-            # Derived over the padded range so the trailing MTP layers get an `mtp_mlp_layer_types` entry.
-            moe_layers_enum = kwargs.pop("moe_layers_enum", None)
             if moe_layers_enum is not None:
                 items = moe_layers_enum.split(",") if isinstance(moe_layers_enum, str) else moe_layers_enum
                 moe_set = {int(i) for i in items if str(i).strip()}
+                mlp_layer_types = ["sparse" if i in moe_set else "dense" for i in range(padded)]
+            elif moe_layer_freq is not None:
+                mlp_layer_types = ["sparse" if f else "dense" for f in moe_layer_freq]
             else:
                 moe_set = set(range(3, n))
-            mlp_layer_types = ["sparse" if i in moe_set else "dense" for i in range(padded)]
+                mlp_layer_types = ["sparse" if i in moe_set else "dense" for i in range(padded)]
+
             self.mlp_layer_types = mlp_layer_types[:n]
-            if num_nextn_predict_layers:
+            if num_nextn_predict_layers and len(mlp_layer_types) == padded:
                 self.mtp_mlp_layer_types = mlp_layer_types[n:padded]
 
         if self.num_sliding_attention_heads is None:
@@ -297,13 +306,16 @@ class Step3p7TextConfig(MiniMaxM3VLTextConfig):
             self.query_pre_attn_scalar = self.head_dim
 
         # `rope_theta`/`partial_rotary_factors` are per-layer (or `rope_theta` a single scalar shared
-        # by all layers). Pop before `super().__post_init__()`: its RoPE handling only supports one
+        # by all layers). Pop before `PreTrainedConfig.__post_init__()`: its RoPE handling only supports one
         # global scalar and would corrupt `self.rope_parameters` with a list.
         rope_theta = kwargs.pop("rope_theta", self.default_theta)
         partial_rotary_factors = kwargs.pop("partial_rotary_factors", None)
         rope_scaling = kwargs.pop("rope_scaling", None)
 
-        super().__post_init__(**kwargs)
+        PreTrainedConfig.__post_init__(self, **kwargs)
+
+        # Checkpoint declares "swigluoai", but the gate is computed inline, so normalize it to silu.
+        self.hidden_act = "silu"
 
         # `DSV4Config` pattern: if `rope_parameters` is already resolved per type (reload), keep
         # only those sub-dicts. Otherwise build fresh, taking each type's value from any one of its layers (they all agree).
@@ -595,7 +607,7 @@ class Step3p7ImageProcessor(TorchvisionBackend):
 #  Vision encoder
 
 
-class Step3p7VisionRotaryEmbedding(Kimi_K25VisionRotaryEmbedding):
+class Step3p7VisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     def recomposition_frequencies(self, freq):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
@@ -823,26 +835,37 @@ class Step3p7MLP(DeepseekV4MLP):
     def __init__(self, config, layer_idx, is_shared_expert=False):
         super().__init__(config)
         self.intermediate_size = config.share_expert_dim if is_shared_expert else config.intermediate_size
-        # CODEPATH: stepfun-ai/Step-3.7-Flash clamps layers 43-44 (bound 16) via `swiglu_limits_shared`;
-        # a `0.0` entry or no list at all means "no clamp", hence the `or float("inf")`.
-        self.limit = (config.swiglu_limits_shared[layer_idx] if config.swiglu_limits_shared else 0) or float("inf")
+        # A zero or missing per-layer limit disables clipping
+        self.limit = (
+            config.swiglu_limits_shared[layer_idx]
+            if layer_idx is not None and config.swiglu_limits_shared and config.swiglu_limits_shared[layer_idx] != 0
+            else None
+        )
 
     def forward(self, x):
-        gate = self.act_fn(self.gate_proj(x)).clamp(max=self.limit)
-        up = self.up_proj(x).clamp(min=-self.limit, max=self.limit)
+        gate, up = self.act_fn(self.gate_proj(x)), self.up_proj(x)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
         return self.down_proj(gate * up)
 
 
 class Step3p7Experts(DeepseekV4Experts):
-    def __init__(self, config, swiglu_limit=None):
+    def __init__(self, config, layer_idx):
         super().__init__(config)
         self.intermediate_dim = config.moe_intermediate_size
-        self.limit = float("inf") if swiglu_limit is None else swiglu_limit
+        # A zero or missing per-layer limit disables clipping
+        self.limit = (
+            config.swiglu_limits[layer_idx] if config.swiglu_limits and config.swiglu_limits[layer_idx] != 0 else None
+        )
+        self.limit_after_act = config.limit_after_act
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         gate, up = gate_up.chunk(2, dim=-1)
-        gate = self.act_fn(gate).clamp(max=self.limit)
-        up = up.clamp(min=-self.limit, max=self.limit)
+        gate = self.act_fn(gate)
+        if self.limit is not None:
+            gate = gate.clamp(max=self.limit)
+            up = up.clamp(min=-self.limit, max=self.limit)
         return gate * up
 
 
@@ -855,9 +878,8 @@ class Step3p7SparseMoeBlock(MiniMaxM3VLSparseMoeBlock):
         nn.Module.__init__(self)
         # CODEPATH: stepfun-ai/Step-3.7-Flash clamps the routed experts on layers 43-44 (bound 7) via
         # `swiglu_limits`; a `0.0` entry or no list at all means "no clamp".
-        swiglu_limit = (config.swiglu_limits[layer_idx] or None) if config.swiglu_limits else None
         self.gate = Step3p7TopKRouter(config)
-        self.experts = Step3p7Experts(config, swiglu_limit=swiglu_limit)
+        self.experts = Step3p7Experts(config, layer_idx)
         self.shared_experts = Step3p7MLP(config, layer_idx, is_shared_expert=True)
         self.routed_scaling_factor = config.moe_router_scaling_factor
 
