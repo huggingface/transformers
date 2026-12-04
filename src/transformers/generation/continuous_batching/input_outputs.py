@@ -560,8 +560,13 @@ class ContinuousBatchingIOs:
                 k_len = kv_size if use_padding else self.total_seqlen_k[layer_type]
                 kwargs["attention_mask"][layer_type] = self.attention_mask[layer_type][..., :q_size, :k_len]
 
-        # The masking utils expect a single tensor if the model has only one layer type
-        if len(self.cumulative_seqlens_k.keys()) == 1 and self.attention_mask is not None:
+        # The masking utils expect a single tensor if the model has only one layer type. Indexed attention models take a
+        # dict, otherwise they build the indexer mask themselves
+        if (
+            len(self.cumulative_seqlens_k.keys()) == 1
+            and self.attention_mask is not None
+            and INDEXED_ATTENTION not in self.cumulative_seqlens_k
+        ):
             kwargs["attention_mask"] = kwargs["attention_mask"].popitem()[1]  # type: ignore
 
         return kwargs
