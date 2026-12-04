@@ -55,6 +55,9 @@ if _check_distributed_checkpointing_available():
     from torch.distributed.tensor.placement_types import _StridedShard
 
 
+_MIN_CAPPED_FILE_BYTES = 2**30
+
+
 def _redistribute_state_dict(state_dict, reference_state_dict: dict | None = None):
     """
     The DTensor hooks used by DCP to save/load a state dict are broken for `_StridedShard` placements.
@@ -192,6 +195,7 @@ def save_sharded_state_dict(
         }
 
     def revert(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Revert the weight conversions for a group of tensors, if needed"""
         return revert_weight_conversion(model, tensors) if save_original_format else tensors
 
     meta_state_dict = to_meta(state_dict)
@@ -220,7 +224,6 @@ def save_sharded_state_dict(
     state_dict_split = split_torch_state_dict_into_shards(
         meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=file_size
     )
-
     files = list(state_dict_split.filename_to_tensors)
     weight_map = state_dict_split.tensor_to_filename
 
@@ -284,9 +287,6 @@ def save_sharded_state_dict(
         _distributed_barrier()
 
         return state_dict_split, weight_map
-
-# When the files are made smaller to give every rank its own file, they are not made smaller than this.
-_MIN_CAPPED_FILE_BYTES = 2**30
 
 
 def consolidate_distributed_checkpoint(
