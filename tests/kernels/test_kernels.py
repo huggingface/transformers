@@ -47,6 +47,7 @@ from transformers.testing_utils import (
     require_kernels,
     require_rocm,
     require_torch_accelerator,
+    require_torch_gpu,
     slow,
     torch_device,
 )
@@ -477,6 +478,44 @@ class TestKernelsEnv(TestCasePlus):
 
 @require_kernels
 class TestKernelUtilities(TestCasePlus):
+    @parameterized.expand(["mask2former", "oneformer"])
+    @require_torch_gpu
+    @slow
+    def test_pixel_decoder_deformable_attention(self, model_name):
+        from transformers.models.mask2former.modeling_mask2former import (
+            Mask2FormerPixelDecoderEncoderMultiscaleDeformableAttention,
+        )
+        from transformers.models.oneformer.modeling_oneformer import (
+            OneFormerPixelDecoderEncoderMultiscaleDeformableAttention,
+        )
+
+        layer_class = {
+            "mask2former": Mask2FormerPixelDecoderEncoderMultiscaleDeformableAttention,
+            "oneformer": OneFormerPixelDecoderEncoderMultiscaleDeformableAttention,
+        }[model_name]
+        layer = layer_class(embed_dim=32, num_heads=4, n_levels=2, n_points=4).to(torch_device)
+        features = torch.randn(2, 8, 32, device=torch_device, requires_grad=True)
+        spatial_shapes = [(2, 3), (1, 2)]
+        inputs = {
+            "hidden_states": torch.randn(2, 4, 32, device=torch_device),
+            "encoder_hidden_states": features,
+            "reference_points": torch.rand(2, 4, 2, 2, device=torch_device),
+            "spatial_shapes": torch.tensor(spatial_shapes, device=torch_device),
+            "spatial_shapes_list": spatial_shapes,
+            "level_start_index": torch.tensor([0, 6], device=torch_device),
+        }
+        expected = layer(**inputs)[0]
+        (expected_grad,) = torch.autograd.grad(expected.sum(), features)
+
+        with use_kernel_mapping(hub_kernels_pkg.get_kernel_mapping_transformers()):
+            kernelize(layer, mode=Mode.TRAINING, device=torch_device, use_fallback=False)
+        with patch("torch.nn.functional.grid_sample", side_effect=AssertionError("The Hub kernel was not used")):
+            actual = layer(**inputs)[0]
+            (actual_grad,) = torch.autograd.grad(actual.sum(), features)
+
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(actual_grad, expected_grad, atol=1e-5, rtol=1e-4)
+
     def test_is_kernel_regex(self):
         valid = [
             "org/model",
