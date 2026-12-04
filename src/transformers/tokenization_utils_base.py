@@ -1002,7 +1002,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         "mask_token",
     ]
 
-    backend: str | None = None  # set by each backend class, e.g. "tokenizers" or "sentencepiece"
+    backend: str | None = None
 
     def __init__(self, **kwargs):
         self.init_inputs = ()

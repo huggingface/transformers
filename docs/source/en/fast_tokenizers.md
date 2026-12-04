@@ -267,14 +267,6 @@ tokenizer.backend
 'tokenizers'
 ```
 
-To load a specific backend, call its class directly, for example [`SentencePieceBackend`] or [`TokenizersBackend`].
-
-```py
-from transformers import SentencePieceBackend
-
-tokenizer = SentencePieceBackend.from_pretrained("TinyLlama/TinyLlama-1.1B-Chat-v1.0")
-```
-
 ### Convert from a vocabulary file
 
 Some checkpoints ship a `tokenizer.json` that doesn't match their original vocabulary file. Pass `convert_from` to build the tokenizer from that file instead of `tokenizer.json`.
@@ -285,7 +277,7 @@ Some checkpoints ship a `tokenizer.json` that doesn't match their original vocab
 | `"tiktoken"`      | `tiktoken.model` or `tokenizer.model` |
 | `"tekken"`        | `tekken.json`                         |
 
-Set `add_bos_token=True` and/or `add_eos_token=True` if the checkpoint adds these tokens, because these settings only live in `tokenizer.json`.
+Set `add_bos_token=True` and/or `add_eos_token=True` if the checkpoint adds these tokens and its `tokenizer_config.json` doesn't set them.
 
 ```py
 from transformers import TokenizersBackend
