@@ -17,6 +17,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ..distributed.utils import _is_torch_distributed_initialized
 from ..utils import is_scipy_available, is_vision_available, requires_backends
 
 
@@ -321,7 +322,7 @@ class Sam3Loss(nn.Module):
         num_boxes = sum(len(t["boxes"]) for t in targets)
         num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=outputs["logits"].device)
         world_size = 1
-        if dist.is_available() and dist.is_initialized():
+        if _is_torch_distributed_initialized():
             dist.all_reduce(num_boxes, op=dist.ReduceOp.SUM)
             world_size = dist.get_world_size()
         num_boxes = torch.clamp(num_boxes / world_size, min=1).item()
