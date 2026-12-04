@@ -35,6 +35,7 @@ from transformers.quantizers.auto import (
     MixQuantizationQuantizer,
     get_hf_quantizer,
 )
+from transformers.quantizers.base import HfQuantizer
 from transformers.testing_utils import require_kernels, require_torch, require_torch_gpu, slow
 from transformers.utils import is_torch_available
 
@@ -144,7 +145,9 @@ class QuantizationPlanTest(unittest.TestCase):
                 expected = "Linear" if name in skipped else "FP8Linear"
                 self.assertEqual(type(module).__name__, expected, name)
         self.assertEqual(type(model.model.layers[1].mlp.gate_proj).__name__, "FP8Linear")
-        self.assertEqual(list(plan.quantizers), ["*"])  # the skips stay out of the saved plan
+        # A single-method plan returns the quantizer directly — no plan wrapper
+        self.assertTrue(isinstance(plan, HfQuantizer))
+        self.assertIsNone(getattr(plan, "quantizers", None))
 
     def test_param_needs_quantization_asks_the_param_quantizer(self):
         # The loading's shape check asks the plan: it must answer as the param's quantizer, or the quantized weights

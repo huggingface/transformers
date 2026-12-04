@@ -22,6 +22,7 @@ from .quantizers_utils import get_module_from_name, should_convert_module
 if TYPE_CHECKING:
     from torch.nn import ModuleList
 
+    from ..core_model_loading import ConversionOps, WeightConverter, WeightTransform
     from ..modeling_utils import PreTrainedModel
 
 if is_torch_available():
@@ -390,7 +391,7 @@ class HfQuantizer(ABC):
     # e.g. `{"weight": ["weight", "weight_scale_inv"]}` means a weight becomes weight + scale inv.
     serialized_names: dict[str, list[str]] = {}
 
-    def get_load_operations(self) -> dict:
+    def get_load_operations(self) -> dict[str, type["ConversionOps"]]:
         """
         Op classes loading the serialized tensors, e.g. `{"deserialize": Mxfp4Deserialize, "dequantize": Mxfp4Dequantize}`.
         A deserialization runs after the ops of a param's converter, a dequantization before them (e.g. before a
@@ -398,7 +399,7 @@ class HfQuantizer(ABC):
         """
         return {}
 
-    def get_load_operation(self):
+    def get_load_operation(self) -> "type[ConversionOps] | None":
         """The op loading this checkpoint: its dequantization if the config asks for it, else its deserialization"""
         if not self.pre_quantized:
             return None
@@ -437,7 +438,7 @@ class HfQuantizer(ABC):
         "This format's `checkpoint_renames`, unless the model needs some of them left alone"
         return self.checkpoint_renames
 
-    def rename_layer(self, key):
+    def rename_layer(self, key: str) -> str:
         """Rename a checkpoint key in this format's names: the first `checkpoint_renames` entry whose glob matches
         the key's last name wins. E.g. `q_proj.scale` → `q_proj.weight_scale_inv` on an FP8 layer. A key of a
         format without `checkpoint_renames` is kept."""
@@ -452,7 +453,9 @@ class HfQuantizer(ABC):
                 return f"{key.rpartition('.')[0]}.{ours}"
         return key
 
-    def weight_converter(self, transform, model, param_name):
+    def weight_converter(
+        self, transform: "WeightTransform", model: "PreTrainedModel", param_name: str
+    ) -> "WeightTransform":
         """
         `transform`, with this format's load op and serialized sources.
 

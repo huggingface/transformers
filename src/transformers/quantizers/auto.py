@@ -518,6 +518,10 @@ class MixQuantizationQuantizer(HfQuantizer):
         `self.patterns` as one regex, the first matching pattern wins. In `*P.*`, the dots around `P` are module
         boundaries: `mlp.gate` doesn't name `mlp.gate_proj`, nor `layers.1` `layers.11`, nor `experts` `shared_experts`.
         """
+        if self.patterns is None:
+            # Before `map_module_to_quantizer`: exact names first, globs, `"*"` last
+            order = sorted(self.quantizers, key=lambda p: ("*" in p) + (p == "*"))
+            self.patterns = [(f"*{p.removesuffix('.*')}.*", self.quantizers[p]) for p in order]
         groups = []
         for i, (glob, _) in enumerate(self.patterns):
             name = glob[1:].removesuffix(".*")
@@ -535,6 +539,8 @@ class MixQuantizationQuantizer(HfQuantizer):
         """
         The quantizer of the first plan pattern naming the module or key `name` (a module's name ends with a dot)
         """
+        if not hasattr(self, "matcher"):
+            self.compile_matcher()
         match = self.matcher.fullmatch(f"{name}.")
         if match is None:
             return None
@@ -639,9 +645,13 @@ class MixQuantizationQuantizer(HfQuantizer):
             if quantizer.replaces_modules:  # the others skip modules in their own swaps
                 skipped += getattr(quantizer, "modules_to_not_convert", None) or []
         if skipped:
+            if self.patterns is None:
+                # Not yet set: build from the plan's own patterns first, then insert skips
+                order = sorted(self.quantizers, key=lambda p: ("*" in p) + (p == "*"))
+                self.patterns = [(f"*{p.removesuffix('.*')}.*", self.quantizers[p]) for p in order]
             exact = [glob for glob, _ in self.patterns if "*" not in glob[1:-2]]
             skips = [(f"*{name.removesuffix('$').removesuffix('.*')}.*", None) for name in dict.fromkeys(skipped)]
-            self.patterns[len(exact) : len(exact)] = skips
+            self.patterns = self.patterns[:len(exact)] + skips + self.patterns[len(exact):]
             self.compile_matcher()
         super().replace_modules(model)
 
