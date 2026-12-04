@@ -4,6 +4,8 @@ name: "[Temporary] Benchmark docker pull: Docker Hub vs cr.hf.co"
 # locally before each pull (all images and build cache removed), and reports the times.
 # Run 47391832156 measured transformers-quality and transformers-torch-light on ubuntu-22.04; this one measures
 # the daily Nvidia CI image, on the runners that build it (a standard GitHub runner lacks the disk for it).
+# Run 47394604793 measured transformers-all-latest-gpu on aws-general-8-plus; this one re-measures the 2 small
+# images there, to compare with `hf containers pull` (needs the containerd image store these runners have).
 
 on:
   push:
@@ -15,7 +17,7 @@ on:
 permissions: {}
 
 env:
-  IMAGES: "transformers-all-latest-gpu"
+  IMAGES: "transformers-quality transformers-torch-light"
   REPEATS: 5
 
 jobs:
