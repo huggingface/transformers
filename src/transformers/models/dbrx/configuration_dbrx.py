@@ -142,6 +142,9 @@ class DbrxConfig(PreTrainedConfig):
             self.attn_config = DbrxAttentionConfig()
         elif isinstance(self.attn_config, dict):
             self.attn_config = DbrxAttentionConfig(**self.attn_config)
+        legacy_rope_theta = getattr(self.attn_config, "rope_theta", None)
+        if legacy_rope_theta is not None:
+            kwargs.setdefault("rope_theta", legacy_rope_theta)
 
         if self.ffn_config is None:
             self.ffn_config = DbrxFFNConfig()

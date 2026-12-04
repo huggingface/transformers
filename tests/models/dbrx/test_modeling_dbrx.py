@@ -24,7 +24,9 @@ from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 if is_torch_available():
     import torch
 
-    from transformers import DbrxForCausalLM, DbrxModel
+    from transformers import DbrxConfig, DbrxForCausalLM, DbrxModel
+    from transformers.models.dbrx.configuration_dbrx import DbrxAttentionConfig
+    from transformers.models.dbrx.modeling_dbrx import DbrxRotaryEmbedding
 
 
 class DbrxModelTester(CausalLMModelTester):
@@ -74,6 +76,51 @@ class DbrxModelTester(CausalLMModelTester):
 @require_torch
 class DbrxModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = DbrxModelTester
+
+    def test_legacy_nested_rope_theta(self):
+        for attn_config in (
+            {"rope_theta": 500000.0},
+            DbrxAttentionConfig(rope_theta=500000.0),
+        ):
+            with self.subTest(attn_config=attn_config):
+                config = DbrxConfig(
+                    d_model=64,
+                    n_heads=4,
+                    attn_config=attn_config,
+                )
+
+                self.assertEqual(config.rope_parameters["rope_theta"], 500000.0)
+
+                rotary = DbrxRotaryEmbedding(config)
+                head_dim = config.hidden_size // config.num_attention_heads
+                expected_inv_freq = 1.0 / (500000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float) / head_dim))
+
+                torch.testing.assert_close(rotary.inv_freq, expected_inv_freq)
+
+                restored = DbrxConfig.from_dict(config.to_dict())
+                self.assertEqual(restored.rope_parameters, config.rope_parameters)
+
+    def test_rope_theta_precedence(self):
+        for kwargs, expected_theta in (
+            ({"rope_theta": 200000.0}, 200000.0),
+            (
+                {"rope_parameters": {"rope_type": "default", "rope_theta": 300000.0}},
+                300000.0,
+            ),
+            (
+                {"rope_parameters": {"rope_type": "default"}},
+                500000.0,
+            ),
+        ):
+            with self.subTest(kwargs=kwargs):
+                config = DbrxConfig(
+                    attn_config={"rope_theta": 500000.0},
+                    **kwargs,
+                )
+
+                self.assertEqual(config.rope_parameters["rope_theta"], expected_theta)
+
+        self.assertEqual(DbrxConfig().rope_parameters["rope_theta"], 10000.0)
 
     @slow
     def test_model_from_pretrained(self):
