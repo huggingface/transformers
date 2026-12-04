@@ -543,7 +543,7 @@ class MixQuantizationQuantizer(HfQuantizer):
         """Rename a plan written in the checkpoint's module names, and add each format's own converters, for the params
         that no model converter matches (a serialized companion is one of them, e.g. `…q_proj.weight_scale_inv`)."""
         self.map_module_to_quantizer(model, weight_conversions)
-        return [weight_conversions]
+        return weight_conversions
 
     def weight_converter(self, transform, model, param_name):
         """
