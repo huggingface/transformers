@@ -224,6 +224,45 @@ class FP8QuantizerTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(output_tokens, self.EXPECTED_DEQUANTIZED_OUTPUT)
         del dequantized_model
 
+    def test_plan_narrows_pre_quantized_checkpoint(self):
+        """
+        Loading a pre-quantized fp8 checkpoint with a plan that narrows the saved config:
+        matched modules stay fp8, unmatched modules get dequantized (no missing-key warnings).
+        """
+        from transformers.integrations import FP8Linear
+
+        # Keep only the first layer's self-attention in fp8; everything else dequantizes
+        plan = {
+            "model.layers.0.self_attn": FineGrainedFP8Config(),
+        }
+        model, loading_info = AutoModelForCausalLM.from_pretrained(
+            self.quantized_model_name,
+            device_map=self.device_map,
+            quantization_config=plan,
+            output_loading_info=True,
+        )
+
+        # First layer attention: still in fp8 with its scale loaded
+        q_proj = model.model.layers[0].self_attn.q_proj
+        self.assertIsInstance(q_proj, FP8Linear)
+        self.assertEqual(q_proj.weight.dtype, torch.float8_e4m3fn)
+
+        # Second layer attention: dequantized back to a plain Linear
+        q_proj_l1 = model.model.layers[1].self_attn.q_proj
+        self.assertIsInstance(q_proj_l1, torch.nn.Linear)
+        self.assertNotIsInstance(q_proj_l1, FP8Linear)
+        self.assertNotEqual(q_proj_l1.weight.dtype, torch.float8_e4m3fn)
+
+        # No missing keys — the unmatched `weight_scale_inv` names were consumed during dequantization
+        self.assertFalse(any(loading_info.values()), f"Unexpected missing/unexpected keys: {loading_info}")
+
+        # Inference works
+        input_ids = self.tokenizer(self.input_text, return_tensors="pt").to(self.device_map)
+        output = model.generate(**input_ids, max_new_tokens=self.max_new_tokens, do_sample=False)
+        output_tokens = self.tokenizer.decode(output[0], skip_special_tokens=True)
+        self.assertIn(output_tokens, self.EXPECTED_OUTPUTS)
+        del model
+
     def test_dequantize_when_no_accelerator(self):
         """
         Simple test that checks if the dequantized model is working properly when no accelerator is available
