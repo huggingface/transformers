@@ -10,6 +10,10 @@ name: Mirror docker images to cr.hf.co
 # The container repositories must exist before the first run (`utils/create_hf_container_repos.sh`).
 
 on:
+  # [Temporary] test run from this branch: only the 2 small images, no Slack
+  push:
+    branches:
+      - mirror_docker_images_to_hf*
   # `Build docker images (Nightly CI)` is not listed: it only runs through `workflow_call`, which does not
   # trigger `workflow_run`. The schedule below picks its image up.
   workflow_run:
@@ -72,7 +76,7 @@ jobs:
           - { src: "huggingface/transformers-torch-light:latest", name: transformers-torch-light, tag: latest }
           - { src: "huggingface/transformers-exotic-models:latest", name: transformers-exotic-models, tag: latest }
     env:
-      SELECTED: ${{ github.event_name != 'workflow_dispatch' || inputs.images == '' || contains(format(',{0},', inputs.images), format(',{0},', matrix.image.name)) }}
+      SELECTED: ${{ (github.event_name == 'push' && contains(',transformers-quality,transformers-torch-light,', format(',{0},', matrix.image.name))) || (github.event_name != 'push' && (github.event_name != 'workflow_dispatch' || inputs.images == '' || contains(format(',{0},', inputs.images), format(',{0},', matrix.image.name)))) }}
     steps:
       - name: Login to DockerHub (to avoid Docker Hub pull rate limits on the source)
         if: ${{ env.SELECTED == 'true' }}
@@ -103,12 +107,23 @@ jobs:
           DST: cr.hf.co/${{ env.HF_CR_NAMESPACE }}/${{ matrix.image.name }}:${{ matrix.image.tag }}
         run: hf-containers copy "$SRC" "$DST"
 
+      # [Temporary] check the copy is public and runs: pull without logging in to cr.hf.co
+      - name: Pull and run the copy
+        if: ${{ env.SELECTED == 'true' }}
+        env:
+          DST: cr.hf.co/${{ env.HF_CR_NAMESPACE }}/${{ matrix.image.name }}:${{ matrix.image.tag }}
+        run: |
+          docker manifest inspect "$DST" | head -30
+          time docker pull "$DST"
+          docker run --rm "$DST" python --version
+          docker images "$DST"
+
   notify:
     permissions: {}
     name: Post to Slack
     runs-on: ubuntu-22.04
     needs: mirror
-    if: ${{ always() && needs.mirror.result != 'skipped' }}
+    if: ${{ always() && needs.mirror.result != 'skipped' && github.event_name != 'push' }}
     steps:
       - name: Post to Slack
         uses: huggingface/hf-workflows/.github/actions/post-slack@63657f571a92cc9759159442936061c51d6d9ae4 # main
