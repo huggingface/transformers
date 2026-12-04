@@ -28,6 +28,7 @@ from transformers import (
 from transformers.testing_utils import (
     Expectations,
     require_deterministic_for_xpu,
+    require_flex_attention,
     require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
@@ -45,6 +46,7 @@ from ...test_modeling_common import (
 )
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
+from ..inkling2.test_modeling_inkling2 import check_flex_attention_matches_eager
 
 
 if is_torch_available():
@@ -117,6 +119,11 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip("Attentions are returned per layer visit: the loop layers run several times per forward")
     def test_attention_outputs(self):
         pass
+
+    @require_flex_attention
+    @require_torch_accelerator
+    def test_flex_attention_matches_eager(self):
+        check_flex_attention_matches_eager(self, Inkling2LoopForCausalLM)
 
     @unittest.skip("Chained renames leave no intermediate key after the reverse mapping")
     def test_reverse_loading_mapping(self):

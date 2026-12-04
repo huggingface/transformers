@@ -13,6 +13,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch Inkling2 model."""
 
+import tempfile
 import unittest
 
 from parameterized import parameterized
@@ -29,6 +30,7 @@ from transformers.testing_utils import (
     Expectations,
     require_causal_conv1d,
     require_deterministic_for_xpu,
+    require_flex_attention,
     require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
@@ -43,6 +45,7 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
     _test_eager_matches_batched_and_grouped_inference,
     floats_tensor,
+    ids_tensor,
 )
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
@@ -57,6 +60,85 @@ if is_torch_available():
         Inkling2Model,
         Inkling2TextModel,
     )
+    from transformers.models.inkling2.modeling_inkling2 import (
+        Inkling2RelativeBias,
+        Inkling2RelativeDistance,
+        find_first_full_attention_index,
+        get_relative_distance,
+    )
+
+
+def check_flex_attention_matches_eager(test, model_class):
+    """Flex attention reads the relative position bias and the attention sinks inside the kernel: the logits and the
+    gradients must match the eager attention, which materializes both."""
+    config = test.model_tester.get_config()
+    # Short windows so that the sliding window and the extent of the relative position bias both cut into the sequence
+    config.sliding_window_size = 8
+    config.rel_extent = 12
+    model = model_class(config).to(torch_device).eval()
+    with torch.no_grad():
+        # Random bias and sinks, the default initialization leaves them close to zero
+        for name, param in model.named_parameters():
+            if "relative_position_bias" in name or "sink_proj" in name:
+                param.normal_(std=0.5)
+
+    input_ids = ids_tensor([2, 24], config.vocab_size).to(torch_device)
+    attention_mask = torch.ones_like(input_ids)
+    attention_mask[1, -5:] = 0
+    keep = attention_mask.bool()
+
+    logits, grads = {}, {}
+    for attn_implementation in ("eager", "flex_attention"):
+        model.set_attn_implementation(attn_implementation)
+        model.zero_grad()
+        output = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+        output.logits[keep].square().sum().backward()
+        logits[attn_implementation] = output.logits[keep].detach()
+        grads[attn_implementation] = {
+            name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None
+        }
+
+    torch.testing.assert_close(logits["flex_attention"], logits["eager"], atol=1e-4, rtol=1e-4)
+    for name, grad in grads["eager"].items():
+        torch.testing.assert_close(grads["flex_attention"][name], grad, atol=1e-3, rtol=1e-3, msg=name)
+
+
+@require_torch
+class Inkling2RelativeBiasTest(unittest.TestCase):
+    def test_score_mod_matches_dense_bias_with_offset(self):
+        # The flex score_mod computes the distance as `q_idx - kv_idx + offset`, the dense bias reads a matrix: both must
+        # agree for a cacheless forward and for a forward that continues from a cache (queries start at `offset`).
+        torch.manual_seed(0)
+        batch_size, num_heads, rel_extent = 2, 3, 5
+        for query_length, key_length, offset in [(7, 7, 0), (4, 9, 5), (3, 12, 9)]:
+            rel_logits = torch.randn(batch_size, num_heads, query_length, rel_extent)
+            distance = Inkling2RelativeDistance(query_length, key_length, offset, rel_logits.device)
+            bias = Inkling2RelativeBias(rel_logits, distance)
+
+            q_idx = torch.arange(query_length)
+            kv_idx = torch.arange(key_length)
+            self.assertEqual(distance.to_dense().shape, (query_length, key_length))
+            torch.testing.assert_close(distance.to_dense(), (q_idx + offset)[:, None] - kv_idx[None, :])
+
+            batch_idx = torch.arange(batch_size)[:, None, None, None]
+            head_idx = torch.arange(num_heads)[None, :, None, None]
+            from_score_mod = bias(batch_idx, head_idx, q_idx[None, None, :, None], kv_idx[None, None, None, :])
+            torch.testing.assert_close(from_score_mod, bias.to_dense())
+
+    def test_relative_distance_follows_the_cache_offsets(self):
+        config = Inkling2TextModelTester(self).get_config()
+        model = Inkling2ForCausalLM(config).to(torch_device).eval()
+        input_ids = ids_tensor([1, 6], config.vocab_size).to(torch_device)
+        with torch.no_grad():
+            cache = model(input_ids=input_ids, use_cache=True).cache
+        inputs_embeds = torch.zeros(1, 2, config.hidden_size, device=torch_device)
+        for is_sliding in (False, True):
+            distance = get_relative_distance(inputs_embeds, cache, is_sliding=is_sliding)
+            layer_idx = cache.is_sliding.index(True) if is_sliding else find_first_full_attention_index(cache)
+            kv_length, kv_offset = cache.get_mask_sizes(2, layer_idx)
+            q_positions = torch.arange(2, device=torch_device) + cache.get_query_offset(layer_idx)
+            kv_positions = torch.arange(kv_length, device=torch_device) + kv_offset
+            torch.testing.assert_close(distance.to_dense(), q_positions[:, None] - kv_positions[None, :])
 
 
 class Inkling2TextModelTester(CausalLMModelTester):
@@ -101,6 +183,11 @@ class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
         if dtype in ("fp16", "bf16"):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
+
+    @require_flex_attention
+    @require_torch_accelerator
+    def test_flex_attention_matches_eager(self):
+        check_flex_attention_matches_eager(self, Inkling2ForCausalLM)
 
     @require_causal_conv1d
     @require_torch_accelerator
@@ -188,6 +275,17 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
         if dtype in ("fp16", "bf16"):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
+
+    @require_flex_attention
+    def test_flex_attention_for_the_whole_model_keeps_the_vision_tower_off_flex(self):
+        # `attn_implementation="flex_attention"` is documented for the whole model, the vision tower falls back to sdpa
+        config = self.model_tester.get_config()
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            Inkling2ForConditionalGeneration(config).save_pretrained(tmpdirname)
+            model = Inkling2ForConditionalGeneration.from_pretrained(tmpdirname, attn_implementation="flex_attention")
+        self.assertEqual(model.config.text_config._attn_implementation, "flex_attention")
+        self.assertEqual(model.config.vision_config._attn_implementation, "sdpa")
+        self.assertEqual(model.model.vision_tower._supports_flex_attn, False)
 
     @unittest.skip(
         "Inkling2Model does not support SDPA: text attention adds a relative position bias and a per-token sink"
