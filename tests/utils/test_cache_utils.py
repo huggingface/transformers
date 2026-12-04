@@ -2796,3 +2796,34 @@ class CacheCroppingTests(unittest.TestCase):
         update(layer, new_states[:, 1:])
         layer.crop(0)
         check_states(torch.cat((states[:, :-3], new_states), dim=1))
+
+    def test_crop_multiple_recurrent_states(self):
+        """Test that cropping restores independent recurrent states and handles uninitialized conv states."""
+        layer = LinearAttentionLayer(number_of_states=3)
+        layer.activate_past_recording(recurrent_states_to_keep=2)
+
+        # Initialize the convolution state and two independent recurrent states
+        layer.update_conv_state(
+            torch.randn(1, 8, 4),
+            conv_kernel_size=4,
+        )
+        layer.update_recurrent_state(torch.zeros(1, 2, 4, 4), state_idx=0)
+        layer.update_recurrent_state(torch.ones(1, 2, 4, 4), state_idx=1)
+        layer.crop(0)
+
+        states_0 = [torch.full((1, 2, 4, 4), float(i)) for i in range(2, 5)]
+        states_1 = [torch.full((1, 2, 4, 4), float(i)) for i in range(5, 8)]
+
+        layer.update_conv_state(torch.randn(1, 8, 3))
+        layer.update_recurrent_state(states_0, state_idx=0)
+        layer.update_recurrent_state(states_1, state_idx=1)
+
+        # Reject the last two tokens
+        layer.crop(-2)
+
+        torch.testing.assert_close(layer.recurrent_states[0], states_0[0])
+        torch.testing.assert_close(layer.recurrent_states[1], states_1[0])
+
+        self.assertEqual(layer.get_seq_length(), 5)
+        self.assertEqual(layer.recurrent_states_history[0], [])
+        self.assertEqual(layer.recurrent_states_history[1], [])
