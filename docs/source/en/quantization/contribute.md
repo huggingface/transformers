@@ -18,7 +18,9 @@ rendered properly in your Markdown viewer.
 
 Transformers supports many quantization methods such as QLoRA, GPTQ, LLM.int8, and AWQ. However, there are still many more quantization approaches that haven't been integrated yet. To make adding and using these quantization methods with Transformers easier, use the [`~quantizers.HfQuantizer`] class. [`~quantizers.HfQuantizer`] is designed to be an internal helper class for adding a quantization method instead of something applied to every PyTorch module.
 
-This guide will show you how to integrate a new quantization method with [`~quantizers.HfQuantizer`]. A new quantization recipe gets its own config and quantizer, even if an existing method's kernels could run it: one config describes one recipe. [Add a quantized format](./add_format) walks through the modules, load ops, and checkpoint scheme readers of a low-precision format such as NVFP4 or MXFP4.
+This guide will show you how to integrate a new quantization method with [`~quantizers.HfQuantizer`].
+
+A new quantization recipe gets its own config and quantizer, even if an existing method's "kernels" could run it: we want to make sure that a config describes one recipe, instead of having a fit all. [Add a quantized format](./add_format) walks through the modules, load ops, and checkpoint scheme readers of a low-precision format such as NVFP4 or MXFP4, get inspiration there!
 
 ## Requirements
 
@@ -60,13 +62,13 @@ Some quantization methods may require "pre-quantizing" the model through data ca
 
 4. Write the `validate_environment` and `update_dtype` methods. These methods are called before creating the quantized model to ensure users use the right configuration. Refer to other quantizers for an example of it is implemented.
 
-5. Write the `quantized_module(name, module)` method. In Transformers, the quantized models are initialized first on the `"meta"` device before loading the weights. `quantized_module` returns the quantized module replacing `module` (e.g. an [nn.Linear](https://pytorch.org/docs/stable/generated/torch.nn.Linear.html)), or `None` to keep it. It is called on meta, only for the modules your quantizer owns (see [Quantization plans](./overview#quantization-plans)) and that `modules_to_not_convert` doesn't skip, so don't walk the model yourself. Only quantizers implementing `quantized_module` can be mixed with other methods in a quantization plan.
+5. Write the `quantized_module(name, module)` method. In Transformers, the quantized models are initialized first on the `"meta"` device before loading the weights. `quantized_module` returns the quantized module replacing `module` (e.g. an [nn.Linear](https://pytorch.org/docs/stable/generated/torch.nn.Linear.html)), or `None` to keep it. It is called on meta, only for the modules your quantizer owns (see [Quantization plans](./overview#quantization-plans)) and that the quantization plan describes. Only quantizers implementing `quantized_module` can be mixed with other methods in a quantization plan.
 
 Define the quantized modules and load operations in a new file in [transformers/src/integrations/](https://github.com/huggingface/transformers/tree/main/src/transformers/integrations).
 
 6. Add the `get_quantize_ops` method to the quantizer class if the quantization supports quantizing on the fly. In transformers, we materialize each tensor and apply a sequence of different operations on it. In our case, the quantization operation happens at the end. You need to create a `XXXQuantize`, a subclass of `ConversionOps`, and add a `convert` method. In the `convert` method, you need to quantize the weights and return a dictionary of quantized params.
 
-7. If the quantization supports loading pre-quantized weights, set `serialized_names` (what each param is stored as) and `get_load_operations` (the `"deserialize"` and `"dequantize"` ops). Add `checkpoint_renames` if the checkpoint names a tensor differently than your module. Loading builds the converters from them, see [Load pre-quantized checkpoints](#load-pre-quantized-checkpoints).
+7. Set `serialized_names` (what each param is stored as) and `get_load_operations` (the `"deserialize"` and `"dequantize"` ops if needed). In general you should not have to use `checkpoint_renames`, its mostly when there are compatibility issue between names we want to standardize and the names of the quantization method. Loading builds the converters from them, see [Load pre-quantized checkpoints](#load-pre-quantized-checkpoints).
 
 8. Write the `_process_model_after_weight_loading` method if needed. This method enables implementing additional features that require manipulating the model after loading the weights.
 
@@ -118,7 +120,9 @@ class YourQuantize(ConversionOps):
 
 ### Load pre-quantized checkpoints
 
-Use this when loading a **pre-quantized checkpoint**, where each param is saved as several tensors (such as data, scale, and zero point). Declare them in `serialized_names` and the ops turning them into your module's tensors in `get_load_operations`. You don't write the `WeightConverter`s: loading collects a param's serialized names together, also through the model's own converters (a scale goes through the same expert merge as its weight), and gives each param the op of its module's quantizer. See [Add a quantized format](./add_format) for how a scale follows its weight through the experts merge.
+Use this when loading a **pre-quantized checkpoint**, where each param is saved as several tensors (such as data, scale, and zero point). Declare them in `serialized_names` and the ops turning them into your module's tensors in `get_load_operations`.
+
+You should not have to write `WeightConverter` per models: the loader collects a parameter and the `serialized_names` keys together, also through the model's own converters (a scale goes through the same expert merge as its weight), and gives each param the op of its module's quantizer. See [Add a quantized format](./add_format) for how a scale follows its weight through the experts merge.
 
 ```text
 Checkpoint: model.safetensors (quantized components)
