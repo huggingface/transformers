@@ -240,7 +240,10 @@ jobs:
           # Unlike on CPU, 2 pytest runs (like vLLM's CI, where they are different steps): the fusers / layer registry /
           # dynamic RoPE tests use CUDA in the pytest process, after which the engine processes that test_backend.py forks
           # fail with "CUDA error: initialization error". Both always run; the step fails if one of them failed.
-          pytest -p hf_ci_memory -v -s tests/models/transformers/test_backend.py tests/models/transformers/test_layer_registry_e2e.py \
+          # No `-p hf_ci_memory` in the first one: with it, the vLLM engine processes forked by test_backend.py fail with
+          # "Cannot re-initialize CUDA in forked subprocess" (5 / 16 tests of a shard; all pass without it). Cause not
+          # identified: importing the plugin doesn't initialize CUDA.
+          pytest -v -s tests/models/transformers/test_backend.py tests/models/transformers/test_layer_registry_e2e.py \
             --num-shards=4 --shard-id=$SHARD_ID \
             --deselect tests/models/transformers/test_backend.py::test_mtp_draft_loads_mtp_weights || rc=$?
           pytest -p hf_ci_memory -v -s tests/models/transformers/ \
