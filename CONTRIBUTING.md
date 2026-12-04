@@ -33,7 +33,7 @@ We receive a lot of low-quality issues and PRs in the agentic era, and are heavi
 - Suggest features that would make your actual workflows easier.
 - Contribute to issues marked `contributions-welcome`, if another user hasn't opened a PR already.
 - Open PRs for your own issues, once a maintainer has triaged them.
-- Open issues to suggest simplifications, optimizations, cleanups and code merges that could apply to a lot of models at once. We always like saving a lot of LOC.
+- Open issues/PRs to suggest simplifications, optimizations, cleanups and code merges that could apply to a lot of models at once. We always like saving a lot of LOC.
 
 Please **BE CAREFUL WITH**:
 - Minor fixes like typos, or very small tweaks in single files that don't affect outputs much. These are generally too small for a PR. If you want to bulk-fix these across a lot of files, you can open an issue to suggest it, and go ahead if a maintainer approves.
