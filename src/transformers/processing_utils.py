@@ -25,6 +25,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import accumulate
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict, TypeVar, Union, Unpack, is_typeddict
 
@@ -68,6 +69,7 @@ from .utils import (
     list_repo_templates,
     logging,
     resolve_revision,
+    to_py_obj,
 )
 from .utils.chat_template_utils import (
     _CONTROL_TOKEN_END,
@@ -145,6 +147,7 @@ MODALITY_TO_BASE_CLASS_MAPPING = {
     "audio_tokenizer": (
         "HiggsAudioV2TokenizerModel",
         "DacModel",
+        "LiquidCodecModel",
         "PocketTTSAudioTokenizerModel",
     ),  # TODO: @eustlb, to be replaced with PreTrainedAudioTokenizerBase
     "audio_processor": "FeatureExtractionMixin",
@@ -600,6 +603,70 @@ def _merge_typed_dict(preprocessor_typed_dict: type, modality_typed_dict: type) 
         {**preprocessor_typed_dict.__annotations__, **modality_typed_dict.__annotations__},
         total=False,
     )
+
+
+def _tool_result_id(obj) -> str:
+    """The id chat templates match tool results with: `tool_call_id`, else `id`, as text."""
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("tool_call_id", "id"):
+        if obj.get(key):
+            return str(obj[key])
+    return ""
+
+
+def _split_tool_results(message: dict) -> list[dict]:
+    """
+    Split an aggregated tool message (`content=[{"id": ..., "output": [...]}, ...]`) into one message per result,
+    holding the typed content parts of its `output` for multimodal input extraction.
+    """
+    content = message.get("content")
+    if not (isinstance(content, list) and content and isinstance(content[0], dict) and "output" in content[0]):
+        return [message]
+    results = []
+    for entry in content:
+        result = {key: entry[key] for key in ("tool_call_id", "id") if key in entry} if isinstance(entry, dict) else {}
+        output = entry.get("output") if isinstance(entry, dict) else None
+        has_parts = isinstance(output, (list, tuple)) and not (
+            output and isinstance(output[0], dict) and output[0].get("type") == "tool_reference"
+        )
+        result["content"] = [part for part in output if isinstance(part, dict) and "type" in part] if has_parts else []
+        results.append(result)
+    return results
+
+
+def _tool_results_in_template_order(conversation: list[dict]) -> list[dict]:
+    """
+    Lay out each block of consecutive tool messages in call order: one message per result, sorted by the
+    `tool_calls` of the preceding assistant message when every result matches a unique call (all ids present
+    and unique), else in message order.
+    """
+    laid_out, start = [], 0
+    while start < len(conversation):
+        if conversation[start].get("role") != "tool":
+            laid_out.append(conversation[start])
+            start += 1
+            continue
+        end = start
+        while end < len(conversation) and conversation[end].get("role") == "tool":
+            end += 1
+        results = [result for message in conversation[start:end] for result in _split_tool_results(message)]
+        previous = conversation[start - 1] if start > 0 else {}
+        tool_calls = (previous.get("tool_calls") if previous.get("role") == "assistant" else None) or []
+        call_ids = [_tool_result_id(call) for call in tool_calls]
+        result_ids = [_tool_result_id(result) for result in results]
+        if (
+            call_ids
+            and all(call_ids)
+            and all(result_ids)
+            and len(set(call_ids)) == len(call_ids)
+            and len(set(result_ids)) == len(result_ids)
+            and set(result_ids) <= set(call_ids)
+        ):
+            results.sort(key=lambda result: call_ids.index(_tool_result_id(result)))
+        laid_out.extend(results)
+        start = end
+    return laid_out
 
 
 class ProcessorMixin(PushToHubMixin):
@@ -2023,9 +2090,15 @@ class ProcessorMixin(PushToHubMixin):
                 continue
 
             if "tokenizer" in sub_processor_type:
-                tokenizer = cls._load_tokenizer_from_pretrained(
-                    sub_processor_type, pretrained_model_name_or_path, **kwargs
-                )
+                # This is only necessary for real official checkpoints on the hub. DO NOT remove it
+                if "PixtralProcessor" in cls.__name__:
+                    from .tokenization_utils_tokenizers import TokenizersBackend
+
+                    tokenizer = TokenizersBackend.from_pretrained(pretrained_model_name_or_path, **kwargs)
+                else:
+                    tokenizer = cls._load_tokenizer_from_pretrained(
+                        sub_processor_type, pretrained_model_name_or_path, **kwargs
+                    )
                 processor_dict[sub_processor_type] = tokenizer
             elif (
                 isinstance(sub_processor_config := processor_dict.get(sub_processor_type), dict)
@@ -2043,10 +2116,15 @@ class ProcessorMixin(PushToHubMixin):
                     )
                     auto_processor_class = cls.get_possibly_dynamic_module(sub_processor_class_name)
 
-                sub_processor, unused_kwargs = auto_processor_class.from_pretrained(
+                sub_processor = auto_processor_class.from_pretrained(
                     pretrained_model_name_or_path,
                     processor_config=sub_processor_config,
                     **{**kwargs, "return_unused_kwargs": True},
+                )
+                # Remote-code sub-processors may override `from_dict` / `from_pretrained` without supporting
+                # `return_unused_kwargs` and return the bare object: then none of the kwargs counts as used.
+                sub_processor, unused_kwargs = (
+                    sub_processor if isinstance(sub_processor, tuple) else (sub_processor, kwargs)
                 )
                 keys_to_remove.update({k for k in kwargs if k not in unused_kwargs and k not in processor_sig})
                 processor_dict[sub_processor_type] = sub_processor
@@ -2068,8 +2146,8 @@ class ProcessorMixin(PushToHubMixin):
         ]
         for lookup_location in lookup_locations:
             for custom_class in lookup_location._extra_content.values():
-                if isinstance(custom_class, tuple):
-                    for custom_subclass in custom_class:
+                if isinstance(custom_class, dict):
+                    for custom_subclass in custom_class.values():
                         if custom_subclass is not None and custom_subclass.__name__ == module_name:
                             return custom_subclass
                 elif custom_class is not None and custom_class.__name__ == module_name:
@@ -2137,6 +2215,9 @@ class ProcessorMixin(PushToHubMixin):
         including URL/path or already decoded inputs. Images and video are returned
         in nested format while audio is flattened into a single list for all batches.
         """
+        if getattr(self, "reorder_tool_results_in_template_order", False):
+            conversations = [_tool_results_in_template_order(conversation) for conversation in conversations]
+
         batch_images, batch_videos, batch_audios = [], [], []
         for conversation in conversations:
             images, videos = [], []
@@ -2318,15 +2399,21 @@ class ProcessorMixin(PushToHubMixin):
             current_mask = [0] * len(input_ids[i])
             placeholder_ends = [r["span"][1] for r in replacement_offsets[i]]
             chars_gained = [0] + [r["new_span"][1] - r["span"][1] for r in replacement_offsets[i]]
-            for span in generation_indices[i]:
-                # Shift the span past any placeholders that were expanded before it
-                start_char, end_char = (
-                    char + chars_gained[bisect.bisect_right(placeholder_ends, char)] for char in span
-                )
-                # Mask every token overlapping the span. Zero-width tokens (padding, added specials) never
-                # match, and a span truncated away simply matches nothing
-                for pos, (token_start, token_end) in enumerate(offset_mapping[i]):
-                    if token_start < end_char and token_end > start_char:
+            # Shift both ends of each span past any placeholders expanded before them.
+            spans = sorted(
+                tuple(char + chars_gained[bisect.bisect_right(placeholder_ends, char)] for char in span)
+                for span in generation_indices[i]
+            )
+            if spans:
+                starts, ends = zip(*spans)
+                # Among spans starting before a token's end, only the latest end matters for overlap.
+                latest_ends = list(accumulate(ends, max))
+                offsets = offset_mapping[i]
+                if not isinstance(offsets, (list, tuple)):
+                    offsets = to_py_obj(offsets)
+                for pos, (token_start, token_end) in enumerate(offsets):
+                    span_index = bisect.bisect_left(starts, token_end) - 1
+                    if span_index >= 0 and token_start < latest_ends[span_index]:
                         current_mask[pos] = 1
             assistant_masks.append(current_mask)
         processed_dict["assistant_masks"] = assistant_masks
@@ -2346,7 +2433,7 @@ class ProcessorMixin(PushToHubMixin):
         return_dict: bool = False,
         load_audio_from_video: bool = False,
         processor_kwargs: dict | None = None,
-        sanitize_control_tokens: bool = False,
+        sanitize_control_tokens: bool | None = None,
         **kwargs,
     ) -> str:
         """
@@ -2373,11 +2460,12 @@ class ProcessorMixin(PushToHubMixin):
             chat_template (`Optional[str]`, *optional*):
                 The Jinja template to use for formatting the conversation. If not provided, the tokenizer's
                 chat template is used.
-            sanitize_control_tokens (`bool`, defaults to `False`):
+            sanitize_control_tokens (`bool`, *optional*):
                 Whether to encode the control tokens found in the conversation, tools, documents and the template
                 variables passed as `**kwargs` as plain text, so that user input can't write them, nor mm placeholders.
                 See the tokenizer's `apply_chat_template`.
-                Requires `tokenize=True`.
+                Requires `tokenize=True`. Defaults to `tokenizer.sanitize_control_tokens` when the output is tokenized
+                and `return_assistant_tokens_mask` is not set.
         """
         processor_kwargs = processor_kwargs or {}
 
@@ -2398,6 +2486,10 @@ class ProcessorMixin(PushToHubMixin):
                 conversations, audio_loading_params, load_audio_from_video
             )
 
+        if sanitize_control_tokens is None:
+            # Text and assistant masks can't be sanitized, so the tokenizer's default doesn't apply to them
+            default = getattr(self.tokenizer, "sanitize_control_tokens", False)
+            sanitize_control_tokens = default and tokenize and not return_assistant_tokens_mask
         # `kwargs` overwrite special tokens if both are present
         if sanitize_control_tokens:
             conversations, tools, documents, kwargs = self.tokenizer._mark_chat_inputs(
@@ -2848,6 +2940,9 @@ class OmniModalProcessorMixin(ProcessorMixin):
         If `load_audio_from_video=True`, then each video is linked to audio within
         a batch via `audio_from_video_indices`
         """
+        if getattr(self, "reorder_tool_results_in_template_order", False):
+            conversations = [_tool_results_in_template_order(conversation) for conversation in conversations]
+
         batch_images, batch_videos = [], []
         batch_audios, batch_audio_from_video_indices = [], []
         video_idx = 0

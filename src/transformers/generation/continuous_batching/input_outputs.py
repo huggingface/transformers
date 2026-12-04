@@ -15,6 +15,7 @@ from functools import partial
 from itertools import repeat
 from typing import TypedDict
 
+import numpy as np
 import torch
 
 from transformers.configuration_utils import PretrainedConfig
@@ -34,6 +35,7 @@ from .utils import (
     logger,
     pad_to_pow2,
     stream_context,
+    synchronize_device,
 )
 
 
@@ -207,6 +209,12 @@ class ContinuousBatchingIOs:
             device=self.device,
             pin_memory=pin_memory,
         )
+        # The block table is prepared as a numpy array during the batch preparation, and copied to the block table
+        # tensor when the inputs are tensorized. If the block table tensor is on CPU, the array is a view of the tensor.
+        if self.device.type == "cpu":
+            self.numpy_block_table = self.block_table.numpy()
+        else:
+            self.numpy_block_table = np.full(tuple(self.block_table.shape), -1, dtype=np.int32)
 
         # For other kwargs, we need a list of tensors with as many tensors as there are groups
         self.write_index_storage = torch.empty(
@@ -283,11 +291,11 @@ class ContinuousBatchingIOs:
 
         # If this is a full reset, we reset every tensors
         if full_reset:
-            self.block_table[:, :b_size].fill_(-1)
+            self.numpy_block_table[:, :b_size] = -1
             self._reset_read_and_write_indices(q_len, kv_len)
         # If this is not a full reset, and we are going to use the block table, we only reset it
         elif self.use_block_table:
-            self.block_table[:, :b_size].fill_(-1)
+            self.numpy_block_table[:, :b_size] = -1
         # Otherwise, the read and write indices are the ones used, so we reset them
         else:
             self._reset_read_and_write_indices(q_len, kv_len)
@@ -405,7 +413,7 @@ class ContinuousBatchingIOs:
             # We extend the read and write indices for the cache, or fill the block table if the kernel can read and
             # write the cache itself
             if self.use_block_table:
-                self.cache.fill_block_table(state.request_id, past_length, query_length, self.block_table[:, i])
+                self.cache.fill_block_table(state.request_id, past_length, query_length, self.numpy_block_table[:, i])
             else:
                 self.cache.extend_read_and_write_indices(
                     state.request_id, past_length, query_length, read_index, write_index
@@ -477,6 +485,11 @@ class ContinuousBatchingIOs:
                 for i, group_read_indices in enumerate(read_index):
                     self.read_index_storage[i, : len(group_read_indices)] = to_index_tensor(group_read_indices)
                     self.true_read_sizes[i] = len(group_read_indices)
+        # Otherwise, if the numpy block table is not a view of the block table tensor, copy the array into the tensor
+        elif self.device.type != "cpu":
+            b_size = min(self.num_q_tokens, self.max_requests_per_batch)
+            tensor_view = torch.from_numpy(self.numpy_block_table[:, :b_size])
+            self.block_table[:, :b_size].copy_(tensor_view)
 
     def _get_num_sequences(self, use_padding: bool) -> int:
         """Get the number of sequences for the current batch, accounting for padding if there is any."""
@@ -686,6 +699,7 @@ class ContinuousBatchingAsyncIOs:
             )
         if not torch.get_device_module(device).is_available():
             raise RuntimeError("Async batching requires an available device.")
+        self.device = device
         # IO pairs used to avoid race conditions
         self.current_pair = 0
         self.io_pairs = [
@@ -712,6 +726,8 @@ class ContinuousBatchingAsyncIOs:
         self.io_pairs[1].device_io.compute_stream = None
         # Used in carry over ids computation
         self.max_batch_tokens = cache.max_batch_tokens
+        # The device IOs are reset on the current stream, which the H2D stream does not wait for
+        synchronize_device(device)
 
     # These methods are simple wrapper dispatching to the current IO pair
     def get_cumulative_seqlens(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
@@ -839,6 +855,4 @@ class ContinuousBatchingAsyncIOs:
         self.current_pair = 0
         for io_pair in self.io_pairs:
             io_pair.reset()
-        self.h2d_stream.synchronize()
-        self.d2h_stream.synchronize()
-        self.compute_stream.synchronize()
+        synchronize_device(self.device)
