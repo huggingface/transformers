@@ -14,6 +14,7 @@
 
 from math import gcd
 
+import numpy as np
 import torch
 
 from ....configuration_utils import PreTrainedConfig
@@ -152,11 +153,9 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         """Returns the block to write the request's states to. The list holds one entry per request."""
         return self._get_block(request_id)
 
-    def fill_block_table(
-        self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
-    ) -> None:
-        """Fills the request's row of the kernel block table with its single block."""
-        block_table[:1].copy_(torch.tensor(self._get_block(request_id), dtype=block_table.dtype), non_blocking=True)
+    def fill_block_table(self, request_id: str, past_length: int, query_length: int, block_table: np.ndarray) -> None:
+        """Fills the request's row of the kernel block table with its single block, through numpy on the host."""
+        block_table[:1] = self._get_block(request_id)
 
     def _get_block(self, request_id: str) -> list[int]:
         block = self.block_table.get(request_id)
