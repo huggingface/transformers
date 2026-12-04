@@ -433,9 +433,15 @@ def run_hp_search_ray(trainer, n_trials: int, direction: str, **kwargs) -> BestR
         num_samples=n_trials,
         **kwargs,
     )
-    ray_scope = os.getenv("RAY_SCOPE", "last")
-    best_trial = analysis.get_best_trial(metric="objective", mode=direction[:3], scope=ray_scope)
-    best_run = BestRun(best_trial.trial_id, best_trial.last_result["objective"], best_trial.config, analysis)
+    mode = direction[:3]
+    ray_scope = "all" if trainer._hp_search_reducer else os.getenv("RAY_SCOPE", "last")
+    best_trial = analysis.get_best_trial(metric="objective", mode=mode, scope=ray_scope)
+    objective = (
+        best_trial.metric_analysis["objective"][mode]
+        if trainer._hp_search_reducer
+        else best_trial.last_result["objective"]
+    )
+    best_run = BestRun(best_trial.trial_id, objective, best_trial.config, analysis)
     if _tb_writer is not None:
         trainer.add_callback(_tb_writer)
     return best_run

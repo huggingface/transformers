@@ -118,6 +118,8 @@ best_run = trainer.hyperparameter_search(
 
 [`~Trainer.hyperparameter_search`] returns a [`~trainer.utils.BestRun`] containing the objective value and best hyperparameter combination.
 
+If a trial's objective improves and then gets worse, pass `use_best_objective=True` to rank each trial by its best evaluation. This uses `compute_objective` and the search direction, independently of `metric_for_best_model` and checkpoint saving.
+
 ```py
 best_run = trainer.hyperparameter_search(...)
 
