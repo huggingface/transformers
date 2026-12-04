@@ -18,6 +18,7 @@ import itertools
 import math
 from collections.abc import Callable
 
+import numpy as np
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
@@ -785,16 +786,19 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
         if metadata.duration is None:
             metadata.duration = metadata.total_num_frames / metadata.fps
 
-        if fps is not None:
-            target_num_frames = int(metadata.duration * fps)
-        else:
-            target_num_frames = num_frames if num_frames is not None else self.num_frames
-            if max_fps is not None and metadata.fps > max_fps:
-                target_num_frames = min(target_num_frames, int(metadata.duration * max_fps))
-
-        target_num_frames = max(min(target_num_frames, metadata.total_num_frames), 1)
         total = metadata.total_num_frames
-        return torch.arange(0, total, total / target_num_frames).int()
+        num_frames = num_frames if num_frames is not None else self.num_frames
+        if fps is not None:
+            target_num_frames = max(min(int(metadata.duration * fps), total), 1)
+            indices = np.arange(target_num_frames) * total // target_num_frames
+        elif max_fps is None or total / metadata.fps > (num_frames - 1) / max_fps:
+            # `num_frames` from first to last for a long video
+            indices = np.linspace(0, total - 1, min(num_frames, total)).astype(int)
+        else:
+            # Every `metadata.fps / max_fps`-th frame plus the last, without repeats
+            indices = np.arange(0, total - 1, metadata.fps / max_fps)
+            indices = np.unique(np.append(indices, total - 1).round().astype(int))
+        return indices
 
     def _build_video_patches(
         self,
@@ -1394,8 +1398,7 @@ class Molmo2Adapter(Molmo2PreTrainedModel):
         patches_to_pool = flat_features[torch.clip(pooled_patches_idx, 0)]
         patches_to_pool = patches_to_pool * valid_mask.to(patches_to_pool.dtype)[..., None]
 
-        num_valid_patches = valid_mask.float().sum(-1)
-        num_valid_patches = torch.where(num_valid_patches == 0, 1, num_valid_patches)
+        num_valid_patches = valid_mask.float().sum(-1).clamp(min=1)
         query = patches_to_pool.sum(-2, keepdim=True) / num_valid_patches[:, None, None].to(patches_to_pool.dtype)
 
         attention_mask = create_bidirectional_mask(
