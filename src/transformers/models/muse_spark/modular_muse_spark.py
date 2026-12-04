@@ -370,10 +370,6 @@ class MuseSparkExperts(DeepseekV3Experts):
 
         return final_hidden_states
 
-    def _apply_post_expert_norm(self, proj_out: torch.Tensor, expert_ids: torch.Tensor) -> torch.Tensor:
-        return self.post_expert_norm(proj_out)
-
-
 class MuseSparkMoE(nn.Module):
     def __init__(self, config: MuseSparkTextConfig):
         super().__init__()

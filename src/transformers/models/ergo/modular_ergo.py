@@ -36,13 +36,13 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_to
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..cohere2_moe.modeling_cohere2_moe import apply_rotary_pos_emb
-from ..muse_spark import MuseSparkExperts
 from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3ForCausalLM,
     DeepseekV3Model,
     DeepseekV3MoE,
 )
 from ..llama.modeling_llama import eager_attention_forward
+from ..muse_spark import MuseSparkExperts
 from ..olmo3.modeling_olmo3 import Olmo3RotaryEmbedding
 
 
