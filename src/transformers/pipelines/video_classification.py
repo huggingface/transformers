@@ -116,9 +116,9 @@ class VideoClassificationPipeline(Pipeline):
             top_k (`int`, *optional*, defaults to 5):
                 The number of top labels that will be returned by the pipeline. If the provided number is higher than
                 the number of labels available in the model configuration, it will default to the number of labels.
-            num_frames (`int`, *optional*):
-                The number of frames sampled from the video to run the classification on. Defaults to the model
-                configuration's `num_frames` or `frames_per_clip` if `num_frames` is absent.
+            num_frames (`int`, *optional*, defaults to `self.model.config.num_frames`):
+                The number of frames sampled from the video to run the classification on. If not provided, will default
+                to the number of frames specified in the model configuration.
             frame_sampling_rate (`int`, *optional*, defaults to 1):
                 The sampling rate used to select frames from the video. If not provided, will default to 1, i.e. every
                 frame will be used.
@@ -144,8 +144,7 @@ class VideoClassificationPipeline(Pipeline):
 
     def preprocess(self, video, num_frames=None, frame_sampling_rate=1):
         if num_frames is None:
-            config = self.model.config
-            num_frames = getattr(config, "num_frames", getattr(config, "frames_per_clip", None))
+            num_frames = self.model.config.num_frames
 
         # Decode the video manually because image processors can't decode or sample frames
         if self.video_processor is None:
