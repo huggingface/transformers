@@ -377,15 +377,15 @@ class Molmo3VisionRotaryEmbedding(Olmo3RotaryEmbedding):
     inverse frequencies of its own rope-type label (`layer_type`) from `config.rope_parameters[layer_type]`.
     """
 
-    def __init__(self, config: Molmo3Config, layer_type: str, device=None):
-        super().__init__(config, device)
+    def __init__(self, config: Molmo3Config, layer_type: str):
+        super().__init__(config)
         self.layer_types = [layer_type]
         del self.max_seq_len_cached
         del self.original_max_seq_len
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: Molmo3Config, device=None, layer_type: str | None = None, **kwargs
+        config: Molmo3Config, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -405,7 +405,7 @@ class Molmo3VisionRotaryEmbedding(Olmo3RotaryEmbedding):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
 
 @no_inherit_decorator

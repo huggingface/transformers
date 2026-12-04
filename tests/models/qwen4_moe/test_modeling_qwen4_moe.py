@@ -16,7 +16,10 @@
 import copy
 import unittest
 
-from transformers import DataCollatorWithFlattening, is_torch_available
+from parameterized import parameterized
+
+from transformers import Cache, DataCollatorWithFlattening, is_torch_available
+from transformers.cache_utils import LinearAttentionLayer
 from transformers.testing_utils import require_kernels, require_torch, require_torch_accelerator, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
@@ -34,6 +37,7 @@ if is_torch_available():
         Qwen4MoeModel,
         Qwen4MoeTextModel,
     )
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedDeltaNet
 
 
 class Qwen4MoeTextModelTester(CausalLMModelTester):
@@ -67,6 +71,7 @@ class Qwen4MoeTextModelTester(CausalLMModelTester):
         "moe_intermediate_size": 8,
         "shared_expert_intermediate_size": 8,
         "num_experts": 4,
+        "num_mtp_layers": 1,
     }
 
 
@@ -414,3 +419,59 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
             model = model_class(config).to(torch_device).eval()
             with torch.no_grad():
                 model(**inputs)
+
+    @parameterized.expand([(1, 1), (3, 0), (3, 1), (3, 2), (3, 3)])
+    def test_recurrent_state_rollback(self, num_drafts, num_rejected):
+        """Check that rejecting speculative tokens restores the correct recurrent state."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = config.get_text_config()
+
+        layer = Qwen4MoeTextGatedDeltaNet(config, layer_idx=0).eval()
+
+        batch_size, seq_length = inputs_dict["input_ids"].shape
+        prefix_length = max(seq_length, config.linear_conv_kernel_dim)
+
+        prefix = floats_tensor([batch_size, prefix_length, config.hidden_size]).cpu()
+        verification = floats_tensor([batch_size, num_drafts + 1, config.hidden_size]).cpu()
+        next_token = floats_tensor([batch_size, 1, config.hidden_size]).cpu()
+
+        reference_cache = Cache(layers=[LinearAttentionLayer()])
+        speculative_cache = Cache(layers=[LinearAttentionLayer()])
+
+        # Initialize both caches with the same prefix
+        for cache in (reference_cache, speculative_cache):
+            cache.activate_past_recording(recurrent_states_to_keep=0)
+            layer(prefix, cache=cache)
+            cache.crop(0)
+
+        # Only process the accepted tokens in the reference cache
+        num_accepted = verification.shape[1] - num_rejected
+        layer(verification[:, :num_accepted], cache=reference_cache)
+        reference_cache.crop(0)
+
+        # Process all speculative tokens, then reject the unwanted ones
+        speculative_cache.activate_past_recording(recurrent_states_to_keep=num_drafts)
+        layer(verification, cache=speculative_cache)
+        speculative_cache.crop(-num_rejected)
+
+        self.assertEqual(reference_cache.get_seq_length(), prefix_length + num_accepted)
+        self.assertEqual(speculative_cache.get_seq_length(), reference_cache.get_seq_length())
+
+        torch.testing.assert_close(
+            speculative_cache.get_conv_state(0),
+            reference_cache.get_conv_state(0),
+            atol=1e-6,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            speculative_cache.get_recurrent_state(0),
+            reference_cache.get_recurrent_state(0),
+            atol=1e-6,
+            rtol=1e-5,
+        )
+
+        # Both caches should produce the same output on the next token
+        expected = layer(next_token, cache=reference_cache)
+        actual = layer(next_token, cache=speculative_cache)
+
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
