@@ -25,6 +25,7 @@ from ...generation import GenerationConfig, GenerationMixin
 from ...modeling_utils import PreTrainedModel
 from ...utils import PaddingStrategy, TensorType, logging
 from ...utils.deprecation import deprecate_kwarg
+from ...utils.generic import is_flash_attention_requested
 from ..auto import AutoModel
 from ..encodec.feature_extraction_encodec import EncodecFeatureExtractor
 from ..llama.modeling_llama import LlamaForCausalLM
@@ -265,7 +266,11 @@ class KyutaiSpeechToTextForConditionalGeneration(LlamaForCausalLM, GenerationMix
 
     def __init__(self, config: KyutaiSpeechToTextConfig):
         super().__init__(config)
-        self.codec_model = AutoModel.from_config(config.codec_config).to(dtype=torch.float32)
+        # The codec is kept in float32 (`_keep_in_fp32_modules_strict`), which flash attention does not support
+        codec_attn_implementation = "sdpa" if is_flash_attention_requested(config.codec_config) else None
+        self.codec_model = AutoModel.from_config(
+            config.codec_config, attn_implementation=codec_attn_implementation
+        ).to(dtype=torch.float32)
 
         # we are in an edge case where for the codec_model self.can_generate is False, setting self.codec_model.generation_config to None
         # yet the codec_model needs a generation config to initialize it's cache for streaming inference
