@@ -71,6 +71,7 @@ class Qwen4MoeTextModelTester(CausalLMModelTester):
         "moe_intermediate_size": 8,
         "shared_expert_intermediate_size": 8,
         "num_experts": 4,
+        "num_mtp_layers": 1,
     }
 
 
