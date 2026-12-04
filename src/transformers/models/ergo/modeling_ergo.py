@@ -39,7 +39,6 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_greater_or_equal
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..muse_spark.modeling_muse_spark import MuseSparkExperts
 from .configuration_ergo import ErgoConfig
 
 
@@ -315,12 +314,18 @@ class ErgoExpertNorm(nn.Module):
 
 
 @use_experts_implementation(has_gate=False, is_transposed=True)
-class ErgoExperts(MuseSparkExperts):
+class ErgoExperts(nn.Module):
+    """Collection of expert weights stored as 3D tensors."""
+
     def __init__(self, config: ErgoConfig) -> None:
-        super().__init__(config)
-        del self.gate_up_proj
-        self.up_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size))
+        super().__init__()
+        self.num_experts = config.num_local_experts
+        self.hidden_dim = config.moe_hidden_size
+        self.intermediate_dim = config.moe_intermediate_size
+        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.act_fn = ACT2FN[config.hidden_act]
         self.post_expert_norm = ErgoExpertNorm(config)
+        self.up_proj = nn.Parameter(torch.empty(config.num_experts, config.hidden_size, config.moe_intermediate_size))
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
