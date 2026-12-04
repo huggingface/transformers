@@ -197,12 +197,13 @@ class GgufHfQuantizer(HfQuantizer):
         from ..integrations.gguf.utils import get_unconverted_keys
         unconverted = get_unconverted_keys(self.mapping, self.header)
         if unconverted:
-            from ..core_model_loading import WeightConverter
+            from ..core_model_loading import WeightConverter, _IdentityOp
             import re
             return self.mapping + [
                 WeightConverter(
                     source_patterns=[f"({re.escape(name)})" for name in unconverted],
                     target_patterns=[r"\1"],
+                    operations=[_IdentityOp()],  # placeholder: weight_converter adds the real load op
                 )
             ]
         return self.mapping
