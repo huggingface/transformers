@@ -1722,13 +1722,13 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         local_dir = os.path.join(pretrained_model_name_or_path, subfolder or "")
         if not is_local and not local_files_only:
             try:
-                remote_files = hf_api().list_repo_files(pretrained_model_name_or_path, revision=revision)
+                remote_files = hf_api().list_repo_files(pretrained_model_name_or_path, revision=revision, token=token)
                 prefix = f"{subfolder}/" if subfolder else ""
                 remote_files = [file.removeprefix(prefix) for file in remote_files if file.startswith(prefix)]
             except Exception:
                 remote_files = []
         elif os.path.isdir(local_dir):
-            remote_files = os.listdir(local_dir)
+            remote_files = [path.relative_to(local_dir).as_posix() for path in Path(local_dir).rglob("*")]
         vocab_files = cls._find_vocab_file(vocab_files, remote_files, kwargs.pop("convert_from", None))
 
         resolved_vocab_files = {}

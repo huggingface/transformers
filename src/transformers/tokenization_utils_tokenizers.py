@@ -21,7 +21,6 @@ import json
 import os
 import re
 from collections import defaultdict
-from collections.abc import Iterable
 from shutil import copyfile
 from typing import Any
 
@@ -83,6 +82,12 @@ MODEL_TO_TRAINER_MAPPING = {
 
 VOCAB_FILES_NAMES = {"tokenizer_file": TOKENIZER_FILE, "vocab_file": TIKTOKEN_VOCAB_FILE}
 
+CONVERT_FROM_PATTERNS = {
+    "sentencepiece": r".*\.model",
+    "tiktoken": f"{re.escape(TIKTOKEN_LEGACY_NAME)}|{re.escape(TIKTOKEN_VOCAB_FILE)}",
+    "tekken": re.escape(TEKKEN_VOCAB_FILE),
+}
+
 
 @add_end_docstrings(INIT_TOKENIZER_DOCSTRING)
 class TokenizersBackend(PreTrainedTokenizerBase):
@@ -100,11 +105,6 @@ class TokenizersBackend(PreTrainedTokenizerBase):
 
     backend = "tokenizers"
     vocab_files_names = VOCAB_FILES_NAMES
-    convert_from_patterns = {
-        "sentencepiece": r".*\.model",
-        "tiktoken": f"{re.escape(TIKTOKEN_LEGACY_NAME)}|{re.escape(TIKTOKEN_VOCAB_FILE)}",
-        "tekken": re.escape(TEKKEN_VOCAB_FILE),
-    }
     model = None
     _tokenizer = None
 
@@ -119,15 +119,15 @@ class TokenizersBackend(PreTrainedTokenizerBase):
             if "tokenizer_file" not in vocab_files or vocab_files["tokenizer_file"] in repo_files:
                 return vocab_files
             # Fall back to a tekken or tiktoken file when there's no `tokenizer.json`
-            pattern = f"{cls.convert_from_patterns['tekken']}|{cls.convert_from_patterns['tiktoken']}"
+            pattern = f"{CONVERT_FROM_PATTERNS['tekken']}|{CONVERT_FROM_PATTERNS['tiktoken']}"
         else:
-            if convert_from not in cls.convert_from_patterns:
+            if convert_from not in CONVERT_FROM_PATTERNS:
                 raise ValueError(
                     f"Passed `convert_from` {convert_from} is not supported. `convert_from` should be one of "
-                    f"{', '.join(cls.convert_from_patterns)}."
+                    f"{', '.join(CONVERT_FROM_PATTERNS)}."
                 )
             vocab_files.pop("tokenizer_file", None)
-            pattern = cls.convert_from_patterns[convert_from]
+            pattern = CONVERT_FROM_PATTERNS[convert_from]
 
         matches = [file for file in repo_files if re.fullmatch(pattern, os.path.basename(file))]
         if matches:
@@ -268,45 +268,18 @@ class TokenizersBackend(PreTrainedTokenizerBase):
         local_kwargs["files_loaded"] = []
         if vocab is None and isinstance(vocab_file, str) and os.path.isfile(vocab_file):
             local_kwargs["vocab"] = vocab_file
-            vocab = local_kwargs["vocab"]
             local_kwargs["files_loaded"].append(os.path.basename(vocab_file))
         if merges is None and isinstance(merges_file, str) and os.path.isfile(merges_file):
-            local_kwargs["merges"] = merges_file
-            merges = local_kwargs["merges"]
+            merges = local_kwargs["merges"] = merges_file
             local_kwargs["files_loaded"].append(os.path.basename(merges_file))
 
-        # Generate merges automatically when not provided for BPE tokenizers
+        # Generate merges automatically when not provided for BPE tokenizers, skipping special tokens
         if merges is None and cls.model is not None and cls.model.__name__ == "BPE" and isinstance(vocab, dict):
-            # Gather special tokens from kwargs to skip in merge generation
-            def _iter_special_tokens(values: Iterable[Any]) -> list[str]:
-                collected: list[str] = []
-                for val in values:
-                    if val is None:
-                        continue
-                    if isinstance(val, (list, tuple)):
-                        collected.extend(_iter_special_tokens(val))
-                    else:
-                        collected.append(str(val))
-                return collected
-
-            special_tokens_keys = [
-                "pad_token",
-                "unk_token",
-                "bos_token",
-                "eos_token",
-                "sep_token",
-                "cls_token",
-                "mask_token",
-                "additional_special_tokens",
-                "extra_special_tokens",
-            ]
-            skip_tokens: set[str] = set()
-            for key in special_tokens_keys:
-                if key in local_kwargs:
-                    skip_tokens.update(_iter_special_tokens([local_kwargs[key]]))
-
-            merges = generate_merges(vocab, skip_tokens=skip_tokens)
-            local_kwargs["merges"] = merges
+            special_tokens = [local_kwargs.get(key) for key in cls.SPECIAL_TOKENS_ATTRIBUTES]
+            for key in ("additional_special_tokens", "extra_special_tokens"):
+                special_tokens.extend(local_kwargs.get(key) or [])
+            skip_tokens = {str(token) for token in special_tokens if token is not None}
+            local_kwargs["merges"] = generate_merges(vocab, skip_tokens=skip_tokens)
         return local_kwargs
 
     @classmethod
