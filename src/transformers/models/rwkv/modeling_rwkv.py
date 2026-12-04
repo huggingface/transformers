@@ -207,6 +207,7 @@ class RwkvCache(Cache):
             recurrent_b,
             decay_bias,
             inference_metadata,
+            decay_scale=self.config.decay_scale,
         )
 
     def _copy(self, *, detach: bool) -> "RwkvCache":
@@ -303,43 +304,72 @@ class RwkvAttention(nn.Module):
         self.config = config
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
+        self.tmix_hidden_size = config.tmix_hidden_size
         self.head_size = config.head_size
         self.num_heads = config.num_attention_heads
 
-        self.x_r = nn.Parameter(torch.empty(config.hidden_size))
-        self.x_w = nn.Parameter(torch.empty(config.hidden_size))
-        self.x_k = nn.Parameter(torch.empty(config.hidden_size))
-        self.x_v = nn.Parameter(torch.empty(config.hidden_size))
-        self.x_a = nn.Parameter(torch.empty(config.hidden_size))
-        self.x_g = nn.Parameter(torch.empty(config.hidden_size))
+        # Keep the 1D vectors used by existing checkpoints when the widths match.
+        mix_shape = (self.hidden_size,)
+        control_shape = (self.tmix_hidden_size,)
+        if self.tmix_hidden_size != self.hidden_size:
+            mix_shape = (1, 1, self.hidden_size)
+            control_shape = (1, 1, self.tmix_hidden_size)
+        self.x_r = nn.Parameter(torch.empty(mix_shape))
+        self.x_w = nn.Parameter(torch.empty(mix_shape))
+        self.x_k = nn.Parameter(torch.empty(mix_shape))
+        self.x_v = nn.Parameter(torch.empty(mix_shape))
+        self.x_a = nn.Parameter(torch.empty(mix_shape))
+        self.x_g = nn.Parameter(torch.empty(mix_shape))
 
-        self.w0 = nn.Parameter(torch.empty(config.hidden_size))
+        self.w0 = nn.Parameter(torch.empty(control_shape))
         self.w1 = nn.Parameter(torch.empty(config.hidden_size, config.decay_low_rank_dim))
-        self.w2 = nn.Parameter(torch.empty(config.decay_low_rank_dim, config.hidden_size))
-        self.a0 = nn.Parameter(torch.empty(config.hidden_size))
+        self.w2 = nn.Parameter(torch.empty(config.decay_low_rank_dim, self.tmix_hidden_size))
+        self.a0 = nn.Parameter(torch.empty(control_shape))
         self.a1 = nn.Parameter(torch.empty(config.hidden_size, config.a_low_rank_dim))
-        self.a2 = nn.Parameter(torch.empty(config.a_low_rank_dim, config.hidden_size))
+        self.a2 = nn.Parameter(torch.empty(config.a_low_rank_dim, self.tmix_hidden_size))
         if layer_idx != 0:
-            self.v0 = nn.Parameter(torch.empty(config.hidden_size))
+            self.v0 = nn.Parameter(torch.empty(control_shape))
             self.v1 = nn.Parameter(torch.empty(config.hidden_size, config.v_low_rank_dim))
-            self.v2 = nn.Parameter(torch.empty(config.v_low_rank_dim, config.hidden_size))
+            self.v2 = nn.Parameter(torch.empty(config.v_low_rank_dim, self.tmix_hidden_size))
         self.g1 = nn.Parameter(torch.empty(config.hidden_size, config.gate_low_rank_dim))
-        self.g2 = nn.Parameter(torch.empty(config.gate_low_rank_dim, config.hidden_size))
+        self.g2 = nn.Parameter(torch.empty(config.gate_low_rank_dim, self.tmix_hidden_size))
 
-        self.k_k = nn.Parameter(torch.empty(config.hidden_size))
-        self.k_a = nn.Parameter(torch.empty(config.hidden_size))
+        self.k_k = nn.Parameter(torch.empty(control_shape))
+        self.k_a = nn.Parameter(torch.empty(control_shape))
         self.r_k = nn.Parameter(torch.empty(config.num_attention_heads, config.head_size))
 
-        self.r_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.o_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.r_proj = nn.Linear(config.hidden_size, self.tmix_hidden_size, bias=False)
+        self.k_proj = nn.Linear(config.hidden_size, self.tmix_hidden_size, bias=False)
+        self.v_proj = nn.Linear(config.hidden_size, self.tmix_hidden_size, bias=False)
+        self.o_proj = nn.Linear(self.tmix_hidden_size, config.hidden_size, bias=False)
         self.g_norm = nn.GroupNorm(
             config.num_attention_heads,
-            config.hidden_size,
+            self.tmix_hidden_size,
             eps=config.group_norm_epsilon,
             affine=True,
         )
+
+    def _prepare_wkv(self, xr, xw, xk, xv, xa, xg, v_first):
+        dtype = xr.dtype
+        projection_dtype = self.w0.dtype
+        receptance = self.r_proj(xr.to(projection_dtype)).to(dtype)
+        key = self.k_proj(xk.to(projection_dtype)).to(dtype)
+        value = self.v_proj(xv.to(projection_dtype)).to(dtype)
+        decay_logits = (xw @ self.w1.to(dtype)).tanh() @ self.w2.to(dtype)
+        rate = (self.a0.flatten().float() + (xa @ self.a1.to(dtype) @ self.a2.to(dtype)).float()).sigmoid().to(dtype)
+        gate = (xg @ self.g1.to(dtype)).sigmoid() @ self.g2.to(dtype)
+        if self.layer_idx == 0:
+            v_first = value
+        else:
+            value_gate = (self.v0.flatten().float() + (xv @ self.v1.to(dtype) @ self.v2.to(dtype)).float()).sigmoid()
+            value = (value.float() + (v_first.float() - value.float()) * value_gate).to(dtype)
+        direction = F.normalize(
+            (key.float() * self.k_k.flatten().float()).unflatten(-1, (self.num_heads, self.head_size)), dim=-1
+        ).flatten(-2)
+        negative_direction = (-direction).to(dtype)
+        scaled_direction = (direction * rate.float()).to(dtype)
+        key = (key.float() * (1.0 + (rate.float() - 1.0) * self.k_a.flatten().float())).to(dtype)
+        return receptance, decay_logits, key, value, negative_direction, scaled_direction, gate, v_first
 
     def _training_forward(
         self,
@@ -354,12 +384,12 @@ class RwkvAttention(nn.Module):
         hidden_states = hidden_states.contiguous()
         shifts = flash_rwkv2.pretrain_tmix_tokenshift_bf16(
             hidden_states.squeeze(0) if cu_seqlens is not None else hidden_states,
-            self.x_r.to(hidden_states.dtype),
-            self.x_w.to(hidden_states.dtype),
-            self.x_k.to(hidden_states.dtype),
-            self.x_v.to(hidden_states.dtype),
-            self.x_a.to(hidden_states.dtype),
-            self.x_g.to(hidden_states.dtype),
+            self.x_r.flatten().to(hidden_states.dtype),
+            self.x_w.flatten().to(hidden_states.dtype),
+            self.x_k.flatten().to(hidden_states.dtype),
+            self.x_v.flatten().to(hidden_states.dtype),
+            self.x_a.flatten().to(hidden_states.dtype),
+            self.x_g.flatten().to(hidden_states.dtype),
             initial_shift=attention_shift.contiguous() if attention_shift is not None else None,
             cu_seqlens=cu_seqlens,
             return_final_state=attention_shift is not None,
@@ -369,34 +399,20 @@ class RwkvAttention(nn.Module):
         xr, xw, xk, xv, xa, xg = shifts[:6]
         next_attention_shift = shifts[6] if attention_shift is not None else None
 
-        if use_unfused_projections:
-            dtype = hidden_states.dtype
-            projection_dtype = self.w0.dtype
-            receptance = self.r_proj(xr.to(projection_dtype)).to(dtype)
-            key = self.k_proj(xk.to(projection_dtype)).to(dtype)
-            value = self.v_proj(xv.to(projection_dtype)).to(dtype)
-            decay = ((xw @ self.w1.to(dtype)).tanh() @ self.w2.to(dtype)).float()
-            # The training recurrence applies the decay activation to biased logits.
-            decay_logits = (decay + self.w0.float()).to(dtype)
-            rate = (self.a0.float() + (xa @ self.a1.to(dtype) @ self.a2.to(dtype)).float()).sigmoid().to(dtype)
-            gate = (xg @ self.g1.to(dtype)).sigmoid() @ self.g2.to(dtype)
-            if self.layer_idx == 0:
-                v_first = value
+        decay_bias = None
+        # FlashRWKV2's fused WKV preparation expects square projections.
+        if use_unfused_projections or self.tmix_hidden_size != self.hidden_size:
+            receptance, decay_logits, key, value, negative_direction, scaled_direction, gate, v_first = (
+                self._prepare_wkv(xr, xw, xk, xv, xa, xg, v_first)
+            )
+            if self.tmix_hidden_size == self.hidden_size:
+                decay_logits = (decay_logits.float() + self.w0.float()).to(hidden_states.dtype)
             else:
-                value_gate = (self.v0.float() + (xv @ self.v1.to(dtype) @ self.v2.to(dtype)).float()).sigmoid()
-                value = (value.float() + (v_first.float() - value.float()) * value_gate).to(dtype)
-            direction = F.normalize(
-                (key.float() * self.k_k.float()).unflatten(-1, (self.num_heads, self.head_size)), dim=-1
-            ).flatten(-2)
-            negative_direction = (-direction).to(dtype)
-            scaled_direction = (direction * rate.float()).to(dtype)
-            key = (key.float() * (1.0 + (rate.float() - 1.0) * self.k_a.float())).to(dtype)
-            o_weight, o_a, o_b, o_scale, o_nora = None, None, None, 1.0, False
+                decay_bias = self.w0.flatten()
         else:
             r_weight, r_a, r_b, r_scale, r_nora = flash_rwkv2_linear_spec(self.r_proj)
             k_weight, k_a, k_b, k_scale, k_nora = flash_rwkv2_linear_spec(self.k_proj)
             v_weight, v_a, v_b, v_scale, v_nora = flash_rwkv2_linear_spec(self.v_proj)
-            o_weight, o_a, o_b, o_scale, o_nora = flash_rwkv2_linear_spec(self.o_proj)
             receptance, decay_logits, key, value, negative_direction, scaled_direction, gate, v_first = (
                 flash_rwkv2.pretrain_tmix_wkv_prepare_bf16(
                     xr,
@@ -447,13 +463,19 @@ class RwkvAttention(nn.Module):
             initial_state=wkv_state,
             cu_seqlens=cu_seqlens,
             return_final_state=wkv_state is not None,
+            decay_bias=decay_bias,
+            decay_scale=self.config.decay_scale,
         )
         next_wkv_state = None
         if wkv_state is not None:
             recurrent_output, next_wkv_state = recurrent_output
         if cu_seqlens is not None:
-            recurrent_output = recurrent_output.view_as(hidden_states)
+            recurrent_output = recurrent_output.view_as(receptance)
 
+        if use_unfused_projections:
+            o_weight, o_a, o_b, o_scale, o_nora = None, None, None, 1.0, False
+        else:
+            o_weight, o_a, o_b, o_scale, o_nora = flash_rwkv2_linear_spec(self.o_proj)
         output = flash_rwkv2.pretrain_tmix_readout_bf16(
             recurrent_output.contiguous(),
             receptance,
@@ -492,12 +514,12 @@ class RwkvAttention(nn.Module):
             residual.contiguous(),
             layer_norm.weight.contiguous(),
             layer_norm.bias.contiguous(),
-            self.x_r,
-            self.x_w,
-            self.x_k,
-            self.x_v,
-            self.x_a,
-            self.x_g,
+            self.x_r.flatten(),
+            self.x_w.flatten(),
+            self.x_k.flatten(),
+            self.x_v.flatten(),
+            self.x_a.flatten(),
+            self.x_g.flatten(),
             shift_state_pool=attention_shift,
             cu_seqlens=cu_seqlens,
             state_indices=state_indices,
@@ -506,50 +528,55 @@ class RwkvAttention(nn.Module):
             validated_metadata=ticket,
         )
 
-        r_weight, r_lora_a, r_lora_b, r_lora_scale, r_nora = flash_rwkv2_linear_spec(self.r_proj)
-        k_weight, k_lora_a, k_lora_b, k_lora_scale, k_nora = flash_rwkv2_linear_spec(self.k_proj)
-        v_weight, v_lora_a, v_lora_b, v_lora_scale, v_nora = flash_rwkv2_linear_spec(self.v_proj)
-        receptance, decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first = (
-            flash_rwkv2.infer_tmix_wkv_prepare_forward_varlen(
-                xr,
-                xw,
-                xk,
-                xv,
-                xa,
-                xg,
-                r_weight,
-                k_weight,
-                v_weight,
-                self.w1.t(),
-                self.a1.t(),
-                self.g1.t(),
-                self.v1.t() if self.layer_idx != 0 else None,
-                self.w2.t(),
-                self.a2.t(),
-                self.g2.t(),
-                self.v2.t() if self.layer_idx != 0 else None,
-                self.v0 if self.layer_idx != 0 else None,
-                self.k_k,
-                self.a0,
-                self.k_a,
-                v_first=v_first,
-                receptance_lora_a=r_lora_a,
-                receptance_lora_b=r_lora_b,
-                receptance_lora_scale=r_lora_scale,
-                receptance_use_nora=r_nora,
-                key_lora_a=k_lora_a,
-                key_lora_b=k_lora_b,
-                key_lora_scale=k_lora_scale,
-                key_use_nora=k_nora,
-                value_lora_a=v_lora_a,
-                value_lora_b=v_lora_b,
-                value_lora_scale=v_lora_scale,
-                value_use_nora=v_nora,
-                head_size=self.head_size,
-                batch_size=state_indices.numel(),
-                max_seqlen=max_seqlen,
+        if self.tmix_hidden_size != self.hidden_size:
+            receptance, decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first = self._prepare_wkv(
+                xr, xw, xk, xv, xa, xg, v_first
             )
-        )
+        else:
+            r_weight, r_lora_a, r_lora_b, r_lora_scale, r_nora = flash_rwkv2_linear_spec(self.r_proj)
+            k_weight, k_lora_a, k_lora_b, k_lora_scale, k_nora = flash_rwkv2_linear_spec(self.k_proj)
+            v_weight, v_lora_a, v_lora_b, v_lora_scale, v_nora = flash_rwkv2_linear_spec(self.v_proj)
+            receptance, decay_logits, key, value, recurrent_a, recurrent_b, gate, v_first = (
+                flash_rwkv2.infer_tmix_wkv_prepare_forward_varlen(
+                    xr,
+                    xw,
+                    xk,
+                    xv,
+                    xa,
+                    xg,
+                    r_weight,
+                    k_weight,
+                    v_weight,
+                    self.w1.t(),
+                    self.a1.t(),
+                    self.g1.t(),
+                    self.v1.t() if self.layer_idx != 0 else None,
+                    self.w2.t(),
+                    self.a2.t(),
+                    self.g2.t(),
+                    self.v2.t() if self.layer_idx != 0 else None,
+                    self.v0 if self.layer_idx != 0 else None,
+                    self.k_k,
+                    self.a0,
+                    self.k_a,
+                    v_first=v_first,
+                    receptance_lora_a=r_lora_a,
+                    receptance_lora_b=r_lora_b,
+                    receptance_lora_scale=r_lora_scale,
+                    receptance_use_nora=r_nora,
+                    key_lora_a=k_lora_a,
+                    key_lora_b=k_lora_b,
+                    key_lora_scale=k_lora_scale,
+                    key_use_nora=k_nora,
+                    value_lora_a=v_lora_a,
+                    value_lora_b=v_lora_b,
+                    value_lora_scale=v_lora_scale,
+                    value_use_nora=v_nora,
+                    head_size=self.head_size,
+                    batch_size=state_indices.numel(),
+                    max_seqlen=max_seqlen,
+                )
+            )
         recurrent_output = cache.recurrent_forward(
             flash_rwkv2,
             receptance.view(-1, self.num_heads, self.head_size),
@@ -559,12 +586,12 @@ class RwkvAttention(nn.Module):
             recurrent_a.view(-1, self.num_heads, self.head_size),
             recurrent_b.view(-1, self.num_heads, self.head_size),
             wkv_state,
-            self.w0,
+            self.w0.flatten(),
             inference_metadata,
         )
         o_weight, o_lora_a, o_lora_b, o_lora_scale, o_nora = flash_rwkv2_linear_spec(self.o_proj)
         output = flash_rwkv2.infer_tmix_readout_forward_varlen(
-            recurrent_output.view(-1, self.hidden_size),
+            recurrent_output.view_as(receptance),
             receptance,
             key,
             value,
@@ -827,9 +854,9 @@ class RwkvPreTrainedModel(PreTrainedModel):
             )
             init.orthogonal_(module.weight, gain=gain)
         elif isinstance(module, RwkvAttention):
-            channels = module.hidden_size
-            position = torch.arange(channels, device=module.x_r.device, dtype=torch.float32)
-            ddd = position / channels
+            ddd = torch.arange(module.hidden_size, device=module.x_r.device, dtype=torch.float32) / module.hidden_size
+            channels = module.tmix_hidden_size
+            position = torch.arange(channels, device=module.w0.device, dtype=torch.float32)
             linear = position / max(channels - 1, 1) - 0.5
             zigzag = (position.remainder(module.head_size) - (module.head_size - 1) / 2) / ((module.head_size - 1) / 2)
             zigzag = zigzag * zigzag.abs()

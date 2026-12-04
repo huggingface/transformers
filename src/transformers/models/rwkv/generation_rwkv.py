@@ -97,6 +97,8 @@ def _recurrent_forward(
     recurrent_b: torch.Tensor,
     decay_bias: torch.Tensor,
     inference_metadata,
+    *,
+    decay_scale: float,
 ) -> torch.Tensor | None:
     cu_seqlens, state_indices, max_seqlen, ticket = inference_metadata
     return getattr(flash_rwkv2, f"infer_tmix_wkv7_recurrent_{wkv_mode}_forward_varlen")(
@@ -111,6 +113,7 @@ def _recurrent_forward(
         state_indices=state_indices,
         decay_bias=decay_bias,
         max_seqlen=max_seqlen,
+        decay_scale=decay_scale,
         validated_metadata=ticket,
         save=False,
     )
@@ -132,6 +135,7 @@ class _RwkvGraphState:
     ) -> None:
         shift_shape = (config.num_hidden_layers, batch_size, config.hidden_size)
         self.wkv_mode = config.wkv_mode
+        self.decay_scale = config.decay_scale
         self.attention_shift = torch.zeros(shift_shape, dtype=torch.bfloat16, device=device)
         self.feed_forward_shift = torch.zeros_like(self.attention_shift)
         prepare_state = getattr(flash_rwkv2, f"prepare_tmix_wkv7_recurrent_{self.wkv_mode}_state_from_tensor")
@@ -181,6 +185,7 @@ class _RwkvGraphState:
             recurrent_b,
             decay_bias,
             inference_metadata,
+            decay_scale=self.decay_scale,
         )
 
     def zero_(self) -> None:
@@ -654,6 +659,7 @@ class RwkvGenerationMixin(GenerationMixin):
                 for criteria in stop_string_criteria
             ),
             self.config.wkv_mode,
+            self.config.decay_scale,
         ) + tuple(
             (
                 name,

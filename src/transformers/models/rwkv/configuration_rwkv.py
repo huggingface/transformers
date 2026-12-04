@@ -13,6 +13,8 @@
 # limitations under the License.
 """RWKV-7 configuration."""
 
+import math
+
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
@@ -29,8 +31,12 @@ class RwkvConfig(PreTrainedConfig):
         Maximum sequence length used during pretraining. Recurrent inference can continue beyond this length.
     intermediate_size (`int`, *optional*):
         Width of the RWKV-7 ChannelMix activation. Defaults to four times `hidden_size`.
+    tmix_hidden_size (`int`, *optional*):
+        Width of the RWKV-7 TimeMix projections and recurrent activations. Defaults to `hidden_size`.
     head_size (`int`, *optional*, defaults to 64):
         Width of each RWKV-7 recurrent head.
+    decay_scale (`float`, *optional*, defaults to `math.exp(-0.5)`):
+        Positive scale in the WKV7 retention factor `exp(-decay_scale * sigmoid(decay_logits))`.
     group_norm_epsilon (`float`, *optional*, defaults to 0.00064):
         Epsilon used by the head-wise normalization in TimeMix.
     wkv_mode (`str`, *optional*, defaults to `"fp32io16"`):
@@ -55,8 +61,10 @@ class RwkvConfig(PreTrainedConfig):
     hidden_size: int = 4096
     num_hidden_layers: int = 32
     intermediate_size: int | None = None
+    tmix_hidden_size: int | None = None
     head_size: int = 64
     num_attention_heads: int | None = None
+    decay_scale: float = math.exp(-0.5)
     layer_norm_epsilon: float = 1e-5
     group_norm_epsilon: float = 64e-5
     bos_token_id: int | None = 0
@@ -75,9 +83,15 @@ class RwkvConfig(PreTrainedConfig):
             raise ValueError("This `rwkv` implementation requires an RWKV-7 checkpoint.")
         if self.intermediate_size is None:
             self.intermediate_size = 4 * self.hidden_size
-        if self.head_size not in (64, 128, 256) or self.hidden_size % self.head_size:
-            raise ValueError("`head_size` must be 64, 128, or 256 and divide `hidden_size`.")
-        self.num_attention_heads = self.hidden_size // self.head_size
+        if self.tmix_hidden_size is None:
+            self.tmix_hidden_size = self.hidden_size
+        if self.head_size not in (64, 128, 256):
+            raise ValueError("`head_size` must be 64, 128, or 256.")
+        if self.tmix_hidden_size <= 0 or self.tmix_hidden_size % self.head_size:
+            raise ValueError("`tmix_hidden_size` must be positive and divisible by `head_size`.")
+        self.num_attention_heads = self.tmix_hidden_size // self.head_size
+        if not math.isfinite(self.decay_scale) or self.decay_scale <= 0:
+            raise ValueError("`decay_scale` must be finite and positive.")
 
         decay_rank = max(32, int(round((2.5 * self.hidden_size**0.5) / 32) * 32))
         value_rank = max(32, int(round((1.7 * self.hidden_size**0.5) / 32) * 32))

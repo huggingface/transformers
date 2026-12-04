@@ -14,11 +14,14 @@
 
 import importlib.util
 import itertools
+import math
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import pytest
 
 from transformers import RwkvConfig, is_torch_available
 from transformers.testing_utils import (
@@ -70,6 +73,129 @@ class RwkvConfigTest(unittest.TestCase):
     def test_rwkv4_config_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "requires an RWKV-7 checkpoint"):
             RwkvConfig.from_dict({"model_type": "rwkv", "rescale_every": 6})
+
+
+@pytest.mark.parametrize(
+    ("options", "width", "scale"),
+    [
+        ({}, 64, math.exp(-0.5)),
+        ({"hidden_size": 256, "tmix_hidden_size": 384, "head_size": 128, "decay_scale": 8.0}, 384, 8.0),
+        ({"hidden_size": 192, "tmix_hidden_size": 512, "head_size": 256}, 512, math.exp(-0.5)),
+    ],
+)
+def test_time_mix_config(options, width, scale):
+    config = RwkvConfig.from_dict(tiny_config(**options).to_dict())
+    assert config.tmix_hidden_size == width
+    assert config.num_attention_heads == width // config.head_size
+    assert config.decay_scale == scale
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("tmix_hidden_size", width) for width in (0, -64, 96)]
+    + [("decay_scale", scale) for scale in (0.0, -1.0, math.inf, -math.inf, math.nan)]
+    + [("head_size", 32)],
+)
+def test_invalid_time_mix_config(field, value):
+    with pytest.raises(ValueError, match=field):
+        tiny_config(**{field: value})
+
+
+@require_torch
+@pytest.mark.parametrize("tmix_hidden_size", [None, 384])
+def test_time_mix_parameter_shapes(tmix_hidden_size):
+    config = tiny_config(hidden_size=256, tmix_hidden_size=tmix_hidden_size, head_size=128 if tmix_hidden_size else 64)
+    width = config.tmix_hidden_size
+    model = RwkvModel(config)
+    attention = model.layers[1].linear_attn
+    prefix = (1, 1) if tmix_hidden_size else ()
+    for name in ("x_r", "x_w", "x_k", "x_v", "x_a", "x_g"):
+        assert getattr(attention, name).shape == (*prefix, config.hidden_size)
+    for name in ("w0", "a0", "v0", "k_k", "k_a"):
+        assert getattr(attention, name).shape == (*prefix, width)
+    for name, rank in zip(
+        "wavg",
+        (config.decay_low_rank_dim, config.a_low_rank_dim, config.v_low_rank_dim, config.gate_low_rank_dim),
+        strict=True,
+    ):
+        assert getattr(attention, f"{name}1").shape == (config.hidden_size, rank)
+        assert getattr(attention, f"{name}2").shape == (rank, width)
+    for projection in (attention.r_proj, attention.k_proj, attention.v_proj):
+        assert projection.weight.shape == (width, config.hidden_size)
+        assert projection.bias is None
+    assert attention.o_proj.weight.shape == (config.hidden_size, width)
+    assert attention.o_proj.bias is None
+    assert attention.r_k.shape == (config.num_attention_heads, config.head_size)
+    assert attention.g_norm.num_channels == width
+    assert attention.g_norm.num_groups == config.num_attention_heads
+    assert attention.g_norm.eps == config.group_norm_epsilon
+
+
+@require_torch_gpu
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"hidden_size": 256, "tmix_hidden_size": 384, "head_size": 128, "decay_scale": 8.0}],
+    ids=["default", "rectangular"],
+)
+def test_time_mix_forward_backward_and_cache(options):
+    torch.manual_seed(123)
+    config = tiny_config(**options)
+    model = RwkvForCausalLM(config).to(device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            if parameter.ndim == 2:
+                parameter.normal_(std=0.03)
+    ids = torch.randint(1, config.vocab_size, (2, 6), device="cuda")
+    training = model(ids, labels=ids, use_cache=True)
+    training.loss.backward()
+    for layer in model.model.layers:
+        for parameter in (layer.linear_attn.w0, layer.linear_attn.w2, layer.linear_attn.o_proj.weight):
+            assert parameter.grad.isfinite().all()
+            assert parameter.grad.count_nonzero() > 0
+    with torch.no_grad():
+        packed = model(
+            ids.flatten().unsqueeze(0), cu_seq_lens_q=torch.tensor([0, 6, 12], device="cuda", dtype=torch.int32)
+        )
+        torch.testing.assert_close(packed.logits.view_as(training.logits), training.logits, atol=0, rtol=0)
+
+        model.eval()
+        for wkv_mode in ("fp32io16", "fp16"):
+            config.wkv_mode = wkv_mode
+            full = model(ids, use_cache=True)
+            cache = model(ids[:, :4], use_cache=True).cache
+            first = model(ids[:, 4:5], cache=cache).logits
+            second = model(ids[:, 5:], cache=cache).logits
+            torch.testing.assert_close(torch.cat((first, second), dim=1), full.logits[:, 4:], atol=0, rtol=0)
+            for layer_idx in range(config.num_hidden_layers):
+                shift, state, _ = cache.layer_states(layer_idx, model.model.embed_tokens(ids), training=False)
+                assert shift.shape == (2, config.hidden_size)
+                assert state.shape == (2, config.num_attention_heads, config.head_size, config.head_size)
+                torch.testing.assert_close(state, full.cache.get_recurrent_state(layer_idx), atol=0, rtol=0)
+
+
+@require_torch_gpu
+def test_custom_decay_scale_matches_wkv_retention():
+    config = tiny_config(hidden_size=256, tmix_hidden_size=384, head_size=128, decay_scale=8.0, num_hidden_layers=1)
+    model = RwkvModel(config).to(device="cuda", dtype=torch.bfloat16)
+    attention = model.layers[0].linear_attn
+    inputs = torch.randn(1, 3, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        attention.k_proj.weight.zero_()
+    retention = (-config.decay_scale * attention.w0.detach().float().flatten().sigmoid()).exp()
+    retention = retention.view(1, config.num_attention_heads, config.head_size, 1)
+
+    for training, mode in ((True, "fp32io16"), (False, "fp32io16"), (False, "fp16")):
+        config.wkv_mode = mode
+        model.train(training)
+        cache = RwkvCache(config)
+        _, initial_state, _ = cache.layer_states(0, inputs, training=training)
+        initial_state.fill_(1)
+        expected_state = initial_state.clone()
+        for _ in range(inputs.shape[1]):
+            expected_state = (expected_state * retention).to(initial_state.dtype)
+        with torch.set_grad_enabled(training):
+            actual_state = model(inputs_embeds=inputs, cache=cache).cache.get_recurrent_state(0)
+        torch.testing.assert_close(actual_state, expected_state, atol=1e-6, rtol=2e-3)
 
 
 @require_torch_gpu
