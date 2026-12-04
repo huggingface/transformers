@@ -76,16 +76,17 @@ from ..diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaTextRotaryE
 from ..evolla.modeling_evolla import EvollaFeedForward
 from ..glm_image.modeling_glm_image import GlmImageVisionPatchEmbed
 from ..glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaIndexer, apply_rotary_pos_emb_interleave
-from ..glm_ocr.modeling_glm_ocr import GlmOcrVisionAttention, GlmOcrVisionRotaryEmbedding
+from ..glm_ocr.modeling_glm_ocr import GlmOcrVisionAttention
 from ..glmasr.configuration_glmasr import GlmAsrEncoderConfig
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
 from ..hy_v3.modeling_hy_v3 import HYV3TopKRouter
 from ..inkling.modeling_inkling import InklingModel
 from ..llama.modeling_llama import LlamaMLP
 from ..mimo_v2_flash.modeling_mimo_v2_flash import MiMoV2FlashMoE
 from ..nemotron.modeling_nemotron import NemotronAttention
 from ..nemotron_asr_streaming.modeling_nemotron_asr_streaming import _mask_subsampled_frames
-from ..phi.modeling_phi import PhiRotaryEmbedding
 from ..phi3.modeling_phi3 import Phi3DecoderLayer, Phi3MLP, Phi3PreTrainedModel
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import (
     PatchMerger,
     Qwen2VisionTransformerPretrainedModel,
@@ -706,7 +707,7 @@ class Dots3NoteForCausalLM(Dots3NotePreTrainedModel, DeepseekV32ForCausalLM):
 
 
 # Audio encoder and adapter
-class Dots3NoteAudioRotaryEmbedding(PhiRotaryEmbedding):
+class Dots3NoteAudioRotaryEmbedding(GPTNeoXRotaryEmbedding):
     pass
 
 
@@ -790,7 +791,7 @@ class Dots3NoteAudioModel(Dots3NoteAudioPreTrainedModel):
     def __init__(self, config: Dots3NoteAudioConfig):
         super().__init__(config)
         self.conv_stem = Dots3NoteAudioConvStem(config)
-        self.rotary_embedding = Dots3NoteAudioRotaryEmbedding(config)
+        self.rotary_emb = Dots3NoteAudioRotaryEmbedding(config)
         self.layers = nn.ModuleList([Dots3NoteAudioLayer(config) for _ in range(config.num_hidden_layers)])
         self.layer_norm = Dots3NoteRMSNorm(config.hidden_size)
         self.adapter = Dots3NoteAudioAdapter(config)
@@ -814,7 +815,7 @@ class Dots3NoteAudioModel(Dots3NoteAudioPreTrainedModel):
             raise ValueError("input_features and chunk_sample_lengths must contain the same number of audio chunks")
         inputs_embeds, padding_mask = self.conv_stem(input_features, chunk_sample_lengths)
         position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device)[None, :]
-        position_embeddings = self.rotary_embedding(inputs_embeds, position_ids)
+        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         hidden_states = F.dropout(inputs_embeds, p=self.dropout, training=self.training)
         attention_mask = create_bidirectional_mask(self.config, hidden_states, padding_mask)
         for layer in self.layers:
@@ -840,7 +841,7 @@ class Dots3NoteAudioAdapter(EvollaFeedForward):
 
 
 # Vision encoder and adapter
-class Dots3NoteVisionRotaryEmbedding(GlmOcrVisionRotaryEmbedding):
+class Dots3NoteVisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     pass
 
 
@@ -962,7 +963,7 @@ class Dots3NoteVisionModel(Dots3NoteVisionPreTrainedModel, Qwen2VisionTransforme
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
         cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
         hidden_states = self.patch_embed(pixel_values)
-        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for block in self.blocks:
             hidden_states = block(
