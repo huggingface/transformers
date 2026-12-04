@@ -732,7 +732,15 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
     saved_plan = quantization_params_from_config if plan_from_config else None
     user_plan = quantization_config if is_quantization_plan(quantization_config) else None
     if user_plan is not None and saved_plan is None:
-        pre_quantized = False  # the passed plan quantizes the model, a saved single config is ignored
+        if pre_quantized:
+            # The user's plan narrows the saved config: matched patterns stay pre-quantized,
+            # unmatched (anything not in the plan) gets the saved config with dequantize=True.
+            if "*" not in user_plan:
+                fallback = quantization_params_from_config.to_dict()
+                fallback["dequantize"] = True
+                user_plan["*"] = fallback
+        else:
+            pre_quantized = False  # on-the-fly quantization, no saved config to narrow
 
     # A single config is the plan `{"*": config}`: the saved one, else the passed one
     single_config = quantization_params_from_config if pre_quantized else quantization_config
