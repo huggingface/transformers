@@ -203,6 +203,8 @@ class ZeroShotClassificationPipeline(ChunkPipeline):
 
     def preprocess(self, inputs, candidate_labels=None, hypothesis_template="This example is {}."):
         sequence_pairs, sequences = self._args_parser(inputs, candidate_labels, hypothesis_template)
+        if len(sequences) > 1:
+            raise ValueError("Pass a list of strings to classify multiple sequences.")
 
         for i, (candidate_label, sequence_pair) in enumerate(zip(candidate_labels, sequence_pairs)):
             model_input = self._parse_and_tokenize([sequence_pair])
