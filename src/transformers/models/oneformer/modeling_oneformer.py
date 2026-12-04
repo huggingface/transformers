@@ -25,7 +25,8 @@ from torch import Tensor, nn
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...backbone_utils import load_backbone
-from ...modeling_layers import GradientCheckpointingLayer, MultiScaleDeformableAttention
+from ...integrations.deformable_attention import MultiScaleDeformableAttention
+from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput
 from ...modeling_utils import PreTrainedModel
 from ...pytorch_utils import compile_compatible_method_lru_cache

@@ -500,10 +500,11 @@ class TestKernelUtilities(TestCasePlus):
             "hidden_states": torch.randn(2, 4, 32, device=torch_device),
             "encoder_hidden_states": features,
             "reference_points": torch.rand(2, 4, 2, 2, device=torch_device),
-            "spatial_shapes": torch.tensor(spatial_shapes, device=torch_device),
             "spatial_shapes_list": spatial_shapes,
             "level_start_index": torch.tensor([0, 6], device=torch_device),
         }
+        if model_name == "oneformer":
+            inputs["spatial_shapes"] = torch.tensor(spatial_shapes, device=torch_device)
         expected = layer(**inputs)[0]
         (expected_grad,) = torch.autograd.grad(expected.sum(), features)
 
