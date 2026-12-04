@@ -1,17 +1,21 @@
 name: "[Temporary] Benchmark docker pull: Docker Hub vs cr.hf.co"
 
-# [Temporary] Pulls the same images from Docker Hub and from cr.hf.co, 5 times each, with nothing cached
+# [Temporary] Pulls the same image from Docker Hub and from cr.hf.co, 5 times each, with nothing cached
 # locally before each pull (all images and build cache removed), and reports the times.
+# Run 47391832156 measured transformers-quality and transformers-torch-light on ubuntu-22.04; this one measures
+# the daily Nvidia CI image, on the runners that build it (a standard GitHub runner lacks the disk for it).
 
 on:
   push:
     branches:
       - mirror_docker_images_to_hf*
+    paths:
+      - .github/workflows/benchmark-docker-pull-hf.yml
 
 permissions: {}
 
 env:
-  IMAGES: "transformers-quality transformers-torch-light"
+  IMAGES: "transformers-all-latest-gpu"
   REPEATS: 5
 
 jobs:
@@ -19,7 +23,8 @@ jobs:
     permissions:
       contents: read
     name: "docker pull from ${{ matrix.registry.name }}"
-    runs-on: ubuntu-22.04
+    runs-on:
+      group: aws-general-8-plus
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +40,20 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
 
+      # The mirror workflow, started by the same push, copies the image in the meantime
+      - name: Wait for the images to be on cr.hf.co
+        if: ${{ matrix.registry.name == 'cr-hf-co' }}
+        env:
+          PREFIX: ${{ matrix.registry.prefix }}
+        run: |
+          for name in $IMAGES; do
+            for _ in $(seq 1 90); do
+              docker manifest inspect "$PREFIX/$name:latest" > /dev/null 2>&1 && break
+              sleep 20
+            done
+            docker manifest inspect "$PREFIX/$name:latest" > /dev/null
+          done
+
       - name: Pull ${{ env.REPEATS }} times each
         env:
           PREFIX: ${{ matrix.registry.prefix }}
@@ -42,6 +61,9 @@ jobs:
         run: |
           docker version --format 'Docker {{.Server.Version}}'
           docker info --format 'Storage driver: {{.Driver}}'
+          nproc
+          df -h /var/lib/docker / 2>/dev/null || df -h /
+          echo "Images on the runner before:"; docker images
           {
             echo "### docker pull from \`$PREFIX\` (seconds)"
             echo

@@ -10,7 +10,7 @@ name: Mirror docker images to cr.hf.co
 # The container repositories must exist before the first run (`utils/create_hf_container_repos.sh`).
 
 on:
-  # [Temporary] test run from this branch: only the 2 small images, no Slack
+  # [Temporary] test run from this branch: only 3 images (2 small + transformers-all-latest-gpu:latest), no Slack
   push:
     branches:
       - mirror_docker_images_to_hf*
@@ -76,7 +76,7 @@ jobs:
           - { src: "huggingface/transformers-torch-light:latest", name: transformers-torch-light, tag: latest }
           - { src: "huggingface/transformers-exotic-models:latest", name: transformers-exotic-models, tag: latest }
     env:
-      SELECTED: ${{ (github.event_name == 'push' && contains(',transformers-quality,transformers-torch-light,', format(',{0},', matrix.image.name))) || (github.event_name != 'push' && (github.event_name != 'workflow_dispatch' || inputs.images == '' || contains(format(',{0},', inputs.images), format(',{0},', matrix.image.name)))) }}
+      SELECTED: ${{ (github.event_name == 'push' && contains(',transformers-quality:latest,transformers-torch-light:latest,transformers-all-latest-gpu:latest,', format(',{0}:{1},', matrix.image.name, matrix.image.tag))) || (github.event_name != 'push' && (github.event_name != 'workflow_dispatch' || inputs.images == '' || contains(format(',{0},', inputs.images), format(',{0},', matrix.image.name)))) }}
     steps:
       - name: Login to DockerHub (to avoid Docker Hub pull rate limits on the source)
         if: ${{ env.SELECTED == 'true' }}
