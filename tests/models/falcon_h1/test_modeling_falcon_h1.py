@@ -357,6 +357,38 @@ class FalconH1ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterM
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_for_causal_lm(*config_and_inputs)
 
+    @pytest.mark.generate
+    def test_generate_from_inputs_embeds_matches_input_ids(self):
+        config, input_ids, _, _ = self.model_tester.prepare_config_and_inputs()
+        model = FalconH1ForCausalLM(config).to(torch_device).eval()
+        input_ids = input_ids[:1].to(torch_device)
+        attention_mask = torch.ones_like(input_ids)
+        generation_kwargs = {
+            "attention_mask": attention_mask,
+            "do_sample": False,
+            "min_new_tokens": 3,
+            "max_new_tokens": 3,
+            "return_dict_in_generate": True,
+            "output_scores": True,
+        }
+
+        with torch.no_grad():
+            expected = model.generate(input_ids=input_ids, **generation_kwargs)
+            inputs_embeds = model.get_input_embeddings()(input_ids) * model.model.embedding_multiplier
+            for include_input_ids in (False, True):
+                with self.subTest(include_input_ids=include_input_ids):
+                    inputs = {"inputs_embeds": inputs_embeds}
+                    if include_input_ids:
+                        inputs["input_ids"] = input_ids
+                    actual = model.generate(**inputs, **generation_kwargs)
+                    expected_sequences = (
+                        expected.sequences if include_input_ids else expected.sequences[:, input_ids.shape[1] :]
+                    )
+                    torch.testing.assert_close(actual.sequences, expected_sequences)
+                    self.assertEqual(len(actual.scores), 3)
+                    for actual_score, expected_score in zip(actual.scores, expected.scores):
+                        torch.testing.assert_close(actual_score, expected_score)
+
     def test_decoder_model_past_with_large_inputs(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_decoder_model_past_large_inputs(*config_and_inputs)
