@@ -1954,18 +1954,29 @@ class ToolArgCoercionTest(unittest.TestCase):
         self.assertEqual(_first_tool_args(without), {"hour": "007", "enabled": True, "label": "wake up"})
         self.assertEqual(_first_tool_args(with_tools), {"hour": 7, "enabled": True, "label": "wake up"})
 
-    def test_coercion_never_reworks_already_typed_values(self):
-        # Coercion only casts strings: values the value_parser already typed are final
-        model_out = "<tool_call>\n<function=set_alarm>\n<parameter=label>\n1.50\n</parameter>\n</tool_call>"
-        # qwen3's lax value_parser has already read 1.50 as the float 1.5, so the string-typed label stays a float ...
+    def test_tools_recast_value_parser_guesses_that_contradict_the_schema(self):
+        # qwen3's lax value_parser reads a string-typed label like 1.50 as a number; tools= recasts it from the raw text
+        for raw in ["1.50", "75001", "true", "null", "[1, 2]"]:
+            model_out = f"<tool_call>\n<function=set_alarm>\n<parameter=label>\n{raw}\n</parameter>\n</tool_call>"
+            with_tools = parse_response(model_out, qwen3_template, prefix="", tools=_SET_ALARM_TOOLS)
+            self.assertEqual(_first_tool_args(with_tools), {"label": raw})
+        # Without tools= the guess stands, and so does a guess that matches the schema
+        model_out = (
+            "<tool_call>\n<function=set_alarm>\n<parameter=hour>\n7\n</parameter>\n"
+            "<parameter=label>\n1.50\n</parameter>\n</tool_call>"
+        )
+        self.assertEqual(
+            _first_tool_args(parse_response(model_out, qwen3_template, prefix="")), {"hour": 7, "label": 1.5}
+        )
         self.assertEqual(
             _first_tool_args(parse_response(model_out, qwen3_template, prefix="", tools=_SET_ALARM_TOOLS)),
-            {"label": 1.5},
+            {"hour": 7, "label": "1.50"},
         )
-        # ... while without a value_parser the raw text reaches the schema cast intact
+        # A guess the recast can't fit to the schema stands, e.g. null for an optional integer
+        model_out = "<tool_call>\n<function=set_alarm>\n<parameter=hour>\nnull\n</parameter>\n</tool_call>"
         self.assertEqual(
-            _first_tool_args(parse_response(model_out, _XML_STRING_ARGS_TEMPLATE, prefix="", tools=_SET_ALARM_TOOLS)),
-            {"label": "1.50"},
+            _first_tool_args(parse_response(model_out, qwen3_template, prefix="", tools=_SET_ALARM_TOOLS)),
+            {"hour": None},
         )
 
     def test_kv_lines_string_args_are_coerced(self):
