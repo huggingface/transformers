@@ -26,7 +26,7 @@ from multiprocessing.connection import wait
 
 from transformers import set_seed
 from transformers.distributed.utils import get_distributed_backend
-from transformers.testing_utils import cleanup, is_torch_available
+from transformers.testing_utils import cleanup, is_torch_available, mockenv
 
 
 if is_torch_available():
@@ -140,7 +140,10 @@ class WorkerGroup:
             process = ctx.Process(
                 target=_worker_main, args=(rank, world_size, self.store.port, backend, worker_pipe), daemon=True
             )
-            process.start()
+            # One intra-op thread per rank: with several ranks per pytest worker, each grabbing every core starves
+            # the node (and gets the shard killed). Inherited by the spawned child, so the pool is sized at import.
+            with mockenv(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"):
+                process.start()
             # the worker now holds the only copy of its end, so `pipe` reads EOF once the worker dies
             worker_pipe.close()
             self.pipes.append(pipe)
@@ -176,8 +179,18 @@ class WorkerGroup:
             cls._running[world_size, backend] = cls(world_size, backend)
         return cls._running[world_size, backend]
 
+    @classmethod
+    def stop(cls, world_size: int, backend: str) -> None:
+        """Kill the workers of this `(world_size, backend)`, so the next `get_or_start` starts new ones."""
+        workers = cls._running.pop((world_size, backend), None)
+        if workers is not None:
+            workers.kill()
 
-def run_distributed(world_size: int, backend: str | None = None):
+
+def run_distributed(world_size: int, backend: str | None = None, keep_alive: bool = True):
+    """Send test functions to `world_size` workers. `keep_alive=False` kills them once the test returns, for a world
+    size only one test uses: every rank holds a torch process, so keeping such a group alive per pytest worker grows
+    the shard's memory for the rest of the session."""
     backend = backend or _get_distributed_backend()
 
     def decorator(func):
@@ -186,10 +199,10 @@ def run_distributed(world_size: int, backend: str | None = None):
             try:
                 workers.run_test(func, *args, **kwargs)
             except BaseException:
-                # the next `get_or_start` starts new workers
-                del WorkerGroup._running[world_size, backend]
-                workers.kill()
+                WorkerGroup.stop(world_size, backend)
                 raise
+            if not keep_alive:
+                WorkerGroup.stop(world_size, backend)
 
         return wrapper
 
