@@ -4402,7 +4402,7 @@ class PreTrainedModel(
 
         if gguf_file:
             # Read before the dtype is settled: a GGUF's own float type is what `dtype="auto"` resolves to.
-            hf_quantizer.quantizer.read_header(checkpoint_files[0])
+            hf_quantizer.read_header(checkpoint_files[0])
 
         # Find the correct dtype based on current state
         config, dtype = _get_dtype(
@@ -4450,14 +4450,14 @@ class PreTrainedModel(
                 )
 
         if gguf_file:
-            state_dict = hf_quantizer.quantizer.get_state_dict(checkpoint_files[0], model)
+            state_dict = hf_quantizer.get_state_dict(checkpoint_files[0], model)
 
         # Create the dtype_plan to potentially use the `keep_in_fp32` flags (this needs to be called on the already
         # instantiated model, as the flags can be modified by instances sometimes)
         dtype_plan = model._get_dtype_plan(dtype)
 
         # Obtain the weight conversion mapping for this model if any are registered and apply to all submodels recursively
-        gguf_mapping = hf_quantizer.quantizer.mapping if gguf_file else None
+        gguf_mapping = hf_quantizer.mapping if gguf_file else None
         weight_conversions = get_model_conversion_mapping(model, key_mapping, mapping=gguf_mapping)
 
         if distributed_config is not None:

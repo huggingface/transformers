@@ -311,6 +311,10 @@ class AutoHfQuantizer:
                 shared[key] = cls.from_config(config, pre_quantized=pre_quantized)
             quantizers[pattern] = shared[key]
 
+        # A single-method plan `{"*": q}` with no checkpoint-name scheme returns the quantizer directly.
+        # Checkpoint-name plans (e.g. ModelOpt) still need the plan wrapper for `map_module_to_quantizer` renaming.
+        if not checkpoint_names and list(quantizers) == ["*"] and quantizers["*"] is not None:
+            return quantizers["*"]
         return MixQuantizationQuantizer(quantizers, checkpoint_names)
 
     @classmethod
@@ -547,45 +551,18 @@ class MixQuantizationQuantizer(HfQuantizer):
 
     def weight_converter(self, transform, model, param_name):
         """
-        `transform`, with the ops and sources of the format of `param_name`'s module:
-
-            model converter, dequantize    its sources also collect the serialized companions, so one load op reads
-                                           the weight and its scale together (`.experts.*.w1.weight_scale_inv`)
-            model converter, no dequantize its sources, the load op after the model's ops
-            on the fly                     a quantize op, sets `quantization_operation`
-            no quantizer                   `transform` unchanged (`{"…": None}`, a skipped module, or nothing matched)
+        Routes `param_name` to its pattern's quantizer, then delegates to it. The base
+        `HfQuantizer.weight_converter` attaches the load op and expands serialized sources.
         """
-        from ..core_model_loading import WeightConverter
-
         quantizer = self.get_quantizer(param_name)
         if quantizer is None:
             return transform
-
         # TODO: The on-the-fly quantization will move to the load operations in #50386
         if not quantizer.pre_quantized:
             if quantizer.param_needs_quantization(model, param_name):
                 transform.quantization_operation = quantizer.get_quantize_ops()
             return transform
-
-        operation = quantizer.get_load_operation()
-        if operation is None or not isinstance(transform, WeightConverter):
-            return transform  # e.g. a merged expert bias: not one of the format's tensors
-        param = transform._original_source_patterns[0].rpartition(".")[2]
-        names = quantizer.serialized_names.get(param)
-        if names is None:
-            return transform
-        sources = transform._original_source_patterns
-        # A dequantize reads the scales before the model's own ops (a merge needs dequantized experts), a deserialize
-        # unpacks the merged tensor after them
-        dequantize = getattr(quantizer.quantization_config, "dequantize", False)
-        if dequantize and sources != names:  # the format's own converter already collects them all
-            sources = [source.removesuffix(param) + name for source in sources for name in names]
-        operations = (
-            [operation(quantizer), *transform.operations]
-            if dequantize
-            else [*transform.operations, operation(quantizer)]
-        )
-        return transform.copy(sources, transform._original_target_patterns, operations=operations)
+        return quantizer.weight_converter(transform, model, param_name)
 
     def rename_layer(self, key):
         """

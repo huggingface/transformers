@@ -437,9 +437,46 @@ class HfQuantizer(ABC):
         "This format's `checkpoint_renames`, unless the model needs some of them left alone"
         return self.checkpoint_renames
 
-    # TODO: `update_weight_conversions` moved to MixQuantizationQuantizer only — remove `hasattr` call in
-    # core_model_loading.py and inline `map_module_to_quantizer` into the loading pipeline once every
-    # method works through `weight_converter`.
+    def rename_layer(self, key):
+        """Rename a checkpoint key in this format's names: the first `checkpoint_renames` entry whose glob matches
+        the key's last name wins. E.g. `q_proj.scale` → `q_proj.weight_scale_inv` on an FP8 layer. A key of a
+        format without `checkpoint_renames` is kept."""
+        if not self.pre_quantized:
+            return key
+        renames = self.get_checkpoint_renames(None)
+        if not renames:
+            return key
+        last = key.rpartition(".")[2]
+        for theirs, ours in renames.items():
+            if theirs == last or ("*" in theirs and last.endswith(theirs.replace("*", ""))):
+                return f"{key.rpartition('.')[0]}.{ours}"
+        return key
+
+    def weight_converter(self, transform, model, param_name):
+        """
+        `transform`, with this format's load op and serialized sources.
+
+        The plan quantizer overrides this to route each param to its own pattern's quantizer.
+        """
+        from ..core_model_loading import WeightConverter
+
+        operation = self.get_load_operation()
+        if operation is None or not isinstance(transform, WeightConverter):
+            return transform
+        param = transform._original_source_patterns[0].rpartition(".")[2]
+        names = self.serialized_names.get(param)
+        if names is None:
+            return transform
+        sources = transform._original_source_patterns
+        dequantize = getattr(self.quantization_config, "dequantize", False)
+        if dequantize and sources != names:
+            sources = [source.removesuffix(param) + name for source in sources for name in names]
+        operations = (
+            [operation(self), *transform.operations]
+            if dequantize
+            else [*transform.operations, operation(self)]
+        )
+        return transform.copy(sources, transform._original_target_patterns, operations=operations)
 
 
 class SequentialLlama4TextExperts(ModuleList):
