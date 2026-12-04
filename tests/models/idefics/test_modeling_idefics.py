@@ -801,6 +801,18 @@ class IdeficsForVisionText2TextTest(IdeficsModelTest, GenerationTesterMixin, uni
             config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
             set_config_for_less_flaky_test(config)
 
+            # Ensure left padding in the mask because otherwise position ids will
+            # not be consecutive. Mask the first token (first row) or the first 2 tokens (other rows)
+            if (
+                (attention_mask := inputs.get("attention_mask")) is not None
+                and attention_mask.ndim == 2
+                and 0 in attention_mask[:, -1]
+            ):
+                attention_mask = torch.ones_like(attention_mask)
+                attention_mask[0, :1] = 0
+                attention_mask[1:, :2] = 0
+                inputs["attention_mask"] = attention_mask
+
             model = model_class(config).to(torch_device).eval()
             set_model_for_less_flaky_test(model)
 
@@ -846,30 +858,7 @@ class IdeficsForVisionText2TextTest(IdeficsModelTest, GenerationTesterMixin, uni
             # Verify that the combined outputs match the full generation.
             combined_output_sequences = torch.concat([initial_output.sequences, cached_output.sequences], axis=1)
             self.assertListEqual(outputs.sequences.tolist(), combined_output_sequences.tolist())
-            self._check_caches_are_similar(outputs.cache, cached_output.cache)
-
-    def _check_caches_are_similar(self, cache1, cache2):
-        # In this continuation setup, rare numerical drift appears on the newest cache slot only.
-        # Keep strict checks on earlier slots and use a tolerant check on the newest slot.
-        self.assertEqual(len(cache1), len(cache2))
-        rtol = 5e-2
-        atol = 1e-2
-
-        for idx in range(len(cache1)):
-            keys1 = cache1.layers[idx].keys
-            keys2 = cache2.layers[idx].keys
-            values1 = cache1.layers[idx].values
-            values2 = cache2.layers[idx].values
-
-            self.assertEqual(keys1.shape, keys2.shape)
-            self.assertEqual(values1.shape, values2.shape)
-
-            if keys1.shape[-2] > 1:
-                torch.testing.assert_close(keys1[..., :-1, :], keys2[..., :-1, :])
-                torch.testing.assert_close(values1[..., :-1, :], values2[..., :-1, :])
-
-            torch.testing.assert_close(keys1[..., -1:, :], keys2[..., -1:, :], rtol=rtol, atol=atol)
-            torch.testing.assert_close(values1[..., -1:, :], values2[..., -1:, :], rtol=rtol, atol=atol)
+            self._check_caches_are_equal(outputs.cache, cached_output.cache)
 
     def _check_attentions_for_generate(
         self, batch_size, attentions, prompt_length, output_length, config, decoder_cache

@@ -407,6 +407,27 @@ def _patch_optimize_ir(original):
     return patch
 
 
+@register_patch(
+    "onnx",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseSuccessiveMin.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseSuccessiveMax.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseMaxMinToClip.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseMinMaxToClip.compute_constants",
+)
+def _patch_fuse_min_max_constants(original):
+    """Name the bounds of a fused `Min`/`Max`/`Clip` after the output it replaces, not after its input.
+
+    onnxscript names them `{input}_min`/`{input}_max`, so two fusions on the same input (e.g. two clamps of one
+    index tensor) register their bounds under the same name, and the second `Clip` ends up reading an undefined
+    `{input}_min_1`. Drop once onnxscript names them uniquely.
+    """
+
+    def patch(self, first_node, second_node, input_name=""):
+        return original(self, first_node, second_node, second_node.outputs[0].name)
+
+    return patch
+
+
 @register_patch("onnx", "torch.chunk", "torch.Tensor.chunk")
 def _patch_chunk(original):
     """Lower `chunk` via `narrow` (→ ONNX `Slice`) under dynamic shapes.

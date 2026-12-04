@@ -36,6 +36,7 @@ from transformers.testing_utils import (
     is_tensor_parallel_test,
     require_deterministic_for_accelerator,
     require_deterministic_for_xpu,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     require_torch_multi_gpu,
@@ -518,19 +519,48 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
 
     def setUp(self):
         super().setUp()
-        self.skip_flash_attn_inference_equivalence_tests()
+        self.skip_flash_attn_tests()
 
-    def skip_flash_attn_inference_equivalence_tests(self):
+    def skip_flash_attn_tests(self):
         skippable_tests = [
+            "test_eager_matches_fa2_generate",
+            "test_eager_matches_fa3_generate",
+            "test_eager_matches_fa4_generate",
+            "test_flash_attention_2_continue_generate_with_position_ids",
+            "test_flash_attn_2_can_dispatch_composite_models",
+            "test_flash_attn_3_can_dispatch_composite_models",
+            "test_flash_attn_4_can_dispatch_composite_models",
+            "test_flash_attn_2_fp32_ln",
+            "test_flash_attn_2_from_config",
+            "test_flash_attn_3_from_config",
+            "test_flash_attn_4_from_config",
             "test_flash_attn_2_inference_equivalence",
             "test_flash_attn_3_inference_equivalence",
             "test_flash_attn_4_inference_equivalence",
+            "test_flash_attn_kernels_inference_equivalence",
         ]
         for test in skippable_tests:
             if self._testMethodName.startswith(test):
-                self.skipTest(
-                    reason="The base test does not pass image_position_ids and mm_token_type_ids required by Gemma4"
-                )
+                self.skipTest(reason="Flash Attention is refused with `use_bidirectional_attention='vision'`")
+
+    def test_vision_bidirectional_attention_refuses_flash_attention(self):
+        # Flash Attention would drop the bidirectional mask over image tokens
+        config = self.model_tester.get_config()
+        for model_class in self.all_model_classes:
+            with self.assertRaisesRegex(ValueError, "use_bidirectional_attention='vision'"):
+                model_class._from_config(config, attn_implementation="flash_attention_2")
+
+    @require_kernels
+    @require_torch_accelerator
+    def test_no_vision_bidirectional_attention_supports_flash_attention(self):
+        # E2B and E4B build no bidirectional mask over image tokens
+        config = self.model_tester.get_config()
+        config.text_config.use_bidirectional_attention = None
+        for model_class in self.all_model_classes:
+            model = model_class._from_config(
+                config, attn_implementation="kernels-community/flash-attn2", dtype=torch.bfloat16
+            )
+            self.assertEqual(model.config.get_text_config()._attn_implementation, "kernels-community/flash-attn2")
 
     def test_training(self):
         # Overwrite to test training with text-only samples, should not raise errors
