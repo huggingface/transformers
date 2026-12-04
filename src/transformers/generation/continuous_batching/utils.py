@@ -325,6 +325,12 @@ def memory_pool_context(mem_pool: Any) -> AbstractContextManager:
     return torch.get_device_module().use_mem_pool(mem_pool)
 
 
+def synchronize_device(device: torch.device) -> None:
+    """Blocks until all the work queued on the device, on any of its streams, is done. Does nothing on CPU."""
+    if device.type != "cpu":
+        torch.accelerator.synchronize(device)
+
+
 # --------------------------------------------------- MEMORY UTILS --------------------------------------------------- #
 
 
