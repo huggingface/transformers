@@ -17,7 +17,7 @@ rendered properly in your Markdown viewer.
 
 # WeatherNext 2
 
-Google DeepMind and Google Research developed WeatherNext 2, published the [technical report](https://arxiv.org/abs/2506.10772),
+Google DeepMind and Google Research developed WeatherNext 2, published the [technical report](https://huggingface.co/papers/2506.10772),
 and released the original JAX checkpoints on [Google Cloud Storage](https://console.cloud.google.com/storage/browser/dm_graphcast/weathernext2).
 The Transformers port is a community effort. This model was contributed by the Hugging Face team.
 

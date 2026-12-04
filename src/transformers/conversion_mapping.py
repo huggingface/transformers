@@ -1441,7 +1441,9 @@ def _build_checkpoint_conversion_mapping():
                 "encoder.layer.*.attention.self.rotary_embeddings.inv_freq",
                 "rotary_embeddings.inv_freq",
             ),
+            WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq"),
         ],
+        "evolla": [WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq")],
         "dinov3_convnext": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
         "dinov3_vit": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
         "yolos": [
@@ -2610,13 +2612,19 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(source_patterns=r"^mtp_linear_proj\.(\d+)\.", target_patterns=r"layers.\1.eh_proj."),
         # Mellum checkpoint layout: single MTP layer with `fc`, `pre_fc_norm_*` and `norm` stored one level up.
         WeightRenaming(
-            source_patterns=r"^layers\.(\d+)\.(?!(?:mtp_block|enorm|hnorm|eh_proj|post_norm)\.)",
+            source_patterns=r"^layers\.(\d+)\.(?!(?:mtp_block|enorm|hnorm|eh_proj|e_proj|h_proj|hyper_connection_mixer|post_norm)\.)",
             target_patterns=r"layers.\1.mtp_block.",
         ),
         WeightRenaming(source_patterns=r"^fc\.", target_patterns="layers.0.eh_proj."),
         WeightRenaming(source_patterns=r"^pre_fc_norm_embedding\.", target_patterns="layers.0.enorm."),
         WeightRenaming(source_patterns=r"^pre_fc_norm_hidden\.", target_patterns="layers.0.hnorm."),
         WeightRenaming(source_patterns=r"^norm\.", target_patterns="layers.0.post_norm."),
+        # Qwen4 checkpoint layout: separate embedding and hidden-state projections and a dedicated hyper-connection (HC) mixer
+        WeightRenaming(source_patterns=r"^fc_embedding\.", target_patterns="layers.0.e_proj."),
+        WeightRenaming(source_patterns=r"^fc_hidden\.", target_patterns="layers.0.h_proj."),
+        WeightRenaming(
+            source_patterns=r"^hyper_connection_mixer\.", target_patterns="layers.0.hyper_connection_mixer."
+        ),
     ]
 
     mapping["kimi_linear"] = [

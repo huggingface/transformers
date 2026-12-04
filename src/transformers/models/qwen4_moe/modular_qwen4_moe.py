@@ -30,6 +30,59 @@ from ..qwen4_exp.modeling_qwen4_exp import (
 @auto_docstring(checkpoint="Qwen/Qwen4")
 @strict
 class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
+    r"""
+    linear_conv_kernel_dim (`int`, *optional*, defaults to 4):
+        Kernel size of the convolution used in linear attention layers.
+    linear_key_head_dim (`int`, *optional*, defaults to 128):
+        Dimension of each key head in linear attention.
+    linear_value_head_dim (`int`, *optional*, defaults to 128):
+        Dimension of each value head in linear attention.
+    linear_num_key_heads (`int`, *optional*, defaults to 16):
+        Number of key heads used in linear attention layers.
+    linear_num_value_heads (`int`, *optional*, defaults to 32):
+        Number of value heads used in linear attention layers.
+    hc_count (`int`, *optional*, defaults to 4):
+        Number of residual streams used by the hyper-connections.
+    hc_lowrank (`int`, *optional*, defaults to 320):
+        Rank of the learned hyper-connection input mixer.
+    ple_layer_ids (`list[int]`, *optional*):
+        One-indexed decoder layer ids that use Per-Layer Embedding (PLE).
+    ple_embed_dim (`int`, *optional*):
+        Total dimension of the embeddings concatenated from all n-gram heads in each PLE module. Defaults to
+        `hidden_size`.
+    ple_conv_kernel_size (`int`, *optional*, defaults to 4):
+        Kernel size of the dilated depthwise convolution in each PLE module.
+    ngram_size (`int`, *optional*, defaults to 3):
+        Largest token n-gram represented by PLE.
+    heads_per_ngram (`int`, *optional*, defaults to 8):
+        Number of independently hashed embedding heads for every n-gram order.
+    ngram_vocab_size_base (`int`, *optional*, defaults to 20000000):
+        Lower bound used to derive a distinct prime vocabulary size for each hashed n-gram head.
+    make_ngram_vocab_size_divisible_by (`int`, *optional*, defaults to 128):
+        Divisor used to pad the combined n-gram embedding vocabulary.
+    seed (`int`, *optional*, defaults to 1234):
+        Seed used to deterministically derive the per-layer n-gram hash multipliers.
+    split_ngram_parts (`int`, *optional*, defaults to 512):
+        Number of checkpoint shards used for each PLE n-gram embedding table. Loading concatenates the shards into a
+        single runtime embedding, while `save_pretrained` restores the configured sharded layout.
+    indexer_n_heads (`int`, *optional*):
+        Number of query heads used by the QSA token indexer. Setting this enables QSA on full-attention layers.
+    indexer_kv_heads (`int`, *optional*):
+        Number of indexer key heads. Qwen4-Exp QSA requires one key head.
+    indexer_head_dim (`int`, *optional*):
+        Dimension of every QSA indexer query and key head.
+    indexer_budget (`int`, *optional*):
+        Maximum number of tokens selected from complete compressed blocks for each query.
+    indexer_compress_ratio (`int`, *optional*):
+        Number of consecutive token keys averaged into one QSA index block.
+    output_gate_type (`str`, *optional*):
+        Activation used by the output gate of linear attention. If unset, `hidden_act` is used.
+    num_mtp_layers (`int`, *optional*):
+        Number of multi-token prediction (MTP) layers.
+    mtp_layer_types (`list[str]`, *optional*):
+        Attention type of each MTP layer. Defaults to `"indexed_attention"`.
+    """
+
     model_type = "qwen4_moe_text"
 
     indexer_n_heads: int = 4
@@ -37,6 +90,26 @@ class Qwen4MoeTextConfig(Qwen4ExpTextConfig):
     indexer_head_dim: int = 256
     indexer_budget: int = 2048
     indexer_compress_ratio: int = 4
+
+    num_mtp_layers: int | None = None
+    mtp_layer_types: list[str] | None = None
+
+    def __post_init__(self, **kwargs):
+        # BC with the original MTP configuration
+        if self.num_mtp_layers is None:
+            self.num_mtp_layers = kwargs.get("mtp_num_hidden_layers")
+
+        if self.num_mtp_layers and self.mtp_layer_types is None:
+            self.mtp_layer_types = (kwargs.get("mtp") or {}).get(
+                "layer_types", ["indexed_attention"] * self.num_mtp_layers
+            )
+
+        if self.mtp_layer_types is not None:
+            self.mtp_layer_types = [
+                "indexed_attention" if layer == "full_attention" else layer for layer in self.mtp_layer_types
+            ]
+
+        super().__post_init__(**kwargs)
 
 
 @auto_docstring(checkpoint="Qwen/Qwen4")
@@ -55,7 +128,7 @@ class Qwen4MoeConfig(Qwen4ExpConfig):
 
 
 class Qwen4MoePreTrainedModel(Qwen4ExpPreTrainedModel):
-    pass
+    _keys_to_ignore_on_load_unexpected = [r"^mtp\."]
 
 
 class Qwen4MoeTextModel(Qwen4ExpTextModel):
