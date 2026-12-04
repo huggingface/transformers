@@ -673,6 +673,8 @@ class MixQuantizationQuantizer(HfQuantizer):
         The patterns loaded with `dequantize=True` become unquantized (`None`, so a broader pattern like `"*"` can't
         claim their modules): with none quantized left, the model is plain unquantized. TODO: this should in general not be needed anymore!
         """
+        # TODO: this calls `_process_model_after_weight_loading` directly, skipping the base `postprocess_model`
+        # (config setup, dequantize cleanup). Unify once every quantizer works through the plan.
         for quantizer in self.all_quantizers:
             quantizer._process_model_after_weight_loading(model, **kwargs)
 

@@ -437,9 +437,9 @@ class HfQuantizer(ABC):
         "This format's `checkpoint_renames`, unless the model needs some of them left alone"
         return self.checkpoint_renames
 
-    def update_weight_conversions(self, weight_conversions, model):
-        """A format may rewrite the model's conversions, e.g. GGUF replaces them with its own"""
-        return weight_conversions
+    # TODO: `update_weight_conversions` moved to MixQuantizationQuantizer only — remove `hasattr` call in
+    # core_model_loading.py and inline `map_module_to_quantizer` into the loading pipeline once every
+    # method works through `weight_converter`.
 
 
 class SequentialLlama4TextExperts(ModuleList):
