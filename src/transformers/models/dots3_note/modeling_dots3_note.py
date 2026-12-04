@@ -1282,12 +1282,12 @@ class Dots3NoteAudioAdapter(nn.Module):
     def __init__(self, config: Dots3NoteAudioConfig):
         super().__init__()
         self.norm = nn.LayerNorm(config.adapter_input_size)
-        self.fc1 = nn.Linear(config.adapter_input_size, config.adapter_out_dim)
-        self.activation = ACT2FN["gelu"]
-        self.fc2 = nn.Linear(config.adapter_out_dim, config.adapter_out_dim)
+        self.up_proj = nn.Linear(config.adapter_input_size, config.adapter_out_dim)
+        self.act_fn = ACT2FN["gelu"]
+        self.down_proj = nn.Linear(config.adapter_out_dim, config.adapter_out_dim)
 
-    def forward(self, x):
-        return self.fc2(self.activation(self.fc1(self.norm(x))))
+    def forward(self, hidden_states):
+        return self.down_proj(self.act_fn(self.up_proj(self.norm(hidden_states))))
 
 
 class Dots3NoteVisionRotaryEmbedding(nn.Module):

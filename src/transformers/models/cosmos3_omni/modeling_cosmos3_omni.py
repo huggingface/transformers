@@ -33,9 +33,9 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
+from ...utils import TransformersKwargs, auto_docstring, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import accepts_precomputed_kwargs
+from ...utils.generic import accepts_precomputed_kwargs, can_return_tuple
 from ..auto.modeling_auto import AutoModel
 from .configuration_cosmos3_omni import Cosmos3OmniConfig
 

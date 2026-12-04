@@ -47,6 +47,7 @@ from ...vision_utils import (
     get_vision_window_index,
 )
 from ..afmoe.modeling_afmoe import AfmoeAttention
+from ..clip.modeling_clip import CLIPMLP
 from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..gemma2.configuration_gemma2 import Gemma2Config
 from ..gemma2.modeling_gemma2 import (
@@ -65,7 +66,6 @@ from ..kimi_k25.modeling_kimi_k25 import (
     Kimi_K25Model,
     Kimi_K25VisionAttention,
     Kimi_K25VisionEncoderLayer,
-    Kimi_K25VisionMLP,
 )
 from ..llama.modeling_llama import LlamaRotaryEmbedding, eager_attention_forward
 from ..paddleocr_vl.modeling_paddleocr_vl import PaddleOCRVisionEmbeddings
@@ -537,8 +537,8 @@ class MuseGlimmerVisionConfig(Kimi_K25VisionConfig):
         "layers.*.attn.k_proj": "colwise",
         "layers.*.attn.v_proj": "colwise",
         "layers.*.attn.proj": "rowwise",
-        "layers.*.mlp.fc1": "colwise",
-        "layers.*.mlp.fc2": "rowwise",
+        "layers.*.mlp.up_proj": "colwise",
+        "layers.*.mlp.down_proj": "rowwise",
     }
 
     hidden_size: int = 1536
@@ -880,7 +880,7 @@ class MuseGlimmerVisionAttention(Kimi_K25VisionAttention):
     pass
 
 
-class MuseGlimmerVisionMLP(Kimi_K25VisionMLP):
+class MuseGlimmerVisionMLP(CLIPMLP):
     pass
 
 

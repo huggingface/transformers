@@ -43,7 +43,7 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ...vision_utils import get_vision_position_ids
-from ..clip.modeling_clip import CLIPAttention
+from ..clip.modeling_clip import CLIPMLP, CLIPAttention
 from ..deepseek_ocr2.modeling_deepseek_ocr2 import DeepseekOcr2ForConditionalGeneration, DeepseekOcr2Model
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4Experts, DeepseekV4MLP
 from ..gemma.modeling_gemma import GemmaRMSNorm
@@ -59,7 +59,6 @@ from ..minimax_m3_vl.configuration_minimax_m3_vl import MiniMaxM3VLTextConfig
 from ..minimax_m3_vl.modeling_minimax_m3_vl import (
     MiniMaxM3VLSparseMoeBlock,
     MiniMaxM3VLTopKRouter,
-    MiniMaxM3VLVisionMLP,
 )
 from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import apply_rotary_pos_emb_vision
@@ -616,7 +615,7 @@ class Step3p7VisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
         return torch.cat((freq_wh, freq_wh), dim=-1)
 
 
-class Step3p7VisionMLP(MiniMaxM3VLVisionMLP):
+class Step3p7VisionMLP(CLIPMLP):
     pass
 
 
@@ -842,8 +841,8 @@ class Step3p7MLP(DeepseekV4MLP):
             else None
         )
 
-    def forward(self, x):
-        gate, up = self.act_fn(self.gate_proj(x)), self.up_proj(x)
+    def forward(self, hidden_states):
+        gate, up = self.act_fn(self.gate_proj(hidden_states)), self.up_proj(hidden_states)
         if self.limit is not None:
             gate = gate.clamp(max=self.limit)
             up = up.clamp(min=-self.limit, max=self.limit)

@@ -14,6 +14,7 @@
 import inspect
 import json
 import os
+import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -21,7 +22,7 @@ from transformers.utils.import_utils import is_peft_greater_or_equal
 
 from .._typing import PeftConfigLike
 from ..conversion_mapping import get_model_conversion_mapping
-from ..core_model_loading import WeightRenaming
+from ..core_model_loading import PrefixChange, SwapHalves, WeightConverter, WeightRenaming, rename_source_key
 from ..utils import (
     CONFIG_NAME,
     check_peft_version,
@@ -237,7 +238,12 @@ class PeftAdapterMixin:
 
         # The PEFT config conversion for v5 architecture changes (e.g. Mixtral MoE) is applied in-place by
         # inject_adapter_in_model below, so it does not need to be done explicitly here.
+        # Old adapters use the module names from before the MLP renames (e.g. `fc1` -> `up_proj`). Newer PEFT
+        # versions also run this remap in inject_adapter_in_model (the second call changes nothing); this call covers
+        # older ones.
+        remap_adapter_target_modules(self, peft_config, weight_conversions)
         peft_weight_conversions = build_peft_weight_mapping(weight_conversions, adapter_name, peft_config=peft_config)
+        peft_weight_conversions += swap_halves_adapter_conversions(weight_conversions, adapter_name)
 
         if not hotswap:
             # Create and add fresh new adapters into the model, unless the weights are hotswapped
@@ -656,6 +662,137 @@ class PeftAdapterMixin:
         if len(self.peft_config) == 0:
             del self.peft_config
             self._hf_peft_config_loaded = False
+
+
+def remap_adapter_target_modules(model, peft_config, weight_conversions) -> None:
+    """
+    Add the current name of each renamed module to an adapter's `target_modules` (in place).
+
+    e.g. CLIP: `target_modules=["fc1"]` -> `{"fc1", "encoder.layers.0.mlp.up_proj", ...}`, because
+    `encoder.layers.0.mlp.up_proj` is saved as `encoder.layers.0.mlp.fc1`.
+
+    The same goes for the other config fields that hold module names: `exclude_modules`, `modules_to_save`, IA3's
+    `feedforward_modules` and the keys of `rank_pattern` / `alpha_pattern`.
+
+    Note: This function is used in PEFT (`PeftModel.from_pretrained`), changing it requires coordination.
+    """
+    if not weight_conversions:
+        return
+
+    # Reversed conversions give a module's checkpoint name, as in `save_pretrained` (`PrefixChange` renames no module)
+    reverse = [c.reverse_transform() for c in weight_conversions[::-1] if not isinstance(c, PrefixChange)]
+    renamings = [c for c in reverse if isinstance(c, WeightRenaming)]
+    converters = [c for c in reverse if isinstance(c, WeightConverter)]
+
+    old_names = {}
+    for name, module in model.named_modules():
+        if hasattr(module, "weight"):
+            checkpoint_key, _ = rename_source_key(f"{name}.weight", renamings, converters, reverse=True)
+            if checkpoint_key != f"{name}.weight":
+                old_names[name] = checkpoint_key.removesuffix(".weight")
+    if not old_names:
+        return
+
+    # PEFT matches a string as a regex on the full module name, and a list as module name suffixes
+    for field in ("target_modules", "exclude_modules", "modules_to_save", "feedforward_modules"):
+        value = getattr(peft_config, field, None)
+        if not value:
+            continue
+        # IA3 matches `feedforward_modules` with a plain `endswith`, the other fields on a `.` boundary
+        separator = "" if field == "feedforward_modules" else "."
+
+        def matches(name):
+            if isinstance(value, str):
+                return re.fullmatch(value, name) is not None
+            return any(name == entry or name.endswith(f"{separator}{entry}") for entry in value)
+
+        # targeted under its checkpoint name, and not already targeted under its current name
+        new_names = [name for name, old_name in old_names.items() if matches(old_name) and not matches(name)]
+        if new_names and isinstance(value, str):
+            setattr(peft_config, field, "|".join([f"(?:{value})", *map(re.escape, new_names)]))
+        elif new_names:
+            setattr(peft_config, field, [*value, *new_names] if isinstance(value, list) else {*value, *new_names})
+
+    # As in PEFT: a module takes the value of the first key matching the end of its name, so the renamed modules go
+    # first, anchored with `^` to match only themselves
+    for field in ("rank_pattern", "alpha_pattern"):
+        patterns = getattr(peft_config, field, None)
+        if not patterns:
+            continue
+
+        def pattern_key(name):
+            return next((key for key in patterns if re.match(rf"(.*\.)?({key})$", name)), None)
+
+        new_patterns = {}
+        for name, old_name in old_names.items():
+            old_key = pattern_key(old_name)
+            if old_key is not None and pattern_key(name) != old_key:
+                new_patterns[f"^{re.escape(name)}"] = patterns[old_key]
+        if new_patterns:
+            setattr(peft_config, field, {**new_patterns, **patterns})
+
+
+def swap_halves_adapter_conversions(weight_conversions, adapter_name: str) -> list:
+    """
+    LoRA version of the `SwapHalves(dim=0)` weight conversions.
+
+    e.g. moonshine: `mlp.fc1` (`[up; gate]`) is loaded as `mlp.gate_up_proj` (`[gate; up]`). In `lora_B @ lora_A`,
+    `lora_A` acts on the unchanged input so it is only renamed, and `lora_B` holds the output rows so its halves are
+    swapped like the base weight.
+
+    The same goes for the other adapter tensors with one value per output row: the `lora_B` bias, DoRA's
+    `lora_magnitude_vector` and IA3's `ia3_l` (except on a feedforward module, where it scales the inputs).
+
+    Note: This function is used in PEFT (`PeftModel.from_pretrained`), changing it requires coordination.
+    """
+    lora_conversions = []
+    for conversion in weight_conversions:
+        ops = getattr(conversion, "operations", [])
+        if len(ops) != 1 or not isinstance(ops[0], SwapHalves) or ops[0].dim != 0:
+            continue
+        source, target = conversion._original_source_patterns[0], conversion._original_target_patterns[0]
+        # A `modules_to_save` copy holds the full weights of its module, so its keys end like the model's
+        # (`fc1.weight`)
+        modules_to_save = WeightConverter(
+            source, re.sub(r"\.(\w+)$", rf".modules_to_save.{adapter_name}.\1", target), [SwapHalves(dim=0)]
+        )
+        # same sub-model as the base weight
+        modules_to_save.scope_prefix = conversion.scope_prefix
+        lora_conversions.append(modules_to_save)
+        if not source.endswith(r"\.weight"):
+            continue  # LoRA only wraps weights, not biases
+        source, target = source.removesuffix("weight"), target.removesuffix("weight")
+        lora_a = WeightRenaming(rf"{source}lora_A\.", f"{target}lora_A.")
+        swapped = [
+            WeightConverter(rf"{source}{re.escape(name)}", f"{target}{name}", [op])
+            for name, op in [
+                (f"lora_B.{adapter_name}.weight", SwapHalves(dim=0)),
+                (f"lora_B.{adapter_name}.bias", SwapHalves(dim=0)),
+                (f"lora_magnitude_vector.{adapter_name}", SwapHalves(dim=0)),
+                (f"ia3_l.{adapter_name}", _SwapOutputHalves()),
+            ]
+        ]
+        for lora_conversion in [lora_a, *swapped]:
+            lora_conversion.scope_prefix = conversion.scope_prefix  # same sub-model as the base weight
+        lora_conversions += [lora_a, *swapped]
+    return lora_conversions
+
+
+class _SwapOutputHalves(SwapHalves):
+    """
+    `SwapHalves(dim=0)` that keeps a single row as is: IA3's `ia3_l` has shape `(out_features, 1)`, but
+    `(1, in_features)` on a feedforward module, whose inputs are not fused.
+    """
+
+    def __init__(self):
+        super().__init__(dim=0)
+
+    def convert(self, input_dict, source_patterns, target_patterns, **kwargs):
+        tensors = next(iter(input_dict.values()))
+        tensor = tensors[0] if isinstance(tensors, list) else tensors
+        if tensor.shape[0] == 1:
+            return {target_patterns[0]: tensor}
+        return super().convert(input_dict, source_patterns, target_patterns, **kwargs)
 
 
 def maybe_load_adapters(

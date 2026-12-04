@@ -52,8 +52,8 @@ class Ernie4_5_VLMoeVisionConfig(PreTrainedConfig):
     rope_parameters: dict | None = None
 
     base_model_tp_plan = {
-        "blocks.*.mlp.fc1": "colwise",
-        "blocks.*.mlp.fc2": "rowwise",
+        "blocks.*.mlp.up_proj": "colwise",
+        "blocks.*.mlp.down_proj": "rowwise",
     }
     intermediate_size: int = 4 * 1280
     temporal_merge_size: int = 2
@@ -79,7 +79,7 @@ class Ernie4_5_VLMoeTextConfig(PreTrainedConfig):
     """
 
     model_type = "ernie4_5_vl_moe_text"
-    attribute_map = {"num_experts": "moe_num_experts", "num_experts_per_tok": "moe_k"}
+    attribute_map = {"num_experts": "moe_num_experts", "num_experts_per_tok": "moe_k", "mlp_bias": "use_bias"}
     default_theta = 500000.0
 
     base_model_tp_plan = {

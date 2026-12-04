@@ -835,9 +835,9 @@ class Dots3NoteAudioAdapter(EvollaFeedForward):
     def __init__(self, config: Dots3NoteAudioConfig):
         nn.Module.__init__(self)
         self.norm = nn.LayerNorm(config.adapter_input_size)
-        self.fc1 = nn.Linear(config.adapter_input_size, config.adapter_out_dim)
-        self.activation = ACT2FN["gelu"]
-        self.fc2 = nn.Linear(config.adapter_out_dim, config.adapter_out_dim)
+        self.up_proj = nn.Linear(config.adapter_input_size, config.adapter_out_dim)
+        self.act_fn = ACT2FN["gelu"]
+        self.down_proj = nn.Linear(config.adapter_out_dim, config.adapter_out_dim)
 
 
 # Vision encoder and adapter

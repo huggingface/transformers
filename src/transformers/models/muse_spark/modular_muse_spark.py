@@ -634,9 +634,9 @@ class MuseSparkAudioMLP(CLIPMLP):
         nn.Module.__init__(self)
         self.hidden_size = config.hidden_sizes[layer_idx]
         self.intermediate_size = int(self.hidden_size * config.mlp_ratio)
-        self.fc1 = nn.Linear(self.hidden_size, self.intermediate_size, bias=True)
-        self.fc2 = nn.Linear(self.intermediate_size, self.hidden_size, bias=True)
-        self.activation_fn = ACT2FN[config.hidden_act]
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=True)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=True)
+        self.act_fn = ACT2FN[config.hidden_act]
 
 
 class MuseSparkAudioConvBlock(nn.Module):

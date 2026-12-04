@@ -210,8 +210,8 @@ class BailingHybridMLP(nn.Module):
             else None
         )
 
-    def forward(self, x) -> torch.Tensor:
-        gate, up = self.act_fn(self.gate_proj(x)), self.up_proj(x)
+    def forward(self, hidden_states) -> torch.Tensor:
+        gate, up = self.act_fn(self.gate_proj(hidden_states)), self.up_proj(hidden_states)
         if self.limit is not None:
             gate = gate.clamp(max=self.limit)
             up = up.clamp(min=-self.limit, max=self.limit)
