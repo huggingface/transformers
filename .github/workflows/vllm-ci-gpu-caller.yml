@@ -234,15 +234,15 @@ jobs:
         env:
           PYTHONPATH: /tmp
         run: |
-          # test_mtp_draft_loads_mtp_weights and test_mtp_draft_for_multimodal_model need a GPU ("Cannot access accelerator
-          # device when none is available"; vLLM runs test_backend.py on GPU only)
+          # test_mtp_draft_loads_mtp_weights (glm4_moe, deepseek_v3) fails on CPU even with the shim: vLLM's CPU build has
+          # no `_C.prepack_moe_weight` op (vLLM runs test_backend.py on GPU only)
+          # No CPU shim plugin (`vllm_cpu_shim`) here: it is for runs without an accelerator.
           # Unlike on CPU, 2 pytest runs (like vLLM's CI, where they are different steps): the fusers / layer registry /
           # dynamic RoPE tests use CUDA in the pytest process, after which the engine processes that test_backend.py forks
           # fail with "CUDA error: initialization error". Both always run; the step fails if one of them failed.
           pytest -p hf_ci_memory -v -s tests/models/transformers/test_backend.py tests/models/transformers/test_layer_registry_e2e.py \
             --num-shards=4 --shard-id=$SHARD_ID \
-            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_loads_mtp_weights \
-            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_for_multimodal_model || rc=$?
+            --deselect tests/models/transformers/test_backend.py::test_mtp_draft_loads_mtp_weights || rc=$?
           pytest -p hf_ci_memory -v -s tests/models/transformers/ \
             --ignore=tests/models/transformers/test_backend.py \
             --ignore=tests/models/transformers/test_layer_registry_e2e.py \
@@ -449,7 +449,8 @@ jobs:
           # siglip2-giant-opt: vLLM's CPU attention kernel doesn't support its head_dim (72)
           # ("Unsupported CPU attention configuration: head_dim=72").
           pytest -v -s tests/models/multimodal/pooling/test_clip.py tests/models/multimodal/pooling/test_siglip.py \
-            --deselect 'tests/models/multimodal/pooling/test_siglip.py::test_models[float-google/siglip2-giant-opt-patch16-384]'
+            --deselect 'tests/models/multimodal/pooling/test_siglip.py::test_models[True-float-google/siglip2-giant-opt-patch16-384]' \
+            --deselect 'tests/models/multimodal/pooling/test_siglip.py::test_models[False-float-google/siglip2-giant-opt-patch16-384]'
 
       # A few small language models that vLLM doesn't mark `cpu_model` (same transformers comparison as above). In one shard
       # (only 3 models). The other models of this file run in "Test: other language models generation".

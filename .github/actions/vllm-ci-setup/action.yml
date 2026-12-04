@@ -3,7 +3,7 @@ description: >-
   Setup shared by the test jobs of `vllm-ci-caller.yml` (CPU) and `vllm-ci-gpu-caller.yml` (GPU): check out vLLM at the
   commit to test, create a Python 3.12 environment, install torch (the version pinned by vLLM), the transformers checkout,
   vLLM (prebuilt CPU or CUDA wheel of that commit) and the test dependencies. transformers must already be checked out in
-  `transformers/`. Everything is installed at runtime (no dedicated Docker image): the workflows run once a day.
+  `transformers/`. Everything is installed at runtime (no dedicated Docker image): the workflows run at most once a day.
 
 inputs:
   vllm-commit:
