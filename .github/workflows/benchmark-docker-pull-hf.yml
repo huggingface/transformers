@@ -22,15 +22,19 @@ jobs:
   pull:
     permissions:
       contents: read
-    name: "docker pull from ${{ matrix.registry.name }}"
+    name: "${{ matrix.registry.client }} pull from ${{ matrix.registry.name }}"
     runs-on:
       group: aws-general-8-plus
     strategy:
       fail-fast: false
+      # One at a time: jobs on this runner group may share a Docker daemon or the network
+      max-parallel: 1
       matrix:
         registry:
-          - { name: docker-hub, prefix: "huggingface" }
-          - { name: cr-hf-co, prefix: "cr.hf.co/hf-internal-testing" }
+          - { name: docker-hub, prefix: "huggingface", client: docker }
+          - { name: cr-hf-co, prefix: "cr.hf.co/hf-internal-testing", client: docker }
+          # These runners have Docker's containerd image store, which `hf containers pull` needs
+          - { name: cr-hf-co, prefix: "cr.hf.co/hf-internal-testing", client: hf-containers }
     steps:
       # Only Docker Hub: logged in, its pulls are not rate limited by IP. cr.hf.co is pulled without login.
       - name: Login to DockerHub
@@ -39,6 +43,17 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - name: Set up Python
+        if: ${{ matrix.registry.client == 'hf-containers' }}
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hf-containers (pip)
+        if: ${{ matrix.registry.client == 'hf-containers' }}
+        run: |
+          python -m pip install --no-cache-dir "huggingface_hub==2.6.0"             "hf-containers @ git+https://github.com/huggingface/hf-containers@818b0238339e944d84d99b5a897a5c9853b0d7d4"  # v1.1.0
 
       # The mirror workflow, started by the same push, copies the image in the meantime
       - name: Wait for the images to be on cr.hf.co
@@ -58,14 +73,29 @@ jobs:
         env:
           PREFIX: ${{ matrix.registry.prefix }}
           REGISTRY: ${{ matrix.registry.name }}
+          CLIENT: ${{ matrix.registry.client }}
         run: |
+          # No cache between pulls: every image, layer and build cache removed. For `hf containers pull`, its helper
+          # image is pulled once (untimed) before each timed pull, and its cache volume removed.
+          clean() {
+            docker system prune --all --force > /dev/null
+            if [ "$CLIENT" = hf-containers ]; then
+              hf-containers pull "$PREFIX/transformers-quality:latest" > /dev/null
+              docker image rm "$PREFIX/transformers-quality:latest" > /dev/null
+              docker image prune --force > /dev/null
+              docker volume rm --force hf-container-cache > /dev/null
+            fi
+          }
+          pull() {
+            if [ "$CLIENT" = hf-containers ]; then hf-containers pull "$1" > /dev/null; else docker pull --quiet "$1" > /dev/null; fi
+          }
           docker version --format 'Docker {{.Server.Version}}'
           docker info --format 'Storage driver: {{.Driver}}'
           nproc
           df -h /var/lib/docker / 2>/dev/null || df -h /
           echo "Images on the runner before:"; docker images
           {
-            echo "### docker pull from \`$PREFIX\` (seconds)"
+            echo "### $CLIENT pull from \`$PREFIX\` (seconds)"
             echo
             echo "| image | size | runs | mean | min | max |"
             echo "|---|---|---|---|---|---|"
@@ -74,18 +104,18 @@ jobs:
             image="$PREFIX/$name:latest"
             times=()
             for i in $(seq 1 "$REPEATS"); do
-              # Nothing cached: no image, no layer, no build cache
-              docker system prune --all --force > /dev/null
+              clean
               start=$(date +%s.%N)
-              docker pull --quiet "$image" > /dev/null
+              pull "$image"
               end=$(date +%s.%N)
-              t=$(echo "$end - $start" | bc)
+              t=$(awk -v a="$start" -v b="$end" 'BEGIN {printf "%.1f", b - a}')
               times+=("$t")
-              echo "$REGISTRY $name run $i: ${t}s"
+              echo "$CLIENT $REGISTRY $name run $i: ${t}s"
             done
             size=$(docker image inspect "$image" --format '{{.Size}}' | awk '{printf "%.2f GB", $1/1e9}')
             stats=$(printf '%s\n' "${times[@]}" | awk '{s+=$1; if(NR==1||$1<mn)mn=$1; if($1>mx)mx=$1} END {printf "%.1f | %.1f | %.1f", s/NR, mn, mx}')
             runs=$(printf '%.1f ' "${times[@]}")
             echo "| $name | $size | $runs | $stats |" >> "$GITHUB_STEP_SUMMARY"
-            echo "$REGISTRY $name: mean | min | max = $stats"
+            echo "$CLIENT $REGISTRY $name: mean | min | max = $stats"
+            echo "Images after:"; docker images
           done
