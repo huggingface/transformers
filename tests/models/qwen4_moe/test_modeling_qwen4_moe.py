@@ -250,6 +250,7 @@ class Qwen4MoeVisionText2TextModelTester(VLMModelTester):
         "moe_intermediate_size": 8,
         "shared_expert_intermediate_size": 8,
         "num_experts": 4,
+        "num_mtp_layers": 1,
         "bos_token_id": 0,
         "eos_token_id": 1,
         "pad_token_id": 2,
