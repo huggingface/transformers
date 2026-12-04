@@ -467,7 +467,8 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         keys = paged_cache.update_rows(self.layer_idx, {"index_key": raw_keys}, kwargs)["index_key"]
         key_cos, key_sin = kwargs["key_position_embeddings"]
         cu_seq_lens_q = kwargs["cu_seq_lens_q"].tolist()
-        cu_seq_lens_k = kwargs["cu_seq_lens_k"]["indexed_attention"].tolist()
+        # The attention updated its cache first, which selected the key lengths of its layer type
+        cu_seq_lens_k = kwargs["cu_seq_lens_k"].tolist()
         selected_token_mask = torch.zeros(q.shape[0], keys.shape[0], dtype=torch.bool, device=q.device)
         for q_start, q_end, k_start, k_end in zip(cu_seq_lens_q, cu_seq_lens_q[1:], cu_seq_lens_k, cu_seq_lens_k[1:]):
             num_queries, num_keys = q_end - q_start, k_end - k_start
