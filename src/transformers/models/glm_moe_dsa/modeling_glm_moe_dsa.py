@@ -29,7 +29,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
-from ...masking_utils import create_causal_mask
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
@@ -171,7 +171,7 @@ def _glue_write_latents(kv_latent_cache, rotated_key_cache, write_index, k_pass,
 
 @torch.compiler.disable
 def _glue_update_indexer(cache, k, layer_idx):
-    return cache.update_indexer(k, layer_idx)
+    return cache.update_compressed_states(k, layer_idx, None, k.shape[1])
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -244,6 +244,118 @@ class GlmMoeDsaRotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
+def prepare_indexer_keys(
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
+    allowing us to store indexer keys independently of padding.
+
+    Example:
+        Tokens:          [PAD, A, B, PAD, C]
+        Cumulative mask: [0, 0, 1, 2, 2, 3]
+        Indexer keys:    [A, B, C, 0, 0]
+
+    Output shape:
+        - Keys `(batch_size, seq_length, dim)`
+
+    NOTE:
+        - Unused slots are retained to keep uniform shapes across the batch.
+          They will be filtered out later on in `select_indexer_tokens`.
+        - Packed sequences may introduce additional slots at sequence boundaries.
+        - With a 4D attention mask instead of the counts, the keys are kept as they are, see `select_indexer_tokens`.
+    """
+    if attention_mask.ndim == 4:
+        return keys
+
+    batch_size, seq_length, dim = keys.shape
+
+    # Packed masks reserve additional capacity in their negative prefix
+    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    # Store valid tokens relative to the previously seen valid-token count
+    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    compacted = keys.new_zeros(batch_size, capacity, dim)
+    compacted.scatter_add_(
+        1,
+        slots[..., None].expand_as(keys),
+        keys.masked_fill(~valid[..., None], 0),
+    )
+
+    return compacted
+
+
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def select_indexer_tokens(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+) -> torch.Tensor:
+    """
+    Select causal tokens, accounting for padding and packed sequence boundaries.
+
+    The budget counts tokens, and selected valid-token ranks are converted into physical KV indices.
+
+    Example with budget=2:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Selected tokens:            [C, D]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+
+    A 4D attention mask over the keys can be given instead of the counts: it marks the visible tokens of each query,
+    and the selected indices are key positions. Continuous batching gives one, as it packs requests that each read
+    their past tokens from the cache, which the counts cannot describe.
+    """
+    if attention_mask.ndim == 4:
+        visible = attention_mask[:, 0] if attention_mask.dtype == torch.bool else attention_mask[:, 0] == 0
+        indices = select_topk_indices(scores.masked_fill(~visible, float("-inf")), budget)
+        return F.pad(indices, (0, budget - indices.shape[-1]), value=-1).int()
+
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+
+    # Only causal tokens belonging to the current sequence are visible
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_token) | (candidates >= query_counts)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    indices = select_topk_indices(scores, budget)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
 def apply_rotary_pos_emb_interleave(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     r"""
     Applies interleaved Rotary Position Embedding to the query and key tensors.
@@ -301,12 +413,12 @@ class GlmMoeDsaIndexer(nn.Module):
     DeepSeek Sparse Attention (DSA) indexer for selecting top-k tokens.
 
     The Indexer has its own lightweight projections (wq_b, wk) separate from the main MLA attention,
-    and returns the additive top-k sparse mask directly (`0` at the selected tokens, `-inf` elsewhere);
-    the raw top-k indices are only ever scattered into that mask, so they are not surfaced.
+    and returns the top-k physical KV indices per query. Causality and padding are accounted for during
+    selection.
 
-    **Cache strategy**: the indexer key cache lives on the per-layer `DynamicIndexedLayer` (or the
-    `StaticIndexedLayer` for static caches) inside the shared cache, accessed via
-    `cache.update_indexer()`.
+    **Cache strategy**: the indexer key states are stored in the per-layer `DynamicCompressedLayer` (or
+    `StaticCompressedLayer` for static caches) inside the shared cache, updated via
+    `update_compressed_states()`. With a group size of 1, each valid token is stored without compression.
     """
 
     def __init__(self, config: "GlmMoeDsaConfig", layer_idx: int):
@@ -335,30 +447,36 @@ class GlmMoeDsaIndexer(nn.Module):
         q_resid: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
-        position_ids: torch.Tensor,  # Kept for BC
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         """
         Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA).
 
-        Same as [`DeepseekV32Indexer.forward`], but the indexer applies **interleaved** RoPE
-        rather than the non-interleaved half-split RoPE used by DeepSeek-V3.2.
+        This is the bf16 equivalent of the reference Indexer which uses `rotate_activation` (Hadamard transform)
+        and `fp8_index` (FP8 quantized scoring kernel). Since the Hadamard transform is orthogonal (dot products
+        are preserved: Hq·Hk = q·k), and FP8 quantization is a precision optimization, we skip both and compute
+        scores directly in bf16/fp32.
+
+        The scoring logic computes:
+            index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
 
         Args:
             hidden_states: Input hidden states `[B, S, hidden_size]`.
             q_resid: Query residual from `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
             position_embeddings: `(cos, sin)` from RotaryEmbedding.
-            attention_mask: Causal mask, broadcastable to `[B, S, T]`.
-            cache: Cache object containing the indexer key cache for this layer.
+            attention_mask: Right-aligned cumulative valid-token counts.
+            cache: Cache object containing the indexer key states for this layer.
 
         Returns:
-            `torch.Tensor`: the `int32` top-k token indices of shape `[B, S, topk]`. The eager / SDPA paths
-                turn these into an additive sparse mask; the `flash-mla` kernel consumes them directly.
+            `torch.Tensor`: the `int32` top-k physical KV indices of shape `[B, S, topk]`, with -1 for
+                unavailable selections. The eager / SDPA paths turn these into additive / boolean masks,
+                respectively, while compatible sparse Flash Attention kernels consume them directly.
         """
         batch_size, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings
-        q = self.wq_b(q_resid)  # [B, S, H*D]
-        q = q.view(batch_size, seq_len, self.n_heads, self.head_dim)  # [B, S, H, D]
+
+        q = self.wq_b(q_resid).view(batch_size, seq_len, self.n_heads, self.head_dim)
         q_rot, q_pass = torch.split(q, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)
 
         wk_out = self.__dict__.pop("_gemm_wk_out", None)
@@ -367,35 +485,25 @@ class GlmMoeDsaIndexer(nn.Module):
 
         # GLM-MoE-DSA uses interleaved RoPE in the indexer
         q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin, unsqueeze_dim=2)
-        q = torch.cat([q_rot, q_pass], dim=-1)  # [B, S, H, D]
-        k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)  # [B, S, D]
+        q = torch.cat([q_rot, q_pass], dim=-1)
+        k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
+
+        # Get the raw tokens
+        k = prepare_indexer_keys(k, attention_mask)
 
         if cache is not None:
-            k = cache.update_indexer(k, self.layer_idx)
+            k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
-        topk = min(self.index_topk, k.shape[-2])
-        key_t = k.transpose(-1, -2).float().unsqueeze(1)
-        # [scratch] By chunks of queries: the fp32 scores of a whole continuous batching step ([B, S, H, T], with T every
-        # key of the step's sequences) took 24 GiB at 8k queries on GLM-5.3 and ran out of memory
-        indices = []
-        for start in range(0, seq_len, _INDEXER_QUERY_CHUNK):
-            end = min(start + _INDEXER_QUERY_CHUNK, seq_len)
-            scores = F.relu(torch.matmul(q[:, start:end].float(), key_t) * self.softmax_scale)
-            # Weight per head and sum across heads: [B, s, 1, H] @ [B, s, H, T] → [B, s, T]
-            index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
-            del scores
-            # Causality needs to be taken into account when computing scores so padding tokens don't affect computation
-            mask = attention_mask[..., start:end, :] if attention_mask.shape[-2] == seq_len else attention_mask
-            if mask.dtype == torch.bool:
-                index_scores = index_scores.masked_fill(~mask, float("-inf"))
-            else:
-                index_scores = index_scores + mask
-            indices.append(index_scores.topk(topk, dim=-1).indices.to(torch.int32))
-        return torch.cat(indices, dim=1)  # [B, S, topk]
+        # Score each token
+        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        scores = F.relu(scores * self.softmax_scale)
 
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-_INDEXER_QUERY_CHUNK = 1024
+        # Convert selection back to its token indices
+        return select_indexer_tokens(scores, attention_mask, self.index_topk)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -626,7 +734,8 @@ def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embedding
     if _GLUE_OPAQUE_CACHE_WRITE:
         keys = _glue_update_indexer(cache, k, indexer.layer_idx)[0]
     else:
-        keys = cache.update_indexer(k, indexer.layer_idx)[0]  # [N, D], the packed context (past + new)
+        # [N, D], the packed context (past + new)
+        keys = cache.update_compressed_states(k, indexer.layer_idx, None, seq_len)[0]
 
     num_tokens, device = seq_len, hidden_states.device
     tok = torch.arange(num_tokens, device=device)
@@ -937,11 +1046,9 @@ def _proto_sparse_mla_attention(module, q_pass, q_rot, k_pass, k_rot, hidden_sta
                 module.indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k
             )  # (positions [M, topk] in the packed context, validity [M, topk])
         else:
-            positions = module.indexer(
-                hidden_states, q_resid, position_embeddings, attention_mask[:, 0, :, :], position_ids, cache=cache
-            )[0].long()  # [M, topk] positions in the packed context
-            allowed = attention_mask[0, 0].gather(-1, positions)  # the packed mask keeps each query to its request
-            topk_indices = (positions, allowed if allowed.dtype == torch.bool else allowed == 0)
+            positions = module.indexer(hidden_states, q_resid, position_embeddings, attention_mask, cache=cache)[0]
+            # [M, topk] positions in the packed context, -1 where the mask leaves nothing to select
+            topk_indices = (positions.long().clamp_min(0), positions >= 0)
     else:
         topk_indices = prev_topk_indices
     positions, allowed = topk_indices[0], topk_indices[1]
@@ -1119,32 +1226,24 @@ class GlmMoeDsaAttention(nn.Module):
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:
             topk_indices = self.indexer(
-                hidden_states,
-                q_resid,
-                position_embeddings,
-                attention_mask[:, 0, :, :],
-                position_ids,  # Kept for BC
+                hidden_states=hidden_states,
+                q_resid=q_resid,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
                 cache=cache,
-            )  # [B, S, topk]
+                **kwargs,
+            )
         else:
             if prev_topk_indices is None:
                 raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
             topk_indices = prev_topk_indices
 
-        sparse_indices = None
-        if self.config._attn_implementation in ("eager", "paged|eager", "sdpa"):
-            index_mask = (
-                topk_indices.new_ones((batch_size, seq_length, key_states.shape[2]), dtype=torch.bool)
-                .scatter(-1, topk_indices.long(), False)
-                .unsqueeze(1)
-            )
-
-            if attention_mask.dtype == torch.bool:
-                attention_mask = attention_mask & ~index_mask
-            else:
-                attention_mask = attention_mask.masked_fill(index_mask, torch.finfo(hidden_states.dtype).min)
-        else:
-            sparse_indices = topk_indices
+        attention_mask = build_attention_mask_from_topk(
+            self.config,
+            topk_indices=topk_indices,
+            query_states=query_states,
+            kv_length=key_states.shape[2],
+        )
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -1157,7 +1256,7 @@ class GlmMoeDsaAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
-            indices=sparse_indices,  # consumed by flash_mla_with_kvcache; ignored by eager / SDPA
+            indices=topk_indices,
             **kwargs,
         )
 
@@ -1568,15 +1667,15 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
 
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": position_ids,
-                "allow_is_causal_skip": False,  # Always force creation to account for causality in the indexer
-            }
-            causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
+            attention_mask = create_compression_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                **kwargs,
+            )
+
+            causal_mask_mapping = {"indexed_attention": attention_mask}
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
@@ -1724,15 +1823,14 @@ class GlmMoeDsaForCausalLM(GlmMoeDsaPreTrainedModel, GenerationMixin):
             inputs_embeds = inputs_embeds.masked_fill((position_ids == 0).unsqueeze(-1), 0.0)
         hidden_states = layer.eh_proj(torch.cat([layer.enorm(inputs_embeds), layer.hnorm(last_hidden_state)], dim=-1))
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": hidden_states,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": position_ids,
-                "allow_is_causal_skip": False,
-            }
-            causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
+            attention_mask = create_compression_mask(
+                config=self.config,
+                inputs_embeds=hidden_states,
+                attention_mask=attention_mask,
+                cache=cache,
+                **kwargs,
+            )
+            causal_mask_mapping = {"indexed_attention": attention_mask}
         position_embeddings = self.model.rotary_emb(hidden_states, position_ids=position_ids)
         hidden_states, _ = layer(
             hidden_states,

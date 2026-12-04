@@ -664,14 +664,17 @@ class PagedAttentionCache:
 
         return key_states, value_states
 
-    def update_indexer(
+    def update_compressed_states(
         self,
-        indexer_key_states: torch.Tensor,  # shape [1, seqlen_q, index_head_dim]
+        states: torch.Tensor,  # shape [1, seqlen_q, index_head_dim]
         layer_idx: int,
+        attention_mask: torch.Tensor,
+        query_length: int,
     ) -> torch.Tensor:  # shape [1, seqlen_q + past_length, index_head_dim]
         """Updates the indexer key cache of an indexed attention layer, at the indices of its last `update`, and returns
-        the complete indexer keys."""
-        indexer_key_states = self.layer_to_allocator[layer_idx].update_indexer(indexer_key_states[0], layer_idx)
+        the complete indexer keys. The keys are not compressed (a group size of 1), so the attention mask and the query
+        length are not needed."""
+        indexer_key_states = self.layer_to_allocator[layer_idx].update_indexer(states[0], layer_idx)
         return indexer_key_states.unsqueeze(0)
 
     def _live_byte_ranges(self) -> list[tuple[int, int]]:

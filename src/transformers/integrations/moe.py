@@ -205,7 +205,7 @@ def batched_mm_experts_forward(
 
     # Apply optional post expert norm
     if self.has_post_expert_norm:
-        proj_out = self.post_expert_norm(proj_out)
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids)
 
     # Apply routing weights
     if sentinel_mask is not None:
@@ -553,7 +553,7 @@ def grouped_mm_experts_forward(
 
     # Apply optional post expert norm
     if self.has_post_expert_norm:
-        proj_out = self.post_expert_norm(proj_out)
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids_g)
 
     # Restore original order
     proj_out = _unsort(proj_out, perm)  # (S, hidden_dim)
@@ -643,7 +643,8 @@ def use_experts_implementation(
             Whether the experts use a gating mechanism or not.
             Whether it has gate_up_proj weights or just up_proj weights.
         has_post_expert_norm (`bool`, *optional*, defaults to `False`):
-            Whether a post norm is applied after each expert application (up (-> gate) -> down).
+            Whether a post norm is applied after each expert application (up (-> gate) -> down), with the
+            class's `_apply_post_expert_norm(proj_out, expert_ids)`.
 
     Returns:
         `type[torch.nn.Module]`: The modified experts class.

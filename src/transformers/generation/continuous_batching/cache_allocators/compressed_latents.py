@@ -132,8 +132,8 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
 
 class IndexedMLACacheAllocator(MLACacheAllocator):
     """Cache allocator for a group of MLA layers with a sparse attention indexer (DSA), which also cache the indexer
-    key of each token, after its two latents. The model caches the indexer keys through `update_indexer`, right after
-    the latents of the same layer, so they reuse the indices of that update.
+    key of each token, after its two latents. The model caches the indexer keys through `update_compressed_states`,
+    right after the latents of the same layer, so they reuse the indices of that update.
 
         [  (KV LATENT 0 | ROTATED KEY 0 | INDEXER KEY 0)  |  (KV LATENT 1 | ROTATED KEY 1 | INDEXER KEY 1)  |  ...  ]
     """
