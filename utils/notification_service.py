@@ -1485,6 +1485,7 @@ if __name__ == "__main__":
         "huggingface/transformers/.github/workflows/self-scheduled-amd-mi300-caller.yml",
         "huggingface/transformers/.github/workflows/self-scheduled-amd-mi355-caller.yml",
         "huggingface/transformers/.github/workflows/self-scheduled-amd-strix-halo-caller.yml",
+        "huggingface/transformers/.github/workflows/self-scheduled-amd-radeon-r9700-caller.yml",
     )
     is_nvidia_daily_ci_workflow = os.environ.get("GITHUB_WORKFLOW_REF").startswith(nvidia_daily_ci_workflow)
     is_amd_daily_ci_workflow = os.environ.get("GITHUB_WORKFLOW_REF").startswith(amd_daily_ci_workflows)

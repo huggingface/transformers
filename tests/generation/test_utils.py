@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 import collections
 import copy
 import gc
@@ -25,6 +24,7 @@ import unittest
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -127,7 +127,6 @@ if is_torch_available():
     from transformers.generation.utils import ALL_CACHE_NAMES, DeferredStopCheck, _speculative_sampling
     from transformers.modeling_layers import MtpModel
 
-from unittest.mock import patch
 
 from tests.exporters.test_export import ExportGenerateTesterMixin
 
@@ -175,6 +174,30 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
         return config, filtered_inputs_dict
 
+    def _get_modality_token_ids(self, config):
+        # TODO (joao, raushan): see this comment for a long-term fix
+        # https://github.com/huggingface/transformers/pull/33593#issuecomment-2361824264)
+        # This is a band-aid for VLM models, to ensure they don't generate image/video tokens which would cause them
+        # to crash. On pretrained models this isn't a risk, as they are trained to not generate these tokens.
+        token_ids = []
+        for key in [
+            "image_token_id",
+            "video_token_id",
+            "audio_token_id",
+            "vision_start_token_id",
+            "audio_start_token_id",
+            "audio_end_token_id",
+            "vision_end_token_id",
+            "image_start_token_id",
+            "image_end_token_id",
+        ]:
+            token_index = getattr(config, key, None)
+            if token_index is None and hasattr(self, "model_tester"):
+                token_index = getattr(self.model_tester, key, None)
+            if token_index is not None and token_index < config.get_text_config().vocab_size:
+                token_ids.append(token_index)
+        return token_ids
+
     def _get_logits_processor_kwargs(self, do_sample=False, config=None):
         logits_processor_kwargs = {
             "bad_words_ids": [[1, 0]],
@@ -189,27 +212,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "temperature": 0.7,
                 }
             )
-        # TODO (joao, raushan): see this comment for a long-term fix
-        # https://github.com/huggingface/transformers/pull/33593#issuecomment-2361824264)
-        # This is a band-aid for VLM models, to ensure they don't generate image/video tokens which would cause them
-        # to crash. On pretrained models this isn't a risk, as they are trained to not generate these tokens.
         if config is not None:
-            for key in [
-                "image_token_id",
-                "video_token_id",
-                "audio_token_id",
-                "vision_start_token_id",
-                "audio_start_token_id",
-                "audio_end_token_id",
-                "vision_end_token_id",
-                "image_start_token_id",
-                "image_end_token_id",
-            ]:
-                token_index = getattr(config, key, None)
-                if token_index is None and hasattr(self, "model_tester"):
-                    token_index = getattr(self.model_tester, key, None)
-                if token_index is not None and token_index < config.get_text_config().vocab_size:
-                    logits_processor_kwargs["bad_words_ids"].append([token_index])
+            logits_processor_kwargs["bad_words_ids"] += [
+                [token_id] for token_id in self._get_modality_token_ids(config)
+            ]
 
         return logits_processor_kwargs
 
@@ -904,6 +910,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         # In this test we don't check assisted vs non-assisted output -- seeded assisted decoding with sample will not
         # match sample for the same seed, as the forward pass does not return the exact same logits (due to matmul with
         # different shapes, see https://github.com/huggingface/transformers/issues/25420#issuecomment-1775317535).
+
         for model_class in self.all_generative_model_classes:
             # enable cache
             config, inputs_dict = self.prepare_config_and_inputs_for_generate(batch_size=1)
@@ -1580,6 +1587,11 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "do_sample": False,
             }
+            # A generated modality token (e.g. `image_token_id`) is fed back as `input_ids` in the full generation, which
+            # some models embed differently, but is re-embedded as is in the continued `inputs_embeds` below.
+            # Single-token bad words don't depend on the history, so both generations stay comparable.
+            if modality_token_ids := self._get_modality_token_ids(config):
+                generation_kwargs["bad_words_ids"] = [[token_id] for token_id in modality_token_ids]
 
             # Traditional way of generating text, with `return_dict_in_generate` to return the past key values.
             inputs_embeds = model.get_input_embeddings()(input_ids)
@@ -2336,6 +2348,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         if not self.has_attentions:
             self.skipTest(reason="Model architecture does not support attentions")
 
+        is_fa = is_flash_attention_requested(requested_attention_implementation=attn_implementation)
+        if not (fa_kwargs if self.is_compression_based else is_fa or not fa_kwargs):
+            self.skipTest(reason="Unsupported packed sequence metadata for this model/backend")
+
         max_new_tokens = 30
         support_flag = {
             "sdpa": "_supports_sdpa",
@@ -2465,8 +2481,14 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
     def test_eager_padding_matches_padding_free_with_position_ids(self):
         self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="eager")
 
+    def test_eager_padding_matches_padding_free_with_position_ids_and_fa_kwargs(self):
+        self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="eager", fa_kwargs=True)
+
     def test_sdpa_padding_matches_padding_free_with_position_ids(self):
         self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="sdpa")
+
+    def test_sdpa_padding_matches_padding_free_with_position_ids_and_fa_kwargs(self):
+        self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="sdpa", fa_kwargs=True)
 
     @require_flash_attn
     @require_torch_accelerator
@@ -2552,6 +2574,9 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return input_ids, position_ids, input_ids_shared_prefix, mask_shared_prefix, position_ids_shared_prefix
 
     def test_custom_4d_attention_mask(self):
+        if self.is_compression_based:
+            self.skipTest(reason="Model architecture does not support 4d masks")
+
         if not self.has_attentions:
             self.skipTest(reason="Model architecture does not support attentions")
 
@@ -4409,6 +4434,63 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         # It must not crash above, and be the same here
         self.assertTrue(torch.equal(reference, assisted))
+
+    @parameterized.expand([(False,), (True,)])
+    def test_assisted_prefill_recurrent_state_recording(self, draft_on_prefill):
+        """Test that intermediate recurrent states are only recorded during prefill if there are drafts."""
+        config = Qwen3_5TextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            head_dim=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            linear_num_key_heads=2,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_conv_kernel_dim=4,
+            layer_types=["linear_attention", "full_attention"],
+        )
+        model = Qwen3_5ForCausalLM(config).to(torch_device).eval()
+
+        input_ids = torch.randint(1, 64, (1, 10), device=torch_device)
+        recurrent_states_to_keep = []
+
+        def record_cache_state(module, args, kwargs):
+            cache = kwargs["cache"]
+            recurrent_states_to_keep.append(cache.get_recurrent_states_to_keep())
+
+        def get_candidates(input_ids):
+            if not recurrent_states_to_keep and not draft_on_prefill:
+                return input_ids, None
+            return torch.cat([input_ids, input_ids[:, -1:]], dim=-1), None
+
+        candidate_generator = Mock(
+            num_drafting_tokens=1,
+            requires_model_outputs=False,
+        )
+        candidate_generator.get_candidates.side_effect = get_candidates
+
+        handle = model.register_forward_pre_hook(record_cache_state, with_kwargs=True)
+        try:
+            with patch.object(model, "_get_candidate_generator", return_value=candidate_generator):
+                model.generate(
+                    input_ids,
+                    attention_mask=torch.ones_like(input_ids),
+                    max_new_tokens=3,
+                    eos_token_id=-1,
+                    do_sample=False,
+                    prompt_lookup_num_tokens=1,
+                    disable_compile=True,
+                )
+        finally:
+            handle.remove()
+
+        self.assertGreaterEqual(len(recurrent_states_to_keep), 2)
+        self.assertEqual(recurrent_states_to_keep[0], int(draft_on_prefill))
+        self.assertTrue(all(n == 1 for n in recurrent_states_to_keep[1:]))
 
     def test_mtp_mask_creation_uses_per_layer_config(self):
         config = AutoConfig.for_model(

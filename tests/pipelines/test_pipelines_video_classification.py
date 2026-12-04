@@ -29,14 +29,18 @@ from transformers.testing_utils import (
     nested_simplify,
     require_av,
     require_torch,
+    require_torchcodec,
     require_vision,
 )
 
+from ..models.vjepa2.test_modeling_vjepa2 import VJEPA2ModelTester
 from .test_pipelines_common import ANY
 
 
 if is_torch_available():
     import torch
+
+    from transformers import VJEPA2ForVideoClassification, VJEPA2VideoProcessor
 
 
 @is_pipeline_test
@@ -94,6 +98,17 @@ class VideoClassificationPipelineTests(unittest.TestCase):
             )
             for element in outputs:
                 compare_pipeline_output_to_hub_spec(element, VideoClassificationOutputElement)
+
+    @require_torchcodec
+    def test_vjepa2_uses_configured_frame_count(self):
+        self._load_dataset()
+        config = VJEPA2ModelTester(self).get_config()
+        model = VJEPA2ForVideoClassification(config).eval()
+        processor = VJEPA2VideoProcessor(size={"shortest_edge": 16}, crop_size={"height": 16, "width": 16})
+        classifier = pipeline("video-classification", model=model, video_processor=processor, device="cpu")
+
+        expected = classifier(self.example_video_filepath, num_frames=config.frames_per_clip)
+        self.assertEqual(classifier(self.example_video_filepath), expected)
 
     @require_torch
     def test_small_model_pt(self):
