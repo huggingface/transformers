@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import torch
 from parameterized import parameterized
 
@@ -740,14 +741,14 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
             written[layer_idx] = rows
 
         # Read them back through the page arrays and the block table entries the kernel would receive
-        block_table = torch.full((4,), -1, dtype=torch.int32)
+        block_table = np.full((4,), -1, dtype=np.int32)
         allocator.fill_block_table("req", past_length, query_length, block_table)
         for layer_idx in (1, 3):
             page_views = allocator.get_cache_for_block_table(layer_idx)
             self.assertEqual(len({view.shape[0] for view in page_views.values()}), 1)
             for name, view in page_views.items():
                 row = written[layer_idx][name]
-                pages = view[block_table[:2].long()].reshape(-1, 2, 4)[:query_length]
+                pages = view[torch.from_numpy(block_table[:2]).long()].reshape(-1, 2, 4)[:query_length]
                 torch.testing.assert_close(pages, row)
 
     @parameterized.expand(
