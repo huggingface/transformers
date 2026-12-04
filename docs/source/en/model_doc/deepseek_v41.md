@@ -113,9 +113,9 @@ print(processor.decode(outputs[0, inputs["input_ids"].shape[1] :]))
   vocabulary of the checkpoint. If you need a new token, reuse one of the placeholder tokens that the tokenizer
   already has.
 - Batched generation with left padding matches unpadded generation. The compressor pools consecutive tokens, so it
-  counts its groups from the first real token of each row. If you call the model directly on a left-padded batch,
-  pass `position_ids` that count from the first real token of each row too, like [`~GenerationMixin.generate`] does.
-  The rounding below happens after RoPE, so the model is not indifferent to a shift of the positions.
+  counts its groups from the first real token of each row, and the default `position_ids` count from there too. If
+  you pass your own `position_ids`, count them the same way, like [`~GenerationMixin.generate`] does: the compressed
+  KV are always rotated at those positions.
 - Like the original implementation, the model rounds its KV and attention output to FP8, and its index keys, index
   queries and compressed KV to FP4. That is how they were quantized in training, so it happens whatever dtype you load
   the model in. The rounded values keep that dtype, so this does not make the cache any smaller (yet!).

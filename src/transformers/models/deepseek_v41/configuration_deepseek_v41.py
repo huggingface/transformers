@@ -67,8 +67,8 @@ class DeepseekV41TextConfig(PreTrainedConfig):
     rope_theta (`float`):
         RoPE base for the sliding-window-only layers.
     layer_types (`list[str]`):
-        Per-layer cache type. Every DeepSeek-V4.1 layer uses `"shared_compressed_attention"`, so this is filled in
-        automatically.
+        Per-layer attention type, which is filled in from `compress_ratios`: `"sliding_attention"` for a ratio of
+        0, and `"compressed_sparse_attention"` for the layers that also attend to compressed KV.
     compress_ratios (`list[int]`, *optional*):
         Per-layer KV compression ratio. 0 is sliding-window attention only, and `r > 0` adds attention over
         KV that are pooled `r`-to-1. The checkpoint's config lists the DSpark layers after the main ones, and
@@ -322,6 +322,14 @@ class DeepseekV41TextConfig(PreTrainedConfig):
                 f"`candidate_source_layer_id` ({self.candidate_source_layer_id}) must be one of "
                 f"`index_source_layer_ids` ({index_source_layer_ids})."
             )
+        if self.ple_layer_ids and not any(self.compress_ratios[: self.num_hidden_layers]):
+            raise ValueError(
+                "The token ids that the Engram layers hash are cached with the compressed states, in the cache of "
+                "the first layer that attends to compressed KV. So a model with `ple_layer_ids` needs at least one "
+                "layer with a compression ratio above 0.\n"
+                f"ple_layer_ids: {self.ple_layer_ids}\n"
+                f"compress_ratios: {self.compress_ratios}"
+            )
 
     def __post_init__(self, **kwargs):
         legacy_qk_rope_head_dim = kwargs.pop("qk_rope_head_dim", None)
@@ -341,8 +349,11 @@ class DeepseekV41TextConfig(PreTrainedConfig):
         self.ple_layer_ids = list(self.ple_layer_ids or [])
         self.dspark_target_layer_ids = list(self.dspark_target_layer_ids or [])
 
-        # `layer_types` picks the cache class, and all layers keep their state in the same one
-        self.layer_types = ["shared_compressed_attention"] * n
+        # `layer_types` picks the cache class and the masks of each layer. The layers that read the compressed KV
+        # of another layer get a cache for compressed states too, which they leave empty.
+        self.layer_types = [
+            "sliding_attention" if ratio == 0 else "compressed_sparse_attention" for ratio in self.compress_ratios[:n]
+        ]
 
         # `partial_rotary_factor` = legacy `qk_rope_head_dim / head_dim` if given, else default.
         # `qk_rope_head_dim` is a runtime-only attr (never a dataclass field).
