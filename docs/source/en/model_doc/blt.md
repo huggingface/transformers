@@ -78,7 +78,7 @@ print(tokenizer.decode(generated_ids[0]))
 
 </hfoption>
 
-This model was contributed by [itazap](https://huggingface.co/<itazap>).
+This model was contributed by [itazap](https://huggingface.co/itazap).
 The original code can be found [here](<https://github.com/facebookresearch/blt>).
 
 ## BltConfig
