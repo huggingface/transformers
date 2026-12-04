@@ -799,8 +799,9 @@ class MinPLogitsWarper(LogitsProcessor):
 
         # Keep at least min_tokens_to_keep tokens (clip k to vocab size if needed, avoids index out of range)
         k = min(self.min_tokens_to_keep, probs.shape[-1])
-        sorted_indices = torch.topk(probs, k, dim=-1).indices
-        tokens_to_remove.scatter_(-1, sorted_indices, False)
+        if k > 1:
+            sorted_indices = torch.topk(probs, k, dim=-1).indices
+            tokens_to_remove.scatter_(-1, sorted_indices, False)
 
         scores_processed = scores.masked_fill(tokens_to_remove, self.filter_value)
         return scores_processed
