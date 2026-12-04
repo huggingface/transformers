@@ -649,13 +649,14 @@ class BaseVideoProcessor(VideoProcessorMixin, TorchvisionBackend):
             sampled_metadata = []
             for video, metadata in zip(videos, video_metadata):
                 indices = sample_indices_fn(metadata=metadata)
-                if metadata.frame_timestamps is None:
+                frame_timestamps = getattr(metadata, "frame_timestamps", None)
+                if frame_timestamps is None:
                     metadata.frames_indices = indices
                 else:
                     metadata = replace(
                         metadata,
                         frames_indices=indices,
-                        frame_timestamps=[metadata.frame_timestamps[index] for index in indices],
+                        frame_timestamps=[frame_timestamps[index] for index in indices],
                     )
                 sampled_videos.append(video[indices])
                 sampled_metadata.append(metadata)

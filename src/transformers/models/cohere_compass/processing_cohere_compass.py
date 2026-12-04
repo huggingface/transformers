@@ -76,7 +76,8 @@ class CohereCompassProcessor(ProcessorMixin):
         metadata = video_inputs["video_metadata"][video_idx]
         video_placeholder = ""
 
-        if metadata.fps is None and metadata.frame_timestamps is None:
+        frame_timestamps = getattr(metadata, "frame_timestamps", None)
+        if metadata.fps is None and frame_timestamps is None:
             logger.warning_once(
                 "CohereCompass requires frame timestamps to construct prompts, but the `fps` of the input video could not be inferred. "
                 "Probably `video_metadata` was missing from inputs and you passed pre-sampled frames. "
@@ -88,7 +89,7 @@ class CohereCompassProcessor(ProcessorMixin):
             metadata.frames_indices,
             metadata.fps,
             self.video_processor.temporal_patch_size,
-            frame_timestamps=metadata.frame_timestamps,
+            frame_timestamps=frame_timestamps,
         )
 
         for frame_idx in range(num_frames):
