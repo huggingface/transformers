@@ -201,9 +201,7 @@ class MiniMaxM3VLRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_default_rope_parameters(
-        config: MiniMaxM3VLConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(config: MiniMaxM3VLConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -221,7 +219,7 @@ class MiniMaxM3VLRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
@@ -474,9 +472,10 @@ class MiniMaxM3VLIndexer(nn.Module):
         scores = scores.masked_fill(~visible[:, None], float("-inf"))
 
         # Max-pool scores within each block.
-        if pad := -k_len % self.block_size:
+        num_blocks = -(-k_len // self.block_size)
+        if pad := num_blocks * self.block_size - k_len:
             scores = F.pad(scores, (0, pad), value=float("-inf"))
-        block_scores = scores.unflatten(-1, (-1, self.block_size)).amax(dim=-1)
+        block_scores = scores.unflatten(-1, (num_blocks, self.block_size)).amax(dim=-1)
 
         # Prioritize local blocks that contain at least one valid key.
         if self.local_blocks > 0:
@@ -873,9 +872,7 @@ class MiniMaxM3VLVisionRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_axial_rope_parameters(
-        config: MiniMaxM3VLVisionConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_axial_rope_parameters(config: MiniMaxM3VLVisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -892,23 +889,24 @@ class MiniMaxM3VLVisionRotaryEmbedding(nn.Module):
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     def forward(self, x, position_ids):
-        # position_ids: (3, N) - with direct THW order
+        # position_ids: (N, 3) - with direct THW order
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
 
+        # We already have THW order
         cos = self.recomposition_frequencies(cos)
         sin = self.recomposition_frequencies(sin)
-        return cos.to(x.dtype), sin.to(x.dtype)
+        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
     def recomposition_frequencies(self, freq):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
         """
-        freq = freq.flatten(1)  # We already have THW order
+        freq = freq.flatten(1)
         return torch.cat([freq, freq], dim=-1)
 
 

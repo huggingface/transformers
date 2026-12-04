@@ -342,6 +342,7 @@ if TYPE_CHECKING:
     from .modernbert_decoder import *
     from .modernvbert import *
     from .molmo2 import *
+    from .molmo3 import *
     from .moonshine import *
     from .moonshine_streaming import *
     from .moshi import *
@@ -573,6 +574,7 @@ if TYPE_CHECKING:
     from .wav2vec2_with_lm import *
     from .wavlm import *
     from .wavtokenizer import *
+    from .weathernext2 import *
     from .whisper import *
     from .x_clip import *
     from .xcodec import *

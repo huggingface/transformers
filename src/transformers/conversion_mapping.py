@@ -1133,6 +1133,79 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Concatenate(dim=0)],
             ),
         ],
+        "molmo3": [
+            WeightRenaming(source_patterns=r"vit\.", target_patterns="vision_tower."),
+            WeightRenaming(source_patterns=r"connector\.", target_patterns="multi_modal_projector."),
+            WeightRenaming(
+                source_patterns=r"image_pooling_2d\.w([qkv])\.", target_patterns=r"image_pooling_2d.\1_proj."
+            ),
+            WeightRenaming(source_patterns=r"image_projector\.w1\.", target_patterns="image_projector.gate_proj."),
+            WeightRenaming(source_patterns=r"image_projector\.w2\.", target_patterns="image_projector.down_proj."),
+            WeightRenaming(source_patterns=r"image_projector\.w3\.", target_patterns="image_projector.up_proj."),
+            WeightRenaming(source_patterns=r"transformer\.blocks\.", target_patterns="language_model.layers."),
+            WeightRenaming(source_patterns=r"transformer\.ln_f\.", target_patterns="language_model.norm."),
+            WeightRenaming(source_patterns=r"transformer\.wte\.", target_patterns="language_model.wte."),
+            WeightRenaming(source_patterns=r"subpatch_pos_embed\.", target_patterns="patch_position_embedding."),
+            WeightRenaming(source_patterns=r"subpatch_hidden\.", target_patterns="grounding_subpatch_proj.proj."),
+            WeightRenaming(
+                source_patterns=r"build_(subpatch|location)_embeddings\.",
+                target_patterns=r"grounding_embed.\1_embedding.",
+            ),
+            WeightRenaming(source_patterns=r"x_norm\.", target_patterns="grounding.norm."),
+            WeightRenaming(
+                source_patterns=r"(subpatch_conv|mask_affinity)\.", target_patterns=r"grounding.image_encoder.\1."
+            ),
+            WeightRenaming(
+                source_patterns=r"patch_k\.", target_patterns="grounding.image_encoder.pooled_patch_k_proj."
+            ),
+            WeightRenaming(
+                source_patterns=r"subpatch_loc_k\.w_in1\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.subpatch_gate_up_proj.",
+            ),
+            WeightRenaming(
+                source_patterns=r"subpatch_loc_k\.w_in2\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.pooled_patch_gate_up_proj.",
+            ),
+            WeightRenaming(
+                source_patterns=r"subpatch_loc_k\.w_out\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.down_proj.",
+            ),
+            # Before `patch_q`, which would also match `subpatch_q`
+            WeightRenaming(source_patterns=r"(subpatch|mask)_q\.", target_patterns=r"grounding.head.\1_q_proj."),
+            WeightRenaming(source_patterns=r"patch_q\.", target_patterns="grounding.head.pooled_patch_q_proj."),
+            WeightRenaming(source_patterns=r"loc_q\.", target_patterns="grounding.head.location_classifier."),
+        ],
+        "Molmo3VisionModel": [
+            WeightRenaming(source_patterns=r"^transformer\.resblocks\.", target_patterns="layers."),
+            WeightRenaming(source_patterns=r"\.attention\.w([qkvo])\.", target_patterns=r".self_attn.\1_proj."),
+            WeightRenaming(source_patterns=r"\.feed_forward\.w([12])\.", target_patterns=r".mlp.fc\1."),
+            WeightRenaming(source_patterns=r"\.attention_norm\.", target_patterns=".layer_norm1."),
+            WeightRenaming(source_patterns=r"\.ffn_norm\.", target_patterns=".layer_norm2."),
+        ],
+        # Scoped to the text model: its `self_attn.{q,k,v,o}_proj` targets also exist in the vision tower.
+        "Molmo3TextModel": [
+            WeightRenaming(source_patterns=r"\.attn_norm\.", target_patterns=".input_layernorm."),
+            WeightRenaming(source_patterns=r"\.ff_norm\.", target_patterns=".post_attention_layernorm."),
+            WeightRenaming(source_patterns=r"\.q_norm\.", target_patterns=".self_attn.q_norm."),
+            WeightRenaming(source_patterns=r"\.k_norm\.", target_patterns=".self_attn.k_norm."),
+            WeightConverter(
+                source_patterns="att_proj.weight",
+                target_patterns=["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Split(dim=0)],
+            ),
+            WeightRenaming(source_patterns=r"\.attn_out\.", target_patterns=".self_attn.o_proj."),
+            WeightRenaming(source_patterns=r"\.ff_out\.", target_patterns=".mlp.down_proj."),
+            WeightConverter(
+                source_patterns="ff_proj.weight",
+                target_patterns=["mlp.up_proj.weight", "mlp.gate_proj.weight"],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns=["wte.embedding", "wte.new_embedding"],
+                target_patterns="embed_tokens.weight",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
         "Emu3Model": [
             WeightRenaming(source_patterns=r"^text_model.model", target_patterns="text_model"),
         ],
@@ -1368,7 +1441,9 @@ def _build_checkpoint_conversion_mapping():
                 "encoder.layer.*.attention.self.rotary_embeddings.inv_freq",
                 "rotary_embeddings.inv_freq",
             ),
+            WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq"),
         ],
+        "evolla": [WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq")],
         "dinov3_convnext": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
         "dinov3_vit": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
         "yolos": [
@@ -2544,6 +2619,12 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(source_patterns=r"^pre_fc_norm_embedding\.", target_patterns="layers.0.enorm."),
         WeightRenaming(source_patterns=r"^pre_fc_norm_hidden\.", target_patterns="layers.0.hnorm."),
         WeightRenaming(source_patterns=r"^norm\.", target_patterns="layers.0.post_norm."),
+        # Qwen4 checkpoint layout: separate embedding and hidden-state projections and a dedicated hyper-connection (HC) mixer
+        WeightRenaming(source_patterns=r"^fc_embedding\.", target_patterns="layers.0.e_proj."),
+        WeightRenaming(source_patterns=r"^fc_hidden\.", target_patterns="layers.0.h_proj."),
+        WeightRenaming(
+            source_patterns=r"^hyper_connection_mixer\.", target_patterns="layers.0.hyper_connection_mixer."
+        ),
     ]
 
     mapping["kimi_linear"] = [
