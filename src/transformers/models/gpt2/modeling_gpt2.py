@@ -229,7 +229,7 @@ class GPT2Attention(nn.Module):
 
 
 class GPT2MLP(nn.Module):
-    def __init__(self, intermediate_size, config):
+    def __init__(self, config, intermediate_size):
         super().__init__()
         embed_dim = config.hidden_size
         self.c_fc = Conv1D(intermediate_size, embed_dim)
@@ -259,7 +259,7 @@ class GPT2Block(GradientCheckpointingLayer):
             self.crossattention = GPT2Attention(config=config, is_cross_attention=True, layer_idx=layer_idx)
             self.ln_cross_attn = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
 
-        self.mlp = GPT2MLP(inner_dim, config)
+        self.mlp = GPT2MLP(config, inner_dim)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(

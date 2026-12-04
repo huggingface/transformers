@@ -388,7 +388,7 @@ class SeamlessM4TConformerFeatureProjection(nn.Module):
         return hidden_states
 
 
-class SeamlessM4TConformerFeedForward(nn.Module):
+class SeamlessM4TConformerMLP(nn.Module):
     def __init__(self, config, act_fn=None, dropout=None):
         super().__init__()
         dropout = dropout if dropout is not None else config.speech_encoder_dropout
@@ -396,14 +396,14 @@ class SeamlessM4TConformerFeedForward(nn.Module):
 
         self.intermediate_dropout = nn.Dropout(dropout)
         self.intermediate_dense = nn.Linear(config.hidden_size, config.speech_encoder_intermediate_size)
-        self.intermediate_act_fn = ACT2FN[act_fn] if isinstance(act_fn, str) else act_fn
+        self.act_fn = ACT2FN[act_fn] if isinstance(act_fn, str) else act_fn
 
         self.output_dense = nn.Linear(config.speech_encoder_intermediate_size, config.hidden_size)
         self.output_dropout = nn.Dropout(dropout)
 
     def forward(self, hidden_states):
         hidden_states = self.intermediate_dense(hidden_states)
-        hidden_states = self.intermediate_act_fn(hidden_states)
+        hidden_states = self.act_fn(hidden_states)
         hidden_states = self.intermediate_dropout(hidden_states)
 
         hidden_states = self.output_dense(hidden_states)
@@ -631,7 +631,7 @@ class SeamlessM4TConformerEncoderLayer(GradientCheckpointingLayer):
 
         # Feed-forward 1
         self.ffn1_layer_norm = nn.LayerNorm(embed_dim)
-        self.ffn1 = SeamlessM4TConformerFeedForward(config)
+        self.ffn1 = SeamlessM4TConformerMLP(config)
 
         # Self-Attention
         self.self_attn_layer_norm = nn.LayerNorm(embed_dim)
@@ -643,7 +643,7 @@ class SeamlessM4TConformerEncoderLayer(GradientCheckpointingLayer):
 
         # Feed-forward 2
         self.ffn2_layer_norm = nn.LayerNorm(embed_dim)
-        self.ffn2 = SeamlessM4TConformerFeedForward(config)
+        self.ffn2 = SeamlessM4TConformerMLP(config)
         self.final_layer_norm = nn.LayerNorm(embed_dim)
 
     def forward(
@@ -789,7 +789,7 @@ class SeamlessM4TConformerAdapterLayer(nn.Module):
 
         # Feed-forward
         self.ffn_layer_norm = nn.LayerNorm(embed_dim)
-        self.ffn = SeamlessM4TConformerFeedForward(config, act_fn="relu", dropout=dropout)
+        self.ffn = SeamlessM4TConformerMLP(config, act_fn="relu", dropout=dropout)
 
     def _compute_sub_sample_lengths_from_attention_mask(self, attention_mask):
         pad = self.kernel_size // 2
@@ -1106,8 +1106,8 @@ class SeamlessM4TAttention(nn.Module):
         return attn_output, attn_weights
 
 
-# Copied from transformers.models.nllb_moe.modeling_nllb_moe.NllbMoeDenseActDense with NllbMoe->SeamlessM4T,DenseActDense->FeedForwardNetwork, d_model->hidden_size
-class SeamlessM4TFeedForwardNetwork(nn.Module):
+# Copied from transformers.models.nllb_moe.modeling_nllb_moe.NllbMoeDenseActDense with NllbMoe->SeamlessM4T,DenseActDense->MLP, d_model->hidden_size
+class SeamlessM4TMLP(nn.Module):
     def __init__(self, config: SeamlessM4TConfig, ffn_dim: int):
         super().__init__()
         self.fc1 = nn.Linear(config.hidden_size, ffn_dim)
@@ -1147,7 +1147,7 @@ class SeamlessM4TEncoderLayer(GradientCheckpointingLayer):
         self.attn_dropout = nn.Dropout(config.dropout)
         self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
 
-        self.ffn = SeamlessM4TFeedForwardNetwork(config, ffn_dim=encoder_ffn_dim)
+        self.ffn = SeamlessM4TMLP(config, ffn_dim=encoder_ffn_dim)
 
         self.ffn_layer_norm = nn.LayerNorm(config.hidden_size)
         self.ffn_dropout = nn.Dropout(config.activation_dropout)
@@ -1221,7 +1221,7 @@ class SeamlessM4TDecoderLayer(GradientCheckpointingLayer):
         )
         self.cross_attention_layer_norm = nn.LayerNorm(self.embed_dim)
 
-        self.ffn = SeamlessM4TFeedForwardNetwork(config, ffn_dim=decoder_ffn_dim)
+        self.ffn = SeamlessM4TMLP(config, ffn_dim=decoder_ffn_dim)
 
         self.ffn_layer_norm = nn.LayerNorm(config.hidden_size)
         self.ffn_dropout = nn.Dropout(config.activation_dropout)
@@ -1425,7 +1425,7 @@ class SeamlessM4TSpeechEncoder(SeamlessM4TPreTrainedModel):
 
         self.feature_projection = SeamlessM4TConformerFeatureProjection(config)
         self.encoder = SeamlessM4TConformerEncoder(config)
-        self.intermediate_ffn = SeamlessM4TConformerFeedForward(config, act_fn="relu", dropout=0.0)
+        self.intermediate_ffn = SeamlessM4TConformerMLP(config, act_fn="relu", dropout=0.0)
         self.adapter = SeamlessM4TConformerAdapter(config) if config.add_adapter else None
         self.inner_layer_norm = nn.LayerNorm(config.hidden_size)
 

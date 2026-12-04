@@ -240,7 +240,7 @@ class GPTBigCodeAttention(nn.Module):
 
 
 class GPTBigCodeMLP(nn.Module):
-    def __init__(self, intermediate_size, config):
+    def __init__(self, config, intermediate_size):
         super().__init__()
         embed_dim = config.hidden_size
         self.c_fc = nn.Linear(embed_dim, intermediate_size)
@@ -277,7 +277,7 @@ class GPTBigCodeBlock(GradientCheckpointingLayer):
 
             self.ln_cross_attn = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
 
-        self.mlp = GPTBigCodeMLP(self.inner_dim, config)
+        self.mlp = GPTBigCodeMLP(config, self.inner_dim)
 
     def forward(
         self,

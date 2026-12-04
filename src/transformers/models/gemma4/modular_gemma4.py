@@ -422,7 +422,7 @@ class Gemma4AudioSubSampleConvProjection(nn.Module):
         return self.input_proj_linear(hidden_states), mask
 
 
-class Gemma4AudioFeedForward(nn.Module):
+class Gemma4AudioMLP(nn.Module):
     def __init__(self, config: Gemma4AudioConfig):
         super().__init__()
         self.config = config
@@ -537,8 +537,8 @@ class Gemma4AudioLayer(nn.Module):
         super().__init__()
         self.config = config
 
-        self.feed_forward1 = Gemma4AudioFeedForward(config)
-        self.feed_forward2 = Gemma4AudioFeedForward(config)
+        self.feed_forward1 = Gemma4AudioMLP(config)
+        self.feed_forward2 = Gemma4AudioMLP(config)
         self.self_attn = Gemma4AudioAttention(config, layer_idx)
         self.lconv1d = Gemma4AudioLightConv1d(config)
 

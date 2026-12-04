@@ -566,7 +566,7 @@ class ClvpSequenceSummary(nn.Module):
 
 # Copied from transformers.models.gpt2.modeling_gpt2.GPT2MLP with GPT2->ClvpDecoderMLP
 class ClvpDecoderMLP(nn.Module):
-    def __init__(self, intermediate_size, config):
+    def __init__(self, config, intermediate_size):
         super().__init__()
         embed_dim = config.hidden_size
         self.c_fc = Conv1D(intermediate_size, embed_dim)
@@ -592,7 +592,7 @@ class ClvpDecoderLayer(nn.Module):
         self.attn = ClvpSelfAttention(config, layer_idx=layer_idx)
         self.post_attention_layernorm = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
 
-        self.mlp = ClvpDecoderMLP(inner_dim, config)
+        self.mlp = ClvpDecoderMLP(config, inner_dim)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(

@@ -24,16 +24,16 @@ from ..cohere.modeling_cohere import CohereAttention
 from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3DecoderLayer,
     DeepseekV3ForCausalLM,
-    DeepseekV3MLP,
     DeepseekV3Model,
     DeepseekV3PreTrainedModel,
     DeepseekV3TopkRouter,
 )
 from ..gpt_neox.modeling_gpt_neox import (
     GPTNeoXRotaryEmbedding,
-    apply_rotary_pos_emb,  # noqa
+    apply_rotary_pos_emb,  # noqa  # noqa
 )
 from ..llama.modeling_llama import LlamaRMSNorm
+from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
 
 
 logger = logging.get_logger(__name__)
@@ -167,7 +167,7 @@ class Glm4MoeAttention(CohereAttention):
             self.k_norm = Glm4MoeRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
 
-class Glm4MoeMLP(DeepseekV3MLP):
+class Glm4MoeMLP(Qwen2MoeMLP):
     pass
 
 

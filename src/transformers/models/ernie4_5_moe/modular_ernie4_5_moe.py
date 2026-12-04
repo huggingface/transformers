@@ -32,6 +32,7 @@ from ..ernie4_5.modeling_ernie4_5 import (  # noqa: F401
     apply_rotary_pos_emb,
     rotate_half,
 )
+from ..hy_v3.modeling_hy_v3 import HYV3MLP
 from ..llama.modeling_llama import LlamaAttention, LlamaRMSNorm
 from ..mixtral.modeling_mixtral import (
     MixtralExperts,
@@ -39,7 +40,7 @@ from ..mixtral.modeling_mixtral import (
     MixtralPreTrainedModel,
 )
 from ..olmo.modeling_olmo import OlmoRotaryEmbedding
-from ..qwen3_moe.modeling_qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeMLP
+from ..qwen3_moe.modeling_qwen3_moe import Qwen3MoeDecoderLayer
 from .configuration_ernie4_5_moe import Ernie4_5_MoeConfig
 
 
@@ -50,13 +51,8 @@ class Ernie4_5_MoeRMSNorm(LlamaRMSNorm):
     pass
 
 
-class Ernie4_5_MoeMLP(Qwen3MoeMLP):
-    def __init__(self, config, intermediate_size=None):
-        super().__init__(config, intermediate_size)
-
-        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.use_bias)
-        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=config.use_bias)
-        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.use_bias)
+class Ernie4_5_MoeMLP(HYV3MLP):
+    pass
 
 
 class Ernie4_5_MoeRotaryEmbedding(OlmoRotaryEmbedding):
