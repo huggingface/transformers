@@ -163,20 +163,20 @@ def save_sharded_state_dict(
     save_original_format: bool,
 ) -> tuple[StateDictSplit, dict[str, str]]:
     """
-    Write a TP- or FSDP-sharded `state_dict` as regular safetensors files, with every rank writing some of the files.
-    Every rank must call this function.
+    Write a sharded `state_dict` as regular safetensors files. Every rank must call this function.
 
-        1. Everything is planned on meta tensors with the global shapes, so every rank gets the same plan without
-           moving any data: the groups of weights reverted together by one weight conversion, the reverted weights,
-           and their split into files. The files are at most `max_shard_size`, and for large models at most a
-           `world_size`-th of the model, so that there are at least as many files as ranks.
-        2. File `i` is written by rank `i % world_size`, in rounds of `world_size` files: all ranks join the
-           `full_tensor()` gathers of the groups of the round, and each owner reverts the groups of its file and
-           keeps the weights on CPU. Then all owners write their file in parallel. CPU memory per rank is bounded by
-           one file.
+    1. Each rank uses meta tensors to plan which output weights go in each file. When `save_original_format=True`,
+       the plan accounts for the weights produced by reversing each conversion.
+    2. Process up to `world_size` files per round. Rank `r` owns the file at index `r` within the round, if present.
+    3. Gather the weights in groups. A group contains the inputs needed for one conversion, or a single weight
+       when no conversion is needed. At step `k`, all ranks gather the k-th group of each file that has one, in
+       the same order. Each owner then reverts its group if needed and copies the outputs for its file to CPU.
+       This lets the owners' CPU copies overlap.
+    4. Once all groups in the round have been processed, each owner writes its file.
 
-    Returns the split of the reverted state dict and the weight map of the files that were written.
+    Returns the shard plan and a mapping from output weight names to filenames.
     """
+
     if not _is_torch_distributed_initialized():
         raise ValueError(
             "Saving a TP- or FSDP-sharded model requires torch.distributed to be initialized. "
@@ -185,95 +185,105 @@ def save_sharded_state_dict(
     rank = _get_torch_distributed_rank()
     world_size = _get_torch_distributed_world_size()
 
-    def to_meta(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        # Fresh meta tensors: the reverted weights can be views of a shared storage, which would skew the file sizes.
-        return {name: torch.empty(tensor.shape, dtype=tensor.dtype, device="meta") for name, tensor in tensors.items()}
+    def to_meta(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Returns a new state dict with the same keys and tensors with same shapes and dtypes on the meta device"""
+        return {
+            name: torch.empty(tensor.shape, dtype=tensor.dtype, device="meta") for name, tensor in state_dict.items()
+        }
 
     def revert(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         return revert_weight_conversion(model, tensors) if save_original_format else tensors
 
-    # The split is planned on the reverted weights, so that the weights reverted together by a conversion never
-    # have to be in the same file.
     meta_state_dict = to_meta(state_dict)
-    if save_original_format:
-        reverted_groups = _revert_weight_conversion_per_transform(model, meta_state_dict)
-    else:
-        reverted_groups = [([name], {name: tensor}) for name, tensor in meta_state_dict.items()]
-    groups = [input_names for input_names, _ in reverted_groups]
-    planned_outputs = [to_meta(reverted) for _, reverted in reverted_groups]
-    reverted_state_dict = {name: tensor for outputs in planned_outputs for name, tensor in outputs.items()}
 
-    # At least one file per rank, so that every rank writes: the files are at most a `world_size`-th of the model.
-    # `max_shard_size` is only an upper bound, so smaller files still honor it. Small models keep their files, since
-    # writing them takes little time anyway.
-    total_bytes = sum(tensor.nbytes for tensor in reverted_state_dict.values())
+    # Compute how each weight in the current state dict is potentially transformers
+    # to other weights in the state dict to save.
+    if save_original_format:
+        groups = _revert_weight_conversion_per_transform(model, meta_state_dict)
+    else:
+        groups = [([name], {name: tensor}) for name, tensor in meta_state_dict.items()]
+
+    # Flatten output_groups to a single dict of name -> tensor, it is the state dict to save.
+    meta_state_dict_to_save = {}
+    for _, output_tensors in groups:
+        meta_state_dict_to_save.update(to_meta(output_tensors))
+
+    # Compute the size of each file.
+    total_bytes = sum(tensor.nbytes for tensor in meta_state_dict_to_save.values())
+
+    # For large models, cap the target file size to spread writes across ranks.
     file_size = min(
         convert_file_size_to_int(max_shard_size),
         max(-(-total_bytes // world_size), _MIN_CAPPED_FILE_BYTES),
     )
-    state_dict_split = split_torch_state_dict_into_shards(
-        reverted_state_dict, filename_pattern=filename_pattern, max_shard_size=file_size
-    )
-    weight_map = state_dict_split.tensor_to_filename
-    files = list(state_dict_split.filename_to_tensors)
 
-    # The groups each file needs, in the order of their first weight in the file. A group whose weights go to
-    # several files is gathered and reverted for each of them.
-    output_group = {name: index for index, outputs in enumerate(planned_outputs) for name in outputs}
-    file_groups = {filename: [] for filename in files}
-    for filename, names in state_dict_split.filename_to_tensors.items():
-        for name in names:
-            if output_group[name] not in file_groups[filename]:
-                file_groups[filename].append(output_group[name])
+    state_dict_split = split_torch_state_dict_into_shards(
+        meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=file_size
+    )
+
+    files = list(state_dict_split.filename_to_tensors)
+    weight_map = state_dict_split.tensor_to_filename
+
+    # Build a mapping from each filename to group indices.
+    # An output group can be split across several files, so we associate a group index to filename
+    # as long as at least one of its weights is in the file.
+    file_groups = {}
+    for filename, output_names in state_dict_split.filename_to_tensors.items():
+        file_groups[filename] = []
+        for name in output_names:
+            for group_index, group in enumerate(groups):
+                output_group = group[1]
+                if name in output_group and group_index not in file_groups[filename]:
+                    file_groups[filename].append(group_index)
 
     with torch.no_grad():
-        for round_start in range(0, len(files), world_size):
-            round_files = files[round_start : round_start + world_size]
-            # The files of the round are gathered in lockstep: at step `k`, all ranks join the gathers of the `k`-th
-            # group of every file, then each owner reverts its group and copies it to CPU. Gathering one file after
-            # the other would make the copies run one rank at a time, since an owner blocked in `.cpu()` delays the
-            # gathers of the next file.
-            shard = {}
-            for k in range(max(len(file_groups[filename]) for filename in round_files)):
-                owned_group = None
-                for owner, filename in enumerate(round_files):
+        for round in range(0, len(files), world_size):
+            round_files = files[round : round + world_size]
+            max_number_of_groups = max(len(file_groups[filename]) for filename in round_files)
+
+            # Each rank will populate this dict with the weights that are in its file.
+            state_dict_to_save = {}
+            for k in range(max_number_of_groups):
+                owned_groups = []
+                # All ranks participate in these gathers in the same order.
+                for owner_rank, filename in enumerate(round_files):
                     if k >= len(file_groups[filename]):
+                        # This file is completely handled, we can skip.
                         continue
+
+                    # Retrieve the k-th group for this file.
                     group_index = file_groups[filename][k]
-                    tensors = {}
-                    for name in groups[group_index]:
+                    input_group_names, _ = groups[group_index]
+
+                    gathered_inputs_group = {}
+                    for name in input_group_names:
                         tensor = state_dict[name]
-                        # Collective: every rank must gather, even if it does not own the file.
-                        if is_dtensor(tensor):
-                            tensor = tensor.full_tensor()
-                        if owner == rank:
-                            tensors[name] = tensor.detach()
-                    if owner == rank:
-                        owned_group = (filename, group_index, tensors)
-                if owned_group is None:
-                    continue
-                filename, group_index, tensors = owned_group
-                outputs = revert(tensors)
-                planned = planned_outputs[group_index]
-                if {name: (t.shape, t.dtype) for name, t in outputs.items()} != {
-                    name: (t.shape, t.dtype) for name, t in planned.items()
-                }:
-                    raise RuntimeError(
-                        f"The weights reverted from {groups[group_index]} do not match the ones planned on meta tensors."
-                    )
-                for name, tensor in outputs.items():
-                    if weight_map[name] == filename:
-                        shard[name] = tensor.contiguous().cpu()
-                del tensors, outputs
+                        tensor = tensor.full_tensor() if is_dtensor(tensor) else tensor
+                        if owner_rank == rank:
+                            gathered_inputs_group[name] = tensor.detach()
+                        del tensor
+
+                    if owner_rank == rank:
+                        owned_groups.append((filename, gathered_inputs_group))
+
+                # Defer the blocking CPU copies until after the gathers so the owners can copy concurrently.
+                for filename, gathered_inputs_group in owned_groups:
+                    outputs_group = revert(gathered_inputs_group)
+                    for name, tensor in outputs_group.items():
+                        # No every output weight in the group is necessarily in the file,
+                        # we only keep the ones that are.
+                        if weight_map[name] == filename:
+                            state_dict_to_save[name] = tensor.contiguous().cpu()
+                    del gathered_inputs_group, outputs_group
 
             if rank < len(round_files):
-                safe_save_file(shard, os.path.join(save_directory, round_files[rank]), metadata=metadata)
-            del shard
+                safe_save_file(state_dict_to_save, os.path.join(save_directory, round_files[rank]), metadata=metadata)
+            del state_dict_to_save
 
-    # The files are only complete once every owner is done writing.
-    _distributed_barrier()
-    return state_dict_split, weight_map
+        # Wait until all ranks have finished.
+        _distributed_barrier()
 
+        return state_dict_split, weight_map
 
 # When the files are made smaller to give every rank its own file, they are not made smaller than this.
 _MIN_CAPPED_FILE_BYTES = 2**30
