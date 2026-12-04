@@ -22,6 +22,7 @@ from transformers.testing_utils import (
     is_flaky,
     require_torch,
     require_torch_accelerator,
+    require_torch_greater_or_equal,
     require_vision,
     slow,
     torch_device,
@@ -180,6 +181,35 @@ class SuperPointModelTest(ModelTesterMixin, unittest.TestCase):
     def test_keypoint_detection(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_keypoint_detection(*config_and_inputs)
+
+    @require_torch_greater_or_equal("2.11")
+    def test_torch_export_with_max_keypoints(self):
+        config = SuperPointModelTester(
+            self, encoder_hidden_sizes=[8] * 4, decoder_hidden_size=8, descriptor_decoder_dim=8
+        ).get_config()
+        config.initializer_range = 0.2
+        config.keypoint_threshold = 0.0155
+
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            model = SuperPointForKeypointDetection(config).eval()
+            pixels = torch.rand(2, 1, 32, 32)
+
+        with torch.no_grad():
+            uncapped_counts = model(pixels).mask.sum(dim=1)
+            self.assertTrue(((uncapped_counts > 8) & (uncapped_counts < 32)).all())
+            blank_pixels = torch.zeros_like(pixels)
+            self.assertEqual(model(blank_pixels).mask.numel(), 0)
+            mixed_pixels = torch.cat((pixels[:1], blank_pixels[1:]))
+            for limit in (8, uncapped_counts[0].item(), 32):
+                with self.subTest(max_keypoints=limit):
+                    model.keypoint_decoder.max_keypoints = limit
+                    exported = torch.export.export(model, (pixels,), strict=False).module()
+                    for inputs in (pixels, mixed_pixels, blank_pixels):
+                        expected = model(inputs)
+                        actual = exported(inputs)
+                        for name in ("keypoints", "scores", "descriptors", "mask"):
+                            torch.testing.assert_close(actual[name], expected[name])
 
     def test_forward_signature(self):
         config, _ = self.model_tester.prepare_config_and_inputs()
