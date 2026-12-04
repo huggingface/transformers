@@ -29,7 +29,6 @@ from torch import Tensor
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_bidirectional_mask, sliding_window_bidirectional_overlay
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import ModelOutput
@@ -110,16 +109,16 @@ class EsmFold2RMSNorm(torch.nn.Module):
 
     def __init__(self, eps: float = 1e-6):
         super().__init__()
-        self.eps = eps
+        self.variance_epsilon = eps
 
     def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
 
     def forward(self, x):
         return self._norm(x.float()).type_as(x)
 
     def extra_repr(self):
-        return f"eps={self.eps}"
+        return f"eps={self.variance_epsilon}"
 
 
 class EsmFold2Transition(nn.Module):
@@ -1052,7 +1051,7 @@ class EsmFold2LanguageModelEncoder(nn.Module):
         return lm_pair_states
 
 
-@use_kernel_forward_from_hub("EsmFold2TriangleMultiplication")
+# @use_kernel_forward_from_hub("EsmFold2TriangleMultiplication")
 class EsmFold2TriangleMultiplicativeUpdate(nn.Module):
     """Triangle multiplicative update with gated signal routing and explicit orientation.
 

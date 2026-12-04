@@ -56,13 +56,14 @@ from transformers.utils.kernel_config import add_to_mapping_local
 
 if is_kernels_available():
     from kernels import LayerRepository, LocalLayerRepository, Mode, kernelize, use_kernel_mapping
-    from kernels.validate import DigestValidator
+    from kernels._internals.validate import DigestValidator
 
     import transformers.integrations.hub_kernels as hub_kernels_pkg
 
 
-@require_kernels
 @slow
+@require_torch_accelerator
+@require_kernels
 class TestHubKernels(MemoryCleanupTestCase):
     @classmethod
     def setUpClass(cls):
@@ -98,7 +99,6 @@ class TestHubKernels(MemoryCleanupTestCase):
             register_patch_mapping(self._pre_test_patch_mapping)
         super().tearDown()
 
-    @require_torch_accelerator
     def test_forward(self):
         tokenized_input = self.tokenizer(self.input, return_tensors="pt").input_ids.to(self.model_kernelized.device)
         output_ = self.model_kernelized.generate(tokenized_input, max_new_tokens=10, do_sample=False)
@@ -200,19 +200,23 @@ class TestHubKernels(MemoryCleanupTestCase):
 
     def test_unkernelize(self):
         model = copy.deepcopy(self.model_kernelized)
+        self.assertTrue(model.use_kernels)
 
-        with self.assertLogs("transformers.modeling_utils", level="WARNING") as cm:
-            model.use_kernels = False
+        # Collect modules whose forwards can be replaced by kernels
+        kernel_modules = [module for _, module in model.named_modules() if hasattr(type(module), "kernel_layer_name")]
+        self.assertTrue(kernel_modules)
+        self.assertTrue(any(module.forward.__func__ is not type(module).forward for module in kernel_modules))
 
-        self.assertTrue(
-            any(
-                "Disabling kernels at runtime is a no-op as there is no 'unkernelize' routine; keeping current kernels active."
-                in msg
-                for msg in cm.output
-            )
-        )
+        # Disable kernels == "unkernelize"
+        model.use_kernels = False
 
         self.assertFalse(model.use_kernels)
+        self.assertIsNone(model.kernels_mode)
+
+        # We are back to the original fwds
+        for module in kernel_modules:
+            self.assertIs(module.forward.__func__, type(module).forward)
+
         del model
 
     def test_kernels_mapping(self):
@@ -307,7 +311,6 @@ class TestHubKernels(MemoryCleanupTestCase):
 
         del model
 
-    @require_torch_accelerator
     def test_kernel_fusion(self):
         model_id = "michaelbenayoun/qwen3-tiny-4kv-heads-4layers-random"
         kernel_config = KernelConfig(
@@ -366,7 +369,6 @@ class TestHubKernels(MemoryCleanupTestCase):
 
         del fused
 
-    @require_torch_accelerator
     def test_kernel_replacement_with_layout(self):
         model_id = "michaelbenayoun/qwen3-tiny-4kv-heads-4layers-random"
         kernel_config = KernelConfig(
@@ -454,7 +456,7 @@ class TestKernelsEnv(TestCasePlus):
         try:
             with patch.dict(os.environ, {"USE_HUB_KERNELS": "OFF"}):
                 importlib.reload(hub_kernels_pkg)
-                self.assertFalse(hub_kernels_pkg._kernels_enabled)
+                self.assertFalse(hub_kernels_pkg._kernels_enabled())
         finally:
             hub_kernels_pkg.__dict__.clear()
             hub_kernels_pkg.__dict__.update(original_state)
@@ -467,7 +469,7 @@ class TestKernelsEnv(TestCasePlus):
         try:
             with patch.dict(os.environ, {"USE_HUB_KERNELS": "ON"}):
                 importlib.reload(hub_kernels_pkg)
-                self.assertTrue(hub_kernels_pkg._kernels_enabled)
+                self.assertTrue(hub_kernels_pkg._kernels_enabled())
         finally:
             hub_kernels_pkg.__dict__.clear()
             hub_kernels_pkg.__dict__.update(original_state)
@@ -518,7 +520,7 @@ class TestKernelUtilities(TestCasePlus):
         hooked_forward = model.norm.forward
 
         with patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=fake_kernelize):
-            hub_kernels_pkg.kernelize(model)
+            hub_kernels_pkg.kernelize(model, mode=Mode.INFERENCE)
 
         self.assertIs(model.norm.forward, hooked_forward)
         self.assertIs(model.norm._old_forward, kernel_forward)
@@ -787,17 +789,26 @@ class TestKernelUtilities(TestCasePlus):
 
 @require_kernels
 class TestAttentionKernelRegistration(TestCasePlus):
+    def setUp(self):
+        super().setUp()
+        # Restore the global attention/mask mappings after each test so registered kernels don't leak into other tests
+        for interface in (ALL_ATTENTION_FUNCTIONS, ALL_MASK_ATTENTION_FUNCTIONS):
+            patcher = patch.dict(interface._global_mapping)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_trust_remote_code_for_attention_kernels(self):
         """
         Test that using an untrusted kernel (any repo outside `kernels-community`) as attention requires
         passing an expplicit `allow_all_kernels=True`
         """
         from transformers import LlamaConfig, LlamaModel
+        from transformers.modeling_flash_attention_utils import FLASH_ATTN_KERNEL_FALLBACK
 
         config = LlamaConfig(num_hidden_layers=2, hidden_size=32, intermediate_size=64, vocab_size=100)
         model = LlamaModel(copy.deepcopy(config))
         untrusted_kernel = "untrusted/flash_attention_2"
-        trusted_kernel = "kernels-community/flash-attn2"
+        trusted_kernel = FLASH_ATTN_KERNEL_FALLBACK["flash_attention_2"]
 
         with tempfile.TemporaryDirectory() as tmpdirname:
             model.save_pretrained(tmpdirname)
@@ -833,15 +844,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             attn_impl = "org/model"
             load_and_register_attn_kernel(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_load_and_register_named_function_kernel(self):
         def my_attention(*args, **kwargs):
@@ -852,15 +854,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             attn_impl = "org/model:my_func"
             load_and_register_attn_kernel(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_lazy_import_flash_attention_retries_failed_kernel_load(self):
         import transformers.modeling_flash_attention_utils as fa_utils
@@ -893,15 +886,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             # The failed load is not cached: the kernel is loaded and registered on the next call
             fa_utils.lazy_import_flash_attention(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_add_to_mapping_local(self):
         repo_path = "/abs/path/kernel"
@@ -932,14 +916,15 @@ class TestAttentionKernelRegistration(TestCasePlus):
 
             mock_kernel = SimpleNamespace(layers=SimpleNamespace(LlamaRMSNorm=MockRMSNorm))
 
-            with patch("kernels.layer.layer.get_local_kernel", return_value=mock_kernel) as mock_load:
+            with patch("kernels._internals.layer.layer.get_local_kernel", return_value=mock_kernel) as mock_load:
                 layer_cls = repo.load()
 
-            mock_load.assert_called_once_with(repo_path)
+            mock_load.assert_called_once_with(repo_path, check_arch=True)
             self.assertIs(layer_cls, MockRMSNorm)
             self.assertTrue(issubclass(layer_cls, torch.nn.Module))
 
 
+@slow
 @require_kernels
 class TestUseKernelsLifecycle(MemoryCleanupTestCase):
     @classmethod
@@ -947,6 +932,19 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
         super().setUpClass()
         cls.model_id = "unsloth/Llama-3.2-1B-Instruct"
         cls.model = AutoModelForCausalLM.from_pretrained(cls.model_id, use_kernels=False, device_map=torch_device)
+
+    def setUp(self):
+        super().setUp()
+
+        # We mock kernelization so we force the state as patched state (i.e. same state across states regardless of order)
+        state_patch = patch.multiple(
+            self.model,
+            _use_kernels=False,
+            _kernels_mode=None,
+            create=True,
+        )
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
 
     def test_setting_use_kernels_twice_does_not_rekernelize(self):
         with (
@@ -983,7 +981,8 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
 class TestKernelMappingDeviceFiltering(TestCasePlus):
     """Test that kernel mappings correctly filter by current device."""
 
-    def test_multi_device_mapping_filters_correctly(self):
+    @parameterized.expand([("cuda",), ("rocm",)])
+    def test_multi_device_mapping_filters_correctly(self, backend):
         """
         Test that when a kernel_mapping contains multiple devices (cuda, rocm),
         only the current device's kernel is registered.
@@ -1012,18 +1011,15 @@ class TestKernelMappingDeviceFiltering(TestCasePlus):
         mock_layer.kernel_layer_name = "RMSNorm"
         mock_model.named_modules.return_value = [("layers.0", mock_layer)]
 
-        # Trigger the mapping creation
-        kernel_config.create_compatible_mapping(mock_model)
+        # PyTorch reports both NVIDIA and AMD GPU tensors as CUDA.
+        with patch("transformers.utils.import_utils.is_rocm_platform", return_value=backend == "rocm"):
+            kernel_config.create_compatible_mapping(mock_model)
 
         # Verify results
         result_mapping = kernel_config.kernel_mapping
 
         self.assertIn("RMSNorm", result_mapping, "RMSNorm should be in mapping")
-        backends = list(result_mapping["RMSNorm"].keys())
-
-        # Assert only CUDA is present, not ROCm
-        self.assertIn("cuda", backends, "CUDA backend should be registered")
-        self.assertNotIn("rocm", backends, "ROCm backend should NOT be registered on CUDA device")
+        self.assertEqual(list(result_mapping["RMSNorm"]), [backend])
 
     def test_single_device_mapping_still_works(self):
         """

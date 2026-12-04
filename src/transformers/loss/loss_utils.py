@@ -23,6 +23,7 @@ from .loss_deformable_detr import DeformableDetrForObjectDetectionLoss, Deformab
 from .loss_deimv2 import Deimv2ForObjectDetectionLoss
 from .loss_for_object_detection import ForObjectDetectionLoss, ForSegmentationLoss
 from .loss_grounding_dino import GroundingDinoForObjectDetectionLoss
+from .loss_jev import JevForDecisionLoss
 from .loss_lsd import PocketTTSForConditionalGenerationLoss
 from .loss_lw_detr import LwDetrForObjectDetectionLoss
 from .loss_rf_detr import RfDetrForSegmentationLoss
@@ -30,6 +31,7 @@ from .loss_rnnt import ParakeetForRNNTLoss
 from .loss_rt_detr import RTDetrForObjectDetectionLoss
 from .loss_sam3 import Sam3ForObjectDetectionLoss
 from .loss_tdt import ParakeetForTDTLoss
+from .loss_weathernext2 import WeatherNext2ForWeatherForecastingLoss
 
 
 def fixed_cross_entropy(
@@ -173,6 +175,7 @@ def ForSemanticSegmentationLoss(
 
 
 LOSS_MAPPING = {
+    "JevForDecision": JevForDecisionLoss,
     "ForSemanticSegmentation": ForSemanticSegmentationLoss,
     "ForCausalLM": ForCausalLMLoss,
     "ForMaskedLM": ForMaskedLMLoss,
@@ -206,4 +209,5 @@ LOSS_MAPPING = {
     "RfDetrForInstanceSegmentation": RfDetrForSegmentationLoss,
     "Sam3Model": Sam3ForObjectDetectionLoss,
     "Sam3LiteTextModel": Sam3ForObjectDetectionLoss,
+    "WeatherNext2ForWeatherForecasting": WeatherNext2ForWeatherForecastingLoss,
 }
