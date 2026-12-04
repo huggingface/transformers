@@ -56,7 +56,7 @@ def get_some_linear_layer(model):
     elif model.config.model_type == "llama":
         return model.model.layers[0].mlp.gate_proj
     else:
-        return model.transformer.h[0].mlp.dense_4h_to_h
+        return model.transformer.h[0].mlp.down_proj
 
 
 if is_torch_available():
@@ -512,7 +512,7 @@ class Classes4BitModelTest(Base4bitTest):
         """
         from bitsandbytes.nn import Params4bit
 
-        self.assertTrue(self.base_model.h[-1].mlp.dense_4h_to_h.weight.__class__ == Params4bit)
+        self.assertTrue(self.base_model.h[-1].mlp.down_proj.weight.__class__ == Params4bit)
 
         # Other heads should be nn.Parameter
         self.assertTrue(self.model_4bit.lm_head.weight.__class__ == torch.nn.Parameter)

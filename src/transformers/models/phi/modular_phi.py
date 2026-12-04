@@ -3,7 +3,6 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 
-from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...masking_utils import create_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
@@ -16,6 +15,7 @@ from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
+from ..clip.modeling_clip import CLIPMLP
 from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
 from ..llama.modeling_llama import (
     LlamaAttention,
@@ -118,21 +118,8 @@ class PhiAttention(LlamaAttention):
         return attn_output, attn_weights
 
 
-# Keeps `fc1` / `fc2` (the names of `CLIPMLP` before the renames) for now: they are in PEFT's default LoRA targets
-# for phi, so the rename waits for PEFT to remap them
-class PhiMLP(nn.Module):
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.activation_fn = ACT2FN[config.hidden_act]
-        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size)
-        self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.fc1(hidden_states)
-        hidden_states = self.activation_fn(hidden_states)
-        hidden_states = self.fc2(hidden_states)
-        return hidden_states
+class PhiMLP(CLIPMLP):
+    pass
 
 
 class PhiDecoderLayer(GradientCheckpointingLayer):

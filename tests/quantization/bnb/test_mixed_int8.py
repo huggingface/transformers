@@ -50,7 +50,7 @@ def get_some_linear_layer(model):
         return model.transformer.h[0].mlp.c_fc
     elif model.config.model_type == "llama":
         return model.model.layers[0].mlp.gate_proj
-    return model.transformer.h[0].mlp.dense_4h_to_h
+    return model.transformer.h[0].mlp.down_proj
 
 
 if is_accelerate_available():
@@ -613,7 +613,7 @@ class MixedInt8ModelClassesTest(BaseMixedInt8Test):
         from bitsandbytes.nn import Int8Params
 
         # last param of a base model should be a linear8bit module
-        self.assertTrue(self.base_model.h[-1].mlp.dense_4h_to_h.weight.__class__ == Int8Params)
+        self.assertTrue(self.base_model.h[-1].mlp.down_proj.weight.__class__ == Int8Params)
 
         # Other heads should be nn.Parameter
         self.assertTrue(self.model_8bit.lm_head.weight.__class__ == torch.nn.Parameter)
