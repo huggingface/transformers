@@ -83,6 +83,17 @@ class TestTrainerDistributedConfig(TestCasePlus):
             self.get_torchrun_cmd("grad_accum_distributed_config.py", script_args), env=self.get_env()
         )
 
+    @require_peft
+    def test_lora_grad_accumulation_reduces_once(self):
+        from peft.tuners.lora import LoraModel
+
+        if not hasattr(LoraModel, "no_sync_adapter_gradients"):
+            self.skipTest("Requires PEFT support for deferring adapter gradient synchronization")
+        script_args = ["--output_dir", self.get_auto_remove_tmp_dir(), "--lora"]
+        execute_subprocess_async(
+            self.get_torchrun_cmd("grad_accum_distributed_config.py", script_args), env=self.get_env()
+        )
+
     def test_train_after_evaluate(self):
         """Training after an evaluation updates every parameter of a model sharded at load time."""
         script_args = ["--output_dir", self.get_auto_remove_tmp_dir()]
