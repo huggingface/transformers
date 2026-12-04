@@ -21,7 +21,7 @@ from ...generation.configuration_utils import ContinuousBatchingConfig
 from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
-from .requests import RequestState, RequestStatus, create_warmup_future_states
+from .requests import RequestStatus, create_warmup_future_states
 from .utils import (
     accelerator_graph_capture_context,
     create_accelerator_graph,
@@ -32,21 +32,6 @@ from .utils import (
     pad_to_pow2,
     stream_context,
 )
-
-
-def infer_max_single_request_tokens(cache: PagedAttentionCache) -> int:
-    """Returns the largest total length a single request can have on an empty cache, i.e. the largest length for
-    which all allocators can be served enough sectors at the same time."""
-    dummy_state = RequestState(request_id="", initial_tokens=[])
-    # Solve using dichotomy
-    low, high = 0, cache.max_tokens_read
-    while low < high:
-        mid = (low + high + 1) // 2
-        if cache.can_store_request_tokens(dummy_state, mid, dry_run=True):
-            low = mid
-        else:
-            high = mid - 1
-    return low
 
 
 class ModelRunner:
@@ -261,7 +246,7 @@ class ModelRunner:
         for _ in range(iterations):
             # Warm up the varlen path, w/ the largest possible sizes to get the biggest pool and avoid fragmentation
             num_q_tokens = self.cache.max_batch_tokens
-            max_kv_read = max(0, infer_max_single_request_tokens(self.cache) - num_q_tokens)
+            max_kv_read = max(0, self.cache.max_single_request_tokens - num_q_tokens)
             total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens, max_kv_read=max_kv_read)
 
             # Warm up the decode fast path if it is available

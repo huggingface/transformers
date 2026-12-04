@@ -886,6 +886,44 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(len(outputs["req_0"].generated_tokens), 5)
         self.assertEqual(outputs["req_0"].generated_tokens, expected["req_0"].generated_tokens)
 
+    def test_generate_batch_requests_too_big_for_the_cache(self) -> None:
+        """A request whose prompt fits in the cache but not with all its new tokens fails once it fills the cache, and
+        one whose prompt doesn't fit is denied, both along with their return sequences, instead of crashing the
+        generation loop once the cache is full."""
+        _, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        generation_config = GenerationConfig(
+            do_sample=True, max_new_tokens=20, num_return_sequences=2, eos_token_id=-1
+        )
+        # The model only has full attention layers, so the cache holds exactly 16 * 16 = 256 tokens
+        continuous_batching_config = ContinuousBatchingConfig(
+            use_cuda_graph=False,
+            use_async_batching=False,
+            auto_switch_to_flash=False,
+            num_blocks=16,
+            page_size=16,
+            max_batch_tokens=256,
+        )
+
+        outputs = model.generate_batch(
+            inputs=[[1] * 10, [1] * 250, [1] * 256],
+            generation_config=generation_config,
+            continuous_batching_config=continuous_batching_config,
+        )
+        for request_id in ["req_0", "req_0__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FINISHED)
+            self.assertEqual(len(outputs[request_id].generated_tokens), 20)
+        # req_1 fills the cache with its prompt and 6 new tokens, and fails as it can't store the 7th it generated
+        for request_id in ["req_1", "req_1__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FAILED)
+            self.assertEqual(len(outputs[request_id].generated_tokens), 7)
+            self.assertIn("filled the KV cache", outputs[request_id].error)
+        # The prompt of req_2 leaves no room for a new token
+        for request_id in ["req_2", "req_2__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FAILED)
+            self.assertIn("needs 257 tokens", outputs[request_id].error)
+
     def test_continuous_batching_no_accelerators(self) -> None:
         """Test continuous batching generation when no accelerator is available. It uses a simulated CPU-only PyTorch
         environment by mocking all accelerator availability checks to return False"""
