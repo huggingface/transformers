@@ -326,6 +326,14 @@ class StoppingCriteriaTestCase(unittest.TestCase):
         self.assertEqual(len(STOP_STRING_EMBEDDING_CACHE), 2)
         STOP_STRING_EMBEDDING_CACHE.clear()
 
+    def test_stop_string_cache_vocab_ids(self):
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        for vocab in ({"stop": 0, "go": 1}, {"stop": 1, "go": 0}, {"stop": 4, "go": 0}, {"stop": 1, "go": 0, "no": 0}):
+            with self.subTest(vocab=vocab), patch.object(tokenizer, "get_vocab", return_value=vocab):
+                criteria = StopStringCriteria(tokenizer, ["stop"])
+                self.assertTrue(criteria(torch.tensor([[vocab["stop"]]]), None).item())
+                self.assertFalse(criteria(torch.tensor([[vocab["go"]]]), None).item())
+
     def test_stop_string_matching_positions(self):
         stop_string = "stop"
         token_list = ["last", "top", "topper", "s", "p"]
