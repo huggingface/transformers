@@ -4026,9 +4026,8 @@ class GenerationMixin(ContinuousMixin):
             model_kwargs=model_kwargs,
         )
 
-        # The verification forward starts with tokens that are kept (the prompt, then the last accepted token), so
-        # rejecting all the candidates restores a state from inside that forward: record one more state than drafted
-        cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens + 1)
+        # Make sure we can record past on the cache, before deciding below whether the forward can be compiled
+        cache.activate_past_recording()
 
         # init values
         do_sample = generation_config.do_sample
@@ -4089,9 +4088,9 @@ class GenerationMixin(ContinuousMixin):
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 
-            # No intermediate recurrent states are needed if we have no drafts during prefill
-            if is_first_iteration and candidate_length == 0:
-                cache.activate_past_recording(recurrent_states_to_keep=0)
+            # Record one recurrent state per candidate of this round, so that any of them can be rolled back (a prefill
+            # without drafts needs none, and some candidate generators change the number of candidates between rounds)
+            cache.activate_past_recording(recurrent_states_to_keep=candidate_length)
 
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain
             # `candidate_length + 1` relevant logits from this process: in the event that all candidates are correct,
@@ -4218,10 +4217,6 @@ class GenerationMixin(ContinuousMixin):
             # to call it still
             number_of_tokens_to_crop = candidate_length - n_matches
             outputs.cache.crop(-number_of_tokens_to_crop)
-
-            # Restore intermediate recurrent state recording for subsequent draft verification
-            if is_first_iteration and candidate_length == 0:
-                outputs.cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
             # 5. Update the candidate generation strategy if needed
             candidate_generator.update_candidate_strategy(input_ids, new_logits, n_matches)

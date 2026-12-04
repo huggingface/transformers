@@ -6122,47 +6122,33 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(torch.equal(greedy, assisted))
 
-    @parameterized.expand(
-        [("first_round", "qwen3_5"), ("first_round", "mamba2"), ("later_round", "qwen3_5"), ("later_round", "mamba2")]
-    )
-    def test_prompt_lookup_full_rejection(self, rejected_round: str, model_type: str):
+    @parameterized.expand([0, 1])
+    def test_assisted_decoding_rejection_after_heuristic_growth(self, num_accepted: int):
         torch.manual_seed(0)
-        if model_type == "qwen3_5":
-            config = Qwen3_5TextConfig(
-                vocab_size=64,
-                hidden_size=32,
-                intermediate_size=64,
-                num_hidden_layers=2,
-                head_dim=8,
-                linear_num_key_heads=2,
-                linear_num_value_heads=2,
-                linear_key_head_dim=8,
-                linear_value_head_dim=8,
-                linear_conv_kernel_dim=4,
-                layer_types=["linear_attention", "full_attention"],
-            )
-            model = Qwen3_5ForCausalLM(config).to(torch_device).eval()
-        else:
-            config = Mamba2Config(
-                vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
-            )
-            model = Mamba2ForCausalLM(config).to(torch_device).eval()
+        config = Mamba2Config(
+            vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+        )
+        model = Mamba2ForCausalLM(config).to(torch_device).eval()
+        assistant_config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2)
+        assistant_model = LlamaForCausalLM(assistant_config).to(torch_device).eval()
+        assistant_model.generation_config.num_assistant_tokens = 2
+        assistant_model.generation_config.num_assistant_tokens_schedule = "heuristic"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
 
-        # The bias makes greedy decoding pick 3 at every step, so every candidate is rejected. Candidates are drafted
-        # in the first round when the prompt ends with the 2-gram it starts with, and only from the second round on
-        # when the prompt repeats nothing and starts with 3 (each new 3 then matches it)
-        prompt = [4, 5, 6, 7, 8, 9, 4, 5] if rejected_round == "first_round" else [3, 4, 5, 6, 7, 8, 9]
-        input_ids = torch.tensor([prompt], device=torch_device)
+        # The bias makes both models continue the prompt with 11, 12, 13 (and 14 if one candidate is accepted), so the
+        # first round accepts its 2 candidates and the schedule drafts 4 in the next one, where the models disagree after
+        # the biased tokens
+        input_ids = torch.tensor([[4, 5, 6, 7, 8, 9, 10]], device=torch_device)
         kwargs = {
-            "max_new_tokens": 4,
+            "max_new_tokens": 8,
             "do_sample": False,
-            "sequence_bias": {(3,): 100.0},
+            "sequence_bias": {(token, token + 1): 100.0 for token in range(10, 13 + num_accepted)},
             "output_logits": True,
             "return_dict_in_generate": True,
         }
         greedy = model.generate(input_ids, **kwargs)
-        lookup = model.generate(input_ids, prompt_lookup_num_tokens=3, **kwargs)
-        torch.testing.assert_close(torch.stack(lookup.logits), torch.stack(greedy.logits))
+        assisted = model.generate(input_ids, assistant_model=assistant_model, **kwargs)
+        torch.testing.assert_close(torch.stack(assisted.logits), torch.stack(greedy.logits))
 
 
 @require_torch
