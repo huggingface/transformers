@@ -36,6 +36,7 @@ from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_compression_indices
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
     Qwen3_5GatedDeltaNet,
@@ -63,7 +64,6 @@ from ..qwen3_5_moe.modeling_qwen3_5_moe import (
 )
 from ..qwen3_next.modeling_qwen3_next import (
     Qwen3NextExperts,
-    Qwen3NextMLP,
     Qwen3NextRMSNormGated,
     Qwen3NextSparseMoeBlock,
     Qwen3NextTopKRouter,
@@ -520,7 +520,7 @@ class Qwen4ExpTextAttention(Qwen3_5Attention):
         return attn_output, attn_weights
 
 
-class Qwen4ExpTextMLP(Qwen3NextMLP):
+class Qwen4ExpTextMLP(Qwen2MoeMLP):
     pass
 
 

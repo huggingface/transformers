@@ -29,10 +29,10 @@ from ...utils.deprecation import deprecate_kwarg
 from ..aria.modeling_aria import AriaModelOutputWithPast
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
+from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
 from ..qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5GatedDeltaNet,
-    Qwen3_5MLP,
     Qwen3_5Model,
     Qwen3_5RMSNorm,
     Qwen3_5TextModel,
@@ -184,7 +184,7 @@ class Qwen3_5MoeAttention(Qwen3NextAttention):
     pass
 
 
-class Qwen3_5MoeMLP(Qwen3_5MLP):
+class Qwen3_5MoeMLP(Qwen2MoeMLP):
     pass
 
 
