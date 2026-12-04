@@ -84,7 +84,7 @@ class Qwen3VLProcessor(ProcessorMixin):
         metadata = video_inputs["video_metadata"][video_idx]
         video_placeholder = ""
 
-        if metadata.fps is None:
+        if metadata.fps is None and metadata.frame_timestamps is None:
             logger.warning_once(
                 "Qwen3VL requires frame timestamps to construct prompts, but the `fps` of the input video could not be inferred. "
                 "Probably `video_metadata` was missing from inputs and you passed pre-sampled frames. "
@@ -92,11 +92,11 @@ class Qwen3VLProcessor(ProcessorMixin):
             )
         metadata.fps = 24 if metadata.fps is None else metadata.fps
 
-        # if timestamps are not provided, calculate them
         curr_timestamp = self._calculate_timestamps(
             metadata.frames_indices,
             metadata.fps,
             self.video_processor.temporal_patch_size,
+            frame_timestamps=metadata.frame_timestamps,
         )
 
         for frame_idx in range(num_frames):
@@ -207,18 +207,20 @@ class Qwen3VLProcessor(ProcessorMixin):
                     shift += removed
         return text, batch_offsets
 
-    def _calculate_timestamps(self, indices: list[int] | np.ndarray, video_fps: float, merge_size: int = 2):
-        if not isinstance(indices, list):
-            indices = indices.tolist()
-        if len(indices) % merge_size != 0:
-            indices.extend(indices[-1] for _ in range(merge_size - len(indices) % merge_size))
-        timestamps = [idx / video_fps for idx in indices]
-        # @JJJYmmm frames are merged by self.merge_size, \
-        # so we need to average the timestamps between the first/last frame within the temporal patch
-        timestamps = [
-            (timestamps[i] + timestamps[i + merge_size - 1]) / 2 for i in range(0, len(timestamps), merge_size)
+    def _calculate_timestamps(
+        self,
+        indices: list[int] | np.ndarray,
+        video_fps: float,
+        merge_size: int = 2,
+        *,
+        frame_timestamps: list[float] | None = None,
+    ):
+        timestamps = frame_timestamps if frame_timestamps is not None else [idx / video_fps for idx in indices]
+        # Each temporal patch spans its first and last frame. The final patch may be padded with the last frame.
+        return [
+            (timestamps[i] + timestamps[min(i + merge_size - 1, len(timestamps) - 1)]) / 2
+            for i in range(0, len(timestamps), merge_size)
         ]
-        return timestamps
 
 
 __getattr__ = deprecate_attr(__name__, rename={"Qwen3VLProcessorKwargs": (ProcessingKwargs, "5.29.0")})
