@@ -594,11 +594,8 @@ class MtpModel(PreTrainedModel):
             inputs_embeds = self.embed_tokens(input_ids).to(last_hidden_states.device)
 
         # M-RoPE models pack positions as [1 + num_rope_axes, batch, seq]: `position_ids[0]` holds the text positions
-        # used for the masks and layers, `position_ids[1:]` the rope positions. The number of rope axes is not stored
-        # uniformly across models, so probe the usual locations in order and default to 3 (Glm4v family)
+        # used for the masks and layers, `position_ids[1:]` the rope positions
         mrope_section = getattr(self.rotary_emb, "mrope_section", None)
-        if not mrope_section:
-            mrope_section = (getattr(self.config, "rope_parameters", None) or {}).get("mrope_section")
         num_rope_axes = len(mrope_section) if mrope_section else 3
 
         if position_ids is not None and position_ids.ndim == 3 and position_ids.shape[0] == num_rope_axes + 1:

@@ -1485,6 +1485,7 @@ class MTPCandidateGenerator(CandidateGenerator):
 
             # We need the last invalidated tokens, as well as the new one in a single passcfor efficiency
             mtp_input_ids = input_ids[:, -num_last_main_model_tokens - self.num_mtp_layers :]
+            # `position_ids` can be 3D for M-RoPE models, so we slice on the last dim
             mtp_position_ids = model_kwargs["position_ids"][..., -num_last_main_model_tokens - self.num_mtp_layers :]
             if model_kwargs.get("attention_mask") is not None:
                 mtp_attention_mask = model_kwargs["attention_mask"][
