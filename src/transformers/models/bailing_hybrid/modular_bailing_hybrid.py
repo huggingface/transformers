@@ -32,7 +32,6 @@ from ...models.deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3Attention,
     DeepseekV3ForCausalLM,
     DeepseekV3MoE,
-    DeepseekV3RotaryEmbedding,
     DeepseekV3TopkRouter,
     apply_rotary_pos_emb_interleave,
 )
@@ -54,6 +53,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.output_capturing import OutputRecorder
+from ..llama.modeling_llama import LlamaRotaryEmbedding
 from ..mamba.modeling_mamba import causal_conv1d_forward
 
 
@@ -214,7 +214,7 @@ class BailingHybridRMSNormGated(Glm5NextTextRMSNormGated):
     pass
 
 
-class BailingHybridRotaryEmbedding(DeepseekV3RotaryEmbedding):
+class BailingHybridRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
