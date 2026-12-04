@@ -4220,9 +4220,7 @@ class GenerationMixin(ContinuousMixin):
 
             # Restore intermediate recurrent state recording for subsequent draft verification
             if is_first_iteration and candidate_length == 0:
-                outputs.cache.activate_past_recording(
-                    recurrent_states_to_keep=candidate_generator.num_drafting_tokens
-                )
+                outputs.cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
             # 5. Update the candidate generation strategy if needed
             candidate_generator.update_candidate_strategy(input_ids, new_logits, n_matches)

@@ -127,7 +127,6 @@ if is_torch_available():
     from transformers.generation.utils import ALL_CACHE_NAMES, DeferredStopCheck, _speculative_sampling
     from transformers.modeling_layers import MtpModel
 
-from unittest.mock import patch
 
 from tests.exporters.test_export import ExportGenerateTesterMixin
 

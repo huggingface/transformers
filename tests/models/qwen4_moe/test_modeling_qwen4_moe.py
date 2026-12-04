@@ -35,7 +35,6 @@ if is_torch_available():
         Qwen4MoeForCausalLM,
         Qwen4MoeForConditionalGeneration,
         Qwen4MoeModel,
-        Qwen4MoeTextConfig,
         Qwen4MoeTextModel,
     )
     from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedDeltaNet
