@@ -638,8 +638,7 @@ class ContinuousBatchProcessor:
                     continue
                 raise RuntimeError(f"Tried to update {state.status.name} request {state.request_id} in sync mode.")
             if not future_state.has_new_token:
-                if state.status == RequestStatus.PREFILLING:
-                    self.cache.mark_complete_blocks(state, future_state.complete_blocks)
+                self.cache.mark_complete_blocks(state, future_state.complete_blocks)
                 continue
             if state.generated_len() == 0:
                 state.status = RequestStatus.DECODING
@@ -743,8 +742,7 @@ class ContinuousBatchProcessor:
                     continue
                 raise RuntimeError(f"Tried to update {state.status.name} request {state.request_id} in sync mode.")
             if not future_state.has_new_token:
-                if state.status == RequestStatus.PREFILLING:
-                    self.cache.mark_complete_blocks(state, future_state.complete_blocks)
+                self.cache.mark_complete_blocks(state, future_state.complete_blocks)
                 continue
             if state.generated_len() == 0:
                 state.status = RequestStatus.DECODING
@@ -817,8 +815,7 @@ class ContinuousBatchProcessor:
                     self.scheduler.block_new_requests = False
                 if state.streaming or state.status == RequestStatus.FINISHED:
                     pending_outputs.append(state.to_generation_output())
-            #  Otherwise, the request is still prefilling, but the prefill has been split
-            elif state.status == RequestStatus.PREFILLING:
+            else:
                 self.cache.mark_complete_blocks(state, future_state.complete_blocks)
 
         if pending_outputs:
