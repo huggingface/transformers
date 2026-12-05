@@ -44,6 +44,7 @@ from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
 from .model_runner import ModelRunner
 from .offloading_manager import OffloadingManager
 from .requests import GenerationOutput, RequestState, RequestStatus
+from .sampling import _normalize_sampling_seed
 from .scheduler import SCHEDULER_MAPPING, FIFOScheduler, Scheduler
 from .utils import ThreadLocalCounter, WorkloadHints, drain_queue, logger, stream_context
 
@@ -922,11 +923,7 @@ class ContinuousBatchingManager:
         if sampling_seed is None:
             return
 
-        if isinstance(sampling_seed, bool) or not isinstance(sampling_seed, int):
-            raise ValueError("The sampling seed must be an integer.")
-
-        if not -(2**63) <= sampling_seed <= 2**64 - 1:
-            raise ValueError("The sampling seed must fit in a 64-bit bit pattern.")
+        _normalize_sampling_seed(sampling_seed)
 
         # Forked requests currently inherit their parent's sampling state.
         # Independent child streams require a separate policy.

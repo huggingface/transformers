@@ -22,7 +22,7 @@ from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
 from .requests import RequestState, RequestStatus, create_warmup_future_states
-from .sampling import sample_request_local
+from .sampling import _normalize_sampling_seed, sample_request_local
 from .utils import (
     accelerator_graph_capture_context,
     create_accelerator_graph,
@@ -168,36 +168,51 @@ class ModelRunner:
             for state in seeded_requests:
                 state.sampling_counter += 1
 
-    def _prepare_request_sampling(self, batch_data: dict, use_cuda_graph: bool = False):
-        """Prepare sampling metadata in compacted logits-row order.
+    def _prepare_request_sampling(
+        self, batch_data: dict, use_cuda_graph: bool = False
+    ) -> tuple[list[RequestState], tuple[torch.Tensor, ...] | None]:
+        """Pack sampling metadata in compacted logits-row order.
 
-        Each async IO pair owns independent static metadata buffers.
-        The scheduler thread reserves counters, while the captured
-        graph only reads tensor inputs.
+        All metadata is transferred together. CUDA graph variants read
+        fixed-size views into persistent, IO-pair-specific storage.
         """
-        is_async = isinstance(self.inputs_and_outputs, ContinuousBatchingAsyncIOs)
+        request_io = device_io = self.inputs_and_outputs
 
-        request_io = self.inputs_and_outputs
-        device_io = self.inputs_and_outputs
+        if isinstance(request_io, ContinuousBatchingAsyncIOs):
+            pair = request_io.io_pairs[request_io.current_pair]
+            request_io, device_io = pair.host_io, pair.device_io
 
-        if is_async:
-            io_pair = request_io.io_pairs[request_io.current_pair]
-            request_io = io_pair.host_io
-            device_io = io_pair.device_io
-
-        # The original graph cache key is used for unseeded batches.
         device_io.sampling_graph_key = ()
 
         if not self.do_sample:
             return [], None
 
-        sampling_states = [
-            future_state.state for future_state in request_io.requests_in_batch if future_state.has_new_token
-        ]
+        seeded_requests = []
+        seeded_rows, unseeded_rows = [], []
+        seeds, counters = [], []
 
-        seeded_requests = [
-            (row, state) for row, state in enumerate(sampling_states) if state.sampling_seed is not None
-        ]
+        # Compact logits rows contain only requests that sample a token.
+        for future in request_io.requests_in_batch:
+            if not future.has_new_token:
+                continue
+
+            state = future.state
+            row = len(seeded_rows) + len(unseeded_rows)
+
+            if state.sampling_seed is None:
+                unseeded_rows.append(row)
+                continue
+
+            seed = _normalize_sampling_seed(state.sampling_seed)
+            counter = state.sampling_counter
+
+            if isinstance(counter, bool) or not isinstance(counter, int) or not 0 <= counter < 2**63 - 1:
+                raise ValueError("Invalid request-local sampling counter.")
+
+            seeded_requests.append(state)
+            seeded_rows.append(row)
+            seeds.append(seed)
+            counters.append(counter)
 
         if not seeded_requests:
             return [], None
@@ -205,70 +220,43 @@ class ModelRunner:
         if self._compiled_varlen is not None or self._compiled_decode is not None:
             raise NotImplementedError("Request-local sampling currently does not support torch.compile.")
 
-        num_rows = batch_data["logits_indices"].numel()
-        device = batch_data["logits_indices"].device
+        num_seeded = len(seeded_rows)
+        num_unseeded = len(unseeded_rows)
+        logits_indices = batch_data["logits_indices"]
 
-        if len(sampling_states) > num_rows:
+        if num_seeded + num_unseeded > logits_indices.numel():
             raise RuntimeError("Request-local sampling rows exceed the logits buffer.")
 
-        seeded_rows = []
-        seeds = []
-        counters = []
-
-        for row, state in seeded_requests:
-            seed = state.sampling_seed
-            counter = state.sampling_counter
-
-            if isinstance(seed, bool) or not isinstance(seed, int):
-                raise ValueError("The sampling seed must be an integer.")
-
-            if not -(2**63) <= seed <= 2**64 - 1:
-                raise ValueError("The sampling seed must fit in a 64-bit bit pattern.")
-
-            if isinstance(counter, bool) or not isinstance(counter, int) or not 0 <= counter < 2**63 - 1:
-                raise ValueError("Invalid request-local sampling counter.")
-
-            seeded_rows.append(row)
-            seeds.append((seed + 2**63) % 2**64 - 2**63)
-            counters.append(counter)
-
-        # Inactive rows and graph-padding rows have no request
-        # associated with them. Do not consume RNG for these rows.
-        unseeded_rows = [row for row, state in enumerate(sampling_states) if state.sampling_seed is None]
-
-        metadata = tuple(
-            torch.tensor(values, dtype=torch.int64, device=device)
-            for values in (seeded_rows, unseeded_rows, seeds, counters)
+        # A single CPU tensor replaces four individual device transfers.
+        host_metadata = torch.tensor(
+            seeded_rows + unseeded_rows + seeds + counters,
+            dtype=torch.int64,
+            device="cpu",
         )
 
         if use_cuda_graph:
-            # Allocate outside capture, once per device IO instance.
             if device_io.sampling_buffers is None:
                 device_io.sampling_buffers = torch.empty(
                     (4, device_io.max_requests_per_batch),
                     dtype=torch.int64,
-                    device=device,
+                    device=logits_indices.device,
                 )
 
-            static_metadata = []
+            packed = device_io.sampling_buffers.view(-1)[: host_metadata.numel()]
 
-            for storage, values in zip(device_io.sampling_buffers.unbind(0), metadata):
-                view = storage[: values.numel()]
-                view.copy_(values)
-                static_metadata.append(view)
+            # This copy occurs on the compute stream outside capture.
+            # The source tensor is never mutated after submission.
+            packed.copy_(host_metadata, non_blocking=True)
 
-            metadata = tuple(static_metadata)
+            # Counts determine view shapes and offsets, so they must
+            # remain part of the captured graph's cache key.
+            device_io.sampling_graph_key = (-1, num_seeded, num_unseeded)
+        else:
+            packed = host_metadata.to(logits_indices.device, non_blocking=True)
 
-            # Shapes are part of graph identity; values are not.
-            # The negative marker separates these keys from legacy
-            # graph keys, whose dimensions are non-negative.
-            device_io.sampling_graph_key = (
-                -1,
-                len(seeded_rows),
-                len(unseeded_rows),
-            )
+        metadata = packed.split((num_seeded, num_unseeded, num_seeded, num_seeded))
 
-        return [state for _, state in seeded_requests], metadata
+        return seeded_requests, metadata
 
     def _get_forward_fn(self, use_block_table: bool) -> tuple[Callable, bool]:
         """Helper function to get the appropriate forward function based on the block table and compile behavior."""
@@ -348,10 +336,22 @@ class ModelRunner:
         # Retrieve next tokens through sampling or argmax
         if self.do_sample and sampling_metadata is not None:
             seeded_rows, unseeded_rows, seeds, counters = sampling_metadata
-            next_tokens = torch.zeros((probs.shape[0], 1), dtype=torch.long, device=probs.device)
-            seeded_tokens = sample_request_local(probs.index_select(0, seeded_rows), seeds, counters)
-            next_tokens.index_copy_(0, seeded_rows, seeded_tokens)
-            if unseeded_rows.numel() > 0:
+
+            if unseeded_rows.numel() == 0:
+                # Metadata is compacted in increasing logits-row order.
+                # With no unseeded rows, all active rows form a prefix.
+                num_seeded = seeds.numel()
+                next_tokens = sample_request_local(probs[:num_seeded], seeds, counters)
+
+                # Only padded or inactive output rows require zero filling.
+                if num_seeded < probs.shape[0]:
+                    next_tokens = nn.functional.pad(next_tokens, (0, 0, 0, probs.shape[0] - num_seeded))
+            else:
+                # Mixed batches still require explicit row routing.
+                next_tokens = torch.zeros((probs.shape[0], 1), dtype=torch.long, device=probs.device)
+                seeded_tokens = sample_request_local(probs.index_select(0, seeded_rows), seeds, counters)
+                next_tokens.index_copy_(0, seeded_rows, seeded_tokens)
+
                 unseeded_tokens = torch.multinomial(probs.index_select(0, unseeded_rows), num_samples=1)
                 next_tokens.index_copy_(0, unseeded_rows, unseeded_tokens)
         elif self.do_sample:

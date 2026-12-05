@@ -29,6 +29,17 @@ _PHILOX_W0 = 0x9E3779B9
 _PHILOX_W1 = 0xBB67AE85
 
 
+def _normalize_sampling_seed(seed: int) -> int:
+    """Validate and normalize a seed to its signed int64 representation."""
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError("The sampling seed must be an integer.")
+
+    if not -(2**63) <= seed <= 2**64 - 1:
+        raise ValueError("The sampling seed must fit in a 64-bit bit pattern.")
+
+    return (seed + 2**63) % 2**64 - 2**63
+
+
 def _mulhilo32(
     value: torch.Tensor,
     multiplier: int,
