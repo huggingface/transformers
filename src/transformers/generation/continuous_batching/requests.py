@@ -299,6 +299,25 @@ class RequestState:
             "sampling_seed": self.sampling_seed,
         }
 
+    def rollback_sampling_counter(self) -> None:
+        """Discard reserved sampling positions for uncommitted tokens.
+
+        Soft resets can move committed generated tokens into the
+        initial prompt. Include those tokens when determining the
+        logical sampling position.
+        """
+        if self.sampling_seed is None:
+            return
+
+        committed_tokens = len(self.generated_tokens)
+
+        if self._true_initial_tokens:
+            committed_tokens += len(self.initial_tokens) - self._true_initial_tokens
+
+        # Greedy requests do not consume the sampling stream.
+        # Never advance the counter while rolling it back.
+        self.sampling_counter = min(self.sampling_counter, committed_tokens)
+
     def create_equivalent_initial_request(self) -> "RequestState":
         """Creates an equivalent new request by removing the generated tokens and adding them to the initial prompt. The
         created request has THE SAME request_id. Notably, we can retrieve the original request from the created one with

@@ -124,6 +124,9 @@ class ContinuousBatchingIOs:
         self.requests_in_batch: list[FutureRequestState] = []
         self.req_id_to_new_token_position: dict[str, int] = {}  # only used for async API
         self.graphs: CudaGraphBuffer = CudaGraphBuffer()
+        # Request-local sampling buffers are allocated lazily on first use.
+        self.sampling_buffers: torch.Tensor | None = None
+        self.sampling_graph_key: tuple[int, ...] = ()
         # Setup static tensors
         self._setup_static_tensors(logit_processor=logit_processor)
         self._reset_static_tensors(full_reset=True)
@@ -572,9 +575,9 @@ class ContinuousBatchingIOs:
     def _get_graph_key(self) -> tuple[int, ...]:
         # Keys for decode fast path
         if self.use_block_table:
-            return (self.num_q_tokens,)
+            return (self.num_q_tokens,) + self.sampling_graph_key
         # Keys for varlen path
-        return (self.num_q_tokens, self.max_kv_read, *self.max_length_k.values())
+        return (self.num_q_tokens, self.max_kv_read, *self.max_length_k.values()) + self.sampling_graph_key
 
     def get_graph(self, prefix: str = "") -> torch.cuda.CUDAGraph | None:
         key = self._get_graph_key()

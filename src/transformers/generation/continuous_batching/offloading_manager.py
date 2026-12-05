@@ -209,6 +209,8 @@ class OffloadingManager:
         offloaded.reverse()
         for state in offloaded:
             request_id = state.request_id
+            # Async offloading can discard an uncommitted sampled token.
+            state.rollback_sampling_counter()
             if request_id in cpu_offloaded:
                 # We set the allocated blocks to 0 so the scheduler re-allocates all blocks using position_offset.
                 state.allocated_blocks = 0

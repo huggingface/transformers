@@ -140,64 +140,76 @@ class ModelRunner:
         # Get the appropriate forward function (compiled or not, based on current path)
         forward_fn, use_cuda_graph = self._get_forward_fn(use_block_table=self.inputs_and_outputs.use_block_table)
 
-        # Request-local sampling is currently supported in the synchronous eager path.
+        # Prepare request-local metadata outside graph capture.
+        # Updating the persistent buffers on the compute stream
+        # orders their writes before capture/replay.
         with stream_context(compute_stream):
-            seeded_requests, sampling_metadata = self._prepare_request_sampling(batch_data)
+            seeded_requests, sampling_metadata = self._prepare_request_sampling(
+                batch_data, use_cuda_graph=use_cuda_graph
+            )
+
+            args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
+
             if sampling_metadata is not None:
-                forward_fn(model, batch_data, carry_over_ids, prev_output_ids, output_ids, sampling_metadata)
-                # Advance once per submitted sampling operation, not per prefill chunk.
-                for state in seeded_requests:
-                    state.sampling_counter += 1
-                return
+                args += (sampling_metadata,)
 
-        # If we are not using CUDA graphs, we perform the generation step and return
-        if not use_cuda_graph:
-            with stream_context(compute_stream):
-                forward_fn(model, batch_data, carry_over_ids, prev_output_ids, output_ids)
-
-        # Otherwise, we either create or replay the graph (an accelerator is available in this path)
-        else:
-            graph = self.inputs_and_outputs.get_graph()
-            # Case: the graph already exists, so we replay it
-            if graph is not None:
-                with stream_context(compute_stream):
-                    graph.replay()
-            # Otherwise, the graph does not exist, so we create it
+            if not use_cuda_graph:
+                forward_fn(*args)
             else:
-                args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
-                self._capture_graph(forward_fn, compute_stream, *args)
+                graph = self.inputs_and_outputs.get_graph()
 
-    def _prepare_request_sampling(self, batch_data: dict):
-        """Collect seeded sampling rows in the same order as logits_indices.
+                if graph is not None:
+                    graph.replay()
+                else:
+                    self._capture_graph(forward_fn, compute_stream, *args)
 
-        Incomplete prefill requests do not produce new tokens and must
-        not consume sampling counters.
+            # Reserve exactly one sampling position per submitted
+            # request. Warmup and graph capture do not advance it.
+            for state in seeded_requests:
+                state.sampling_counter += 1
+
+    def _prepare_request_sampling(self, batch_data: dict, use_cuda_graph: bool = False):
+        """Prepare sampling metadata in compacted logits-row order.
+
+        Each async IO pair owns independent static metadata buffers.
+        The scheduler thread reserves counters, while the captured
+        graph only reads tensor inputs.
         """
-        if not self.do_sample:
-            return [], None
-
         is_async = isinstance(self.inputs_and_outputs, ContinuousBatchingAsyncIOs)
 
         request_io = self.inputs_and_outputs
+        device_io = self.inputs_and_outputs
+
         if is_async:
-            request_io = request_io.io_pairs[request_io.current_pair].host_io
+            io_pair = request_io.io_pairs[request_io.current_pair]
+            request_io = io_pair.host_io
+            device_io = io_pair.device_io
+
+        # The original graph cache key is used for unseeded batches.
+        device_io.sampling_graph_key = ()
+
+        if not self.do_sample:
+            return [], None
+
+        sampling_states = [
+            future_state.state for future_state in request_io.requests_in_batch if future_state.has_new_token
+        ]
 
         seeded_requests = [
-            (row, future_state.state)
-            for row, future_state in enumerate(fs for fs in request_io.requests_in_batch if fs.has_new_token)
-            if future_state.state.sampling_seed is not None
+            (row, state) for row, state in enumerate(sampling_states) if state.sampling_seed is not None
         ]
 
         if not seeded_requests:
             return [], None
 
-        if is_async or self.pad_inputs:
-            raise NotImplementedError(
-                "Request-local sampling currently requires synchronous eager continuous batching."
-            )
+        if self._compiled_varlen is not None or self._compiled_decode is not None:
+            raise NotImplementedError("Request-local sampling currently does not support torch.compile.")
 
         num_rows = batch_data["logits_indices"].numel()
         device = batch_data["logits_indices"].device
+
+        if len(sampling_states) > num_rows:
+            raise RuntimeError("Request-local sampling rows exceed the logits buffer.")
 
         seeded_rows = []
         seeds = []
@@ -216,23 +228,45 @@ class ModelRunner:
             if isinstance(counter, bool) or not isinstance(counter, int) or not 0 <= counter < 2**63 - 1:
                 raise ValueError("Invalid request-local sampling counter.")
 
-            if row >= num_rows:
-                raise RuntimeError("Request-local sampling row exceeds the logits buffer.")
-
             seeded_rows.append(row)
-
-            # Normalize unsigned seed values into signed int64
-            # without changing their underlying 64-bit patterns.
             seeds.append((seed + 2**63) % 2**64 - 2**63)
             counters.append(counter)
 
-        seeded_row_set = set(seeded_rows)
-        unseeded_rows = [row for row in range(num_rows) if row not in seeded_row_set]
+        # Inactive rows and graph-padding rows have no request
+        # associated with them. Do not consume RNG for these rows.
+        unseeded_rows = [row for row, state in enumerate(sampling_states) if state.sampling_seed is None]
 
         metadata = tuple(
             torch.tensor(values, dtype=torch.int64, device=device)
             for values in (seeded_rows, unseeded_rows, seeds, counters)
         )
+
+        if use_cuda_graph:
+            # Allocate outside capture, once per device IO instance.
+            if device_io.sampling_buffers is None:
+                device_io.sampling_buffers = torch.empty(
+                    (4, device_io.max_requests_per_batch),
+                    dtype=torch.int64,
+                    device=device,
+                )
+
+            static_metadata = []
+
+            for storage, values in zip(device_io.sampling_buffers.unbind(0), metadata):
+                view = storage[: values.numel()]
+                view.copy_(values)
+                static_metadata.append(view)
+
+            metadata = tuple(static_metadata)
+
+            # Shapes are part of graph identity; values are not.
+            # The negative marker separates these keys from legacy
+            # graph keys, whose dimensions are non-negative.
+            device_io.sampling_graph_key = (
+                -1,
+                len(seeded_rows),
+                len(unseeded_rows),
+            )
 
         return [state for _, state in seeded_requests], metadata
 
@@ -314,7 +348,7 @@ class ModelRunner:
         # Retrieve next tokens through sampling or argmax
         if self.do_sample and sampling_metadata is not None:
             seeded_rows, unseeded_rows, seeds, counters = sampling_metadata
-            next_tokens = torch.empty((probs.shape[0], 1), dtype=torch.long, device=probs.device)
+            next_tokens = torch.zeros((probs.shape[0], 1), dtype=torch.long, device=probs.device)
             seeded_tokens = sample_request_local(probs.index_select(0, seeded_rows), seeds, counters)
             next_tokens.index_copy_(0, seeded_rows, seeded_tokens)
             if unseeded_rows.numel() > 0:

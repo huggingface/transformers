@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from transformers.utils import is_torch_available
 
@@ -25,12 +26,14 @@ if is_torch_available():
     import torch
 
     from transformers import (
+        CompileConfig,
         ContinuousBatchingConfig,
         GenerationConfig,
         LlamaConfig,
         LlamaForCausalLM,
     )
     from transformers.generation.continuous_batching.continuous_api import ContinuousBatchingManager
+    from transformers.generation.continuous_batching.input_outputs import ContinuousBatchingIOs
     from transformers.generation.continuous_batching.model_runner import ModelRunner
     from transformers.generation.continuous_batching.requests import FutureRequestState, RequestState
     from transformers.generation.continuous_batching.sampling import (
@@ -1256,17 +1259,34 @@ class RequestLocalModelRunnerTest(unittest.TestCase):
 
         self.assertEqual(state.sampling_counter, 7)
 
-    def test_unsupported_padded_seeded_path_fails_explicitly(self):
+    def test_padded_seeded_path_ignores_unused_rows(self):
         state = self.make_request("a", 42, 7)
 
-        with self.assertRaises(NotImplementedError):
-            self.compute(
+        scores = torch.zeros(1, 64)
+
+        with torch.random.fork_rng(devices=[]):
+            before = torch.random.get_rng_state()
+
+            output = self.compute(
                 [(state, True)],
-                torch.zeros(1, 64),
+                scores,
+                indices=[0, 0, 0, 0],
                 pad_inputs=True,
             )
 
-        self.assertEqual(state.sampling_counter, 7)
+            after = torch.random.get_rng_state()
+
+            self.assertTrue(torch.equal(before, after))
+
+        expected = sample_request_local(
+            scores.softmax(dim=-1),
+            torch.tensor([42]),
+            torch.tensor([7]),
+        ).item()
+
+        self.assertEqual(output[0, 0].item(), expected)
+        self.assertEqual(output[0, 1:].tolist(), [0, 0, 0])
+        self.assertEqual(state.sampling_counter, 8)
 
 
 @unittest.skipUnless(is_torch_available(), "Test requires PyTorch")
@@ -1449,38 +1469,33 @@ class RequestLocalAdmissionTest(unittest.TestCase):
 
         self.assertTrue(manager.input_queue.empty())
 
-    def test_unsupported_execution_modes_rejected(self):
-        configurations = [
-            ContinuousBatchingConfig(
-                use_async_batching=True,
-                use_cuda_graph=False,
-            ),
-            ContinuousBatchingConfig(
-                use_async_batching=False,
-                use_cuda_graph=True,
-            ),
-            ContinuousBatchingConfig(
-                use_async_batching=False,
-                use_cuda_graph=(True, False),
-            ),
-            ContinuousBatchingConfig(
-                use_async_batching=False,
-                use_cuda_graph=(False, True),
-            ),
-        ]
+    def test_async_and_graph_admission(self):
+        for async_mode in (False, True):
+            for graph_mode in (False, True):
+                manager = self.make_manager()
 
-        for config in configurations:
-            manager = self.make_manager()
-            manager.continuous_batching_config = config
-
-            with self.assertRaisesRegex(
-                ValueError,
-                "synchronous eager",
-            ):
-                manager.add_request(
-                    [1, 2],
-                    sampling_seed=42,
+                manager.continuous_batching_config = ContinuousBatchingConfig(
+                    use_async_batching=async_mode,
+                    use_cuda_graph=graph_mode,
                 )
+
+                manager.add_request([1, 2], sampling_seed=42)
+                state = manager.input_queue.get_nowait()
+
+                self.assertEqual(state.sampling_seed, 42)
+
+    def test_compiled_seeded_admission_is_rejected(self):
+        for field_name in ("varlen_compile_config", "decode_compile_config"):
+            manager = self.make_manager()
+
+            setattr(
+                manager.continuous_batching_config,
+                field_name,
+                CompileConfig(),
+            )
+
+            with self.assertRaisesRegex(ValueError, "torch.compile"):
+                manager.add_request([1, 2], sampling_seed=42)
 
             self.assertTrue(manager.input_queue.empty())
 
@@ -1539,8 +1554,11 @@ class RequestLocalSchedulerTest(unittest.TestCase):
         prefix_sharing=False,
         max_batch_tokens=32,
         max_new_tokens=8,
+        device="cpu",
+        use_cuda_graph=False,
+        use_async_batching=False,
     ):
-        model = self.make_model()
+        model = self.make_model().to(device)
 
         generation_config = GenerationConfig(
             do_sample=True,
@@ -1554,9 +1572,11 @@ class RequestLocalSchedulerTest(unittest.TestCase):
         )
 
         cb_config = ContinuousBatchingConfig(
-            use_cuda_graph=False,
-            use_async_batching=False,
+            use_cuda_graph=use_cuda_graph,
+            use_async_batching=use_async_batching,
             default_compile_level=0,
+            q_padding_interval_size=8 if use_cuda_graph else 0,
+            kv_padding_interval_size=16 if use_cuda_graph else 0,
             auto_switch_to_flash=False,
             page_size=16,
             num_blocks=64,
@@ -1733,6 +1753,337 @@ class RequestLocalSchedulerTest(unittest.TestCase):
 
         self.assert_matches_reference(outputs[0], 42)
         self.assert_matches_reference(outputs[1], 123)
+
+
+@unittest.skipUnless(is_torch_available(), "Test requires PyTorch")
+class RequestLocalRollbackTest(unittest.TestCase):
+    def test_discarded_inflight_counter_is_restored(self):
+        state = RequestState(
+            request_id="a",
+            initial_tokens=[1, 2, 3],
+            sampling_seed=42,
+        )
+
+        state.generated_tokens = [4, 5, 6]
+        state.sampling_counter = 4
+
+        state.rollback_sampling_counter()
+
+        self.assertEqual(state.sampling_counter, 3)
+
+    def test_rollback_after_repeated_soft_reset(self):
+        state = RequestState(
+            request_id="a",
+            initial_tokens=[1, 2, 3],
+            sampling_seed=42,
+        )
+
+        state.generated_tokens = [4, 5]
+        state.sampling_counter = 2
+
+        state = state.create_equivalent_initial_request()
+        state.generated_tokens = [6, 7]
+        state.sampling_counter = 4
+
+        state = state.create_equivalent_initial_request()
+        state.generated_tokens = [8, 9]
+        state.sampling_counter = 7
+
+        state.rollback_sampling_counter()
+
+        self.assertEqual(state.sampling_counter, 6)
+
+        reconstructed = state.create_equivalent_initial_request()
+
+        self.assertEqual(reconstructed.sampling_counter, 6)
+
+        self.assertEqual(
+            reconstructed.to_generation_output().generated_tokens,
+            [4, 5, 6, 7, 8, 9],
+        )
+
+    def test_rollback_never_advances_rng(self):
+        state = RequestState(
+            request_id="greedy",
+            initial_tokens=[1, 2, 3],
+            sampling_seed=42,
+        )
+
+        state.generated_tokens = [4, 5, 6]
+        state.sampling_counter = 0
+
+        state.rollback_sampling_counter()
+
+        self.assertEqual(state.sampling_counter, 0)
+
+
+@unittest.skipUnless(
+    is_torch_available() and torch.cuda.is_available(),
+    "Test requires CUDA",
+)
+class RequestLocalCudaTest(unittest.TestCase):
+    def test_stateless_sampler_actual_cuda_graph_replay(self):
+        device = torch.device("cuda:0")
+
+        static_probs = torch.full(
+            (8, 257),
+            1.0 / 257,
+            dtype=torch.float32,
+            device=device,
+        )
+
+        static_seeds = torch.arange(
+            8,
+            dtype=torch.int64,
+            device=device,
+        )
+
+        static_counters = torch.zeros(
+            8,
+            dtype=torch.int64,
+            device=device,
+        )
+
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+
+        # Warm up all operators before capture.
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                sample_request_local(
+                    static_probs,
+                    static_seeds,
+                    static_counters,
+                )
+
+        stream.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+
+        with torch.cuda.graph(graph, stream=stream):
+            output = sample_request_local(
+                static_probs,
+                static_seeds,
+                static_counters,
+            )
+
+        generator = torch.Generator().manual_seed(2026)
+
+        comparisons = 0
+
+        for step in range(64):
+            probs_cpu = torch.rand(
+                (8, 257),
+                generator=generator,
+            ).softmax(dim=-1)
+
+            seeds_cpu = (
+                torch.arange(
+                    8,
+                    dtype=torch.int64,
+                )
+                + step * 17
+            )
+
+            counters_cpu = (
+                torch.arange(
+                    8,
+                    dtype=torch.int64,
+                )
+                * 3
+                + step
+            )
+
+            expected = sample_request_local(
+                probs_cpu,
+                seeds_cpu,
+                counters_cpu,
+            )
+
+            with torch.cuda.stream(stream):
+                static_probs.copy_(probs_cpu)
+                static_seeds.copy_(seeds_cpu)
+                static_counters.copy_(counters_cpu)
+
+                graph.replay()
+
+                actual = output.cpu()
+
+            torch.testing.assert_close(
+                actual,
+                expected,
+                rtol=0,
+                atol=0,
+            )
+
+            comparisons += 8
+
+        self.assertEqual(comparisons, 512)
+
+        print(
+            "Actual standalone CUDA graph replays: 64",
+            flush=True,
+        )
+
+        print(
+            "CPU/CUDA sampled-token parity: 512/512",
+            flush=True,
+        )
+
+    def test_real_scheduler_cuda_execution_matrix(self):
+        fixture = RequestLocalSchedulerTest()
+
+        original_get_graph = ContinuousBatchingIOs.get_graph
+        original_set_graph = ContinuousBatchingIOs.set_graph
+
+        graph_stats = {
+            "captures": 0,
+            "cache_hits": 0,
+        }
+
+        def tracked_get_graph(io, *args, **kwargs):
+            graph = original_get_graph(io, *args, **kwargs)
+
+            if io.sampling_graph_key and graph is not None:
+                graph_stats["cache_hits"] += 1
+
+            return graph
+
+        def tracked_set_graph(io, graph):
+            original_set_graph(io, graph)
+
+            if io.sampling_graph_key:
+                graph_stats["captures"] += 1
+
+        prompts = [
+            [1, 3, 4],
+            [1, 7, 8],
+            [1, 11, 12],
+        ]
+
+        configurations = 0
+        comparisons = 0
+
+        with (
+            patch.object(
+                ContinuousBatchingIOs,
+                "get_graph",
+                tracked_get_graph,
+            ),
+            patch.object(
+                ContinuousBatchingIOs,
+                "set_graph",
+                tracked_set_graph,
+            ),
+        ):
+            for async_mode in (False, True):
+                for graph_mode in (False, True):
+                    captures_before = graph_stats["captures"]
+                    hits_before = graph_stats["cache_hits"]
+
+                    for seeds in (
+                        [42, 0, 123],
+                        [42, None, 123],
+                    ):
+                        for order in (
+                            [0, 1, 2],
+                            [2, 0, 1],
+                        ):
+                            ordered_prompts = [prompts[i] for i in order]
+
+                            ordered_seeds = [seeds[i] for i in order]
+
+                            outputs = fixture.run_manager(
+                                prompts=ordered_prompts,
+                                seeds=ordered_seeds,
+                                prefix_sharing=True,
+                                max_batch_tokens=32,
+                                max_new_tokens=12,
+                                device="cuda:0",
+                                use_cuda_graph=graph_mode,
+                                use_async_batching=async_mode,
+                            )
+
+                            for output, seed in zip(
+                                outputs,
+                                ordered_seeds,
+                            ):
+                                if seed is not None:
+                                    fixture.assert_matches_reference(
+                                        output,
+                                        seed,
+                                    )
+
+                                    comparisons += len(output.generated_tokens)
+
+                            configurations += 1
+
+                            print(
+                                "PASS",
+                                {
+                                    "async": async_mode,
+                                    "cuda_graph": graph_mode,
+                                    "seeds": ordered_seeds,
+                                    "order": order,
+                                },
+                                flush=True,
+                            )
+
+                    mode_captures = graph_stats["captures"] - captures_before
+
+                    mode_hits = graph_stats["cache_hits"] - hits_before
+
+                    if graph_mode:
+                        self.assertGreater(
+                            mode_captures,
+                            0,
+                            "Requested graphs were not captured.",
+                        )
+
+                        self.assertGreater(
+                            mode_hits,
+                            0,
+                            "Captured seeded graphs were never reused.",
+                        )
+                    else:
+                        self.assertEqual(mode_captures, 0)
+                        self.assertEqual(mode_hits, 0)
+
+                    print(
+                        "EXECUTION MODE",
+                        {
+                            "async": async_mode,
+                            "cuda_graph": graph_mode,
+                            "seeded_captures": mode_captures,
+                            "seeded_graph_cache_hits": mode_hits,
+                        },
+                        flush=True,
+                    )
+
+        self.assertEqual(configurations, 16)
+        self.assertEqual(comparisons, 480)
+
+        print(
+            "Real scheduler configurations: 16/16",
+            flush=True,
+        )
+
+        print(
+            "Exact real-scheduler token comparisons: 480/480",
+            flush=True,
+        )
+
+        print(
+            "Total seeded graph captures:",
+            graph_stats["captures"],
+            flush=True,
+        )
+
+        print(
+            "Total seeded graph cache hits:",
+            graph_stats["cache_hits"],
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

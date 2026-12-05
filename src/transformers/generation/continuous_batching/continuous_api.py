@@ -938,13 +938,8 @@ class ContinuousBatchingManager:
 
         cb_config = self.continuous_batching_config
 
-        if (
-            cb_config.use_async_batching
-            or any(cb_config.cuda_graph_booleans)
-            or cb_config.varlen_compile_config is not None
-            or cb_config.decode_compile_config is not None
-        ):
-            raise ValueError("Request-local sampling currently requires synchronous eager continuous batching.")
+        if cb_config.varlen_compile_config is not None or cb_config.decode_compile_config is not None:
+            raise ValueError("Request-local sampling currently does not support torch.compile.")
 
     def add_request(
         self,
@@ -969,8 +964,8 @@ class ContinuousBatchingManager:
             eos_token_id: End-of-sequence token ID(s)
             sampling_seed: Optional request-local sampling seed. Given identical processed logits,
                 sampling parameters and logical sampling positions, sampling is independent of other requests.
-                None preserves the existing shared-RNG behavior. Currently requires synchronous eager
-                execution, no tensor parallelism and num_return_sequences=1.
+                None preserves the existing shared-RNG behavior. Currently requires num_return_sequences=1,
+                no tensor parallelism and no torch.compile configuration.
             logit_processor_kwargs: Keyword arguments for the logits processor.
 
         Returns:
