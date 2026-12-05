@@ -19,8 +19,12 @@ from transformers import (
     MODEL_FOR_DOCUMENT_QUESTION_ANSWERING_MAPPING,
     AutoTokenizer,
     BartConfig,
+    BertTokenizer,
     DonutImageProcessor,
     DonutSwinConfig,
+    LayoutLMConfig,
+    LayoutLMForQuestionAnswering,
+    LayoutLMv2ImageProcessorPil,
     VisionEncoderDecoderConfig,
     VisionEncoderDecoderModel,
     is_torch_available,
@@ -124,6 +128,29 @@ class DocumentQuestionAnsweringPipelineTests(unittest.TestCase):
             ]
             * 3,
         )
+
+    def test_layoutlm_word_boxes_across_spans(self):
+        vocab = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "what", "item", "##s", "total"]
+        tokenizer = BertTokenizer(vocab={word: i for i, word in enumerate(vocab)})
+        config = LayoutLMConfig(
+            vocab_size=len(vocab), hidden_size=16, num_hidden_layers=1, num_attention_heads=2, intermediate_size=32
+        )
+        pipe = pipeline(
+            "document-question-answering",
+            model=LayoutLMForQuestionAnswering(config),
+            tokenizer=tokenizer,
+            image_processor=LayoutLMv2ImageProcessorPil(apply_ocr=False),
+            device="cpu",
+        )
+        word_boxes = [("items", [1, 2, 3, 4]), ("total", [5, 6, 7, 8])]
+        page = {"image": Image.new("RGB", (16, 16)), "question": "what", "word_boxes": word_boxes}
+        spans = list(pipe.preprocess(page, max_seq_len=6, doc_stride=1))
+        self.assertEqual([span["is_last"] for span in spans], [False, True])
+        self.assertEqual(spans[0]["bbox"][0, 3:5].tolist(), [word_boxes[0][1], word_boxes[0][1]])
+        self.assertEqual(spans[1]["bbox"][0, 3:5].tolist(), [word_boxes[0][1], word_boxes[1][1]])
+        answer = pipe(page, max_seq_len=6, doc_stride=1)[0]
+        words = [word for word, _ in word_boxes]
+        self.assertEqual(answer["answer"], " ".join(words[answer["start"] : answer["end"] + 1]))
 
     @require_torch
     @require_detectron2

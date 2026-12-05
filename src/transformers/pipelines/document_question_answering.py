@@ -18,6 +18,9 @@ from typing import Any, Union, overload
 import numpy as np
 
 from ..generation import GenerationConfig
+from ..image_transforms import apply_tesseract
+from ..image_transforms import normalize_ocr_box as normalize_box  # noqa: F401
+from ..models.layoutlm.processing_layoutlm import LayoutLMProcessor
 from ..utils import (
     ExplicitEnum,
     add_end_docstrings,
@@ -39,24 +42,9 @@ if is_torch_available():
 
     from ..models.auto.modeling_auto import MODEL_FOR_DOCUMENT_QUESTION_ANSWERING_MAPPING_NAMES
 
-TESSERACT_LOADED = False
-if is_pytesseract_available():
-    TESSERACT_LOADED = True
-    import pytesseract
+TESSERACT_LOADED = is_pytesseract_available()
 
 logger = logging.get_logger(__name__)
-
-
-# normalize_bbox() and apply_tesseract() are derived from apply_tesseract in models/layoutlmv3/feature_extraction_layoutlmv3.py.
-# However, because the pipeline may evolve from what layoutlmv3 currently does, it's copied (vs. imported) to avoid creating an
-# unnecessary dependency.
-def normalize_box(box, width, height):
-    return [
-        int(1000 * (box[0] / width)),
-        int(1000 * (box[1] / height)),
-        int(1000 * (box[2] / width)),
-        int(1000 * (box[3] / height)),
-    ]
 
 
 def decode_spans(
@@ -163,39 +151,6 @@ def select_starts_ends(
     return starts, ends, scores, min_null_score
 
 
-def apply_tesseract(image: "Image.Image", lang: str | None, tesseract_config: str | None):
-    """Applies Tesseract OCR on a document image, and returns recognized words + normalized bounding boxes."""
-    # apply OCR
-    data = pytesseract.image_to_data(image, lang=lang, output_type="dict", config=tesseract_config)
-    words, left, top, width, height = data["text"], data["left"], data["top"], data["width"], data["height"]
-
-    # filter empty words and corresponding coordinates
-    irrelevant_indices = [idx for idx, word in enumerate(words) if not word.strip()]
-    words = [word for idx, word in enumerate(words) if idx not in irrelevant_indices]
-    left = [coord for idx, coord in enumerate(left) if idx not in irrelevant_indices]
-    top = [coord for idx, coord in enumerate(top) if idx not in irrelevant_indices]
-    width = [coord for idx, coord in enumerate(width) if idx not in irrelevant_indices]
-    height = [coord for idx, coord in enumerate(height) if idx not in irrelevant_indices]
-
-    # turn coordinates into (left, top, left+width, top+height) format
-    actual_boxes = []
-    for x, y, w, h in zip(left, top, width, height):
-        actual_box = [x, y, x + w, y + h]
-        actual_boxes.append(actual_box)
-
-    image_width, image_height = image.size
-
-    # finally, normalize the bounding boxes
-    normalized_boxes = []
-    for box in actual_boxes:
-        normalized_boxes.append(normalize_box(box, image_width, image_height))
-
-    if len(words) != len(normalized_boxes):
-        raise ValueError("Not as many words as there are bounding boxes")
-
-    return words, normalized_boxes
-
-
 class ModelType(ExplicitEnum):
     LayoutLM = "layoutlm"
     LayoutLMv2andv3 = "layoutlmv2andv3"
@@ -267,6 +222,8 @@ class DocumentQuestionAnsweringPipeline(ChunkPipeline):
             self.check_model_type(MODEL_FOR_DOCUMENT_QUESTION_ANSWERING_MAPPING_NAMES)
             if self.model.config.__class__.__name__ == "LayoutLMConfig":
                 self.model_type = ModelType.LayoutLM
+                if not isinstance(self.processor, LayoutLMProcessor):
+                    self.processor = LayoutLMProcessor(self.tokenizer)
             else:
                 self.model_type = ModelType.LayoutLMv2andv3
 
@@ -460,8 +417,7 @@ class DocumentQuestionAnsweringPipeline(ChunkPipeline):
                         "If you provide an image without word_boxes, then the pipeline will run OCR using Tesseract,"
                         " but pytesseract is not available"
                     )
-                if TESSERACT_LOADED:
-                    words, boxes = apply_tesseract(image, lang=lang, tesseract_config=tesseract_config)
+                words, boxes = apply_tesseract(image, lang=lang, tesseract_config=tesseract_config)
             else:
                 raise ValueError(
                     "You must provide an image or word_boxes. If you provide an image, the pipeline will automatically"
@@ -493,24 +449,17 @@ class DocumentQuestionAnsweringPipeline(ChunkPipeline):
                 "is_last": True,
             }
         else:
-            tokenizer_kwargs = {}
-            if self.model_type == ModelType.LayoutLM:
-                tokenizer_kwargs["text"] = input["question"].split()
-                tokenizer_kwargs["text_pair"] = words
-                tokenizer_kwargs["is_split_into_words"] = True
-            else:
-                tokenizer_kwargs["text"] = [input["question"]]
-                tokenizer_kwargs["text_pair"] = [words]
-                tokenizer_kwargs["boxes"] = [boxes]
-
-            encoding = self.tokenizer(
+            encode = self.processor if self.model_type == ModelType.LayoutLM else self.tokenizer
+            encoding = encode(
+                text=[input["question"]],
+                text_pair=[words],
+                boxes=[boxes],
                 padding=padding,
                 max_length=max_seq_len,
                 stride=doc_stride,
                 return_token_type_ids=True,
                 truncation="only_second",
                 return_overflowing_tokens=True,
-                **tokenizer_kwargs,
             )
             # TODO: check why slower `LayoutLMTokenizer` and `LayoutLMv2Tokenizer` don't have this key in outputs
             # FIXME: ydshieh and/or Narsil
@@ -524,7 +473,7 @@ class DocumentQuestionAnsweringPipeline(ChunkPipeline):
             p_mask = [[tok != 1 for tok in encoding.sequence_ids(span_id)] for span_id in range(num_spans)]
             for span_idx in range(num_spans):
                 span_encoding = {k: torch.tensor(v[span_idx : span_idx + 1]) for (k, v) in encoding.items()}
-                if "pixel_values" in image_features:
+                if self.model_type == ModelType.LayoutLMv2andv3 and "pixel_values" in image_features:
                     span_encoding["image"] = image_features["pixel_values"]
 
                 input_ids_span_idx = encoding["input_ids"][span_idx]
@@ -534,23 +483,6 @@ class DocumentQuestionAnsweringPipeline(ChunkPipeline):
                     for cls_index in cls_indices:
                         p_mask[span_idx][cls_index] = 0
 
-                # For each span, place a bounding box [0,0,0,0] for question and CLS tokens, [1000,1000,1000,1000]
-                # for SEP tokens, and the word's bounding box for words in the original document.
-                if "boxes" not in tokenizer_kwargs:
-                    bbox = []
-                    for input_id, sequence_id, word_id in zip(
-                        encoding.input_ids[span_idx],
-                        encoding.sequence_ids(span_idx),
-                        encoding.word_ids(span_idx),
-                    ):
-                        if sequence_id == 1:
-                            bbox.append(boxes[word_id])
-                        elif input_id == self.tokenizer.sep_token_id:
-                            bbox.append([1000] * 4)
-                        else:
-                            bbox.append([0] * 4)
-
-                    span_encoding["bbox"] = torch.tensor(bbox).unsqueeze(0)
                 yield {
                     **span_encoding,
                     "p_mask": p_mask[span_idx],

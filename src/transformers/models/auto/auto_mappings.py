@@ -1338,6 +1338,7 @@ PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("janus", "JanusProcessor"),
         ("kimi_k25", "Kimi_K25Processor"),
         ("kyutai_speech_to_text", "KyutaiSpeechToTextProcessor"),
+        ("layoutlm", "LayoutLMProcessor"),
         ("layoutlmv2", "LayoutLMv2Processor"),
         ("layoutlmv3", "LayoutLMv3Processor"),
         ("layoutxlm", "LayoutXLMProcessor"),

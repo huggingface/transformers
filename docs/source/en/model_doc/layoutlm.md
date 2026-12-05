@@ -31,13 +31,12 @@ The example below demonstrates question answering with the [`AutoModel`] class.
 <hfoption id="AutoModel">
 
 ```python
-import torch
 from datasets import load_dataset
 
-from transformers import AutoTokenizer, LayoutLMForQuestionAnswering
+from transformers import AutoProcessor, LayoutLMForQuestionAnswering
 
 
-tokenizer = AutoTokenizer.from_pretrained("impira/layoutlm-document-qa", add_prefix_space=True)
+processor = AutoProcessor.from_pretrained("impira/layoutlm-document-qa")
 model = LayoutLMForQuestionAnswering.from_pretrained("impira/layoutlm-document-qa", device_map="auto")
 
 dataset = load_dataset("nielsr/funsd", split="train")
@@ -46,26 +45,10 @@ question = "what's his name?"
 words = example["words"]
 boxes = example["bboxes"]
 
-encoding = tokenizer(
-    question.split(),
-    words,
-    is_split_into_words=True,
-    return_token_type_ids=True,
-    return_tensors="pt"
-)
-bbox = []
-for i, s, w in zip(encoding.input_ids[0], encoding.sequence_ids(0), encoding.word_ids(0)):
-    if s == 1:
-        bbox.append(boxes[w])
-    elif i == tokenizer.sep_token_id:
-        bbox.append([1000] * 4)
-    else:
-        bbox.append([0] * 4)
-encoding["bbox"] = torch.tensor([bbox])
+encoding = processor(text=question, text_pair=words, boxes=boxes, return_tensors="pt")
 
 word_ids = encoding.word_ids(0)
 outputs = model(**encoding)
-loss = outputs.loss
 start_scores = outputs.start_logits
 end_scores = outputs.end_logits
 start, end = word_ids[start_scores.argmax(-1)], word_ids[end_scores.argmax(-1)]
@@ -77,7 +60,9 @@ print(" ".join(words[start : end + 1]))
 
 ## Notes
 
-- The original LayoutLM was not designed with a unified processing workflow. Instead, it expects preprocessed text (`words`) and bounding boxes (`boxes`) from an external OCR engine (like [Pytesseract](https://pypi.org/project/pytesseract/)) and provide them as additional inputs to the tokenizer.
+- You can load [`LayoutLMProcessor`] with [`AutoProcessor`] from older checkpoints that contain only the model configuration and tokenizer files. Access the original tokenizer through `processor.tokenizer` or [`AutoTokenizer`].
+- Supply one normalized box per document word. [`LayoutLMProcessor`] copies that box to every subword, including subwords repeated across overlapping windows. For document question answering, pass the question as `text` and the document words as `text_pair`.
+- If your document has no word annotations, pass a page image with `processor(images=page, text=question, return_tensors="pt")`. This uses Tesseract OCR and requires both the Tesseract executable and the `pytesseract` package. LayoutLM consumes the resulting token IDs and boxes.
 
 - The [`~LayoutLMModel.forward`] method expects the input `bbox` (bounding boxes of the input tokens). Each bounding box should be in the format `(x0, y0, x1, y1)`.  `(x0, y0)` corresponds to the upper left corner of the bounding box and `(x1, y1)` corresponds to the lower right corner. The bounding boxes need to be normalized on a 0-1000 scale as shown below.
 
@@ -122,6 +107,12 @@ A list of official Hugging Face and community (indicated by 🌎) resources to h
 
 [[autodoc]] LayoutLMTokenizer
     - __call__
+
+## LayoutLMProcessor
+
+[[autodoc]] LayoutLMProcessor
+    - __call__
+    - pad
 
 ## LayoutLMModel
 
