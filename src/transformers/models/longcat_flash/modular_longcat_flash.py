@@ -31,7 +31,6 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.output_capturing import OutputRecorder
 from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3ForCausalLM,
-    DeepseekV3MLP,
     DeepseekV3Model,
     apply_rotary_pos_emb_interleave,
     eager_attention_forward,
@@ -39,6 +38,7 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
 from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Attention
 from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 from ..mixtral.modeling_mixtral import MixtralExperts, MixtralTopKRouter
+from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
 from .configuration_longcat_flash import LongcatFlashConfig
 
 
@@ -53,7 +53,7 @@ class LongcatFlashRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
-class LongcatFlashMLP(DeepseekV3MLP):
+class LongcatFlashMLP(Qwen2MoeMLP):
     pass
 
 

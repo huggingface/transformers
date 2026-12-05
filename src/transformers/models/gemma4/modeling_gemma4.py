@@ -408,7 +408,7 @@ class Gemma4AudioSubSampleConvProjection(nn.Module):
         return self.input_proj_linear(hidden_states), mask
 
 
-class Gemma4AudioFeedForward(nn.Module):
+class Gemma4AudioMLP(nn.Module):
     def __init__(self, config: Gemma4AudioConfig):
         super().__init__()
         self.config = config
@@ -523,8 +523,8 @@ class Gemma4AudioLayer(nn.Module):
         super().__init__()
         self.config = config
 
-        self.feed_forward1 = Gemma4AudioFeedForward(config)
-        self.feed_forward2 = Gemma4AudioFeedForward(config)
+        self.feed_forward1 = Gemma4AudioMLP(config)
+        self.feed_forward2 = Gemma4AudioMLP(config)
         self.self_attn = Gemma4AudioAttention(config, layer_idx)
         self.lconv1d = Gemma4AudioLightConv1d(config)
 
@@ -695,8 +695,8 @@ class Gemma4VisionMLP(nn.Module):
         self.down_proj = Gemma4ClippableLinear(config, self.intermediate_size, self.hidden_size)
         self.act_fn = ACT2FN[config.hidden_activation]
 
-    def forward(self, x):
-        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+    def forward(self, hidden_states):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
         return down_proj
 
 
@@ -1061,8 +1061,8 @@ class Gemma4TextMLP(nn.Module):
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_activation]
 
-    def forward(self, x):
-        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+    def forward(self, hidden_states):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
         return down_proj
 
 

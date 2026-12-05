@@ -25,12 +25,12 @@ from ...utils.deprecation import deprecate_kwarg
 from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3DecoderLayer,
     DeepseekV3ForCausalLM,
-    DeepseekV3MLP,
     DeepseekV3MoE,
     DeepseekV3PreTrainedModel,
     DeepseekV3TopkRouter,
 )
 from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
+from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
 from ..qwen3.modeling_qwen3 import (
     Qwen3Attention,
     Qwen3Model,
@@ -152,7 +152,7 @@ class Dots1Attention(Qwen3Attention):
     pass
 
 
-class Dots1MLP(DeepseekV3MLP):
+class Dots1MLP(Qwen2MoeMLP):
     pass
 
 

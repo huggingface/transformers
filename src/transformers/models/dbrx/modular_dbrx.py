@@ -214,7 +214,7 @@ class DbrxRouter(nn.Module):
         return router_logits
 
 
-class DbrxFFN(nn.Module):
+class DbrxMLP(nn.Module):
     """Modular DBRX MLP/FFN component with MoE support."""
 
     def __init__(self, config, **kwargs):
@@ -292,7 +292,7 @@ class DbrxBlock(GradientCheckpointingLayer):
             config=config,
             layer_idx=layer_idx,
         )
-        self.ffn = DbrxFFN(config=config)
+        self.ffn = DbrxMLP(config=config)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(

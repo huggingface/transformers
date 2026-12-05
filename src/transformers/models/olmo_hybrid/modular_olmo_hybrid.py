@@ -38,13 +38,13 @@ from ...utils.output_capturing import capture_outputs
 from ..llama.configuration_llama import LlamaConfig
 from ..llama.modeling_llama import LlamaDecoderLayer
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
+from ..mistral.modeling_mistral import MistralMLP
 from ..olmo.modeling_olmo import OlmoRotaryEmbedding
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from ..olmo3.modeling_olmo3 import (
     Olmo3Attention,
     Olmo3DecoderLayer,
     Olmo3ForCausalLM,
-    Olmo3MLP,
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
@@ -474,7 +474,7 @@ class OlmoHybridGatedDeltaNet(nn.Module):
         return output
 
 
-class OlmoHybridMLP(Olmo3MLP):
+class OlmoHybridMLP(MistralMLP):
     pass
 
 
