@@ -458,6 +458,19 @@ def clean_custom_task(task_info):
     return task_info, None
 
 
+def _has_decision_head(decision_class, config, model, hub_kwargs) -> bool:
+    """
+    Whether `model` holds a decision model of `decision_class`: saved as one (its config is the decision model's), or a
+    checkpoint that ships the decision head next to its weights (`decision_class.checkpoint_config`).
+    """
+    if isinstance(config, decision_class.config_class):
+        return True
+    if not isinstance(model, str):
+        return False
+    head_config, _ = decision_class.checkpoint_config(model, **hub_kwargs)
+    return head_config is not None
+
+
 # <generated-code>
 # fmt: off
 #                🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨
@@ -1131,9 +1144,15 @@ def pipeline(
         model_classes = targeted_task["pt"]
         # A decision model reading the checkpoint, which builds its config from the files of the checkpoint itself,
         # unless the repo declares its own `decision` task in `custom_pipelines`
+        # Any other checkpoint of these model types (a plain chat model, e.g. `Qwen/Qwen3.5-0.8B`) has no head to read:
+        # the pipeline scores its options with the next-token logits of the generic classes instead
         if task == "decision" and task not in custom_tasks and type(config) in MODEL_FOR_DECISION_MAPPING:
-            model_classes = (MODEL_FOR_DECISION_MAPPING[type(config)],)
-            hub_kwargs.pop("code_revision", None)  # for remote code, which only the auto classes read
+            decision_class = MODEL_FOR_DECISION_MAPPING[type(config)]
+            if _has_decision_head(decision_class, config, model, hub_kwargs):
+                model_classes = (decision_class,)
+                hub_kwargs.pop("code_revision", None)  # for remote code, which only the auto classes read
+            else:  # `AutoModelForDecision` would build the decision model without its head
+                model_classes = tuple(c for c in model_classes if c is not AutoModelForDecision)
         model = load_model(
             adapter_path if adapter_path is not None else model,
             model_classes=model_classes,
