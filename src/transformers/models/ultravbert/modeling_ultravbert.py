@@ -139,7 +139,7 @@ class UltraVBertPreTrainedModel(PreTrainedModel):
     config: UltraVBertConfig
     base_model_prefix = "model"
     input_modalities = ("image", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = []
     _supports_flash_attn = True
     _supports_sdpa = True

@@ -424,7 +424,7 @@ class JetMoePreTrainedModel(MixtralPreTrainedModel):
     }
     config: JetMoeConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = False
+    supports_activation_checkpointing = False
     _no_split_modules = ["JetMoeDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

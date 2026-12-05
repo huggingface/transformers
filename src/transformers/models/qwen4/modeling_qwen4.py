@@ -33,7 +33,7 @@ from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
-from ...modeling_layers import GenericForSequenceClassification, GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer, GenericForSequenceClassification
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
@@ -1073,7 +1073,7 @@ class Qwen4TextRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
 
 
-class Qwen4TextDecoderLayer(GradientCheckpointingLayer):
+class Qwen4TextDecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Qwen4TextConfig, layer_idx: int):
         super().__init__()
         self.layer_type = config.layer_types[layer_idx]
@@ -1120,7 +1120,7 @@ class Qwen4TextDecoderLayer(GradientCheckpointingLayer):
 class Qwen4PreTrainedModel(PreTrainedModel):
     config: Qwen4Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = None  # will be set on text and vision separately
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!
     _supports_sdpa = True
@@ -1493,7 +1493,7 @@ class Qwen4VisionAttention(nn.Module):
         return attn_output
 
 
-class Qwen4VisionBlock(GradientCheckpointingLayer):
+class Qwen4VisionBlock(ActivationCheckpointingLayer):
     def __init__(self, config, attn_implementation: str = "sdpa") -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-6)

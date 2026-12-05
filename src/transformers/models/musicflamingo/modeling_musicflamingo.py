@@ -125,7 +125,7 @@ class MusicFlamingoPreTrainedModel(PreTrainedModel):
     config: MusicFlamingoConfig
     base_model_prefix = "model"
     input_modalities = ("audio", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = None
     _supports_flash_attn = True
     _supports_sdpa = True

@@ -152,7 +152,7 @@ class OlmoeDecoderLayer(LlamaDecoderLayer):
 class OlmoePreTrainedModel(PreTrainedModel):
     config: OlmoeConfig
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["OlmoeDecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True

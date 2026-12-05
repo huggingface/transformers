@@ -36,7 +36,7 @@ from ...masking_utils import (
     create_sliding_window_causal_mask,
     find_first_full_attention_index,
 )
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPooling, MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import ImagesKwargs, ProcessorMixin, Unpack
@@ -889,7 +889,7 @@ class Inkling2BlockAttentionResidual(nn.Module):
         return attn_output.transpose(1, 2).unbind(-2)
 
 
-class Inkling2SlidingDecoderLayer(GradientCheckpointingLayer):
+class Inkling2SlidingDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "sliding_attention"
 
     def __init__(self, config: Inkling2TextConfig, layer_idx: int):
@@ -946,7 +946,7 @@ class Inkling2SlidingDecoderLayer(GradientCheckpointingLayer):
         return (residual + hidden_states).to(dtype)
 
 
-class Inkling2FullDecoderLayer(GradientCheckpointingLayer):
+class Inkling2FullDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "full_attention"
 
     def __init__(self, config: Inkling2TextConfig, layer_idx: int):
