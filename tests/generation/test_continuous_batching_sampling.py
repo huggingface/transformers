@@ -16,6 +16,7 @@ import queue
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -35,6 +36,7 @@ if is_torch_available():
     from transformers.generation.continuous_batching.continuous_api import ContinuousBatchingManager
     from transformers.generation.continuous_batching.input_outputs import ContinuousBatchingIOs
     from transformers.generation.continuous_batching.model_runner import ModelRunner
+    from transformers.generation.continuous_batching.offloading_manager import OffloadingManager
     from transformers.generation.continuous_batching.requests import FutureRequestState, RequestState
     from transformers.generation.continuous_batching.sampling import (
         _philox4x32,
@@ -42,6 +44,7 @@ if is_torch_available():
         _sample_from_uniform,
         sample_request_local,
     )
+    from transformers.generation.continuous_batching.scheduler import Scheduler
 
 
 @unittest.skipUnless(is_torch_available(), "Test requires PyTorch")
@@ -1557,6 +1560,10 @@ class RequestLocalSchedulerTest(unittest.TestCase):
         device="cpu",
         use_cuda_graph=False,
         use_async_batching=False,
+        num_blocks=64,
+        cpu_offload_space=0.0,
+        safety_margin=None,
+        admit_together=False,
     ):
         model = self.make_model().to(device)
 
@@ -1579,7 +1586,9 @@ class RequestLocalSchedulerTest(unittest.TestCase):
             kv_padding_interval_size=16 if use_cuda_graph else 0,
             auto_switch_to_flash=False,
             page_size=16,
-            num_blocks=64,
+            num_blocks=num_blocks,
+            cpu_offload_space=cpu_offload_space,
+            safety_margin=safety_margin,
             max_batch_tokens=max_batch_tokens,
             max_requests_per_batch=8,
             max_blocks_per_request=0,
@@ -1596,10 +1605,11 @@ class RequestLocalSchedulerTest(unittest.TestCase):
             warmup=False,
             timeout=10,
         ) as manager:
-            request_ids = manager.add_requests(
-                prompts,
-                sampling_seeds=seeds,
-            )
+            with manager.pause() if admit_together else nullcontext():
+                request_ids = manager.add_requests(
+                    prompts,
+                    sampling_seeds=seeds,
+                )
 
             deadline = time.monotonic() + 30
 
@@ -2082,6 +2092,487 @@ class RequestLocalCudaTest(unittest.TestCase):
         print(
             "Total seeded graph cache hits:",
             graph_stats["cache_hits"],
+            flush=True,
+        )
+
+
+@unittest.skipUnless(
+    is_torch_available() and torch.cuda.is_available(),
+    "Test requires CUDA",
+)
+class RequestLocalLifecycleTest(unittest.TestCase):
+    def test_real_cache_pressure(self):
+        """Force real soft resets and CPU KV-cache restoration."""
+        fixture = RequestLocalSchedulerTest()
+
+        original_rollback = RequestState.rollback_sampling_counter
+        original_reset = RequestState.create_equivalent_initial_request
+        original_restore = OffloadingManager.restore_scheduled_requests
+
+        prompts = [
+            [1, 3, 4, 5, 6, 7],
+            [1, 8, 9, 10, 11, 12],
+            [1, 13, 14, 15, 16, 17],
+        ]
+
+        seeds = [0, 42, 2**64 - 1]
+
+        total_configurations = 0
+        total_comparisons = 0
+        total_async_rollbacks = 0
+        total_soft_resets = 0
+        total_cpu_restores = 0
+
+        for async_mode in (False, True):
+            for graph_mode in (False, True):
+                for cpu_swap in (False, True):
+                    events = {
+                        "offloaded": 0,
+                        "rollback_positions": 0,
+                        "soft_resets": 0,
+                        "cpu_restores": 0,
+                    }
+
+                    def tracked_rollback(state):
+                        before = state.sampling_counter
+
+                        original_rollback(state)
+
+                        after = state.sampling_counter
+
+                        if state.sampling_seed is not None:
+                            events["offloaded"] += 1
+                            events["rollback_positions"] += before - after
+
+                            if after > before:
+                                raise AssertionError("Rollback advanced the RNG counter.")
+
+                    def tracked_reset(state):
+                        reconstructed = original_reset(state)
+
+                        if state.sampling_seed is not None:
+                            events["soft_resets"] += 1
+
+                            if reconstructed.sampling_seed != state.sampling_seed:
+                                raise AssertionError("Soft reset changed the sampling seed.")
+
+                            if reconstructed.sampling_counter != state.sampling_counter:
+                                raise AssertionError("Soft reset changed the logical counter.")
+
+                        return reconstructed
+
+                    def tracked_restore(offloader, future_states):
+                        restoring = [
+                            fs.state
+                            for fs in future_states
+                            if fs.state.is_cpu_offloaded and fs.state.sampling_seed is not None
+                        ]
+
+                        result = original_restore(
+                            offloader,
+                            future_states,
+                        )
+
+                        for state in restoring:
+                            if not state.is_cpu_offloaded:
+                                events["cpu_restores"] += 1
+
+                        return result
+
+                    with self.subTest(
+                        async_mode=async_mode,
+                        graph_mode=graph_mode,
+                        cpu_swap=cpu_swap,
+                    ):
+                        with (
+                            patch.object(
+                                RequestState,
+                                "rollback_sampling_counter",
+                                tracked_rollback,
+                            ),
+                            patch.object(
+                                RequestState,
+                                "create_equivalent_initial_request",
+                                tracked_reset,
+                            ),
+                            patch.object(
+                                OffloadingManager,
+                                "restore_scheduled_requests",
+                                tracked_restore,
+                            ),
+                        ):
+                            outputs = fixture.run_manager(
+                                prompts=prompts,
+                                seeds=seeds,
+                                prefix_sharing=False,
+                                max_batch_tokens=32,
+                                max_new_tokens=24,
+                                device="cuda:0",
+                                use_cuda_graph=graph_mode,
+                                use_async_batching=async_mode,
+                                num_blocks=4,
+                                cpu_offload_space=0.002 if cpu_swap else 0.0,
+                                safety_margin=0.0,
+                                admit_together=True,
+                            )
+
+                        # Configuration alone is not evidence
+                        # of eviction. Require observed events.
+                        self.assertGreater(
+                            events["offloaded"],
+                            0,
+                            "Cache pressure did not trigger request offloading.",
+                        )
+
+                        if cpu_swap:
+                            self.assertGreater(
+                                events["cpu_restores"],
+                                0,
+                                "CPU KV-cache restoration was not exercised.",
+                            )
+                        else:
+                            self.assertGreater(
+                                events["soft_resets"],
+                                0,
+                                "Soft-reset path was not exercised.",
+                            )
+
+                            self.assertEqual(
+                                events["cpu_restores"],
+                                0,
+                            )
+
+                        if not async_mode:
+                            self.assertEqual(
+                                events["rollback_positions"],
+                                0,
+                                "Synchronous execution unexpectedly discarded RNG positions.",
+                            )
+                        else:
+                            total_async_rollbacks += events["rollback_positions"]
+
+                        # Full sequence comparison, including the
+                        # tokens emitted after restoring the cache.
+                        for output, seed in zip(outputs, seeds):
+                            fixture.assert_matches_reference(
+                                output,
+                                seed,
+                            )
+
+                            total_comparisons += len(output.generated_tokens)
+
+                        total_configurations += 1
+                        total_soft_resets += events["soft_resets"]
+                        total_cpu_restores += events["cpu_restores"]
+
+                        print(
+                            "CACHE PRESSURE PASS",
+                            {
+                                "async": async_mode,
+                                "cuda_graph": graph_mode,
+                                "cpu_swap": cpu_swap,
+                                **events,
+                            },
+                            flush=True,
+                        )
+
+        self.assertEqual(total_configurations, 8)
+        self.assertEqual(total_comparisons, 576)
+
+        self.assertGreater(
+            total_async_rollbacks,
+            0,
+            "No actual in-flight sampling positions were rolled back.",
+        )
+
+        self.assertGreater(total_soft_resets, 0)
+        self.assertGreater(total_cpu_restores, 0)
+
+        print(
+            "Cache-pressure configurations: 8/8",
+            flush=True,
+        )
+        print(
+            "Exact post-preemption token comparisons: 576/576",
+            flush=True,
+        )
+        print(
+            "Actual async RNG rollback positions:",
+            total_async_rollbacks,
+            flush=True,
+        )
+        print(
+            "Actual soft resets:",
+            total_soft_resets,
+            flush=True,
+        )
+        print(
+            "Actual CPU cache restores:",
+            total_cpu_restores,
+            flush=True,
+        )
+
+    def test_cancellation_and_late_admission(self):
+        """Inject real cancellation and admission between submitted batches."""
+        fixture = RequestLocalSchedulerTest()
+
+        original_compute = ModelRunner.compute_batch
+        original_clear_cancelled = Scheduler.clear_cancelled_requests
+
+        configurations = 0
+        comparisons = 0
+
+        for async_mode in (False, True):
+            for graph_mode in (False, True):
+                model = fixture.make_model().to("cuda:0")
+
+                gen_config = GenerationConfig(
+                    do_sample=True,
+                    max_new_tokens=32,
+                    eos_token_id=-1,
+                    pad_token_id=0,
+                    top_k=0,
+                    top_p=1.0,
+                    temperature=1.0,
+                    num_return_sequences=1,
+                )
+
+                cb_config = ContinuousBatchingConfig(
+                    use_cuda_graph=graph_mode,
+                    use_async_batching=async_mode,
+                    default_compile_level=0,
+                    q_padding_interval_size=8 if graph_mode else 0,
+                    kv_padding_interval_size=16 if graph_mode else 0,
+                    auto_switch_to_flash=False,
+                    page_size=16,
+                    num_blocks=64,
+                    max_batch_tokens=32,
+                    max_requests_per_batch=8,
+                    max_blocks_per_request=0,
+                    allow_block_sharing=False,
+                    return_logprobs=True,
+                    seed=999,
+                )
+
+                events = {
+                    "victim_sampled": False,
+                    "cancellation_submitted": False,
+                    "cancellation_observed": False,
+                    "late_admission": False,
+                }
+
+                manager_ref = {}
+
+                def tracked_compute(runner, model, batch_data):
+                    io = runner.inputs_and_outputs
+
+                    if hasattr(io, "io_pairs"):
+                        request_io = io.io_pairs[io.current_pair].host_io
+                    else:
+                        request_io = io
+
+                    sampled_ids = {fs.state.request_id for fs in request_io.requests_in_batch if fs.has_new_token}
+
+                    result = original_compute(
+                        runner,
+                        model,
+                        batch_data,
+                    )
+
+                    if "victim" in sampled_ids and not events["cancellation_submitted"]:
+                        events["victim_sampled"] = True
+                        events["cancellation_submitted"] = True
+
+                        manager = manager_ref["manager"]
+
+                        # This goes through the actual
+                        # manager cancellation queue.
+                        manager.cancel_request("victim")
+
+                        # A fresh request joins after the
+                        # victim has already sampled a token.
+                        request_id = manager.add_request(
+                            [1, 21, 22, 23],
+                            request_id="late",
+                            max_new_tokens=12,
+                            sampling_seed=123,
+                        )
+
+                        events["late_admission"] = request_id == "late"
+
+                    return result
+
+                def tracked_clear_cancelled(scheduler):
+                    cancelled = original_clear_cancelled(scheduler)
+
+                    if any(state.request_id == "victim" for state in cancelled):
+                        events["cancellation_observed"] = True
+
+                    return cancelled
+
+                expected_target = fixture.expected_tokens(
+                    seed=42,
+                    count=32,
+                )
+
+                expected_late = fixture.expected_tokens(
+                    seed=123,
+                    count=12,
+                )
+
+                finished = {}
+                last_stream_length = 0
+                stream_updates = 0
+
+                with self.subTest(
+                    async_mode=async_mode,
+                    graph_mode=graph_mode,
+                ):
+                    with (
+                        patch.object(
+                            ModelRunner,
+                            "compute_batch",
+                            tracked_compute,
+                        ),
+                        patch.object(
+                            Scheduler,
+                            "clear_cancelled_requests",
+                            tracked_clear_cancelled,
+                        ),
+                    ):
+                        with model.continuous_batching_context_manager(
+                            generation_config=gen_config,
+                            continuous_batching_config=cb_config,
+                            warmup=False,
+                            timeout=10,
+                        ) as manager:
+                            manager_ref["manager"] = manager
+
+                            # Admit both initial requests
+                            # before letting the scheduler run.
+                            with manager.pause():
+                                manager.add_request(
+                                    [1, 3, 4, 5],
+                                    request_id="target",
+                                    streaming=True,
+                                    max_new_tokens=32,
+                                    sampling_seed=42,
+                                )
+
+                                manager.add_request(
+                                    [1, 7, 8, 9],
+                                    request_id="victim",
+                                    max_new_tokens=64,
+                                    sampling_seed=987,
+                                )
+
+                            deadline = time.monotonic() + 60
+
+                            while len(finished) < 2:
+                                if time.monotonic() >= deadline:
+                                    self.fail("Lifecycle test timed out.")
+
+                                output = manager.get_result(timeout=1)
+
+                                if output is None:
+                                    if not manager.is_running():
+                                        self.fail("Scheduler stopped unexpectedly.")
+                                    continue
+
+                                self.assertIsNone(
+                                    output.error,
+                                    msg=str(output.error),
+                                )
+
+                                if output.request_id == "target":
+                                    tokens = output.generated_tokens
+
+                                    self.assertEqual(
+                                        tokens,
+                                        expected_target[: len(tokens)],
+                                    )
+
+                                    self.assertGreaterEqual(
+                                        len(tokens),
+                                        last_stream_length,
+                                    )
+
+                                    last_stream_length = len(tokens)
+                                    stream_updates += 1
+
+                                if output.request_id == "victim":
+                                    # The cancellation must remove
+                                    # the request before its normal
+                                    # generation limit.
+                                    self.assertLess(
+                                        len(output.generated_tokens),
+                                        64,
+                                    )
+
+                                if output.is_finished() and output.request_id in (
+                                    "target",
+                                    "late",
+                                ):
+                                    finished[output.request_id] = output
+
+                    self.assertTrue(events["victim_sampled"])
+
+                    self.assertTrue(events["cancellation_submitted"])
+
+                    self.assertTrue(events["cancellation_observed"])
+
+                    self.assertTrue(events["late_admission"])
+
+                    self.assertGreater(
+                        stream_updates,
+                        1,
+                    )
+
+                    self.assertEqual(
+                        finished["target"].generated_tokens,
+                        expected_target,
+                    )
+
+                    self.assertEqual(
+                        finished["late"].generated_tokens,
+                        expected_late,
+                    )
+
+                    fixture.assert_matches_reference(
+                        finished["target"],
+                        42,
+                    )
+
+                    fixture.assert_matches_reference(
+                        finished["late"],
+                        123,
+                    )
+
+                    configurations += 1
+                    comparisons += 44
+
+                    print(
+                        "CANCELLATION AND ADMISSION PASS",
+                        {
+                            "async": async_mode,
+                            "cuda_graph": graph_mode,
+                            "stream_updates": stream_updates,
+                            **events,
+                        },
+                        flush=True,
+                    )
+
+                del model
+
+        self.assertEqual(configurations, 4)
+        self.assertEqual(comparisons, 176)
+
+        print(
+            "Cancellation/admission configurations: 4/4",
+            flush=True,
+        )
+        print(
+            "Exact surviving/new request tokens: 176/176",
             flush=True,
         )
 
