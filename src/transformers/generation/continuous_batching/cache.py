@@ -123,7 +123,7 @@ class PagedAttentionCache:
         config: PreTrainedConfig,
         continuous_batching_config: ContinuousBatchingConfig,
         device: torch.device,
-        cache_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         dtype: torch.dtype = torch.float16,
     ) -> None:
         """Initialize a paged attention cache for efficient memory usage. Also turns in prefix sharing if the model has
@@ -135,8 +135,8 @@ class PagedAttentionCache:
             `max_batch_tokens` needs to be resolved, and so does `num_blocks` if `num_sectors` is not set, or the
             initialization will fail.
             device: Device for the cache tensors
-            cache_tensor_meta: Shape, dtype and device of the tensors each layer passes to `update`, as recorded by
-                `hook_cache_tensor_meta`. Formatted as layer_idx -> [(shape, dtype, device), ...]
+            cached_tensor_meta: Shape, dtype and device of the tensors each layer passes to `update`, as recorded by
+                `hook_cached_tensor_meta`. Formatted as layer_idx -> [(shape, dtype, device), ...]
             dtype: Data type of the cache
         """
         self.max_batch_tokens = continuous_batching_config.max_batch_tokens
@@ -154,7 +154,7 @@ class PagedAttentionCache:
         for index, (attn_type, layer_indices) in enumerate(group_layers_by_attn_type(config).items()):
             # Create the allocator and register it by name and layers indices
             allocator = self._create_allocator(
-                continuous_batching_config, attn_type, index, layer_indices, cache_tensor_meta
+                continuous_batching_config, attn_type, index, layer_indices, cached_tensor_meta
             )
             self.cache_allocators[attn_type] = allocator
             self.layer_to_allocator = self.layer_to_allocator | dict.fromkeys(layer_indices, allocator)
@@ -217,7 +217,7 @@ class PagedAttentionCache:
         attn_type: str,
         index: int,
         layer_indices: list[int],
-        cache_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
     ) -> CacheAllocator:
         """Creates the cache allocator for a given set of layers with the same attention type."""
         # Catch a special case: MLA layers are created with the same attention type as full attention layers
@@ -230,7 +230,7 @@ class PagedAttentionCache:
             index=index,
             layer_indices=layer_indices,
             config=self.config,
-            cache_tensor_meta=cache_tensor_meta,
+            cached_tensor_meta=cached_tensor_meta,
             cache_dtype=self.dtype,
             page_size=continuous_batching_config.page_size,
             allow_block_sharing=continuous_batching_config.allow_block_sharing,
@@ -605,10 +605,10 @@ class HookedDummyCache:
         return query_length, 0
 
 
-def hook_cache_tensor_meta(
+def hook_cached_tensor_meta(
     model: "PreTrainedModel", num_tokens: int
 ) -> dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]]:
-    """Runs a forward pass on a hooked model to get the dimensions of the model's cached tensors."""
+    """Runs a forward pass on a hooked model to get the meta-data of the model's cached tensors."""
     cache = HookedDummyCache()
     with torch.no_grad():
         model(

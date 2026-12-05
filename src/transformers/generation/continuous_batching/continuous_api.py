@@ -36,7 +36,7 @@ from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache, hook_cache_tensor_meta
+from .cache import PagedAttentionCache, hook_cached_tensor_meta
 from .cache_allocators import SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
@@ -1179,21 +1179,22 @@ class ContinuousBatchingManager:
             return batch_processor
 
         # Run a forward pass to get the shapes of the tensors each layer caches
-        cache_tensor_meta = hook_cache_tensor_meta(self.model, num_tokens=16)
+        cached_tensor_meta = hook_cached_tensor_meta(self.model, num_tokens=16)
 
-        # Unless the size of the cache is set, by the user or by a previous cache, measure the memory a batch needs and
-        # fill the rest with cache. For TP, ranks align the number of sectors to the minimal value of the group.
-        # TODO: each non-persistent manager runs the probe again. The measured sizes depend on the model and the config,
-        # not on free memory, so we could keep them on the model and only recompute the number of sectors.
+        # Unless the size of the cache is set, measure the memory a batch needs and fill the rest with cache
         if self.continuous_batching_config.num_sectors is None and self.continuous_batching_config.num_blocks is None:
-            num_sectors = self._run_probe_and_infer_num_sectors(cache_tensor_meta)
+            # TODO: each non-persistent manager runs the probe again. The measured sizes depend on the model + config,
+            # not on free memory, so we could keep them on the model and only recompute the number of sectors.
+            num_sectors = self._run_probe_and_infer_num_sectors(cached_tensor_meta)
+
+            # TP ranks must align to the minimal number of sectors across the group to stay in sync
             if self.distributed_helper.tp_size > 1:
                 sync = torch.tensor([num_sectors], device=self.model.device, dtype=torch.int64)
                 self.distributed_helper.tp_all_reduce_min(sync)
                 num_sectors = int(sync.item())
             self.continuous_batching_config.num_sectors = num_sectors
 
-        batch_processor = self._build_cache_and_batch_processor(cache_tensor_meta, self.continuous_batching_config)
+        batch_processor = self._build_cache_and_batch_processor(cached_tensor_meta, self.continuous_batching_config)
         # Before any graph is captured, reserve the memory the sizing planned for their activations
         if self._activation_sizes is not None:
             batch_processor.model_runner.reserve_graph_pool(*self._activation_sizes)
@@ -1205,7 +1206,7 @@ class ContinuousBatchingManager:
 
     def _build_cache_and_batch_processor(
         self,
-        cache_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         continuous_batching_config: ContinuousBatchingConfig,
     ) -> ContinuousBatchProcessor:
         """Builds a batch processor with its cache and scheduler."""
@@ -1213,7 +1214,7 @@ class ContinuousBatchingManager:
             config=self.model.config.get_text_config(),
             continuous_batching_config=continuous_batching_config,
             device=self.model.device,
-            cache_tensor_meta=cache_tensor_meta,
+            cached_tensor_meta=cached_tensor_meta,
             dtype=self.model.dtype,
         )
 
@@ -1251,7 +1252,7 @@ class ContinuousBatchingManager:
         )
 
     def _run_probe_and_infer_num_sectors(
-        self, cache_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]]
+        self, cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]]
     ) -> int:
         """Infers how many cache sectors fit in memory. To do that with real values, this function creates a temporary
         batch processor with a small cache and measures the memory cost of a batch. On devices that do not track peak
@@ -1269,7 +1270,7 @@ class ContinuousBatchingManager:
         probe_config.cpu_offload_space = 0.0  # a CPU swap pool would fault the measurements
         probe_config.num_blocks = ModelRunner._infer_probe_num_blocks(probe_config)
         try:
-            probe = self._build_cache_and_batch_processor(cache_tensor_meta, probe_config)
+            probe = self._build_cache_and_batch_processor(cached_tensor_meta, probe_config)
 
             # The probe gives details about cache geometry
             bytes_per_cache_token = probe.inputs_and_outputs._bytes_per_cache_token()

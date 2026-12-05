@@ -32,7 +32,7 @@ class FullAttentionCacheAllocator(CacheAllocator):
         self,
         index: int,
         config: PreTrainedConfig,
-        cache_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         cache_dtype: torch.dtype,
         page_size: int,
         layer_indices: list[int],
@@ -42,7 +42,7 @@ class FullAttentionCacheAllocator(CacheAllocator):
 
         Args:
             - config: the configuration of the model, unused here but kept so all allocators share one constructor
-            - cache_tensor_meta: the meta data of the cache tensors, formatted as layer_idx -> (shape, dtype, device)
+            - cached_tensor_meta: the meta data of the cache tensors, formatted as layer_idx -> (shape, dtype, device)
             - cache_dtype: the dtype of the cache, also used to determine the number of bytes per token
             - page_size: the number of tokens per page
             - layer_indices: the indices of the layers which cache is handled by this allocator
@@ -53,7 +53,7 @@ class FullAttentionCacheAllocator(CacheAllocator):
         # Infer the KV heads number and dim and make sure it's the same across all layers
         heads_and_dims = None
         for layer_idx in layer_indices:
-            (k_shape, _, _), (v_shape, _, _) = cache_tensor_meta[layer_idx]
+            (k_shape, _, _), (v_shape, _, _) = cached_tensor_meta[layer_idx]
             _, k_heads, _, k_head_dim = k_shape  # shapes should be [batch_size, num_kv_heads, seq_len, head_dim]
             _, v_heads, _, v_head_dim = v_shape
             if k_heads != v_heads or k_head_dim != v_head_dim:

@@ -289,7 +289,7 @@ def _make_allocator(
     return cls(
         index=index,
         config=SimpleNamespace(sliding_window=sliding_window),  # type: ignore
-        cache_tensor_meta={layer_idx: [key_or_value_meta, key_or_value_meta] for layer_idx in layer_indices},
+        cached_tensor_meta={layer_idx: [key_or_value_meta, key_or_value_meta] for layer_idx in layer_indices},
         cache_dtype=torch.float16,
         page_size=page_size,
         layer_indices=layer_indices,
@@ -332,7 +332,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         allocator = MLACacheAllocator(
             index=0,
             config=SimpleNamespace(),  # type: ignore
-            cache_tensor_meta={0: latents_meta, 1: latents_meta},
+            cached_tensor_meta={0: latents_meta, 1: latents_meta},
             cache_dtype=torch.float16,
             page_size=4,
             layer_indices=[0, 1],
