@@ -30,7 +30,7 @@ import time
 import warnings
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -249,6 +249,18 @@ SCALER_NAME = "scaler.pt"
 OPTIMIZER_NAME_BIN = "optimizer.bin"
 SCHEDULER_NAME = "scheduler.pt"
 FSDP_MODEL_NAME = "pytorch_model_fsdp"
+
+
+def _with_evaluation_callback_context(*, capture_loop_model):
+    def decorator(method):
+        @wraps(method)
+        def wrapped(self, *args, **kwargs):
+            with self.callback_handler.evaluation_context(capture_loop_model):
+                return method(self, *args, **kwargs)
+
+        return wrapped
+
+    return decorator
 
 
 @requires(
@@ -594,7 +606,7 @@ class Trainer:
 
         callbacks = default_callbacks if callbacks is None else default_callbacks + callbacks
         self.callback_handler = CallbackHandler(
-            callbacks, self.model, self.processing_class, self.optimizer, self.lr_scheduler
+            callbacks, self.model, self.processing_class, self.optimizer, self.lr_scheduler, trainer=self
         )
         self.add_callback(PrinterCallback if self.args.disable_tqdm else DEFAULT_PROGRESS_CALLBACK)
 
@@ -2846,6 +2858,7 @@ class Trainer:
 
     # ---- Evaluation & Prediction ----
 
+    @_with_evaluation_callback_context(capture_loop_model=True)
     def evaluate(
         self,
         eval_dataset: Dataset | dict[str, Dataset] | None = None,
@@ -2945,6 +2958,7 @@ class Trainer:
 
         return output.metrics
 
+    @_with_evaluation_callback_context(capture_loop_model=False)
     def evaluation_loop(
         self,
         dataloader: DataLoader,
@@ -3010,6 +3024,9 @@ class Trainer:
         if hasattr(self.optimizer, "eval") and callable(self.optimizer.eval):
             self.optimizer.eval()
 
+        # A prepared ZeRO engine owns the sharded weights even when evaluation forwards through its module.
+        callback_model = self.deepspeed if self.is_deepspeed_enabled and self.deepspeed is not None else model
+        self.callback_handler.set_evaluation_model(callback_model)
         self.callback_handler.eval_dataloader = dataloader
         # Do this before wrapping.
         eval_dataset = getattr(dataloader, "dataset", None)
@@ -3173,6 +3190,7 @@ class Trainer:
         """
         self.accelerator.end_training()
 
+    @_with_evaluation_callback_context(capture_loop_model=True)
     def predict(
         self, test_dataset: Dataset, ignore_keys: list[str] | None = None, metric_key_prefix: str = "test"
     ) -> PredictionOutput:
