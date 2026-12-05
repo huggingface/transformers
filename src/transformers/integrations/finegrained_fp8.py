@@ -595,6 +595,10 @@ def fp8_batched_mm_experts_forward(
         expert_ids=expert_ids,
     )  # (S, hidden_dim)
 
+    # Apply optional post expert norm (sentinel rows are masked below, so any in-bounds id does)
+    if self.has_post_expert_norm:
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids.clamp(max=self.num_experts - 1))
+
     # Apply routing weights
     weighted_out = proj_out * sample_weights.to(proj_out.dtype).unsqueeze(-1)  # (S, hidden_dim)
 
@@ -690,6 +694,10 @@ def fp8_grouped_mm_experts_forward(
         tokens_per_expert,
         self.block_size,
     )  # (S, hidden_dim)
+
+    # Apply optional post expert norm (sentinel rows are masked below, so any in-bounds id does)
+    if self.has_post_expert_norm:
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids_g.clamp(max=self.num_experts - 1))
 
     # Apply routing weights
     weighted_out = proj_out * sample_weights_g.to(proj_out.dtype).unsqueeze(-1)  # (S, hidden_dim)
