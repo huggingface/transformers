@@ -42,7 +42,7 @@ class FullAttentionCacheAllocator(CacheAllocator):
 
         Args:
             - config: the configuration of the model, unused here but kept so all allocators share one constructor
-            - cached_tensor_meta: the meta data of the cache tensors, formatted as layer_idx -> (shape, dtype, device)
+            - cached_tensor_meta: metadata of the cached tensors, as layer_idx -> [(shape, dtype, device), ...]
             - cache_dtype: the dtype of the cache, also used to determine the number of bytes per token
             - page_size: the number of tokens per page
             - layer_indices: the indices of the layers which cache is handled by this allocator

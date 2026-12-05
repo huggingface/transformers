@@ -19,6 +19,7 @@ from math import ceil
 import torch
 from torch import nn
 
+from ...configuration_utils import PreTrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig
 from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
@@ -367,7 +368,8 @@ class ModelRunner:
                 )
                 batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=True)
                 # Fake requests can be longer than the model's context, which would make the forward crash
-                max_positions = getattr(model.config.get_text_config(), "max_position_embeddings", None)
+                text_config: PreTrainedConfig = model.config.get_text_config()  # ty:ignore[unresolved-attribute]
+                max_positions = getattr(text_config, "max_position_embeddings", None)
                 if max_positions is not None:
                     batch_data["position_ids"].remainder_(max_positions)
                 # Flash sizes the workspace according to max_length_k, so we set it to the maximum value for one request
@@ -443,7 +445,8 @@ class ModelRunner:
                 )
                 batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=use_padding)
                 # Fake requests can be longer than the model's context, which would make the forward crash
-                max_positions = getattr(model.config.get_text_config(), "max_position_embeddings", None)
+                text_config: PreTrainedConfig = model.config.get_text_config()  # ty:ignore[unresolved-attribute]
+                max_positions = getattr(text_config, "max_position_embeddings", None)
                 if max_positions is not None:
                     batch_data["position_ids"].remainder_(max_positions)
                 if self.supports_logits_to_keep(model):
