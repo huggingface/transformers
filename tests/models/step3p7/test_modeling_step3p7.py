@@ -25,6 +25,7 @@ from transformers.models.step3p7.configuration_step3p7 import (
 from transformers.testing_utils import (
     cleanup,
     require_torch,
+    require_torch_bf16,
     slow,
     torch_device,
 )
@@ -36,7 +37,8 @@ from ...vlm_tester import VLMModelTest, VLMModelTester
 if is_torch_available():
     import torch
 
-    from transformers import Step3p7ForConditionalGeneration, Step3p7Model
+    from transformers import Step3p7ForConditionalGeneration, Step3p7Model, Step3p7TextConfig
+    from transformers.models.step3p7.modeling_step3p7 import Step3p7TopKRouter
 
 
 _REAL_CHECKPOINT = "stepfun-ai/Step-3.7-Flash"
@@ -150,6 +152,28 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
         if model_tester is None:
             model_tester = self.model_tester
         return model_tester.get_config().vision_config.num_hidden_layers
+
+    @require_torch_bf16
+    def test_router_computes_in_float32(self):
+        config = Step3p7TextConfig(hidden_size=128, n_routed_experts=288, num_experts_per_tok=8)
+        torch.manual_seed(0)
+        router = Step3p7TopKRouter(config)
+        torch.nn.init.normal_(router.weight, std=0.02)
+        router = router.bfloat16().to(torch_device).eval()
+        reference = Step3p7TopKRouter(config).float().to(torch_device).eval()
+        with torch.no_grad():
+            reference.weight.copy_(router.weight)
+            reference.e_score_correction_bias.copy_(router.e_score_correction_bias)
+        hidden_states = torch.randn(1024, config.hidden_size, dtype=torch.bfloat16, device=torch_device)
+
+        for use_autocast in (False, True):
+            with self.subTest(use_autocast=use_autocast), torch.no_grad():
+                with torch.autocast(torch_device, dtype=torch.bfloat16, enabled=use_autocast):
+                    actual = router(hidden_states)
+                    expected = reference(hidden_states.float())
+                self.assertEqual(actual[0].dtype, torch.float32)
+                for actual_tensor, expected_tensor in zip(actual, expected):
+                    torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
 
 
 @require_torch
