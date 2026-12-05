@@ -43,10 +43,7 @@ class RequestLocalSamplingTest(unittest.TestCase):
         seeds = torch.zeros(2, dtype=torch.int64)
         counters = torch.arange(2)
         expected = torch.tensor(
-            [
-                [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8],
-                [0xF8E4CCA4, 0x5CB200DB, 0xB1A574EB, 0x097EFF67],
-            ]
+            [[0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8], [0xF8E4CCA4, 0x5CB200DB, 0xB1A574EB, 0x097EFF67]]
         )
         torch.testing.assert_close(sampling._philox4x32(seeds, counters), expected)
         probs = torch.tensor([[0.0, 0.25, 0.0, 0.75, 0.0]]).expand(4, -1)
@@ -211,10 +208,7 @@ class SchedulerFixture:
             safety_margin=0.0 if blocks == 4 else None,
         )
         with model.to(device).continuous_batching_context_manager(
-            generation_config=generation,
-            continuous_batching_config=batching,
-            warmup=False,
-            timeout=10,
+            generation_config=generation, continuous_batching_config=batching, warmup=False, timeout=10
         ) as manager:
             yield manager
 
@@ -246,8 +240,7 @@ class SchedulerFixture:
         if seed is not None:
             self.assertEqual(output.generated_tokens, self.expected(seed, count))
             torch.testing.assert_close(
-                torch.tensor(output.logprobs),
-                torch.full((count,), -torch.log(torch.tensor(64.0)).item()),
+                torch.tensor(output.logprobs), torch.full((count,), -torch.log(torch.tensor(64.0)).item())
             )
 
     def run_requests(self, prompts, seeds, new_tokens=12, **kwargs):

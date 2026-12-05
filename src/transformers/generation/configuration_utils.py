@@ -1880,7 +1880,6 @@ class ContinuousBatchingConfig:
     max_cached_graphs: int | None = None
     block_size: int | None = None
 
-    # Opt-in request-local interpretation of serving request seeds.
     request_local_sampling: bool = False
 
     def __post_init__(self):

@@ -227,12 +227,7 @@ class ModelRunner:
         if num_seeded + num_unseeded > logits_indices.numel():
             raise RuntimeError("Request-local sampling rows exceed the logits buffer.")
 
-        # A single CPU tensor replaces four individual device transfers.
-        host_metadata = torch.tensor(
-            seeded_rows + unseeded_rows + seeds + counters,
-            dtype=torch.int64,
-            device="cpu",
-        )
+        host_metadata = torch.tensor(seeded_rows + unseeded_rows + seeds + counters, dtype=torch.int64, device="cpu")
 
         if use_cuda_graph:
             if device_io.sampling_buffers is None:
@@ -243,11 +238,9 @@ class ModelRunner:
                 )
 
             packed = device_io.sampling_buffers.view(-1)[: host_metadata.numel()]
-
             # This copy occurs on the compute stream outside capture.
             # The source tensor is never mutated after submission.
             packed.copy_(host_metadata, non_blocking=True)
-
             # Counts determine view shapes and offsets, so they must
             # remain part of the captured graph's cache key.
             device_io.sampling_graph_key = (-1, num_seeded, num_unseeded)
@@ -343,11 +336,9 @@ class ModelRunner:
                 num_seeded = seeds.numel()
                 next_tokens = sample_request_local(probs[:num_seeded], seeds, counters)
 
-                # Only padded or inactive output rows require zero filling.
                 if num_seeded < probs.shape[0]:
                     next_tokens = nn.functional.pad(next_tokens, (0, 0, 0, probs.shape[0] - num_seeded))
             else:
-                # Mixed batches still require explicit row routing.
                 next_tokens = torch.zeros((probs.shape[0], 1), dtype=torch.long, device=probs.device)
                 seeded_tokens = sample_request_local(probs.index_select(0, seeded_rows), seeds, counters)
                 next_tokens.index_copy_(0, seeded_rows, seeded_tokens)

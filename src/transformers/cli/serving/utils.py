@@ -969,10 +969,7 @@ class CBGenerateRunner(GenerateRunner):
         # registration, but clean up if the manager rejects the request.
         try:
             admitted_id = self.manager.add_request(
-                inputs["input_ids"],
-                request_id=str(request_id),
-                streaming=stream,
-                **batching_kwargs,
+                inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs
             )
             if admitted_id is None:
                 raise RuntimeError("The continuous batching manager rejected the request.")

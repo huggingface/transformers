@@ -1022,7 +1022,6 @@ class ContinuousBatchingManager:
 
         If sampling_seeds is provided, it must contain one optional seed per input, in the original input order.
         """
-        # Validate the complete seed list before allocating IDs or admitting requests.
         num_requests = len(inputs)
         if sampling_seeds is None:
             sampling_seeds = [None] * num_requests

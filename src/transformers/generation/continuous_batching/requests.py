@@ -149,7 +149,6 @@ class RequestState:
     remaining_prefill_tokens: list[int] = field(default_factory=list)  # Initial tokens left to process
     is_cpu_offloaded: bool = False  # True when the request's KV cache is in the CPU swap pool
 
-    # Request-local sampling state
     sampling_seed: int | None = field(default=None, kw_only=True)
     sampling_counter: int = field(default=0, init=False)
 
@@ -335,7 +334,6 @@ class RequestState:
             _true_initial_tokens=self._true_initial_tokens + len(self.initial_tokens),
             **request_config,
         )
-        # Reconstructing the request must not restart its random stream.
         new_state.sampling_counter = self.sampling_counter
         # If the request has been soft reset once already, this stays the same
         if self._true_initial_tokens:
