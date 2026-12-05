@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from .transcription import TranscriptionHandler
 
 from .model_manager import ModelManager
-from .utils import CancelOnDisconnect, EngineDeadError, RequestIdMiddleware
+from .utils import CancelOnDisconnect, EngineDeadError, ModelNotFoundError, RequestIdMiddleware
 
 
 logger = logging.get_logger(__name__)
@@ -74,6 +74,10 @@ def build_server(
     @app.exception_handler(ValueError)
     async def _bad_request_handler(_request: Request, exc: ValueError):
         return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(ModelNotFoundError)
+    async def _model_not_found_handler(_request: Request, exc: ModelNotFoundError):
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
 
     @app.exception_handler(EngineDeadError)
     async def _engine_dead_handler(_request: Request, exc: EngineDeadError):
