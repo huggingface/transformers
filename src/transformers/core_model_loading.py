@@ -1410,18 +1410,24 @@ class WeightConverter(WeightTransform):
         # attribute during the whole process
         collected_tensors = self.materialize_tensors()
 
-        for op in self.operations:
-            with log_conversion_errors(layer_name, loading_info, (len(collected_tensors), layer_name), op):
-                collected_tensors = op.convert(
-                    collected_tensors,
-                    source_patterns=self.source_patterns,
-                    target_patterns=self.target_patterns,
-                    # Additional kwargs, usually not used
-                    full_layer_name=layer_name,
-                    model=model,
-                    config=config,
-                    missing_keys=loading_info.missing_keys if loading_info else None,
-                )
+        # Uneven sharding can leave this rank no rows of the parameter, so there is nothing to convert. The targets
+        # still go to `set_param_for_module`, which loads them as empty local shards: a parameter left unloaded would
+        # be re-initialized, and that is a collective the ranks that did load never join
+        if any(len(tensors) == 0 for tensors in collected_tensors.values()):
+            collected_tensors = {target: torch.empty(0) for target in self.target_patterns}
+        else:
+            for op in self.operations:
+                with log_conversion_errors(layer_name, loading_info, (len(collected_tensors), layer_name), op):
+                    collected_tensors = op.convert(
+                        collected_tensors,
+                        source_patterns=self.source_patterns,
+                        target_patterns=self.target_patterns,
+                        # Additional kwargs, usually not used
+                        full_layer_name=layer_name,
+                        model=model,
+                        config=config,
+                        missing_keys=loading_info.missing_keys if loading_info else None,
+                    )
 
         # Tensors are returned from ops with the target patterns, we need to expand them to full name.
         # This means we need to grab the prefix and suffix to add to every target key
@@ -1582,6 +1588,12 @@ def set_param_for_module(
         return
 
     ref = getattr(module_obj, param_name)
+    if is_dtensor(ref) and ref._local_tensor.numel() == 0:
+        # Uneven sharding left this rank an empty local shard, possibly still on the meta device. Load an empty
+        # tensor of its shape so that it is materialized and counts as loaded: otherwise `_init_weights`
+        # re-initializes it, and the first DTensor RNG op is a collective the fully loaded ranks never join.
+        param_value = torch.empty(ref._local_tensor.shape, dtype=ref.dtype, device=ref.device_mesh.device_type)
+
     if ref is None:
         loading_info.unexpected_keys.add(target_name)
     else:
