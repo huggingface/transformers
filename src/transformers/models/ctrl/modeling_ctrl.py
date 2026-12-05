@@ -293,7 +293,7 @@ class CTRLModel(CTRLPreTrainedModel):
 
         past_length = cache.get_seq_length() if cache is not None else 0
         if position_ids is None:
-            position_ids = torch.arange(past_length, input_shape[-1] + past_length, dtype=torch.long, device=device)
+            position_ids = torch.arange(input_shape[-1], dtype=torch.long, device=device) + past_length
             position_ids = position_ids.unsqueeze(0)
 
         if token_type_ids is not None:
@@ -315,9 +315,8 @@ class CTRLModel(CTRLPreTrainedModel):
 
         inputs_embeds *= np.sqrt(self.d_model_size)
 
-        # `self.pos_encoding` won't be sent to the correct device and dtype along the model, so we do it manually.
-        self.pos_encoding = self.pos_encoding.to(device=device, dtype=inputs_embeds.dtype)
-        pos_embeds = self.pos_encoding[position_ids, :]
+        pos_encoding = self.pos_encoding.to(device=device, dtype=inputs_embeds.dtype)
+        pos_embeds = pos_encoding[position_ids, :]
 
         hidden_states = inputs_embeds + pos_embeds + token_type_embeds
 
