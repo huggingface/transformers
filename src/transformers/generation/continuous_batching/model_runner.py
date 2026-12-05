@@ -148,20 +148,17 @@ class ModelRunner:
                 batch_data, use_cuda_graph=use_cuda_graph
             )
 
-            args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
-
-            if sampling_metadata is not None:
-                args += (sampling_metadata,)
-
-            if not use_cuda_graph:
-                forward_fn(*args)
+            graph = self.inputs_and_outputs.get_graph() if use_cuda_graph else None
+            if graph is not None:
+                graph.replay()
             else:
-                graph = self.inputs_and_outputs.get_graph()
-
-                if graph is not None:
-                    graph.replay()
-                else:
+                args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
+                if sampling_metadata is not None:
+                    args += (sampling_metadata,)
+                if use_cuda_graph:
                     self._capture_graph(forward_fn, compute_stream, *args)
+                else:
+                    forward_fn(*args)
 
             # Reserve exactly one sampling position per submitted
             # request. Warmup and graph capture do not advance it.
