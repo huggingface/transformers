@@ -30,7 +30,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
-from ...masking_utils import create_causal_mask
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
@@ -61,21 +61,122 @@ from ...vision_utils import get_vision_attention_seqlens
 from .configuration_hy_v4_vl import HYV4VLConfig, HYV4VLTextConfig, HYV4VLVisionConfig
 
 
-def rotate_half(x):
-    """Rotates half the hidden dims of the input."""
-    x1 = x[..., 0::2]
-    x2 = x[..., 1::2]
-    return torch.stack((-x2, x1), dim=-1).flatten(-2)
+def prepare_indexer_keys(
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
+    allowing us to store indexer keys independently of padding.
+
+    Example:
+        Tokens:          [PAD, A, B, PAD, C]
+        Cumulative mask: [0, 0, 1, 2, 2, 3]
+        Indexer keys:    [A, B, C, 0, 0]
+
+    Output shape:
+        - Keys `(batch_size, seq_length, dim)`
+
+    NOTE:
+        - Unused slots are retained to keep uniform shapes across the batch.
+          They will be filtered out later on in `select_indexer_tokens`.
+        - Packed sequences may introduce additional slots at sequence boundaries.
+    """
+    batch_size, seq_length, dim = keys.shape
+
+    # Packed masks reserve additional capacity in their negative prefix
+    capacity = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    # Store valid tokens relative to the previously seen valid-token count
+    slots = (counts[:, 1:] - counts[:, :1] - 1).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    compacted = keys.new_zeros(batch_size, capacity, dim)
+    compacted.scatter_add_(
+        1,
+        slots[..., None].expand_as(keys),
+        keys.masked_fill(~valid[..., None], 0),
+    )
+
+    return compacted
 
 
-def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
-    """Applies Rotary Position Embedding to the query and key tensors.
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
+def select_indexer_tokens(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+) -> torch.Tensor:
+    """
+    Select causal tokens, accounting for padding and packed sequence boundaries.
+
+    The budget counts tokens, and selected valid-token ranks are converted into physical KV indices.
+
+    Example with budget=2:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Selected tokens:            [C, D]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+
+    # Only causal tokens belonging to the current sequence are visible
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_token) | (candidates >= query_counts)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    indices = select_topk_indices(scores, budget)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
+def apply_rotary_pos_emb_interleave(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+    r"""
+    Applies interleaved Rotary Position Embedding to the query and key tensors.
+
+    DeepSeek lays the rotary dimensions out in interleaved pairs `(x0, x1), (x2, x3), ...`, each rotated by a
+    single frequency. We compute that rotation directly on the even/odd slices instead of de-interleaving with a
+    `view`/`transpose`/`reshape`; the output is bit-identical to the de-interleaved `rotate_half` formulation while
+    avoiding the extra contiguous copy.
 
     Args:
         q (`torch.Tensor`): The query tensor.
         k (`torch.Tensor`): The key tensor.
         cos (`torch.Tensor`): The cosine part of the rotary embedding.
         sin (`torch.Tensor`): The sine part of the rotary embedding.
+        position_ids (`torch.Tensor`):
+            The position indices of the tokens corresponding to the query and key tensors. For example, this can be
+            used to pass offsetted position ids when working with a KV-cache.
         unsqueeze_dim (`int`, *optional*, defaults to 1):
             The 'unsqueeze_dim' argument specifies the dimension along which to unsqueeze cos[position_ids] and
             sin[position_ids] so that they can be properly broadcasted to the dimensions of q and k. For example, note
@@ -86,20 +187,16 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     Returns:
         `tuple(torch.Tensor)` comprising of the query and key tensors rotated using the Rotary Position Embedding.
     """
-    # glm rope style (with full dim) and full precision
-    original_dtype = q.dtype
+    # `cos`/`sin` are `cat(freqs, freqs)`; the first half holds the per-pair angle.
+    cos = cos[..., : cos.shape[-1] // 2].unsqueeze(unsqueeze_dim)
+    sin = sin[..., : sin.shape[-1] // 2].unsqueeze(unsqueeze_dim)
 
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
+    q1, q2 = q[..., 0::2], q[..., 1::2]
+    k1, k2 = k[..., 0::2], k[..., 1::2]
 
-    # Interleave them instead of usual shape
-    cos = cos[..., : cos.shape[-1] // 2].repeat_interleave(2, dim=-1)
-    sin = sin[..., : sin.shape[-1] // 2].repeat_interleave(2, dim=-1)
-
-    q_embed = (q.float() * cos) + (rotate_half(q).float() * sin)
-    k_embed = (k.float() * cos) + (rotate_half(k).float() * sin)
-
-    return q_embed.to(original_dtype), k_embed.to(original_dtype)
+    q_embed = torch.cat([q1 * cos - q2 * sin, q2 * cos + q1 * sin], dim=-1)
+    k_embed = torch.cat([k1 * cos - k2 * sin, k2 * cos + k1 * sin], dim=-1)
+    return q_embed, k_embed
 
 
 class HYV4VLIndexer(nn.Module):
@@ -107,12 +204,12 @@ class HYV4VLIndexer(nn.Module):
     DeepSeek Sparse Attention (DSA) indexer for selecting top-k tokens.
 
     The Indexer has its own lightweight projections (wq_b, wk) separate from the main MLA attention,
-    and returns the additive top-k sparse mask directly (`0` at the selected tokens, `-inf` elsewhere);
-    the raw top-k indices are only ever scattered into that mask, so they are not surfaced.
+    and returns the top-k physical KV indices per query. Causality and padding are accounted for during
+    selection.
 
-    **Cache strategy**: the indexer key cache lives on the per-layer `DynamicIndexedLayer` (or the
-    `StaticIndexedLayer` for static caches) inside the shared cache, accessed via
-    `cache.update_indexer()`.
+    **Cache strategy**: the indexer key states are stored in the per-layer `DynamicCompressedLayer` (or
+    `StaticCompressedLayer` for static caches) inside the shared cache, updated via
+    `update_compressed_states()`. With a group size of 1, each valid token is stored without compression.
     """
 
     def __init__(self, config: HYV4VLConfig, layer_idx: int):
@@ -141,8 +238,8 @@ class HYV4VLIndexer(nn.Module):
         q_resid: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
-        position_ids: torch.Tensor,  # Kept for BC
         cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         """
         Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA).
@@ -153,18 +250,19 @@ class HYV4VLIndexer(nn.Module):
         scores directly in bf16/fp32.
 
         The scoring logic computes:
-            index_score[b,s,t] = Σ_h (weight[b,s,h] · softmax_scale · q[b,s,h,:] · k[b,t,:])
+            index_score[b,s,t] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,t,:])))
 
         Args:
             hidden_states: Input hidden states `[B, S, hidden_size]`.
             q_resid: Query residual from `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
             position_embeddings: `(cos, sin)` from RotaryEmbedding.
-            attention_mask: Causal mask, broadcastable to `[B, S, T]`.
-            cache: Cache object containing the indexer key cache for this layer.
+            attention_mask: Right-aligned cumulative valid-token counts.
+            cache: Cache object containing the indexer key states for this layer.
 
         Returns:
-            `torch.Tensor`: the `int32` top-k token indices of shape `[B, S, topk]`. The eager / SDPA paths
-                turn these into an additive sparse mask; the `flash-mla` kernel consumes them directly.
+            `torch.Tensor`: the `int32` top-k physical KV indices of shape `[B, S, topk]`, with -1 for
+                unavailable selections. The eager / SDPA paths turn these into additive / boolean masks,
+                respectively, while compatible sparse Flash Attention kernels consume them directly.
         """
         batch_size, seq_len, _ = hidden_states.shape
         cos, sin = position_embeddings
@@ -179,12 +277,15 @@ class HYV4VLIndexer(nn.Module):
         )  # [B, S, 1, D]
         k_pass, k_rot = torch.split(k, [self.head_dim - self.qk_rope_head_dim, self.qk_rope_head_dim], dim=-1)
 
-        q_rot, k_rot = apply_rotary_pos_emb(q_rot, k_rot, cos, sin, unsqueeze_dim=2)
+        q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin, unsqueeze_dim=2)
         q = torch.cat([q_pass, q_rot], dim=-1)  # [B, S, H, D]
         k = torch.cat([k_pass, k_rot], dim=-1).squeeze(2)  # [B, S, D]
 
+        # Get the raw tokens
+        k = prepare_indexer_keys(k, attention_mask)
+
         if cache is not None:
-            k = cache.update_indexer(k, self.layer_idx)
+            k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
         scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
         scores = F.relu(scores)
@@ -198,14 +299,8 @@ class HYV4VLIndexer(nn.Module):
         )
         index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-        # Causality needs to be taken into account when computing scores so padding tokens don't affect computation
-        if attention_mask.dtype == torch.bool:
-            index_scores = index_scores.masked_fill(~attention_mask, float("-inf"))
-        else:
-            index_scores = index_scores + attention_mask
-
-        topk = min(self.index_topk, index_scores.shape[-1])
-        return index_scores.topk(topk, dim=-1).indices.to(torch.int32)  # [B, S, topk]
+        # Convert selection back to its token indices
+        return select_indexer_tokens(index_scores, attention_mask, self.index_topk)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -358,8 +453,7 @@ class HYV4VLAttention(nn.Module):
 
         k_rot = k_rot.view(batch_size, 1, seq_length, self.qk_rope_head_dim)
         cos, sin = position_embeddings
-        # Non-interleave RoPE
-        q_rot, k_rot = apply_rotary_pos_emb(q_rot, k_rot, cos, sin)
+        q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin)
 
         # Cache read / write is performed while latent KV is still compressed
         if cache is not None:
@@ -372,32 +466,24 @@ class HYV4VLAttention(nn.Module):
         # DSA: select this layer's top-k tokens, or reuse the previous full layer's on `"shared"` layers.
         if self.indexer is not None:
             topk_indices = self.indexer(
-                hidden_states,
-                q_resid,
-                position_embeddings,
-                attention_mask[:, 0, :, :],
-                position_ids,  # Kept for BC
+                hidden_states=hidden_states,
+                q_resid=q_resid,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
                 cache=cache,
-            )  # [B, S, topk]
+                **kwargs,
+            )
         else:
             if prev_topk_indices is None:
                 raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
             topk_indices = prev_topk_indices
 
-        sparse_indices = None
-        if self.config._attn_implementation in ("eager", "sdpa"):
-            index_mask = (
-                topk_indices.new_ones((batch_size, seq_length, key_states.shape[2]), dtype=torch.bool)
-                .scatter(-1, topk_indices.long(), False)
-                .unsqueeze(1)
-            )
-
-            if attention_mask.dtype == torch.bool:
-                attention_mask = attention_mask & ~index_mask
-            else:
-                attention_mask = attention_mask.masked_fill(index_mask, torch.finfo(hidden_states.dtype).min)
-        else:
-            sparse_indices = topk_indices
+        attention_mask = build_attention_mask_from_topk(
+            self.config,
+            topk_indices=topk_indices,
+            query_states=query_states,
+            kv_length=key_states.shape[2],
+        )
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -410,7 +496,7 @@ class HYV4VLAttention(nn.Module):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
-            indices=sparse_indices,  # consumed by flash_mla_with_kvcache; ignored by eager / SDPA
+            indices=topk_indices,
             s_aux=self.sinks,
             **kwargs,
         )
@@ -503,19 +589,24 @@ class HYV4VLExperts(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
-        final = torch.zeros_like(hidden_states)
+        final_hidden_states = torch.zeros_like(hidden_states)
         with torch.no_grad():
-            mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
-            hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
-        for expert_idx in hit:
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+        for expert_idx in expert_hit:
             expert_idx = expert_idx[0]
             if expert_idx == self.num_experts:
                 continue
-            top_k_pos, token_idx = torch.where(mask[expert_idx])
-            current = self._apply_gate(F.linear(hidden_states[token_idx], self.gate_up_proj[expert_idx]))
-            current = F.linear(current, self.down_proj[expert_idx]) * top_k_weights[token_idx, top_k_pos, None]
-            final.index_add_(0, token_idx, current.to(final.dtype))
-        return final
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_state = hidden_states[token_idx]
+            gate_up = F.linear(current_state, self.gate_up_proj[expert_idx])
+            current_hidden_states = self._apply_gate(gate_up)
+            current_hidden_states = F.linear(current_hidden_states, self.down_proj[expert_idx])
+            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
+
+        return final_hidden_states
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         gate, up = gate_up.chunk(2, dim=-1)
@@ -558,7 +649,7 @@ class HYV4VLHyperConnection(nn.Module):
 
     def __init__(self, config: HYV4VLConfig):
         super().__init__()
-        self.hc_mult = config.hc_mult  # number of streams, referred as N below
+        self.hc_mult = config.hc_mult
         self.hc_eps = config.hc_eps
         self.input_norm = HYV4VLUnweightedRMSNorm(eps=config.rms_norm_eps)
         concatenated_weights_size = 2 * self.hc_mult  # noqa: F841
@@ -1075,7 +1166,7 @@ class HYV4VLRotaryEmbedding(nn.Module):
         self.mrope_section = config.rope_parameters.get("mrope_section", [24, 20, 20])
 
     @staticmethod
-    def compute_default_rope_parameters(config: HYV4VLTextConfig, device=None, **kwargs) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(config: HYV4VLTextConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -1170,21 +1261,20 @@ class HYV4VLTextModel(HYV4VLPreTrainedModel):
             position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
 
         # As in Qwen2-VL, an optional leading text axis is used to build the causal mask
-        text_position_ids = None
         if position_ids.shape[0] == 4:
-            text_position_ids, position_ids = position_ids[0], position_ids[1:]
+            _, position_ids = position_ids[0], position_ids[1:]
 
         # It may already have been prepared by e.g. `generate`
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": cache,
-                "position_ids": text_position_ids,
-                "allow_is_causal_skip": False,  # Always force creation to account for causality in the indexer
-            }
-            causal_mask_mapping = {"indexed_attention": create_causal_mask(**mask_kwargs)}
+            attention_mask = create_compression_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                **kwargs,
+            )
+
+            causal_mask_mapping = {"indexed_attention": attention_mask}
 
         position_embeddings = self.rotary_emb(inputs_embeds, position_ids=position_ids)
         # Prepare HC connections

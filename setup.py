@@ -88,7 +88,7 @@ _deps = [
     "huggingface-hub>=2.4.0,<3.0",
     "ipadic>=1.0.0,<2.0",
     "jinja2>=3.1.6",
-    "kernels>=0.19.0,<0.20",
+    "kernels>=0.19.1,<0.20",
     "librosa",
     "mistral-common[image]>=1.11.7",
     "nltk<=3.8.1",
@@ -144,7 +144,7 @@ _deps = [
     "torchaudio",
     "torchvision",
     "tqdm>=4.60",
-    "transformers-mic[runtime]>=0.1.4",
+    "transformers-mic[runtime]>=0.1.5",
     "typer",
     "unidic>=1.0.2",
     "unidic_lite>=1.0.7",
@@ -167,7 +167,7 @@ def deps_list(*pkgs):
 
 extras = {}
 
-extras["torch"] = deps_list("torch", "accelerate")
+extras["torch"] = deps_list("torch", "accelerate", "kernels")
 extras["vision"] = deps_list("torchvision", "Pillow")
 extras["audio"] = deps_list("torchaudio", "soundfile", "soxr")
 extras["video"] = deps_list("av")
@@ -176,7 +176,7 @@ extras["quality"] = deps_list(
     "datasets", "ruff", "GitPython", "urllib3", "libcst", "rich", "ty", "transformers-mlinter"
 )
 extras["docs"] = deps_list("hf-doc-builder")
-extras["kernels"] = deps_list("kernels")
+extras["kernels"] = deps_list("kernels")  # For BC, already included in torch
 extras["sentencepiece"] = deps_list("sentencepiece", "protobuf")
 extras["tiktoken"] = deps_list("tiktoken", "blobfile")
 extras["mistral-common"] = deps_list("mistral-common[image]")
@@ -238,7 +238,6 @@ extras["all"] = (
     + extras["vision"]
     + extras["audio"]
     + extras["video"]
-    + extras["kernels"]
     + extras["timm"]
     + extras["sentencepiece"]
     + extras["tiktoken"]
@@ -260,6 +259,7 @@ install_requires = [
     deps["typer"],  # CLI utilities. In practice, already a dependency of huggingface_hub but we use it as well
     deps["safetensors"],
     deps["tqdm"],  # progress bars in model download and training scripts
+    deps["kernels"],
 ]
 
 
@@ -315,7 +315,7 @@ if __name__ == "__main__":
 
     setup(
         name="transformers",
-        version="5.25.0.dev0",  # expected format is one of x.y.z.dev0, or x.y.z.rc1 or x.y.z (no to dashes, yes to dots)
+        version="5.27.0.dev0",  # expected format is one of x.y.z.dev0, or x.y.z.rc1 or x.y.z (no to dashes, yes to dots)
         author="The Hugging Face team (past and future) with the help of all our contributors (https://github.com/huggingface/transformers/graphs/contributors)",
         author_email="transformers@huggingface.co",
         description="Transformers: the model-definition framework for state-of-the-art machine learning models in text, vision, audio, and multimodal models, for both inference and training.",
