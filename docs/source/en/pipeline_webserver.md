@@ -116,30 +116,27 @@ This should return the output below.
 
 The server's queuing mechanism can be used for some interesting applications such as dynamic batching. Dynamic batching accumulates several requests first before processing them with [`Pipeline`].
 
-The example below is written in pseudocode for readability rather than performance, in particular, you'll notice that:
-
-1. There is no batch size limit.
-2. The timeout is reset on every queue fetch, so you could end up waiting much longer than the `timeout` value before processing a request. This would also delay the first inference request by that amount of time. The web server always waits 1ms even if the queue is empty, which is inefficient, because that time can be used to start inference. It could make sense though if batching is essential to your use case.
-
-    It would be better to have a single 1ms deadline, instead of resetting it on every fetch, as shown below.
+The worker starts a 1 ms window when it takes the first request. It collects additional requests until that deadline, then runs inference on the batch. This example has no batch size limit.
 
 ```py
 async def server_loop(q):
     pipe = pipeline(task="fill-mask", model="google-bert/bert-base-uncased")
+    loop = asyncio.get_running_loop()
     while True:
         (string, rq) = await q.get()
-        strings = []
-        queues = []
-        strings.append(string)
-        queues.append(rq)
-        while True:
+        deadline = loop.time() + 0.001
+        strings = [string]
+        queues = [rq]
+        while (remaining := deadline - loop.time()) > 0:
             try:
-                (string, rq) = await asyncio.wait_for(q.get(), timeout=1)
+                (string, rq) = await asyncio.wait_for(q.get(), timeout=remaining)
             except asyncio.exceptions.TimeoutError:
                 break
             strings.append(string)
             queues.append(rq)
         outs = pipe(strings, batch_size=len(strings))
+        if len(strings) == 1:
+            outs = [outs]  # The fill-mask pipeline unwraps a batch of one.
         for rq, out in zip(queues, outs):
             await rq.put(out)
 ```
