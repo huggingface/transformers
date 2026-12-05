@@ -30,9 +30,8 @@ from ..granite.modeling_granite import (
     GraniteForCausalLM,
     GraniteModel,
     GranitePreTrainedModel,
-    GraniteRMSNorm,
-    GraniteRotaryEmbedding,
 )
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
 
 
 @auto_docstring(checkpoint="naver-hyperclovax/HyperCLOVAX-SEED-Think-14B")
@@ -101,11 +100,11 @@ class HyperCLOVAXConfig(GraniteConfig):
             )
 
 
-class HyperCLOVAXRMSNorm(GraniteRMSNorm):
+class HyperCLOVAXRMSNorm(LlamaRMSNorm):
     pass
 
 
-class HyperCLOVAXRotaryEmbedding(GraniteRotaryEmbedding):
+class HyperCLOVAXRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 

@@ -33,10 +33,11 @@ from ..llama.modeling_llama import (
     LlamaForSequenceClassification,
     LlamaForTokenClassification,
     LlamaPreTrainedModel,
+    LlamaRotaryEmbedding,
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..qwen2.modeling_qwen2 import Qwen2Model, Qwen2RotaryEmbedding
+from ..qwen2.modeling_qwen2 import Qwen2Model
 
 
 logger = logging.get_logger(__name__)
@@ -68,7 +69,6 @@ class SmolLM3Config(PreTrainedConfig):
     ```"""
 
     model_type = "smollm3"
-    keys_to_ignore_at_inference = ["cache"]
     default_theta = 2000000.0
 
     base_model_tp_plan = {
@@ -132,7 +132,7 @@ class SmolLM3Config(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-class SmolLM3RotaryEmbedding(Qwen2RotaryEmbedding):
+class SmolLM3RotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 

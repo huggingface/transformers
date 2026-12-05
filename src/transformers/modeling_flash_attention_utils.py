@@ -27,7 +27,6 @@ from .utils import (
     is_flash_attn_4_available,
     is_rocm_platform,
     is_torch_cuda_available,
-    is_torch_greater_or_equal,
     is_torch_mlu_available,
     is_torch_musa_available,
     is_torch_npu_available,
@@ -74,12 +73,11 @@ FLASH_ATTN_KERNEL_FALLBACK = {
 }
 
 FLASH_ATTN_KERNEL_VERSIONS = {
-    # v4 was only tested on 2.10 and upwards
-    "kernels-community/flash-attn2": 4 if is_torch_greater_or_equal("2.10", accept_dev=True) else 3,
-    "kernels-community/flash-attn3": 1,
+    "kernels-community/flash-attn2": 4,
+    "kernels-community/flash-attn3": 2,
     "kernels-community/vllm-flash-attn3": 1,
     "kernels-community/aiter-flash-attn": 2,
-    "kernels-community/flash-attn4": 0,
+    "kernels-community/flash-attn4": 2,
     "kernels-community/metal-flash-sdpa": 2,
 }
 
@@ -411,6 +409,7 @@ def _upad_input(
     attention_mask: torch.Tensor,
     query_length: int,
     unpad_input_func,
+    is_causal: bool = True,
 ):
     """
     Unpads query, key, and values tensors, using a single dimension for all tokens even though they belong to different batches.
@@ -430,6 +429,9 @@ def _upad_input(
             Target length.
         unpad_input_func:
             The function to use for unpadding the input tensors.
+        is_causal (`bool`, *optional*, defaults to `True`):
+            Whether the attention is causal. For non-causal attention whose queries are not the last `query_length`
+            positions of the keys (e.g. cross-attention over padded keys), every query is kept.
 
     Return:
         query_layer (`torch.Tensor`):
@@ -468,6 +470,14 @@ def _upad_input(
         )  # There is a memcpy here, that is very bad.
         indices_q = cu_seqlens_q[:-1]
         query_layer = query_layer.squeeze(1)
+    elif not is_causal:  # encoder-decoder case
+        # Mask does not tell how long queries actually are: so we keep them all
+        query_layer = query_layer.reshape(batch_size * query_length, *query_layer.shape[2:])
+        indices_q = torch.arange(batch_size * query_length, device=query_layer.device)
+        cu_seqlens_q = torch.arange(
+            0, (batch_size + 1) * query_length, query_length, dtype=torch.int32, device=query_layer.device
+        )
+        max_seqlen_in_batch_q = query_length
     else:
         # The -q_len: slice assumes left padding.
         attention_mask = attention_mask[:, -query_length:]
@@ -836,7 +846,7 @@ def _flash_attention_forward(
     # Contains at least one padding token in the sequence: unpad compute cu_seqlen and max_length from attention mask
     if attention_mask is not None:
         q, k, v, indices_q, (cu_seq_lens_q, cu_seq_lens_k), (max_length_q, max_length_k) = _upad_input(
-            query_states, key_states, value_states, attention_mask, query_length, unpad_fn
+            query_states, key_states, value_states, attention_mask, query_length, unpad_fn, is_causal=is_causal
         )
         flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, max_seqlen_k=max_length_k)
         out = flash_varlen_fn(q, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k=cu_seq_lens_k, **flash_kwargs)

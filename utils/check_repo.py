@@ -148,6 +148,7 @@ PRIVATE_MODELS = [
     "VoxtralRealtimeTextModel",
     "VoxtralRealtimeTextForCausalLM",
     "VoxtralRealtimeTextPreTrainedModel",
+    "PI05ActionExpertModel",
 ]
 
 # Update this list for models that are not tested with a comment explaining the reason it should not be.
@@ -206,6 +207,7 @@ IGNORE_NON_TESTED = [
     "PeAudioFrameLevelModel",
     "PI0Model",  # special arch, tested through PI0ForConditionalGeneration
     "Gr00tModel",  # special arch, tested through Gr00tForConditionalGeneration
+    "PI05Model",  # special arch, tested through PI05ForConditionalGeneration
     "UVDocBridge",  # Building part of a bigger model, tested implicitly through UVDocModel
     "VibeVoiceAcousticTokenizerDecoderModel",
     "VibeVoiceAcousticTokenizerEncoderModel",
@@ -362,6 +364,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "RealmForOpenQA",
         "RealmScorer",
         "RealmReader",
+        # Weather forecasting is not an auto task, so only the base model is mapped.
+        "WeatherNext2ForWeatherForecasting",
         "Wav2Vec2ForCTC",
         "HubertForCTC",
         "SEWForCTC",
@@ -413,6 +417,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "Molmo2VisionModel",
         "Molmo2VisionBackbone",
         "Molmo2Adapter",  # Building part of bigger (tested) model
+        "Molmo3VisionModel",  # Building part of bigger (tested) model
+        "Molmo3Adapter",  # Building part of bigger (tested) model
         "MoshiForConditionalGeneration",  # no auto class for speech-to-speech
         "Emu3VQVAE",  # no autoclass for VQ-VAE models
         "Emu3TextModel",  # Building part of bigger (tested) model
@@ -496,6 +502,7 @@ MODEL_TYPE_TO_DOC_MAPPING = OrderedDict(
         ("inkling_mm_model", "inkling"),
         ("inkling2_text", "inkling2"),
         ("inkling2_vision", "inkling2"),
+        ("inkling2_loop_text", "inkling2_loop"),
         ("nemo_speechlm", "nemotron3_5_transcribe"),
     ]
 )

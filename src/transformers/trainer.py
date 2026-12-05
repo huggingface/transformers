@@ -933,6 +933,21 @@ class Trainer:
             is_training=True,
         )
 
+    def get_resumed_dataloader(self, dataloader: DataLoader, num_batches: int) -> DataLoader:
+        """
+        Returns a dataloader that skips the first `num_batches` batches when resuming from a checkpoint mid-epoch.
+
+        By default uses accelerate's `skip_first_batches`. Subclass and override this method if you want to customize
+        the behavior, e.g. for stateful or streaming dataloaders that cannot be skipped this way.
+
+        Args:
+            dataloader (`torch.utils.data.DataLoader`):
+                The training dataloader to skip batches from.
+            num_batches (`int`):
+                The number of batches to skip.
+        """
+        return skip_first_batches(dataloader, num_batches)
+
     def get_eval_dataloader(self, eval_dataset: str | Dataset | None = None) -> DataLoader:
         """
         Returns the evaluation [`~torch.utils.data.DataLoader`].
@@ -1730,6 +1745,14 @@ class Trainer:
             self.optimizer, self.lr_scheduler = deepspeed_init(self, num_training_steps=max_steps)
 
         if not delay_optimizer_creation:
+            if self.is_fsdp_enabled or self.is_distributed_loading_by_transformers:
+                from torch.distributed.fsdp import FSDPModule
+
+                # A forward before training (e.g. `evaluate`) leaves the FSDP2 modules with `reshard_after_forward=False`
+                # holding their unsharded parameters, and the optimizer must get the sharded ones
+                for module in self.model.modules():
+                    if isinstance(module, FSDPModule):
+                        module.reshard()
             self.create_optimizer()
 
         # Pass `self.model_wrapped` so that `_wrap_model` can detect if the model is already
@@ -1797,6 +1820,28 @@ class Trainer:
         if pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled:
             train_dataloader = self.accelerator.deepspeed_ulysses_dl_adapter(train_dataloader, model)
 
+            # `deepspeed_sp_compute_loss` relies on DeepSpeed scaling gradients over the SP group, which ZeRO-3 does
+            # since deepspeedai/DeepSpeed#8854 (it averaged them before), so the loss rescales for older versions.
+            # But the rescale only covers the average path: with `reduce_scatter: false` and
+            # `contiguous_gradients: true`, parameters in different buckets take different reduction paths
+            # (e.g. the weight and bias of the same layer) and the ones skipping the average are over-scaled.
+            if self.accelerator.state.deepspeed_plugin.zero_stage == 3:
+                import deepspeed
+
+                zero3_config = self.accelerator.state.deepspeed_plugin.hf_ds_config.config["zero_optimization"]
+                reduce_scatter = zero3_config.get("reduce_scatter", True)
+                contiguous_gradients = zero3_config.get("contiguous_gradients", True)
+                if (
+                    not reduce_scatter
+                    and contiguous_gradients
+                    and version.parse(deepspeed.__version__) < version.parse("0.20.2")
+                ):
+                    raise ImportError(
+                        "DeepSpeed sequence parallelism with ZeRO-3 requires `reduce_scatter: true` (the default) "
+                        "on `deepspeed<0.20.2`: with `reduce_scatter: false` and `contiguous_gradients: true`, "
+                        "some gradients are left scaled by sp_size. Alternatively, upgrade to `deepspeed>=0.20.2`."
+                    )
+
         # load checkpoint
         if resume_from_checkpoint is not None:
             if self.is_deepspeed_enabled:
@@ -1841,7 +1886,7 @@ class Trainer:
         num_update_steps_trained = 0
         if epoch == epochs_trained and resume_from_checkpoint is not None:
             if steps_trained_in_current_epoch > 0 and not self.args.ignore_data_skip:
-                train_dataloader = skip_first_batches(train_dataloader, steps_trained_in_current_epoch)
+                train_dataloader = self.get_resumed_dataloader(train_dataloader, steps_trained_in_current_epoch)
                 step = steps_trained_in_current_epoch - 1
                 num_update_steps_trained = steps_trained_in_current_epoch // self.args.gradient_accumulation_steps
                 rng_to_sync = True
@@ -2669,6 +2714,13 @@ class Trainer:
             and not getattr(model, "is_loaded_in_8bit", False)
             and not getattr(model, "is_loaded_in_4bit", False)
         ):
+            # A kernel is bound to the layer it was set on, so the replicas would all run the layers of the first device
+            if getattr(model, "use_kernels", False):
+                logger.warning_once(
+                    "Kernels are not supported with `nn.DataParallel`, disabling them. To use them on several GPUs, "
+                    "launch the training with `torchrun` or `accelerate launch`."
+                )
+                model.use_kernels = False
             model = nn.DataParallel(model)
 
         # Note: in torch.distributed mode, there's no point in wrapping the model

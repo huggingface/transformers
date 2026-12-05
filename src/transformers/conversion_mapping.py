@@ -24,7 +24,11 @@ from .core_model_loading import (
     ErnieFuseAndSplitTextVisionExperts,
     GroupWeightRename,
     Inkling2IndexOffsetWeightRename,
+    Inkling2LoopDequantizeExperts,
+    Inkling2LoopMergeMessageQueries,
+    Inkling2UnpadVocab,
     Interleave,
+    LayerPairCollapse,
     MergeModulelist,
     PermuteForRope,
     PrefixChange,
@@ -34,6 +38,7 @@ from .core_model_loading import (
     WeightRenaming,
     WeightTransform,
 )
+from .fusion_mapping import get_fusion_weight_transforms
 
 
 if TYPE_CHECKING:
@@ -69,6 +74,7 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "hunyuan_v1_moe": "qwen2_moe",
     "flex_olmo": "qwen2_moe",
     "olmoe": "qwen2_moe",
+    "sarvam_mla": "qwen2_moe",
     "exaone_moe": "qwen2_moe",
     "cohere2_moe": "qwen2_moe",
     "rt_detr_v2": "rt_detr",
@@ -110,8 +116,11 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "glm5_next_text": "glm5_next",
     "hy_v4_vl_text": "hy_v4",
     "qwen3_5_moe_text": "qwen3_5_text",
+    "qwen4_moe_text": "qwen4_exp_text",
+    "qwen4_text": "qwen3_5_text",
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
+    "pi05": "pi0",
     # class-based mappings
     "AriaModel": "LlavaModel",
     "PaliGemmaModel": "LlavaModel",
@@ -136,6 +145,7 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "MaskFormerDetrDecoder": "DetrModel",
     "Qwen2_5_VLModel": "Qwen2VLModel",
     "Qwen2_5_VLForConditionalGeneration": "Qwen2VLForConditionalGeneration",
+    "LlavaOnevision15ForConditionalGeneration": "Qwen2VLForConditionalGeneration",
     "qwen2_5_omni_thinker": "Qwen2_5OmniThinkerForConditionalGeneration",
     "Qwen3OmniMoeThinkerModel": "Qwen2_5OmniThinkerModel",
     "Qwen3OmniMoeThinkerForConditionalGeneration": "Qwen2_5OmniThinkerForConditionalGeneration",
@@ -156,6 +166,55 @@ _MODEL_TO_CONVERSION_PATTERN = {
 
 def _build_checkpoint_conversion_mapping():
     mapping = {
+        # Dory checkpoints store each decoder layer as an attention block followed by an mlp block
+        "dory": [
+            LayerPairCollapse(),
+            WeightRenaming(r"\.self_attn\.g_proj\.", ".self_attn.gate_proj."),
+            WeightRenaming(r"^backbone\.", "model."),
+            WeightRenaming(r"\.embeddings\.", ".embed_tokens."),
+        ],
+        # Ergo checkpoints are in the layout its training framework exports for serving
+        "ergo": [
+            WeightRenaming(r"^tok_embeddings\.", "model.embed_tokens."),
+            WeightRenaming(r"^norm\.", "model.norm."),
+            WeightRenaming(r"^output\.", "lm_head."),
+            WeightRenaming(r"^layers\.", "model.layers."),
+            WeightRenaming(r"\.attention_norm\.", ".input_layernorm."),
+            WeightRenaming(r"\.post_attention_norm\.", ".post_attention_layernorm."),
+            WeightRenaming(r"\.ffn_norm\.", ".pre_feedforward_layernorm."),
+            WeightRenaming(r"\.post_ffn_norm\.", ".post_feedforward_layernorm."),
+            WeightRenaming(r"\.post_attention_residual\.scale", ".attention_residual_gate.weight"),
+            WeightRenaming(r"\.post_ffn_residual\.scale", ".feedforward_residual_gate.weight"),
+            WeightRenaming(r"\.attention\.wqkv\.", ".self_attn.qkv_proj."),
+            WeightRenaming(r"\.attention\.wo\.", ".self_attn.o_proj."),
+            WeightRenaming(r"\.attention\.q_norm\.", ".self_attn.q_norm."),
+            WeightRenaming(r"\.attention\.k_norm\.", ".self_attn.k_norm."),
+            # The MLP of the leading dense layers
+            WeightRenaming(r"\.feed_forward\.up\.", ".mlp.up_proj."),
+            WeightRenaming(r"\.feed_forward\.down\.", ".mlp.down_proj."),
+            # The router's weight is stored as (hidden_size, num_experts)
+            WeightConverter(
+                source_patterns=r"feed_forward\.gate_kernel",
+                target_patterns="mlp.gate.linear.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightRenaming(r"\.feed_forward\.router_bias", ".mlp.gate.e_score_correction_bias"),
+            WeightRenaming(r"\.feed_forward\.up_proj", ".mlp.experts.up_proj"),
+            WeightRenaming(r"\.feed_forward\.down_proj", ".mlp.experts.down_proj"),
+            WeightRenaming(r"\.feed_forward\.expert_output_norm\.scale", ".mlp.experts.post_expert_norm.weight"),
+            # The shared expert's weights are stored as (in_features, out_features)
+            WeightConverter(
+                source_patterns=r"feed_forward\.shared_up_proj",
+                target_patterns="mlp.shared_experts.up_proj.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightConverter(
+                source_patterns=r"feed_forward\.shared_down_proj",
+                target_patterns="mlp.shared_experts.down_proj.weight",
+                operations=[Transpose(dim0=0, dim1=1)],
+            ),
+            WeightRenaming(r"\.feed_forward\.shared_expert_output_norm\.scale", ".mlp.shared_experts.norm.weight"),
+        ],
         "hy_v4": [
             # General HC prefix which is dropped
             WeightRenaming(r"\.hc_pre\.hc_", ".hc_"),
@@ -211,6 +270,37 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.self_attn\.to_out\.", ".self_attn.o_proj."),
             WeightRenaming(r"\.mlp\.up_proj\.", ".mlp.fc1."),
             WeightRenaming(r"\.mlp\.down_proj\.", ".mlp.fc2."),
+        ],
+        "LlavaOnevision15Model": [
+            WeightRenaming(r"^model\.(?!language_model\.|visual\.)", "language_model."),
+        ],
+        "llava_onevision1_5_vision": [
+            PrefixChange(prefix_to_remove="visual"),
+            WeightRenaming(r"^class_embedding", r"cls_embeddings\.class_embedding"),
+            WeightRenaming(r"^class_pos_emb", r"cls_embeddings\.class_pos_emb"),
+            WeightRenaming(r"merger\.fc1\.", "merger.linear_fc1."),
+            WeightRenaming(r"merger\.fc2\.", "merger.linear_fc2."),
+            WeightRenaming(r"merger\.mlp\.0\.", "merger.linear_fc1."),
+            WeightRenaming(r"merger\.mlp\.2\.", "merger.linear_fc2."),
+            WeightRenaming(r"merger\.ln_q\.", "merger.norm."),
+        ],
+        "ovis2_5": [
+            WeightRenaming(r"^llm\.model\.", "model.language_model."),
+            WeightRenaming(r"^llm\.lm_head\.", "lm_head."),
+            WeightRenaming(r"^visual_tokenizer\.vit\.vision_model\.embeddings\.", "model.vision_tower.embeddings."),
+            WeightRenaming(r"^visual_tokenizer\.vit\.vision_model\.encoder\.layers\.", "model.vision_tower.layers."),
+            WeightRenaming(
+                r"^visual_tokenizer\.vit\.vision_model\.post_layernorm\.", "model.vision_tower.post_layernorm."
+            ),
+            WeightRenaming(r"^visual_tokenizer\.head\.0\.", "model.multi_modal_projector.visual_tokenizer.linear."),
+            WeightRenaming(r"^visual_tokenizer\.head\.1\.", "model.multi_modal_projector.visual_tokenizer.norm."),
+            # Preserve the conditional wrapper prefix on reverse conversion while allowing the base model to load too.
+            WeightRenaming(r"^vte\.", "model.vte."),
+            WeightConverter(
+                source_patterns=r"vte\.weight",
+                target_patterns="multi_modal_projector.visual_embeddings_table.weight",
+                operations=[Transpose()],
+            ),
         ],
         "inkling_mm_model": [
             WeightRenaming(source_patterns=r"model\.llm\.layers", target_patterns=r"model.language_model.layers"),
@@ -288,6 +378,11 @@ def _build_checkpoint_conversion_mapping():
         ],
         "inkling2": [
             WeightRenaming(source_patterns=r"model\.llm\.unembed\.", target_patterns=r"lm_head."),
+            WeightConverter(
+                source_patterns=r"lm_head\.weight",
+                target_patterns=r"lm_head.weight",
+                operations=[Inkling2UnpadVocab()],
+            ),
             WeightRenaming(source_patterns=r"model\.llm\.", target_patterns=r"model.language_model."),
             WeightRenaming(source_patterns=r"model\.visual\.", target_patterns=r"model.vision_tower."),
             WeightRenaming(
@@ -335,6 +430,11 @@ def _build_checkpoint_conversion_mapping():
         ],
         "inkling2_text": [
             WeightRenaming(source_patterns=r"model\.llm\.unembed\.", target_patterns=r"lm_head."),
+            WeightConverter(
+                source_patterns=r"lm_head\.weight",
+                target_patterns=r"lm_head.weight",
+                operations=[Inkling2UnpadVocab()],
+            ),
             WeightRenaming(source_patterns=r"model\.llm\.", target_patterns=r"model."),
             WeightRenaming(source_patterns=r"embed\.weight", target_patterns=r"embed_tokens.weight"),
             WeightRenaming(source_patterns=r"embed_norm\.", target_patterns=r"embed_tokens.embed_norm."),
@@ -354,12 +454,23 @@ def _build_checkpoint_conversion_mapping():
             ),
             WeightRenaming(source_patterns=r"mlp.gate.bias", target_patterns=r"mlp.gate.e_score_correction_bias"),
             WeightRenaming(source_patterns=r"\.attn\.", target_patterns=r".self_attn."),
-            WeightRenaming(source_patterns=r"self_attn\.wq_du", target_patterns=r"self_attn.q_proj"),
-            WeightRenaming(source_patterns=r"self_attn\.wk_dv", target_patterns=r"self_attn.k_proj"),
-            WeightRenaming(source_patterns=r"self_attn\.wv_dv", target_patterns=r"self_attn.v_proj"),
-            WeightRenaming(source_patterns=r"self_attn\.wr_du", target_patterns=r"self_attn.r_proj"),
-            WeightRenaming(source_patterns=r"self_attn\.wo_ud", target_patterns=r"self_attn.o_proj"),
-            WeightRenaming(source_patterns=r"self_attn\.gate_attn", target_patterns=r"self_attn.gate_proj"),
+            WeightRenaming(source_patterns=r"self_attn\.wq_du", target_patterns=r"self_attn.q_proj.linear"),
+            WeightRenaming(source_patterns=r"self_attn\.wk_dv", target_patterns=r"self_attn.k_proj.linear"),
+            WeightRenaming(source_patterns=r"self_attn\.wv_dv", target_patterns=r"self_attn.v_proj.linear"),
+            WeightRenaming(source_patterns=r"self_attn\.k_sconv\.", target_patterns=r"self_attn.k_proj.sconv."),
+            WeightRenaming(source_patterns=r"self_attn\.v_sconv\.", target_patterns=r"self_attn.v_proj.sconv."),
+            WeightRenaming(
+                source_patterns=r"self_attn\.rel_logits_proj\.", target_patterns=r"self_attn.relative_position_bias."
+            ),
+            WeightRenaming(
+                source_patterns=r"self_attn\.wr_du", target_patterns=r"self_attn.relative_position_bias.linear"
+            ),
+            WeightRenaming(source_patterns=r"self_attn\.q_l2_clip\.", target_patterns=r"self_attn.q_proj.norm."),
+            WeightRenaming(
+                source_patterns=r"self_attn\.rel_l2_clip\.", target_patterns=r"self_attn.relative_position_bias.norm."
+            ),
+            WeightRenaming(source_patterns=r"self_attn\.wo_ud", target_patterns=r"self_attn.o_proj.linear"),
+            WeightRenaming(source_patterns=r"self_attn\.gate_attn", target_patterns=r"self_attn.o_proj.gate_proj"),
             WeightRenaming(source_patterns=r"self_attn\.attn_sink_proj", target_patterns=r"self_attn.sink_proj"),
             WeightRenaming(source_patterns=r"attn_sconv\.", target_patterns=r"post_attention_convolution."),
             WeightRenaming(source_patterns=r"mlp_sconv\.", target_patterns=r"post_mlp_convolution."),
@@ -1022,6 +1133,79 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Concatenate(dim=0)],
             ),
         ],
+        "molmo3": [
+            WeightRenaming(source_patterns=r"vit\.", target_patterns="vision_tower."),
+            WeightRenaming(source_patterns=r"connector\.", target_patterns="multi_modal_projector."),
+            WeightRenaming(
+                source_patterns=r"image_pooling_2d\.w([qkv])\.", target_patterns=r"image_pooling_2d.\1_proj."
+            ),
+            WeightRenaming(source_patterns=r"image_projector\.w1\.", target_patterns="image_projector.gate_proj."),
+            WeightRenaming(source_patterns=r"image_projector\.w2\.", target_patterns="image_projector.down_proj."),
+            WeightRenaming(source_patterns=r"image_projector\.w3\.", target_patterns="image_projector.up_proj."),
+            WeightRenaming(source_patterns=r"transformer\.blocks\.", target_patterns="language_model.layers."),
+            WeightRenaming(source_patterns=r"transformer\.ln_f\.", target_patterns="language_model.norm."),
+            WeightRenaming(source_patterns=r"transformer\.wte\.", target_patterns="language_model.wte."),
+            WeightRenaming(source_patterns=r"subpatch_pos_embed\.", target_patterns="patch_position_embedding."),
+            WeightRenaming(source_patterns=r"subpatch_hidden\.", target_patterns="grounding_subpatch_proj.proj."),
+            WeightRenaming(
+                source_patterns=r"build_(subpatch|location)_embeddings\.",
+                target_patterns=r"grounding_embed.\1_embedding.",
+            ),
+            WeightRenaming(source_patterns=r"x_norm\.", target_patterns="grounding.norm."),
+            WeightRenaming(
+                source_patterns=r"(subpatch_conv|mask_affinity)\.", target_patterns=r"grounding.image_encoder.\1."
+            ),
+            WeightRenaming(
+                source_patterns=r"patch_k\.", target_patterns="grounding.image_encoder.pooled_patch_k_proj."
+            ),
+            WeightRenaming(
+                source_patterns=r"subpatch_loc_k\.w_in1\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.subpatch_gate_up_proj.",
+            ),
+            WeightRenaming(
+                source_patterns=r"subpatch_loc_k\.w_in2\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.pooled_patch_gate_up_proj.",
+            ),
+            WeightRenaming(
+                source_patterns=r"subpatch_loc_k\.w_out\.",
+                target_patterns="grounding.image_encoder.subpatch_location_k_mlp.down_proj.",
+            ),
+            # Before `patch_q`, which would also match `subpatch_q`
+            WeightRenaming(source_patterns=r"(subpatch|mask)_q\.", target_patterns=r"grounding.head.\1_q_proj."),
+            WeightRenaming(source_patterns=r"patch_q\.", target_patterns="grounding.head.pooled_patch_q_proj."),
+            WeightRenaming(source_patterns=r"loc_q\.", target_patterns="grounding.head.location_classifier."),
+        ],
+        "Molmo3VisionModel": [
+            WeightRenaming(source_patterns=r"^transformer\.resblocks\.", target_patterns="layers."),
+            WeightRenaming(source_patterns=r"\.attention\.w([qkvo])\.", target_patterns=r".self_attn.\1_proj."),
+            WeightRenaming(source_patterns=r"\.feed_forward\.w([12])\.", target_patterns=r".mlp.fc\1."),
+            WeightRenaming(source_patterns=r"\.attention_norm\.", target_patterns=".layer_norm1."),
+            WeightRenaming(source_patterns=r"\.ffn_norm\.", target_patterns=".layer_norm2."),
+        ],
+        # Scoped to the text model: its `self_attn.{q,k,v,o}_proj` targets also exist in the vision tower.
+        "Molmo3TextModel": [
+            WeightRenaming(source_patterns=r"\.attn_norm\.", target_patterns=".input_layernorm."),
+            WeightRenaming(source_patterns=r"\.ff_norm\.", target_patterns=".post_attention_layernorm."),
+            WeightRenaming(source_patterns=r"\.q_norm\.", target_patterns=".self_attn.q_norm."),
+            WeightRenaming(source_patterns=r"\.k_norm\.", target_patterns=".self_attn.k_norm."),
+            WeightConverter(
+                source_patterns="att_proj.weight",
+                target_patterns=["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Split(dim=0)],
+            ),
+            WeightRenaming(source_patterns=r"\.attn_out\.", target_patterns=".self_attn.o_proj."),
+            WeightRenaming(source_patterns=r"\.ff_out\.", target_patterns=".mlp.down_proj."),
+            WeightConverter(
+                source_patterns="ff_proj.weight",
+                target_patterns=["mlp.up_proj.weight", "mlp.gate_proj.weight"],
+                operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns=["wte.embedding", "wte.new_embedding"],
+                target_patterns="embed_tokens.weight",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
         "Emu3Model": [
             WeightRenaming(source_patterns=r"^text_model.model", target_patterns="text_model"),
         ],
@@ -1239,6 +1423,7 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(
                 source_patterns=r"action_time_mlp_out", target_patterns="embed_action_time.action_time_mlp_out"
             ),
+            WeightRenaming(source_patterns=r"^time_mlp_(in|out)", target_patterns=r"embed_action_time.time_mlp_\1"),
             WeightRenaming(source_patterns=r"^paligemma_with_expert.paligemma.model", target_patterns="model.vlm"),
             WeightRenaming(source_patterns=r"^paligemma_with_expert.gemma_expert.model", target_patterns="model.dit"),
             # Weight on the hub have only `lm_head` saved, but PI0 doesn't create any lm-head initialized!
@@ -1296,7 +1481,9 @@ def _build_checkpoint_conversion_mapping():
                 "encoder.layer.*.attention.self.rotary_embeddings.inv_freq",
                 "rotary_embeddings.inv_freq",
             ),
+            WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq"),
         ],
+        "evolla": [WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq")],
         "dinov3_convnext": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
         "dinov3_vit": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
         "yolos": [
@@ -1318,6 +1505,18 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns="linear_attn.conv1d.weight",
                 operations=[Concatenate(dim=0)],
             ),
+        ],
+        "exaone": [
+            WeightRenaming(r"^transformer\.wte\.", "model.embed_tokens."),
+            WeightRenaming(r"^transformer\.h\.", "model.layers."),
+            WeightRenaming(r"^transformer\.ln_f\.", "model.norm."),
+            WeightRenaming(r"\.attn\.attention\.", ".self_attn."),
+            WeightRenaming(r"\.self_attn\.out_proj\.", ".self_attn.o_proj."),
+            WeightRenaming(r"\.ln_1\.", ".input_layernorm."),
+            WeightRenaming(r"\.ln_2\.", ".post_attention_layernorm."),
+            WeightRenaming(r"\.mlp\.c_fc_0\.", ".mlp.gate_proj."),
+            WeightRenaming(r"\.mlp\.c_fc_1\.", ".mlp.up_proj."),
+            WeightRenaming(r"\.mlp\.c_proj\.", ".mlp.down_proj."),
         ],
         "lara_mini": [
             WeightRenaming(source_patterns=r"linear_attn\.out_norm\.", target_patterns="linear_attn.norm."),
@@ -1514,6 +1713,27 @@ def _build_checkpoint_conversion_mapping():
                 target_patterns="feed_forward.experts.down_proj",
                 operations=[MergeModulelist(dim=0)],
             ),
+        ],
+        "liquid_codec": [
+            # released keys: backbones under `lfm.`, STFT ends at top level, quantizer projections under `fsq.`
+            WeightRenaming(source_patterns=r"^_frontend\.out\.", target_patterns="encoder.subsampler.out_proj."),
+            WeightRenaming(source_patterns=r"^_frontend\.(in_proj|conv)\.", target_patterns=r"encoder.subsampler.\1."),
+            WeightRenaming(source_patterns=r"^to_quantizer\.", target_patterns="encoder.output_proj."),
+            WeightRenaming(
+                source_patterns=r"^quantizer\.fsq\.project_in\.", target_patterns="encoder.quantizer_in_proj."
+            ),
+            WeightRenaming(
+                source_patterns=r"^quantizer\.fsq\.project_out\.", target_patterns="decoder.quantizer_out_proj."
+            ),
+            WeightRenaming(
+                source_patterns=r"^encoder\.lfm\.(layers|embedding_norm)\.", target_patterns=r"encoder.\1."
+            ),
+            WeightRenaming(
+                source_patterns=r"^decoder\.lfm\.(layers|embedding_norm)\.", target_patterns=r"decoder.\1."
+            ),
+            WeightRenaming(source_patterns=r"^decoder\.lin\.", target_patterns="decoder.head.linear."),
+            WeightRenaming(source_patterns=r"^from_quantizer\.", target_patterns="decoder.upsampler.proj."),
+            WeightRenaming(source_patterns=r"\.self_attn\.gate_proj\.", target_patterns=".self_attn.g_proj."),
         ],
         "ernie4_5_vl_moe": [
             # vision
@@ -2283,6 +2503,11 @@ def _build_checkpoint_conversion_mapping():
 
     mapping["kimi_k25"] += mapping["qwen2_moe"].copy()
 
+    mapping["minicpm5_moe"] = mapping["qwen2_moe"].copy()
+    mapping["minicpm5_moe"].append(
+        WeightRenaming(source_patterns="self_attn.q_proj", target_patterns="self_attn.q_gate_proj")
+    )
+
     # The pp_doclayout_v4-specific reading order renames are defined in the mapping literal above; it also
     # inherits the shared RT-DETR renames, like its PP-DocLayoutV2/V3 siblings.
     mapping["pp_doclayout_v4"] += mapping["rt_detr"].copy()
@@ -2308,6 +2533,24 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj."),
         WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
     ]
+
+    mapping["sarvam_moe"] = mapping["qwen2_moe"].copy()
+    mapping["sarvam_moe"] += [
+        WeightRenaming(r"^model\.word_embeddings\.", "model.embed_tokens."),
+        WeightRenaming(r"\.attention\.", ".self_attn."),
+        # GQA, so the fused rows `[q|k|v]` are split by each target's size
+        WeightConverter(
+            source_patterns="query_key_value",
+            target_patterns=["q_proj", "k_proj", "v_proj"],
+            operations=[Split(dim=0)],
+        ),
+        WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj."),
+        WeightRenaming(r"\.self_attn\.query_layernorm\.", ".self_attn.q_norm."),
+        WeightRenaming(r"\.self_attn\.key_layernorm\.", ".self_attn.k_norm."),
+        WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
+    ]
+    # Param2Moe checkpoints use the same original names as SarvamMoE
+    mapping["param2moe"] = mapping["sarvam_moe"].copy()
 
     mapping["ernie4_5_moe"] = mapping["qwen2_moe"].copy()
     mapping["ernie4_5_moe"] += [
@@ -2341,6 +2584,7 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming("post_attn_norm", "post_self_attn_layernorm"),
         WeightRenaming("post_ffn_norm", "post_mlp_layernorm"),
     ]
+    mapping["kolibri1_1"] = mapping["kolibri1"].copy()
 
     mapping["mimo_v2_flash"] = mapping["qwen2_moe"].copy()
     mapping["mimo_v2_flash"] += [
@@ -2400,15 +2644,27 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(source_patterns=r"\.input_proj\.", target_patterns=r".eh_proj."),
         WeightRenaming(source_patterns=r"^chain_norm\.", target_patterns=r"shared_post_norm."),
         WeightRenaming(source_patterns=r"layers\.(\d+)\.transformer_block\.", target_patterns=r"layers.\1.mtp_block."),
+        # Ernie 4.5 MoE checkpoint layout: each part of MTP layer `k` is stored as `mtp_{part}.{k}`, and the
+        # base model's final `norm` (renamed below) is the post-norm of the MTP layer
+        WeightRenaming(source_patterns=r"^mtp_block\.(\d+)\.", target_patterns=r"layers.\1.mtp_block."),
+        WeightRenaming(source_patterns=r"^mtp_emb_norm\.(\d+)\.", target_patterns=r"layers.\1.enorm."),
+        WeightRenaming(source_patterns=r"^mtp_hidden_norm\.(\d+)\.", target_patterns=r"layers.\1.hnorm."),
+        WeightRenaming(source_patterns=r"^mtp_linear_proj\.(\d+)\.", target_patterns=r"layers.\1.eh_proj."),
         # Mellum checkpoint layout: single MTP layer with `fc`, `pre_fc_norm_*` and `norm` stored one level up.
         WeightRenaming(
-            source_patterns=r"^layers\.(\d+)\.(?!(?:mtp_block|enorm|hnorm|eh_proj|post_norm)\.)",
+            source_patterns=r"^layers\.(\d+)\.(?!(?:mtp_block|enorm|hnorm|eh_proj|e_proj|h_proj|hyper_connection_mixer|post_norm)\.)",
             target_patterns=r"layers.\1.mtp_block.",
         ),
         WeightRenaming(source_patterns=r"^fc\.", target_patterns="layers.0.eh_proj."),
         WeightRenaming(source_patterns=r"^pre_fc_norm_embedding\.", target_patterns="layers.0.enorm."),
         WeightRenaming(source_patterns=r"^pre_fc_norm_hidden\.", target_patterns="layers.0.hnorm."),
         WeightRenaming(source_patterns=r"^norm\.", target_patterns="layers.0.post_norm."),
+        # Qwen4 checkpoint layout: separate embedding and hidden-state projections and a dedicated hyper-connection (HC) mixer
+        WeightRenaming(source_patterns=r"^fc_embedding\.", target_patterns="layers.0.e_proj."),
+        WeightRenaming(source_patterns=r"^fc_hidden\.", target_patterns="layers.0.h_proj."),
+        WeightRenaming(
+            source_patterns=r"^hyper_connection_mixer\.", target_patterns="layers.0.hyper_connection_mixer."
+        ),
     ]
 
     mapping["kimi_linear"] = [
@@ -2630,6 +2886,62 @@ def _build_checkpoint_conversion_mapping():
         ),
     ]
 
+    mapping["inkling2_loop"] = mapping["inkling2"].copy()
+    # Temporary: the original Inkling2Loop checkpoints store NVFP4 and MXFP8 experts. They are dequantized on load and
+    # replace the Inkling2 expert transforms, which keep MXFP8 experts quantized.
+    inkling2_loop_experts = [
+        WeightConverter(
+            source_patterns=[
+                r"mlp\.experts\.w13_weight",
+                r"mlp\.experts\.w13_weight_scale",
+                r"mlp\.experts\.w13_weight_amax",
+                r"mlp\.experts\.w13_weight_outer_scale_denominator",
+            ],
+            target_patterns=r"mlp.experts.gate_up_proj",
+            operations=[Inkling2LoopDequantizeExperts(), Interleave(dim=1)],
+        ),
+        WeightConverter(
+            source_patterns=[
+                r"mlp\.experts\.w2_weight",
+                r"mlp\.experts\.w2_weight_scale",
+                r"mlp\.experts\.w2_weight_amax",
+                r"mlp\.experts\.w2_weight_outer_scale_denominator",
+            ],
+            target_patterns=r"mlp.experts.down_proj",
+            operations=[Inkling2LoopDequantizeExperts()],
+        ),
+    ]
+    inkling2_text = [
+        transform
+        for transform in mapping["inkling2_text"]
+        if not transform._original_source_patterns[0].startswith(r"mlp\.experts\.w")
+    ]
+    mapping["inkling2_loop_text"] = [
+        WeightRenaming(source_patterns=r"controllers\.attn\.", target_patterns=r"q_message_gate."),
+        WeightRenaming(source_patterns=r"controllers\.k\.", target_patterns=r"k_message_gate."),
+        WeightRenaming(source_patterns=r"controllers\.v\.", target_patterns=r"v_message_gate."),
+        WeightRenaming(source_patterns=r"controllers\.mlp\.", target_patterns=r"mlp_message_gate."),
+        WeightRenaming(
+            source_patterns=r"_message_gate\.down_weight", target_patterns=r"_message_gate.down_proj.weight"
+        ),
+        WeightRenaming(
+            source_patterns=r"_message_gate\.gain_weight", target_patterns=r"_message_gate.message_gate_proj.weight"
+        ),
+        WeightRenaming(
+            source_patterns=r"_message_gate\.forget_weight", target_patterns=r"_message_gate.forget_gate_proj.weight"
+        ),
+        # The original checkpoint stores two (2 * num_loop_layers, hidden_size) query parameters:
+        # - middle_cycle_cross_pass_queries: the query and mlp queries of each loop layer
+        # - middle_cycle_cross_pass_kv_queries: the key and value queries of each loop layer
+        # We merge them into a single (num_loop_layers, 4, hidden_size) query param.
+        WeightConverter(
+            source_patterns=[r"middle_cycle_cross_pass_queries", r"middle_cycle_cross_pass_kv_queries"],
+            target_patterns=r"message_input.query",
+            operations=[Inkling2LoopMergeMessageQueries()],
+        ),
+        *inkling2_loop_experts,
+    ] + inkling2_text
+
     for model_type, base_pattern in _MODEL_TO_CONVERSION_PATTERN.items():
         if model_type in mapping:
             continue
@@ -2788,6 +3100,18 @@ def get_model_conversion_mapping(
         # be reachable so their base transforms are picked up and scoped.
         if not found_via_class and model_type:
             seen_identifiers[model_type].append(module_name)
+
+    # WeightConverter matching stops at the first matching source pattern, so
+    # conflicting converters must fail fast instead of being appended.
+    # TODO: allow compatible fusions mentioned https://github.com/huggingface/transformers/pull/45041#discussion_r3028989716
+    collected_source_patterns = {tuple(transform.source_patterns) for transform in weight_conversions}
+    for fusion_transform in get_fusion_weight_transforms(model):
+        if tuple(fusion_transform.source_patterns) in collected_source_patterns:
+            raise ValueError(
+                f"The fused modules of {type(model).__name__} conflict with its conversion mapping for source "
+                f"patterns {fusion_transform.source_patterns}."
+            )
+        weight_conversions.append(fusion_transform)
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))

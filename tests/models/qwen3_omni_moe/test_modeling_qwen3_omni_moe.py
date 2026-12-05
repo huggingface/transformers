@@ -707,27 +707,29 @@ class Qwen3OmniModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         cls.model = None
         cls.offload_dir = None
 
+    @staticmethod
+    def get_max_memory():
+        # A 70% per-GPU max_memory cap reserves headroom for the MergeModulelist temporary
+        # buffer used when stacking MoE expert weights during from_pretrained.
+        n = backend_device_count(torch_device)
+        if n > 0 and torch_device != "cpu":
+            torch_accel = getattr(torch, torch_device)
+            per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+            max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+            max_memory["cpu"] = f"{int(get_cpu_ram_total_gib())}GiB"
+        else:
+            max_memory = None
+        return max_memory
+
     @classmethod
     def get_model(cls):
         if cls.model is None:
             cls.offload_dir = tempfile.TemporaryDirectory()
-            # A 70% per-GPU max_memory cap reserves headroom for the MergeModulelist temporary
-            # buffer used when stacking MoE expert weights during from_pretrained.
-            n = backend_device_count(torch_device)
-            if n > 0 and torch_device != "cpu":
-                torch_accel = getattr(torch, torch_device)
-                per_device = int(
-                    min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3
-                )
-                max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
-                max_memory["cpu"] = f"{int(get_cpu_ram_total_gib())}GiB"
-            else:
-                max_memory = None
             cls.model = Qwen3OmniMoeForConditionalGeneration.from_pretrained(
                 "Qwen/Qwen3-Omni-30B-A3B-Instruct",
                 dtype=torch.bfloat16,
                 device_map="auto",
-                max_memory=max_memory,
+                max_memory=cls.get_max_memory(),
                 offload_folder=cls.offload_dir.name,
             )
         return cls.model
@@ -1064,11 +1066,15 @@ class Qwen3OmniModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     @require_torch_accelerator
     @pytest.mark.flash_attn_test
     def test_small_model_integration_test_batch_flashatt2(self):
+        offload_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(offload_dir.cleanup)
         model = Qwen3OmniMoeForConditionalGeneration.from_pretrained(
             "Qwen/Qwen3-Omni-30B-A3B-Instruct",
             dtype=torch.bfloat16,
             attn_implementation="flash_attention_2",
             device_map="auto",
+            max_memory=self.get_max_memory(),
+            offload_folder=offload_dir.name,
         )
         text = self.processor.apply_chat_template(self.messages, tokenize=False, add_generation_prompt=True)
         inputs = self.processor(
@@ -1081,9 +1087,12 @@ class Qwen3OmniModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         output = model.generate(**inputs, thinker_temperature=0, thinker_do_sample=False, return_audio=False)
 
+        # NOTE: the answer is not a correct description of the inputs (the image shows a Labrador): the synthetic test
+        # assets (#48589) replaced the original Qwen demo audio/image, and the image is downscaled to 56x56 pixels
+        # (`max_pixels` in `setUp`). The SDPA path gives the same answer, so this is not a flash attention issue.
         EXPECTED_DECODED_TEXT = Expectations({
             ("cuda", None): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog appears to be a Labrador Retriever.",
-            ("cuda", (8, 6)): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
+            ("cuda", (8, 6)): "user\nWhat's that sound and what kind of dog is this?\nassistant\nBased on the audio and visual information, here is a breakdown of what you're hearing and seeing:\n\n*   **The Sound:** The sound you hear is a **dog bark**. It is a single, sharp, and high-pitched bark, characteristic of a small dog.\n\n*   **The Dog:** The dog in the image is a **Golden Retriever**. This is identifiable by its classic features, including its golden-colored, medium-length coat, friendly expression, and sturdy build.",
             ("rocm", (9, 4)): "system\nYou are a helpful assistant.\nuser\nWhat's that sound and what kind of dog is this?\nassistant\nThe sound is glass shattering, and the dog is a Labrador Retriever.",
         }).get_expectation()  # fmt: skip
 
