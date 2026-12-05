@@ -746,7 +746,7 @@ def _post_process_for_mask_generation(rle_masks, iou_scores, mask_boxes, amg_cro
 
     keep_by_nms = batched_nms(
         boxes=mask_boxes.float(),
-        scores=iou_scores,
+        scores=iou_scores.float(),
         idxs=torch.zeros(mask_boxes.shape[0]),
         iou_threshold=amg_crops_nms_thresh,
     )
