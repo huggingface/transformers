@@ -110,6 +110,18 @@ class GlmMoeDsaConfig(PreTrainedConfig):
     if "layers.*.mlp.experts" in base_model_tp_plan:
         # [scratch, bench only] under expert parallelism the routed experts' partial sums are reduced by the block too
         base_model_ep_plan = {**base_model_ep_plan, "layers.*.mlp.experts": "ep_dispatch_experts_partial"}
+    if os.environ.get("HF_TP_EXPERTS", "0") == "1":
+        # [scratch, bench only] The routed experts sharded inside every expert, the plan of before #50897 and what
+        # vLLM does under TP: a rank holds `moe_intermediate_size / tp_size` of every expert and computes a partial
+        # output, so every rank has the same load. For runs without expert parallelism.
+        base_model_tp_plan = {
+            **base_model_tp_plan,
+            "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
+            "layers.*.mlp.experts.down_proj": "rowwise",
+            "layers.*.mlp.experts": (
+                "moe_tp_experts_partial" if "layers.*.mlp.experts" in base_model_tp_plan else "moe_tp_experts"
+            ),
+        }
 
     attribute_map = {"num_local_experts": "n_routed_experts"}
 
