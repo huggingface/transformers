@@ -26,7 +26,6 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
-from ...integrations.linear_attention_packed import supports_varlen, varlen_causal_conv1d_forward
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...utils import (
@@ -103,7 +102,6 @@ def causal_conv1d_fn(
 
 
 @use_kernel_forward_from_hub("causal_conv1d_forward")
-@supports_varlen(varlen_causal_conv1d_forward)
 def causal_conv1d_forward(
     conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,
@@ -666,7 +664,7 @@ class MambaBlock(GradientCheckpointingLayer):
         if self.residual_in_fp32:
             residual = residual.to(torch.float32)
 
-        hidden_states = self.mixer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        hidden_states = self.mixer(hidden_states, cache=cache, attention_mask=attention_mask)
         hidden_states = residual + hidden_states
         return hidden_states
 
@@ -822,7 +820,6 @@ class MambaModel(MambaPreTrainedModel):
                 hidden_states,
                 cache=cache,
                 attention_mask=attention_mask,
-                **kwargs,
             )
 
             if output_hidden_states:
@@ -927,7 +924,6 @@ class MambaForCausalLM(MambaPreTrainedModel, GenerationMixin):
             return_dict=return_dict,
             use_cache=use_cache,
             attention_mask=attention_mask,
-            **kwargs,
         )
 
         hidden_states = mamba_outputs[0]
