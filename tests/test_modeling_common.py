@@ -607,19 +607,19 @@ def _test_eager_matches_batched_and_grouped_inference(self, name, dtype):
         }
 
         # sonicmoe and deepgemm do not yet support post-expert norms
-        has_post_expert_norm_attribute = any(
-            getattr(module, "has_post_expert_norm", False) for module in model.modules()
+        has_post_expert_norm = any(
+            hasattr(module, "post_expert_norm") for module in model.modules()
         )
 
         # `is_sonicmoe_loadable` checks for `kernels`, a Hopper+ GPU and the `nvidia-cutlass-dsl` / `apache-tvm-ffi`
         # build dependencies, so the kernel is only exercised where it can actually be loaded
-        if dtype != torch.float32 and is_sonicmoe_loadable() and not has_post_expert_norm_attribute:
+        if dtype != torch.float32 and is_sonicmoe_loadable() and not has_post_expert_norm:
             # we also need nvidia-cutlass-dsl and apache-tvm-ffi
             mocks["sonicmoe"] = Mock(wraps=sonicmoe_experts_forward)
             implementations.append("sonicmoe")
 
         # `is_deepgemm_loadable` checks for kernels availibility and NVCC version
-        if dtype == torch.bfloat16 and is_deepgemm_loadable() and not has_post_expert_norm_attribute:
+        if dtype == torch.bfloat16 and is_deepgemm_loadable() and not has_post_expert_norm:
             # DeepGEMM BF16 grouped forward requires Hopper+, a new-enough nvcc toolkit, and bf16 hidden states
             mocks["deepgemm"] = Mock(wraps=deepgemm_bf16_experts_forward)
             implementations.append("deepgemm")
