@@ -463,7 +463,8 @@ class FIFOScheduler(Scheduler):
         # 917 -> 774 tok/s when they went apart too)
         if prefills_apart >= 0 and priority_states and second_priority_states:
             waiting_tokens = sum(len(state.remaining_prefill_tokens) for state in second_priority_states)
-            if waiting_tokens >= token_budget:
+            # gap3-mtpa: never with CB_MTP_ASYNC, whose varlen batches cannot hold a request with a step in flight
+            if waiting_tokens >= token_budget and not _MTP_ASYNC:
                 prefills_apart = -1
         if prefills_apart >= 0 and priority_states and second_priority_states:
             if self._proto_decode_only_batches >= prefills_apart:
