@@ -1381,7 +1381,9 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
         patch_index = torch.arange(num_patches) + torch.repeat_interleave(image_ids, patches_per_image)
         patch_index = patch_index.to(device, non_blocking=True)
 
-        pixel_values = pixel_values.to(self.embeddings.patch_embedding.weight.dtype)
+        # A quantized patch embedding stores its weight as `uint8`, and casting the pixels to it would truncate them
+        if (target_dtype := self.embeddings.patch_embedding.weight.dtype).is_floating_point:
+            pixel_values = pixel_values.to(target_dtype)
         hidden_states = self.embeddings(pixel_values, patch_grid_thw, patch_index, **kwargs)
         hidden_states = self.pre_layernorm(hidden_states)
 
