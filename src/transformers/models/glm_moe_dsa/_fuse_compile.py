@@ -375,6 +375,8 @@ def applies(model, hidden_states, cache, kwargs) -> bool:
 
     if not (m._PROTO_SPARSE_MLA and m._PROTO_PER_QUERY_INDEXER and m._PROTO_INDEXER_SKIP):
         return False
+    if torch.compiler.is_compiling():
+        return False  # a forward that CB compiles as a whole keeps the regular layer loop
     if cache is None or not hasattr(cache, "layer_to_allocator") or "read_index" not in kwargs:
         return False
     if model.training or torch.is_grad_enabled():
