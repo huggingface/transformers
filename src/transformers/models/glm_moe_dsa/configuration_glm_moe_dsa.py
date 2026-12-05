@@ -18,6 +18,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
@@ -72,6 +74,29 @@ class GlmMoeDsaConfig(PreTrainedConfig):
         "layers.*.mlp.up_proj": "colwise",
         "layers.*.mlp.down_proj": "rowwise",
     }
+    # On by default: GLM-5.3 TP4 + EP4 B300, 64 prompts of 8k tokens -> 256, 478.7 -> 520.6 tok/s (prefill steps 438 ->
+    # 394 ms, decode steps of 64 requests 39.8 -> 38.3 ms)
+    if os.environ.get("HF_TP_SINGLE_MLP_ALL_REDUCE", "1") == "1":
+        # [gap prototype] One all-reduce per MLP block: the routed experts, the shared experts and the dense MLP keep
+        # their partial sums, the block's output is all-reduced once (2 all-reduces per layer instead of 3).
+        base_model_tp_plan = {
+            **base_model_tp_plan,
+            "layers.*.mlp.experts": "replicated_partial",
+            "layers.*.mlp.shared_experts.down_proj": "rowwise_partial",
+            "layers.*.mlp.down_proj": "rowwise_partial",
+            "layers.*.mlp": "all_reduce",
+        }
+    if os.environ.get("HF_TP_ALL_REDUCE", "nccl") == "flashinfer_fused":
+        # [gap2 prototype] The attention and MLP blocks keep their partial sums: the decoder layer reduces them
+        # together with the residual add and the RMSNorm that follow (`tp_all_reduce_add_rms_norm`).
+        base_model_tp_plan = {
+            **base_model_tp_plan,
+            "layers.*.self_attn.o_proj": "rowwise_partial",
+            "layers.*.mlp.experts": "replicated_partial",
+            "layers.*.mlp.shared_experts.down_proj": "rowwise_partial",
+            "layers.*.mlp.down_proj": "rowwise_partial",
+        }
+        base_model_tp_plan.pop("layers.*.mlp", None)
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
         "layers": (["hidden_states", "attention_mask"], ["hidden_states"]),
@@ -82,6 +107,21 @@ class GlmMoeDsaConfig(PreTrainedConfig):
         "layers.*.mlp.experts.down_proj": "grouped_gemm",
         "layers.*.mlp.experts": "ep_dispatch_experts",
     }
+    if "layers.*.mlp.experts" in base_model_tp_plan:
+        # [scratch, bench only] under expert parallelism the routed experts' partial sums are reduced by the block too
+        base_model_ep_plan = {**base_model_ep_plan, "layers.*.mlp.experts": "ep_dispatch_experts_partial"}
+    if os.environ.get("HF_TP_EXPERTS", "0") == "1":
+        # [scratch, bench only] The routed experts sharded inside every expert, the plan of before #50897 and what
+        # vLLM does under TP: a rank holds `moe_intermediate_size / tp_size` of every expert and computes a partial
+        # output, so every rank has the same load. For runs without expert parallelism.
+        base_model_tp_plan = {
+            **base_model_tp_plan,
+            "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
+            "layers.*.mlp.experts.down_proj": "rowwise",
+            "layers.*.mlp.experts": (
+                "moe_tp_experts_partial" if "layers.*.mlp.experts" in base_model_tp_plan else "moe_tp_experts"
+            ),
+        }
 
     attribute_map = {"num_local_experts": "n_routed_experts"}
 

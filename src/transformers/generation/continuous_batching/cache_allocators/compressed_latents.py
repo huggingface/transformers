@@ -12,11 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import torch
 
 from ....configuration_utils import PreTrainedConfig
 from .cache_pool import CachePool
 from .full_attention import FullAttentionCacheAllocator
+
+
+# PROTOTYPE of the engine work package (bench only, off by default). CB_PROTO_MLA_BLOCK_TABLE=1: decode batches of MLA
+# allocators use the block table (no read index, no mask work, graph key independent of the context of the batch). Only
+# valid with a model whose attention reads the cache rows through the block table (the GLM prototype in this tree).
+# "check" also recomputes, outside the captured step, the rows the attention will compute from the uploaded block table
+# and asserts they are the allocator's own read and write indices.
+_PROTO_MLA_BLOCK_TABLE = os.environ.get("CB_PROTO_MLA_BLOCK_TABLE", "0") in ("1", "check")
+_PROTO_MLA_BLOCK_TABLE_CHECK = os.environ.get("CB_PROTO_MLA_BLOCK_TABLE", "0") == "check"
+
+
+def mla_block_table_enabled(config: PreTrainedConfig) -> bool:
+    """[scratch] Whether MLA decode batches take the prototype block table path: with CB_PROTO_MLA_BLOCK_TABLE=1, and by
+    default for GLM-5.x (glm_moe_dsa), whose attention reads the cache through the block table (decode steps then
+    replay graphs keyed on the batch size, not on its context)."""
+    return _PROTO_MLA_BLOCK_TABLE or getattr(config, "model_type", None) == "glm_moe_dsa"
 
 
 class MLACacheAllocator(FullAttentionCacheAllocator):
@@ -27,8 +45,9 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
         [  (KV LATENT 0 | ROTATED KEY 0)  |  (KV LATENT 1 | ROTATED KEY 1)  |  ...  ]
     """
 
-    supports_block_table = False
+    supports_block_table = _PROTO_MLA_BLOCK_TABLE
     rows_per_token = 1  # A single row for the two latents of each token
+    index_head_dim = 0  # Width of the indexer keys cached after the latents, set by the subclass for indexed layers
 
     def __init__(
         self,
@@ -43,7 +62,14 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
         """Initializes the cache allocator for a group of MLA layers. The arguments are the ones of the parent class,
         `num_key_value_heads` is unused since the latents are cached before they are expanded to heads."""
         self.kv_lora_rank = config.kv_lora_rank
-        self.row_numel = config.kv_lora_rank + config.qk_rope_head_dim
+        # [scratch] DeepSeek-V2 / V3's absorbed attention (`integrations/_proto_mla_absorbed.py`) reads and writes the
+        # latents through the block table: every step goes through it, with graph keys free of the context lengths
+        if type(self) is MLACacheAllocator and getattr(config, "model_type", None) in ("deepseek_v2", "deepseek_v3"):
+            self.supports_block_table = os.environ.get("PROTO_MLA_ABSORB", "1") == "1"
+        elif mla_block_table_enabled(config):
+            self.supports_block_table = True
+        self.latents_numel = config.kv_lora_rank + config.qk_rope_head_dim
+        self.row_numel = self.latents_numel + self.index_head_dim
         self.cache_dtype = cache_dtype
         self._before_cache_tensor_init(
             index=index,
@@ -74,7 +100,10 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
         self._latent_token_views: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for i, layer_idx in enumerate(self.layer_indices):
             rows = self.cache_tensor[i * self.tokens_per_page :]
-            self._latent_token_views[layer_idx] = (rows[:, : self.kv_lora_rank], rows[:, self.kv_lora_rank :])
+            self._latent_token_views[layer_idx] = (
+                rows[:, : self.kv_lora_rank],
+                rows[:, self.kv_lora_rank : self.latents_numel],
+            )
 
     def update(
         self,
@@ -99,3 +128,68 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
     def get_cache_for_block_table(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns the K and V cache views for a block table update."""
         raise NotImplementedError("Not implemented for the MLA cache allocator")
+
+
+class IndexedMLACacheAllocator(MLACacheAllocator):
+    """Cache allocator for a group of MLA layers with a sparse attention indexer (DSA), which also cache the indexer
+    key of each token, after its two latents. The model caches the indexer keys through `update_compressed_states`,
+    right after the latents of the same layer, so they reuse the indices of that update.
+
+        [  (KV LATENT 0 | ROTATED KEY 0 | INDEXER KEY 0)  |  (KV LATENT 1 | ROTATED KEY 1 | INDEXER KEY 1)  |  ...  ]
+    """
+
+    layer_type = "indexed_attention"
+
+    def __init__(
+        self,
+        index: int,
+        config: PreTrainedConfig,
+        num_key_value_heads: int,
+        cache_dtype: torch.dtype,
+        page_size: int,
+        layer_indices: list[int],
+        allow_block_sharing: bool,
+    ) -> None:
+        """Initializes the cache allocator for a group of indexed MLA layers, with the parent class arguments."""
+        self.index_head_dim = config.index_head_dim
+        super().__init__(
+            index, config, num_key_value_heads, cache_dtype, page_size, layer_indices, allow_block_sharing
+        )
+        self._last_indices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def register_cache_tensor(
+        self, bytes_per_sector: int, non_trash_bytes: int, cache_tensor: torch.Tensor, pool: CachePool
+    ) -> None:
+        """Registers the cache tensor like the parent class, plus the per-layer views of the indexer keys."""
+        super().register_cache_tensor(bytes_per_sector, non_trash_bytes, cache_tensor, pool)
+        self._indexer_token_views: dict[int, torch.Tensor] = {
+            layer_idx: self.cache_tensor[i * self.tokens_per_page :, self.latents_numel :]
+            for i, layer_idx in enumerate(self.layer_indices)
+        }
+
+    def update(
+        self,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        layer_idx: int,
+        read_index: torch.Tensor,
+        write_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Updates the cache with the new latents of a layer like the parent class, and keeps its indices for the
+        indexer keys."""
+        self._last_indices[layer_idx] = (read_index, write_index)
+        return super().update(key_states, value_states, layer_idx, read_index, write_index)
+
+    def update_indexer(
+        self,
+        indexer_key_states: torch.Tensor,  # shape [seqlen_q, index_head_dim]
+        layer_idx: int,
+    ) -> torch.Tensor:
+        """Updates the cache with the new indexer keys of a layer, at the indices of its last update, and returns the
+        complete indexer keys (cached + new)."""
+        read_index, write_index = self._last_indices[layer_idx]
+        indexer_key_cache = self._indexer_token_views[layer_idx]
+        indexer_key_cache.index_copy_(0, write_index, indexer_key_states)
+        if read_index.numel() == 0:
+            return indexer_key_states
+        return torch.index_select(indexer_key_cache, 0, read_index)
