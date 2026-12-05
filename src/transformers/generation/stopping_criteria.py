@@ -17,6 +17,7 @@ logger = logging.get_logger(__name__)
 # We maintain a module-level cache of the embedding vectors for the stop string criterion
 # because they are slow to compute
 STOP_STRING_EMBEDDING_CACHE = OrderedDict()
+STOP_STRING_CLEAN_VOCAB_CACHE = OrderedDict()
 
 
 STOPPING_CRITERIA_INPUTS_DOCSTRING = r"""
@@ -274,9 +275,7 @@ class StopStringCriteria(StoppingCriteria):
             embedding_vec, max_valid_positions, max_valid_end_lens = STOP_STRING_EMBEDDING_CACHE[cache_key]
             STOP_STRING_EMBEDDING_CACHE.move_to_end(cache_key)
         else:
-            clean_token_list, clean_token_indices = self.clean_tokenizer_vocab(
-                tokenizer, stop_string_matching_mode=self._stop_string_matching_mode
-            )
+            clean_token_list, clean_token_indices = self._get_clean_vocab(token_list, token_indices, tokenizer)
             embedding_vec, max_valid_positions, max_valid_end_lens = self._stop_string_create_embedding_vec(
                 clean_token_list, clean_token_indices, self._stop_strings_for_matching
             )
@@ -288,6 +287,19 @@ class StopStringCriteria(StoppingCriteria):
             if len(STOP_STRING_EMBEDDING_CACHE) > 8:
                 STOP_STRING_EMBEDDING_CACHE.popitem(last=False)  # Pop from the start, the least recently used item
         return embedding_vec, max_valid_positions, max_valid_end_lens
+
+    def _get_clean_vocab(self, token_list, token_indices, tokenizer):
+        # Cleaning walks the whole vocab and doesn't depend on the stop strings, so it is cached on its own
+        cache_key = (token_list, token_indices, self._stop_string_matching_mode)
+        if cache_key in STOP_STRING_CLEAN_VOCAB_CACHE:
+            STOP_STRING_CLEAN_VOCAB_CACHE.move_to_end(cache_key)
+        else:
+            STOP_STRING_CLEAN_VOCAB_CACHE[cache_key] = self.clean_tokenizer_vocab(
+                tokenizer, stop_string_matching_mode=self._stop_string_matching_mode
+            )
+            if len(STOP_STRING_CLEAN_VOCAB_CACHE) > 2:
+                STOP_STRING_CLEAN_VOCAB_CACHE.popitem(last=False)
+        return STOP_STRING_CLEAN_VOCAB_CACHE[cache_key]
 
     @staticmethod
     def _get_stop_string_matching_mode(tokenizer):

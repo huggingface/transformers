@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from transformers import AutoTokenizer, is_torch_available
+from transformers import AutoTokenizer, PreTrainedTokenizerFast, is_torch_available
 from transformers.testing_utils import require_torch, torch_device
 
 from ..test_modeling_common import ids_tensor
@@ -34,7 +34,7 @@ if is_torch_available():
         StopStringCriteria,
         validate_stopping_criteria,
     )
-    from transformers.generation.stopping_criteria import STOP_STRING_EMBEDDING_CACHE
+    from transformers.generation.stopping_criteria import STOP_STRING_CLEAN_VOCAB_CACHE, STOP_STRING_EMBEDDING_CACHE
 
 
 @require_torch
@@ -325,6 +325,26 @@ class StoppingCriteriaTestCase(unittest.TestCase):
         self.assertIsNot(first.embedding_vec, updated.embedding_vec)
         self.assertEqual(len(STOP_STRING_EMBEDDING_CACHE), 2)
         STOP_STRING_EMBEDDING_CACHE.clear()
+
+    def test_stop_string_vocab_cleaned_once_per_tokenizer(self):
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+        vocab = {token: i for i, token in enumerate(["▁unk", "▁abcdef", "▁stop", "▁halt"])}
+        backend = Tokenizer(models.WordLevel(vocab, unk_token="▁unk"))
+        backend.pre_tokenizer = pre_tokenizers.Metaspace()
+        backend.decoder = decoders.Metaspace()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="▁unk")
+        STOP_STRING_EMBEDDING_CACHE.clear()
+        STOP_STRING_CLEAN_VOCAB_CACHE.clear()
+
+        with patch.object(
+            StopStringCriteria, "clean_tokenizer_vocab", wraps=StopStringCriteria.clean_tokenizer_vocab
+        ) as clean:
+            StopStringCriteria(tokenizer, ["stop"])
+            StopStringCriteria(tokenizer, ["halt"])
+
+        self.assertEqual(clean.call_count, 1)
+        self.assertEqual(len(STOP_STRING_EMBEDDING_CACHE), 2)
 
     def test_stop_string_matching_positions(self):
         stop_string = "stop"
