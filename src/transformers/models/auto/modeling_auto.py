@@ -615,6 +615,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("tapas", "TapasModel"),
         ("textnet", "TextNetModel"),
         ("time_series_transformer", "TimeSeriesTransformerModel"),
+        ("timeh2o", "TimeH2OModel"),
         ("timesfm", "TimesFmModel"),
         ("timesfm2_5", "TimesFm2_5Model"),
         ("timesformer", "TimesformerModel"),
@@ -2195,6 +2196,7 @@ MODEL_FOR_TIME_SERIES_REGRESSION_MAPPING_NAMES = OrderedDict(
 
 MODEL_FOR_TIME_SERIES_PREDICTION_MAPPING_NAMES = OrderedDict(
     [
+        ("timeh2o", "TimeH2OModelForPrediction"),
         ("timesfm", "TimesFmModelForPrediction"),
         ("timesfm2_5", "TimesFm2_5ModelForPrediction"),
     ]
