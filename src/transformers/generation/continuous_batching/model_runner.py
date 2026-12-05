@@ -232,12 +232,10 @@ class ModelRunner:
         if use_cuda_graph:
             if device_io.sampling_buffers is None:
                 device_io.sampling_buffers = torch.empty(
-                    (4, device_io.max_requests_per_batch),
-                    dtype=torch.int64,
-                    device=logits_indices.device,
+                    4 * device_io.max_requests_per_batch, dtype=torch.int64, device=logits_indices.device
                 )
 
-            packed = device_io.sampling_buffers.view(-1)[: host_metadata.numel()]
+            packed = device_io.sampling_buffers[: host_metadata.numel()]
             # This copy occurs on the compute stream outside capture.
             # The source tensor is never mutated after submission.
             packed.copy_(host_metadata, non_blocking=True)
@@ -247,9 +245,7 @@ class ModelRunner:
         else:
             packed = host_metadata.to(logits_indices.device, non_blocking=True)
 
-        metadata = packed.split((num_seeded, num_unseeded, num_seeded, num_seeded))
-
-        return seeded_requests, metadata
+        return seeded_requests, packed.split((num_seeded, num_unseeded, num_seeded, num_seeded))
 
     def _get_forward_fn(self, use_block_table: bool) -> tuple[Callable, bool]:
         """Helper function to get the appropriate forward function based on the block table and compile behavior."""
