@@ -23,7 +23,7 @@ from transformers.generation.configuration_utils import ContinuousBatchingConfig
 
 from ...utils import get_available_devices
 from .cache import PagedAttentionCache
-from .cache_allocators import FULL_ATTENTION, SLIDING_ATTENTION
+from .cache_allocators import FULL_ATTENTION, INDEXED_ATTENTION, SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .requests import TMP_TOKEN_ID, FutureRequestState
 from .utils import (
@@ -174,6 +174,9 @@ class ContinuousBatchingIOs:
             self.cumulative_seqlens_k["full_attention"] = full_attention_cumulative_seqlens_k
         if SLIDING_ATTENTION in self.cache.cache_allocators:
             self.cumulative_seqlens_k["sliding_attention"] = sliding_attention_cumulative_seqlens_k
+        # Indexed attention layers read their keys like full attention ones, the indexer only narrows the attention
+        if INDEXED_ATTENTION in self.cache.cache_allocators:
+            self.cumulative_seqlens_k["indexed_attention"] = full_attention_cumulative_seqlens_k
 
         # Output tensor and scalars
         num_output_rows = 2 if self.return_logprobs else 1
@@ -557,8 +560,13 @@ class ContinuousBatchingIOs:
                 k_len = kv_size if use_padding else self.total_seqlen_k[layer_type]
                 kwargs["attention_mask"][layer_type] = self.attention_mask[layer_type][..., :q_size, :k_len]
 
-        # The masking utils expect a single tensor if the model has only one layer type
-        if len(self.cumulative_seqlens_k.keys()) == 1 and self.attention_mask is not None:
+        # The masking utils expect a single tensor if the model has only one layer type. Indexed attention models take a
+        # dict, otherwise they build the indexer mask themselves
+        if (
+            len(self.cumulative_seqlens_k.keys()) == 1
+            and self.attention_mask is not None
+            and INDEXED_ATTENTION not in self.cumulative_seqlens_k
+        ):
             kwargs["attention_mask"] = kwargs["attention_mask"].popitem()[1]  # type: ignore
 
         return kwargs
