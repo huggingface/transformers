@@ -94,6 +94,16 @@ def _pad(items, key, padding_value, padding_side):
         if dim == 1:
             # We have a list of 1-dim torch tensors, which can be stacked without padding
             return torch.cat([item[key] for item in items], dim=0)
+        if (key == "pixel_values" and dim == 5) or (key == "pixel_attention_mask" and dim == 4):
+            max_patches = max(item[key].shape[1] for item in items)
+            padding = (0, 0) * (dim - 2)
+            return torch.cat(
+                [
+                    torch.nn.functional.pad(item[key], padding + (0, max_patches - item[key].shape[1]))
+                    for item in items
+                ],
+                dim=0,
+            )
         if key in ["pixel_values", "image"]:
             # This is probable image so padding shouldn't be necessary
             # B, C, H, W

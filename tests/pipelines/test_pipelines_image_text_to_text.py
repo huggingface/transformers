@@ -49,6 +49,74 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
     model_mapping = MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING
 
     @require_torch
+    @require_torchvision
+    @slow
+    def test_variable_image_crops_real_photo(self):
+        import torch
+
+        from transformers.pipelines.base import pad_collate_fn
+        from transformers.pipelines.image_text_to_text import Chat
+
+        pipe = pipeline(
+            "image-text-to-text",
+            model="HuggingFaceTB/SmolVLM2-256M-Video-Instruct",
+            device=0 if torch.cuda.is_available() else -1,
+            dtype=torch.float16 if torch.cuda.is_available() else torch.float32,
+        )
+        photo = Image.open("./tests/fixtures/tests_samples/COCO/000000039769.png").convert("RGB")
+        sizes = ((768, 600), (277, 233), (1024, 256), (256, 1024), (640, 386))
+        chats = [
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": photo.resize(size)},
+                        {"type": "text", "text": "Describe the photograph."},
+                    ],
+                }
+            ]
+            for size in sizes
+        ]
+        inputs = [pipe.preprocess(Chat(c)) for c in chats]
+        pairs = [
+            (i, j)
+            for i in range(len(chats))
+            for j in range(i + 1, len(chats))
+            if inputs[i]["pixel_values"].shape[1] != inputs[j]["pixel_values"].shape[1]
+        ]
+        self.assertTrue(pairs, "No variable-crop pair found")
+
+        for i, j in (pairs[0], pairs[0][::-1]):
+            reference = pipe.processor.apply_chat_template(
+                [chats[i], chats[j]],
+                tokenize=True,
+                padding=True,
+                add_generation_prompt=True,
+                return_dict=True,
+                return_tensors="pt",
+            ).to(device=pipe.model.device, dtype=pipe.dtype)
+            collated = pad_collate_fn(pipe.tokenizer, pipe.image_processor)([inputs[i], inputs[j]])
+            for key in ("pixel_values", "pixel_attention_mask"):
+                torch.testing.assert_close(collated[key].to(reference[key].device), reference[key])
+            with torch.inference_mode():
+                expected = pipe.model.generate(**reference, max_new_tokens=1, do_sample=False).cpu()
+            outputs = pipe(
+                text=[chats[i], chats[j]],
+                batch_size=2,
+                max_new_tokens=1,
+                generate_kwargs={"do_sample": False},
+                return_tensors=True,
+            )
+            self.assertEqual(len(outputs), 2)
+            for n, output in enumerate(outputs):
+                torch.testing.assert_close(
+                    torch.as_tensor(output[0]["generated_token_ids"]).cpu().flatten(),
+                    expected[n].flatten(),
+                    rtol=0,
+                    atol=0,
+                )
+
+    @require_torch
     def test_string_assistant_prefill_full_text(self):
         import copy
 
