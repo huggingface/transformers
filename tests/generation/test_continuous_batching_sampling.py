@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import queue
+import threading
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -21,6 +24,13 @@ from transformers.utils import is_torch_available
 if is_torch_available():
     import torch
 
+    from transformers import (
+        ContinuousBatchingConfig,
+        GenerationConfig,
+        LlamaConfig,
+        LlamaForCausalLM,
+    )
+    from transformers.generation.continuous_batching.continuous_api import ContinuousBatchingManager
     from transformers.generation.continuous_batching.model_runner import ModelRunner
     from transformers.generation.continuous_batching.requests import FutureRequestState, RequestState
     from transformers.generation.continuous_batching.sampling import (
@@ -1257,6 +1267,472 @@ class RequestLocalModelRunnerTest(unittest.TestCase):
             )
 
         self.assertEqual(state.sampling_counter, 7)
+
+
+@unittest.skipUnless(is_torch_available(), "Test requires PyTorch")
+class RequestLocalAdmissionTest(unittest.TestCase):
+    def make_manager(self, prefix_sharing=False):
+        manager = ContinuousBatchingManager.__new__(ContinuousBatchingManager)
+
+        manager.is_tp_driver = True
+        manager._request_counter = 0
+        manager._request_lock = threading.Lock()
+        manager._wake_up_loop = threading.Event()
+        manager.input_queue = queue.Queue()
+        manager.num_return_sequences = 1
+        manager._use_prefix_sharing = prefix_sharing
+
+        manager.background_thread_status = SimpleNamespace(can_accept_new_requests=lambda: None)
+        manager.distributed_helper = SimpleNamespace(tp_size=1)
+        manager.generation_config = SimpleNamespace(
+            max_new_tokens=8,
+            eos_token_id=-1,
+        )
+        manager.model = SimpleNamespace(config=SimpleNamespace(eos_token_id=-1))
+        manager.continuous_batching_config = ContinuousBatchingConfig(
+            use_async_batching=False,
+            use_cuda_graph=False,
+        )
+
+        return manager
+
+    def test_single_request_seed_is_stored(self):
+        manager = self.make_manager()
+
+        request_id = manager.add_request(
+            [1, 2, 3],
+            sampling_seed=42,
+            temperature=0.7,
+        )
+
+        state = manager.input_queue.get_nowait()
+
+        self.assertEqual(state.request_id, request_id)
+        self.assertEqual(state.sampling_seed, 42)
+        self.assertEqual(state.sampling_counter, 0)
+        self.assertEqual(
+            state.logit_processor_kwargs,
+            {"temperature": 0.7},
+        )
+
+    def test_unseeded_request_default(self):
+        manager = self.make_manager()
+
+        manager.add_request([1, 2, 3])
+
+        state = manager.input_queue.get_nowait()
+
+        self.assertIsNone(state.sampling_seed)
+        self.assertEqual(state.sampling_counter, 0)
+        self.assertEqual(state.logit_processor_kwargs, {})
+
+    def test_seed_zero_is_not_treated_as_unseeded(self):
+        manager = self.make_manager()
+
+        manager.add_request([1, 2, 3], sampling_seed=0)
+
+        state = manager.input_queue.get_nowait()
+
+        self.assertEqual(state.sampling_seed, 0)
+
+    def test_batch_seed_alignment(self):
+        for prefix_sharing in (False, True):
+            with self.subTest(prefix_sharing=prefix_sharing):
+                manager = self.make_manager(prefix_sharing)
+
+                prompts = [[1, 2], [9, 8], [4, 5], [9, 8]]
+                seeds = [42, None, 0, 123]
+
+                request_ids = manager.add_requests(
+                    prompts,
+                    sampling_seeds=seeds,
+                )
+
+                actual = {}
+
+                for _ in prompts:
+                    state = manager.input_queue.get_nowait()
+
+                    actual[state.request_id] = (
+                        state.initial_tokens,
+                        state.sampling_seed,
+                    )
+
+                expected = dict(
+                    zip(
+                        request_ids,
+                        zip(prompts, seeds),
+                    )
+                )
+
+                self.assertEqual(actual, expected)
+
+    def test_default_batch_api(self):
+        manager = self.make_manager()
+
+        manager.add_requests([[1, 2], [3, 4]])
+
+        for _ in range(2):
+            state = manager.input_queue.get_nowait()
+            self.assertIsNone(state.sampling_seed)
+
+    def test_invalid_seed_rejected_before_admission(self):
+        manager = self.make_manager()
+
+        for seed in (True, 1.25, "42", 2**64, -(2**63) - 1):
+            with self.subTest(seed=seed):
+                with self.assertRaises(ValueError):
+                    manager.add_request(
+                        [1, 2],
+                        sampling_seed=seed,
+                    )
+
+        self.assertTrue(manager.input_queue.empty())
+        self.assertEqual(manager._request_counter, 0)
+        self.assertFalse(manager._wake_up_loop.is_set())
+
+    def test_full_batch_validation_precedes_admission(self):
+        manager = self.make_manager()
+
+        for seeds in ([42], [42, "invalid"], [42, 123, 456]):
+            with self.subTest(seeds=seeds):
+                with self.assertRaises(ValueError):
+                    manager.add_requests(
+                        [[1, 2], [3, 4]],
+                        sampling_seeds=seeds,
+                    )
+
+                self.assertTrue(manager.input_queue.empty())
+                self.assertEqual(manager._request_counter, 0)
+
+    def test_supported_seed_boundaries(self):
+        manager = self.make_manager()
+
+        seeds = [-(2**63), -1, 0, 2**63, 2**64 - 1]
+
+        manager.add_requests(
+            [[1, 2] for _ in seeds],
+            sampling_seeds=seeds,
+        )
+
+        for seed in seeds:
+            state = manager.input_queue.get_nowait()
+            self.assertEqual(state.sampling_seed, seed)
+
+    def test_seeded_multiple_return_sequences_rejected(self):
+        manager = self.make_manager()
+        manager.num_return_sequences = 2
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "num_return_sequences=1",
+        ):
+            manager.add_request(
+                [1, 2],
+                sampling_seed=42,
+            )
+
+        self.assertTrue(manager.input_queue.empty())
+
+    def test_seeded_tensor_parallelism_rejected(self):
+        manager = self.make_manager()
+        manager.distributed_helper.tp_size = 2
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "tensor parallelism",
+        ):
+            manager.add_request(
+                [1, 2],
+                sampling_seed=42,
+            )
+
+        self.assertTrue(manager.input_queue.empty())
+
+    def test_unsupported_execution_modes_rejected(self):
+        configurations = [
+            ContinuousBatchingConfig(
+                use_async_batching=True,
+                use_cuda_graph=False,
+            ),
+            ContinuousBatchingConfig(
+                use_async_batching=False,
+                use_cuda_graph=True,
+            ),
+            ContinuousBatchingConfig(
+                use_async_batching=False,
+                use_cuda_graph=(True, False),
+            ),
+            ContinuousBatchingConfig(
+                use_async_batching=False,
+                use_cuda_graph=(False, True),
+            ),
+        ]
+
+        for config in configurations:
+            manager = self.make_manager()
+            manager.continuous_batching_config = config
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "synchronous eager",
+            ):
+                manager.add_request(
+                    [1, 2],
+                    sampling_seed=42,
+                )
+
+            self.assertTrue(manager.input_queue.empty())
+
+    def test_unseeded_requests_keep_existing_modes(self):
+        manager = self.make_manager()
+
+        manager.num_return_sequences = 2
+        manager.distributed_helper.tp_size = 2
+        manager.continuous_batching_config.use_cuda_graph = True
+        manager.continuous_batching_config.use_async_batching = True
+
+        manager.add_request([1, 2])
+
+        state = manager.input_queue.get_nowait()
+
+        self.assertIsNone(state.sampling_seed)
+        self.assertEqual(state.num_children, 1)
+
+
+@unittest.skipUnless(is_torch_available(), "Test requires PyTorch")
+class RequestLocalSchedulerTest(unittest.TestCase):
+    def make_model(self):
+        # A genuine Llama model with controlled output logits.
+        # Zeroing the output projection makes the distribution
+        # exactly independent of numerical batch-shape effects.
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(2026)
+
+            config = LlamaConfig(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=256,
+                bos_token_id=1,
+                eos_token_id=2,
+                pad_token_id=0,
+                tie_word_embeddings=False,
+            )
+
+            config._attn_implementation = "sdpa"
+
+            model = LlamaForCausalLM(config).eval()
+
+            with torch.no_grad():
+                model.lm_head.weight.zero_()
+
+        return model
+
+    def run_manager(
+        self,
+        prompts,
+        seeds,
+        prefix_sharing=False,
+        max_batch_tokens=32,
+        max_new_tokens=8,
+    ):
+        model = self.make_model()
+
+        generation_config = GenerationConfig(
+            do_sample=True,
+            max_new_tokens=max_new_tokens,
+            eos_token_id=-1,
+            pad_token_id=0,
+            top_k=0,
+            top_p=1.0,
+            temperature=1.0,
+            num_return_sequences=1,
+        )
+
+        cb_config = ContinuousBatchingConfig(
+            use_cuda_graph=False,
+            use_async_batching=False,
+            default_compile_level=0,
+            auto_switch_to_flash=False,
+            page_size=16,
+            num_blocks=64,
+            max_batch_tokens=max_batch_tokens,
+            max_requests_per_batch=8,
+            max_blocks_per_request=0,
+            allow_block_sharing=prefix_sharing,
+            return_logprobs=True,
+            seed=999,
+        )
+
+        results = {}
+
+        with model.continuous_batching_context_manager(
+            generation_config=generation_config,
+            continuous_batching_config=cb_config,
+            warmup=False,
+            timeout=10,
+        ) as manager:
+            request_ids = manager.add_requests(
+                prompts,
+                sampling_seeds=seeds,
+            )
+
+            deadline = time.monotonic() + 30
+
+            while len(results) < len(request_ids):
+                if time.monotonic() >= deadline:
+                    self.fail("Timed out waiting for continuous batching results.")
+
+                output = manager.get_result(timeout=1)
+
+                if output is None:
+                    if not manager.is_running():
+                        self.fail("Continuous batching manager stopped unexpectedly.")
+                    continue
+
+                if output.is_finished():
+                    self.assertIsNone(
+                        output.error,
+                        msg=str(output.error),
+                    )
+                    results[output.request_id] = output
+
+        outputs = [results[key] for key in request_ids]
+
+        for output, prompt in zip(outputs, prompts):
+            self.assertEqual(output.prompt_ids, prompt)
+            self.assertEqual(len(output.generated_tokens), max_new_tokens)
+            self.assertEqual(len(output.logprobs), max_new_tokens)
+
+        return outputs
+
+    def expected_tokens(self, seed, count):
+        # Normalize the public seed to a signed int64 tensor.
+        seed = (seed + 2**63) % 2**64 - 2**63
+
+        seeds = torch.full(
+            (count,),
+            seed,
+            dtype=torch.int64,
+        )
+
+        counters = torch.arange(
+            count,
+            dtype=torch.int64,
+        )
+
+        probs = torch.full(
+            (count, 64),
+            1.0 / 64,
+            dtype=torch.float32,
+        )
+
+        return (
+            sample_request_local(
+                probs,
+                seeds,
+                counters,
+            )
+            .squeeze(-1)
+            .tolist()
+        )
+
+    def assert_matches_reference(self, output, seed):
+        expected = self.expected_tokens(
+            seed,
+            len(output.generated_tokens),
+        )
+
+        self.assertEqual(
+            output.generated_tokens,
+            expected,
+        )
+
+        expected_logprobs = torch.full(
+            (len(expected),),
+            -torch.log(torch.tensor(64.0)).item(),
+        )
+
+        torch.testing.assert_close(
+            torch.tensor(output.logprobs),
+            expected_logprobs,
+        )
+
+    def test_actual_scheduler_single_request(self):
+        outputs = self.run_manager(
+            prompts=[[1, 3, 4, 5]],
+            seeds=[42],
+        )
+
+        self.assert_matches_reference(outputs[0], 42)
+
+    def test_actual_scheduler_mixed_batch(self):
+        outputs = self.run_manager(
+            prompts=[
+                [1, 3, 4],
+                [1, 7, 8, 9],
+                [1, 11],
+            ],
+            seeds=[42, None, 123],
+        )
+
+        self.assert_matches_reference(outputs[0], 42)
+        self.assert_matches_reference(outputs[2], 123)
+
+    def test_actual_scheduler_reordering_and_prefix_sorting(self):
+        prompts = [
+            [1, 3, 4],
+            [1, 7, 8, 9],
+            [1, 11],
+        ]
+
+        seeds = [42, 123, 0]
+
+        first = self.run_manager(
+            prompts,
+            seeds,
+            prefix_sharing=False,
+        )
+
+        order = [2, 0, 1]
+
+        reordered = self.run_manager(
+            [prompts[i] for i in order],
+            [seeds[i] for i in order],
+            prefix_sharing=True,
+        )
+
+        for row, original_row in enumerate(order):
+            self.assert_matches_reference(
+                reordered[row],
+                seeds[original_row],
+            )
+
+            self.assertEqual(
+                reordered[row].generated_tokens,
+                first[original_row].generated_tokens,
+            )
+
+    def test_actual_scheduler_long_prefill(self):
+        # Prompt length exceeds the requested batch token budget.
+        # Sampling must begin at counter zero after chunked prefill.
+        prompts = [
+            [1] + [3 + i % 20 for i in range(47)],
+            [1, 5, 6, 7],
+        ]
+
+        outputs = self.run_manager(
+            prompts,
+            seeds=[42, 123],
+            max_batch_tokens=16,
+        )
+
+        self.assert_matches_reference(outputs[0], 42)
+        self.assert_matches_reference(outputs[1], 123)
 
 
 if __name__ == "__main__":
