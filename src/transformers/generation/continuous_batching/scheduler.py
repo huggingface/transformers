@@ -286,7 +286,11 @@ class Scheduler(ABC):
         for state in candidates:
             # If we are outside the safety margin, we only accept decoding requests or the first prefill request
             if not in_safety_margin and scheduled_requests and state.status != RequestStatus.DECODING:
-                break
+                # [scratch] The margin keeps blocks for the active requests to grow into. A prompt still goes in when
+                # the free blocks hold it and every active request up to their last token (GLM-5.3 TP4 B300, 64
+                # prompts of 8k tokens -> 256: 62 were admitted, the last two decoded alone for 4.4 s of the 42.5 s)
+                if not self._fits_to_completion(state):
+                    break
 
             # [scratch, bench only] CB_PROTO_PREFIX_WAIT: wait for a sibling's prompt pages instead of recomputing them
             if (
@@ -370,6 +374,24 @@ class Scheduler(ABC):
         num_q_tokens = original_token_budget - token_budget
         max_kv_read = original_cache_budget - cache_budget
         return scheduled_requests, one_allocation_failed, decode_fast_path, num_q_tokens, max_kv_read
+
+    def _fits_to_completion(self, state: RequestState) -> bool:
+        """Whether the free blocks of the cache hold `state` and every active request up to their last token (prompt
+        and `max_new_tokens`). Never the case with an unbounded request."""
+        requests = {**self.active_requests, state.request_id: state}.values()
+        if any(request.max_new_tokens is None for request in requests):
+            return False
+        list_blocks_needed = []
+        for request in requests:
+            past_length = request.current_len()
+            remaining = max(0, len(request.initial_tokens) + request.max_new_tokens - past_length)
+            list_blocks_needed.append(
+                {
+                    name: allocator.needs_new_blocks(request.request_id, past_length, remaining)
+                    for name, allocator in self.cache.cache_allocators.items()
+                }
+            )
+        return self.cache.count_storable_requests(list_blocks_needed) == len(list_blocks_needed)
 
     def _fits_block_table(self, state: RequestState, request_len: int) -> bool:
         """Whether the request can go through the block table: its whole sequence must fit in the block table and,
