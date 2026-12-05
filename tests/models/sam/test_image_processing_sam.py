@@ -153,6 +153,19 @@ class SamImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             self.assertTrue(encoding["labels"].min().item() >= 0)
             self.assertTrue(encoding["labels"].max().item() <= 255)
 
+    def test_post_process_mask_generation_half_precision(self):
+        rle_masks = [{"size": [2, 2], "counts": [0, 4]}, {"size": [2, 2], "counts": [0, 4]}]
+        boxes = torch.tensor([[0, 0, 2, 2], [0, 0, 2, 2]])
+
+        for image_processing_class in self.image_processing_classes.values():
+            image_processor = image_processing_class(**self.image_processor_dict)
+            for dtype in (torch.float16, torch.bfloat16):
+                scores = torch.tensor([0.5, 0.75], dtype=dtype)
+
+                _, kept_scores, _, _ = image_processor.post_process_for_mask_generation(rle_masks, scores, boxes, 0.7)
+
+                torch.testing.assert_close(kept_scores, torch.tensor([0.75], dtype=dtype))
+
     def test_same_points_generated(self):
         image = torch.randint(256, (3, 100, 200), dtype=torch.uint8)
 
