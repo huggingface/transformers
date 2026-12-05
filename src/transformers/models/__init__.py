@@ -304,6 +304,7 @@ if TYPE_CHECKING:
     from .mamba2 import *
     from .marian import *
     from .markuplm import *
+    from .masa import *
     from .mask2former import *
     from .maskformer import *
     from .mbart import *
