@@ -54,6 +54,7 @@ if is_torch_available():
         Gemma3ForSequenceClassification,
         Gemma3Model,
         Gemma3Processor,
+        Gemma3TextForQuestionAnswering,
         Gemma3TextForSequenceClassification,
         Gemma3TextModel,
     )
@@ -66,6 +67,7 @@ class Gemma3TextModelTester(CausalLMModelTester):
         base_model_class = Gemma3TextModel
         causal_lm_class = Gemma3ForCausalLM
         sequence_classification_class = Gemma3TextForSequenceClassification
+        question_answering_class = Gemma3TextForQuestionAnswering
 
     small_config_overrides = {
         # NOTE(3outeille): must be 0.0 for TP backward tests. In train mode, non-zero dropout causes
