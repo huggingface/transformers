@@ -310,11 +310,15 @@ def _grouped_mm_fallback_backward(ctx, grad_output):
 
 
 if is_torch_available():
+    _grouped_mm_fallback_kwargs = (
+        {"tags": (torch.Tag.cudagraph_unsafe,)} if hasattr(torch.Tag, "cudagraph_unsafe") else {}
+    )
     torch.library.custom_op(
         "transformers::grouped_mm_fallback",
         _grouped_mm_fallback,
         mutates_args=(),
         schema="(Tensor input, Tensor weight, Tensor offs) -> Tensor",
+        **_grouped_mm_fallback_kwargs,
     )
     torch.library.register_fake("transformers::grouped_mm_fallback", _grouped_mm_fallback_fake)
     torch.library.register_autograd(
@@ -328,6 +332,7 @@ if is_torch_available():
         _grouped_mm_fallback_bwd,
         mutates_args=(),
         schema="(Tensor input, Tensor weight, Tensor offs, Tensor grad_output) -> (Tensor, Tensor)",
+        **_grouped_mm_fallback_kwargs,
     )
     torch.library.register_fake(
         "transformers::grouped_mm_fallback_backward",
