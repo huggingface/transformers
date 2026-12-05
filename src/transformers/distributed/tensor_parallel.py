@@ -49,7 +49,7 @@ if is_torch_distributed_available():
     from torch.distributed.tensor.placement_types import _StridedShard
 
     from . import parallel_utils
-    from .parallel_utils import _AllReduceBackward, _AllReduceForward, _ScaleBackward, _tp_inference_all_reduce
+    from .parallel_utils import _all_reduce_forward, _AllReduceBackward, _ScaleBackward, _tp_inference_all_reduce
 
 
 def verify_tp_plan(expected_keys: list[str], tp_plan: dict[str, str] | None):
@@ -538,7 +538,7 @@ class AllReduceParallel(TensorParallelLayer):
             if _FUSE_TP_TRACE and not torch.is_grad_enabled():  # [scratch, bench only]
                 torch.ops.transformers.fuse_tp_all_reduce(output)
                 return output
-            return _AllReduceForward.apply(output, process_group)
+            return _all_reduce_forward(output, process_group)
         if output.placements != (Replicate(),):
             output = output.redistribute(placements=[Replicate()])
         return output.to_local()
@@ -724,7 +724,7 @@ class MoeExpertsParallel(TensorParallelLayer):
             return output
         # each rank ran its shard of every expert: sum the partial outputs
         process_group = mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp")
-        return _AllReduceForward.apply(output, process_group)
+        return _all_reduce_forward(output, process_group)
 
 
 class ReplicatedPartialParallel(TensorParallelLayer):

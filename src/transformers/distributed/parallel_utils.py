@@ -203,11 +203,14 @@ if is_torch_distributed_available():
 
             # the memory handles are exchanged over a CPU group, as vLLM does
             cpu_group = dist.new_group(ranks=dist.get_process_group_ranks(process_group), backend="gloo")
+            # Larger tensors take NCCL: 64 MiB is vLLM's default limit at TP2 and TP4 on B300. GLM-5.3 TP4 on B300,
+            # 8192 tokens (96 MiB): 263 us a reduce with NCCL, 286 through flashinfer
+            max_bytes = int(os.environ.get("HF_TP_FLASHINFER_MAX_MB", "64")) * 2**20
             workspace = flashinfer_comm.create_allreduce_fusion_workspace(
                 backend="mnnvl",
                 world_size=dist.get_world_size(process_group),
                 rank=dist.get_rank(process_group),
-                max_token_num=int(os.environ.get("HF_TP_FLASHINFER_MAX_TOKENS", "16384")),
+                max_token_num=max_bytes // (hidden * x.element_size()),
                 hidden_dim=hidden,
                 dtype=x.dtype,
                 comm_backend=TorchDistBackend(group=cpu_group),
@@ -278,6 +281,11 @@ if is_torch_distributed_available():
             _FLASHINFER["calls"]["nccl"] += 1
         return x
 
+    if _TP_ALL_REDUCE != "nccl":
+        # Which reduce runs depends on the tensor (rows, layout) and on the workspace: chosen at every call, not traced
+        # by torch.compile, whose graph would keep the reduce of the first size it saw
+        _tp_inference_all_reduce = torch.compiler.disable(_tp_inference_all_reduce)
+
     def tp_all_reduce_add_rms_norm(partial, residual, norm):
         """[gap2 prototype] `residual + all_reduce(partial)` and its RMSNorm, for a block whose TP plan leaves its
         output partial. Returns `(normed, new_residual)`. One fused flashinfer call when the tensors fit the
@@ -318,26 +326,21 @@ if is_torch_distributed_available():
             if not torch.compiler.is_compiling():  # a traced count is a guard: dynamo recompiled on every call
                 _FLASHINFER["calls"]["flashinfer_fused"] += 1
             return normed.view(partial.shape), new_residual.view(partial.shape)
-        if torch.is_grad_enabled() and partial.requires_grad:
-            partial = _AllReduceForward.apply(partial, process_group)
-        else:
-            partial = _tp_inference_all_reduce(partial, process_group)
-        hidden_states = residual + partial
+        hidden_states = residual + _all_reduce_forward(partial, process_group)
         return norm(hidden_states), hidden_states
 
+    def _all_reduce_forward(x, process_group):
+        """Sum of the ranks' partial tensors, identity backward. When no gradient can flow, the inference reduce
+        (`_tp_inference_all_reduce`). A function and not an `apply` of `_AllReduceForward`: for `Function.apply`,
+        torch.compile traces the function's `forward`, whatever `apply` the class defines."""
+        if torch.is_grad_enabled() and x.requires_grad:
+            return _AllReduceForward.apply(x, process_group)
+        if dist.get_world_size(process_group) > 1:
+            x = _tp_inference_all_reduce(x, process_group)
+        return x
+
     class _AllReduceForward(torch.autograd.Function):
-        """Allreduce-sum forward, identity backward.
-
-        `apply` reduces directly when no gradient can flow, like `_AllReduceBackward.apply`: that is the inference
-        path, where the reduce can go through `_tp_inference_all_reduce`."""
-
-        @classmethod
-        def apply(cls, x, process_group):
-            if torch.is_grad_enabled() and x.requires_grad:
-                return super().apply(x, process_group)
-            if dist.get_world_size(process_group) > 1:
-                x = _tp_inference_all_reduce(x, process_group)
-            return x
+        """Allreduce-sum forward, identity backward."""
 
         @staticmethod
         def forward(ctx, tensor, process_group):

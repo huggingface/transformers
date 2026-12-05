@@ -39,7 +39,7 @@ if is_torch_distributed_available():
     from torch.distributed._functional_collectives import all_to_all_single_autograd
     from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
-    from .parallel_utils import _AllReduceBackward, _AllReduceForward, _WaitTensor
+    from .parallel_utils import _all_reduce_forward, _AllReduceBackward, _WaitTensor
 
 
 class ExpertParallelLayer:
@@ -295,7 +295,7 @@ class AllReduceEP(EPImplementation):
         expert_output = self.experts_forward(hidden_states, local_index, top_k_weights.masked_fill(off_rank, 0.0))
         if not self.reduce_output:
             return expert_output
-        return _AllReduceForward.apply(expert_output, ep_group)
+        return _all_reduce_forward(expert_output, ep_group)
 
 
 def _uses_megamoe(experts: nn.Module) -> bool:
