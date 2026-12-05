@@ -31,7 +31,6 @@ from .utils import WorkloadHints, get_accelerator_graph_name, logger
 
 FALLBACK_DEFAULTS = {
     "max_requests_per_batch": 1024,
-    "max_blocks_per_request": 32,
     "q_padding_interval_size": 64,
     "kv_padding_interval_size": 64 * 256,  # 64 blocks of 256 tokens ie. 16384 tokens
 }
@@ -61,6 +60,11 @@ def resolve_continuous_batching_config(
     user_requested_decode_path = cb_config.max_blocks_per_request is not None
     # Same for cuda graphs, if the user signals they want CUDA graphs via any padding/cached-graph parameter
     cuda_graph_requested = any([cb_config.q_padding_interval_size, cb_config.kv_padding_interval_size])
+
+    # Flash attention 3's paged kernel takes any page size, flash attention 2's needs multiples of 256. Must happen before
+    # anything counts pages.
+    if cb_config.page_size is None:
+        cb_config.page_size = 32 if is_flash_attention_requested(config, version=3) else 256
 
     # Resolve missing attributes for which we have hints. Must happen before no-hints resolve.
     resolve_using_hints(cb_config, workload_hints)
@@ -118,7 +122,7 @@ def resolve_without_hints(cb_config: ContinuousBatchingConfig) -> None:
     if cb_config.max_requests_per_batch is None:
         cb_config.max_requests_per_batch = FALLBACK_DEFAULTS["max_requests_per_batch"]
     if cb_config.max_blocks_per_request is None:
-        cb_config.max_blocks_per_request = FALLBACK_DEFAULTS["max_blocks_per_request"]
+        cb_config.max_blocks_per_request = cb_config.fallback_max_blocks_per_request
     if cb_config.q_padding_interval_size == 0:
         cb_config.q_padding_interval_size = FALLBACK_DEFAULTS["q_padding_interval_size"]
     if cb_config.kv_padding_interval_size == 0:
