@@ -29,7 +29,16 @@ import torch
 from parameterized import parameterized
 
 from tests.test_memory_cleanup_mixin import MemoryCleanupTestCase
-from transformers import AutoModelForCausalLM, AutoTokenizer, KernelConfig
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    FlintConfig,
+    KernelConfig,
+    Kolibri1Config,
+    LagunaConfig,
+    Qwen3_5MoeTextConfig,
+    Qwen3MoeConfig,
+)
 from transformers.integrations.hub_kernels import (
     _HUB_KERNEL_MAPPING,
     _KERNEL_MODULE_MAPPING,
@@ -40,6 +49,11 @@ from transformers.integrations.hub_kernels import (
 )
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from transformers.models.flint.modeling_flint import FlintTopKRouter
+from transformers.models.kolibri1.modeling_kolibri1 import Kolibri1TopKRouter
+from transformers.models.laguna.modeling_laguna import LagunaTopKRouter
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeTopKRouter
+from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeTopKRouter
 from transformers.monkey_patching import clear_patch_mapping, get_patch_mapping, register_patch_mapping
 from transformers.testing_utils import (
     TestCasePlus,
@@ -47,6 +61,7 @@ from transformers.testing_utils import (
     require_kernels,
     require_rocm,
     require_torch_accelerator,
+    require_torch_gpu,
     slow,
     torch_device,
 )
@@ -1044,3 +1059,40 @@ class TestKernelMappingDeviceFiltering(TestCasePlus):
 
         result_mapping = kernel_config.kernel_mapping
         self.assertIn("RMSNorm", result_mapping, "RMSNorm should be in mapping")
+
+
+@require_kernels
+@require_torch_gpu
+class TestSoftmaxTopKRouterKernel(TestCasePlus):
+    @parameterized.expand(
+        [
+            ("qwen3_moe", Qwen3MoeConfig, Qwen3MoeTopKRouter, True),
+            ("qwen3_5_moe", Qwen3_5MoeTextConfig, Qwen3_5MoeTopKRouter, True),
+            # Sigmoid routers that inherit from a softmax one must not take its kernel
+            ("laguna", LagunaConfig, LagunaTopKRouter, False),
+            ("flint", FlintConfig, FlintTopKRouter, False),
+            ("kolibri1", Kolibri1Config, Kolibri1TopKRouter, False),
+        ]
+    )
+    def test_kernelized_router_matches_eager(self, _, config_class, router_class, kernelized):
+        config = config_class(hidden_size=64, num_experts=16, num_experts_per_tok=4)
+        torch.manual_seed(0)
+        router = router_class(config).to(torch_device)
+        for parameter in router.parameters():
+            torch.nn.init.normal_(parameter)  # the zero init would tie every expert
+        reference = copy.deepcopy(router)
+
+        with use_kernel_mapping(hub_kernels_pkg.get_kernel_mapping_transformers(), inherit_mapping=False):
+            kernelize(router, device=torch_device, mode=Mode.TRAINING)
+        self.assertEqual(router.forward.__func__ is not router_class.forward, kernelized)
+
+        hidden_states = torch.randn(2, 5, 64, device=torch_device)
+        grad = torch.randn(10, 4, device=torch_device)
+        logits, scores, indices = router(hidden_states)
+        ref_logits, ref_scores, ref_indices = reference(hidden_states)
+        torch.testing.assert_close(logits, ref_logits)
+        torch.testing.assert_close(scores, ref_scores)
+        torch.testing.assert_close(indices, ref_indices)
+        (scores * grad).sum().backward()
+        (ref_scores * grad).sum().backward()
+        torch.testing.assert_close(router.weight.grad, reference.weight.grad)

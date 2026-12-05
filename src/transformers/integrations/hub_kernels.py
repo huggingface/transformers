@@ -241,6 +241,15 @@ if is_kernels_available():
             ],
         )
 
+        # MoE router
+        add_kernels_community_layers(
+            "topk-triton",
+            version=1,
+            entries=[
+                ("SoftmaxTopKRouter", "SoftmaxTopKRouter", ("cuda",), (Mode.TRAINING, Mode.INFERENCE)),
+            ],
+        )
+
         # Activation functions
         add_kernels_community_layers(
             "activation",
