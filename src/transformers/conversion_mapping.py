@@ -164,8 +164,49 @@ _MODEL_TO_CONVERSION_PATTERN = {
 }
 
 
+def _hypernix0x_v3_layer_renames():
+    """A HyperNix0xV3 block's names, as HyperNix saves them, to Transformers'."""
+    return [
+        WeightRenaming(r"\.norm1\.", r"\.tidepool_norm\."),
+        WeightRenaming(r"\.norm2\.", r"\.keel_norm\."),
+        WeightRenaming(r"\.norm3\.", r"\.mlp_norm\."),
+        WeightRenaming(r"\.gate1", r"\.tidepool_gate"),
+        WeightRenaming(r"\.gate2", r"\.keel_gate"),
+        WeightRenaming(r"\.tidepool\.", r"\.self_attn\."),
+        WeightRenaming(r"\.ffn\.", r"\.mlp\."),
+    ]
+
+
+def _hypernix0x_v3_2_renames():
+    """HyperNix0xV3-2 (and V3-3, the same weights) as HyperNix saves them."""
+    return [
+        WeightRenaming(r"^embed\.", "model.embed_tokens."),
+        WeightRenaming(r"^norm_out\.", "model.norm."),
+        WeightRenaming(r"^prelude\.", "model.prelude."),
+        WeightRenaming(r"^core\.", "model.core."),
+        WeightRenaming(r"^coda\.", "model.coda."),
+        WeightRenaming(r"\.skip\.", r"\.skip_gate\."),
+        WeightRenaming(r"\.block\.", r"\.layer\."),
+        WeightRenaming(r"^tool\.", "model.tool_layer."),
+        WeightRenaming(r"^tool_gate\.", "model.tool_gate."),
+        WeightRenaming(r"^inject_norm\.", "model.inject_norm."),
+        WeightRenaming(r"^inject_scale", "model.inject_scale"),
+        WeightRenaming(r"^loop_embed\.", "model.loop_embed."),
+        *_hypernix0x_v3_layer_renames(),
+    ]
+
+
 def _build_checkpoint_conversion_mapping():
     mapping = {
+        # HyperNix (`hnx brew`) saves its V3 family with its own module names
+        "hypernix0x_v3": [
+            WeightRenaming(r"^embed\.", "model.embed_tokens."),
+            WeightRenaming(r"^norm_out\.", "model.norm."),
+            WeightRenaming(r"^blocks\.", "model.layers."),
+            *_hypernix0x_v3_layer_renames(),
+        ],
+        "hypernix0x_v3_2": _hypernix0x_v3_2_renames(),
+        "hypernix0x_v3_3": _hypernix0x_v3_2_renames(),
         # Dory checkpoints store each decoder layer as an attention block followed by an mlp block
         "dory": [
             LayerPairCollapse(),
