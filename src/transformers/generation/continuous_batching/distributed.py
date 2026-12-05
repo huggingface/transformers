@@ -91,7 +91,7 @@ class DistributedHelper:
         self.dp_size = self.world_size // self.tp_size
 
         # Accumulator to CPU integer comm
-        self._cpu_int_acc = torch.tensor([0, 0, 0], dtype=torch.int64, device="cpu")
+        self._cpu_int_acc = torch.tensor([0, 0, 0, 0], dtype=torch.int64, device="cpu")
 
     @staticmethod
     def check_device_mesh_for_cb(device_mesh: DeviceMesh | None) -> None:
@@ -135,18 +135,20 @@ class DistributedHelper:
         return value
 
     def tp_all_reduce_state(
-        self, payload_size: int, stop_status: int, pause_requested: int = 0
-    ) -> tuple[int, int, int]:
-        """Broadcasts three information: 1. the size of the payload held by the TP driver (all other rank broadcast 0),
-        2. the requested stop status (all to all) and 3. whether a thread outside the generation loop is asking the
-        loop to pause (all to all). These information are broadcasted through a MAX-reduce operation."""
+        self, payload_size: int, stop_status: int, pause_requested: int = 0, reset_prefix_cache: int = 0
+    ) -> tuple[int, int, int, int]:
+        """Broadcasts four information: 1. the size of the payload held by the TP driver (all other rank broadcast 0),
+        2. the requested stop status (all to all), 3. whether a thread outside the generation loop is asking the
+        loop to pause (all to all) and 4. whether a thread asked to reset the prefix cache (all to all). These
+        information are broadcasted through a MAX-reduce operation."""
         if self.tp_size > 1:
             self._cpu_int_acc[0] = payload_size
             self._cpu_int_acc[1] = stop_status
             self._cpu_int_acc[2] = pause_requested
+            self._cpu_int_acc[3] = reset_prefix_cache
             dist.all_reduce(self._cpu_int_acc, op=dist.ReduceOp.MAX, async_op=False, group=self.cpu_comm_group)
-            payload_size, stop_status, pause_requested = self._cpu_int_acc.tolist()
-        return payload_size, stop_status, pause_requested
+            payload_size, stop_status, pause_requested, reset_prefix_cache = self._cpu_int_acc.tolist()
+        return payload_size, stop_status, pause_requested, reset_prefix_cache
 
     def tp_all_reduce_min(self, value: torch.Tensor, on_cpu: bool = False) -> torch.Tensor:
         """Inside each TP group, all-reduces a tensor with the MIN op. No-op when TP is off. If the tensor is on CPU,
