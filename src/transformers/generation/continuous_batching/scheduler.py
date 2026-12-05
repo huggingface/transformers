@@ -222,6 +222,15 @@ class Scheduler(ABC):
             if not in_safety_margin and scheduled_requests and state.status != RequestStatus.DECODING:
                 break
 
+            # A new request whose next prompt page is being computed by a forward in flight waits for that forward, so it
+            # shares the page instead of computing it again. Typically: several completions of a prompt sent together
+            if (
+                state.status == RequestStatus.PENDING
+                and not state.is_cpu_offloaded
+                and self.cache.prompt_page_in_flight(state.remaining_prefill_tokens)
+            ):
+                continue
+
             # Infer the tokens that will be present in the batch if token budget is enough
             request_tokens = self._infer_request_tokens(state, request_ids_to_remove_from_waiting)
             # Account for token budget
@@ -261,6 +270,8 @@ class Scheduler(ABC):
 
             # If using prefix sharing, we make note of the blocks that will be completed by the forward pass
             complete_blocks = self.cache.count_new_complete_blocks(state, request_len)
+            if complete_blocks:
+                self.cache.note_pages_in_flight(state, request_len)
 
             # Store the future request state
             has_new_token = not state.remaining_prefill_tokens
