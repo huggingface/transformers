@@ -32,7 +32,7 @@ from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutput, ModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torchdynamo_exporting
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..bert.modeling_bert import eager_attention_forward
@@ -177,15 +177,25 @@ class WeatherNext2GridToMesh(nn.Module):
         messages, _ = self.edge_update(edge_states, grid_states, senders, conditioning)
 
         # Sum the receiver-sorted messages per mesh node, accumulating in fp32 as the original does.
-        offsets = torch.searchsorted(receivers, torch.arange(mesh_states.shape[1] + 1, device=receivers.device))
-        indices = torch.arange(receivers.shape[0], device=receivers.device)
+        # Not all export targets support `embedding_bag` with `include_last_offset` (e.g. OpenVINO), so we use
+        # `index_add` when exporting: same sums, but in a non-deterministic order on CUDA
         aggregated = []
-        for batch_messages in messages:
-            aggregated.append(
-                nn.functional.embedding_bag(
-                    indices, batch_messages.float(), offsets, mode="sum", include_last_offset=True
+        if not is_torchdynamo_exporting():
+            offsets = torch.searchsorted(receivers, torch.arange(mesh_states.shape[1] + 1, device=receivers.device))
+            indices = torch.arange(receivers.shape[0], device=receivers.device)
+            for batch_messages in messages:
+                aggregated.append(
+                    nn.functional.embedding_bag(
+                        indices, batch_messages.float(), offsets, mode="sum", include_last_offset=True
+                    )
                 )
-            )
+        else:
+            for batch_messages in messages:
+                aggregated.append(
+                    batch_messages.new_zeros(
+                        mesh_states.shape[1], batch_messages.shape[-1], dtype=torch.float32
+                    ).index_add(0, receivers, batch_messages.float())
+                )
         aggregated = torch.stack(aggregated)
         if self.aggregate_normalization is not None:
             aggregated = aggregated / self.aggregate_normalization
