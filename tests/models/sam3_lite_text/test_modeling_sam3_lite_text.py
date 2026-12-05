@@ -21,7 +21,9 @@ from transformers.image_utils import load_image
 from transformers.testing_utils import (
     backend_empty_cache,
     require_deterministic_for_xpu,
+    require_scipy,
     require_torch,
+    require_vision,
     slow,
     torch_device,
 )
@@ -122,6 +124,21 @@ class Sam3LiteTextModelTester:
         config = self.get_config()
 
         return config, pixel_values, input_ids, attention_mask
+
+    def prepare_labels(self):
+        labels = []
+        for _ in range(self.batch_size):
+            num_boxes = 3
+            centers = torch.rand(num_boxes, 2, device=torch_device) * 0.6 + 0.2
+            sizes = torch.rand(num_boxes, 2, device=torch_device) * 0.3 + 0.1
+            boxes = torch.cat([centers, sizes], dim=-1)
+            # Any target mask spatial size works since the loss resizes predictions to match
+            masks = (
+                torch.rand(num_boxes, self.image_size // 4, self.image_size // 4, device=torch_device) > 0.5
+            ).float()
+            is_valid = torch.ones(num_boxes, dtype=torch.bool, device=torch_device)
+            labels.append({"boxes": boxes, "masks": masks, "is_valid_mask": is_valid})
+        return labels
 
     def get_config(self):
         backbone_config = Sam3ViTConfig(
@@ -733,6 +750,35 @@ class Sam3LiteTextModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
                     model, tuple_inputs, dict_inputs, {"output_hidden_states": True, "output_attentions": True}
                 )
 
+    @require_scipy
+    @require_vision
+    def test_training(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.return_dict = True
+        for model_class in self.all_model_classes:
+            model = model_class(config).to(torch_device)
+            model.train()
+            inputs = self._prepare_for_class(inputs_dict, model_class, return_labels=True)
+            outputs = model(**inputs)
+
+            self.assertIsNotNone(outputs.loss)
+            self.assertIsNotNone(outputs.loss_dict)
+            for key in ("loss_ce", "loss_bbox", "loss_giou", "loss_mask", "loss_dice", "loss_presence"):
+                self.assertIn(key, outputs.loss_dict)
+            self.assertGreater(outputs.loss.item(), 0.0)
+
+            outputs.loss.backward()
+            has_grad = any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.parameters())
+            self.assertTrue(has_grad, "No non-zero gradients after backward")
+            self.assertIsNotNone(model.detr_decoder.presence_head.layer3.weight.grad)
+
+            # Verify Trainer tuple contract: loss is the first element when return_dict=False
+            with torch.no_grad():
+                tuple_outputs = model(**inputs, return_dict=False)
+            self.assertIsInstance(tuple_outputs, tuple)
+            self.assertEqual(tuple_outputs[0].ndim, 0)
+            self.assertGreater(tuple_outputs[0].item(), 0.0)
+
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
         """Override to ensure input_ids and attention_mask are always present for Sam3LiteTextModel."""
         inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
@@ -763,6 +809,9 @@ class Sam3LiteTextModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Test
                 inputs_dict["input_ids"] = torch.randint(0, vocab_size, (batch_size, 16), device=torch_device)
             if "attention_mask" not in inputs_dict or inputs_dict.get("attention_mask") is None:
                 inputs_dict["attention_mask"] = torch.ones_like(inputs_dict["input_ids"])
+
+        if return_labels:
+            inputs_dict["labels"] = self.model_tester.prepare_labels()
 
         return inputs_dict
 
