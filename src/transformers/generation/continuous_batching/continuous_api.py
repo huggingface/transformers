@@ -936,6 +936,9 @@ class ContinuousBatchingManager:
         if self.distributed_helper.tp_size > 1:
             raise ValueError("Request-local sampling currently does not support tensor parallelism.")
 
+        if self.model.device.type == "mps":
+            raise ValueError("Request-local sampling currently does not support MPS because it requires float64.")
+
         cb_config = self.continuous_batching_config
 
         if cb_config.varlen_compile_config is not None or cb_config.decode_compile_config is not None:
