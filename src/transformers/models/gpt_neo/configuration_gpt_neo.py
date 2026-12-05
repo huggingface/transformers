@@ -46,7 +46,11 @@ class GPTNeoConfig(PreTrainedConfig):
     ```"""
 
     model_type = "gpt_neo"
-    attribute_map = {"num_attention_heads": "num_heads", "num_hidden_layers": "num_layers"}
+    attribute_map = {
+        "num_attention_heads": "num_heads",
+        "num_hidden_layers": "num_layers",
+        "sliding_window": "window_size",
+    }
 
     vocab_size: int = 50257
     max_position_embeddings: int = 2048
@@ -73,6 +77,10 @@ class GPTNeoConfig(PreTrainedConfig):
         if self.attention_types is None:
             self.attention_types = [[["global", "local"], 12]]
         self.attention_layers = self.expand_attention_types_params(self.attention_types)
+        self.layer_types = [
+            "sliding_attention" if attention_type == "local" else "full_attention"
+            for attention_type in self.attention_layers
+        ]
         super().__post_init__(**kwargs)
 
     def validate_architecture(self):
