@@ -551,18 +551,16 @@ def _dispatch_routed_input(
 
 
 def _combine_routed_output(
-    out_padded: torch.Tensor,
+    out: torch.Tensor,
     sorted_weights: torch.Tensor,
     sentinel_mask: torch.Tensor | None,
     perm: torch.Tensor,
-    sorted_to_padded: torch.Tensor,
     num_tokens: int,
     num_top_k: int,
     hidden_dim: int,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Unpad → weighted multiply → mask sentinels → restore order → top-k reduce."""
-    out = _unpad_from_deepgemm_contiguous_layout(out_padded, sorted_to_padded)
+    """Weighted multiply → mask sentinels → restore order → top-k reduce, on the unpadded rows."""
     weighted = out * sorted_weights.to(out.dtype).unsqueeze(-1)
     # Sentinel rows past the valid expert blocks may carry NaN from allocator
     # reuse (`0 * NaN = NaN`); zero them so the top-k reduction stays finite.
@@ -628,8 +626,6 @@ def deepgemm_bf16_experts_forward(
 ) -> torch.Tensor:
     if hidden_states.dtype != torch.bfloat16:
         raise ValueError(f"DeepGEMM experts path requires bfloat16 hidden states, got {hidden_states.dtype}")
-    if self.has_post_expert_norm:
-        raise ValueError("The `deepgemm` experts implementation does not support experts with a post-expert norm.")
 
     deepgemm = load_deepgemm_kernel()
     # Non-transposed weights (E, N, K) → NT kernel; transposed (E, K, N) → NN kernel.
@@ -680,12 +676,17 @@ def deepgemm_bf16_experts_forward(
     if self.has_bias:
         out.index_add_(0, sorted_to_padded, down_bias[expert_ids_g])
 
+    out = _unpad_from_deepgemm_contiguous_layout(out, sorted_to_padded)
+
+    # Apply optional post expert norm
+    if self.has_post_expert_norm:
+        out = self._apply_post_expert_norm(out, expert_ids_g)
+
     return _combine_routed_output(
         out,
         sorted_weights,
         sentinel_mask,
         perm,
-        sorted_to_padded,
         num_tokens,
         num_top_k,
         hidden_dim,
@@ -735,7 +736,7 @@ def deepgemm_fp8_fp4_experts_forward(
     (
         sorted_hidden,
         sorted_weights,
-        _expert_ids_g,
+        expert_ids_g,
         sentinel_mask,
         perm,
         sorted_to_padded,
@@ -779,12 +780,17 @@ def deepgemm_fp8_fp4_experts_forward(
         use_psum_layout=is_sm100(),
     )
 
+    out = _unpad_from_deepgemm_contiguous_layout(out, sorted_to_padded)
+
+    # Apply optional post expert norm
+    if self.has_post_expert_norm:
+        out = self._apply_post_expert_norm(out, expert_ids_g)
+
     return _combine_routed_output(
         out,
         sorted_weights,
         sentinel_mask,
         perm,
-        sorted_to_padded,
         num_tokens,
         num_top_k,
         hidden_dim,
@@ -892,6 +898,11 @@ def deepgemm_fp8_fp4_megamoe_experts_forward(
     if torch.is_grad_enabled() and hidden_states.requires_grad:
         raise NotImplementedError(
             "DeepGEMM Mega MoE has no backward: run it under `torch.no_grad()` or `torch.inference_mode()`."
+        )
+
+    if self.has_post_expert_norm:
+        raise NotImplementedError(
+            "DeepGEMM Mega MoE fuses the top-k reduction, leaving no room for a post-expert norm."
         )
 
     if self.gate_up_proj.dtype != torch.int8:

@@ -1103,6 +1103,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         self.chat_control_tokens = kwargs.pop("chat_control_tokens", None)
         if self.chat_control_tokens is not None and not isinstance(self.chat_control_tokens, (list, tuple)):
             raise TypeError(f"`chat_control_tokens` should be a list of strings, got {self.chat_control_tokens!r}")
+        # The default of `apply_chat_template(sanitize_control_tokens=...)`, which a model can turn on
+        self.sanitize_control_tokens = kwargs.pop("sanitize_control_tokens", False)
 
         model_specific_tokens = {**auto_model_specific_tokens, **explicit_model_specific_tokens}
         if model_specific_tokens:
@@ -2102,6 +2104,8 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             tokenizer_config["response_template"] = self.response_template
         if getattr(self, "chat_control_tokens", None) is not None:
             tokenizer_config["chat_control_tokens"] = list(self.chat_control_tokens)
+        if getattr(self, "sanitize_control_tokens", False):
+            tokenizer_config["sanitize_control_tokens"] = True
 
         if len(self.init_inputs) > 0:
             tokenizer_config["init_inputs"] = copy.deepcopy(self.init_inputs)
@@ -3046,7 +3050,7 @@ class PreTrainedTokenizerBase(PushToHubMixin):
         add_generation_prompt: bool = False,
         continue_final_message: bool | str = False,
         tokenize: bool = True,
-        sanitize_control_tokens: bool = False,
+        sanitize_control_tokens: bool | None = None,
         padding: bool | str | PaddingStrategy = False,
         truncation: bool = False,
         max_length: int | None = None,
@@ -3090,10 +3094,12 @@ class PreTrainedTokenizerBase(PushToHubMixin):
                 (e.g. "reasoning_content"). Cannot be used at the same time as `add_generation_prompt`.
             tokenize (`bool`, defaults to `True`):
                 Whether to tokenize the output. If `False`, the output will be a string.
-            sanitize_control_tokens (`bool`, defaults to `False`):
+            sanitize_control_tokens (`bool`, *optional*):
                 If set, control tokens that appear in messages, tools, documents or the template variables passed as
                 `**kwargs` are encoded as ordinary text, so only the control tokens written by the chat template itself
-                are encoded as tokens. Control tokens are
+                are encoded as tokens. Defaults to `tokenizer.sanitize_control_tokens`, which is `False` unless the
+                model sets it in `tokenizer_config.json`. That default only applies when the output is tokenized
+                and `return_assistant_tokens_mask` is not set. Control tokens are
                 the tokenizer's special tokens, plus the added tokens in `tokenizer.chat_control_tokens`. If that
                 variable is not set, control tokens are inferred from the added tokens that appear in the chat
                 template's text and string literals. Only whole control tokens are sanitized, so if the template joins
@@ -3168,6 +3174,9 @@ class PreTrainedTokenizerBase(PushToHubMixin):
             if return_assistant_tokens_mask:
                 raise ValueError("continue_final_message is not compatible with return_assistant_tokens_mask.")
 
+        if sanitize_control_tokens is None:
+            # Text and assistant masks can't be sanitized, so the tokenizer's default doesn't apply to them
+            sanitize_control_tokens = self.sanitize_control_tokens and tokenize and not return_assistant_tokens_mask
         if sanitize_control_tokens:
             conversations, tools, documents, kwargs = self._mark_chat_inputs(
                 chat_template, conversations, tools, documents, kwargs, tokenize, return_assistant_tokens_mask
