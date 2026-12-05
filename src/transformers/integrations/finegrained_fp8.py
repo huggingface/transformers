@@ -23,11 +23,12 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 from ..activations import ACT2FN
-from ..core_model_loading import ConversionOps
-from ..quantizers.quantizers_utils import get_module_from_name, should_convert_module
+from ..core_model_loading import ConversionOps, _IdentityOp
+from ..quantizers.quantizers_utils import get_module_from_name
 from ..utils import logging
 from ..utils.import_utils import is_kernels_available
 from .deepgemm import (
+    deepgemm_allowed,
     deepgemm_fp8_fp4_experts_forward,
     deepgemm_fp8_fp4_linear,
     deepgemm_fp8_fp4_megamoe_experts_forward,
@@ -35,7 +36,7 @@ from .deepgemm import (
     is_sm100,
 )
 from .hub_kernels import _MISSING_KERNELS_MESSAGE, lazy_load_kernel
-from .moe import ExpertsInterface, _grouped_mm, use_experts_implementation
+from .moe import ExpertsInterface, _grouped_mm
 
 
 logger = logging.get_logger(__name__)
@@ -238,15 +239,10 @@ def fp8_linear(
             to a single CUDA context and produce garbage across devices (see the multi-device guard
             in ``quantizer_finegrained_fp8.py``).
     """
-    # DeepGEMM is CUDA-only, dynamic-only, SM90+ only, FP4/FP8-block-128-only. On SM100 its FP8 GEMM only
-    # consumes UE8M0 scales; float32 scales would be ceil-rounded to UE8M0 without requantizing and
-    # silently corrupt the output (#47030), so we skip DeepGEMM up front for that combo rather than
-    # attempt-then-fall-back every call — `_assert_sm100_requirements` still guards it as a backstop.
-    # ``TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR=1`` forces the Triton fallback for this single dispatcher (the
-    # experts ``"deepgemm"`` impl is unaffected — use ``set_experts_implementation`` for that). Used by the
-    # FP8 MoE batched_mm / grouped_mm paths to avoid a still-unexplained DeepGEMM-vs-Triton interaction that
-    # degrades end-to-end generation on B200 (per-row kernel outputs still measure bit-perfect, but final
-    # tokens drift; not reproducible with the DeepGEMM linear off).
+    # DeepGEMM: CUDA, dynamic activations, SM90+, 128x128 FP8 blocks. On SM100 it only reads UE8M0 scales: float32
+    # ones would silently corrupt the output (#47030), so that combo skips it up front.
+    # `TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR=1` forces Triton here only (the experts' `deepgemm` is unaffected): the
+    # FP8 MoE paths use it, as DeepGEMM next to Triton drifts end-to-end generation on B200 (still unexplained).
     deepgemm_preferred = (
         allow_deepgemm
         and is_deepgemm_loadable()
@@ -267,13 +263,8 @@ def fp8_linear(
                 bias=bias,
             )
         except (ImportError, NotImplementedError, ValueError) as e:
-            # DeepGEMM is loadable but declined this specific input; fall back to Triton, which is more
-            # permissive (handles FP8/FP4 with float32 or UE8M0 scales on any arch, plus input dtypes
-            # DeepGEMM rejects). If Triton can't serve it either, it raises its own error.
-            #   - NotImplementedError: an arch/input combo DeepGEMM has no kernel for (FP4 on Hopper —
-            #     `is_deepgemm_loadable` is dtype-agnostic and passes there — or float32 scales on Blackwell);
-            #   - ValueError: an input DeepGEMM rejects but Triton supports (e.g. activations it won't quantize);
-            #   - ImportError: a symbol/build gap.
+            # DeepGEMM declined this input (no kernel for the arch/input, e.g. float32 scales on Blackwell; an input
+            # it rejects; a missing symbol): Triton is more permissive, and raises its own error if it can't serve it
             logger.warning_once(
                 f"DeepGEMM declined this call, falling back to Triton. Reason: {e} "
                 "Set `TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR=1` to skip DeepGEMM for FP8 linear entirely."
@@ -386,11 +377,6 @@ def _apply_if_grad(function, direct, input, *args):
 
 
 class FP8Linear(nn.Linear):
-    # Internal, temporary flag — not public API, don't set it directly. `_disable_deepgemm_on_multi_device`
-    # flips it True at load when the model spans >1 CUDA device in one process (DeepGEMM's context-bound
-    # kernels corrupt across devices); removable once the kernel ships a context-free loader.
-    _deepgemm_disabled = False
-
     def __init__(
         self,
         in_features: int,
@@ -430,8 +416,14 @@ class FP8Linear(nn.Linear):
             self.register_parameter("bias", None)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if self.weight.element_size() > 1:
+        if self.weight.element_size() > 1:  # the checkpoint did not quantize this module, warned at load time
             return F.linear(input, self.weight, self.bias)
+        # TODO: weight-only needs the W8A16 kernel; the weight is dequantized on every call until it lands
+        if (
+            self.activation_scheme == "none"
+        ):  # weight-only: the activations stay in their dtype. This just optimizes peak memory.
+            weight = _dequantize_fp8_weight(self.weight, self.weight_scale_inv, self.block_size, input.dtype)
+            return F.linear(input, weight, self.bias)
 
         return _apply_if_grad(
             FP8LinearFunction,
@@ -442,12 +434,12 @@ class FP8Linear(nn.Linear):
             self.block_size,
             self.bias,
             self.activation_scale,
-            not self._deepgemm_disabled,
+            deepgemm_allowed(input.device),
         )
 
 
 class FP8Embedding(nn.Embedding):
-    """`nn.Embedding` whose table is stored in FP8 with a single per-tensor `weight_scale`.
+    """`nn.Embedding` whose table is stored in FP8 with a single per-tensor `weight_scale_inv`.
 
     Qwen4-Exp's hashed n-gram table is ~48 GiB in FP8, too big to dequantize at load time, so the
     rescale runs on the rows a lookup gathers instead. Build it on the `meta` device: like
@@ -463,11 +455,11 @@ class FP8Embedding(nn.Embedding):
         super().__init__(num_embeddings, embedding_dim, padding_idx=padding_idx)
         self.weight = nn.Parameter(torch.empty(num_embeddings, embedding_dim, dtype=_FP8_DTYPE), requires_grad=False)
         # `(1,)` rather than a scalar: the shape checkpoints serialize per-tensor scales with.
-        self.weight_scale = nn.Parameter(torch.ones(1), requires_grad=False)
+        self.weight_scale_inv = nn.Parameter(torch.ones(1), requires_grad=False)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         rows = super().forward(input)
-        return rows.to(self.weight_scale.dtype) * self.weight_scale
+        return rows.to(self.weight_scale_inv.dtype) * self.weight_scale_inv
 
 
 class FP8GroupedLinear(FP8Linear):
@@ -719,9 +711,6 @@ def fp8_grouped_mm_experts_forward(
 
 
 class FP8Experts(nn.Module):
-    # Internal: set True by `_disable_deepgemm_on_multi_device` when the model spans >1 CUDA device.
-    _deepgemm_disabled = False
-
     def __init__(
         self,
         config,
@@ -753,14 +742,10 @@ class FP8Experts(nn.Module):
         self.limit = swiglu_limit if swiglu_limit is not None else getattr(config, "swiglu_limit", None)
         self.gate_softcap = getattr(config, "mlp_gate_softcap", None)
         self.up_softcap = getattr(config, "mlp_up_softcap", None)
-
-        # Expert weight precision is FP8 by default; DeepSeek V4-style models declare
-        # `expert_dtype = "fp4"` for FP4-packed expert weights. FP4 storage:
-        #   - weight is `int8`, K dim halved (2 e2m1 values per byte).
-        #   - per-row SF at gran_k=32 (no block-wise SF; `block_size` ignored).
-        is_fp4 = expert_dtype == "fp4"
+        # Experts are FP8 by default; DeepSeek V4-style models declare `expert_dtype = "fp4"` for FP4-packed weights:
+        # `int8` with the K dim halved (2 e2m1 values per byte) and per-row SF at gran_k=32 (no block-wise SF)
         sf_dtype = _get_ue8m0_dtype() if scale_fmt == "ue8m0" else torch.float32
-        if is_fp4:
+        if expert_dtype == "fp4":
             alloc_kwargs = {
                 "weight_dtype": torch.int8,
                 "sf_dtype": sf_dtype,
@@ -881,7 +866,7 @@ class FP8Experts(nn.Module):
             self.block_size,
             None,
             activation_scale,
-            not self._deepgemm_disabled,
+            deepgemm_allowed(input.device),
         )
 
 
@@ -897,140 +882,6 @@ class FP8ExpertsInterface(ExpertsInterface):
 
 
 ALL_FP8_EXPERTS_FUNCTIONS = FP8ExpertsInterface()
-
-
-def _disable_deepgemm_on_multi_device(model: nn.Module) -> None:
-    """Internal, temporary helper (not public API): flag every FP8 module to skip DeepGEMM when the
-    model spans >1 CUDA device in one process.
-
-    DeepGEMM loads each kernel via `cuKernelGetFunction`, which binds the `CUfunction` handle to the
-    CUDA context live at load time; driving that cached handle from another device launches it against
-    the wrong context and produces garbage. (Build-time fix: compile DeepGEMM with
-    `DG_JIT_USE_RUNTIME_API=1` for a context-free `cudaKernel_t` loader; until our wheel picks that up
-    we avoid single-process multi-device.) Setting `_deepgemm_disabled` routes both the linear and
-    experts paths through Triton/grouped_mm. A model that fits on one device keeps DeepGEMM even with
-    other GPUs visible; TP/EP put one device per process, so this is a no-op there.
-    """
-    fp8_modules = [m for m in model.modules() if isinstance(m, (FP8Linear, FP8Experts))]
-    cuda_devices = set()
-    for m in fp8_modules:
-        param = next(m.parameters(), None)
-        if param is not None and param.device.type == "cuda":
-            cuda_devices.add(param.device.index)
-    if len(cuda_devices) <= 1:
-        return
-    for m in fp8_modules:
-        m._deepgemm_disabled = True
-    logger.warning_once(
-        "This FP8 model spans multiple CUDA devices in one process; routing its FP8 linear and experts "
-        "layers through Triton/grouped_mm instead of DeepGEMM (DeepGEMM's cached kernels are bound to a "
-        "single CUDA context and corrupt across devices). Run tensor/expert parallel (one device per "
-        "process) to use the faster DeepGEMM path."
-    )
-
-
-def replace_with_fp8_embedding(model, patterns: list[str], modules_to_not_convert: list[str] | None = None):
-    """Swap every `nn.Embedding` whose name ends with one of `patterns` for `FP8Embedding`.
-
-    Also runs under `dequantize=True`: a table worth quantizing is one we cannot afford to expand.
-    """
-    for name, module in list(model.named_modules()):
-        if type(module) is nn.Embedding and any(name.endswith(p) for p in patterns):
-            if not should_convert_module(name, modules_to_not_convert):
-                continue
-            with torch.device("meta"):
-                new_module = FP8Embedding(module.num_embeddings, module.embedding_dim, module.padding_idx)
-            new_module._hf_quantized_needs_local_tp = True
-            model.set_submodule(name, new_module)
-    return model
-
-
-def replace_with_fp8_linear(
-    model, modules_to_not_convert: list[str] | None = None, quantization_config=None, pre_quantized=False
-):
-    """
-    A helper function to replace all `torch.nn.Linear` modules by `FP8Linear` modules.
-
-    Parameters:
-        model (`torch.nn.Module`):
-            Input model or `torch.nn.Module` as the function is run recursively.
-        modules_to_not_convert (`list[`str`]`, *optional*, defaults to `None`):
-            Names of the modules to not convert. In practice we keep the `lm_head` in full precision for numerical stability reasons.
-        quantization_config (`FineGrainedFP8Config`):
-            The quantization config object that contains the quantization parameters.
-        pre_quantized (`bool`, defaults to `False`):
-            Whether the model is pre-quantized or not
-    """
-
-    if quantization_config.dequantize:
-        return model
-
-    has_been_replaced = False
-    for module_name, module in model.named_modules():
-        if not should_convert_module(module_name, modules_to_not_convert):
-            continue
-
-        new_module = None
-        with torch.device("meta"):
-            if module_name.endswith(".experts"):
-                has_gate = getattr(module, "has_gate", True)
-                has_bias = getattr(module, "has_bias", False)
-                swiglu_limit = getattr(module, "limit", None)
-                config = getattr(module, "config", model.config.get_text_config())
-                new_class = use_experts_implementation(
-                    experts_class=FP8Experts,
-                    experts_interface=ALL_FP8_EXPERTS_FUNCTIONS,
-                    has_bias=has_bias,
-                    has_gate=has_gate,
-                )
-                new_module = new_class(
-                    config=config,
-                    block_size=quantization_config.weight_block_size,
-                    activation_scheme=quantization_config.activation_scheme,
-                    scale_fmt=quantization_config.scale_fmt,
-                    has_bias=has_bias,
-                    has_gate=has_gate,
-                    expert_dtype=quantization_config.expert_dtype,
-                    swiglu_limit=swiglu_limit,
-                )
-            elif type(module) is nn.Linear:
-                # Vanilla `nn.Linear` → standard FP8Linear swap.
-                new_module = FP8Linear(
-                    in_features=module.in_features,
-                    out_features=module.out_features,
-                    block_size=quantization_config.weight_block_size,
-                    activation_scheme=quantization_config.activation_scheme,
-                    scale_fmt=quantization_config.scale_fmt,
-                    has_bias=module.bias is not None,
-                )
-            elif isinstance(module, nn.Linear) and "GroupedLinear" in type(module).__name__:
-                # Block-diagonal grouped linear (e.g. DSv4's `DeepseekV4GroupedLinear`):
-                # one underlying weight conceptually split into `n_groups` independent
-                # sub-matmuls fed by disjoint input slices. Vanilla `FP8Linear` would
-                # collapse those groups into one giant linear and yield the wrong
-                # output dim, so swap to `FP8GroupedLinear` which keeps the per-group
-                # bmm contract and runs each block as its own FP8 matmul.
-                new_module = FP8GroupedLinear(
-                    in_features_per_group=module.in_features,
-                    out_features=module.out_features,
-                    n_groups=module.n_groups,
-                    block_size=quantization_config.weight_block_size,
-                    activation_scheme=quantization_config.activation_scheme,
-                    scale_fmt=quantization_config.scale_fmt,
-                    has_bias=module.bias is not None,
-                )
-            if new_module is not None:
-                # TP must use local tensors because this quantization path does not support DTensor inputs or weights.
-                new_module._hf_quantized_needs_local_tp = True
-                model.set_submodule(module_name, new_module)
-                has_been_replaced = True
-
-    if not has_been_replaced:
-        logger.warning(
-            "You are loading your model using fp8 but no linear modules were found in your model."
-            " Please double check your model architecture."
-        )
-    return model
 
 
 class Fp8Quantize(ConversionOps):
@@ -1107,12 +958,37 @@ class Fp8Quantize(ConversionOps):
         return Fp8Dequantize(self.hf_quantizer)
 
 
+class Fp8Deserialize(ConversionOps):
+    """
+    This converts safetensors weights into torch data. It's not always required, but some
+    formats like https://github.com/NVIDIA/Model-Optimizer save fp8 differently from how they are used in kernels or in normal linear layers. This step is simply translating to our format.
+    """
+
+    def __init__(self, hf_quantizer):
+        self.hf_quantizer = hf_quantizer
+
+    def convert(self, input_dict, model=None, full_layer_name=None, **kwargs) -> dict[str, torch.Tensor]:
+        module = get_module_from_name(model, full_layer_name)[0]
+        output = {}
+        for key, value in input_dict.items():
+            value = value[0] if isinstance(value, list) else value
+            value = value.flatten(1) if value.ndim == 4 else value
+            param = getattr(module, key.rpartition(".")[2], None)  # experts: keys are the converter's targets
+            if not isinstance(param, torch.Tensor):
+                output[key] = value
+            elif value.dtype == torch.uint8 and param.dtype.is_floating_point and param.element_size() == 1:
+                output[key] = value.view(param.dtype)  # ue8m0 scales saved as bytes (e.g. MXFP8): their bits
+            else:
+                output[key] = value.to(param.dtype)
+        return output
+
+
 class Fp8Dequantize(ConversionOps):
     """Dequantize FP8 weights using their per-block ``weight_scale_inv``.
 
     Designed to run as the *first* op in any :class:`WeightConverter` chain when
-    loading with ``dequantize=True`` — :meth:`update_weight_conversions` on the
-    FP8 quantizer attaches it to each existing model-specific converter so that
+    loading with ``dequantize=True`` — the quantization plan's :meth:`update_weight_transform`
+    prepends it to the converter of each weight, which reads its scales along, so that
     per-expert (weight, scale) pairs are folded into full-precision tensors before
     the chain's merge / concat ops collapse the per-expert structure.
 
@@ -1128,13 +1004,10 @@ class Fp8Dequantize(ConversionOps):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
-    # E2M1 (FP4) value table — checkpoints sometimes ship MoE experts as packed FP4
-    # (two e2m1 nibbles per int8 byte), so the "weight" dtype lands as ``int8`` /
-    # ``float4_e2m1fn_x2`` and we have to unpack before applying the scale grid.
     _FP4_E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
     def _unpack_fp4(self, packed: torch.Tensor) -> torch.Tensor:
-        """Two ``e2m1`` FP4 values per byte → float32 tensor twice as wide on the last dim."""
+        """Two `e2m1` FP4 values per byte → float32 tensor twice as wide on the last dim."""
         lut = torch.tensor(self._FP4_E2M1_LUT, dtype=torch.float32, device=packed.device)
         u8 = packed.contiguous().view(torch.uint8)
         low = (u8 & 0xF).long()
@@ -1145,17 +1018,18 @@ class Fp8Dequantize(ConversionOps):
     def _dequantize_one(
         self, quantized: torch.Tensor, scales: torch.Tensor, output_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
-        # FP4 path: int8 / float4_e2m1fn_x2 stores two nibbles per byte. Unpack to fp32
-        # first so the rest of the routine sees a normal (rows, cols) float matrix.
+        # FP4-packed: `int8` / `float4_e2m1fn_x2` holds two nibbles per byte, unpack first so the rest of the routine
+        # sees a normal float matrix
         fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
         if quantized.dtype == torch.int8 or (fp4_dtype is not None and quantized.dtype == fp4_dtype):
             quantized_fp32 = self._unpack_fp4(quantized)
         else:
             quantized_fp32 = quantized.to(torch.float32)
+        if scales.ndim == 4:  # ModelOpt's per-block `(out / 128, 1, in / 128, 1)`
+            scales = scales.flatten(1)
         rows, cols = quantized_fp32.shape[-2:]
-        # Derive block size from the scale grid rather than the global config: MoE experts
-        # ship MXFP4 with a ``[1, 32]`` block, dense linears ship FP8 with ``[128, 128]``,
-        # and the same dequant has to handle both within one checkpoint.
+        # Derive block size from the scale grid rather than the global config, which a checkpoint's
+        # layers do not always follow.
         try:
             scale_rows, scale_cols = scales.shape[-2:]
         except Exception:
@@ -1213,13 +1087,13 @@ class Fp8Dequantize(ConversionOps):
                 scales = input_dict["weight_scale_inv"]
                 scales = scales[0] if isinstance(scales, list) else scales
                 return {target_key: self._dequantize_one(quantized, scales, output_dtype=output_dtype)}
-            # A weight the checkpoint stores unquantized (e.g. the embeddings or a norm) still takes the model's dtype
+            # Not quantized (e.g. a norm saved in float32): in its param's dtype, as it was not cast when read
             return {target_key: quantized if output_dtype is None else quantized.to(output_dtype)}
 
         # Generic chain path: dequantize every weight pattern that has a sibling scale.
         result: dict[str, list[torch.Tensor] | torch.Tensor] = {}
         for key, value in input_dict.items():
-            if "activation_scale" in key or "weight_scale_inv" in key:
+            if "activation_scale" in key or key.endswith("_scale_inv"):
                 continue  # consumed by the dequant; drop from the chain
             scale_key = f"{key}_scale_inv"
             if scale_key not in input_dict:
@@ -1239,7 +1113,5 @@ class Fp8Dequantize(ConversionOps):
 
     @property
     def reverse_op(self) -> ConversionOps:
-        # Round-trip: dequantize on load -> re-quantize on save, so the saved
-        # checkpoint preserves the FP8 format (weight + per-block ``weight_scale_inv``)
-        # whether the in-memory state stayed quantized or was dequantized for compute.
-        return Fp8Quantize(self.hf_quantizer)
+        # TODO: A dequantized model has no quantization config anymore: it saves unquantized because of the per-layer attribution. We'll bring that back.
+        return _IdentityOp()
