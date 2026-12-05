@@ -177,6 +177,7 @@ IGNORE_NON_TESTED = [
     "Sam3TrackerVideoModel",  # Partly tested in Sam3TrackerModel, not regular model.
     "Sam2VideoModel",  # Partly tested in Sam2Model, not regular model.
     "Sam3ViTModel",  # Building part of bigger (tested) model.
+    "CoDetrViTModel",  # Building part of bigger (tested) model.
     "Sam3VideoModel",  # Partly tested in Sam3Model, not regular model.
     "EdgeTamVisionModel",  # Building part of bigger (tested) model.
     "EdgeTamVideoModel",  # Partly tested in EdgeTamModel, not regular model.
@@ -256,6 +257,7 @@ IGNORE_NON_AUTO_CONFIGURED = (
     PRIVATE_MODELS.copy()
     + [
         # models to ignore for model xxx mapping
+        "CoDetrViTModel",
         "Aimv2TextModel",
         "AlignTextModel",
         "AlignVisionModel",

@@ -76,6 +76,7 @@ if TYPE_CHECKING:
     from .clip import *
     from .clipseg import *
     from .clvp import *
+    from .co_detr import *
     from .code_llama import *
     from .codegen import *
     from .cohere import *
