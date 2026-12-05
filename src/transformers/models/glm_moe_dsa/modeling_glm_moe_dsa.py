@@ -1048,6 +1048,11 @@ def _proto_paged_top(q, weights, indexer, key_cache, kwargs, allocator, n_visibl
     return logits.topk(num_selected, dim=-1, sorted=_PROTO_PAGED_TOPK == "sorted").indices
 
 
+# Runs eagerly under torch.compile. Its trace is specialized per layer (the layer's cache rows, `_last_indices`): one
+# compilation a layer up to torch's limit of 8, eager for the other layers. And the kernels inductor generates for the
+# traced layers copy the head-first views of the two absorbed products: 242 + 174 us a layer at 8192 tokens (GLM-5.3 on
+# B300), against none eagerly
+@torch.compiler.disable
 def _proto_sparse_mla_attention(module, q_pass, q_rot, k_pass, k_rot, hidden_states, q_resid, position_embeddings,
                                 attention_mask, position_ids, cache, prev_topk_indices, kwargs):
     """Writes the new latents to CB's cache without reading the context back, selects top-k tokens (the indexer is
@@ -1215,7 +1220,13 @@ def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, top
     )[0][:, :all_heads]  # [M, H, kv_lora]
     if shard is not None:
         out_latent = _proto_shard_q.shard_q_restore(out_latent, *shard)  # this rank's heads of every query
-    attn_output = torch.einsum("shc,hvc->shv", out_latent, w_uv)
+    if torch.is_grad_enabled():
+        attn_output = torch.einsum("shc,hvc->shv", out_latent, w_uv)
+    else:
+        # the batched GEMM writes [M, H, V] itself: `einsum` returns a head-first view, which the reshape below copies
+        # (77 us a layer at 8192 tokens)
+        attn_output = out_latent.new_empty(seq_length, num_heads, w_uv.shape[1])
+        torch.bmm(out_latent.transpose(0, 1), w_uv.transpose(1, 2), out=attn_output.transpose(0, 1))
     for a, b, scaling in adapters:
         b_uv = b.view(w.shape[0], w.shape[1], -1)[:, module.qk_nope_head_dim :]
         low_rank = torch.matmul(out_latent.to(a.dtype), a.t())
