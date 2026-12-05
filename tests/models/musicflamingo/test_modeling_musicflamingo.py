@@ -101,7 +101,7 @@ class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.Test
 
     def test_rotary_window_axis_resets_per_audio(self):
         config = self.model_tester.get_config()
-        pos_emb = MusicFlamingoForConditionalGeneration(config).model.pos_emb.to(torch_device)
+        pos_emb = MusicFlamingoForConditionalGeneration(config).model.rotary_emb.to(torch_device)
 
         timestamps = torch.tensor(
             [
@@ -149,14 +149,9 @@ class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.Test
             ]
         )
 
-        inferred = model.model._build_audio_timestamps(input_ids, post_lengths, max_post_length)
+        audio_token_mask = input_ids == config.audio_token_id
+        inferred = model.model._build_audio_timestamps(audio_token_mask, post_lengths, max_post_length)
         torch.testing.assert_close(inferred, audio_timestamps)
-
-    @unittest.skip(
-        reason="This test does not apply to MusicFlamingo since High-level inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @require_torch
