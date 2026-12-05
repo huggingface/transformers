@@ -149,6 +149,7 @@ MODALITY_TO_BASE_CLASS_MAPPING = {
         "DacModel",
         "LiquidCodecModel",
         "PocketTTSAudioTokenizerModel",
+        "ZacModel",
     ),  # TODO: @eustlb, to be replaced with PreTrainedAudioTokenizerBase
     "audio_processor": "FeatureExtractionMixin",
     "tokenizer": ("PreTrainedTokenizerBase", "MistralCommonBackend"),
