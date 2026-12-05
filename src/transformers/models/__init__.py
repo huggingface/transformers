@@ -317,6 +317,8 @@ if TYPE_CHECKING:
     from .minicpm3 import *
     from .minicpm5_moe import *
     from .minicpm_ocr import *
+    from .minicpmv2_5 import *
+    from .minicpmv2_6 import *
     from .minicpmv4_6 import *
     from .minicpmv4_7 import *
     from .minimax import *
