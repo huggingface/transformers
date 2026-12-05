@@ -31,6 +31,7 @@ from .cache_allocators import (
     MLACacheAllocator,
     SlidingAttentionCacheAllocator,
 )
+from .cache_allocators.cache_allocator import compute_block_hash
 from .distributed import DistributedHelper
 from .requests import RequestState, RequestStatus
 from .utils import find_head_dim, find_num_key_value_heads, get_device_and_memory_breakdown, logger
@@ -216,6 +217,9 @@ class PagedAttentionCache:
         self.allow_block_sharing = continuous_batching_config.allow_block_sharing
         allocators_can_share = all(ca.use_block_sharing for ca in self.cache_allocators.values())
         self.use_prefix_sharing = allocators_can_share and self.allow_block_sharing
+        # Hashes of the prompt pages that forwards in flight are computing, with the request computing each, so a new
+        # request that needs one of them waits for it instead of computing it again
+        self.pages_in_flight: dict[int, str] = {}
 
         # Helper attribute: the cache capacity expressed in whole-model blocks
         self.num_blocks = non_trash_bytes // bytes_per_block
@@ -321,6 +325,8 @@ class PagedAttentionCache:
         blocks go straight to the free pool, and cannot be reused later."""
         for allocator in self.cache_allocators.values():
             allocator.free_blocks(request_id, no_cache)
+        if self.pages_in_flight:
+            self.pages_in_flight = {h: r for h, r in self.pages_in_flight.items() if r != request_id}
 
     def free_all_requests(self, clear_ledgers: bool = False) -> None:
         """Signals all cache allocators that all requests' caches can be freed. Also clears the ledgers if requested."""
@@ -328,6 +334,7 @@ class PagedAttentionCache:
             allocator.free_all_requests()
             if clear_ledgers:
                 allocator.ledger.reset()
+        self.pages_in_flight.clear()
 
     def search_prefix_match(self, request_id: str, prompt_ids: list[int]) -> int:
         """Searches the prompt for a prefix whose blocks are already in the cache. Matched blocks are shared with the
@@ -379,6 +386,37 @@ class PagedAttentionCache:
         token_ids = state.initial_tokens + state.generated_tokens
         for name, new_complete_blocks in complete_blocks.items():
             self.cache_allocators[name].mark_complete_blocks(state.request_id, token_ids, new_complete_blocks)
+        # Registered pages are matched from the ledger now, so they are no longer waited for
+        if self.pages_in_flight:
+            ledger = next(iter(self.cache_allocators.values())).ledger
+            self.pages_in_flight = {h: r for h, r in self.pages_in_flight.items() if h not in ledger.hash_to_block}
+
+    def prompt_page_in_flight(self, prompt_ids: list[int]) -> bool:
+        """Checks if the first page of the prompt that is not in the cache is being computed by a forward in flight.
+        Pages are hashed as in `CacheAllocator.match_prefix_blocks`."""
+        if not self.pages_in_flight:
+            return False
+        allocator = next(iter(self.cache_allocators.values()))
+        page_size, page_hash = allocator.tokens_per_page, None
+        for b in range((len(prompt_ids) - 1) // page_size):
+            page_hash = compute_block_hash(page_hash, prompt_ids[b * page_size : (b + 1) * page_size])
+            if page_hash not in allocator.ledger.hash_to_block:
+                return page_hash in self.pages_in_flight
+        return False
+
+    def note_pages_in_flight(self, state: RequestState, request_len: int) -> None:
+        """Records the prompt pages that the forward pass over request_len new tokens completes for the request, among
+        those `search_prefix_match` can share, until `mark_complete_blocks` registers them."""
+        page_size = next(iter(self.cache_allocators.values())).tokens_per_page
+        start = state.current_len()
+        end = min(start + request_len, len(state.initial_tokens) - 1)
+        if end // page_size <= start // page_size:
+            return
+        page_hash = None
+        for b in range(end // page_size):
+            page_hash = compute_block_hash(page_hash, state.initial_tokens[b * page_size : (b + 1) * page_size])
+            if b >= start // page_size:
+                self.pages_in_flight[page_hash] = state.request_id
 
     def evict_cached_blocks(self) -> bool:
         """Evicts all the blocks kept cached for de-duplication, returning them to the pool. Returns True if any block

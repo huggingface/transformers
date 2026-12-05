@@ -2127,6 +2127,35 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         input_msg = "What is the Transformers library known for?"
         return self._test_block_sharing(model_id, {"full_attention"}, input_msg)
 
+    @parameterized.expand([True, False])
+    def test_prefix_sharing_waits_for_pages_in_flight(self, use_async_batching: bool) -> None:
+        """Completions of a prompt sent together share its pages: the first request computes them, and the others wait
+        for its forward instead of computing the same pages in the same batch."""
+        _, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        generation_config = GenerationConfig(max_new_tokens=5, do_sample=False, pad_token_id=model.config.pad_token_id)
+        prompt = list(range(1, 41))  # 2 full pages of 16 tokens that leave tokens to prefill, so 32 tokens to share
+
+        matched_tokens: list[int] = []
+        original_search = PagedAttentionCache.search_prefix_match
+
+        def spy_search(cache_self, request_id, prompt_ids):
+            matched_tokens.append(original_search(cache_self, request_id, prompt_ids))
+            return matched_tokens[-1]
+
+        with patch.object(PagedAttentionCache, "search_prefix_match", autospec=True, side_effect=spy_search):
+            outputs = model.generate_batch(
+                inputs=[prompt] * 4,
+                generation_config=generation_config,
+                continuous_batching_config=ContinuousBatchingConfig(
+                    page_size=16, use_async_batching=use_async_batching
+                ),
+            )
+
+        self.assertEqual(sorted(matched_tokens), [0, 32, 32, 32])
+        self.assertEqual(len({tuple(output.generated_tokens) for output in outputs.values()}), 1)
+
     def test_block_sharing_with_hybrid_model(self) -> None:
         model_id = "google/gemma-3-1b-it"
         input_msg = "I am a software engineer looking to use open source software to build a new AI agent. What is the Transformers library known for?"
