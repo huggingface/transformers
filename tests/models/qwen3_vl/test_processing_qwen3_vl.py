@@ -14,8 +14,11 @@
 
 import unittest
 
+import numpy as np
+
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_vision_available
+from transformers.video_utils import VideoMetadata
 
 from ...test_processing_common import ProcessorTesterMixin
 
@@ -66,6 +69,28 @@ class Qwen3VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertIn("video_metadata", inputs)
         with self.assertRaisesRegex(ValueError, "return_metadata=False"):
             processor(text=text, videos=[video], do_sample_frames=False, return_metadata=False)
+
+    def test_video_prompt_uses_sampled_frame_timestamps(self):
+        processor = self.get_processor()
+        video = np.zeros((6, 56, 56, 3), dtype=np.uint8)
+        timestamps = [0.0, 0.1, 0.75, 1.1, 1.6, 2.7]
+        metadata = VideoMetadata(total_num_frames=6, fps=10, frame_timestamps=timestamps.copy())
+
+        inputs = processor(
+            text=f"Video: {processor.video_token}",
+            videos=[video],
+            video_metadata=[metadata],
+            num_frames=3,
+            fps=None,
+            do_sample_frames=True,
+            return_metadata=True,
+        )
+
+        self.assertEqual(inputs["video_metadata"][0].timestamps, [0.0, 0.75, 2.7])
+        self.assertEqual(metadata.timestamps, timestamps)
+        prompt = processor.decode(inputs["input_ids"][0])
+        self.assertIn("<0.4 seconds>", prompt)
+        self.assertIn("<2.7 seconds>", prompt)
 
     def test_video_chat_template_wrapper_is_replaced(self):
         # Regression test for https://github.com/huggingface/transformers/issues/51132: the chat template's

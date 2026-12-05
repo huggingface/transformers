@@ -16,6 +16,7 @@ import json
 import os
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -648,7 +649,15 @@ class BaseVideoProcessor(VideoProcessorMixin, TorchvisionBackend):
             sampled_metadata = []
             for video, metadata in zip(videos, video_metadata):
                 indices = sample_indices_fn(metadata=metadata)
-                metadata.frames_indices = indices
+                frame_timestamps = getattr(metadata, "frame_timestamps", None)
+                if frame_timestamps is None:
+                    metadata.frames_indices = indices
+                else:
+                    metadata = replace(
+                        metadata,
+                        frames_indices=indices,
+                        frame_timestamps=[frame_timestamps[index] for index in indices],
+                    )
                 sampled_videos.append(video[indices])
                 sampled_metadata.append(metadata)
             videos = sampled_videos

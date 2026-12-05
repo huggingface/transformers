@@ -13,6 +13,9 @@
 # limitations under the License.
 
 import unittest
+from fractions import Fraction
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from huggingface_hub import hf_hub_download
@@ -31,6 +34,7 @@ from transformers.testing_utils import (
     require_torchvision_video_decoding,
     require_vision,
 )
+from transformers.utils.import_utils import is_torchcodec_usable
 from transformers.video_utils import (
     VideoMetadata,
     group_videos_by_shape,
@@ -317,6 +321,43 @@ class BaseVideoProcessorTester(unittest.TestCase):
 @require_vision
 @require_av
 class LoadVideoTester(unittest.TestCase):
+    def test_load_video_preserves_variable_frame_timestamps(self):
+        self._assert_variable_frame_timestamps("pyav")
+
+    @require_torchcodec
+    def test_load_video_preserves_variable_frame_timestamps_torchcodec(self):
+        if not is_torchcodec_usable("video"):
+            self.skipTest("Test requires TorchCodec with a working FFmpeg installation")
+        self._assert_variable_frame_timestamps("torchcodec")
+
+    def _assert_variable_frame_timestamps(self, backend):
+        import av
+
+        ticks = [5, 6, 7, 17, 18, 26]
+        time_base = Fraction(1, 10)
+        with TemporaryDirectory() as directory:
+            path = str(Path(directory) / "variable.mp4")
+            with av.open(path, "w") as output:
+                stream = output.add_stream("mpeg4", rate=10)
+                stream.width = stream.height = 32
+                stream.pix_fmt = "yuv420p"
+                stream.codec_context.time_base = time_base
+                for tick in ticks:
+                    frame = av.VideoFrame.from_ndarray(np.zeros((32, 32, 3), dtype=np.uint8), format="rgb24")
+                    frame.pts = tick
+                    frame.time_base = time_base
+                    for packet in stream.encode(frame):
+                        output.mux(packet)
+                for packet in stream.encode():
+                    output.mux(packet)
+
+            indices = np.array([1, 3, 5])
+            video, metadata = load_video(path, backend=backend, sample_indices_fn=lambda **kwargs: indices)
+
+        self.assertEqual(video.shape[0], 3)
+        np.testing.assert_array_equal(metadata.frames_indices, indices)
+        np.testing.assert_allclose(metadata.timestamps, [0.1, 1.2, 2.1])
+
     def test_load_video_url(self):
         video, _ = load_video(
             "https://huggingface.co/datasets/hf-internal-testing/fixtures_videos/resolve/main/sample_demo_1.mp4",

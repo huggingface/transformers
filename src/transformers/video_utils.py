@@ -78,6 +78,8 @@ VideoInput = Union[
 
 @dataclass
 class VideoMetadata(Mapping):
+    """Video properties and optional presentation times for the frames returned by a decoder."""
+
     total_num_frames: int
     fps: float | None = None
     width: int | None = None
@@ -85,6 +87,7 @@ class VideoMetadata(Mapping):
     duration: float | None = None
     video_backend: str | None = None
     frames_indices: list[int] | None = None
+    frame_timestamps: list[float] | None = None
 
     def __iter__(self):
         return (f.name for f in fields(self))
@@ -100,7 +103,9 @@ class VideoMetadata(Mapping):
 
     @property
     def timestamps(self) -> list[float]:
-        "Timestamps of the sampled frames in seconds."
+        """Presentation times of the sampled frames, in seconds relative to the start of the video."""
+        if self.frame_timestamps is not None:
+            return self.frame_timestamps
         if self.fps is None or self.frames_indices is None:
             raise ValueError("Cannot infer video `timestamps` when `fps` or `frames_indices` is None.")
         return [frame_idx / self.fps for frame_idx in self.frames_indices]
@@ -515,7 +520,10 @@ def read_video_pyav(
     frames = []
     container.seek(0)
     end_index = indices[-1]
+    start_timestamp = None
     for i, frame in enumerate(container.decode(video=0)):
+        if i == 0:
+            start_timestamp = frame.time
         if i > end_index:
             break
         if i >= 0 and i in indices:
@@ -523,6 +531,9 @@ def read_video_pyav(
 
     video = np.stack([x.to_ndarray(format="rgb24") for x in frames])
     metadata.frames_indices = indices
+    timestamps = [timestamp for frame in frames if (timestamp := frame.time) is not None]
+    if start_timestamp is not None and len(timestamps) == len(frames):
+        metadata.frame_timestamps = [timestamp - start_timestamp for timestamp in timestamps]
     return video, metadata
 
 
@@ -656,9 +667,12 @@ def read_video_torchcodec(
     )
 
     indices = sample_indices_fn(metadata=metadata, **kwargs)
-    video = decoder.get_frames_at(indices=indices).data.contiguous()
+    batch = decoder.get_frames_at(indices=indices)
     metadata.frames_indices = indices
-    return video, metadata
+    start_timestamp = decoder.metadata.begin_stream_seconds
+    if start_timestamp is not None:
+        metadata.frame_timestamps = (batch.pts_seconds - start_timestamp).tolist()
+    return batch.data.contiguous(), metadata
 
 
 VIDEO_DECODERS = {
