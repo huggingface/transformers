@@ -104,35 +104,40 @@ class ModelRunner:
         else:
             self.mem_pool, self.graph_pool_id = None, None
 
-        # Set up compiled version of the forward pass for the varlen path
+        # Set up compiled version of the forward pass for varlen batches
         self._compiled_varlen = None
         if self.cb_config.varlen_compile_config is not None:
             self._compiled_varlen = torch.compile(
                 self._forward_process_and_sample, **self.cb_config.varlen_compile_config.to_dict()
             )
 
-        # Set up compiled version of the forward pass for the decode path
+        # Set up compiled version of the forward pass for decode batches
         self._compiled_decode = None
         if self.cb_config.decode_compile_config is not None:
             self._compiled_decode = torch.compile(
                 self._forward_process_and_sample, **self.cb_config.decode_compile_config.to_dict()
             )
 
-    def maybe_pad_inputs(self, num_q_tokens: int, max_kv_read: int, use_decode_fast_path: bool) -> tuple[int, int]:
+    def maybe_pad_inputs(
+        self, num_q_tokens: int, max_kv_read: int, num_requests: int, use_block_table: bool
+    ) -> tuple[int, int]:
         """Pads the input sizes for the next batch if it is needed. Often it is, for max performance."""
         if not self.pad_inputs:
             return num_q_tokens, max_kv_read
-        max_batch_tokens = self.cache.max_batch_tokens
-        # For varlen batches, we pad using interval sizes
-        if not use_decode_fast_path:
-            num_q_tokens = pad_to_interval(num_q_tokens, self.cb_config.q_padding_interval_size, max_batch_tokens)
-            max_kv_read = pad_to_interval(
-                max_kv_read, self.cb_config.kv_padding_interval_size, self.cache.max_tokens_read
-            )
-        # For decode fast path batches, we pad using powers of 2 and use no KV
+        q_padding_size = self.cb_config.q_padding_interval_size
+        kv_padding_size = self.cb_config.kv_padding_interval_size
+        # Pad the number of query tokens: for varlen batches, we pad using an interval size; for decode batches, we pad
+        # using a power of 2 up to max_requests_per_batch
+        if num_q_tokens != num_requests:
+            num_q_tokens = pad_to_interval(num_q_tokens, q_padding_size, self.cache.max_batch_tokens)
         else:
             num_q_tokens = pad_to_pow2(num_q_tokens, self.cb_config.max_requests_per_batch)
+        # Pad the amount of KV read from cache: if the block table is used, we read no KV; otherwise, we pad using an
+        # interval size, up to the cache size
+        if use_block_table:
             max_kv_read = 0
+        else:
+            max_kv_read = pad_to_interval(max_kv_read, kv_padding_size, self.cache.max_tokens_read)
         return num_q_tokens, max_kv_read
 
     def supports_logits_to_keep(self, model: nn.Module) -> bool:
@@ -156,8 +161,9 @@ class ModelRunner:
         if self.supports_logits_to_keep(model):
             batch_data["logits_to_keep"] = batch_data["logits_indices"]
 
-        # Get the appropriate forward function (compiled or not, based on current path)
-        forward_fn, use_cuda_graph = self._get_forward_fn(use_block_table=self.inputs_and_outputs.use_block_table)
+        # Get the appropriate forward function (compiled or not) for the batch kind. Padded or not, only decode batches
+        # have max_length_q == 1
+        forward_fn, use_cuda_graph = self._get_forward_fn(is_varlen_batch=batch_data["max_length_q"] > 1)
 
         # If we are not using CUDA graphs, we perform the generation step and return
         if not use_cuda_graph:
@@ -176,14 +182,14 @@ class ModelRunner:
                 args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
                 self._capture_graph(forward_fn, compute_stream, *args)
 
-    def _get_forward_fn(self, use_block_table: bool) -> tuple[Callable, bool]:
-        """Helper function to get the appropriate forward function based on the block table and compile behavior."""
-        if use_block_table:
-            forward_fn = self._forward_process_and_sample if self._compiled_decode is None else self._compiled_decode
-            use_cuda_graph = self.use_cuda_graph_decode
-        else:
+    def _get_forward_fn(self, is_varlen_batch: bool) -> tuple[Callable, bool]:
+        """Helper function to get the appropriate forward function based on the batch kind and compile behavior."""
+        if is_varlen_batch:
             forward_fn = self._forward_process_and_sample if self._compiled_varlen is None else self._compiled_varlen
             use_cuda_graph = self.use_cuda_graph_varlen
+        else:
+            forward_fn = self._forward_process_and_sample if self._compiled_decode is None else self._compiled_decode
+            use_cuda_graph = self.use_cuda_graph_decode
         return forward_fn, use_cuda_graph
 
     def _capture_graph(self, forward_fn: Callable, compute_stream: torch.cuda.Stream, *args) -> None:
@@ -202,8 +208,8 @@ class ModelRunner:
         """Allocates a temporary tensor in the graph memory pool, so that the pool reserves non-fragmented memory in one
         go. The tensor is freed right away when this function returns. This function reserves slightly more needed,
         because it's preferable to have a bit too much of non fragmented memory than to have unplannedfragmentation."""
-        # Skip this step if CUDA graphs are not used or memory pooling is not available
-        if self.mem_pool is None or not self.use_cuda_graph_varlen:
+        # Skip this step if no batch kind uses CUDA graphs, in which case there is no graph pool
+        if self.mem_pool is None:
             return
         # In the worst case, a batch reads the whole cache
         num_cache_tokens = self.cache.num_sectors * self.cache.tokens_per_sector
@@ -284,8 +290,8 @@ class ModelRunner:
 
     @torch.no_grad()
     def warmup(self, model: nn.Module) -> None:
-        """Pre-capture CUDA graphs and/or trigger compile warmup for varlen and decode paths (if available). Unless the
-        force_warmup flag is set, the warmup is only performed if the CUDA graphs or compile are enabled."""
+        """Pre-capture CUDA graphs and/or trigger compile warmup for varlen and decode batches (if available). Unless
+        the force_warmup flag is set, the warmup is only performed if the CUDA graphs or compile are enabled."""
         # Early return if the warmup is not needed
         if not self.pad_inputs:
             return None
@@ -294,19 +300,18 @@ class ModelRunner:
         total_duration = 0
         iterations = 2 if isinstance(self.inputs_and_outputs, ContinuousBatchingAsyncIOs) else 1
         for _ in range(iterations):
-            # Warm up the varlen path, w/ the largest possible sizes to get the biggest pool and avoid fragmentation
+            # Warm up varlen batches, w/ the largest possible sizes to get the biggest pool and avoid fragmentation
             num_q_tokens = self.cache.max_batch_tokens
             max_kv_read = max(0, infer_max_single_request_tokens(self.cache) - num_q_tokens)
             total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens, max_kv_read=max_kv_read)
 
-            # Warm up the decode fast path if it is available
-            if self.cache.max_decode_fast_path_length > 0:
-                num_requests = 1
-                while True:
-                    total_duration += self.run_one_warmup(model=model, num_q_tokens=num_requests, max_kv_read=None)
-                    if num_requests >= self.cb_config.max_requests_per_batch:
-                        break
-                    num_requests = min(2 * num_requests, self.cb_config.max_requests_per_batch)
+            # Warm up decode batches for every padded number of requests, with or without the block table
+            num_requests = 1
+            while True:
+                total_duration += self.run_one_warmup(model=model, num_q_tokens=num_requests, max_kv_read=None)
+                if num_requests >= self.cb_config.max_requests_per_batch:
+                    break
+                num_requests = min(2 * num_requests, self.cb_config.max_requests_per_batch)
 
             # Switch to the other IO pair if this is async
             if isinstance(self.inputs_and_outputs, ContinuousBatchingAsyncIOs):
@@ -329,22 +334,26 @@ class ModelRunner:
                 self.cache.free_blocks(fs.state.request_id)
 
     def run_one_warmup(self, model: nn.Module, num_q_tokens: int, max_kv_read: int | None) -> float:
-        """Warms up the decode fast path (if max_kv_read is None) or varlen path (if max_kv_read is an int) for a
-        specific number of query and cache-resident tokens. `max_kv_read` is the number of tokens already in cache,
-        matching the terminology used by `prepare_batch_tensors` and the scheduler."""
-        # Make up fake request states according to the chosen path
-        use_decode_fast_path = max_kv_read is None
-        if use_decode_fast_path:
+        """Warms up a varlen batch (if max_kv_read is an int) or a decode batch (if max_kv_read is None) for a specific
+        number of query and cache-resident tokens. `max_kv_read` is the number of tokens already in cache, matching the
+        terminology used by `prepare_batch_tensors` and the scheduler. For a decode batch, `num_q_tokens` is the number
+        of requests and each request has one page in cache."""
+        # Make up fake request states according to the chosen batch kind
+        is_varlen_batch = max_kv_read is not None
+        if is_varlen_batch:
+            num_requests = 1
+            status = RequestStatus.PREFILLING
+            logger.debug(f"Warming up varlen batch for {num_q_tokens = }, {max_kv_read = }.")
+        else:
             num_requests = num_q_tokens
             status = RequestStatus.DECODING
             num_q_tokens = 1
-            max_kv_read = self.cb_config.page_size
-            logger.debug(f"Warming up decode fast path for {num_requests = }.")
-        else:
-            num_requests = 1
-            status = RequestStatus.PREFILLING
-            logger.debug(f"Warming up varlen path for {num_q_tokens = }, {max_kv_read = }.")
-        # To limit the compute cost of prefill warmup, we cap the past length to the page size
+            # Each request has one page in cache, which the batch reads unless it uses the block table
+            max_kv_read = num_requests * self.cb_config.page_size
+            logger.debug(f"Warming up decode batch for {num_requests = }.")
+        # As in the scheduler, only decode batches use the block table, if it is available
+        use_block_table = not is_varlen_batch and self.cache.max_block_table_length > 0
+        # Each fake request has at most one page in cache, which limits the compute cost of prefill warmup
         past_length = min(max_kv_read, self.cb_config.page_size)
         with self._fake_requests(num_requests, status, num_q_tokens, past_length) as future_states:
             if not future_states:
@@ -357,14 +366,15 @@ class ModelRunner:
             padded_q, padded_kv = self.maybe_pad_inputs(
                 num_q_tokens=num_q_tokens * num_requests,
                 max_kv_read=max_kv_read,
-                use_decode_fast_path=use_decode_fast_path,
+                num_requests=num_requests,
+                use_block_table=use_block_table,
             )
 
             # Actual warmup, in a try-except block since a failed warmup only degrades performance
             start = time.perf_counter()
             try:
                 self.inputs_and_outputs.prepare_batch_tensors(
-                    future_states, self.logit_processor, use_decode_fast_path, padded_q, padded_kv, use_padding=True
+                    future_states, self.logit_processor, use_block_table, padded_q, padded_kv, use_padding=True
                 )
                 batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=True)
                 # Fake requests can be longer than the model's context, which would make the forward crash
@@ -372,15 +382,15 @@ class ModelRunner:
                 max_positions = getattr(text_config, "max_position_embeddings", None)
                 if max_positions is not None:
                     batch_data["position_ids"].remainder_(max_positions)
-                # Flash sizes the workspace according to max_length_k, so we set it to the maximum value for one request
-                if not use_decode_fast_path:
+                # Flash sizes the workspace according to max_length_k, so we set it to the maximum value for one request.
+                # Decode batches keep the padded max_length_k of their requests, as real decode batches do
+                if is_varlen_batch:
                     # The graph key is read from the IO holding the graphs, so we update it there as well
                     io = self.inputs_and_outputs
                     io = io.io_pairs[io.current_pair].device_io if isinstance(io, ContinuousBatchingAsyncIOs) else io
                     for allocator in self.cache.cache_allocators.values():
                         max_length_k = allocator.get_seqlen_k(max_kv_read, num_q_tokens)
-                        if self.use_cuda_graph_varlen:
-                            max_length_k = pad_to_pow2(max_length_k, self.cache.max_tokens_read, 1024)
+                        max_length_k = pad_to_pow2(max_length_k, self.cache.max_tokens_read, 1024)
                         batch_data["max_length_k"][allocator.layer_type] = max_length_k
                         io.max_length_k[allocator.layer_type] = max_length_k
                 self.compute_batch(model, batch_data)
@@ -438,7 +448,7 @@ class ModelRunner:
                 self.inputs_and_outputs.prepare_batch_tensors(
                     states,
                     self.logit_processor,
-                    use_decode_fast_path=False,
+                    use_block_table=False,
                     num_q_tokens=num_requests * num_q_tokens,
                     max_kv_read=num_requests * past_length,
                     use_padding=use_padding,

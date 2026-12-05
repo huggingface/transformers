@@ -75,6 +75,20 @@ memory and time to create, we use an LRU cache with a fixed size to limit memory
 - KV: 8192 tokens (256 blocks at block_size=32) gives reasonable granularity for large caches
 
 All defaults are stored in ContinuousBatchingConfig.resolve_sentinel_values().
+
+There are two kinds of batches:
+- varlen batches, where requests can have any number of query tokens
+- decode batches, where each request has a single query token
+Each kind has its own CUDA graph and compile settings: `use_cuda_graph=(varlen, decode)`, `varlen_compile_config` and
+`decode_compile_config`. The intervals above pad varlen batches, while decode batches pad their number of requests to a
+power of 2, capped at max_requests_per_batch.
+
+The padded sizes form the graph key. It also holds max_length_q, the longest query of a request: num_q_tokens for padded
+varlen batches and 1 for decode batches, so the key keeps the two kinds apart. Batches that use the block table read
+the cache through it and gather no KV, so they are keyed by (num_q_tokens, max_length_q) only. Other batches are keyed
+by (num_q_tokens, max_length_q, max_kv_read, *max_length_k), where max_length_k, the longest key of a request (one per
+attention type), is padded to a power of 2. For now, only decode batches use the block table, when the model and the
+attention kernel support it.
 """
 
 
@@ -504,7 +518,7 @@ class ContinuousBatchProcessor:
             return False
 
         # Schedule the next batch of requests
-        requests_in_batch, use_decode_fast_path, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
+        requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
             self.max_batch_tokens, self.cache.max_tokens_read
         )
 
@@ -516,7 +530,7 @@ class ContinuousBatchProcessor:
             if not self.offloading_manager.offload_requests():
                 raise RuntimeError("No requests can be scheduled and no requests can be offloaded.")
             # Otherwise, the loop has offloaded at least one request, and we try scheduling again.
-            requests_in_batch, use_decode_fast_path, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
+            requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
                 self.max_batch_tokens, self.cache.max_tokens_read
             )
 
@@ -531,12 +545,14 @@ class ContinuousBatchProcessor:
         self.offloading_manager.restore_scheduled_requests(requests_in_batch)
 
         # If inputs are static sized, eg. for compile, we find the padded sizes of the queries and keys/values
-        num_q_tokens, max_kv_read = self.model_runner.maybe_pad_inputs(num_q_tokens, max_kv_read, use_decode_fast_path)
+        num_q_tokens, max_kv_read = self.model_runner.maybe_pad_inputs(
+            num_q_tokens, max_kv_read, len(requests_in_batch), use_block_table
+        )
 
         self.inputs_and_outputs.prepare_batch_tensors(
             requests_in_batch=requests_in_batch,
             logits_processors=self.logit_processor,
-            use_decode_fast_path=use_decode_fast_path,
+            use_block_table=use_block_table,
             num_q_tokens=num_q_tokens,
             max_kv_read=max_kv_read,
             use_padding=self.model_runner.pad_inputs,
@@ -656,8 +672,8 @@ class ContinuousBatchProcessor:
 
     @torch.no_grad()
     def warmup(self, model: nn.Module) -> None:
-        """Pre-capture CUDA graphs (or trigger compile warmup) for varlen and decode paths. In async mode, both IO
-        pairs are warmed up since each has its own graph buffer and static tensors. The varlen path is warmed up at
+        """Pre-capture CUDA graphs (or trigger compile warmup) for varlen and decode batches. In async mode, both IO
+        pairs are warmed up since each has its own graph buffer and static tensors. Varlen batches are warmed up at
         the largest possible `(q, kv)` sizes so subsequent captures fit inside it without growing the pool."""
         self.model_runner.warmup(model)
 
@@ -800,7 +816,7 @@ class ContinuousBatchingManager:
             self._original_attn_impl = original_attn_impl
 
     def warmup(self) -> None:
-        """Pre-capture CUDA graphs for varlen and decode paths by running dummy batches. Initializes the batch
+        """Pre-capture CUDA graphs for varlen and decode batches by running dummy batches. Initializes the batch
         processor if not already done."""
         if self.batch_processor is None:
             self.batch_processor = self._get_batch_processor()
@@ -1218,7 +1234,7 @@ class ContinuousBatchingManager:
             dtype=self.model.dtype,
         )
 
-        # Disable the decode path if the model has sliding window attention (TODO)
+        # Disable the block table if the model has sliding window attention (TODO)
         if SLIDING_ATTENTION in paged_attention_cache.cache_allocators:
             continuous_batching_config.max_blocks_per_request = 0
 

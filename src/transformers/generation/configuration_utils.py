@@ -1716,8 +1716,9 @@ class ContinuousBatchingConfig:
         max_requests_per_batch (`int`, *optional*):
             Maximum number of requests per batch. Auto-inferred from workload hints when `None`, with fallback of 1024.
         max_blocks_per_request (`int`, *optional*):
-            Maximum blocks per request, used in the `flash_attn_with_kvcache` fast decode path to dimension
-            the block table. Setting this to 0 disables the fast decode path. Default is None (auto-inferred).
+            Maximum blocks per request, used to dimension the block table, through which the attention kernel
+            reads the paged cache in place. For now, only decode batches use it, with `flash_attn_with_kvcache`.
+            Setting this to 0 disables the block table. Default is None (auto-inferred).
         allow_block_sharing (`bool`, *optional*, defaults to `True`):
             Whether to allow block sharing for prefix caching. Block sharing can only be allowed, never forced,
             as some models do not support it. Disable if you have few short prompts but long generation lengths.
@@ -1725,8 +1726,8 @@ class ContinuousBatchingConfig:
             Whether to enable async double-buffering, which removes CPU overhead from the continuous batching
             loop at the cost of doubled VRAM usage. Auto-detected when `None`.
         use_cuda_graph (`bool` or `tuple[bool, bool]`, *optional*):
-            Whether to enable CUDA graphs. This can be a tuple of booleans (one for the varlen path and one for the
-            decode fast path), a boolean which will apply to both paths, or None (automatically inferred). After calling
+            Whether to enable CUDA graphs. This can be a tuple of booleans (one for varlen batches and one for decode
+            batches), a boolean which will apply to both, or None (automatically inferred). After calling
             `decide_use_cuda_graphs`, the attribute will be a tuple of booleans. Default is None (automatically inferred).
         q_padding_interval_size (`int`, *optional*, defaults to 0):
             Query padding granularity in tokens for CUDA graphs. Uses a preset from `continuous_api.py` when
@@ -1735,13 +1736,13 @@ class ContinuousBatchingConfig:
             KV padding granularity in tokens for CUDA graphs. Uses a preset from `continuous_api.py` when
             set to 0.
         varlen_compile_config (`CompileConfig`, *optional*):
-            CompileConfig for varlen (prefill) path. Default is None (uses generation_config fallback)
-            The varlen path handles batches with varying query and KV lengths, often benefiting from dynamic=True.
+            CompileConfig for varlen batches. Default is None (uses generation_config fallback)
+            Varlen batches have varying query and KV lengths, often benefiting from dynamic=True.
         decode_compile_config (`CompileConfig`, *optional*):
-            CompileConfig for decode (fast) path. Default is None (uses generation_config fallback)
-            The decode path handles batches has no dynamic KV length, so static shapes are a better fit.
+            CompileConfig for decode batches. Default is None (uses generation_config fallback)
+            Decode batches that use the block table have no dynamic KV length, so static shapes are a better fit.
         default_compile_level (`int`, *optional*, defaults to 0):
-            If this is >0 and no compile config is provided for varlen or decode path, a default compile config will be
+            If this is >0 and no varlen or decode compile config is provided, a default compile config will be
             provided. The level can go up to 3, and a higher level means more performance but longer warmup time.
         scheduler_type (`str`, *optional*, defaults to `"fifo"`):
             Scheduler type to use.
@@ -1803,8 +1804,9 @@ class ContinuousBatchingConfig:
     # vocabulary size.
     max_requests_per_batch: int | None = None
 
-    # This is only used in the flash_attn_with_kvcache fast decode path to dimension the block table. If it is set to 0,
-    # the fast decode path will not be used. Auto-inferred from GPU memory when `None` (default).
+    # Dimensions the block table, through which the attention kernel reads the paged cache in place. For now, only
+    # decode batches use it, with flash_attn_with_kvcache. If it is set to 0, the block table will not be used.
+    # Auto-inferred from GPU memory when `None` (default).
     max_blocks_per_request: int | None = None
 
     # Block sharing can only be allowed, but never forced: some model just do not support it. If you only have a few
@@ -1815,8 +1817,8 @@ class ContinuousBatchingConfig:
     # doubling the VRAM usage. If None, will be automatically detected.
     use_async_batching: bool | None = None
 
-    # Enables cuda graphs. This can be a tuple of booleans (one for the varlen path and one for the decode fast path), a
-    # boolean which will apply to both paths, or None (automatically inferred). After calling `decide_use_cuda_graphs`,
+    # Enables cuda graphs. This can be a tuple of booleans (one for varlen batches and one for decode batches), a
+    # boolean which will apply to both, or None (automatically inferred). After calling `decide_use_cuda_graphs`,
     # the attribute will ALWAYS be a tuple of booleans.
     use_cuda_graph: bool | tuple[bool, bool] | None = None
 
@@ -1927,7 +1929,7 @@ class ContinuousBatchingConfig:
 
     @property
     def cuda_graph_booleans(self) -> tuple[bool, bool]:
-        """The cuda graph booleans for the varlen and decode paths."""
+        """The cuda graph booleans for varlen and decode batches."""
         if self.use_cuda_graph is None:
             return False, False
         if isinstance(self.use_cuda_graph, bool):
@@ -1936,5 +1938,5 @@ class ContinuousBatchingConfig:
 
     @property
     def fallback_max_blocks_per_request(self) -> int:
-        """Fallback if no user-hint is given and decode path is available."""
+        """Fallback if no user-hint is given and the block table is available."""
         return 32
