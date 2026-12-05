@@ -28,7 +28,7 @@ if is_torch_available():
 
 if is_torch_distributed_available():
     import torch.distributed as dist
-    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor import DTensor, distribute_tensor
     from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
     from torch.distributed.tensor.placement_types import Shard, _StridedShard
 
@@ -342,6 +342,31 @@ def _dtensor_from_local_like(local_tensor: torch.Tensor, ref: DTensor) -> DTenso
         shape=ref.shape,
         stride=tuple(ref.stride()),
     )
+
+
+def transpose_meta_dtensor(param: DTensor, dim0: int, dim1: int) -> DTensor:
+    """Return a meta DTensor mirroring `param`, with `dim0` and `dim1` swapped in shape and placements.
+
+    Example: [E, 2I, H] with [_StridedShard(1, sf=2)] transposed on (1, 2)
+    becomes  [E, H, 2I] with [_StridedShard(2, sf=2)].
+    """
+    transposed_meta = torch.empty(param.shape, dtype=param.dtype, device="meta").transpose(dim0, dim1).contiguous()
+
+    dim0, dim1 = dim0 % param.ndim, dim1 % param.ndim
+    dim_map = {dim0: dim1, dim1: dim0}
+
+    placements = []
+    for placement in param.placements:
+        if isinstance(placement, (Shard, _StridedShard)):
+            old_dim = placement.dim % param.ndim
+            new_dim = dim_map.get(old_dim, old_dim)
+            if isinstance(placement, _StridedShard):
+                placement = _StridedShard(new_dim, split_factor=placement.split_factor)
+            else:
+                placement = Shard(new_dim)
+        placements.append(placement)
+
+    return distribute_tensor(transposed_meta, param.device_mesh, placements, src_data_rank=None)
 
 
 def _tied_params_are_equal(source: torch.Tensor, target: torch.Tensor) -> bool:

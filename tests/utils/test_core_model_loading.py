@@ -38,6 +38,7 @@ from transformers.core_model_loading import (
     PrefixChange,
     Split,
     SplitModulelist,
+    Transpose,
     VisionFuseAndPermuteForRope,
     VisionUnfuseAndPermuteForRope,
     WeightConverter,
@@ -289,6 +290,60 @@ class DummyRootMerged(PreTrainedModel):
 
 
 class TestConvertAndLoadStateDict(unittest.TestCase):
+    @unittest.skipUnless(torch.distributed.is_available(), "torch.distributed is required")
+    def test_dtensor_transpose_shard_on_read(self):
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.distributed.tensor import distribute_tensor
+        from torch.distributed.tensor.placement_types import _StridedShard
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        def load_on_2_ranks(model_shape, placement, ckpt, op):
+            local_shards = []
+            for rank in range(2):
+                dist.init_process_group("fake", rank=rank, world_size=2, store=FakeStore())
+                try:
+                    model = nn.Module()
+                    model.config = PreTrainedConfig()
+                    model.base_model_prefix = ""
+                    meta = torch.empty(model_shape, device="meta")
+                    model.weight = nn.Parameter(
+                        distribute_tensor(meta, DeviceMesh("cpu", [0, 1]), [placement], src_data_rank=None)
+                    )
+                    load_config = LoadStateDictConfig(weight_mapping=[WeightConverter("weight", "weight", [op])])
+                    info, _ = convert_and_load_state_dict_in_model(model, {"weight": ckpt}, load_config)
+                    self.assertEqual(info.mismatched_keys, set())
+                    local_shards.append(model.weight.to_local())
+                finally:
+                    dist.destroy_process_group()
+            return local_shards
+
+        # 1. Strided TP on transposed ckpt (2, 4, 8) -> model (2, 8, 4); local shard (2, 4, 4) is square.
+        w = torch.arange(2 * 8 * 4, dtype=torch.float32).reshape(2, 8, 4)
+        r0, r1 = load_on_2_ranks(
+            w.shape, _StridedShard(1, split_factor=2), w.transpose(1, 2).contiguous(), Transpose(1, 2, check_dims=True)
+        )
+        torch.testing.assert_close(r0, torch.cat([w[:, 0:2], w[:, 4:6]], dim=1))
+        torch.testing.assert_close(r1, torch.cat([w[:, 2:4], w[:, 6:8]], dim=1))
+
+        # 2. Rowwise TP on transposed ckpt (2, 6, 4) -> model (2, 4, 6).
+        w = torch.arange(2 * 4 * 6, dtype=torch.float32).reshape(2, 4, 6)
+        r0, r1 = load_on_2_ranks(w.shape, Shard(2), w.transpose(1, 2).contiguous(), Transpose(1, 2, check_dims=True))
+        torch.testing.assert_close(r0, w[:, :, 0:3])
+        torch.testing.assert_close(r1, w[:, :, 3:6])
+
+        # 3. EP on already-converted ckpt (4, 6, 4): shapes already match, so skip transposing.
+        w = torch.arange(4 * 6 * 4, dtype=torch.float32).reshape(4, 6, 4)
+        r0, r1 = load_on_2_ranks(w.shape, Shard(0), w.clone(), Transpose(1, 2, check_dims=True))
+        torch.testing.assert_close(r0, w[0:2])
+        torch.testing.assert_close(r1, w[2:4])
+
+        # 4. 2D FSDP on transposed ckpt (6, 4) -> model (4, 6).
+        w = torch.arange(4 * 6, dtype=torch.float32).reshape(4, 6)
+        r0, r1 = load_on_2_ranks(w.shape, Shard(0), w.transpose(0, 1).contiguous(), Transpose(0, 1))
+        torch.testing.assert_close(r0, w[0:2])
+        torch.testing.assert_close(r1, w[2:4])
+
     def test_dtensor_shard_aware_mixtral_conversion_uses_only_local_experts(self):
         """Integration test: FSDP-sharded expert loading + WeightConverter.
 
