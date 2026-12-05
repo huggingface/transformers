@@ -178,6 +178,8 @@ class ContinuousBatchingIOs:
     """
 
     static_inputs: int = 8  # Number of static inputs always present in the bulk tensor
+    # [scratch] MLA block table decode steps: the least context length their bucket is sized for (set by the warm-up)
+    _proto_len_k_floor: int = 0
 
     def __init__(
         self,
@@ -724,6 +726,8 @@ class ContinuousBatchingIOs:
             longest = max(self.max_length_k.values()) + (1 if _CB_MTP_ASYNC else 0)  # gap3-mtpa: a shift of +1
             if _CB_MTP_MULTI:  # gap3-mtpk: a shift of up to k, and the k - 1 later draft passes
                 longest = max(self.max_length_k.values()) + 2 * _CB_MTP_K
+            # [scratch] the warm-up captures the graph of every bucket with short fake requests (`run_one_warmup`)
+            longest = max(longest, self._proto_len_k_floor)
             self._proto_len_k_bucket = pad_to_pow2(longest, self.cache.max_decode_fast_path_length, 1024)
 
         # If needed, build the attention mask with the un-padded sequence lengths

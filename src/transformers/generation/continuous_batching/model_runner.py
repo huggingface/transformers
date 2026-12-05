@@ -108,6 +108,11 @@ def infer_max_single_request_tokens(cache: PagedAttentionCache) -> int:
 
 
 _PROTO_WARMUP_HALF_STEP = os.environ.get("PROTO_WARMUP_HALF_STEP", "1") == "1"
+# [scratch] MLA block table decode steps key their graphs by the request count and by the bucket of the longest context
+# (powers of 2 from 1024 to the longest request): the warm-up captures every bucket, not only the first. Captured on
+# first use, they stalled the whole batch for 0.65 s each, once per IO pair (GLM-5.3 TP4 B300, 64 prompts of 8k tokens
+# -> 256: 7 captures, 4.6 s of the 42.5 s)
+_PROTO_WARMUP_LEN_K = os.environ.get("CB_PROTO_WARMUP_LEN_K", "1") == "1"
 
 
 class ModelRunner:
@@ -859,6 +864,21 @@ class ModelRunner:
                     if num_requests >= self.cb_config.max_requests_per_batch:
                         break
                     num_requests = min(2 * num_requests, self.cb_config.max_requests_per_batch)
+                # [scratch] and the buckets of longer contexts (see `_PROTO_WARMUP_LEN_K`)
+                len_k = 1024
+                while (
+                    _PROTO_WARMUP_LEN_K
+                    and self.cache.proto_mla_block_table
+                    and not self._warmup_failed
+                    and len_k < self.cache.max_decode_fast_path_length
+                ):
+                    len_k = min(2 * len_k, self.cache.max_decode_fast_path_length)
+                    num_requests = 1
+                    while not self._warmup_failed:
+                        total_duration += self.run_one_warmup(model, num_requests, None, len_k=len_k)
+                        if num_requests >= self.cb_config.max_requests_per_batch:
+                            break
+                        num_requests = min(2 * num_requests, self.cb_config.max_requests_per_batch)
 
             # Switch to the other IO pair if this is async
             if isinstance(self.inputs_and_outputs, ContinuousBatchingAsyncIOs):
@@ -917,12 +937,13 @@ class ModelRunner:
 
     @with_fast_tp_all_reduce  # [gap2 prototype] warm-up captures take the engine's fast TP all-reduce
     def run_one_warmup(
-        self, model: nn.Module, num_q_tokens: int, max_kv_read: int | None, decode_varlen: bool = False
+        self, model: nn.Module, num_q_tokens: int, max_kv_read: int | None, decode_varlen: bool = False, len_k: int = 0
     ) -> float:
         """Warms up the decode fast path (if max_kv_read is None) or varlen path (if max_kv_read is an int) for a
         specific number of query and cache-resident tokens. `max_kv_read` is the number of tokens already in cache,
         matching the terminology used by `prepare_batch_tensors` and the scheduler. With `decode_varlen`, a decode-only
-        step of `num_q_tokens` requests goes through the varlen path."""
+        step of `num_q_tokens` requests goes through the varlen path. `len_k` sizes the decode fast path step for
+        contexts of that length (MLA block tables, whose graphs are keyed by the bucket of the longest context)."""
         # Make up fake request states according to the chosen path
         use_decode_fast_path = not decode_varlen and (max_kv_read is None or self.cache.use_varlen_block_table)
         if decode_varlen:
@@ -968,6 +989,9 @@ class ModelRunner:
 
         # Actual warmup, which happens in a try-finally block to ensure the blocks are freed even if the warmup fails
         start = time.perf_counter()
+        io = self.inputs_and_outputs
+        host_io = io.io_pairs[io.current_pair].host_io if isinstance(io, ContinuousBatchingAsyncIOs) else io
+        host_io._proto_len_k_floor = len_k
         try:
             self.inputs_and_outputs.prepare_batch_tensors(
                 future_states, self.logit_processor, use_decode_fast_path, padded_q, padded_kv, use_padding=True
@@ -999,6 +1023,7 @@ class ModelRunner:
 
         # In any case, free the blocks allocated for the fake warmup requests
         finally:
+            host_io._proto_len_k_floor = 0
             for fs in future_states:
                 self.cache.free_blocks(fs.state.request_id)
         return duration
