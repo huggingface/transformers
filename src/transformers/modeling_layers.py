@@ -17,7 +17,7 @@ import copy
 import os
 import re
 import sys
-from functools import partial
+from functools import partial, wraps
 from typing import TYPE_CHECKING
 
 import torch
@@ -38,6 +38,7 @@ from .modeling_utils import LoadStateDictConfig, PreTrainedModel, _get_resolved_
 from .models.auto import AutoModel
 from .processing_utils import Unpack
 from .utils import ContextManagers, TransformersKwargs, auto_docstring, can_return_tuple, logging
+from .utils.deprecation import deprecate_kwarg
 from .utils.loading_report import log_state_dict_report
 
 
@@ -79,36 +80,50 @@ class GradientCheckpointingLayer(nn.Module):
     # same states). Writers must leave it `False`, otherwise the cache is updated a second time on the backward replay.
     _can_checkpoint_with_cache = False
 
-    def __call__(self, *args, **kwargs):
-        if self.gradient_checkpointing and self.training:
-            do_warn = False
-            layer_name = self.__class__.__name__
-            message = f"Caching is incompatible with gradient checkpointing in {layer_name}. Setting"
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # We checkpoint `forward` instead of `__call__` so module hooks (e.g. FSDP2's) stay outside the checkpoint.
+        # Otherwise they would run a second time when the backward pass recomputes the layer.
+        forward = cls.forward
 
-            if "use_cache" in kwargs and kwargs["use_cache"]:
-                kwargs["use_cache"] = False
-                message += " `use_cache=False`,"
-                do_warn = True
+        @wraps(forward)
+        def forward_with_checkpointing(self, *args, **kwargs):
+            # Subclasses of a layer are wrapped too (e.g. the `FSDP<Layer>` class that FSDP2 creates), so a `forward`
+            # can be wrapped more than once. Only the outermost wrapper checkpoints.
+            is_outermost = type(self).forward is forward_with_checkpointing
+            # Without gradients there is no backward to replay the layer, so it runs as is, cache included (e.g.
+            # generating from a model in training mode). `merge_with_config_defaults` keeps `use_cache` the same way.
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled() and is_outermost:
+                do_warn = False
+                layer_name = self.__class__.__name__
+                message = f"Caching is incompatible with gradient checkpointing in {layer_name}. Setting"
 
-            if not self._can_checkpoint_with_cache:
-                # different names for the same thing in different layers
-                if "past_key_values" in kwargs and kwargs["past_key_values"] is not None:
-                    kwargs["past_key_values"] = None
-                    message += " `past_key_values=None`,"
+                if "use_cache" in kwargs and kwargs["use_cache"]:
+                    kwargs["use_cache"] = False
+                    message += " `use_cache=False`,"
                     do_warn = True
 
-                if "layer_past" in kwargs and kwargs["layer_past"] is not None:
-                    kwargs["layer_past"] = None
-                    message += " `layer_past=None`,"
-                    do_warn = True
+                if not self._can_checkpoint_with_cache:
+                    # different names for the same thing in different layers
+                    if "cache" in kwargs and kwargs["cache"] is not None:
+                        kwargs["cache"] = None
+                        message += " `cache=None`,"
+                        do_warn = True
 
-            # warn if anything was changed
-            if do_warn:
-                message = message.rstrip(",") + "."
-                logger.warning_once(message)
+                    if "layer_past" in kwargs and kwargs["layer_past"] is not None:
+                        kwargs["layer_past"] = None
+                        message += " `layer_past=None`,"
+                        do_warn = True
 
-            return self._gradient_checkpointing_func(partial(super().__call__, **kwargs), *args)
-        return super().__call__(*args, **kwargs)
+                # warn if anything was changed
+                if do_warn:
+                    message = message.rstrip(",") + "."
+                    logger.warning_once(message)
+
+                return self._gradient_checkpointing_func(partial(forward, self, **kwargs), *args)
+            return forward(self, *args, **kwargs)
+
+        cls.forward = forward_with_checkpointing
 
 
 @auto_docstring
@@ -125,6 +140,7 @@ class GenericForSequenceClassification:
         # Initialize weights and apply final processing
         self.post_init()
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     @can_return_tuple
     @auto_docstring
     def forward(
@@ -132,7 +148,7 @@ class GenericForSequenceClassification:
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -142,7 +158,7 @@ class GenericForSequenceClassification:
             input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
@@ -180,7 +196,7 @@ class GenericForSequenceClassification:
         return SequenceClassifierOutputWithPast(
             loss=loss,
             logits=pooled_logits,
-            past_key_values=transformer_outputs.past_key_values,
+            cache=transformer_outputs.cache,
             hidden_states=transformer_outputs.hidden_states,
             attentions=transformer_outputs.attentions,
         )
@@ -205,6 +221,7 @@ class GenericForQuestionAnswering:
     def set_input_embeddings(self, value):
         getattr(self, self.base_model_prefix).embed_tokens = value
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     @can_return_tuple
     @auto_docstring
     def forward(
@@ -212,7 +229,7 @@ class GenericForQuestionAnswering:
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         start_positions: torch.LongTensor | None = None,
         end_positions: torch.LongTensor | None = None,
@@ -222,7 +239,7 @@ class GenericForQuestionAnswering:
             input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             **kwargs,
         )
@@ -272,6 +289,7 @@ class GenericForTokenClassification:
         # Initialize weights and apply final processing
         self.post_init()
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     @can_return_tuple
     @auto_docstring
     def forward(
@@ -279,7 +297,7 @@ class GenericForTokenClassification:
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -289,7 +307,7 @@ class GenericForTokenClassification:
             input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
@@ -310,6 +328,55 @@ class GenericForTokenClassification:
         )
 
 
+class MtpLayerHC(nn.Module):
+    def __init__(
+        self,
+        config: PreTrainedConfig,
+        decoder_layer_cls: type[nn.Module],
+        norm_cls: type[nn.Module],
+        mixer_cls: type[nn.Module],
+        layer_idx: int,
+        **kwargs,
+    ):
+        super().__init__()
+        self.config = config
+        self.enorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps)
+        self.hnorm = norm_cls(
+            config.hc_count * config.hidden_size, group_size=config.hidden_size, eps=config.rms_norm_eps
+        )
+        self.e_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.h_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.mtp_block = decoder_layer_cls(config, layer_idx)
+        self.hyper_connection_mixer = mixer_cls(config, use_combine=False)
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(
+        self,
+        inputs_embeds: torch.Tensor,
+        previous_hidden_state: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        cache: Cache | None,
+        **kwargs,
+    ) -> torch.Tensor:
+        inputs_embeds = self.e_proj(self.enorm(inputs_embeds))
+        hidden_states = self.hnorm(previous_hidden_state)
+        hidden_states = hidden_states.unflatten(-1, (self.config.hc_count, self.config.hidden_size))
+        hidden_states = (self.h_proj(hidden_states) + inputs_embeds.unsqueeze(-2)).flatten(-2)
+
+        hidden_states = self.mtp_block(
+            hidden_states,
+            attention_mask=attention_mask,
+            position_embeddings=position_embeddings,
+            position_ids=position_ids,
+            cache=cache,
+            **kwargs,
+        )
+
+        return self.hyper_connection_mixer(hidden_states)
+
+
 class MtpLayer(nn.Module):
     def __init__(
         self,
@@ -318,6 +385,7 @@ class MtpLayer(nn.Module):
         norm_cls: type[nn.Module],
         layer_idx: int,
         use_post_norm: bool = True,
+        **kwargs,
     ):
         super().__init__()
         self.config = config
@@ -328,6 +396,7 @@ class MtpLayer(nn.Module):
         self.mtp_block = decoder_layer_cls(config, layer_idx)
         self.post_norm = norm_cls(config.hidden_size, eps=config.rms_norm_eps) if use_post_norm else None
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         inputs_embeds: torch.Tensor,
@@ -335,7 +404,7 @@ class MtpLayer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         position_ids: torch.Tensor | None,
-        past_key_values: Cache | None,
+        cache: Cache | None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Some checkpoints (e.g. Inkling :eyes:) order the projection input as [hidden, embeds] instead
@@ -349,7 +418,7 @@ class MtpLayer(nn.Module):
             attention_mask=attention_mask,
             position_embeddings=position_embeddings,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             **kwargs,
         )
         if self.use_post_norm:
@@ -364,8 +433,8 @@ class MtpModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_flash_attn = True
-    # Since the embedding/head are shared with main model, silence any warning if they are provided again
-    _keys_to_ignore_on_load_unexpected = ["shared_head.head.weight", "embed_tokens.weight"]
+    # Ignore redundant shared embedding/head weights + vision weights from multimodal checkpoints
+    _keys_to_ignore_on_load_unexpected = ["shared_head.head.weight", "embed_tokens.weight", r"^visual\."]
     # Silence as well when not provided, since one again we take them from main model
     _keys_to_ignore_on_load_missing = ["shared_head.weight", "embed_tokens.weight"]
 
@@ -389,10 +458,22 @@ class MtpModel(PreTrainedModel):
             self.use_post_norm = False
             self.use_shared_post_norm = self.config.chain_hidden_post_norm
 
+        # Get the necessary kwargs to create the right mtp layer
+        mtp_layer_cls = MtpLayer
+        mtp_layer_kwargs = {"use_post_norm": self.use_post_norm}
+
+        if hasattr(base_model, "hyper_connection_mixer"):
+            mtp_layer_cls = MtpLayerHC
+            mtp_layer_kwargs = {"mixer_cls": type(base_model.hyper_connection_mixer)}
+
         # Instantiate new mtp layers
         self.layers = nn.ModuleList(
-            [MtpLayer(self.config, layer_cls, norm_cls, k, self.use_post_norm) for k in range(num_mtp_layers)]
+            [
+                mtp_layer_cls(self.config, layer_cls, norm_cls, layer_idx=k, **mtp_layer_kwargs)
+                for k in range(num_mtp_layers)
+            ]
         )
+
         if self.use_shared_post_norm:
             self.shared_post_norm = norm_cls(self.config.hidden_size, eps=self.config.rms_norm_eps)
 
@@ -446,7 +527,7 @@ class MtpModel(PreTrainedModel):
             "config": layer_config,
             "inputs_embeds": inputs_embeds,
             "attention_mask": None,
-            "past_key_values": mtp_cache,
+            "cache": mtp_cache,
             "position_ids": position_ids,
             # Force the mask function to look at this current idx in the mtp_cache to account for positions offset of mtp layers
             "layer_idx": layer_idx,
@@ -473,6 +554,7 @@ class MtpModel(PreTrainedModel):
         internal_layer_expected_kwarg_mapping = {
             "full_attention": "attention_mask",
             "sliding_attention": "attention_mask",
+            "indexed_attention": "attention_mask",
             "linear_attention": "conv_mask",
         }
         # Remap so that we can feed diretcly into the layer
@@ -543,7 +625,7 @@ class MtpModel(PreTrainedModel):
             input_ids = torch.cat([input_ids[:, 1:], next_mtp_token], dim=-1)
             if attention_mask is not None:
                 attention_mask = torch.cat([attention_mask[:, 1:], attention_mask.new_ones(batch_size, 1)], dim=-1)  # type: ignore
-            position_ids = torch.cat([position_ids[:, 1:], position_ids[:, -1:] + 1], dim=-1)
+            position_ids = torch.cat([position_ids[..., 1:], position_ids[..., -1:] + 1], dim=-1)
 
             # Need to cat ful_ids as well for the processors
             if full_input_ids is not None:
@@ -574,8 +656,20 @@ class MtpModel(PreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids).to(last_hidden_states.device)
 
+        # Separate text positions from multimodal rope positions (3d)
+        text_position_ids = position_ids
+        if position_ids is not None and position_ids.ndim == 3:
+            if position_ids.shape[0] == 4:
+                text_position_ids = position_ids[0]
+                position_ids = position_ids[1:]
+            elif position_ids.shape[0] == 1:
+                text_position_ids = position_ids[0]
+                position_ids = position_ids.expand(3, -1, -1)
+            else:
+                text_position_ids = None
+
         # In full generality, we may need to recompute masks for every layer due to the position offset of each layer
-        masks = self.create_masks_for_mtp_layer(layer_idx, inputs_embeds, mtp_cache, position_ids)
+        masks = self.create_masks_for_mtp_layer(layer_idx, inputs_embeds, mtp_cache, text_position_ids)
 
         position_embeddings = None
         if self.rotary_emb is not None:
@@ -583,12 +677,13 @@ class MtpModel(PreTrainedModel):
             if self.has_per_layer_rope:
                 rope_kwargs["layer_type"] = self.config.layer_types[layer_idx]
             position_embeddings = self.rotary_emb(inputs_embeds, position_ids=position_ids, **rope_kwargs)
+
         last_hidden_states = self.layers[layer_idx](
             inputs_embeds,
             last_hidden_states,
             position_embeddings=position_embeddings,
-            position_ids=position_ids,
-            past_key_values=mtp_cache,
+            position_ids=text_position_ids,
+            cache=mtp_cache,
             **masks,
             **kwargs,
         )
@@ -613,6 +708,8 @@ class MtpModel(PreTrainedModel):
             final_mtp_patterns.append(pattern)
         if len(final_mtp_patterns) == 0:
             raise ValueError(f"{main_model.__class__.__name__} does not seem to register any known MTP layer patterns")
+        # Base model weights that the mtp layers also load
+        final_mtp_patterns.extend(getattr(main_model, "_keys_shared_with_mtp", []))
         return re.compile("|".join(rf"({pattern})" for pattern in final_mtp_patterns))
 
     def get_weight_conversions(self, main_model: PreTrainedModel) -> list[WeightTransform]:
@@ -696,7 +793,7 @@ class MtpModel(PreTrainedModel):
         for k in all_pointer:
             k.__exit__(None, None, None)
 
-        # Maybe remove the shared head/embedding from unexpected
+        # Filter out expected missing and unexpected checkpoint keys
         mtp_model._adjust_missing_and_unexpected_keys(loading_info)
 
         # For MTP, we need to raise if anything is missing, otherwise inference will not make any sense

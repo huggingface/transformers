@@ -18,7 +18,7 @@
 # to defer the actual importing for when the objects are requested. This way `import transformers` provides the names
 # in the namespace without actually importing anything (and especially none of the backends).
 
-__version__ = "5.23.0.dev0"
+__version__ = "5.27.0.dev0"
 
 import re
 import sys
@@ -220,6 +220,7 @@ _import_structure = {
         "is_torch_musa_available",
         "is_torch_neuroncore_available",
         "is_torch_npu_available",
+        "is_torch_supa_available",
         "is_torchvision_available",
         "is_torch_xla_available",
         "is_torch_xpu_available",
@@ -348,7 +349,7 @@ else:
         "Cache",
         "CacheLayerMixin",
         "DynamicCache",
-        "DynamicIndexedLayer",
+        "DynamicCompressedLayer",
         "DynamicLayer",
         "EncoderDecoderCache",
         "Fp8QuantizedLayer",
@@ -356,7 +357,7 @@ else:
         "QuantizedCache",
         "QuantoQuantizedLayer",
         "StaticCache",
-        "StaticIndexedLayer",
+        "StaticCompressedLayer",
         "StaticLayer",
         "StaticSlidingWindowLayer",
     ]
@@ -468,7 +469,7 @@ if TYPE_CHECKING:
     from .backbone_utils import BackboneConfigMixin, BackboneMixin
     from .cache_utils import Cache as Cache
     from .cache_utils import DynamicCache as DynamicCache
-    from .cache_utils import DynamicIndexedLayer as DynamicIndexedLayer
+    from .cache_utils import DynamicCompressedLayer as DynamicCompressedLayer
     from .cache_utils import DynamicLayer as DynamicLayer
     from .cache_utils import EncoderDecoderCache as EncoderDecoderCache
     from .cache_utils import Fp8QuantizedLayer as Fp8QuantizedLayer
@@ -476,7 +477,7 @@ if TYPE_CHECKING:
     from .cache_utils import QuantizedCache as QuantizedCache
     from .cache_utils import QuantoQuantizedLayer as QuantoQuantizedLayer
     from .cache_utils import StaticCache as StaticCache
-    from .cache_utils import StaticIndexedLayer as StaticIndexedLayer
+    from .cache_utils import StaticCompressedLayer as StaticCompressedLayer
     from .cache_utils import StaticLayer as StaticLayer
     from .cache_utils import StaticSlidingWindowLayer as StaticSlidingWindowLayer
     from .configuration_utils import PreTrainedConfig as PreTrainedConfig
@@ -728,6 +729,7 @@ if TYPE_CHECKING:
     from .utils import is_torch_musa_available as is_torch_musa_available
     from .utils import is_torch_neuroncore_available as is_torch_neuroncore_available
     from .utils import is_torch_npu_available as is_torch_npu_available
+    from .utils import is_torch_supa_available as is_torch_supa_available
     from .utils import is_torch_xla_available as is_torch_xla_available
     from .utils import is_torch_xpu_available as is_torch_xpu_available
     from .utils.import_utils import requires_backends

@@ -16,6 +16,7 @@ from torch.nn import CrossEntropyLoss
 from ... import initialization as init
 from ...activations import ACT2FN
 from ...backbone_utils import filter_output_hidden_states
+from ...integrations.accelerate import force_accelerate_hooks
 from ...integrations.deepspeed import is_deepspeed_zero3_enabled
 from ...integrations.fsdp import is_fsdp_managed_module
 from ...masking_utils import create_bidirectional_mask
@@ -37,7 +38,7 @@ from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_wav2vec2_bert import Wav2Vec2BertConfig
 
 
-class Wav2Vec2BertRotaryPositionalEmbedding(nn.Module):
+class Wav2Vec2BertRotaryEmbedding(nn.Module):
     """Rotary positional embedding
     Reference : https://blog.eleuther.ai/rotary-embeddings/ Paper: https://huggingface.co/papers/2104.09864
     """
@@ -505,7 +506,7 @@ class Wav2Vec2BertEncoder(nn.Module):
         if config.position_embeddings_type == "relative":
             self.embed_positions = Wav2Vec2BertRelPositionalEmbedding(config)
         elif config.position_embeddings_type == "rotary":
-            self.embed_positions = Wav2Vec2BertRotaryPositionalEmbedding(config)
+            self.embed_positions = Wav2Vec2BertRotaryEmbedding(config)
         else:
             self.embed_positions = None
 
@@ -738,7 +739,6 @@ class Wav2Vec2BertPreTrainedModel(PreTrainedModel):
         "attentions": OutputRecorder(Wav2Vec2BertSelfAttention, index=1, layer_name="encoder"),
     }
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, Wav2Vec2BertSelfAttention):
@@ -767,7 +767,7 @@ class Wav2Vec2BertPreTrainedModel(PreTrainedModel):
                 init.constant_(module.layer_weights, 1.0 / (self.config.num_hidden_layers + 1))
         elif isinstance(module, AMSoftmaxLoss):  # noqa: F821
             init.normal_(module.weight)
-        elif isinstance(module, Wav2Vec2BertRotaryPositionalEmbedding):
+        elif isinstance(module, Wav2Vec2BertRotaryEmbedding):
             dim = self.config.hidden_size // self.config.num_attention_heads
             base = self.config.rotary_embedding_base
             inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.int64).float() / dim))
@@ -1335,6 +1335,8 @@ class TDNNLayer(nn.Module):
         self.kernel = nn.Linear(self.in_conv_dim * self.kernel_size, self.out_conv_dim)
         self.activation = nn.ReLU()
 
+    # `self.kernel` weights are used directly in `F.conv1d` below, so its hooks have to be fired explicitly
+    @force_accelerate_hooks("kernel")
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if is_peft_available():
             from peft.tuners.lora import LoraLayer

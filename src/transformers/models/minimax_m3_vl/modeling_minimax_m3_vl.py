@@ -27,123 +27,39 @@ import torch.nn.functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...cache_utils import Cache, DynamicCache, DynamicLayer, StaticLayer
+from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation
-from ...masking_utils import create_causal_mask
+from ...masking_utils import build_attention_mask_from_topk, create_causal_mask, create_compression_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
-    BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
     MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
 )
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import ModelOutput, TransformersKwargs, auto_docstring, torch_compilable_check
+from ...utils import TransformersKwargs, auto_docstring, logging, torch_compilable_check
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import can_return_tuple, get_max_seqlen, is_flash_attention_requested, merge_with_config_defaults
-from ...utils.import_utils import is_torchdynamo_compiling
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ...vision_utils import get_vision_attention_seqlens, get_vision_position_ids
 from .configuration_minimax_m3_vl import MiniMaxM3VLConfig, MiniMaxM3VLTextConfig, MiniMaxM3VLVisionConfig
 
 
-class MiniMaxM3VLSparseCacheLayer(DynamicLayer):
-    _layer_type = "minimax_m3_sparse"
-
-    def __init__(self, **kwargs):
-        super().__init__()
-        self.idx_keys: torch.Tensor | None = None
-
-    def update_index(self, idx_k: torch.Tensor) -> torch.Tensor:
-        """Append the new token's `idx_k` to the cache and return the full history."""
-        self.idx_keys = idx_k if self.idx_keys is None else torch.cat([self.idx_keys, idx_k], dim=-2)
-        return self.idx_keys
-
-    def reset(self) -> None:
-        super().reset()
-        # Dropped rather than zeroed, as `update_index` grows them by concatenation, like the main states
-        self.idx_keys = None
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        if self.idx_keys is not None:
-            self.idx_keys = self.idx_keys.index_select(0, beam_idx.to(self.idx_keys.device))
-
-    def batch_repeat_interleave(self, repeats: int) -> None:
-        super().batch_repeat_interleave(repeats)
-        if self.idx_keys is not None:
-            self.idx_keys = self.idx_keys.repeat_interleave(repeats, dim=0)
-
-    def batch_select_indices(self, indices: torch.Tensor) -> None:
-        super().batch_select_indices(indices)
-        if self.idx_keys is not None:
-            self.idx_keys = self.idx_keys[indices, ...]
-
-    def crop(self, tokens_to_remove: int) -> None:
-        super().crop(tokens_to_remove)
-        if tokens_to_remove == 0:
-            return
-        self.idx_keys = self.idx_keys[..., : -abs(tokens_to_remove), :]
-
-
-class MiniMaxM3VLSparseStaticCacheLayer(StaticLayer):
-    _layer_type = "minimax_m3_sparse"
-
-    def __init__(self, max_cache_len: int, **kwargs):
-        super().__init__(max_cache_len)
-        self.idx_keys: torch.Tensor | None = None
-        # Tensor (not int) so it can be marked as a static address for cudagraphs, like `cumulative_length`.
-        self.idx_cumulative_length = torch.tensor([0], dtype=int)
-
-    def update_index(self, idx_k: torch.Tensor) -> torch.Tensor:
-        """Write the new token's `idx_k` into the static buffer in place and return the whole buffer.
-
-        The buffer's unfilled tail holds zeros, but those slots sit at key positions ahead of every
-        current query, so the indexer's block- and token-level causal masking discards them — the
-        returned `[B, 1, max_cache_len, D]` history is therefore safe to score against directly.
-        """
-        if self.idx_keys is None:
-            self.idx_keys = torch.zeros(
-                (idx_k.shape[0], idx_k.shape[1], self.max_cache_len, idx_k.shape[-1]),
-                dtype=idx_k.dtype,
-                device=idx_k.device,
-            )
-            self.idx_cumulative_length = self.idx_cumulative_length.to(idx_k.device)
-            if not is_torchdynamo_compiling():
-                torch._dynamo.mark_static_address(self.idx_keys)
-                torch._dynamo.mark_static_address(self.idx_cumulative_length)
-
-        kv_len = idx_k.shape[-2]
-        cache_position = torch.arange(kv_len, device=self.idx_keys.device) + self.idx_cumulative_length
-        self.idx_cumulative_length.add_(kv_len)
-        try:
-            self.idx_keys.index_copy_(2, cache_position, idx_k)
-        except NotImplementedError:
-            # Fallback for devices like MPS where index_copy_ might not be supported.
-            self.idx_keys[:, :, cache_position] = idx_k
-        return self.idx_keys
-
-    def reset(self) -> None:
-        super().reset()
-        if self.idx_keys is not None:
-            self.idx_keys.zero_()
-        self.idx_cumulative_length.zero_()
-
-    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
-        super().reorder_cache(beam_idx)
-        if self.idx_keys is not None:
-            self.idx_keys = self.idx_keys.index_select(0, beam_idx.to(self.idx_keys.device))
+logger = logging.get_logger(__name__)
 
 
 class MiniMaxM3VLRMSNorm(nn.Module):
     """Gemma-style RMSNorm: normalizes in fp32 and scales by `weight + 1`."""
 
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(self, hidden_size: int, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
-        self.weight = nn.Parameter(torch.zeros(dim))
+        self.weight = nn.Parameter(torch.zeros(hidden_size))
 
     def _norm(self, x):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
@@ -195,19 +111,24 @@ class MiniMaxM3VLExperts(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
-        final = torch.zeros_like(hidden_states)
+        final_hidden_states = torch.zeros_like(hidden_states)
         with torch.no_grad():
-            mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
-            hit = torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()
-        for expert_idx in hit:
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+        for expert_idx in expert_hit:
             expert_idx = expert_idx[0]
             if expert_idx == self.num_experts:
                 continue
-            top_k_pos, token_idx = torch.where(mask[expert_idx])
-            current = self._apply_gate(F.linear(hidden_states[token_idx], self.gate_up_proj[expert_idx]))
-            current = F.linear(current, self.down_proj[expert_idx]) * top_k_weights[token_idx, top_k_pos, None]
-            final.index_add_(0, token_idx, current.to(final.dtype))
-        return final
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_state = hidden_states[token_idx]
+            gate_up = F.linear(current_state, self.gate_up_proj[expert_idx])
+            current_hidden_states = self._apply_gate(gate_up)
+            current_hidden_states = F.linear(current_hidden_states, self.down_proj[expert_idx])
+            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
+
+        return final_hidden_states
 
     def _apply_gate(self, gate_up: torch.Tensor) -> torch.Tensor:
         # same as GPT OSS, but the weights are not interleaved
@@ -280,9 +201,7 @@ class MiniMaxM3VLRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_default_rope_parameters(
-        config: MiniMaxM3VLConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(config: MiniMaxM3VLConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -300,9 +219,8 @@ class MiniMaxM3VLRotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
-    @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -395,7 +313,7 @@ def rotate_half(x):
 
 class MiniMaxM3VLAttention(nn.Module):
     """
-    M3 attention: per-head Gemma QK-norm + partial RoPE, optionally sparse indexer selection which require position IDs.
+    M3 attention: per-head Gemma QK-norm + partial RoPE, optionally with sparse block selection.
     """
 
     def __init__(self, config: MiniMaxM3VLTextConfig, layer_idx: int):
@@ -414,15 +332,16 @@ class MiniMaxM3VLAttention(nn.Module):
         self.q_norm = MiniMaxM3VLRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = MiniMaxM3VLRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.indexer = (
-            MiniMaxM3VLIndexer(config, layer_idx) if config.layer_types[layer_idx] == "minimax_m3_sparse" else None
+            MiniMaxM3VLIndexer(config, layer_idx) if config.layer_types[layer_idx] == "indexed_attention" else None
         )
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -435,32 +354,31 @@ class MiniMaxM3VLAttention(nn.Module):
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-        if past_key_values is not None:
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+
+        block_indices = None
+        if self.indexer is not None:
+            block_indices, topk_indices = self.indexer(
+                hidden_states, position_embeddings, attention_mask, cache, **kwargs
+            )
+            if topk_indices is not None:
+                attention_mask = build_attention_mask_from_topk(
+                    self.config, topk_indices, query_states, key_states.shape[2]
+                )
+                attention_mask = attention_mask.repeat_interleave(self.num_key_value_groups, dim=1)
+            else:
+                kwargs["cache_position"] = (
+                    torch.arange(-query_states.shape[2], 0, device=attention_mask.device)
+                    + attention_mask.shape[-1]
+                    - 1
+                    + attention_mask[0, 0]
+                )
+                attention_mask = None
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
-        block_indices = None
-        if self.indexer is not None:
-            position_ids = kwargs.get("position_ids")
-            if position_ids is None:
-                position_ids = torch.arange(
-                    key_states.shape[2] - query_states.shape[2], key_states.shape[2], device=query_states.device
-                )
-            position_ids = (position_ids if position_ids.ndim > 1 else position_ids.unsqueeze(0)).expand(
-                query_states.shape[0], -1
-            )
-            block_indices = self.indexer(hidden_states, position_embeddings, past_key_values, position_ids)
-            if self.config._attn_implementation in ("eager", "sdpa"):
-                attention_mask = self.indexer.build_block_mask(
-                    block_indices,
-                    attention_mask,
-                    key_states.shape[2],
-                    query_states.dtype,
-                    query_states.device,
-                    position_ids,
-                )
 
         attn_output, attn_weights = attention_interface(
             self,
@@ -477,50 +395,33 @@ class MiniMaxM3VLAttention(nn.Module):
         return self.o_proj(attn_output), attn_weights
 
 
+def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
+    """Select the highest-scoring entries, returning -1 for masked selections."""
+    k = min(budget, scores.shape[-1])
+    if deterministic:
+        top_scores, indices = scores.sort(dim=-1, descending=True, stable=True)
+        top_scores, indices = top_scores[..., :k], indices[..., :k]
+    else:
+        top_scores, indices = scores.topk(k, dim=-1)
+
+    return indices.masked_fill(top_scores == float("-inf"), -1)
+
+
 class MiniMaxM3VLIndexer(nn.Module):
     r"""Lightning Indexer for MiniMax M3 sparse attention.
 
-    Scores each query against every key with a small `index_n_heads`-head
-    dot-product branch, then max-pools those per-key scores into *blocks* of
-    `index_block_size` keys and keeps, per query, the top-`index_topk_blocks`
-    key blocks plus the `index_local_blocks` blocks immediately preceding the
-    query (always visible). Selection therefore happens at the granularity of a
-    *block of keys* rather than individual keys: the expensive main attention
-    only has to attend the handful of selected key blocks, which is what makes
-    it block-sparse (and cheaper) on long sequences.
+    Scores each query against every key with `index_n_heads` heads, then max-pools the per-key scores into
+    blocks of `index_block_size` keys. The `index_local_blocks` most recent blocks (including the current
+    block) receive priority within the `index_topk_blocks` budget.
 
-    The `index_local_blocks` boosting their score so they always win key slots, the
-    same way the deployment block-sparse kernel (MiniMax `topk_sparse`) does it.
+    Returns per-query, per-head block indices of shape
+    `[B, index_n_heads, S_q, min(index_topk_blocks, num_key_blocks)]`, with valid indices left-packed
+    and -1 for unavailable selections, as expected by the block-sparse attention kernel. For eager and
+    SDPA, also returns the selected physical token indices, excluding padded and future keys.
 
-    `forward` returns the per-query, per-head selected key-block indices
-    `[B, index_n_heads, S_q, index_topk_blocks]` -- one independent block
-    selection per indexer head (`index_n_heads == num_key_value_heads`, so one
-    per KV / GQA group). Valid indices are left-packed and `-1`
-    right-pads the unused slots (future/empty blocks), and the local boost makes
-    selections deduplicated -- the exact contract the block-sparse attention
-    kernel consumes (it counts the valid entries, then reads them sequentially
-    and would double-count a repeated block). The eager/SDPA path instead calls
-    `build_block_mask`, which expands the indices into the dense
-    `[B, num_attention_heads, S_q, S_k]` additive mask the standard attention
-    interface expects (`0` at every allowed (query, key) pair, `-inf` elsewhere).
-
-    Like DeepSeek-V4's indexer this is purely a *selection* branch: it has no
-    value projection and produces no residual output of its own (the upstream
-    checkpoint disables the index-value path on every sparse layer).
-
-    TODO: blocks are anchored to absolute key *slots* (the contiguous reshape in
-    `forward` and `q_block = slot // block_size`), so left-padding shifts the block
-    boundaries and the selection diverges from an unpadded run -- only right-padding
-    is equivalent (same limitation as DeepSeek-V4; see `test_right_padding_does_not_leak`
-    / the skipped `test_left_padding_compatibility`). For *true* left-padding equivalence
-    we'd make blocking content-relative instead of slot-relative:
-      1. derive block ids from `position_ids` (content positions, 0 at each row's first
-         real token) rather than from absolute slots, and
-      2. replace the contiguous `view(..., num_key_blocks, block_size).amax(-1)` key pool
-         with a per-row position-binned pool (e.g. `scatter_reduce` over `key_position //
-         block_size`), so pad never shifts the boundaries, and
-      3. mask padded keys' scores to `-inf` before the pool so a pad key can't win a block
-         a top-k slot.
+    The indexer keys are stored in the shared cache without compression. Blocks are anchored to physical
+    KV slots rather than valid-token ranks, so left-padding shifts the block boundaries and can change
+    the selection compared to an unpadded run.
     """
 
     def __init__(self, config: MiniMaxM3VLTextConfig, layer_idx: int):
@@ -537,90 +438,63 @@ class MiniMaxM3VLIndexer(nn.Module):
         self.q_norm = MiniMaxM3VLRMSNorm(config.index_head_dim, eps=config.rms_norm_eps)
         self.k_norm = MiniMaxM3VLRMSNorm(config.index_head_dim, eps=config.rms_norm_eps)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        past_key_values: Cache | None,
-        position_ids: torch.Tensor,
-    ) -> torch.Tensor:
+        attention_mask: torch.Tensor,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch, q_len, _ = hidden_states.shape
-        idx_q = self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)
-        idx_q = self.q_norm(idx_q).transpose(1, 2)  # [B, H_idx, Sq, D]
-        idx_k = self.k_proj(hidden_states).view(batch, q_len, 1, self.head_dim)
-        idx_k = self.k_norm(idx_k).transpose(1, 2)  # [B, 1, Sq, D]
+        idx_q = self.q_norm(self.q_proj(hidden_states).view(batch, q_len, -1, self.head_dim)).transpose(1, 2)
+        idx_k = self.k_norm(self.k_proj(hidden_states).view(batch, q_len, 1, self.head_dim)).transpose(1, 2)
         cos, sin = position_embeddings
         idx_q, idx_k = apply_rotary_pos_emb(idx_q, idx_k, cos[..., : self.head_dim], sin[..., : self.head_dim])
 
-        if past_key_values is not None:
-            idx_k = past_key_values.layers[self.layer_idx].update_index(idx_k)
+        # Blocks are anchored to physical KV slots, not valid-token ranks.
+        physical_counts = torch.arange(attention_mask.shape[-1], device=attention_mask.device) + attention_mask[:, :1]
+        query_positions = physical_counts[:, -q_len:] - 1
+        if cache is not None:
+            idx_k = cache.update_compressed_states(idx_k.squeeze(1), self.layer_idx, physical_counts, q_len).unsqueeze(
+                1
+            )
 
+        # Recover the padding mask, accounting for the negative static-cache prefix.
         k_len = idx_k.shape[2]
-        num_key_blocks = -(-k_len // self.block_size)  # ceil-div
-        pad = num_key_blocks * self.block_size - k_len
+        key_positions = torch.arange(k_len, device=idx_k.device)
+        mask_positions = (key_positions - attention_mask[:, :1]).clamp_max(attention_mask.shape[-1] - 2)
+        key_valid = attention_mask.diff(dim=-1).gather(1, mask_positions) > 0
+        visible = (key_positions <= query_positions[..., None]) & key_valid[:, None, :]
 
         scores = torch.matmul(idx_q.float(), idx_k.float().transpose(-1, -2))
-        k_positions = torch.arange(k_len, device=idx_q.device)
-        token_future = k_positions[None, None, None, :] > position_ids[:, None, :, None]  # [B, 1, S_q, S_k]
-        scores = scores.masked_fill(token_future, float("-inf"))
-        if pad:
+        scores = scores.masked_fill(~visible[:, None], float("-inf"))
+
+        # Max-pool scores within each block.
+        num_blocks = -(-k_len // self.block_size)
+        if pad := num_blocks * self.block_size - k_len:
             scores = F.pad(scores, (0, pad), value=float("-inf"))
-        scores = scores.view(batch, self.num_heads, q_len, num_key_blocks, self.block_size)
-        # Max-pool keys within each block
-        block_scores = scores.amax(dim=-1)  # -> [B, H_idx, S_q, num_key_blocks]
+        block_scores = scores.unflatten(-1, (num_blocks, self.block_size)).amax(dim=-1)
 
-        q_block = position_ids // self.block_size  # [B, S_q]
-
+        # Prioritize local blocks that contain at least one valid key.
         if self.local_blocks > 0:
-            local = torch.arange(self.local_blocks, device=idx_q.device)
-            local_idx = (q_block[..., None] - local.view(1, 1, -1)).clamp(min=0)  # [B, S_q, local]
-            local_idx = local_idx.unsqueeze(1).expand(-1, self.num_heads, -1, -1)  # [B, H_idx, S_q, local]
-            block_scores.scatter_(-1, local_idx, float("inf"))
+            block_positions = torch.arange(block_scores.shape[-1], device=idx_k.device)
+            distance = query_positions[..., None] // self.block_size - block_positions
+            local = (distance >= 0) & (distance < self.local_blocks)
+            block_scores = block_scores.masked_fill(local[:, None] & (block_scores != float("-inf")), float("inf"))
 
-        # Slots that fall on a future/empty block keep their `-inf`
-        # score, which top-k sorts to the end, so tagging them `-1` yields left-packed block indices
-        # with `-1` right-padding which is the format expect by block-sparse attention kernel.
-        topk = min(self.topk_blocks, num_key_blocks)
-        topk_scores, topk_indices = block_scores.topk(topk, dim=-1)  # [B, H_idx, S_q, topk]
-        return topk_indices.masked_fill(topk_scores == float("-inf"), -1)
+        block_indices = select_topk_indices(block_scores, self.topk_blocks)
+        if self.config._attn_implementation not in ("eager", "sdpa"):
+            return block_indices, None
 
-    def build_block_mask(
-        self,
-        block_indices: torch.Tensor,
-        attention_mask: torch.Tensor | None,
-        key_length: int,
-        dtype: torch.dtype,
-        device: torch.device,
-        position_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        """
-        We build the full 4D attention mask (Batch, query, key, head)
-        """
-        batch, n_idx_heads, q_len, _ = block_indices.shape
-        num_key_blocks = -(-key_length // self.block_size)
+        # Expand selected blocks and reuse the visibility mask.
+        offsets = torch.arange(self.block_size, device=idx_k.device)
+        indices = (block_indices[..., None] * self.block_size + offsets).flatten(-2).clamp_min(-1)
+        visible = visible[:, None].expand(-1, self.num_heads, -1, -1)
+        valid = visible.gather(-1, indices.clamp(0, k_len - 1)) & (indices < k_len)
 
-        # Scatter the kept blocks to `0`; `-1` slots land in a throwaway column we drop afterwards.
-        safe = block_indices.masked_fill(block_indices < 0, num_key_blocks)
-        bias = block_indices.new_full((batch, n_idx_heads, q_len, num_key_blocks + 1), float("-inf"), dtype=dtype)
-        bias.scatter_(-1, safe, 0.0)
-        bias = bias[..., :num_key_blocks]
-
-        # Broadcast the per-block keep/drop verdict back onto every key (block granularity). The indexer
-        # head axis carries one selection per KV / GQA group; expand it up to the full query-head count
-        # so each attention head sees its own group's block selection.
-        block_keep = (bias == 0.0).repeat_interleave(self.block_size, dim=-1)[..., :key_length]
-        block_keep = block_keep.repeat_interleave(self.config.num_attention_heads // n_idx_heads, dim=1)
-
-        # Compose block-selection with the existing mask, then emit a single additive float mask.
-        if attention_mask is not None:
-            padding_mask = attention_mask if attention_mask.dtype == torch.bool else attention_mask == 0
-            keep = block_keep & padding_mask
-        else:
-            k_positions = torch.arange(key_length, device=device)
-            token_future = k_positions[None, None, None, :] > position_ids[:, None, :, None]  # [B, 1, S_q, S_k]
-            keep = block_keep & ~token_future
-        min_dtype = torch.finfo(dtype).min
-        return torch.zeros(keep.shape, dtype=dtype, device=device).masked_fill(~keep, min_dtype)
+        return block_indices, indices.masked_fill(~valid, -1)
 
 
 class MiniMaxM3VLDecoderLayer(GradientCheckpointingLayer):
@@ -638,13 +512,14 @@ class MiniMaxM3VLDecoderLayer(GradientCheckpointingLayer):
         self.input_layernorm = MiniMaxM3VLRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = MiniMaxM3VLRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         residual = hidden_states
@@ -654,7 +529,7 @@ class MiniMaxM3VLDecoderLayer(GradientCheckpointingLayer):
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             **kwargs,
         )
         hidden_states = residual + hidden_states
@@ -671,7 +546,6 @@ class MiniMaxM3VLPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["MiniMaxM3VLDecoderLayer", "MiniMaxM3VLVisionEncoderLayer"]
-    _skip_keys_device_placement = ["past_key_values"]
     _supports_flash_attn = False
     _supports_sdpa = True
     _supports_flex_attn = False
@@ -686,7 +560,6 @@ class MiniMaxM3VLPreTrainedModel(PreTrainedModel):
     _keys_to_ignore_on_load_unexpected = [r"(^|\.)mtp\..*"]
     _compatible_flash_implementations = ["MiniMaxAI/msa"]
 
-    @torch.no_grad()
     def _init_weights(self, module):
         super()._init_weights(module)
         std = getattr(self.config, "initializer_range", 0.02)
@@ -721,12 +594,13 @@ class MiniMaxM3VLTextModel(MiniMaxM3VLPreTrainedModel):
     @merge_with_config_defaults
     @capture_outputs
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -734,39 +608,42 @@ class MiniMaxM3VLTextModel(MiniMaxM3VLPreTrainedModel):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
+        if use_cache and cache is None:
+            cache = DynamicCache(config=self.config)
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
         if position_ids is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        if isinstance(attention_mask, dict):
-            causal_mask = next(iter(attention_mask.values()))
-        else:
-            causal_mask = create_causal_mask(
-                config=self.config,
-                inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                past_key_values=past_key_values,
-                position_ids=position_ids,
-            )
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            mask_functions = {
+                "full_attention": create_causal_mask,
+                "indexed_attention": create_compression_mask,
+            }
+            causal_mask_mapping = {
+                layer_type: mask_functions[layer_type](**mask_kwargs) for layer_type in set(self.config.layer_types)
+            }
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)
 
-        # `position_ids` is threaded to every layer so the sparse layers' lightning indexer can anchor
-        # block selection to each query's content position (see `MiniMaxM3VLIndexer`).
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
                 hidden_states,
-                attention_mask=causal_mask,
+                attention_mask=causal_mask_mapping[self.config.layer_types[i]],
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 use_cache=use_cache,
                 position_embeddings=position_embeddings,
                 **kwargs,
@@ -776,7 +653,7 @@ class MiniMaxM3VLTextModel(MiniMaxM3VLPreTrainedModel):
 
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
+            cache=cache,
         )
 
 
@@ -815,6 +692,9 @@ def load_balancing_loss_func(
     # Accumulate assignment counts and probability sums layer by layer, normalizing at the end,
     # so peak memory stays O(seq_len * num_experts) regardless of the number of layers.
     compute_device = gate_logits[0].device
+    # Use histc to avoid bincount's device-to-host sync.
+    # GPU requires integers for determinism; CPU and MPS require floats for support and determinism.
+    histc_dtype = torch.float32 if compute_device.type in ("cpu", "mps") else torch.int32
     tokens_per_expert_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
     router_prob_sum = torch.zeros(num_experts, dtype=torch.float32, device=compute_device)
     total_rows = 0.0
@@ -827,9 +707,9 @@ def load_balancing_loss_func(
         routing_weights = torch.nn.functional.softmax(layer_gate.to(compute_device), dim=-1)
         _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
         if attention_mask is None:
-            # Count of top-k assignments per expert
-            tokens_per_expert_sum = (
-                tokens_per_expert_sum + torch.bincount(selected_experts.reshape(-1), minlength=num_experts).float()
+            # Count top-k assignments with fixed bounds to avoid a device-to-host sync.
+            tokens_per_expert_sum = tokens_per_expert_sum + torch.histc(
+                selected_experts.reshape(-1).to(histc_dtype), bins=num_experts, min=0, max=num_experts
             )
             # Sum of routing probabilities per expert
             router_prob_sum = router_prob_sum + routing_weights.float().sum(dim=0)
@@ -871,12 +751,13 @@ class MiniMaxM3VLForCausalLM(MiniMaxM3VLPreTrainedModel, GenerationMixin):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
@@ -911,7 +792,7 @@ class MiniMaxM3VLForCausalLM(MiniMaxM3VLPreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             output_router_logits=output_router_logits,
@@ -941,7 +822,7 @@ class MiniMaxM3VLForCausalLM(MiniMaxM3VLPreTrainedModel, GenerationMixin):
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             router_logits=outputs.router_logits,
@@ -991,9 +872,7 @@ class MiniMaxM3VLVisionRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_axial_rope_parameters(
-        config: MiniMaxM3VLVisionConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_axial_rope_parameters(config: MiniMaxM3VLVisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -1010,24 +889,24 @@ class MiniMaxM3VLVisionRotaryEmbedding(nn.Module):
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
-    @torch.no_grad()
     def forward(self, x, position_ids):
-        # position_ids: (3, N) - with direct THW order
+        # position_ids: (N, 3) - with direct THW order
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
 
+        # We already have THW order
         cos = self.recomposition_frequencies(cos)
         sin = self.recomposition_frequencies(sin)
-        return cos.to(x.dtype), sin.to(x.dtype)
+        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
     def recomposition_frequencies(self, freq):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
         """
-        freq = freq.flatten(1)  # We already have THW order
+        freq = freq.flatten(1)
         return torch.cat([freq, freq], dim=-1)
 
 
@@ -1270,74 +1149,44 @@ class MiniMaxM3VLMultiModalProjector(nn.Module):
         return self.merge_linear_2(self.merge_act(self.merge_linear_1(hidden_states)))
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for MiniMaxM3VL outputs, with hidden states and attentions.
-    """
-)
+@auto_docstring
 @dataclass
-class MiniMaxM3VLModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    past_key_values (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
+class MiniMaxM3VLModelOutputWithPast(MultimodalMoeBaseModelOutputWithPast):
+    @property
+    def image_hidden_states(self):
+        logger.warning_once(
+            "`image_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.image_outputs.pooler_output
 
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `past_key_values` input) to speed up sequential decoding.
-    image_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(num_image_patches, hidden_size)`.
-        image_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    video_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(num_video_patches, hidden_size)`.
-        video_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    router_logits (`tuple(torch.Tensor)`, *optional*, returned when `output_router_logits=True` is passed):
-        Tuple of `torch.Tensor` (one for each layer) of shape `(batch_size, sequence_length, num_experts)`.
-    """
-
-    image_hidden_states: torch.Tensor | None = None
-
-    video_hidden_states: torch.Tensor | None = None
-    router_logits: tuple[torch.Tensor] | None = None
+    @property
+    def video_hidden_states(self):
+        logger.warning_once(
+            "`video_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.video_outputs.pooler_output
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for MiniMaxM3VL causal language model (or autoregressive) outputs.
-    """
-)
+@auto_docstring
 @dataclass
-class MiniMaxM3VLCausalLMOutputWithPast(ModelOutput):
-    r"""
-    loss (`torch.Tensor` of shape `(1,)`, *optional*, returned when `labels` is provided):
-        Language modeling loss (for next-token prediction).
-    logits (`torch.Tensor` of shape `(batch_size, sequence_length, config.vocab_size)`):
-        Prediction scores of the language modeling head (scores for each vocabulary token before SoftMax).
-    past_key_values (`Cache`, *optional*, returned when `use_cache=True` is passed or when `config.use_cache=True`):
-        It is a [`~cache_utils.Cache`] instance. For more details, see our [kv cache guide](https://huggingface.co/docs/transformers/en/kv_cache).
+class MiniMaxM3VLCausalLMOutputWithPast(MultimodalMoeCausalLMOutputWithPast):
+    @property
+    def image_hidden_states(self):
+        logger.warning_once(
+            "`image_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.image_outputs.pooler_output
 
-        Contains pre-computed hidden-states (key and values in the self-attention blocks) that can be used (see
-        `past_key_values` input) to speed up sequential decoding.
-    image_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(num_image_patches, hidden_size)`.
-        image_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    video_hidden_states (`torch.Tensor`, *optional*):
-        A `torch.Tensor` of size `(num_video_patches, hidden_size)`.
-        video_hidden_states of the model produced by the vision encoder and after projecting the last hidden state.
-    aux_loss (`torch.Tensor`, *optional*, returned when `output_router_logits=True` is passed):
-        Load-balancing auxiliary loss for the sparse modules.
-    router_logits (`tuple(torch.Tensor)`, *optional*, returned when `output_router_logits=True` is passed):
-        Tuple of `torch.Tensor` (one for each layer) of shape `(batch_size, sequence_length, num_experts)`.
-    """
-
-    loss: torch.Tensor | None = None
-    logits: torch.Tensor | None = None
-    past_key_values: Cache | None = None
-    hidden_states: tuple[torch.Tensor] | None = None
-    attentions: tuple[torch.Tensor] | None = None
-    image_hidden_states: torch.Tensor | None = None
-
-    video_hidden_states: torch.Tensor | None = None
-    aux_loss: torch.Tensor | None = None
-    router_logits: tuple[torch.Tensor] | None = None
+    @property
+    def video_hidden_states(self):
+        logger.warning_once(
+            "`video_hidden_states` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+        )
+        return self.video_outputs.pooler_output
 
 
 @auto_docstring(custom_intro="MiniMax M3 VL backbone (vision + projector + text), without LM head.")
@@ -1414,6 +1263,7 @@ class MiniMaxM3VLModel(MiniMaxM3VLPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1423,7 +1273,7 @@ class MiniMaxM3VLModel(MiniMaxM3VLPreTrainedModel):
         video_grid_thw: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -1471,19 +1321,13 @@ class MiniMaxM3VLModel(MiniMaxM3VLPreTrainedModel):
         outputs = self.language_model(
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             **kwargs,
         )
 
         return MiniMaxM3VLModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            past_key_values=outputs.past_key_values,
-            hidden_states=getattr(outputs, "hidden_states", None),
-            attentions=getattr(outputs, "attentions", None),
-            image_hidden_states=mm_encoder_outputs["image"].pooler_output if mm_encoder_outputs.get("image") else None,
-            video_hidden_states=mm_encoder_outputs["video"].pooler_output if mm_encoder_outputs.get("video") else None,
-            router_logits=getattr(outputs, "router_logits", None),
+            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
 
     @merge_with_config_defaults
@@ -1523,6 +1367,7 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3VLPreTrainedModel, Genera
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -1532,7 +1377,7 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3VLPreTrainedModel, Genera
         video_grid_thw: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         output_router_logits: bool | None = None,
@@ -1576,7 +1421,7 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3VLPreTrainedModel, Genera
             video_grid_thw=video_grid_thw,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             output_router_logits=output_router_logits,
             mm_encoder_outputs=mm_encoder_outputs,
@@ -1608,11 +1453,11 @@ class MiniMaxM3SparseForConditionalGeneration(MiniMaxM3VLPreTrainedModel, Genera
             aux_loss=aux_loss,
             logits=logits,
             router_logits=outputs.router_logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            image_hidden_states=outputs.image_hidden_states,
-            video_hidden_states=outputs.video_hidden_states,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
         )
 
     @auto_docstring
