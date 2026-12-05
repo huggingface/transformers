@@ -287,7 +287,8 @@ class BackgroundThreadStatus:
             return self._pauses_requested > 0
 
     def pause_and_wait(self) -> None:
-        """Called by the generation loop to open the pause window and park until the last thread out closes it."""
+        """Called by the generation loop to open the pause window. The loop waits here until all threads close the
+        pause window."""
         with self._condition:
             self._paused = True
             self._condition.notify_all()
@@ -414,9 +415,9 @@ class ContinuousBatchProcessor:
         self.cache.free_all_requests()
 
     def _update_tp_group_state(self) -> bool:
-        """Communicates with the TP group to get A. the new requests and cancellations from the TP driver, and B. an
-        eventual stop signal from any process in the TP group. Returns True if the TP group is hard-stopping, False
-        otherwise"""
+        """Communicates with the TP group to get A. the new requests and cancellations from the TP driver, and B. a
+        possible stop signal from any process in the TP group. Returns True if the TP group is hard-stopping, False
+        otherwise."""
         # First the TP driver retrieves new requests and cancellations from the queues
         if self.input_queue is not None and self.cancel_queue is not None:
             payload = (drain_queue(self.input_queue), drain_queue(self.cancel_queue))
@@ -443,6 +444,18 @@ class ContinuousBatchProcessor:
             if self.inputs_and_outputs.compute_stream is not None:
                 self.inputs_and_outputs.compute_stream.synchronize()
             self.background_thread_status.pause_and_wait()
+            # A thread may have released the cache during the pause, so make sure it is restored before resuming
+            restored_at_same_address = self.cache.restore_memory()  # no-op if there was no release
+            # Under TP, the graphs run collectives, so all ranks drop them together if any rank's cache moved
+            same_address = torch.tensor(restored_at_same_address, dtype=torch.int32)
+            same_address_on_all_ranks = self.distributed_helper.tp_all_reduce_min(same_address, on_cpu=True).item()
+            if not same_address_on_all_ranks and any(self.cb_config.cuda_graph_booleans):
+                self.inputs_and_outputs.clear_graphs()
+                logger.warning_once(
+                    "The KV cache came back at a different address after `pause(release_memory=True)`, so the captured "
+                    "CUDA graphs were dropped and will be captured again. Free the tensors allocated during the pause "
+                    "before it ends, so the cache can take its memory back."
+                )
             if self.distributed_helper.cpu_comm_group is not None:
                 timeout = self.cb_config.cpu_group_timeout
                 dist.monitored_barrier(  # ty: ignore[possibly-missing-attribute]
@@ -898,12 +911,17 @@ class ContinuousBatchingManager:
         self.distributed_helper.destroy_cpu_comm_group()
 
     @contextmanager
-    def pause(self):
+    def pause(self, release_memory: bool = False) -> Generator[int | None]:
         """A context manager that pauses the generation loop, so the calling thread can use the model, typically to
         update it in place. The thread only enters this context once the loop is paused, and the loop resumes on exit,
         keeping its cache and its in-flight requests: nothing is drained and no request is lost.
         Several threads may hold the pause at the same time, and the loop resumes once the last one leaves.
         If TP is on, all ranks must enter this context, otherwise other ranks will hang forever.
+        If `release_memory` is True, the KV cache is offloaded to host and the device memory is freed. When the
+        generation loop resumes, it copies it back to the device (captured graphs are dropped and captured again if the
+        cache comes back at a different address). The host-side buffer is kept alive for future releases.
+        If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
+        already released. If `release_memory` is False, this yields None.
         """
         # Error out if the caller asks for a pause while no generation loop is running
         if not self.is_running():
@@ -911,7 +929,13 @@ class ContinuousBatchingManager:
 
         self.background_thread_status.acquire_pause(self._wake_up_loop)
         try:
-            yield
+            released_bytes = None
+            if release_memory:
+                # Make sure the batch processor is still there
+                if self.batch_processor is None:
+                    raise RuntimeError("Cannot release the KV cache: the manager was stopped during the pause.")
+                released_bytes = self.batch_processor.cache.release_memory()
+            yield released_bytes
         finally:
             self.background_thread_status.release_pause()
 
