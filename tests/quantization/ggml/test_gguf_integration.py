@@ -25,6 +25,7 @@ from transformers import (
     GenerationConfig,
     GgufConfig,
     Lfm2ForCausalLM,
+    Qwen2ForCausalLM,
     Qwen3_5ForCausalLM,
     Qwen3_5MoeForCausalLM,
 )
@@ -64,6 +65,110 @@ class GgufDequantizeTest(unittest.TestCase):
                 theirs = reference(blocks.numpy().reshape(-1).copy(), GGMLQuantizationType(ggml_type))
                 # `equal_nan`: a random scale can be a NaN, and both sides must produce the same one
                 self.assertTrue(np.array_equal(ours, theirs.reshape(-1)[: ours.size], equal_nan=True))
+
+
+class Qwen2GgufConfigTest(unittest.TestCase):
+    """Fast unit tests for Qwen2 GGUF config reconstruction and weight conversion mapping."""
+
+    @staticmethod
+    def _base_metadata():
+        return {
+            "general.architecture": "qwen2",
+            "qwen2.context_length": 32768,
+            "qwen2.embedding_length": 896,
+            "qwen2.feed_forward_length": 4864,
+            "qwen2.block_count": 24,
+            "qwen2.attention.head_count": 14,
+            "qwen2.attention.head_count_kv": 2,
+            "qwen2.attention.layer_norm_rms_epsilon": 1e-6,
+            "qwen2.rope.freq_base": 1000000.0,
+            "tokenizer.ggml.tokens": 151936,
+            "tokenizer.ggml.eos_token_id": 151645,
+            "tokenizer.ggml.padding_token_id": 151643,
+            "tokenizer.ggml.bos_token_id": 151643,
+        }
+
+    def test_config_fields_and_tie_word_embeddings(self):
+        from transformers.integrations.gguf import get_gguf_config
+
+        metadata = self._base_metadata()
+        tied = get_gguf_config(metadata, ("token_embd.weight", "output_norm.weight"))
+        self.assertEqual(tied["model_type"], "qwen2")
+        self.assertEqual(tied["architectures"], ["Qwen2ForCausalLM"])
+        self.assertTrue(tied["tie_word_embeddings"])
+        self.assertEqual(tied["num_key_value_heads"], 2)
+        self.assertEqual(tied["rope_parameters"], {"rope_type": "default", "rope_theta": 1000000.0})
+        self.assertFalse(tied.get("use_sliding_window", False))
+
+        untied = get_gguf_config(metadata, ("token_embd.weight", "output.weight"))
+        self.assertFalse(untied["tie_word_embeddings"])
+
+    def test_sliding_window_and_fallbacks(self):
+        from transformers.integrations.gguf import get_gguf_config
+
+        metadata = self._base_metadata()
+        del metadata["qwen2.attention.head_count_kv"]
+        del metadata["qwen2.rope.freq_base"]
+        metadata["qwen2.attention.sliding_window"] = 4096
+
+        config = get_gguf_config(metadata, ("token_embd.weight",))
+        self.assertEqual(config["num_key_value_heads"], 14)
+        self.assertEqual(config["rope_parameters"], {"rope_type": "default", "rope_theta": 10000.0})
+        self.assertTrue(config["use_sliding_window"])
+        self.assertEqual(config["sliding_window"], 4096)
+
+    def test_weight_conversion_mapping_and_packed_modules(self):
+        from types import SimpleNamespace
+
+        from transformers import Qwen2Config
+        from transformers.core_model_loading import rename_source_key
+        from transformers.integrations.gguf.dequant import GGML_Q4_K, GGML_Q5_0, GGML_Q6_K
+        from transformers.integrations.gguf.utils import get_gguf_conversion_mapping, get_gguf_plan
+
+        mapping = get_gguf_conversion_mapping("qwen2", Qwen2Config())
+        expected = {
+            "token_embd.weight": "model.embed_tokens.weight",
+            "output.weight": "lm_head.weight",
+            "output_norm.weight": "model.norm.weight",
+            "blk.0.attn_norm.weight": "model.layers.0.input_layernorm.weight",
+            "blk.0.ffn_norm.weight": "model.layers.0.post_attention_layernorm.weight",
+            "blk.0.attn_q.weight": "model.layers.0.self_attn.q_proj.weight",
+            "blk.0.attn_q.bias": "model.layers.0.self_attn.q_proj.bias",
+            "blk.0.attn_k.weight": "model.layers.0.self_attn.k_proj.weight",
+            "blk.0.attn_k.bias": "model.layers.0.self_attn.k_proj.bias",
+            "blk.0.attn_v.weight": "model.layers.0.self_attn.v_proj.weight",
+            "blk.0.attn_v.bias": "model.layers.0.self_attn.v_proj.bias",
+            "blk.0.attn_output.weight": "model.layers.0.self_attn.o_proj.weight",
+            "blk.0.ffn_gate.weight": "model.layers.0.mlp.gate_proj.weight",
+            "blk.0.ffn_up.weight": "model.layers.0.mlp.up_proj.weight",
+            "blk.0.ffn_down.weight": "model.layers.0.mlp.down_proj.weight",
+        }
+        for source, target in expected.items():
+            renamed, _ = rename_source_key(source, mapping, [])
+            self.assertEqual(renamed, target)
+
+        fake_header = SimpleNamespace(
+            ggml_types={
+                "token_embd.weight": GGML_Q5_0,
+                "output_norm.weight": 0,  # F32
+                "blk.0.attn_norm.weight": 0,
+                "blk.0.ffn_norm.weight": 0,
+                "blk.0.attn_q.weight": GGML_Q5_0,
+                "blk.0.attn_q.bias": 0,
+                "blk.0.attn_k.weight": GGML_Q5_0,
+                "blk.0.attn_k.bias": 0,
+                "blk.0.attn_v.weight": GGML_Q5_0,
+                "blk.0.attn_v.bias": 0,
+                "blk.0.attn_output.weight": GGML_Q5_0,
+                "blk.0.ffn_gate.weight": GGML_Q4_K,
+                "blk.0.ffn_up.weight": GGML_Q4_K,
+                "blk.0.ffn_down.weight": GGML_Q6_K,
+            }
+        )
+        quantized, packable, permutations = get_gguf_plan(fake_header, mapping)
+        self.assertEqual(quantized, packable)
+        self.assertEqual(len(packable), 8)
+        self.assertEqual(permutations, {})
 
 
 class GgufTokenizerTesterMixin:
@@ -501,6 +606,31 @@ class Lfm2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
 
     prompt = "The capital of France is Paris. The capital of Germany is"
     expected_completion = " Berlin"
+
+
+@require_torch_accelerator
+@slow
+class Qwen2GgufModelTest(GgufModelIntegrationTesterMixin, unittest.TestCase):
+    gguf_repo = "bartowski/Qwen2.5-0.5B-Instruct-GGUF"
+    gguf_file = "Qwen2.5-0.5B-Instruct-f16.gguf"
+    quantized_gguf_file = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
+    reference_repo = "Qwen/Qwen2.5-0.5B-Instruct"
+    model_class = Qwen2ForCausalLM
+
+    prompt = "The capital of France is Paris. The capital of Germany is"
+    expected_completion = " Berlin"
+    # bartowski's unquantized GGUF is stored in float16 while the reference checkpoint is bfloat16, so
+    # tiny weights and biases near float16's subnormal floor differ by up to 2^-25 (~2.98e-8 abs, ~3.61e-7 rel).
+    inexact_params = {"weight": 1e-6, "bias": 1e-6}
+
+    def test_config_matches_transformers(self):
+        # Qwen2.5-0.5B-Instruct's config.json sets max_window_layers=21 even though
+        # use_sliding_window=False; GGUF does not record that unused field.
+        self.assertFalse(self.model.config.use_sliding_window)
+        self.assertIsNone(self.model.config.sliding_window)
+        ref_max_window = AutoConfig.from_pretrained(self.reference_repo).max_window_layers
+        with unittest.mock.patch.object(self.model.config, "max_window_layers", ref_max_window):
+            super().test_config_matches_transformers()
 
 
 @slow
