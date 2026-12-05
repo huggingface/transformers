@@ -1025,10 +1025,11 @@ class ContinuousBatchingManager:
         num_requests = len(inputs)
         if sampling_seeds is None:
             sampling_seeds = [None] * num_requests
-        elif len(sampling_seeds) != num_requests:
-            raise ValueError("sampling_seeds must contain one seed per input.")
-        for sampling_seed in sampling_seeds:
-            self._validate_sampling_seed(sampling_seed)
+        else:
+            if len(sampling_seeds) != num_requests:
+                raise ValueError("sampling_seeds must contain one seed per input.")
+            for sampling_seed in sampling_seeds:
+                self._validate_sampling_seed(sampling_seed)
 
         # Infer the request ids of all incoming requests
         with self._request_lock:
@@ -1037,7 +1038,7 @@ class ContinuousBatchingManager:
         # If there is prefix sharing, we sort the inputs to maximize cache hits but keep the order of the requests
         ids_inputs_and_seeds = list(zip(request_ids, inputs, sampling_seeds))
         if self._use_prefix_sharing:
-            ids_inputs_and_seeds = sorted(ids_inputs_and_seeds, key=lambda x: x[1], reverse=True)
+            ids_inputs_and_seeds.sort(key=lambda x: x[1], reverse=True)
         # EOS determination order: generation config -> model config -> -1 (no EOS)
         eos_token_id = self.generation_config.eos_token_id
         eos_token_id = self.model.config.eos_token_id if eos_token_id is None else eos_token_id

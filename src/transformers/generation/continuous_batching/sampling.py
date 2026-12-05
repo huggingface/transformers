@@ -36,7 +36,7 @@ def _normalize_sampling_seed(seed: int) -> int:
     if not -(2**63) <= seed <= 2**64 - 1:
         raise ValueError("The sampling seed must fit in a 64-bit bit pattern.")
 
-    return (seed + 2**63) % 2**64 - 2**63
+    return seed if seed < 2**63 else seed - 2**64
 
 
 def _mulhilo32(value: torch.Tensor, multiplier: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -48,19 +48,15 @@ def _mulhilo32(value: torch.Tensor, multiplier: int) -> tuple[torch.Tensor, torc
     low_product = value_lo * multiplier_lo
     middle_product = value_hi * multiplier_lo + value_lo * multiplier_hi
     high_product = value_hi * multiplier_hi
-    low_wide = low_product + ((middle_product & _MASK16) << 16)
-    low = low_wide & _MASK32
-    high = high_product + (middle_product >> 16) + (low_wide >> 32)
-
-    return high & _MASK32, low
+    low_wide = low_product + (middle_product << 16)
+    return (high_product + (low_wide >> 32)) & _MASK32, low_wide & _MASK32
 
 
 def _philox4x32(seeds: torch.Tensor, counters: torch.Tensor) -> torch.Tensor:
     """Return Philox4x32-10 words from int64 seed and counter bit patterns."""
     c0 = counters & _MASK32
     c1 = (counters >> 32) & _MASK32
-    c2 = torch.zeros_like(counters)
-    c3 = torch.zeros_like(counters)
+    c2 = c3 = torch.zeros_like(counters)
     k0 = seeds & _MASK32
     k1 = (seeds >> 32) & _MASK32
 
