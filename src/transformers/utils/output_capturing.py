@@ -316,10 +316,10 @@ def capture_outputs(func=None, *, tie_last_hidden_states=True):
 
     Args:
         tie_last_hidden_states (`bool`, *optional*, defaults to `True`):
-            Whether to overwrite `out.hidden_states[-1]` with the `out.last_hidden_state`. This is true for all language models
-            and should be toggled off only if `out.hidden_states[-1]` has to be the hidden state before last layer norm, which
-            is needed for some vision models (e.g. CLIP, SigLIP). A model config can override this default per-model by setting
-            `config.tie_last_hidden_states`.
+            Whether to overwrite `out.hidden_states[-1]` with `out.last_hidden_state`. This can be disabled when the hidden
+            state before the final normalization or mixing operation is needed (e.g. CLIP, SigLIP or HC-based MTP).
+            This default can be overridden by `config.tie_last_hidden_states` or a forward kwarg of the same name, with
+            the forward kwarg taking precedence.
     """
 
     def wrapped_fn(func):
@@ -327,6 +327,7 @@ def capture_outputs(func=None, *, tie_last_hidden_states=True):
         def wrapper(self, *args, **kwargs):
             # Pop it so that internal modules always return a dict even if False is requested
             return_dict = kwargs.pop("return_dict", getattr(self.config, "return_dict", True))
+            tie_last = kwargs.pop("tie_last_hidden_states", None)
 
             capturable_flags = _CAN_RECORD_REGISTRY.get(self)
             recordable_keys = {
@@ -367,7 +368,8 @@ def capture_outputs(func=None, *, tie_last_hidden_states=True):
             # Inject collected outputs into model output (return everything as tuples for BC)
             for key in collected_outputs:
                 if key == "hidden_states":
-                    tie_last = getattr(self.config, "tie_last_hidden_states", None)
+                    if tie_last is None:
+                        tie_last = getattr(self.config, "tie_last_hidden_states", None)
                     tie_last = tie_last_hidden_states if tie_last is None else tie_last
                     if not tie_last or not collected_outputs[key] or collected_outputs[key][-1] is None:
                         pass
