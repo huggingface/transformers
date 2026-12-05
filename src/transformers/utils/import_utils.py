@@ -350,13 +350,13 @@ def get_current_accelerator() -> "torch.device | None":
         return None
 
 
-def get_device_type(device: "torch.device | str | None" = None) -> str:
+def get_device_type(device: "torch.device | str | int | None" = None) -> str:
     """Type of a device (the current accelerator by default, else cpu), with AMD GPUs reported as rocm."""
     import torch
 
     if device is None:
         device = get_current_accelerator() or torch.device("cpu")
-    device_type = torch.device(device).type if isinstance(device, str) else device.type
+    device_type = torch.device(device).type if isinstance(device, (str, int)) else device.type
     return "rocm" if device_type == "cuda" and is_rocm_platform() else device_type
 
 
