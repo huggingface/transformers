@@ -18,6 +18,7 @@ import itertools
 import math
 from collections.abc import Callable
 
+import numpy as np
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
@@ -38,6 +39,7 @@ from ...image_utils import (
     PILImageResampling,
     SizeDict,
 )
+from ...integrations import use_kernelized_func
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, BaseModelOutputWithPooling
@@ -684,17 +686,9 @@ class Molmo2ImageProcessor(TorchvisionBackend):
         patches = reorder_images(patches_grouped, grouped_index)
         pooled = reorder_images(pooled_grouped, grouped_index)
 
-        all_crops: list[torch.Tensor] = []
-        all_pooled: list[torch.Tensor] = []
-        patch_offset = 0
-        for crops, pooled_indices in zip(patches, pooled):
-            all_pooled.append(torch.where(pooled_indices >= 0, pooled_indices + patch_offset, pooled_indices))
-            all_crops.append(crops)
-            patch_offset += crops.shape[0] * crops.shape[1]
-
         data = {
-            "pixel_values": torch.cat(all_crops, dim=0),
-            "image_token_pooling": torch.cat(all_pooled, dim=0),
+            "pixel_values": torch.cat(patches, dim=0),
+            "image_token_pooling": torch.cat(pooled, dim=0),
             "image_grids": torch.stack(grids, dim=0),
             "image_num_crops": torch.tensor([crops.shape[0] for crops in patches], dtype=torch.int64, device=device),
         }
@@ -792,16 +786,19 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
         if metadata.duration is None:
             metadata.duration = metadata.total_num_frames / metadata.fps
 
-        if fps is not None:
-            target_num_frames = int(metadata.duration * fps)
-        else:
-            target_num_frames = num_frames if num_frames is not None else self.num_frames
-            if max_fps is not None and metadata.fps > max_fps:
-                target_num_frames = min(target_num_frames, int(metadata.duration * max_fps))
-
-        target_num_frames = max(min(target_num_frames, metadata.total_num_frames), 1)
         total = metadata.total_num_frames
-        return torch.arange(0, total, total / target_num_frames).int()
+        num_frames = num_frames if num_frames is not None else self.num_frames
+        if fps is not None:
+            target_num_frames = max(min(int(metadata.duration * fps), total), 1)
+            indices = np.arange(target_num_frames) * total // target_num_frames
+        elif max_fps is None or total / metadata.fps > (num_frames - 1) / max_fps:
+            # `num_frames` from first to last for a long video
+            indices = np.linspace(0, total - 1, min(num_frames, total)).astype(int)
+        else:
+            # Every `metadata.fps / max_fps`-th frame plus the last, without repeats
+            indices = np.arange(0, total - 1, metadata.fps / max_fps)
+            indices = np.unique(np.append(indices, total - 1).round().astype(int))
+        return indices
 
     def _build_video_patches(
         self,
@@ -861,7 +858,6 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
         all_crops: list[torch.Tensor] = []
         all_pooled: list[torch.Tensor] = []
         all_grids: list[torch.Tensor] = []
-        patch_offset = 0
 
         for video in videos:
             image_grid, patches, pooling_indices = self._build_video_patches(
@@ -878,13 +874,10 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
                 image_pooling_w=image_pooling_w,
             )
             num_frames, patches_per_frame = patches.shape[:2]
-            frame_offsets = (
-                patch_offset + torch.arange(num_frames, device=pooling_indices.device) * patches_per_frame
-            ).view(-1, 1, 1)
+            frame_offsets = torch.arange(num_frames, device=pooling_indices.device).view(-1, 1, 1) * patches_per_frame
             pooled_indices = torch.where(pooling_indices >= 0, pooling_indices + frame_offsets, pooling_indices)
             all_pooled.append(pooled_indices.reshape(-1, pooling_indices.shape[-1]))
             all_crops.append(patches)
-            patch_offset += num_frames * patches_per_frame
 
             all_grids.append(torch.tensor([num_frames, image_grid[0], image_grid[1]], dtype=torch.int64))
 
@@ -1026,13 +1019,15 @@ class Molmo2Processor(ProcessorMixin):
 
         return "".join(low_res_tokens + high_res_tokens)
 
-    def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+    def _get_num_multimodal_tokens(self, image_sizes=None, video_sizes=None, **kwargs):
         """
         Computes the number of placeholder tokens needed for multimodal inputs with the given sizes.
 
         Args:
             image_sizes (`list[list[int]]`, *optional*):
                 The input sizes formatted as (height, width) per each image.
+            video_sizes (`list[list[int]]`, *optional*):
+                The input sizes formatted as (num_frames, height, width) per each video.
 
         Returns:
             `MultiModalData`: A `MultiModalData` object holding number of tokens per each of the provided
@@ -1050,6 +1045,18 @@ class Molmo2Processor(ProcessorMixin):
                 num_image_tokens.append(resized_h * resized_w + height * width)
                 num_image_patches.append(num_crops)
             vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
+
+        if video_sizes is not None:
+            videos_kwargs = self.video_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["videos_kwargs"]
+            )
+            size = videos_kwargs["size"]
+            patch_size = videos_kwargs["patch_size"]
+            pooling_h, pooling_w = videos_kwargs["pooling_size"]
+            # Every frame is resized to `size`, so the count doesn't depend on the video's own size
+            num_rows = math.ceil(size["height"] // patch_size / pooling_h)
+            num_cols = math.ceil(size["width"] // patch_size / pooling_w)
+            vision_data["num_video_tokens"] = [num_frames * num_rows * num_cols for num_frames, _, _ in video_sizes]
 
         return MultiModalData(**vision_data)
 
@@ -1108,6 +1115,7 @@ class Molmo2RMSNorm(LlamaRMSNorm):
     pass
 
 
+@use_kernelized_func(apply_rotary_pos_emb)
 class Molmo2Attention(Olmo2Attention):
     """Olmo2 attention whose q/k RMSNorm runs either over the full projection (`olmo`) or per head (`qwen3`)."""
 
@@ -1390,8 +1398,7 @@ class Molmo2Adapter(Molmo2PreTrainedModel):
         patches_to_pool = flat_features[torch.clip(pooled_patches_idx, 0)]
         patches_to_pool = patches_to_pool * valid_mask.to(patches_to_pool.dtype)[..., None]
 
-        num_valid_patches = valid_mask.float().sum(-1)
-        num_valid_patches = torch.where(num_valid_patches == 0, 1, num_valid_patches)
+        num_valid_patches = valid_mask.float().sum(-1).clamp(min=1)
         query = patches_to_pool.sum(-2, keepdim=True) / num_valid_patches[:, None, None].to(patches_to_pool.dtype)
 
         attention_mask = create_bidirectional_mask(
@@ -1517,6 +1524,7 @@ class Molmo2Model(LlavaModel):
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
         image_shape = None
@@ -1535,9 +1543,22 @@ class Molmo2Model(LlavaModel):
 
         if image_shape is not None:
             image_features = image_features.reshape(*image_shape, -1)
+        split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
+        if image_grids.shape[0] > 1:
+            if image_num_crops is None:
+                raise ValueError(
+                    "`image_num_crops` is required for more than one image, because each image's `image_token_pooling` "
+                    "indexes only that image's patches."
+                )
+            patches_per_image = image_num_crops * pixel_values.shape[-2]
+            offsets = (patches_per_image.cumsum(0) - patches_per_image).repeat_interleave(
+                split_sizes, output_size=image_token_pooling.shape[0]
+            )
+            image_token_pooling = torch.where(
+                image_token_pooling >= 0, image_token_pooling + offsets[:, None], image_token_pooling
+            )
         pooled_features = self.multi_modal_projector(image_features, image_token_pooling).last_hidden_state
-        split_sizes = (image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]).tolist()
-        image_outputs.pooler_output = torch.split(pooled_features, split_sizes)
+        image_outputs.pooler_output = torch.split(pooled_features, split_sizes.tolist())
         return image_outputs
 
     @can_return_tuple
@@ -1555,7 +1576,7 @@ class Molmo2Model(LlavaModel):
         # Video frames only go through the low-res path: `num_frames` frames of `rows x cols` tokens, no high-res crops.
         num_frames, rows, cols = video_grids.unbind(-1)
         image_grids = torch.stack([num_frames * rows, cols, torch.zeros_like(cols), torch.zeros_like(cols)], dim=-1)
-        return self.get_image_features(pixel_values_videos, video_token_pooling, image_grids, **kwargs)
+        return self.get_image_features(pixel_values_videos, video_token_pooling, image_grids, num_frames, **kwargs)
 
     @can_return_tuple
     @auto_docstring
@@ -1595,7 +1616,9 @@ class Molmo2Model(LlavaModel):
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
-            mm_encoder_outputs["image"] = self.get_image_features(pixel_values, image_token_pooling, image_grids)
+            mm_encoder_outputs["image"] = self.get_image_features(
+                pixel_values, image_token_pooling, image_grids, image_num_crops
+            )
         if mm_encoder_outputs.get("video") is None and pixel_values_videos is not None:
             mm_encoder_outputs["video"] = self.get_video_features(
                 pixel_values_videos, video_token_pooling, video_grids
@@ -1673,9 +1696,10 @@ class Molmo2ForConditionalGeneration(Molmo2PreTrainedModel, GenerationMixin):
         pixel_values: torch.Tensor,
         image_token_pooling: torch.Tensor,
         image_grids: torch.Tensor,
+        image_num_crops: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | BaseModelOutputWithPooling:
-        return self.model.get_image_features(pixel_values, image_token_pooling, image_grids, **kwargs)
+        return self.model.get_image_features(pixel_values, image_token_pooling, image_grids, image_num_crops, **kwargs)
 
     @auto_docstring
     def get_video_features(

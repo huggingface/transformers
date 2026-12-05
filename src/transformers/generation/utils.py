@@ -32,8 +32,10 @@ from ..cache_utils import (
     Cache,
     DynamicCache,
     EncoderDecoderCache,
+    LinearAttentionCacheLayerMixin,
     QuantizedCache,
     StaticCache,
+    StaticCompressedLayer,
 )
 from ..configuration_utils import get_head_shapes
 from ..distributed.fsdp import is_fsdp_managed_module
@@ -54,6 +56,7 @@ from ..utils import (
     TransformersKwargs,
     has_file,
     is_accelerate_available,
+    is_torch_greater_or_equal,
     logging,
 )
 from ..utils.deprecation import deprecate_kwarg
@@ -407,8 +410,9 @@ class DeferredStopCheck(StopCheck):
     Reading `unfinished_sequences.max() == 0` blocks the host until the device has caught up, every step, leaving it unable to queue
     the next step meanwhile. Copying that flag asynchronously and reading it on the *following* step removes the stall. It costs one
     extra `forward` pass, whose results the caller undoes using the count returned by `finish`.
-    Streaming needs the tokens themselves on the host, which is the same synchronization, so tokens are streamed one step behind.
-    The extra token is never streamed: it is still in flight when the loop breaks, and `finish` drops it.
+    Streaming needs the tokens themselves on the host, which is the same synchronization, so tokens are streamed one step behind (except
+    the first one which comes out of the prefill, to avoid impacting time-to-first token). The extra token is never streamed: it is
+    still in flight when the loop breaks, and `finish` drops it.
     """
 
     def __init__(
@@ -438,51 +442,75 @@ class DeferredStopCheck(StopCheck):
             )
             for _ in range(2)
         )
-        self.is_first_step = True
+        self.counter = 0
         self.stop_reported = False
 
     @staticmethod
-    def is_supported(device: torch.device, cache: "Cache | None", cache_is_returned: bool, is_assistant: bool) -> bool:
+    def is_supported(
+        device: torch.device,
+        cache: "Cache | None",
+        cache_is_returned: bool,
+        is_assistant: bool,
+        is_compiled: bool = False,
+    ) -> bool:
         """
         Whether the stop decision can safely be deferred by a step, in this decoding context.
-        In general, we do not defer unless the device is `"mps"`, and if the user requests to return the `Cache`, we need this
-        `Cache` to be able to rollback its states correctly, so that the last `forward` can be correctly reverted.
+        We defer on `"mps"`, and on `"cuda"` when the forward is compiled. In general, deferring only pays off when the device itself
+        (in opposition to the cpu) is the bottleneck.
+        If the user requests to return the `Cache`, we need this `Cache` to be able to rollback its states correctly, so that the last
+        `forward` can be correctly reverted.
         """
-        # Only mps for now, we should enable it for cuda if we observe perf gains - also skip if it's an assistant
-        if device.type != "mps" or is_assistant:
+        # Skip if it's an assistant
+        if is_assistant:
+            return False
+        if not (device.type == "mps" or (device.type == "cuda" and is_compiled)):
             return False
         # Since this is called after prefill, if we still do not have any cache, it means we'll never have one
         if cache is None:
             return True
         # if we don't return the cache, we don't need to bother about activating past recording since it will be dropped anyway
+        elif not cache_is_returned:
+            return True
+        # Otherwise we can only if the cache is croppable, and if it does NOT contain any Linear or Indexer layers (including hybrid
+        # layers) because otherwise it will fail on cudagraphs, and cudagraphs is our default compile config
+        # TODO Cyril: fix this or add a proper flag on the caches to check is_compileable/is_cudagraph_compatible
         else:
-            return cache.is_croppable or not cache_is_returned
+            decoder_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
+            return cache.is_croppable and not any(
+                isinstance(layer, (LinearAttentionCacheLayerMixin, StaticCompressedLayer))
+                for layer in decoder_cache.layers
+            )
 
     def __call__(self, unfinished_sequences: torch.Tensor, tokens: torch.Tensor, length: int) -> bool:
         should_stop, tokens_cpu, copy_done = self.slots[0]
         should_stop.copy_(unfinished_sequences.max() == 0, non_blocking=True)
-        if self.streamer is not None:
+        if self.streamer is not None and self.counter != 0:
             tokens_cpu.copy_(tokens, non_blocking=True)
         copy_done.record()
 
         self.slots.rotate()
         should_stop_before, tokens_cpu_before, copy_done_before = self.slots[0]
         copy_done_before.synchronize()
-        if not self.is_first_step:
-            if self.streamer is not None:
+        if self.streamer is not None:
+            # To avoid deferring time-to-first token, the first token is streamed immediately
+            if self.counter == 0:
+                self.streamer.put(tokens.cpu())
+            # Then the 2nd token is deferred
+            elif self.counter > 1:
                 self.streamer.put(tokens_cpu_before.clone())
+        if self.counter != 0:
             self.stop_reported = bool(should_stop_before)
-        self.is_first_step = False
         stopping = self.stop_reported or (self.max_length is not None and length >= self.max_length)
         if not stopping and self.cache is not None:
             self.cache.crop(0)
+        self.counter += 1
         return stopping
 
     def finish(self) -> int:
         for *_, copy_done in self.slots:
             copy_done.synchronize()
         steps_to_undo = 1 if self.stop_reported else 0
-        if self.streamer is not None and not steps_to_undo:
+        if self.streamer is not None and not steps_to_undo and self.counter != 1:
             _, tokens_cpu, _ = self.slots[1]
             self.streamer.put(tokens_cpu.clone())
         if self.cache is not None:
@@ -2446,7 +2474,7 @@ class GenerationMixin(ContinuousMixin):
 
         cache = model_kwargs.get("cache")
         # Base logic
-        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu"] or bool(
+        valid_hardware = self.device.type in ["cuda", "xpu", "neuron", "tpu", "mps"] or bool(
             generation_config.compile_config is not None and generation_config.compile_config._compile_all_devices
         )
         # Note: for some models that only use linear attention (e.g. Mamba), even a DynamicCache is compilable since all
@@ -2498,11 +2526,14 @@ class GenerationMixin(ContinuousMixin):
     @contextmanager
     def _optimize_model_for_decode(self: "GenerativePreTrainedModel"):
         # On non-CPU devices, 'batched_mm' can trade off a bit of memory (by duplicating selected experts weights)
-        # for much better speed during decoding, especially for smaller inputs. On CPU, grouped_mm is usually better.
+        # for much better speed during decoding, especially for smaller inputs. On CPU, grouped_mm is usually better,
+        # and so is it on MPS with torch>=2.15 (native grouped_mm kernel).
         # The MoE may live in a submodel (e.g. a VLM's `text_config`), not the top-level config, so we look at the
         # implementation of every (sub)config and let `set_experts_implementation` recurse the switch back and forth.
         original_experts_implementation = self.get_experts_implementation()
-        switch = self.device.type != "cpu" and "grouped_mm" in original_experts_implementation.values()
+        device_type = self.device.type
+        keep_grouped_mm = device_type == "cpu" or (device_type == "mps" and is_torch_greater_or_equal("2.15"))
+        switch = not keep_grouped_mm and "grouped_mm" in original_experts_implementation.values()
         if switch:
             logger.info_once(
                 "We will be switching to 'batched_mm' for the decoding stage as it is much more performant than 'grouped_mm' on smaller inputs. "
@@ -3197,11 +3228,8 @@ class GenerationMixin(ContinuousMixin):
         if pad_token_id is not None:
             pad_token_id = pad_token_id.to(input_ids.device)
 
-        model_forward = (
-            self.get_compiled_call(generation_config.compile_config)
-            if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-            else self.__call__
-        )
+        is_compiled = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+        model_forward = self.get_compiled_call(generation_config.compile_config) if is_compiled else self.__call__
 
         prefill_consumed = False
         outputs = self._prefill(
@@ -3219,7 +3247,11 @@ class GenerationMixin(ContinuousMixin):
         # The cache outlives `generate` if the user asked to return it, or if it is one they passed in.
         cache_is_returned = generation_config.return_dict_in_generate or getattr(cache, "_is_user_defined", False)
         if DeferredStopCheck.is_supported(
-            input_ids.device, cache, cache_is_returned, is_assistant=generation_config.is_assistant
+            input_ids.device,
+            cache,
+            cache_is_returned,
+            is_assistant=generation_config.is_assistant,
+            is_compiled=is_compiled,
         ):
             stop_check = DeferredStopCheck(input_ids, stopping_criteria.max_length, cache, cache_is_returned, streamer)
         else:
@@ -4056,6 +4088,10 @@ class GenerationMixin(ContinuousMixin):
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 
+            # No intermediate recurrent states are needed if we have no drafts during prefill
+            if is_first_iteration and candidate_length == 0:
+                cache.activate_past_recording(recurrent_states_to_keep=0)
+
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain
             # `candidate_length + 1` relevant logits from this process: in the event that all candidates are correct,
             # we use this forward pass to also pick the subsequent logits in the original model.
@@ -4181,6 +4217,10 @@ class GenerationMixin(ContinuousMixin):
             # to call it still
             number_of_tokens_to_crop = candidate_length - n_matches
             outputs.cache.crop(-number_of_tokens_to_crop)
+
+            # Restore intermediate recurrent state recording for subsequent draft verification
+            if is_first_iteration and candidate_length == 0:
+                outputs.cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
             # 5. Update the candidate generation strategy if needed
             candidate_generator.update_candidate_strategy(input_ids, new_logits, n_matches)
@@ -4313,7 +4353,7 @@ class GenerationMixin(ContinuousMixin):
         use_inputs_embeds = False
         if not self.config.is_encoder_decoder and inputs_embeds is not None and is_first_iteration:
             use_inputs_embeds = True
-        if cache is not None and not all(cache.is_linear):
+        if cache is not None:
             past_length = cache.get_seq_length()
             # It will be sliced as inputs_embeds = inputs_embeds[:, -next_sequence_length:, :] in `prepare_inputs_for_generation`
             if use_inputs_embeds:
