@@ -1,3 +1,4 @@
+import collections.abc
 import inspect
 
 import numpy as np
@@ -198,6 +199,14 @@ class ZeroShotClassificationPipeline(ChunkPipeline):
             kwargs["candidate_labels"] = args[0]
         else:
             raise ValueError(f"Unable to understand extra arguments {args}")
+
+        # A `tuple` or a `datasets.Column` holds several sequences, but `Pipeline.__call__` only routes a
+        # `list` as a batch, so they reach `preprocess` as a single input and every sequence after the
+        # first is dropped (https://github.com/huggingface/transformers/issues/51730). Normalizing them
+        # to a `list` makes them behave like a list. A single sequence is a `str`; `bytes` is left alone
+        # so it is not expanded into a list of integers, and `list` is skipped to avoid a copy.
+        if not isinstance(sequences, (str, bytes, list)) and isinstance(sequences, collections.abc.Sequence):
+            sequences = list(sequences)
 
         return super().__call__(sequences, **kwargs)
 

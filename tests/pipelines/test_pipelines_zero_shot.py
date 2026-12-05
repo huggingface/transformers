@@ -14,6 +14,8 @@
 
 import unittest
 
+import datasets
+
 from transformers import (
     MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING,
     Pipeline,
@@ -111,6 +113,21 @@ class ZeroShotClassificationPipelineTests(unittest.TestCase):
                 for i in range(2)
             ],
         )
+
+        # A tuple and a `datasets.Column` both hold several sequences, so they must behave like a list and
+        # return one result per sequence instead of only the first one.
+        # https://github.com/huggingface/transformers/issues/51730
+        sequences = ["I am happy", "I am sad"]
+        for batched_sequences in (tuple(sequences), datasets.Dataset.from_dict({"text": sequences})["text"]):
+            outputs = classifier(batched_sequences, ["positive", "negative"])
+            self.assertEqual(
+                outputs,
+                [
+                    {"sequence": ANY(str), "labels": [ANY(str), ANY(str)], "scores": [ANY(float), ANY(float)]}
+                    for i in range(len(sequences))
+                ],
+            )
+            self.assertEqual([output["sequence"] for output in outputs], sequences)
 
         with self.assertRaises(ValueError):
             classifier("", candidate_labels="politics")
