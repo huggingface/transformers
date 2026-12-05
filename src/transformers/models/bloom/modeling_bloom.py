@@ -14,6 +14,7 @@
 """PyTorch BLOOM model."""
 
 import math
+from collections.abc import Callable
 
 import torch
 from torch import nn
@@ -31,7 +32,7 @@ from ...modeling_outputs import (
     SequenceClassifierOutputWithPast,
     TokenClassifierOutput,
 )
-from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
+from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...utils import (
     auto_docstring,
     logging,
@@ -164,9 +165,33 @@ class BloomGelu(nn.Module):
         return GeLUFunction.apply(x)
 
 
+def eager_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs,
+):
+    # The mask carries the alibi bias, which BLOOM adds without the score scaling
+    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+    attn_output = torch.matmul(attn_weights, value)
+    attn_output = attn_output.transpose(1, 2).contiguous()
+
+    return attn_output, attn_weights
+
+
 class BloomAttention(nn.Module):
     def __init__(self, config: BloomConfig, layer_idx: int | None = None):
         super().__init__()
+        self.config = config
 
         self.pretraining_tp = config.pretraining_tp
         self.slow_but_exact = config.slow_but_exact
@@ -185,7 +210,7 @@ class BloomAttention(nn.Module):
 
         # Layer-wise attention scaling
         self.inv_norm_factor = 1.0 / math.sqrt(self.head_dim)
-        self.beta = 1.0
+        self.is_causal = True
         self.layer_idx = layer_idx
         if layer_idx is None:
             logger.warning_once(
@@ -196,7 +221,7 @@ class BloomAttention(nn.Module):
 
         self.query_key_value = nn.Linear(self.hidden_size, 3 * self.hidden_size, bias=True)
         self.dense = nn.Linear(self.hidden_size, self.hidden_size)
-        self.attention_dropout = nn.Dropout(config.attention_dropout)
+        self.attention_dropout = config.attention_dropout
 
     def _reshape(self, fused_qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
@@ -218,82 +243,35 @@ class BloomAttention(nn.Module):
         value_layer = fused_qkv[..., 2, :].transpose(1, 2)
         return query_layer, key_layer, value_layer
 
-    def _merge_heads(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Merge heads together over the last dimension
-
-        Args:
-            x (`torch.tensor`): [batch_size * num_heads, seq_length, head_dim]
-
-        Returns:
-            torch.tensor: [batch_size, seq_length, num_heads * head_dim]
-        """
-        # What we want to achieve is:
-        # batch_size * num_heads, seq_length, head_dim -> batch_size, seq_length, num_heads * head_dim
-        batch_size_and_num_heads, seq_length, _ = x.shape
-        batch_size = batch_size_and_num_heads // self.num_heads
-
-        # First view to decompose the batch size
-        # batch_size * num_heads, seq_length, head_dim -> batch_size, num_heads, seq_length, head_dim
-        x = x.view(batch_size, self.num_heads, seq_length, self.head_dim)
-
-        # batch_size, num_heads, seq_length, head_dim -> batch_size, seq_length, num_heads, head_dim
-        x = x.permute(0, 2, 1, 3)
-
-        # batch_size, seq_length, num_heads, head_dim -> batch_size, seq_length, num_heads * head_dim
-        return x.reshape(batch_size, seq_length, self.num_heads * self.head_dim)
-
     def forward(
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
-        alibi: torch.Tensor,
         attention_mask: torch.Tensor,
         layer_past: Cache | None = None,
-        use_cache: bool = False,
-        output_attentions: bool = False,
         **kwargs,
     ):
         batch_size, q_length, _ = hidden_states.shape
         fused_qkv = self.query_key_value(hidden_states)  # [batch_size, seq_length, 3 x hidden_size]
-        # 3 x [batch_size, num_heads, seq_length, head_dim]
         query_layer, key_layer, value_layer = self._reshape(fused_qkv)
 
         if layer_past is not None:
             key_layer, value_layer = layer_past.update(key_layer, value_layer, self.layer_idx)
 
-        # reshape qkv for further computations
-        query_layer = query_layer.reshape(batch_size * self.num_heads, -1, self.head_dim)
-        key_layer = key_layer.reshape(batch_size * self.num_heads, -1, self.head_dim).transpose(-1, -2)
-        value_layer = value_layer.reshape(batch_size * self.num_heads, -1, self.head_dim)
-
-        # [batch_size * num_heads, q_length, kv_length]
-        attention_scores = alibi.baddbmm(
-            batch1=query_layer,
-            batch2=key_layer,
-            beta=self.beta,
-            alpha=self.inv_norm_factor,
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
         )
-
-        # change view to [batch_size, num_heads, q_length, kv_length]
-        attn_weights = attention_scores.view(batch_size, self.num_heads, q_length, -1)
-        if attention_mask is not None:
-            attn_weights = attn_weights + attention_mask
-
-        # cast attention scores to fp32, compute scaled softmax and cast back to initial dtype
-        attention_probs = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_layer.dtype)
-
-        # [batch_size, num_heads, q_length, kv_length]
-        attention_probs = self.attention_dropout(attention_probs)
-
-        # change view [batch_size x num_heads, q_length, kv_length]
-        attention_probs_reshaped = attention_probs.view(batch_size * self.num_heads, q_length, -1)
-
-        # matmul: [batch_size * num_heads, q_length, head_dim]
-        context_layer = torch.bmm(attention_probs_reshaped, value_layer)
-
-        # change view [batch_size, q_length, num_heads * head_dim]
-        context_layer = self._merge_heads(context_layer)
+        context_layer, attention_probs = attention_interface(
+            self,
+            query_layer,
+            key_layer,
+            value_layer,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.inv_norm_factor,
+            **kwargs,
+        )
+        context_layer = context_layer.reshape(batch_size, q_length, -1)
 
         # aggregate results across tp ranks. See here: https://github.com/pytorch/pytorch/issues/76232
         if self.pretraining_tp > 1 and self.slow_but_exact:
@@ -360,11 +338,8 @@ class BloomBlock(GradientCheckpointingLayer):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        alibi: torch.Tensor,
         attention_mask: torch.Tensor,
         layer_past: Cache | None = None,
-        use_cache: bool = False,
-        output_attentions: bool = False,
         **kwargs,
     ):
         # hidden_states: [batch_size, seq_length, hidden_size]
@@ -384,9 +359,7 @@ class BloomBlock(GradientCheckpointingLayer):
             residual,
             layer_past=layer_past,
             attention_mask=attention_mask,
-            alibi=alibi,
-            use_cache=use_cache,
-            output_attentions=output_attentions,
+            **kwargs,
         )
 
         layernorm_output = self.post_attention_layernorm(attention_output)
@@ -409,6 +382,7 @@ class BloomPreTrainedModel(PreTrainedModel):
     base_model_prefix = "transformer"
     supports_gradient_checkpointing = True
     _no_split_modules = ["BloomBlock"]
+    _supports_sdpa = True
     _can_compile_fullgraph = True
 
 
@@ -519,7 +493,17 @@ class BloomModel(BloomPreTrainedModel):
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             cache=cache,
+            # Always materialize the mask so alibi can be added onto it below.
+            allow_is_causal_skip=False,
         )
+        min_dtype = torch.finfo(hidden_states.dtype).min
+        if causal_mask.dtype == torch.bool:
+            causal_mask = torch.where(
+                causal_mask, torch.full((), 0.0, device=causal_mask.device, dtype=hidden_states.dtype), min_dtype
+            )
+        # The alibi bias goes into the mask, so every attention implementation applies it
+        alibi = alibi.view(batch_size, self.num_heads, 1, -1)
+        causal_mask = torch.masked_fill(alibi, causal_mask < -1, min_dtype)
 
         for i, block in enumerate(self.h):
             if output_hidden_states:
@@ -529,9 +513,6 @@ class BloomModel(BloomPreTrainedModel):
                 hidden_states,
                 layer_past=cache,
                 attention_mask=causal_mask,
-                use_cache=use_cache,
-                output_attentions=output_attentions,
-                alibi=alibi,
             )
 
             hidden_states = outputs[0]
