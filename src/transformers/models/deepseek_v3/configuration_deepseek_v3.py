@@ -77,6 +77,7 @@ class DeepseekV3Config(PreTrainedConfig):
         # output is all-reduced once (2 all-reduces per layer instead of 3)
         base_model_tp_plan = {
             **base_model_tp_plan,
+            "layers.*.mlp.experts": "replicated_partial",
             "layers.*.mlp.shared_experts.down_proj": "rowwise_partial",
             "layers.*.mlp.down_proj": "rowwise_partial",
             "layers.*.mlp": "all_reduce",
