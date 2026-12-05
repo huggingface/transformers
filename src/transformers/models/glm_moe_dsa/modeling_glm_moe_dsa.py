@@ -708,9 +708,38 @@ _PROTO_TOPK_LENGTH = _os.environ.get("PROTO_TOPK_LENGTH", "1") == "1"
 _PROTO_PREFILL_NOSKIP = _os.environ.get("PROTO_PREFILL_NOSKIP", "0") == "1"
 
 
-def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k):
+# TP prefill (bench only): PROTO_SHARD_Q=1 shards the queries of a prefill step by token across the TP ranks instead of
+# by head, as vLLM's `sparse_mla_shard_q` does (`integrations/_proto_shard_q.py`). Head-sharded, every rank scores the
+# indexer for all the step's tokens and gathers the top-k cache rows of each of them for its few heads (padded to the
+# sparse kernel's 64 on Blackwell). Token-sharded, a rank scores and gathers for 1 / world of the tokens, with every
+# head: an exchange brings it the other ranks' heads of its tokens' queries, a second one hands every rank its heads of
+# all the outputs. The latent cache is the same on every rank, so nothing else moves. Steps below
+# PROTO_SHARD_Q_MIN_TOKENS query tokens (padded count), decode steps on the block table and forwards with gradients
+# stay head-sharded.
+_PROTO_SHARD_Q = _os.environ.get("PROTO_SHARD_Q", "1") == "1"
+_PROTO_SHARD_Q_MIN_TOKENS = int(_os.environ.get("PROTO_SHARD_Q_MIN_TOKENS", "1024"))
+# check only: every token-sharded layer also runs without the split, on the same inputs (`_proto_shard_q_check`)
+_PROTO_SHARD_Q_CHECK = _os.environ.get("PROTO_SHARD_Q_CHECK", "0") == "1"
+_proto_shard_q_check_stats = {}
+
+
+def _proto_shard_q_group(num_tokens):
+    """The TP process group when a step of `num_tokens` query tokens shards them by token, else `None`."""
+    if not _PROTO_SHARD_Q or num_tokens < _PROTO_SHARD_Q_MIN_TOKENS or torch.is_grad_enabled():
+        return None
+    from ...distributed import parallel_utils
+
+    group = vars(parallel_utils).get("_TP_GROUP")
+    if group is None or group.size() == 1 or num_tokens % group.size():
+        return None
+    return group
+
+
+def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k, local=None):
     """The indexer's scores, but each query only scores the keys of its own request it can see (causal), gathered
-    into [M, max_k] instead of scoring the whole packed batch. Returns top-k packed positions and their validity."""
+    into [M, max_k] instead of scoring the whole packed batch. Returns top-k packed positions and their validity.
+    With `local` (PROTO_SHARD_Q, the query tokens this TP rank owns) only those queries select: every row of the
+    result is one of them, in `local`'s order. The keys of all the tokens are cached either way."""
     batch_size, seq_len, _ = hidden_states.shape
     cos, sin = position_embeddings
     skip_scoring = _PROTO_INDEXER_SKIP and max_k <= indexer.index_topk
@@ -746,21 +775,22 @@ def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embedding
     q_start, k_start = cu_q[req], cu_k[req]
     past = (cu_k[req + 1] - k_start) - (cu_q[req + 1] - q_start)
     n_visible = torch.where(real, past + (tok - q_start) + 1, 0)
-    offs = torch.arange(max_k, device=device)
-    pos = (k_start[:, None] + offs[None]).clamp(max=keys.shape[0] - 1)  # [M, max_k]
-    visible = offs[None] < n_visible[:, None]
+    if local is not None:
+        real, k_start, n_visible = real[local], k_start[local], n_visible[local]
+        q = None if q is None else q.index_select(0, local)
     num_selected = min(indexer.index_topk, max_k)
     # valid entries of each query's list; with PROTO_TOPK_LENGTH they are always the first ones of the list
     lengths = n_visible.clamp(min=0, max=num_selected).to(torch.int32)
-    if skip_scoring:
-        return pos, visible, lengths
-    if _PROTO_PREFILL_MQA and seq_len > 512:
+    if not skip_scoring and _PROTO_PREFILL_MQA and seq_len > 512:
         from ...integrations._proto_mqa_kernels import mqa_logits_window
 
         # each query sees the packed keys [lo, hi) of its own request; padded queries see nothing
         lo = torch.where(real, k_start, 0).to(torch.int32)
         hi = (lo + n_visible).to(torch.int32)
         weights = indexer.weights_proj(hidden_states.to(indexer.weights_proj.weight.dtype))[0].float()
+        if local is not None:
+            # projected for every token, then selected: the product of a part of the rows can round differently
+            weights = weights.index_select(0, local)
         weights = weights * (indexer.n_heads**-0.5 * indexer.softmax_scale)
         # longctx WP: scores in each query's own window ([M, max_k]), the same values as the packed [M, N] scores
         # gathered at `pos`, without the [M, N] matrix (a varlen batch that packs the decodes of long requests next to
@@ -771,12 +801,21 @@ def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embedding
             top = _proto_vllm_topk(index_scores, n_visible, num_selected, max_k)  # longctx WP
         else:
             top = index_scores.topk(num_selected, dim=-1, sorted=_PROTO_PREFILL_MQA_SORTED).indices
-        return _proto_selected(pos, visible, top, n_visible, num_selected, lengths)
+        if _PROTO_SHARD_Q_CHECK:
+            cache._proto_shard_q_scores = (index_scores, top)
+        return _proto_selected_offsets(k_start, n_visible, top, num_selected, lengths, keys.shape[0])
+    offs = torch.arange(max_k, device=device)
+    pos = (k_start[:, None] + offs[None]).clamp(max=keys.shape[0] - 1)  # [M, max_k]
+    visible = offs[None] < n_visible[:, None]
+    if skip_scoring:
+        return pos, visible, lengths
     if _PROTO_TF32_SCOPED:
         scores = F.relu(_proto_scores_bf16(q, keys[pos]) * indexer.softmax_scale)
     else:
         scores = F.relu(torch.einsum("mhd,mkd->mhk", q.float(), keys[pos].float()) * indexer.softmax_scale)
     weights = indexer.weights_proj(hidden_states.to(indexer.weights_proj.weight.dtype))[0].float()
+    if local is not None:
+        weights = weights.index_select(0, local)
     index_scores = torch.einsum("mh,mhk->mk", weights * indexer.n_heads**-0.5, scores)
     index_scores = index_scores.masked_fill(~visible, float("-inf"))
     top = index_scores.topk(num_selected, dim=-1).indices
@@ -793,6 +832,15 @@ def _proto_selected(pos, visible, top, n_visible, num_selected, lengths):
         positions = torch.where(partial, pos[:, :num_selected], positions)
         allowed = torch.where(partial, visible[:, :num_selected], allowed)
     return positions, allowed, lengths
+
+
+def _proto_selected_offsets(k_start, n_visible, top, num_selected, lengths, num_keys):
+    """`_proto_selected` from the offsets selected in each query's window, without the [M, max_k] position and
+    visibility matrices: offset `o` of a window is packed position `k_start + o`, visible when `o < n_visible`."""
+    if _PROTO_TOPK_LENGTH:
+        partial = (n_visible <= num_selected)[:, None]
+        top = torch.where(partial, torch.arange(num_selected, device=top.device)[None], top)
+    return (k_start[:, None] + top).clamp(max=num_keys - 1), top < n_visible[:, None], lengths
 
 
 def _proto_block_table_row_state(table, cu_k, max_k, page, last_safe_row, write_trash_index):
@@ -944,12 +992,16 @@ def _proto_block_table_rows(module, allocator, cache, k_pass, k_rot, hidden_stat
 # one Triton launch that reads the indexer keys in place through the block table (`paged_mqa_logits`), up to each
 # query's own context, instead of gathering [M, bucket, D] keys and building [M, H, bucket] fp32 scores. Same values
 # up to the fp32 summation order (the softmax scale is folded into the head weights), same top-k sets.
-# PROTO_PAGED_TOPK: `torch` (default, torch.topk unsorted), `sorted` (check only: torch.topk sorted, the list order of
+# PROTO_PAGED_TOPK: `torch` (torch.topk unsorted), `sorted` (check only: torch.topk sorted, the list order of
 # the gather path, so outputs can be compared bit for bit) or `vllm` (vLLM's persistent radix top-k, also on the
 # varlen path of PROTO_PREFILL_MQA).
 # PROTO_PAGED_FUSE=0 (check only): long-context batches leave the fused layer loop (FUSE_KERNELS) as without the flag.
-_PROTO_PAGED_INDEXER = _os.environ.get("PROTO_PAGED_INDEXER", "0") == "1"
-_PROTO_PAGED_TOPK = _os.environ.get("PROTO_PAGED_TOPK", "torch")
+# Both on by default: GLM-5.3 TP4 B300, 64 prompts of 8k tokens -> 256, decode steps of 64 requests 39.5 -> 31.8 ms
+# (327 -> 353 tok/s). `vllm` needs the vllm package, as the sparse attention kernel does.
+_PROTO_PAGED_INDEXER = _os.environ.get("PROTO_PAGED_INDEXER", "1") == "1"
+_PROTO_PAGED_TOPK = _os.environ.get(
+    "PROTO_PAGED_TOPK", "vllm" if importlib.util.find_spec("vllm") is not None else "torch"
+)
 _PROTO_PAGED_FUSE = _os.environ.get("PROTO_PAGED_FUSE", "1") == "1"
 _proto_topk_workspace = {}
 
@@ -1035,31 +1087,97 @@ def _proto_sparse_mla_attention(module, q_pass, q_rot, k_pass, k_rot, hidden_sta
         read_index = write_index
 
     batch_size, num_heads, seq_length, _ = q_pass.shape  # batch_size is 1 under CB
+    # PROTO_SHARD_Q: the step's queries sharded by token across the TP ranks, one split for all the layers of the step
+    shard = None
+    per_query = _PROTO_PER_QUERY_INDEXER and (seq_length <= 512 or attention_mask is None or _PROTO_PREFILL)
+    group = _proto_shard_q_group(seq_length) if per_query else None
+    if group is not None:
+        if module.layer_idx == allocator.layer_indices[0]:
+            from ...integrations._proto_shard_q import shard_q_order
+
+            order = shard_q_order(kwargs["cu_seq_lens_q"], seq_length, group.size())
+            num_local = seq_length // group.size()
+            cache._proto_shard_q = (order, order[group.rank() * num_local : (group.rank() + 1) * num_local])
+        shard = (*cache._proto_shard_q, group)
     if module.indexer is not None:
         # engine WP: without a mask (CB_PROTO_NO_MASK=1) every batch size takes the per-request indexer; prefill WP:
         # with PROTO_PREFILL=1 too
-        if _PROTO_PER_QUERY_INDEXER and (seq_length <= 512 or attention_mask is None or _PROTO_PREFILL):
+        if per_query:
             cu_q = kwargs["cu_seq_lens_q"]
             cu_k = kwargs["cu_seq_lens_k"][allocator.layer_type]
             max_k = kwargs["max_length_k"][allocator.layer_type]
+            check = _PROTO_SHARD_Q_CHECK and shard is not None and max_k <= 16384  # not the warm-up's whole cache
+            wk_out = module.indexer.__dict__.get("_gemm_wk_out") if check else None
             topk_indices = _proto_indexer_per_query(
-                module.indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k
-            )  # (positions [M, topk] in the packed context, validity [M, topk])
+                module.indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k,
+                local=None if shard is None else shard[1],
+            )  # (positions [M, topk] in the packed context, validity [M, topk]); the rank's own queries with `shard`
+            if check:
+                if wk_out is not None:
+                    module.indexer.__dict__["_gemm_wk_out"] = wk_out  # the same keys for both selections
+                scores, top = cache._proto_shard_q_scores
+                cache._proto_shard_q_full = _proto_indexer_per_query(
+                    module.indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k
+                )
+                # the scores of this rank's queries, and the scores each selection kept (sorted: the lists are sets)
+                scores_full, top_full = (value[shard[1]] for value in cache._proto_shard_q_scores)
+                stats = _proto_shard_q_check_stats
+                stats["scores_diff"] = stats.get("scores_diff", 0) + int((scores != scores_full).sum())
+                kept, kept_full = scores.gather(1, top).sort(-1).values, scores_full.gather(1, top_full).sort(-1).values
+                stats["kept_scores_diff"] = stats.get("kept_scores_diff", 0) + int((kept != kept_full).sum())
+                stats["kept_diff"] = stats.get("kept_diff", 0) + int((top.sort(-1).values != top_full.sort(-1).values).sum())
+                del scores, top, scores_full, top_full, kept, kept_full, cache._proto_shard_q_scores
         else:
             positions = module.indexer(hidden_states, q_resid, position_embeddings, attention_mask, cache=cache)[0]
             # [M, topk] positions in the packed context, -1 where the mask leaves nothing to select
             topk_indices = (positions.long().clamp_min(0), positions >= 0)
     else:
         topk_indices = prev_topk_indices
-    positions, allowed = topk_indices[0], topk_indices[1]
     lengths = topk_indices[2] if _PROTO_TOPK_LENGTH and len(topk_indices) > 2 else None  # [M] int32, <= list width
-    rows = torch.where(allowed, read_index[positions], -1).to(torch.int32)  # [M, topk]
-    return _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, topk_indices, lengths)
+    if len(topk_indices) > 3 and topk_indices[4] == allocator.index:
+        rows = topk_indices[3]  # a layer that shares the lists of a previous one reads the same cache rows
+    else:
+        positions, allowed = topk_indices[0], topk_indices[1]
+        rows = torch.where(allowed, read_index[positions], -1).to(torch.int32)  # [M, topk]
+        topk_indices = (positions, allowed, topk_indices[2] if len(topk_indices) > 2 else None, rows, allocator.index)
+    outputs = _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, topk_indices, lengths, shard)
+    if _PROTO_SHARD_Q_CHECK and shard is not None and kwargs["max_length_k"][allocator.layer_type] <= 16384:
+        _proto_shard_q_check(module, allocator, cache, q_pass, q_rot, read_index, rows, lengths, shard, outputs[0])
+    return outputs
 
 
-def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, topk_indices, lengths=None):
+def _proto_shard_q_check(module, allocator, cache, q_pass, q_rot, read_index, rows, lengths, shard, output):
+    """PROTO_SHARD_Q_CHECK=1 (check only): the layer again without the token split, on the same inputs. Compares the
+    cache rows this rank's queries selected (as sets) and the attention output (after o_proj's all-reduce, so both are
+    whole), and prints the largest differences over the layers of each step."""
+    full = cache._proto_shard_q_full  # the lists of the last layer that selected, as the split layers share theirs
+    rows_full = torch.where(full[1], read_index[full[0]], -1).to(torch.int32)
+    lengths_full = full[2] if _PROTO_TOPK_LENGTH and len(full) > 2 else None
+    reference = _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows_full, full, lengths_full)[0]
+    stats, local = _proto_shard_q_check_stats, shard[1]
+    stats["layers"] = stats.get("layers", 0) + 1
+    different = rows.sort(-1).values != rows_full[local].sort(-1).values
+    stats["rows_diff"] = stats.get("rows_diff", 0) + int(different.sum())
+    if lengths is not None:
+        stats["lengths_diff"] = stats.get("lengths_diff", 0) + int((lengths != lengths_full[local]).sum())
+    difference = (output.float() - reference.float()).abs()
+    stats["max_abs_diff"] = max(stats.get("max_abs_diff", 0.0), float(difference.max()))
+    stats["max_abs_ref"] = max(stats.get("max_abs_ref", 0.0), float(reference.float().abs().max()))
+    stats["sum_abs_diff"] = stats.get("sum_abs_diff", 0.0) + float(difference.sum(dtype=torch.float64))
+    stats["sum_abs_ref"] = stats.get("sum_abs_ref", 0.0) + float(reference.abs().sum(dtype=torch.float64))
+    stats["values_diff"] = stats.get("values_diff", 0) + int((difference != 0).sum())
+    stats["values"] = stats.get("values", 0) + difference.numel()
+    if module.layer_idx == allocator.layer_indices[-1]:
+        summary = " ".join(f"{name}={value}" for name, value in stats.items())
+        print(f"SHARDQ_CHECK rank={shard[2].rank()} tokens={q_pass.shape[2]} {summary}", flush=True)
+        stats.clear()
+
+
+def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, topk_indices, lengths=None, shard=None):
     """Tail of the prototype attention: FlashMLA's sparse kernel on the cache rows `rows` ([M, topk], -1 = empty).
-    `lengths` ([M] int32), when given, is the number of valid entries at the start of each list."""
+    `lengths` ([M] int32), when given, is the number of valid entries at the start of each list. With `shard`
+    (PROTO_SHARD_Q: the token order by rank, this rank's tokens, the TP group) `rows` and `lengths` are those of this
+    rank's queries, which attend with every rank's heads."""
     kv_latent_cache, _ = allocator._latent_token_views[module.layer_idx]
     batch_size, num_heads, seq_length, _ = q_pass.shape
     if rows.shape[-1] % 128:  # the kernel takes top-k lists in multiples of 128, -1 marks an empty slot
@@ -1067,8 +1185,8 @@ def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, top
 
     w = _proto_kv_b_dequantized(module)
     w_uk, w_uv = w[:, : module.qk_nope_head_dim], w[:, module.qk_nope_head_dim :]
-    h_pad = num_heads if torch.cuda.get_device_capability()[0] == 9 else max(64, num_heads)
-    q_abs = q_pass.new_zeros(seq_length, h_pad, module.kv_lora_rank + module.qk_rope_head_dim)
+    all_heads = num_heads if shard is None else num_heads * shard[2].size()
+    h_pad = all_heads if torch.cuda.get_device_capability()[0] == 9 else max(64, all_heads)
     q_latent = torch.einsum("hsn,hnc->shc", q_pass[0], w_uk)
     adapters = _train_kv_b_adapters(module) if _TRAIN_FIX_KV_B == "delta" else []
     for a, b, scaling in adapters:  # q W_uk with W = W_base + s B A: the adapter's part, never materialized
@@ -1077,15 +1195,26 @@ def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, top
         b_uk = b.view(w.shape[0], w.shape[1], -1)[:, : module.qk_nope_head_dim]
         low_rank = torch.einsum("hsn,hnr->shr", q_pass[0].to(b.dtype), b_uk)
         q_latent = q_latent + (torch.matmul(low_rank, a) * scaling).to(q_latent.dtype)
-    q_abs[:, :num_heads, : module.kv_lora_rank] = q_latent
-    q_abs[:, :num_heads, module.kv_lora_rank :] = q_rot[0].transpose(0, 1)
+    if shard is None:
+        q_abs = q_pass.new_zeros(seq_length, h_pad, module.kv_lora_rank + module.qk_rope_head_dim)
+        q_abs[:, :num_heads, : module.kv_lora_rank] = q_latent
+        q_abs[:, :num_heads, module.kv_lora_rank :] = q_rot[0].transpose(0, 1)
+    else:
+        from ...integrations import _proto_shard_q
+
+        # this rank's heads of every query -> every rank's heads of this rank's queries
+        q_abs = _proto_shard_q.shard_q_exchange(q_latent, q_rot[0], shard[0], shard[2], module.kv_lora_rank)
+        if h_pad != all_heads:
+            q_abs = F.pad(q_abs, (0, 0, 0, h_pad - all_heads))
     latent_rows = kv_latent_cache.as_strided(
         (kv_latent_cache.shape[0], 1, module.kv_lora_rank + module.qk_rope_head_dim),
         (kv_latent_cache.stride(0), 0, 1),
     )
     out_latent = _flash_mla.flash_mla_sparse_fwd(
         q_abs, latent_rows, rows[:, None, :], module.scaling, d_v=module.kv_lora_rank, topk_length=lengths
-    )[0][:, :num_heads]  # [M, H, kv_lora]
+    )[0][:, :all_heads]  # [M, H, kv_lora]
+    if shard is not None:
+        out_latent = _proto_shard_q.shard_q_restore(out_latent, *shard)  # this rank's heads of every query
     attn_output = torch.einsum("shc,hvc->shv", out_latent, w_uv)
     for a, b, scaling in adapters:
         b_uv = b.view(w.shape[0], w.shape[1], -1)[:, module.qk_nope_head_dim :]
