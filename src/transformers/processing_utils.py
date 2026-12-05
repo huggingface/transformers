@@ -2080,6 +2080,7 @@ class ProcessorMixin(PushToHubMixin):
         # Remove subfolder from kwargs to avoid duplicate keyword arguments
         keys_to_remove = set({"return_unused_kwargs"})
         processor_sig = list(inspect.signature(cls.__init__).parameters)
+        use_kernels = kwargs.pop("use_kernels", None)
 
         # get attributes from processor init signature
         sub_processors = cls.get_attributes()
@@ -2116,10 +2117,13 @@ class ProcessorMixin(PushToHubMixin):
                     )
                     auto_processor_class = cls.get_possibly_dynamic_module(sub_processor_class_name)
 
+                sub_processor_kwargs = {**kwargs, "return_unused_kwargs": True}
+                if use_kernels is not None and modality in ("image_processor", "video_processor"):
+                    sub_processor_kwargs["use_kernels"] = use_kernels
                 sub_processor = auto_processor_class.from_pretrained(
                     pretrained_model_name_or_path,
                     processor_config=sub_processor_config,
-                    **{**kwargs, "return_unused_kwargs": True},
+                    **sub_processor_kwargs,
                 )
                 # Remote-code sub-processors may override `from_dict` / `from_pretrained` without supporting
                 # `return_unused_kwargs` and return the bare object: then none of the kwargs counts as used.
