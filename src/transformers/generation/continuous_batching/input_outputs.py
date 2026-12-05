@@ -543,7 +543,7 @@ class ContinuousBatchingIOs:
         kwargs["max_length_q"] = 1 if self.use_block_table else self.max_length_q
 
         # For the attributes that are lists of tensors, we construct list of tensor references
-        for i, cache_allocator in enumerate(self.cache.cache_allocators):
+        for i, cache_allocator in enumerate(self.cache.cache_allocators.values()):
 
             # For linear attention layers, the max number of states is the number of sequences
             if isinstance(cache_allocator, LinearAttentionCacheAllocator):

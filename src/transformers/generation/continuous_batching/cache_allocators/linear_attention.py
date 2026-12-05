@@ -39,7 +39,7 @@ class LinearAttentionCacheAllocator(CacheAllocator):
     """
 
     supports_block_sharing = False
-    supports_block_table = True
+    supports_block_table = False
     layer_type = "linear_attention"
 
     rows_per_token = 1  # ?

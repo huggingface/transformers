@@ -564,6 +564,15 @@ class PagedAttentionCache:
 
         return key_states, value_states
 
+    def get_linear_state_indices(self, layer_idx: int, state_idx: int, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns the read and write indices for the given layer and state index."""
+        allocator = self.layer_to_allocator[layer_idx]
+        if not isinstance(allocator, LinearAttentionCacheAllocator):
+            raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
+        read_index = kwargs["read_index"][allocator.index]
+        has_previous_state = kwargs["write_index"][allocator.index]
+        return read_index, has_previous_state
+
     def get_conv_state(self, layer_idx: int, state_idx: int) -> torch.Tensor:
         """Returns the conv state for the given layer and state index."""
         allocator = self.layer_to_allocator[layer_idx]

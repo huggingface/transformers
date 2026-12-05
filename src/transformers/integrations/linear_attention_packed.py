@@ -68,8 +68,7 @@ def _retrieve_state_variables(
     # PagedAttentionCache: read_index and write_index must be provided
     elif isinstance(cache, PagedAttentionCache):
         conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx).transpose(1, 2)
-        read_index = kwargs["read_index"]
-        has_previous_state = kwargs["write_index"]  # passed under this key because write_index are redundant
+        read_index, has_previous_state = cache.get_linear_state_indices(layer_idx, state_idx=state_idx)
     # Otherwise, exit with an error
     else:
         raise ValueError(f"This {type(cache) = } is not supported: it should be None or a PagedAttentionCache.")
