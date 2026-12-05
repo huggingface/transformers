@@ -74,14 +74,14 @@ class GlmMoeDsaConfig(PreTrainedConfig):
         "layers.*.mlp.up_proj": "colwise",
         "layers.*.mlp.down_proj": "rowwise",
     }
-    # [scratch] off by default: under TP4 + EP4 (B300) the GLM-5.3 decode graphs failed to warm up with it (dynamo, fake
-    # tensors in the vocab-parallel embedding's reduce), and the run crashed; without it 8 requests went 318 -> 359 tok/s
-    if os.environ.get("HF_TP_SINGLE_MLP_ALL_REDUCE", "0") == "1":
+    # On by default: GLM-5.3 TP4 + EP4 B300, 64 prompts of 8k tokens -> 256, 478.7 -> 520.6 tok/s (prefill steps 438 ->
+    # 394 ms, decode steps of 64 requests 39.8 -> 38.3 ms)
+    if os.environ.get("HF_TP_SINGLE_MLP_ALL_REDUCE", "1") == "1":
         # [gap prototype] One all-reduce per MLP block: the routed experts, the shared experts and the dense MLP keep
         # their partial sums, the block's output is all-reduced once (2 all-reduces per layer instead of 3).
         base_model_tp_plan = {
             **base_model_tp_plan,
-            "layers.*.mlp.experts": "moe_tp_experts_partial",
+            "layers.*.mlp.experts": "replicated_partial",
             "layers.*.mlp.shared_experts.down_proj": "rowwise_partial",
             "layers.*.mlp.down_proj": "rowwise_partial",
             "layers.*.mlp": "all_reduce",
@@ -92,7 +92,7 @@ class GlmMoeDsaConfig(PreTrainedConfig):
         base_model_tp_plan = {
             **base_model_tp_plan,
             "layers.*.self_attn.o_proj": "rowwise_partial",
-            "layers.*.mlp.experts": "moe_tp_experts_partial",
+            "layers.*.mlp.experts": "replicated_partial",
             "layers.*.mlp.shared_experts.down_proj": "rowwise_partial",
             "layers.*.mlp.down_proj": "rowwise_partial",
         }

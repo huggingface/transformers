@@ -475,6 +475,13 @@ class EmbeddingParallel(TensorParallelLayer):
             input_tensor = input_tensor.to_local()
         return (input_tensor,) + args[1:], kwargs
 
+    def install_forward(self, module, mesh, *, config=None, mesh_manager=None):
+        # The vocab-parallel lookup leaves its mask in the output's placement, where the reduce reads it: torch.compile
+        # never traces one without the other (a traced reduce cannot read the mask of a lookup that ran for real)
+        super().install_forward(module, mesh, config=config, mesh_manager=mesh_manager)
+        module.forward = torch.compiler.disable(module.forward)
+        return module
+
     def transform_output_post_forward(self, module, output, mesh, config=None):
         if not isinstance(output, DTensor):
             if self.shard_dim == 0:
@@ -720,6 +727,18 @@ class MoeExpertsParallel(TensorParallelLayer):
         return _AllReduceForward.apply(output, process_group)
 
 
+class ReplicatedPartialParallel(TensorParallelLayer):
+    """A module every rank runs in full (replicated parameters and input) whose output joins a sum that a parent's
+    `all_reduce` rule reduces: each rank contributes `1 / tp_size` of it. The module's gradients are those it has
+    without the rule."""
+
+    def transform_output_post_forward(self, module, output, mesh, config=None):
+        world = dist.get_world_size(mesh.get_group() if mesh.ndim == 1 else mesh.get_group("tp"))
+        if torch.is_grad_enabled() and output.requires_grad:
+            output = _ScaleBackward.apply(output, world)  # the parent's reduce hands every rank the whole gradient
+        return output / world
+
+
 class LocalParamsParallel(TensorParallelLayer):
     """Runs the module's forward with its own sharded parameters as local tensors. For a bare `nn.Parameter` such as
     attention sinks, which has no forward to hook: its own plan entry shards it, and this style goes on its owner."""
@@ -757,6 +776,7 @@ if is_torch_distributed_available():
     ALL_PARALLEL_STYLES.register("all_reduce", AllReduceParallel())
     ALL_PARALLEL_STYLES.register("moe_tp_experts", MoeExpertsParallel())
     ALL_PARALLEL_STYLES.register("moe_tp_experts_partial", MoeExpertsParallel(reduce_output=False))
+    ALL_PARALLEL_STYLES.register("replicated_partial", ReplicatedPartialParallel())
     ALL_PARALLEL_STYLES.register("local_params", LocalParamsParallel())
     # Every rank keeps the full param, e.g. a per-tensor quantization scale
     ALL_PARALLEL_STYLES.register("replicate", TensorParallelLayer())
