@@ -1828,10 +1828,10 @@ class ContinuousBatchingConfig:
     q_padding_interval_size: int = 0
     kv_padding_interval_size: int = 0
 
-    # Compile configs for the two execution paths. If None, uses the compile_config from generation_config as fallback.
+    # Compile configs for varlen and decode batches. If None, uses the compile_config from generation_config as fallback.
     varlen_compile_config: CompileConfig | None = None
     decode_compile_config: CompileConfig | None = None
-    # Compile level for the executions path, if no compile config is provided for the path. Default is 0 (no compile).
+    # Compile level for a batch kind with no compile config. Default is 0 (no compile).
     # Level 1: `mode=default, dynamic=True`
     # Level 2: `mode=max-autotune-no-cudagraphs, dynamic=True`
     # Level 3: `mode=max-autotune-no-cudagraphs, dynamic=False`

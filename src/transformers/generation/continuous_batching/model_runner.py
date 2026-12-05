@@ -13,7 +13,7 @@
 # limitations under the License.
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from math import ceil
 
 import torch
@@ -167,7 +167,8 @@ class ModelRunner:
 
         # If we are not using CUDA graphs, we perform the generation step and return
         if not use_cuda_graph:
-            with stream_context(compute_stream):
+            pool_context = nullcontext() if self.mem_pool is None else memory_pool_context(self.mem_pool)
+            with stream_context(compute_stream), pool_context:
                 forward_fn(model, batch_data, carry_over_ids, prev_output_ids, output_ids)
 
         # Otherwise, we either create or replay the graph (an accelerator is available in this path)
@@ -290,8 +291,8 @@ class ModelRunner:
 
     @torch.no_grad()
     def warmup(self, model: nn.Module) -> None:
-        """Pre-capture CUDA graphs and/or trigger compile warmup for varlen and decode batches (if available). Unless
-        the force_warmup flag is set, the warmup is only performed if the CUDA graphs or compile are enabled."""
+        """Pre-capture CUDA graphs and/or trigger compile warmup for varlen and decode batches. Unless the force_warmup
+        flag is set, the warmup is only performed if the CUDA graphs or compile are enabled."""
         # Early return if the warmup is not needed
         if not self.pad_inputs:
             return None

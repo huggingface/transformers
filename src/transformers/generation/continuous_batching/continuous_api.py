@@ -1310,8 +1310,9 @@ class ContinuousBatchingManager:
                 "`max_requests_per_batch`, or set `num_blocks` to size the cache yourself and skip the probe."
             ) from error
 
-        # If CUDA graphs are on, we reserve the memory needed for activation in one go to avoid fragmentation
-        scale = 1 + ModelRunner._graph_pool_slack if self.continuous_batching_config.cuda_graph_booleans[0] else 1
+        # If any batch kind uses CUDA graphs, all batches run in the graph pool, where we reserve the memory needed for
+        # activations in one go, with some slack, to avoid fragmentation
+        scale = 1 + ModelRunner._graph_pool_slack if any(self.continuous_batching_config.cuda_graph_booleans) else 1
         # Compute the number of sectors that fit in memory
         sizes = (pre_lm_head_peak * scale, read_cost * scale, lm_head_peak * scale)
         num_sectors = probe.cache._max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *sizes)

@@ -59,7 +59,6 @@ from transformers.generation.continuous_batching.continuous_api import (
     OutputRouter,
 )
 from transformers.generation.continuous_batching.distributed import DistributedHelper
-from transformers.generation.continuous_batching.initialization import resolve_compile_configs
 from transformers.generation.continuous_batching.input_outputs import ContinuousBatchingIOs, build_attention_mask
 from transformers.generation.continuous_batching.offloading_manager import OffloadingManager
 from transformers.generation.continuous_batching.requests import (
@@ -1613,7 +1612,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     @require_flash_attn_3
     @slow
     def test_continuous_batching_tuple_cuda_graph(self, varlen_cg: bool, decode_cg: bool) -> None:
-        """Tests that use_cuda_graph can be a tuple to independently control varlen and decode paths."""
+        """Tests that use_cuda_graph can be a tuple to independently control varlen and decode batches."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
         continuous_batching_config = ContinuousBatchingConfig(
             use_cuda_graph=(varlen_cg, decode_cg),
@@ -2233,7 +2232,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             use_async_batching=use_async,
         )
 
-        # Generate with varlen path only
+        # Generate without the block table
         continuous_batching_config.max_blocks_per_request = 0
         outputs_varlen = model.generate_batch(
             inputs=input_ids, generation_config=gen_config, continuous_batching_config=continuous_batching_config
@@ -2260,7 +2259,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         finally:
             fa_utils._flash_with_kvcache_fn = og_kvcache_fn
 
-        self.assertTrue(called[0], "flash_attn_with_kvcache decode path was not used.")
+        self.assertTrue(called[0], "The block table (flash_attn_with_kvcache) was not used.")
 
         self.assertEqual(len(outputs_varlen), len(outputs_kvcache))
         for (_, out_varlen), (_, out_kvcache) in zip(outputs_varlen.items(), outputs_kvcache.items()):
@@ -2384,8 +2383,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     @parameterized.expand([("flash_attention_2",), ("flash_attention_3",)])
     @slow
-    def test_decode_fast_path_wide_batch_parity(self, attn_implementation: str) -> None:
-        """Decode-fast-path output must match varlen when more requests decode concurrently than
+    def test_block_table_wide_batch_parity(self, attn_implementation: str) -> None:
+        """Outputs with the block table must match the ones without it when more requests decode concurrently than
         `max_blocks_per_request` (regression test for the `pad_to_pow2` cap truncating the decode batch)."""
         # Skip the test if Flash Attention 2 or 3 is required but not available.
         flexible_flash_skip(self, attn_implementation)
@@ -2398,20 +2397,22 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         # CUDA graphs enable input padding, which is where the truncation happened
         cb_config = ContinuousBatchingConfig(page_size=256, num_blocks=64, use_cuda_graph=True)
 
-        cb_config.max_blocks_per_request = 0  # varlen reference
+        cb_config.max_blocks_per_request = 0  # reference, without the block table
         outputs_varlen = model.generate_batch(
             inputs=input_ids, generation_config=gen_config, continuous_batching_config=cb_config
         )
-        cb_config.max_blocks_per_request = 4  # decode fast path, narrower than the batch
-        outputs_fast = model.generate_batch(
+        cb_config.max_blocks_per_request = 4  # block table, narrower than the batch
+        outputs_block_table = model.generate_batch(
             inputs=input_ids, generation_config=gen_config, continuous_batching_config=cb_config
         )
 
-        self.assertEqual(len(outputs_varlen), len(outputs_fast))
-        for (_, out_varlen), (_, out_fast) in zip(outputs_varlen.items(), outputs_fast.items()):
+        self.assertEqual(len(outputs_varlen), len(outputs_block_table))
+        for (_, out_varlen), (_, out_block_table) in zip(outputs_varlen.items(), outputs_block_table.items()):
             text_varlen = tokenizer.decode(out_varlen.generated_tokens, skip_special_tokens=True)
-            text_fast = tokenizer.decode(out_fast.generated_tokens, skip_special_tokens=True)
-            self.assertEqual(text_varlen, text_fast, f"Mismatch:\nvarlen: {text_varlen}\nfast: {text_fast}")
+            text_block_table = tokenizer.decode(out_block_table.generated_tokens, skip_special_tokens=True)
+            self.assertEqual(
+                text_varlen, text_block_table, f"Mismatch:\nvarlen: {text_varlen}\nblock table: {text_block_table}"
+            )
 
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
