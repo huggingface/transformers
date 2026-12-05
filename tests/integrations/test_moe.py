@@ -27,7 +27,7 @@ import torch
 
 from transformers.activations import ACT2FN
 from transformers.integrations.moe import batched_mm_experts_forward, grouped_mm_experts_forward
-from transformers.testing_utils import require_torch, torch_device
+from transformers.testing_utils import require_torch, require_torch_gpu, torch_device
 
 
 def make_experts(num_experts, hidden, inter, is_expert_parallel):
@@ -148,3 +148,20 @@ class GroupedMmFallbackCompileTest(unittest.TestCase):
         # Unused experts should have zero gradients
         for grad in compiled_results[2:]:
             self.assertTrue(torch.all(grad[1::2] == 0))
+
+    @require_torch_gpu
+    def test_forward_backward_reduce_overhead(self):
+        tensors = [self.hidden_states, self.experts.gate_up_proj, self.experts.down_proj]
+
+        def run(fn, top_k_index):
+            for tensor in tensors:
+                tensor.grad = None
+            output = fn(self.experts, self.hidden_states, top_k_index, self.top_k_weights)
+            output.square().sum().backward()
+            return [output.detach().clone()] + [tensor.grad.clone() for tensor in tensors]
+
+        routings = [self.top_k_index, self.top_k_index.flip(-1), (self.top_k_index + 1) % NUM_EXPERTS]
+        compiled = torch.compile(grouped_mm_experts_forward, mode="reduce-overhead")
+        for top_k_index in routings * 2:
+            expected = run(grouped_mm_experts_forward, top_k_index)
+            torch.testing.assert_close(run(compiled, top_k_index), expected, rtol=1e-4, atol=1e-4)
