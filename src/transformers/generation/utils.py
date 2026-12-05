@@ -3104,13 +3104,8 @@ class GenerationMixin(ContinuousMixin):
 
         tail_ids = input_ids[:, -1].tolist()
 
-        # tail tokens are used for a prefix search, thus, whitespaces are replaced with
-        # their tokenization (e.g. 'Ġ') to enable search for tokens prefixed with a whitespace
-        if tokenizer.convert_tokens_to_ids(" ") is not None:
-            space_tok = tokenizer.convert_ids_to_tokens(tokenizer.convert_tokens_to_ids(" "))[0]
-            tail_toks = (cast(str, tokenizer.decode(t)).replace(" ", space_tok) for t in tail_ids)
-        else:
-            tail_toks = (cast(str, tokenizer.decode(t)) for t in tail_ids)
+        # the vocab trie holds raw vocabulary tokens, so tail tokens are searched in that form (e.g. 'Ġbook', '▁book')
+        tail_toks = tokenizer.convert_ids_to_tokens(tail_ids)
 
         for batch_idx, (tail_id, tail_tok) in enumerate(zip(tail_ids, tail_toks)):
             batch_ids = input_ids[batch_idx]
