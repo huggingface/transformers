@@ -663,8 +663,10 @@ class ContinuousBatchProcessor:
         batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=self.model_runner.pad_inputs)
 
         # This takes care of the forward pass, logits processing, and sampling. After this returns, the compute is
-        # scheduled on the device's compute stream, but may not have finished yet.
-        self.model_runner.compute_batch(model, batch_data)
+        # scheduled on the device's compute stream, but may not have finished yet. A batch with no query token, eg. a
+        # request waiting to be forked, has nothing to compute: it only goes through the step to get updated.
+        if batch_data["max_length_q"] > 0:
+            self.model_runner.compute_batch(model, batch_data)
 
         # This initiates the transfer of the outputs to the host. It is blocking in sync mode and non-blocking in async
         # mode.
