@@ -54,3 +54,19 @@ class AlbertTokenizationTest(TokenizerTesterMixin, unittest.TestCase):
         tokenizer_from_vocab.pad_token = tokenizer_from_vocab.eos_token
 
         cls.tokenizers = [tokenizer, tokenizer_from_vocab]
+
+    def test_token_type_ids_returned_by_default(self):
+        # Regression test for https://github.com/huggingface/transformers/issues/51765
+        # ALBERT checkpoints were trained with segment ids, so the tokenizer must return
+        # `token_type_ids` without an explicit `return_token_type_ids=True`.
+        for index, tokenizer in enumerate(self.tokenizers):
+            with self.subTest(index=index):
+                single = tokenizer("Test this method.")
+                self.assertIn("token_type_ids", single)
+                self.assertTrue(all(type_id == 0 for type_id in single["token_type_ids"]))
+
+                pair = tokenizer("Test this method.", "With these inputs.")
+                self.assertIn("token_type_ids", pair)
+                self.assertEqual(set(pair["token_type_ids"]), {0, 1})
+                # The second sequence is tagged with segment id 1, including its final [SEP].
+                self.assertEqual(pair["token_type_ids"][-1], 1)
