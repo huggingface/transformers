@@ -155,24 +155,29 @@ if is_torch_distributed_available():
     _TP_ALL_REDUCE = os.environ.get(
         "HF_TP_ALL_REDUCE", "flashinfer" if importlib.util.find_spec("flashinfer") is not None else "nccl"
     )
-    if _TP_ALL_REDUCE == "flashinfer_fused":
-        # Hard guard. Before flashinfer 0.7.3 the fused kernel could die with Xid 13 ("CTA Not Present") on Blackwell
-        # under CUDA graphs when other streams were busy, which is what continuous batching does
-        # (vllm-project/vllm#64327, fixed by flashinfer-ai/flashinfer#7782). The prebuilt kernels must be as recent.
+
+    def _require_fused_reduce_kernels(setting):
+        """Hard guard of the settings that run flashinfer's fused all-reduce + RMSNorm kernel. Before flashinfer 0.7.3
+        it could die with Xid 13 ("CTA Not Present") on Blackwell under CUDA graphs when other streams were busy, which
+        is what continuous batching does (vllm-project/vllm#64327, fixed by flashinfer-ai/flashinfer#7782). The prebuilt
+        kernels must be as recent."""
         import importlib.metadata
 
         from packaging import version
 
-        for _dist_name in ("flashinfer-python", "flashinfer-jit-cache"):
+        for dist_name in ("flashinfer-python", "flashinfer-jit-cache"):
             try:
-                _installed = version.parse(importlib.metadata.version(_dist_name))
+                installed = version.parse(importlib.metadata.version(dist_name))
             except importlib.metadata.PackageNotFoundError:
                 continue
-            if _installed < version.parse("0.7.3"):
+            if installed < version.parse("0.7.3"):
                 raise RuntimeError(
-                    f"HF_TP_ALL_REDUCE=flashinfer_fused needs flashinfer >= 0.7.3, found {_dist_name} {_installed}: "
+                    f"{setting} needs flashinfer >= 0.7.3, found {dist_name} {installed}: "
                     "older fused all-reduce + RMSNorm kernels can fault the GPU."
                 )
+
+    if _TP_ALL_REDUCE == "flashinfer_fused":
+        _require_fused_reduce_kernels("HF_TP_ALL_REDUCE=flashinfer_fused")
     _TP_GROUP = None  # the TP process group, recorded by `apply_tensor_parallelism`
     # Programmatic dependent launch, as vLLM launches these kernels. "0" is the configuration that was clean before
     # flashinfer-ai/flashinfer#7782 fixed the fused kernel's cluster barrier (shipped in flashinfer 0.7.3).
@@ -286,46 +291,58 @@ if is_torch_distributed_available():
         # by torch.compile, whose graph would keep the reduce of the first size it saw
         _tp_inference_all_reduce = torch.compiler.disable(_tp_inference_all_reduce)
 
+    def _flashinfer_all_reduce_add_rms_norm(partial, residual, weight, eps, process_group):
+        """`residual + all_reduce(partial)` and its RMSNorm (`weight`, `eps`) as one flashinfer kernel, with the
+        arguments of vLLM's `call_trtllm_fused_allreduce_norm` and fresh outputs. Returns `(new_residual, normed)`, or
+        `None` when the tensors do not fit the workspace (the caller then reduces, adds and norms)."""
+        if _TP_ALL_REDUCE == "nccl" or not residual.is_contiguous():
+            return None
+        if (workspace := _flashinfer_workspace(partial, process_group)) is None:
+            return None
+        comm = _FLASHINFER["comm"]
+        hidden = partial.shape[-1]
+        x2d = partial.view(-1, hidden)
+        normed = torch.empty_like(x2d)
+        new_residual = torch.empty_like(x2d)
+        comm.allreduce_fusion(
+            input=x2d,
+            workspace=workspace,
+            pattern=comm.AllReduceFusionPattern.kARResidualRMSNorm,
+            launch_with_pdl=_FLASHINFER_PDL,
+            output=None,
+            residual_out=new_residual,
+            norm_out=normed,
+            quant_out=None,
+            scale_out=None,
+            residual_in=residual.view(-1, hidden),
+            rms_gamma=weight,
+            rms_eps=eps,
+            scale_factor=None,
+            layout_code=comm.QuantizationSFLayout.SWIZZLED_128x4,
+            use_oneshot=None,
+            fp32_acc=True,
+            weight_bias=0.0,
+            trigger_completion_at_end=x2d.shape[0] > 16,
+        )
+        if not torch.compiler.is_compiling():  # a traced count is a guard: dynamo recompiled on every call
+            _FLASHINFER["calls"]["flashinfer_fused"] += 1
+        return new_residual.view(partial.shape), normed.view(partial.shape)
+
     def tp_all_reduce_add_rms_norm(partial, residual, norm):
         """[gap2 prototype] `residual + all_reduce(partial)` and its RMSNorm, for a block whose TP plan leaves its
         output partial. Returns `(normed, new_residual)`. One fused flashinfer call when the tensors fit the
-        workspace (the arguments of vLLM's `call_trtllm_fused_allreduce_norm`, with fresh outputs); otherwise the
-        reduce, the add and `norm` one after the other. Without tensor parallelism `partial` is the block's full
-        output and nothing is reduced."""
+        workspace (`_flashinfer_all_reduce_add_rms_norm`); otherwise the reduce, the add and `norm` one after the
+        other. Without tensor parallelism `partial` is the block's full output and nothing is reduced."""
         process_group = _TP_GROUP
         if process_group is None or dist.get_world_size(process_group) == 1:
             hidden_states = residual + partial
             return norm(hidden_states), hidden_states
-        fused = _TP_ALL_REDUCE == "flashinfer_fused" and not torch.is_grad_enabled() and residual.is_contiguous()
-        if fused and (workspace := _flashinfer_workspace(partial, process_group)) is not None:
-            comm = _FLASHINFER["comm"]
-            hidden = partial.shape[-1]
-            x2d = partial.view(-1, hidden)
-            normed = torch.empty_like(x2d)
-            new_residual = torch.empty_like(x2d)
-            comm.allreduce_fusion(
-                input=x2d,
-                workspace=workspace,
-                pattern=comm.AllReduceFusionPattern.kARResidualRMSNorm,
-                launch_with_pdl=_FLASHINFER_PDL,
-                output=None,
-                residual_out=new_residual,
-                norm_out=normed,
-                quant_out=None,
-                scale_out=None,
-                residual_in=residual.view(-1, hidden),
-                rms_gamma=norm.weight,
-                rms_eps=norm.variance_epsilon,
-                scale_factor=None,
-                layout_code=comm.QuantizationSFLayout.SWIZZLED_128x4,
-                use_oneshot=None,
-                fp32_acc=True,
-                weight_bias=0.0,
-                trigger_completion_at_end=x2d.shape[0] > 16,
+        if _TP_ALL_REDUCE == "flashinfer_fused" and not torch.is_grad_enabled():
+            fused = _flashinfer_all_reduce_add_rms_norm(
+                partial, residual, norm.weight, norm.variance_epsilon, process_group
             )
-            if not torch.compiler.is_compiling():  # a traced count is a guard: dynamo recompiled on every call
-                _FLASHINFER["calls"]["flashinfer_fused"] += 1
-            return normed.view(partial.shape), new_residual.view(partial.shape)
+            if fused is not None:
+                return fused[1], fused[0]
         hidden_states = residual + _all_reduce_forward(partial, process_group)
         return norm(hidden_states), hidden_states
 

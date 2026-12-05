@@ -31,13 +31,21 @@ logger = logging.get_logger(__name__)
 # `symm`: symmetric memory when the group has it, else NCCL; `nccl`: always NCCL
 _EXCHANGE = os.environ.get("PROTO_SHARD_Q_EXCHANGE", "symm")
 _state = {"workspace": None, "unavailable": False}
+# `zigzag`: vLLM's split, two chunks of each request per rank; `interleave`: rank `r` owns the tokens `r`, `r + world`, ...
+_ORDER = os.environ.get("PROTO_SHARD_Q_ORDER", "zigzag")
 
 
 def shard_q_order(cu_q, num_tokens, world):
     """The step's query tokens grouped by owning rank ([M], rank `r` owns `order[r * M / world : (r + 1) * M / world]`).
     Each request is cut into `2 * world` chunks and a rank takes an early and a late one (chunks `r` and
     `2 * world - 1 - r`, vLLM's zigzag), which balances the causal work: a late token scores and attends more keys.
-    Requests too short for that (the decodes riding along a prefill step) go whole to one rank, in turn."""
+    Requests too short for that (the decodes riding along a prefill step) go whole to one rank, in turn.
+    The zigzag balances a cost that grows with the position, not one that stops growing: the sparse attention reads at
+    most `index_topk` keys, so the rank with the first chunk of a prompt attends less (B300 TP4, 8192 tokens: 432 us a
+    layer against 524 on the rank with the two middle chunks, and every rank waits for the slowest). With
+    PROTO_SHARD_Q_ORDER=interleave a rank owns one token in `world`, of every request alike."""
+    if _ORDER == "interleave":
+        return torch.arange(num_tokens, device=cu_q.device).view(-1, world).t().reshape(-1)
     tok = torch.arange(num_tokens, device=cu_q.device)
     num_req = cu_q.shape[0] - 1
     req = torch.searchsorted(cu_q[1:].contiguous(), tok, right=True)
@@ -74,10 +82,11 @@ def _push_queries_kernel(
     BLOCK_L: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
-    """Program (i, peer): this rank's heads of the query token `order[peer * num_local + i]`, latent and rotary parts,
-    to row `i` of rank `peer`'s buffer [num_local, dst_heads, LATENT + ROT], at heads `dst_head ...`."""
-    i = tl.program_id(0).to(tl.int64)
-    peer = tl.program_id(1)
+    """Program (peer, i): this rank's heads of the query token `order[peer * num_local + i]`, latent and rotary parts,
+    to row `i` of rank `peer`'s buffer [num_local, dst_heads, LATENT + ROT], at heads `dst_head ...`. The peer is the
+    fast dimension of the grid: at any time a rank writes to every peer, and a GPU receives from every rank."""
+    peer = tl.program_id(0)
+    i = tl.program_id(1).to(tl.int64)
     token = tl.load(order + peer * num_local + i).to(tl.int64)
     token = tl.minimum(tl.maximum(token, 0), num_tokens - 1)  # a wrong order can only give a wrong result
     dst = tl.load(peers + peer).to(tl.pointer_type(latent.dtype.element_ty))
@@ -110,6 +119,22 @@ def _push_outputs_kernel(
     tl.store(dst + (head * num_tokens + token) * DIM + cols, vals, mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_tokens"])
+def _push_values_kernel(values, local, peers, num_tokens, world, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
+    """Program (p * world + peer, b): block `b` of rank `peer`'s heads of this rank's `p`-th row of values
+    ([world * WIDTH], a rank's heads next to each other) to row `local[p]`, the token's index in the step, of rank
+    `peer`'s buffer [num_tokens, WIDTH]."""
+    pid = tl.program_id(0).to(tl.int64)
+    peer = pid % world
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < WIDTH
+    token = tl.load(local + pid // world).to(tl.int64)
+    token = tl.minimum(tl.maximum(token, 0), num_tokens - 1)  # a wrong order can only give a wrong result
+    dst = tl.load(peers + peer).to(tl.pointer_type(values.dtype.element_ty))
+    vals = tl.load(values + pid * WIDTH + cols, mask=mask)
+    tl.store(dst + token * WIDTH + cols, vals, mask=mask)
+
+
 def _push_queries(q_latent, q_rot, order, peers, rank, world):
     """Writes this rank's heads of every query (`q_latent` [M, h, L], `q_rot` [h, M, R]) into the buffers `peers`
     points to (one address per rank, [M / world, world * h, L + R] each): to rank `r`, the queries it owns."""
@@ -120,7 +145,7 @@ def _push_queries(q_latent, q_rot, order, peers, rank, world):
     if q_rot.stride(2) != 1:
         q_rot = q_rot.contiguous()
     num_local = num_tokens // world
-    _push_queries_kernel[(num_local, world)](
+    _push_queries_kernel[(world, num_local)](
         q_latent, q_latent.stride(0), q_latent.stride(1), q_rot, q_rot.stride(1), q_rot.stride(0), order, peers,
         num_local, num_tokens, rank * heads, world * heads,
         HEADS=heads, LATENT=latent, ROT=rot,
@@ -212,6 +237,50 @@ def shard_q_exchange(q_latent, q_rot, order, group, outputs_dim):
     # of the previous exchange: they come before the barrier of the exchange in between (`shard_q_restore`)
     workspace["handle"].barrier(channel=0)
     return workspace["queries"][:num_local]
+
+
+def shard_q_replicate(shard, group):
+    """Every rank's `shard` of a tensor split along its first dimension, in rank order: the full tensor, on every rank
+    (a collective)."""
+    full = shard.new_empty((group.size() * shard.shape[0], *shard.shape[1:]))
+    torch.distributed.all_gather_into_tensor(full, shard.contiguous(), group=group)
+    return full
+
+
+def shard_q_buffers(group, num_tokens, heads, queries_dim, outputs_dim, dtype, device):
+    """The buffers of a step whose queries are not exchanged: the output exchange finds them as after a
+    `shard_q_exchange` of `num_tokens` queries of `heads` heads a rank."""
+    world = group.size()
+    return _symmetric_workspace(
+        group, (num_tokens // world, world * heads, queries_dim), (num_tokens, heads, outputs_dim), dtype, device
+    )
+
+
+@torch.compiler.disable
+def shard_q_restore_values(values, order, local, group):
+    """Every head's values of this rank's queries [M / world, world * h, V] -> this rank's heads of every query
+    [M, h * V], in the step's token order. The result may be a view of a buffer the next exchange reuses."""
+    world = group.size()
+    num_local, width = values.shape[0], values.shape[1] // world * values.shape[2]
+    num_tokens = num_local * world
+    # the workspace `shard_q_buffers` made for this step, on the same conditions
+    workspace = _state["workspace"] if _EXCHANGE == "symm" and not torch.cuda.is_current_stream_capturing() else None
+    if workspace is None:
+        send = values.reshape(num_local, world, width).transpose(0, 1).contiguous()  # one block of heads per rank
+        recv = torch.empty_like(send)  # from rank `s`: this rank's heads of the queries `s` owns
+        torch.distributed.all_to_all_single(
+            recv.view(torch.uint8).view(-1), send.view(torch.uint8).view(-1), group=group
+        )
+        restored = torch.empty_like(recv).view(num_tokens, width)
+        restored.index_copy_(0, order, recv.view(num_tokens, width))
+        return restored
+    assert workspace["outputs"].numel() >= num_tokens * width and values.is_contiguous()
+    block = min(1024, triton.next_power_of_2(width))
+    _push_values_kernel[(num_tokens, triton.cdiv(width, block))](
+        values, local, workspace["outputs_peers"], num_tokens, world, WIDTH=width, BLOCK=block
+    )
+    workspace["handle"].barrier(channel=0)
+    return workspace["outputs"].view(-1)[: num_tokens * width].view(num_tokens, width)
 
 
 @torch.compiler.disable

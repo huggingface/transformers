@@ -7,6 +7,8 @@
 #   - `fuse_add_rms_norm`: residual add + RMSNorm, both results.
 #   - `fuse_router`: sigmoid, bias, top-k, gather, normalize, scale of the single-group router.
 #   - `fuse_silu_mul`: silu(gate) * up.
+#   - `fuse_rope_heads`: rotary of the rope part of every head of the indexer's query, the rest copied next to it.
+#   - `fuse_index_rows`: the cache rows of the top-k context offsets of every query of a block-table batch.
 # Every kernel has ONE fixed launch configuration (no autotune: nothing is benchmarked in band) and is a
 # `torch.library.custom_op` with a fake implementation, so the same call works eagerly, under CUDA graph capture and
 # inside a torch.compile graph. All of them are inference-only (no autograd formula): callers gate on no-grad.
@@ -194,6 +196,49 @@ def _silu_mul_kernel(g_ptr, u_ptr, o_ptr, n, cols, g_row_stride, u_row_stride, B
 # --- custom ops ------------------------------------------------------------------------------------------------------
 
 
+@triton.jit
+def _rope_heads_kernel(
+    q_ptr, cos_ptr, sin_ptr, out_ptr, cos_stride,
+    H: tl.constexpr, D: tl.constexpr, R: tl.constexpr, PB: tl.constexpr,
+):  # fmt: skip
+    m = tl.program_id(0)
+    h = tl.program_id(1)
+    src = q_ptr + (m * H + h) * D
+    out = out_ptr + (m * H + h) * D
+    oh = tl.arange(0, R // 2)
+    c = tl.load(cos_ptr + m * cos_stride + oh).to(tl.float32)
+    s = tl.load(sin_ptr + m * cos_stride + oh).to(tl.float32)
+    x1 = tl.load(src + 2 * oh).to(tl.float32)
+    x2 = tl.load(src + 2 * oh + 1).to(tl.float32)
+    r1, r2 = _rope_pair(x1, x2, c, s)
+    tl.store(out + oh, r1)
+    tl.store(out + R // 2 + oh, r2)
+    op = R + tl.arange(0, PB)
+    mp = op < D
+    tl.store(out + op, tl.load(src + op, mask=mp, other=0.0), mask=mp)
+
+
+@triton.jit
+def _index_rows_kernel(
+    top_ptr, rows_ptr, vis_ptr, nvis_ptr, out_ptr, max_k, num_selected, out_k,
+    TOPK_LENGTH: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
+    m = tl.program_id(0)
+    j = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    in_list = j < num_selected
+    # an empty slot of the top-k (-1) points past the context, like an offset no query sees
+    t = tl.load(top_ptr + m * num_selected + j, mask=in_list, other=0)
+    t = tl.where(t >= 0, t, max_k - 1)
+    if TOPK_LENGTH:
+        # a query that sees at most `num_selected` keys lists them all, in window order
+        t = tl.where(tl.load(nvis_ptr + m) <= num_selected, j, t)
+    t = tl.minimum(tl.maximum(t, 0), max_k - 1)
+    offs = m.to(tl.int64) * max_k + t.to(tl.int64)
+    seen = tl.load(vis_ptr + offs, mask=in_list, other=0) != 0
+    row = tl.load(rows_ptr + offs, mask=in_list, other=0).to(tl.int32)
+    tl.store(out_ptr + m * out_k + j, tl.where(in_list & seen, row, -1), mask=j < out_k)
+
+
 def _is_bf16(*tensors) -> bool:
     return all(t.dtype == torch.bfloat16 and t.is_cuda for t in tensors)
 
@@ -319,6 +364,51 @@ def _silu_mul_fake(gate, up):
     return torch.empty(gate.shape, dtype=gate.dtype, device=gate.device)
 
 
+def _rope_heads(q: Tensor, cos: Tensor, sin: Tensor, num_heads: int) -> Tensor:
+    """q [..., M, H * D] (the indexer's `wq_b` output, each head [rope | rest]), cos / sin [..., M, R] (per-pair angle
+    in the first R / 2) -> [M, H, D]: the interleaved rotary of the first R dims of every head, the rest copied."""
+    rope = cos.shape[-1]
+    num_tokens = cos.numel() // rope
+    dim = q.shape[-1] // num_heads
+    assert _is_bf16(q, cos, sin) and q.is_contiguous() and cos.is_contiguous() and sin.is_contiguous()
+    assert q.numel() == num_tokens * num_heads * dim and rope <= dim and rope % 2 == 0 and _pow2(rope) == rope
+    out = torch.empty((num_tokens, num_heads, dim), dtype=q.dtype, device=q.device)
+    _rope_heads_kernel[(num_tokens, num_heads)](
+        q, cos, sin, out, rope, H=num_heads, D=dim, R=rope, PB=_pow2(max(dim - rope, 1)), num_warps=4
+    )
+    return out
+
+
+def _rope_heads_fake(q, cos, sin, num_heads):
+    rope = cos.shape[-1]
+    return torch.empty((cos.numel() // rope, num_heads, q.shape[-1] // num_heads), dtype=q.dtype, device=q.device)
+
+
+def _index_rows(top: Tensor, rows_all: Tensor, visible: Tensor, n_visible: Tensor, topk_length: bool) -> Tensor:
+    """top [M, K] int32 (context offsets selected for every query, unordered, -1 = empty slot), rows_all [M, max_k] int64
+    (cache row of every context offset), visible [M, max_k] bool, n_visible [M] int64 (its row sums) -> [M, K rounded up
+    to 128] int32: the cache row of every selected offset the query sees, -1 elsewhere. With `topk_length`, a query that
+    sees at most K offsets lists them in window order instead."""
+    num_tokens, num_selected = top.shape
+    max_k = rows_all.shape[1]
+    assert top.dtype == torch.int32 and rows_all.dtype == torch.int64 and visible.dtype == torch.bool
+    assert n_visible.dtype == torch.int64 and top.is_cuda and top.is_contiguous() and rows_all.is_contiguous()
+    assert visible.is_contiguous() and n_visible.is_contiguous() and n_visible.shape == (num_tokens,)
+    assert rows_all.shape == (num_tokens, max_k) and visible.shape == (num_tokens, max_k) and num_selected <= max_k
+    out_k = -(-num_selected // 128) * 128
+    out = torch.empty((num_tokens, out_k), dtype=torch.int32, device=top.device)
+    block = 512
+    _index_rows_kernel[(num_tokens, triton.cdiv(out_k, block))](
+        top, rows_all, visible.view(torch.uint8), n_visible, out, max_k, num_selected, out_k,
+        TOPK_LENGTH=topk_length, BLOCK=block, num_warps=4,
+    )  # fmt: skip
+    return out
+
+
+def _index_rows_fake(top, rows_all, visible, n_visible, topk_length):
+    return torch.empty((top.shape[0], -(-top.shape[1] // 128) * 128), dtype=torch.int32, device=top.device)
+
+
 torch.library.custom_op("transformers::fuse_norm_rope_write", _norm_rope_write, mutates_args=("cache_rows",))
 torch.library.register_fake("transformers::fuse_norm_rope_write", _norm_rope_write_fake)
 torch.library.custom_op("transformers::fuse_q_pack", _q_pack, mutates_args=("q_abs",))
@@ -328,3 +418,7 @@ torch.library.custom_op("transformers::fuse_router", _router, mutates_args=())
 torch.library.register_fake("transformers::fuse_router", _router_fake)
 torch.library.custom_op("transformers::fuse_silu_mul", _silu_mul, mutates_args=())
 torch.library.register_fake("transformers::fuse_silu_mul", _silu_mul_fake)
+torch.library.custom_op("transformers::fuse_rope_heads", _rope_heads, mutates_args=())
+torch.library.register_fake("transformers::fuse_rope_heads", _rope_heads_fake)
+torch.library.custom_op("transformers::fuse_index_rows", _index_rows, mutates_args=())
+torch.library.register_fake("transformers::fuse_index_rows", _index_rows_fake)

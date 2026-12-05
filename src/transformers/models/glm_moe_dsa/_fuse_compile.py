@@ -51,7 +51,19 @@ TP_MODE = os.environ.get("FUSE_COMPILE_TP", "twin")
 # FUSE_TOPK_LENGTH=1: FlashMLA gets the number of valid entries of each top-k list (same as wp2-prefill's
 #   PROTO_TOPK_LENGTH on the regular path) and the head-padded query is a zeroed buffer kept per step shape.
 KERNELS = os.environ.get("FUSE_KERNELS", "0") == "1"
+# FUSE_AR_NORM=1 (with FUSE_KERNELS=1, tensor parallel): each block's all-reduce, the residual add and the RMSNorm that
+#   follow are one flashinfer kernel, the one vLLM runs, instead of the reduce, a copy and `fuse_add_rms_norm`.
+AR_NORM = os.environ.get("FUSE_AR_NORM", "0") == "1"
+if AR_NORM:
+    from ...distributed.parallel_utils import _require_fused_reduce_kernels
+
+    _require_fused_reduce_kernels("FUSE_AR_NORM=1")
 TOPK_LENGTH = os.environ.get("FUSE_TOPK_LENGTH", "0") == "1"
+# FUSE_INDEX_GLUE=1: on the layers that score in the fused layer loop (block-table batches whose contexts exceed
+# index_topk), the rotary of the indexer's query is one kernel (`fuse_rope_heads`) and so is the mapping of the top-k
+# offsets to cache rows (`fuse_index_rows`); the request ids, the int32 counts and the int32 table are built once a
+# step. Same rows, bit for bit. GLM-5.3 has 21 such layers: about 20 small kernels less on each
+INDEX_GLUE = os.environ.get("FUSE_INDEX_GLUE", "0") == "1"
 BLOCK_TABLE_ONLY = os.environ.get("CB_PROTO_MLA_BLOCK_TABLE", "0") == "1"
 # [gap3] FUSE_COMPILE_EXACT=1 (default): inductor keeps eager's bf16 rounding between the ops it fuses
 #   (`emulate_precision_casts`), so the compiled layer gives the same bits as the eager one. 0: inductor keeps fp32
@@ -114,6 +126,25 @@ def _tp_all_reduce(x: torch.Tensor) -> None:
         x.copy_(out)
 
 
+def _tp_all_reduce_add_rms_norm(
+    residual: torch.Tensor, partial: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(residual + all_reduce(partial), its RMSNorm). With FUSE_AR_NORM=1 one flashinfer kernel when the tensors fit
+    its workspace; otherwise the reduce of `partial` in place, then `fuse_add_rms_norm`."""
+    if AR_NORM:
+        from ...distributed.parallel_utils import _flashinfer_all_reduce_add_rms_norm
+
+        fused = _flashinfer_all_reduce_add_rms_norm(partial, residual, weight, eps, _tp_group)
+        if fused is not None:
+            return fused
+    _tp_all_reduce(partial)
+    return torch.ops.transformers.fuse_add_rms_norm(residual, partial, weight, eps)
+
+
+def _tp_all_reduce_add_rms_norm_fake(residual, partial, weight, eps):
+    return torch.empty_like(residual), torch.empty_like(residual)
+
+
 def _localize(module):
     """A twin of `module` for inference on one tensor-parallel rank: same classes, same storage, but the parameters
     are this rank's local tensors instead of DTensors and the forwards are the classes' own (the tp_plan wrappers set
@@ -152,6 +183,10 @@ torch.library.custom_op("transformers::fuse_cache_write", _cache_write, mutates_
 torch.library.custom_op("transformers::fuse_sparse_mla", _sparse_mla, mutates_args=())
 torch.library.register_fake("transformers::fuse_sparse_mla", _sparse_mla_fake)
 torch.library.custom_op("transformers::fuse_tp_all_reduce", _tp_all_reduce, mutates_args=("x",))
+torch.library.custom_op(
+    "transformers::fuse_tp_all_reduce_add_rms_norm", _tp_all_reduce_add_rms_norm, mutates_args=("partial",)
+)
+torch.library.register_fake("transformers::fuse_tp_all_reduce_add_rms_norm", _tp_all_reduce_add_rms_norm_fake)
 
 
 # --- the layer, as one traceable function ----------------------------------------------------------------------------
@@ -256,17 +291,14 @@ def _decode_layer_fused(
     # value half of kv_b_proj: [heads, M, kv_lora] @ [heads, kv_lora, v]
     attn_output = torch.bmm(out_latent[:, :num_heads].transpose(0, 1), w_uv.transpose(1, 2))
     attn_output = attn.o_proj(attn_output.transpose(0, 1).reshape(1, seq_length, -1))
-    if tp:
-        ops.fuse_tp_all_reduce(attn_output)
-    # residual add + post-attention norm: one kernel
-    residual, hidden_states = ops.fuse_add_rms_norm(
+    # (all-reduce +) residual add + post-attention norm: one kernel
+    add_rms_norm = ops.fuse_tp_all_reduce_add_rms_norm if tp else ops.fuse_add_rms_norm
+    residual, hidden_states = add_rms_norm(
         residual, attn_output, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.variance_epsilon
     )
     hidden_states = layer.mlp(hidden_states)
-    if tp:
-        ops.fuse_tp_all_reduce(hidden_states)
-    # residual add + the next layer's input norm: one kernel
-    return ops.fuse_add_rms_norm(residual, hidden_states, next_weight, next_eps)
+    # (all-reduce +) residual add + the next layer's input norm: one kernel
+    return add_rms_norm(residual, hidden_states, next_weight, next_eps)
 
 
 def _index_scores_rows(attn, indexer, hidden_states, q_resid, cos, sin, cache_rows, ctx):
@@ -276,6 +308,8 @@ def _index_scores_rows(attn, indexer, hidden_states, q_resid, cos, sin, cache_ro
     from . import modeling_glm_moe_dsa as m
 
     num_tokens = q_resid.shape[1]
+    if INDEX_GLUE:
+        return _index_scores_rows_fused(attn, indexer, hidden_states, q_resid, cos, sin, cache_rows, ctx)
     q = indexer.wq_b(q_resid).view(1, num_tokens, indexer.n_heads, indexer.head_dim)
     q_rot, q_pass = torch.split(q, [indexer.qk_rope_head_dim, indexer.head_dim - indexer.qk_rope_head_dim], dim=-1)
     q_rot, _ = _rotary(q_rot, q_rot, cos, sin, unsqueeze_dim=2)
@@ -295,6 +329,34 @@ def _index_scores_rows(attn, indexer, hidden_states, q_resid, cos, sin, cache_ro
     if rows.shape[-1] % 128:  # the kernel takes top-k lists in multiples of 128, -1 marks an empty slot
         rows = F.pad(rows, (0, 128 - rows.shape[-1] % 128), value=-1)
     return rows
+
+
+def _index_scores_rows_fused(attn, indexer, hidden_states, q_resid, cos, sin, cache_rows, ctx):
+    """FUSE_INDEX_GLUE: `_index_scores_rows` with its two elementwise chains as kernels."""
+    from ...integrations._proto_mqa_kernels import paged_mqa_logits
+    from . import modeling_glm_moe_dsa as m
+
+    ops = torch.ops.transformers
+    kwargs, allocator = ctx["kwargs"], ctx["allocator"]
+    rows_all, visible, n_visible, num_selected = ctx["rows_all"], ctx["visible"], ctx["n_visible"], ctx["num_selected"]
+    max_k = rows_all.shape[1]
+    if "req" not in ctx:  # once a step: the same for every layer
+        table = kwargs["block_table"][allocator.index]
+        ctx["table"] = table if table.dtype == torch.int32 else table.to(torch.int32)
+        ctx["req"] = m._proto_paged_request_ids(kwargs, q_resid.shape[1], table.shape[0], q_resid.device)
+        ctx["n_visible_i32"] = n_visible.to(torch.int32)
+    q = ops.fuse_rope_heads(indexer.wq_b(q_resid), cos, sin, indexer.n_heads)  # [M, H, D]
+    weights = indexer.weights_proj(hidden_states.to(indexer.weights_proj.weight.dtype))[0].float()
+    w = weights * (indexer.n_heads**-0.5 * indexer.softmax_scale)
+    latents = attn.kv_lora_rank + attn.qk_rope_head_dim
+    key_cache = cache_rows[:, latents : latents + indexer.head_dim]
+    logits = paged_mqa_logits(q, w, key_cache, ctx["table"], ctx["req"], ctx["n_visible_i32"], max_k,
+                              allocator.tokens_per_page)
+    if m._PROTO_PAGED_TOPK == "vllm" and num_selected in (512, 1024, 2048):
+        top = m._proto_vllm_topk(logits, ctx["n_visible_i32"], num_selected, max_k, raw=True)
+    else:
+        top = logits.topk(num_selected, dim=-1, sorted=m._PROTO_PAGED_TOPK == "sorted").indices.to(torch.int32)
+    return ops.fuse_index_rows(top, rows_all, visible, n_visible, ctx["topk_length"])
 
 
 def _layer_fn():

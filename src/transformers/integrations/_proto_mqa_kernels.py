@@ -39,8 +39,10 @@ def _check_paged(table, req, n_visible, num_rows, max_k, page):
     slots = torch.arange(table.shape[1])
     used = slots[None] < ((n_visible + page - 1) // page)[:, None]  # [M, pages]: the table entries each query reads
     entries = table[req][used]
-    assert int(entries.min(initial=0)) >= 0, "a read page is missing (-1) in the block table"
-    assert int(entries.max(initial=0)) * page + page <= num_rows, "a page lies past the cache rows"
+    if entries.numel() == 0:
+        return
+    assert int(entries.min()) >= 0, "a read page is missing (-1) in the block table"
+    assert int(entries.max()) * page + page <= num_rows, "a page lies past the cache rows"
 
 
 @triton.jit
@@ -160,16 +162,20 @@ def paged_mqa_logits(
 
 
 # longctx WP (bench only): the indexer's scores of a packed (varlen) batch in each query's own window, no [M, N] output.
-@triton.jit(do_not_specialize=["M", "N", "max_k"])
+@triton.jit(do_not_specialize=["M", "N", "max_k", "num_rows"])
 def _mqa_logits_window_kernel(
-    q_ptr, k_ptr, w_ptr, lo_ptr, hi_ptr, out_ptr, M, N, max_k, stride_qm, stride_qh, stride_km, stride_wm, stride_om,
+    q_ptr, k_ptr, index_ptr, w_ptr, lo_ptr, hi_ptr, single_ptr, out_ptr, M, N, max_k, num_rows,
+    stride_qm, stride_qh, stride_km, stride_wm, stride_om,
     H: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-):
+    INDEXED: tl.constexpr, SPLIT: tl.constexpr,
+):  # fmt: skip
     pid_m = tl.program_id(0)
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_o = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)  # offsets in the query's window
     offs_d = tl.arange(0, D)
     mask_m = offs_m < M
+    if SPLIT:  # the rows of single-token requests are `_mqa_logits_row_kernel`'s: not computed, not written
+        mask_m = mask_m & (tl.load(single_ptr + offs_m, mask=mask_m, other=1) == 0)
     lo = tl.load(lo_ptr + offs_m, mask=mask_m, other=0)
     hi = tl.load(hi_ptr + offs_m, mask=mask_m, other=0)
     # clamp the windows to the packed keys, so a wrong lo / hi can only give a wrong result
@@ -185,6 +191,9 @@ def _mqa_logits_window_kernel(
         rows = pending & (lo == start)
         span = tl.max(tl.where(rows, hi - lo, 0))
         keys = (start + offs_o).to(tl.int64)
+        if INDEXED:  # packed position -> row of `k`. Clamped, so a wrong index can only give a wrong result
+            keys = tl.load(index_ptr + keys, mask=offs_o < span, other=0).to(tl.int64)
+            keys = tl.minimum(tl.maximum(keys, 0), num_rows - 1)
         k = tl.load(k_ptr + keys[None, :] * stride_km + offs_d[:, None], mask=offs_o[None, :] < span, other=0.0)
         part = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         for h in range(H):
@@ -199,9 +208,41 @@ def _mqa_logits_window_kernel(
              mask=mask_m[:, None] & (offs_o[None, :] < max_k))
 
 
+@triton.jit(do_not_specialize=["N", "max_k", "num_rows"])
+def _mqa_logits_row_kernel(
+    q_ptr, k_ptr, index_ptr, w_ptr, lo_ptr, hi_ptr, single_rows_ptr, out_ptr, N, max_k, num_rows,
+    stride_qm, stride_qh, stride_km, stride_wm, stride_om,
+    H: tl.constexpr, H_PAD: tl.constexpr, D: tl.constexpr, BLOCK_N: tl.constexpr, INDEXED: tl.constexpr,
+):  # fmt: skip
+    """Program (r, tile): the scores of the only query of request `r` (row `single_rows[r]`, -1 = none) on one tile of
+    its window. `_paged_mqa_logits_kernel` with a window of the packed keys in place of a block table."""
+    m = tl.load(single_rows_ptr + tl.program_id(0)).to(tl.int64)
+    if m < 0:
+        return
+    offs_o = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    lo = tl.minimum(tl.maximum(tl.load(lo_ptr + m), 0), N)
+    hi = tl.minimum(tl.maximum(tl.load(hi_ptr + m), lo), N)
+    visible = offs_o < hi - lo
+    keys = (lo + offs_o).to(tl.int64)
+    if INDEXED:
+        keys = tl.load(index_ptr + keys, mask=visible, other=0).to(tl.int64)
+        keys = tl.minimum(tl.maximum(keys, 0), num_rows - 1)
+    offs_d = tl.arange(0, D)
+    offs_h = tl.arange(0, H_PAD)
+    k = tl.load(k_ptr + keys[None, :] * stride_km + offs_d[:, None], mask=visible[None, :], other=0.0)  # [D, BLOCK_N]
+    q = tl.load(q_ptr + m * stride_qm + offs_h[:, None] * stride_qh + offs_d[None, :],
+                mask=offs_h[:, None] < H, other=0.0)  # [H_PAD, D]
+    w = tl.load(w_ptr + m * stride_wm + offs_h, mask=offs_h < H, other=0.0)
+    scores = tl.dot(q, k, out_dtype=tl.float32)  # [H_PAD, BLOCK_N], bf16 products accumulated in fp32
+    logits = tl.sum(tl.maximum(scores, 0.0) * w[:, None], axis=0)
+    logits = tl.where(visible, logits, float("-inf"))
+    tl.store(out_ptr + m * stride_om + offs_o, logits, mask=offs_o < max_k)
+
+
 def mqa_logits_window(
     q: torch.Tensor, k: torch.Tensor, w: torch.Tensor, lo: torch.Tensor, hi: torch.Tensor, max_k: int,
-    block_m: int = 64, block_n: int = 128,
+    block_m: int = 64, block_n: int = 128, index: torch.Tensor | None = None, single: torch.Tensor | None = None,
+    single_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The masked indexer scores of `mqa_logits_masked`, in each query's own window instead of the packed keys:
 
@@ -209,20 +250,43 @@ def mqa_logits_window(
 
     q [M, H, D] bf16, k [N, D] bf16, w [M, H] fp32, lo / hi [M] int32 (hi - lo <= max_k) -> [M, max_k] fp32. The work
     and the output follow the windows (M x max_k), not M x N: a varlen batch that packs long contexts (decodes of long
-    requests next to a prefill chunk) no longer builds a dense [M, N] matrix. Offsets are int64."""
+    requests next to a prefill chunk) no longer builds a dense [M, N] matrix. Offsets are int64.
+
+    With `index` ([N] int32 or int64), `k` is a table of keys ([rows, D], rows may be strided) and packed key `n` is
+    `k[index[n]]`: the keys are read in place, without a packed copy. With `single` ([M] int32, 1 = the only query
+    token of its request) and `single_rows` ([R] int32, the row of request `r`'s only query, -1 = none), those rows
+    go to a per-row kernel: a tile of queries takes one pass per distinct window start, so 16 decodes riding in a
+    prefill step cost 16 passes of a tile. Their scores differ from the tile kernel's by the summation order over the
+    heads."""
     assert q.dim() == 3 and k.dim() == 2 and w.dim() == 2 and lo.dim() == 1 and hi.dim() == 1
     m, h, d = q.shape
-    n = k.shape[0]
+    n = k.shape[0] if index is None else index.shape[0]
     assert k.shape[1] == d and tuple(w.shape) == (m, h) and lo.shape[0] == m and hi.shape[0] == m
     assert q.dtype == torch.bfloat16 and k.dtype == torch.bfloat16 and w.dtype == torch.float32
     assert lo.dtype == torch.int32 and hi.dtype == torch.int32
     assert q.stride(2) == 1 and k.stride(1) == 1 and w.stride(1) == 1 and lo.is_contiguous() and hi.is_contiguous()
     assert d in (64, 128, 256) and m > 0 and n > 0 and max_k > 0 and n < 2**31
+    assert index is None or (index.dim() == 1 and index.is_contiguous() and index.dtype in (torch.int32, torch.int64))
+    assert (single is None) == (single_rows is None)
+    if single is not None:
+        assert single.shape == (m,) and single.dtype == torch.int32 and single.is_contiguous()
+        assert single_rows.dim() == 1 and single_rows.dtype == torch.int32 and single_rows.is_contiguous()
     _check_windows(lo, hi, n, max_k)
     out = torch.empty((m, max_k), dtype=torch.float32, device=q.device)
     grid = (triton.cdiv(m, block_m), triton.cdiv(max_k, block_n))
+    # an absent `index` / `single` is never read (INDEXED / SPLIT): `lo` stands in for the pointer
+    index_arg, single_arg = lo if index is None else index, lo if single is None else single
     _mqa_logits_window_kernel[grid](
-        q, k, w, lo, hi, out, m, n, max_k, q.stride(0), q.stride(1), k.stride(0), w.stride(0), out.stride(0),
-        H=h, D=d, BLOCK_M=block_m, BLOCK_N=block_n, num_warps=4, num_stages=2,
-    )
+        q, k, index_arg, w, lo, hi, single_arg, out, m, n, max_k, k.shape[0],
+        q.stride(0), q.stride(1), k.stride(0), w.stride(0), out.stride(0),
+        H=h, D=d, BLOCK_M=block_m, BLOCK_N=block_n, INDEXED=index is not None, SPLIT=single is not None,
+        num_warps=4, num_stages=2,
+    )  # fmt: skip
+    if single is not None:
+        _mqa_logits_row_kernel[(single_rows.shape[0], triton.cdiv(max_k, block_n))](
+            q, k, index_arg, w, lo, hi, single_rows, out, n, max_k, k.shape[0],
+            q.stride(0), q.stride(1), k.stride(0), w.stride(0), out.stride(0),
+            H=h, H_PAD=max(16, triton.next_power_of_2(h)), D=d, BLOCK_N=block_n, INDEXED=index is not None,
+            num_warps=4,
+        )  # fmt: skip
     return out

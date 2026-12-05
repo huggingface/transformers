@@ -56,6 +56,9 @@ if _TP_FUSED_ALL_REDUCE_NORM:
 # (validated in the GLM-5.3 gap campaign; B300 TP4 + EP4, 8 requests: 243 -> 319 tok/s with all of them)
 _GLUE_RMSNORM = _glue_os.environ.get("GLUE_RMSNORM", "1") == "1"  # F.rms_norm: 1 kernel instead of 8
 _GLUE_ROPE = _glue_os.environ.get("GLUE_ROPE", "0") == "1"  # rotary written in place: 4 kernels per tensor instead of 7
+# GLUE_ADD_NORM=1 (inference): each residual add and the RMSNorm that follows it are one kernel (`fuse_add_rms_norm`, the
+# one of the fused decode layers), in the regular layer loop too. At 8192 tokens on B300: 52 + 48 us -> 68 us, twice a layer
+_GLUE_ADD_NORM = _glue_os.environ.get("GLUE_ADD_NORM", "0") == "1" and _fuse_compile._fuse_kernels is not None
 _GLUE_ROUTER = _glue_os.environ.get("GLUE_ROUTER", "1") == "1"  # no group selection when there is a single group
 # [scratch] vLLM's fused grouped top-k at inference (sigmoid, bias, top-k, gather, normalize and scale in one kernel), as
 # for DeepSeek-V3: same experts, weights within 1.2e-7; 17 vs ~215 us of launches at decode, 20 vs 325 us at 8,192 tokens
@@ -699,6 +702,10 @@ def _proto_scores_bf16(q, keys):
 # computes the masked scores of the packed batch (`integrations/_proto_mqa_kernels.py`) instead of gathering every
 # query's keys into [M, max_k, D] and scoring in fp32
 _PROTO_PREFILL_MQA = _os.environ.get("PROTO_PREFILL_MQA", "1") == "1"
+# PROTO_MQA_IN_PLACE=1: the windowed scores read the keys in the cache through the read index (no packed copy of the
+# context's keys, 126 MB a layer with 64 long requests in the step) and score the only query of a single-token request
+# (a decode riding in a prefill step) per row instead of one pass of a 64-query tile each
+_PROTO_MQA_IN_PLACE = _os.environ.get("PROTO_MQA_IN_PLACE", "0") == "1"
 _PROTO_PREFILL_MQA_SORTED = _os.environ.get("PROTO_PREFILL_MQA_SORTED", "0") == "1"
 # WP prefill (bench only): give FlashMLA's sparse kernel the number of valid entries of every list (`topk_length`), so
 # its time follows the keys a query really attends to instead of the padded list width. Same output, bit for bit
@@ -721,6 +728,72 @@ _PROTO_SHARD_Q_MIN_TOKENS = int(_os.environ.get("PROTO_SHARD_Q_MIN_TOKENS", "102
 # check only: every token-sharded layer also runs without the split, on the same inputs (`_proto_shard_q_check`)
 _PROTO_SHARD_Q_CHECK = _os.environ.get("PROTO_SHARD_Q_CHECK", "0") == "1"
 _proto_shard_q_check_stats = {}
+# PROTO_SHARD_Q_LOCAL=1: a token-sharded step computes the queries on the rank that attends with them. Every rank keeps
+# the full q_b_proj and kv_b_proj (the other ranks' shards, gathered once: 72 MB a layer for GLM-5.3) and projects,
+# rotates and absorbs every head of its own tokens' queries. No query exchange, and q_a_proj, its norm and the indexer's
+# query projection run on 1 / world of the tokens. PROTO_SHARD_Q_LOCAL=2: the rank that attended also applies the value
+# half of kv_b_proj, so the output exchange carries v_head_dim values a head instead of kv_lora_rank.
+_PROTO_SHARD_Q_LOCAL = 0 if _PROTO_SHARD_Q_CHECK else int(_os.environ.get("PROTO_SHARD_Q_LOCAL", "0"))
+
+
+def _proto_rotate(x, cos, sin):
+    """`apply_rotary_pos_emb_interleave` for one tensor, `cos` / `sin` being the per-pair angles, broadcastable to it."""
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    if _GLUE_ROPE:
+        half = cos.shape[-1]
+        out = x.new_empty(torch.broadcast_shapes(x1.shape, cos.shape)[:-1] + (2 * half,))
+        torch.mul(x1, cos, out=out[..., :half])
+        out[..., :half].addcmul_(x2, sin, value=-1)
+        torch.mul(x2, cos, out=out[..., half:])
+        out[..., half:].addcmul_(x1, sin)
+        return out
+    return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+
+def _proto_shard_q_step(module, seq_length, attention_mask, cache, kwargs):
+    """`(order, local, group)` when this step's queries are sharded by token across the TP ranks (PROTO_SHARD_Q), else
+    `None`: the token order by rank, this rank's tokens, the TP group. One split for all the layers of the step, made
+    by its first layer."""
+    per_query = _PROTO_PER_QUERY_INDEXER and (seq_length <= 512 or attention_mask is None or _PROTO_PREFILL)
+    group = _proto_shard_q_group(seq_length) if per_query else None
+    if group is None:
+        return None
+    allocator = cache.layer_to_allocator[module.layer_idx]
+    if module.layer_idx == allocator.layer_indices[0]:
+        from ...integrations._proto_shard_q import shard_q_order
+
+        order = shard_q_order(kwargs["cu_seq_lens_q"], seq_length, group.size())
+        num_local = seq_length // group.size()
+        cache._proto_shard_q = (order, order[group.rank() * num_local : (group.rank() + 1) * num_local])
+    return (*cache._proto_shard_q, group)
+
+
+@torch.compiler.disable
+def _proto_shard_q_local(module, seq_length, attention_mask, cache, kwargs):
+    """PROTO_SHARD_Q_LOCAL: `_proto_shard_q_step` followed by the full q_b_proj weight ([heads * qk_head_dim, q_lora])
+    and the full kv_b_proj ([heads, nope + v, kv_lora]), every rank's heads in rank order. `None` when the step is not
+    token-sharded or a projection is not a plain 16-bit linear (PEFT wrapper, fp8, TRAIN_FIX_KV_B): the queries are
+    then exchanged. The weights are gathered from the ranks' shards at the layer's first such step, and again after an
+    in-place update of a shard (a collective: the ranks see the same steps and the same updates)."""
+    q_b_proj, kv_b_proj = module.q_b_proj, module.kv_b_proj
+    if _TRAIN_FIX_KV_B or type(q_b_proj) is not nn.Linear or type(kv_b_proj) is not nn.Linear:
+        return None
+    q_b, kv_b = _gemm_local(q_b_proj.weight), _gemm_local(kv_b_proj.weight)
+    if q_b.element_size() != 2 or kv_b.element_size() != 2 or q_b_proj.bias is not None:
+        return None
+    shard = _proto_shard_q_step(module, seq_length, attention_mask, cache, kwargs)
+    if shard is None:
+        return None
+    key = (q_b.data_ptr(), q_b._version, kv_b.data_ptr(), kv_b._version)
+    full = module.__dict__.get("_proto_shard_q_full")
+    if full is None or full[0] != key:
+        from ...integrations._proto_shard_q import shard_q_replicate
+
+        with torch.no_grad():
+            w = shard_q_replicate(kv_b, shard[2]).view(-1, module.qk_nope_head_dim + module.v_head_dim, kv_b.shape[1])
+            full = (key, shard_q_replicate(q_b, shard[2]), w)
+        module.__dict__["_proto_shard_q_full"] = full
+    return (*shard, full[1], full[2])
 
 
 def _proto_shard_q_group(num_tokens):
@@ -735,11 +808,27 @@ def _proto_shard_q_group(num_tokens):
     return group
 
 
-def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k, local=None):
+@torch.compiler.disable
+def _proto_write_indexer_keys(cache, k, layer_idx):
+    """Writes the new indexer keys `k` ([1, M, D]) of a layer at the indices of its last update, like
+    `update_compressed_states`, and returns the layer's key cache ([rows, D]) with the rows of the packed context
+    (past + new) instead of a packed copy of its keys."""
+    allocator = cache.layer_to_allocator[layer_idx]
+    read_index, write_index = allocator._last_indices[layer_idx]
+    key_cache = allocator._indexer_token_views[layer_idx]
+    key_cache.index_copy_(0, write_index, k[0])
+    # CB skips the read-back when the batch has no past: the context is the new tokens
+    return key_cache, (write_index if read_index.numel() == 0 else read_index).contiguous()
+
+
+def _proto_indexer_per_query(
+    indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k, local=None, q_local=False
+):
     """The indexer's scores, but each query only scores the keys of its own request it can see (causal), gathered
     into [M, max_k] instead of scoring the whole packed batch. Returns top-k packed positions and their validity.
     With `local` (PROTO_SHARD_Q, the query tokens this TP rank owns) only those queries select: every row of the
-    result is one of them, in `local`'s order. The keys of all the tokens are cached either way."""
+    result is one of them, in `local`'s order. The keys of all the tokens are cached either way. With `q_local`
+    (PROTO_SHARD_Q_LOCAL) `q_resid` holds the tokens `local` only."""
     batch_size, seq_len, _ = hidden_states.shape
     cos, sin = position_embeddings
     skip_scoring = _PROTO_INDEXER_SKIP and max_k <= indexer.index_topk
@@ -753,18 +842,31 @@ def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embedding
         _, k_rot = apply_rotary_pos_emb_interleave(k_rot, k_rot, cos, sin, unsqueeze_dim=2)
         q = None
     else:
-        q = indexer.wq_b(q_resid).view(batch_size, seq_len, indexer.n_heads, indexer.head_dim)
+        q = indexer.wq_b(q_resid).view(batch_size, -1, indexer.n_heads, indexer.head_dim)
         q_rot, q_pass = torch.split(
             q, [indexer.qk_rope_head_dim, indexer.head_dim - indexer.qk_rope_head_dim], dim=-1
         )
-        q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin, unsqueeze_dim=2)
+        if q_local:
+            half = cos.shape[-1] // 2
+            k_rot = _proto_rotate(k_rot, cos[..., :half].unsqueeze(2), sin[..., :half].unsqueeze(2))
+            q_rot = _proto_rotate(q_rot, cos[:, local, :half].unsqueeze(2), sin[:, local, :half].unsqueeze(2))
+        else:
+            q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin, unsqueeze_dim=2)
         q = torch.cat([q_rot, q_pass], dim=-1)[0]  # [M, H, D]
     k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)  # [1, M, D]
-    if _GLUE_OPAQUE_CACHE_WRITE:
-        keys = _glue_update_indexer(cache, k, indexer.layer_idx)[0]
+    windowed = not skip_scoring and _PROTO_PREFILL_MQA and seq_len > 512
+    key_index = None
+    if windowed and _PROTO_MQA_IN_PLACE:
+        # the key cache and the rows of the packed context [N] in it
+        keys, key_index = _proto_write_indexer_keys(cache, k, indexer.layer_idx)
+        num_keys = key_index.shape[0]
     else:
-        # [N, D], the packed context (past + new)
-        keys = cache.update_compressed_states(k, indexer.layer_idx, None, seq_len)[0]
+        if _GLUE_OPAQUE_CACHE_WRITE:
+            keys = _glue_update_indexer(cache, k, indexer.layer_idx)[0]
+        else:
+            # [N, D], the packed context (past + new)
+            keys = cache.update_compressed_states(k, indexer.layer_idx, None, seq_len)[0]
+        num_keys = keys.shape[0]
 
     num_tokens, device = seq_len, hidden_states.device
     tok = torch.arange(num_tokens, device=device)
@@ -775,13 +877,15 @@ def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embedding
     q_start, k_start = cu_q[req], cu_k[req]
     past = (cu_k[req + 1] - k_start) - (cu_q[req + 1] - q_start)
     n_visible = torch.where(real, past + (tok - q_start) + 1, 0)
+    single = real & (cu_q[req + 1] - q_start == 1)  # the only query token of its request (a decode)
     if local is not None:
         real, k_start, n_visible = real[local], k_start[local], n_visible[local]
-        q = None if q is None else q.index_select(0, local)
+        single, req = single[local], req[local]
+        q = q if q is None or q_local else q.index_select(0, local)
     num_selected = min(indexer.index_topk, max_k)
     # valid entries of each query's list; with PROTO_TOPK_LENGTH they are always the first ones of the list
     lengths = n_visible.clamp(min=0, max=num_selected).to(torch.int32)
-    if not skip_scoring and _PROTO_PREFILL_MQA and seq_len > 512:
+    if windowed:
         from ...integrations._proto_mqa_kernels import mqa_logits_window
 
         # each query sees the packed keys [lo, hi) of its own request; padded queries see nothing
@@ -795,7 +899,18 @@ def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embedding
         # longctx WP: scores in each query's own window ([M, max_k]), the same values as the packed [M, N] scores
         # gathered at `pos`, without the [M, N] matrix (a varlen batch that packs the decodes of long requests next to
         # a prefill chunk has N ~ 500k: 16 GB per layer, and int32 offsets past 2^31 faulted on B300, job 467381)
-        index_scores = mqa_logits_window(q.contiguous(), keys, weights, lo, hi, max_k)  # -inf outside [lo, hi)
+        single_rows = None
+        if _PROTO_MQA_IN_PLACE:
+            # [R]: the row of each request's only query, -1 for the others (the largest value of a slot wins: padded
+            # rows fall on the last request)
+            rows = torch.arange(single.shape[0], dtype=torch.int32, device=device)
+            single_rows = torch.full((num_req,), -1, dtype=torch.int32, device=device)
+            single_rows.scatter_reduce_(0, req, torch.where(single, rows, -1), reduce="amax")
+            single = single.to(torch.int32)
+        index_scores = mqa_logits_window(
+            q.contiguous(), keys, weights, lo, hi, max_k, index=key_index,
+            single=single if _PROTO_MQA_IN_PLACE else None, single_rows=single_rows,
+        )  # -inf outside [lo, hi)
         # the kernel takes an unordered list; PROTO_PREFILL_MQA_SORTED=1 keeps the order of the torch path (checks)
         if _PROTO_PAGED_TOPK == "vllm" and num_selected == 2048 and not _PROTO_PREFILL_MQA_SORTED:
             top = _proto_vllm_topk(index_scores, n_visible, num_selected, max_k)  # longctx WP
@@ -803,7 +918,7 @@ def _proto_indexer_per_query(indexer, hidden_states, q_resid, position_embedding
             top = index_scores.topk(num_selected, dim=-1, sorted=_PROTO_PREFILL_MQA_SORTED).indices
         if _PROTO_SHARD_Q_CHECK:
             cache._proto_shard_q_scores = (index_scores, top)
-        return _proto_selected_offsets(k_start, n_visible, top, num_selected, lengths, keys.shape[0])
+        return _proto_selected_offsets(k_start, n_visible, top, num_selected, lengths, num_keys)
     offs = torch.arange(max_k, device=device)
     pos = (k_start[:, None] + offs[None]).clamp(max=keys.shape[0] - 1)  # [M, max_k]
     visible = offs[None] < n_visible[:, None]
@@ -1006,9 +1121,10 @@ _PROTO_PAGED_FUSE = _os.environ.get("PROTO_PAGED_FUSE", "1") == "1"
 _proto_topk_workspace = {}
 
 
-def _proto_vllm_topk(logits, n_visible, num_selected, max_k):
+def _proto_vllm_topk(logits, n_visible, num_selected, max_k, raw=False):
     """longctx WP: vLLM's persistent radix top-k of every row of `logits` ([M, max_k] fp32, row m valid up to
-    n_visible[m]): the unordered top `num_selected` offsets as torch.topk's indices would give them."""
+    n_visible[m]): the unordered top `num_selected` offsets as torch.topk's indices would give them. `raw`: the
+    kernel's own int32 lists, -1 in the slots a short context leaves empty."""
     import vllm._C_stable_libtorch  # noqa: F401  (registers torch.ops._C.persistent_topk)
 
     workspace = _proto_topk_workspace.get(logits.device)
@@ -1016,6 +1132,8 @@ def _proto_vllm_topk(logits, n_visible, num_selected, max_k):
         workspace = _proto_topk_workspace[logits.device] = torch.empty(1 << 20, dtype=torch.uint8, device=logits.device)
     top = torch.empty(logits.shape[0], num_selected, dtype=torch.int32, device=logits.device)
     torch.ops._C.persistent_topk(logits, n_visible.to(torch.int32), top, workspace, num_selected, max_k)
+    if raw:
+        return top
     # -1 fills the lists of queries that see fewer than `num_selected` tokens: point those slots past the context
     # (offset max_k - 1 >= n_visible there), so they come out invalid like torch.topk's -inf picks
     return torch.where(top >= 0, top, max_k - 1).long()
@@ -1054,7 +1172,7 @@ def _proto_paged_top(q, weights, indexer, key_cache, kwargs, allocator, n_visibl
 # B300), against none eagerly
 @torch.compiler.disable
 def _proto_sparse_mla_attention(module, q_pass, q_rot, k_pass, k_rot, hidden_states, q_resid, position_embeddings,
-                                attention_mask, position_ids, cache, prev_topk_indices, kwargs):
+                                attention_mask, position_ids, cache, prev_topk_indices, kwargs, shard=None):
     """Writes the new latents to CB's cache without reading the context back, selects top-k tokens (the indexer is
     unchanged), maps them to physical cache rows through the read index, and attends to those rows with FlashMLA's
     sparse kernel, queries absorbing kv_b_proj's key half and outputs its value half."""
@@ -1091,19 +1209,13 @@ def _proto_sparse_mla_attention(module, q_pass, q_rot, k_pass, k_rot, hidden_sta
     if read_index.numel() == 0:  # CB skips the read-back when the batch has no past: the context is the new tokens
         read_index = write_index
 
-    batch_size, num_heads, seq_length, _ = q_pass.shape  # batch_size is 1 under CB
-    # PROTO_SHARD_Q: the step's queries sharded by token across the TP ranks, one split for all the layers of the step
-    shard = None
+    seq_length = hidden_states.shape[1]
+    # PROTO_SHARD_Q: the step's queries sharded by token across the TP ranks. With PROTO_SHARD_Q_LOCAL the caller made
+    # the split (`shard`), and `q_pass`, `q_rot` and `q_resid` are those of this rank's tokens
+    q_local = shard is not None
     per_query = _PROTO_PER_QUERY_INDEXER and (seq_length <= 512 or attention_mask is None or _PROTO_PREFILL)
-    group = _proto_shard_q_group(seq_length) if per_query else None
-    if group is not None:
-        if module.layer_idx == allocator.layer_indices[0]:
-            from ...integrations._proto_shard_q import shard_q_order
-
-            order = shard_q_order(kwargs["cu_seq_lens_q"], seq_length, group.size())
-            num_local = seq_length // group.size()
-            cache._proto_shard_q = (order, order[group.rank() * num_local : (group.rank() + 1) * num_local])
-        shard = (*cache._proto_shard_q, group)
+    if shard is None:
+        shard = _proto_shard_q_step(module, seq_length, attention_mask, cache, kwargs)
     if module.indexer is not None:
         # engine WP: without a mask (CB_PROTO_NO_MASK=1) every batch size takes the per-request indexer; prefill WP:
         # with PROTO_PREFILL=1 too
@@ -1115,7 +1227,7 @@ def _proto_sparse_mla_attention(module, q_pass, q_rot, k_pass, k_rot, hidden_sta
             wk_out = module.indexer.__dict__.get("_gemm_wk_out") if check else None
             topk_indices = _proto_indexer_per_query(
                 module.indexer, hidden_states, q_resid, position_embeddings, cache, cu_q, cu_k, max_k,
-                local=None if shard is None else shard[1],
+                local=None if shard is None else shard[1], q_local=q_local,
             )  # (positions [M, topk] in the packed context, validity [M, topk]); the rank's own queries with `shard`
             if check:
                 if wk_out is not None:
@@ -1182,7 +1294,9 @@ def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, top
     """Tail of the prototype attention: FlashMLA's sparse kernel on the cache rows `rows` ([M, topk], -1 = empty).
     `lengths` ([M] int32), when given, is the number of valid entries at the start of each list. With `shard`
     (PROTO_SHARD_Q: the token order by rank, this rank's tokens, the TP group) `rows` and `lengths` are those of this
-    rank's queries, which attend with every rank's heads."""
+    rank's queries, which attend with every rank's heads. `q_pass` and `q_rot` are this rank's heads of every query;
+    with PROTO_SHARD_Q_LOCAL (`shard` then ends with the full q_b_proj and kv_b_proj weights) they are every head of
+    this rank's queries."""
     kv_latent_cache, _ = allocator._latent_token_views[module.layer_idx]
     batch_size, num_heads, seq_length, _ = q_pass.shape
     if rows.shape[-1] % 128:  # the kernel takes top-k lists in multiples of 128, -1 marks an empty slot
@@ -1191,8 +1305,14 @@ def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, top
     w = _proto_kv_b_dequantized(module)
     w_uk, w_uv = w[:, : module.qk_nope_head_dim], w[:, module.qk_nope_head_dim :]
     all_heads = num_heads if shard is None else num_heads * shard[2].size()
+    q_local = shard is not None and len(shard) > 3
+    if q_local:
+        all_heads, num_heads, seq_length = num_heads, w.shape[0], shard[0].shape[0]
+        w_uk = shard[4][:, : module.qk_nope_head_dim]
     h_pad = all_heads if torch.cuda.get_device_capability()[0] == 9 else max(64, all_heads)
-    q_latent = torch.einsum("hsn,hnc->shc", q_pass[0], w_uk)
+    q_pack = q_local and len(shard) > 5  # FUSE_KERNELS: q_b_proj's output and the rotary angles of this rank's tokens
+    # head first for `fuse_q_pack`, which reads it as the batched product wrote it
+    q_latent = torch.bmm(q_pass[0], w_uk) if q_pack else torch.einsum("hsn,hnc->shc", q_pass[0], w_uk)
     adapters = _train_kv_b_adapters(module) if _TRAIN_FIX_KV_B == "delta" else []
     for a, b, scaling in adapters:  # q W_uk with W = W_base + s B A: the adapter's part, never materialized
         if b.shape[0] != w.shape[0] * w.shape[1]:
@@ -1200,13 +1320,23 @@ def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, top
         b_uk = b.view(w.shape[0], w.shape[1], -1)[:, : module.qk_nope_head_dim]
         low_rank = torch.einsum("hsn,hnr->shr", q_pass[0].to(b.dtype), b_uk)
         q_latent = q_latent + (torch.matmul(low_rank, a) * scaling).to(q_latent.dtype)
-    if shard is None:
-        q_abs = q_pass.new_zeros(seq_length, h_pad, module.kv_lora_rank + module.qk_rope_head_dim)
-        q_abs[:, :num_heads, : module.kv_lora_rank] = q_latent
-        q_abs[:, :num_heads, module.kv_lora_rank :] = q_rot[0].transpose(0, 1)
-    else:
+    if shard is not None:
         from ...integrations import _proto_shard_q
-
+    if shard is None or q_local:
+        # the heads past `all_heads` are padding, zeros; `fuse_q_pack` writes every value of the others
+        new_q_abs = q_pass.new_empty if q_pack and h_pad == all_heads else q_pass.new_zeros
+        q_abs = new_q_abs(q_pass.shape[2], h_pad, module.kv_lora_rank + module.qk_rope_head_dim)
+        if q_pack:  # the queries' rotary and [absorbed latent | rotated part] of every head: one kernel
+            torch.ops.transformers.fuse_q_pack(shard[5], q_latent, shard[6], shard[7], q_abs, module.qk_nope_head_dim)
+        else:
+            q_abs[:, :all_heads, : module.kv_lora_rank] = q_latent
+            q_abs[:, :all_heads, module.kv_lora_rank :] = q_rot[0].transpose(0, 1)
+        if q_local:  # the buffers of the output exchange
+            _proto_shard_q.shard_q_buffers(
+                shard[2], seq_length, num_heads, q_abs.shape[2],
+                module.v_head_dim if _PROTO_SHARD_Q_LOCAL == 2 else module.kv_lora_rank, q_abs.dtype, q_abs.device,
+            )  # fmt: skip
+    else:
         # this rank's heads of every query -> every rank's heads of this rank's queries
         q_abs = _proto_shard_q.shard_q_exchange(q_latent, q_rot[0], shard[0], shard[2], module.kv_lora_rank)
         if h_pad != all_heads:
@@ -1218,8 +1348,17 @@ def _proto_absorbed_sparse_attention(module, allocator, q_pass, q_rot, rows, top
     out_latent = _flash_mla.flash_mla_sparse_fwd(
         q_abs, latent_rows, rows[:, None, :], module.scaling, d_v=module.kv_lora_rank, topk_length=lengths
     )[0][:, :all_heads]  # [M, H, kv_lora]
+    if q_local and _PROTO_SHARD_Q_LOCAL == 2:
+        # the value half of kv_b_proj for every head of this rank's queries, then to each rank its heads of them, in
+        # o_proj's layout
+        values = out_latent.new_empty(out_latent.shape[0], all_heads, module.v_head_dim)
+        w_uv = shard[4][:, module.qk_nope_head_dim :]
+        torch.bmm(out_latent.transpose(0, 1), w_uv.transpose(1, 2), out=values.transpose(0, 1))
+        attn_output = _proto_shard_q.shard_q_restore_values(values, shard[0], shard[1], shard[2])
+        return module.o_proj(attn_output.view(batch_size, seq_length, -1)), None, topk_indices
     if shard is not None:
-        out_latent = _proto_shard_q.shard_q_restore(out_latent, *shard)  # this rank's heads of every query
+        # this rank's heads of every query
+        out_latent = _proto_shard_q.shard_q_restore(out_latent, shard[0], shard[1], shard[2])
     if torch.is_grad_enabled():
         attn_output = torch.einsum("shc,hvc->shv", out_latent, w_uv)
     else:
@@ -1324,7 +1463,27 @@ class GlmMoeDsaAttention(nn.Module):
         if _GEMM_FUSE_QKV_A:
             current = (self.q_a_proj, self.kv_a_proj_with_mqa) + (() if self.indexer is None else (self.indexer.wk,))
             fused_qkv_a = _gemm_fused_weight(self, "_gemm_qkv_a", current)
-        if fused_qkv_a is not None:
+        # PROTO_SHARD_Q_LOCAL: on a token-sharded step, the queries of this rank's tokens only, with every head
+        shard = None
+        if _PROTO_SHARD_Q_LOCAL and _PROTO_SPARSE_MLA and cache is not None and hasattr(cache, "layer_to_allocator"):
+            if kwargs.get("block_table") is None:
+                shard = _proto_shard_q_local(self, seq_length, attention_mask, cache, kwargs)
+        if shard is not None:
+            local = shard[1]
+            if fused_qkv_a is not None:
+                # the fused rows are q_a_proj's, then the keys' projections
+                sizes = self._gemm_qkv_a_sizes
+                q_a = F.linear(hidden_states[:, local], fused_qkv_a[: sizes[0]])
+                projections = F.linear(hidden_states, fused_qkv_a[sizes[0] :]).split(sizes[1:], dim=-1)
+                compressed_kv = projections[0]
+                if self.indexer is not None:
+                    self.indexer._gemm_wk_out = projections[1]
+            else:
+                q_a, compressed_kv = self.q_a_proj(hidden_states[:, local]), None
+            q_resid = self.q_a_layernorm(q_a)
+            q_b = F.linear(q_resid, shard[3])  # [1, M / world, heads * qk_head_dim]
+            q_states = q_b.view(batch_size, local.shape[0], -1, self.qk_head_dim).transpose(1, 2)
+        elif fused_qkv_a is not None:
             # one GEMM for every projection of the normed hidden states (gap3 gemm WP)
             projections = F.linear(hidden_states, fused_qkv_a).split(self._gemm_qkv_a_sizes, dim=-1)
             q_a, compressed_kv = projections[0], projections[1]
@@ -1332,8 +1491,9 @@ class GlmMoeDsaAttention(nn.Module):
                 self.indexer._gemm_wk_out = projections[2]
         else:
             q_a, compressed_kv = self.q_a_proj(hidden_states), None
-        q_resid = self.q_a_layernorm(q_a)
-        q_states = self.q_b_proj(q_resid).view(query_shape).transpose(1, 2)
+        if shard is None:
+            q_resid = self.q_a_layernorm(q_a)
+            q_states = self.q_b_proj(q_resid).view(query_shape).transpose(1, 2)
         q_pass, q_rot = torch.split(q_states, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
         if compressed_kv is None:
@@ -1344,12 +1504,22 @@ class GlmMoeDsaAttention(nn.Module):
 
         k_rot = k_rot.view(batch_size, 1, seq_length, self.qk_rope_head_dim)
         cos, sin = position_embeddings
-        q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin)
+        if shard is None:
+            q_rot, k_rot = apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin)
+        else:
+            half = cos.shape[-1] // 2
+            k_rot = _proto_rotate(k_rot, cos[..., :half].unsqueeze(1), sin[..., :half].unsqueeze(1))
+            cos, sin = cos[:, shard[1]], sin[:, shard[1]]
+            if _fuse_compile.KERNELS and q_b.dtype == torch.bfloat16:
+                # FUSE_KERNELS: the kernel that packs the queries for the sparse attention rotates them (`fuse_q_pack`)
+                shard = (*shard, q_b, cos, sin)
+            else:
+                q_rot = _proto_rotate(q_rot, cos[..., :half].unsqueeze(1), sin[..., :half].unsqueeze(1))
 
         if _PROTO_SPARSE_MLA and cache is not None and hasattr(cache, "layer_to_allocator"):
             output = _proto_sparse_mla_attention(
                 self, q_pass, q_rot, k_pass, k_rot, hidden_states, q_resid, position_embeddings, attention_mask,
-                position_ids, cache, prev_topk_indices, kwargs,
+                position_ids, cache, prev_topk_indices, kwargs, shard,
             )
             if self.indexer is not None:  # GEMM_FUSE_QKV_A: never leave a fused wk output for a later call
                 self.indexer.__dict__.pop("_gemm_wk_out", None)
@@ -1648,6 +1818,31 @@ class GlmMoeDsaDecoderLayer(GradientCheckpointingLayer):
         next_norm: nn.Module | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if next_norm is not None and not _TP_FUSED_ALL_REDUCE_NORM:
+            # GLUE_ADD_NORM: each residual add and the norm that follows it are one kernel. The norm after the MLP block
+            # belongs to the next layer (or is the model's final norm), so its output is handed over.
+            residual = hidden_states
+            if normed_hidden_states is None:
+                normed_hidden_states = self.input_layernorm(hidden_states)
+            hidden_states, _, topk_indices = self.self_attn(
+                hidden_states=normed_hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                prev_topk_indices=prev_topk_indices,
+                **kwargs,
+            )
+            norm = self.post_attention_layernorm
+            residual, hidden_states = torch.ops.transformers.fuse_add_rms_norm(
+                residual, hidden_states, norm.weight, norm.variance_epsilon
+            )
+            hidden_states = self.mlp(hidden_states)
+            hidden_states, normed_hidden_states = torch.ops.transformers.fuse_add_rms_norm(
+                residual, hidden_states, next_norm.weight, next_norm.variance_epsilon
+            )
+            return hidden_states, topk_indices, normed_hidden_states
         if next_norm is not None:
             # [gap2 prototype] HF_TP_ALL_REDUCE=flashinfer_fused: both blocks return this rank's partial sum, and
             # each reduce is fused with the residual add and the norm that follows it. The norm after the MLP block
@@ -1826,10 +2021,10 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
         fuse_compile = _fuse_compile.MODE != "0" and _fuse_compile.applies(self, hidden_states, cache, kwargs)
         if fuse_compile:
             hidden_states = _fuse_compile.run_layers(self, hidden_states, position_embeddings, cache, kwargs)
+        # the layer also computes the norm that follows its MLP block: the next layer's input norm, or the final norm
+        hand_over_norm = _TP_FUSED_ALL_REDUCE_NORM or (_GLUE_ADD_NORM and not torch.is_grad_enabled())
         for i, decoder_layer in enumerate(() if fuse_compile else self.layers[: self.config.num_hidden_layers]):
-            if _TP_FUSED_ALL_REDUCE_NORM:
-                # [gap2 prototype] the layer also computes the norm that follows its MLP block: the next layer's
-                # input norm, or the final norm
+            if hand_over_norm:
                 next_norm = self.layers[i + 1].input_layernorm if i + 1 < self.config.num_hidden_layers else self.norm
                 hidden_states, topk_indices, normed_hidden_states = decoder_layer(
                     hidden_states,
@@ -1855,7 +2050,7 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                 **kwargs,
             )
 
-        hidden_states = normed_hidden_states if _TP_FUSED_ALL_REDUCE_NORM and not fuse_compile else self.norm(hidden_states)
+        hidden_states = normed_hidden_states if hand_over_norm and not fuse_compile else self.norm(hidden_states)
         return MoeModelOutputWithPast(
             last_hidden_state=hidden_states,
             cache=cache,
