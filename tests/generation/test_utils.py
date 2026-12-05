@@ -199,7 +199,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return token_ids
 
     def _get_modality_bad_words_kwargs(self, config):
-        # Single-token bad words don't depend on the history, so generations that are compared stay comparable
+        # Avoid generating modality tokens, which can cause crashes or wrong behavior (see #51654 and #51752)
         # Models whose `_get_logits_processor_kwargs` drops `bad_words_ids` (e.g. HiggsAudioV2) can't use them
         if "bad_words_ids" not in self._get_logits_processor_kwargs(config=config):
             return {}
@@ -2204,6 +2204,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "return_dict_in_generate": True,
                     "output_scores": True,
                     "use_cache": True,
+                    **self._get_modality_bad_words_kwargs(config),
                 }
 
                 model_eager = model_class.from_pretrained(
