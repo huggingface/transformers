@@ -32,8 +32,10 @@ from ..cache_utils import (
     Cache,
     DynamicCache,
     EncoderDecoderCache,
+    LinearAttentionCacheLayerMixin,
     QuantizedCache,
     StaticCache,
+    StaticCompressedLayer,
 )
 from ..configuration_utils import get_head_shapes
 from ..distributed.fsdp import is_fsdp_managed_module
@@ -467,8 +469,17 @@ class DeferredStopCheck(StopCheck):
         if cache is None:
             return True
         # if we don't return the cache, we don't need to bother about activating past recording since it will be dropped anyway
+        elif not cache_is_returned:
+            return True
+        # Otherwise we can only if the cache is croppable, and if it does NOT contain any Linear or Indexer layers (including hybrid
+        # layers) because otherwise it will fail on cudagraphs, and cudagraphs is our default compile config
+        # TODO Cyril: fix this or add a proper flag on the caches to check is_compileable/is_cudagraph_compatible
         else:
-            return cache.is_croppable or not cache_is_returned
+            decoder_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
+            return cache.is_croppable and not any(
+                isinstance(layer, (LinearAttentionCacheLayerMixin, StaticCompressedLayer))
+                for layer in decoder_cache.layers
+            )
 
     def __call__(self, unfinished_sequences: torch.Tensor, tokens: torch.Tensor, length: int) -> bool:
         should_stop, tokens_cpu, copy_done = self.slots[0]
@@ -4077,6 +4088,10 @@ class GenerationMixin(ContinuousMixin):
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 
+            # No intermediate recurrent states are needed if we have no drafts during prefill
+            if is_first_iteration and candidate_length == 0:
+                cache.activate_past_recording(recurrent_states_to_keep=0)
+
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain
             # `candidate_length + 1` relevant logits from this process: in the event that all candidates are correct,
             # we use this forward pass to also pick the subsequent logits in the original model.
@@ -4202,6 +4217,10 @@ class GenerationMixin(ContinuousMixin):
             # to call it still
             number_of_tokens_to_crop = candidate_length - n_matches
             outputs.cache.crop(-number_of_tokens_to_crop)
+
+            # Restore intermediate recurrent state recording for subsequent draft verification
+            if is_first_iteration and candidate_length == 0:
+                outputs.cache.activate_past_recording(recurrent_states_to_keep=candidate_generator.num_drafting_tokens)
 
             # 5. Update the candidate generation strategy if needed
             candidate_generator.update_candidate_strategy(input_ids, new_logits, n_matches)

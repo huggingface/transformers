@@ -1402,7 +1402,7 @@ class MTPCandidateGenerator(CandidateGenerator):
         logits_processor: Optional["LogitsProcessorList"] = None,
     ):
         from ..cache_utils import MtpCache
-        from ..modeling_layers import MtpModel
+        from ..modeling_layers import MtpLayerHC, MtpModel
 
         self.num_mtp_layers = getattr(main_model.config.get_text_config(), "num_mtp_layers", None)
         if self.num_mtp_layers is None:
@@ -1417,7 +1417,14 @@ class MTPCandidateGenerator(CandidateGenerator):
         # Heuristic: use the device of the last layer of the main model for the MTP layers
         base_model = main_model.get_decoder()
         self.device = next(x.device for x in base_model.layers[-1].parameters())  # type: ignore
+        # Offloaded layers have parameters on the meta device go the other way around as fallback
+        if self.device.type == "meta":
+            self.device = main_model.device
         self.mtp_model = MtpModel.from_pretrained(main_model, device_map={"": self.device})
+
+        # HC-based mtp layers require the hidden states before the final hyper-connection
+        if isinstance(self.mtp_model.layers[0], MtpLayerHC):
+            self.model_kwargs_overrides["tie_last_hidden_states"] = False
 
         # Create the mtp cache and allow it to keep its past before we crop it
         self.mtp_cache = MtpCache(config=main_model.config.get_mtp_config())
@@ -1485,7 +1492,7 @@ class MTPCandidateGenerator(CandidateGenerator):
 
             # We need the last invalidated tokens, as well as the new one in a single passcfor efficiency
             mtp_input_ids = input_ids[:, -num_last_main_model_tokens - self.num_mtp_layers :]
-            mtp_position_ids = model_kwargs["position_ids"][:, -num_last_main_model_tokens - self.num_mtp_layers :]
+            mtp_position_ids = model_kwargs["position_ids"][..., -num_last_main_model_tokens - self.num_mtp_layers :]
             if model_kwargs.get("attention_mask") is not None:
                 mtp_attention_mask = model_kwargs["attention_mask"][
                     :, -num_last_main_model_tokens - self.num_mtp_layers :
@@ -1496,7 +1503,7 @@ class MTPCandidateGenerator(CandidateGenerator):
         # If we have a single layer, or validated enough, we can simply pass the new tokens
         else:
             mtp_input_ids = input_ids[:, -num_last_main_model_tokens:]
-            mtp_position_ids = model_kwargs["position_ids"][:, -num_last_main_model_tokens:]
+            mtp_position_ids = model_kwargs["position_ids"][..., -num_last_main_model_tokens:]
             if model_kwargs.get("attention_mask") is not None:
                 mtp_attention_mask = model_kwargs["attention_mask"][:, -num_last_main_model_tokens:]
 
@@ -1765,7 +1772,7 @@ def _prepare_position_ids(model_kwargs: dict[str, Any], new_length: int, is_enco
     position_length_diff = new_length - positions.shape[-1]
 
     if position_length_diff < 0:
-        model_kwargs[position_key] = positions[:, :position_length_diff]
+        model_kwargs[position_key] = positions[..., :position_length_diff]
     elif position_length_diff > 0:
         # Works for 2D and 3D position tensors
         required_dim = [1] * (positions.dim() - 1) + [-1]
