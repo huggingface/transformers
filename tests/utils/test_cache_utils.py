@@ -2827,3 +2827,51 @@ class CacheCroppingTests(unittest.TestCase):
         self.assertEqual(layer.get_seq_length(), 5)
         self.assertEqual(layer.recurrent_states_history[0], [])
         self.assertEqual(layer.recurrent_states_history[1], [])
+
+    def test_hybrid_static_layers_crop_and_is_croppable(self):
+        """Test that hybrid linear + static attention layers crop both states and report is_croppable."""
+        # Full attention + linear attention
+        full_layer = LinearAttentionAndStaticFullAttentionLayer(max_cache_len=10)
+        full_cache = Cache(layers=[full_layer])
+        full_cache.activate_past_recording(recurrent_states_to_keep=2)
+
+        keys = torch.randn(1, 2, 4, 8)
+        values = torch.randn(1, 2, 4, 8)
+        conv_prefill = torch.randn(1, 4, 4)
+        full_layer.update(keys, values)
+        full_layer.update_conv_state(conv_prefill, conv_kernel_size=3)
+        full_layer.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+        full_layer.update_conv_state(torch.randn(1, 4, 1), conv_kernel_size=3)
+        self.assertEqual(full_cache.get_seq_length(), 5)
+
+        full_cache.crop(-1)
+        self.assertEqual(full_cache.get_seq_length(), 4)
+        self.assertEqual(full_layer.conv_states[0].shape[-1], 3)
+
+        # Sliding window + linear attention: crop updates both states when max_cache_len <= sliding_window
+        sw_croppable = LinearAttentionAndStaticSlidingWindowAttentionLayer(max_cache_len=5, sliding_window=5)
+        self.assertTrue(sw_croppable.is_croppable)
+        sw_cache = Cache(layers=[sw_croppable])
+        sw_cache.activate_past_recording(recurrent_states_to_keep=2)
+        sw_croppable.update(torch.randn(1, 2, 3, 8), torch.randn(1, 2, 3, 8))
+        sw_croppable.update_conv_state(torch.randn(1, 4, 3), conv_kernel_size=3)
+        sw_croppable.update(torch.randn(1, 2, 1, 8), torch.randn(1, 2, 1, 8))
+        sw_croppable.update_conv_state(torch.randn(1, 4, 1), conv_kernel_size=3)
+        self.assertEqual(sw_cache.get_seq_length(), 4)
+
+        sw_cache.crop(-1)
+        self.assertEqual(sw_cache.get_seq_length(), 3)
+        self.assertEqual(sw_croppable.conv_states[0].shape[-1], 3)
+
+        # Sliding window + linear attention must not claim is_croppable when max_cache_len > sliding_window
+        sw_non_croppable = LinearAttentionAndStaticSlidingWindowAttentionLayer(max_cache_len=20, sliding_window=5)
+        self.assertFalse(sw_non_croppable.is_croppable)
+        self.assertFalse(Cache(layers=[sw_non_croppable]).is_croppable)
+
+        # Cropping a hybrid layer whose conv state was never initialized should not fail
+        uninit_conv_layer = LinearAttentionAndStaticFullAttentionLayer(max_cache_len=10)
+        uninit_cache = Cache(layers=[uninit_conv_layer])
+        uninit_cache.activate_past_recording(recurrent_states_to_keep=1)
+        uninit_conv_layer.update(torch.randn(1, 2, 3, 8), torch.randn(1, 2, 3, 8))
+        uninit_cache.crop(-1)
+        self.assertEqual(uninit_cache.get_seq_length(), 2)
