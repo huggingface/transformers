@@ -1074,16 +1074,15 @@ class Gr00tImageProcessor(Qwen2VLImageProcessor):
         Returns the number of patches of an image. Every image is cropped and resized to `image_resolution`, whatever
         its `height` and `width`.
         """
-        images_kwargs = images_kwargs or {}
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
         image_resolution = images_kwargs.get("image_resolution") or self.image_resolution
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        merge_size = images_kwargs.get("merge_size", self.merge_size)
+        patch_size = images_kwargs["patch_size"]
         resized_height, resized_width = smart_resize(
             image_resolution,
             image_resolution,
-            factor=patch_size * merge_size,
-            min_pixels=images_kwargs.get("min_pixels", self.size["shortest_edge"]),
-            max_pixels=images_kwargs.get("max_pixels", self.size["longest_edge"]),
+            factor=patch_size * images_kwargs["merge_size"],
+            min_pixels=images_kwargs["size"].shortest_edge,
+            max_pixels=images_kwargs["size"].longest_edge,
         )
         return (resized_height // patch_size) * (resized_width // patch_size)
 
@@ -1230,6 +1229,9 @@ class Gr00tProcessor(Qwen3VLProcessor):
         self.vision_end_token = getattr(tokenizer, "vision_end_token", "<|vision_end|>")
         # GR00T has no video inputs, so the Qwen3-VL processor init (which expects a video processor) is skipped
         ProcessorMixin.__init__(self, image_processor, tokenizer, chat_template=chat_template, **kwargs)
+
+    def get_text_with_replacements(self, **super_kwargs):
+        raise AttributeError("GR00T has no video inputs, so the Qwen3-VL video-token handling is not needed")
 
     def _check_embodiment(self, embodiment_tag: str):
         if embodiment_tag not in self.modality_configs or embodiment_tag not in self.statistics:

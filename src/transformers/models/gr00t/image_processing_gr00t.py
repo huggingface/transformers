@@ -363,16 +363,15 @@ class Gr00tImageProcessor(TorchvisionBackend):
         Returns the number of patches of an image. Every image is cropped and resized to `image_resolution`, whatever
         its `height` and `width`.
         """
-        images_kwargs = images_kwargs or {}
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
         image_resolution = images_kwargs.get("image_resolution") or self.image_resolution
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        merge_size = images_kwargs.get("merge_size", self.merge_size)
+        patch_size = images_kwargs["patch_size"]
         resized_height, resized_width = smart_resize(
             image_resolution,
             image_resolution,
-            factor=patch_size * merge_size,
-            min_pixels=images_kwargs.get("min_pixels", self.size["shortest_edge"]),
-            max_pixels=images_kwargs.get("max_pixels", self.size["longest_edge"]),
+            factor=patch_size * images_kwargs["merge_size"],
+            min_pixels=images_kwargs["size"].shortest_edge,
+            max_pixels=images_kwargs["size"].longest_edge,
         )
         return (resized_height // patch_size) * (resized_width // patch_size)
 
