@@ -335,13 +335,8 @@ SUPPORTED_TASKS = {
     },
     "any-to-any": {
         "impl": "transformers.pipelines.any_to_any.AnyToAnyPipeline",
-        "tf": (),
         "pt": (AutoModelForMultimodalLM,) if is_torch_available() else (),
-        "default": {
-            "model": {
-                "pt": ("google/gemma-3n-E4B-it", "c1221e9"),
-            }
-        },
+        "default": {"model": ("google/gemma-3n-E4B-it", "c1221e9")},
         "type": "multimodal",
     },
 }
