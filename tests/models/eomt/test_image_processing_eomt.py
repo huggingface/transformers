@@ -114,6 +114,22 @@ class EomtImageProcessingTest(ImageProcessingTestMixin, PostProcessSemanticSegme
             )
             self.assertEqual(tuple(encoded_images.shape), expected_output_image_shape)
 
+    def test_split_image_per_image_mappings(self):
+        shapes = [(16, 24), (24, 16), (16, 24)]
+        images = [np.zeros((3, height, width), dtype=np.uint8) for height, width in shapes]
+        segmentation_maps = [np.ones((height, width), dtype=np.uint8) for height, width in shapes]
+        for image_processing_class in self.image_processing_classes.values():
+            image_processor = image_processing_class(
+                size={"shortest_edge": 16, "longest_edge": None}, do_split_image=True
+            )
+            inputs = image_processor(
+                images=images,
+                segmentation_maps=segmentation_maps,
+                instance_id_to_semantic_id=[{1: 7}, {1: 8}, {1: 9}],
+                disable_grouping=False,
+            )
+            self.assertEqual([labels.tolist() for labels in inputs.class_labels], [[7], [7], [8], [8], [9], [9]])
+
     @unittest.skip(reason="Not supported")
     def test_call_numpy_4_channels(self):
         pass
