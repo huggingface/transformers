@@ -44,6 +44,7 @@ from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
 from .model_runner import ModelRunner
 from .offloading_manager import OffloadingManager
 from .requests import GenerationOutput, RequestState, RequestStatus
+from .sampling import _normalize_sampling_seed
 from .scheduler import SCHEDULER_MAPPING, FIFOScheduler, Scheduler
 from .utils import ThreadLocalCounter, WorkloadHints, drain_queue, logger, stream_context
 
@@ -917,6 +918,29 @@ class ContinuousBatchingManager:
 
     # ---------------------------- REQUEST SUBMISSION, CANCELLATION AND RETRIEVAL METHODS ---------------------------- #
 
+    def _validate_sampling_seed(self, sampling_seed: int | None) -> None:
+        """Validate request-local sampling before admitting a request."""
+        if sampling_seed is None:
+            return
+
+        _normalize_sampling_seed(sampling_seed)
+
+        # Forked requests currently inherit their parent's sampling state.
+        # Independent child streams require a separate policy.
+        if self.num_return_sequences != 1:
+            raise ValueError("Request-local sampling currently requires num_return_sequences=1.")
+
+        if self.distributed_helper.tp_size > 1:
+            raise ValueError("Request-local sampling currently does not support tensor parallelism.")
+
+        if self.model.device.type == "mps":
+            raise ValueError("Request-local sampling currently does not support MPS because it requires float64.")
+
+        cb_config = self.continuous_batching_config
+
+        if cb_config.varlen_compile_config is not None or cb_config.decode_compile_config is not None:
+            raise ValueError("Request-local sampling currently does not support torch.compile.")
+
     def add_request(
         self,
         input_ids: list[int],
@@ -925,6 +949,8 @@ class ContinuousBatchingManager:
         streaming: bool = False,
         record_timestamps: bool = False,
         eos_token_id: int | list[int] | None = None,
+        *,
+        sampling_seed: int | None = None,
         **logit_processor_kwargs: Any,
     ) -> str | None:
         """Add a new generation request to the queue. If the process is not a TP driver, this is a no-op.
@@ -936,6 +962,10 @@ class ContinuousBatchingManager:
             streaming: Whether to stream tokens as they're generated
             record_timestamps: Whether to record timestamps for each generated token
             eos_token_id: End-of-sequence token ID(s)
+            sampling_seed: Optional request-local sampling seed. Given identical processed logits,
+                sampling parameters and logical sampling positions, sampling is independent of other requests.
+                None preserves the existing shared-RNG behavior. Currently requires num_return_sequences=1,
+                no tensor parallelism and no torch.compile configuration.
             logit_processor_kwargs: Keyword arguments for the logits processor.
 
         Returns:
@@ -950,6 +980,8 @@ class ContinuousBatchingManager:
             preview = f"{input_ids[:3]}"[:-1] + ", ..., " + f"{input_ids[-3:]}"[1:]
             logger.warning(f"{denial_msg}. Request with ids {preview} will be dropped.")
             return None
+
+        self._validate_sampling_seed(sampling_seed)
 
         if request_id is None:
             with self._request_lock:
@@ -968,6 +1000,7 @@ class ContinuousBatchingManager:
             eos_token_id=eos_token_id,
             streaming=streaming,
             logit_processor_kwargs=logit_processor_kwargs,
+            sampling_seed=sampling_seed,
         )
 
         # Use block=True with timeout to handle backpressure if queue is full
@@ -981,24 +1014,37 @@ class ContinuousBatchingManager:
         max_new_tokens: int | None = None,
         streaming: bool = False,
         record_timestamps: bool = False,
+        *,
+        sampling_seeds: list[int | None] | None = None,
         **logit_processor_kwargs: Any,
     ) -> list[str]:
-        """Utility function to batch `add_request` and return their IDs. Check its documentation for more details."""
-        # Infer the request ids of all incoming requests
+        """Utility function to batch `add_request` and return their IDs.
+
+        If sampling_seeds is provided, it must contain one optional seed per input, in the original input order.
+        """
         num_requests = len(inputs)
+        if sampling_seeds is None:
+            sampling_seeds = [None] * num_requests
+        else:
+            if len(sampling_seeds) != num_requests:
+                raise ValueError("sampling_seeds must contain one seed per input.")
+            for sampling_seed in sampling_seeds:
+                self._validate_sampling_seed(sampling_seed)
+
+        # Infer the request ids of all incoming requests
         with self._request_lock:
             request_ids = [f"req_{i}" for i in range(self._request_counter, self._request_counter + num_requests)]
             self._request_counter += num_requests
         # If there is prefix sharing, we sort the inputs to maximize cache hits but keep the order of the requests
-        ids_and_inputs = list(zip(request_ids, inputs))
+        ids_inputs_and_seeds = list(zip(request_ids, inputs, sampling_seeds))
         if self._use_prefix_sharing:
-            ids_and_inputs = sorted(ids_and_inputs, key=lambda x: x[1], reverse=True)
+            ids_inputs_and_seeds.sort(key=lambda x: x[1], reverse=True)
         # EOS determination order: generation config -> model config -> -1 (no EOS)
         eos_token_id = self.generation_config.eos_token_id
         eos_token_id = self.model.config.eos_token_id if eos_token_id is None else eos_token_id
         eos_token_id = -1 if eos_token_id is None else eos_token_id
         # Add requests in order
-        for request_id, input_ids in ids_and_inputs:
+        for request_id, input_ids, sampling_seed in ids_inputs_and_seeds:
             self.add_request(
                 input_ids=input_ids,
                 request_id=request_id,
@@ -1006,6 +1052,7 @@ class ContinuousBatchingManager:
                 streaming=streaming,
                 record_timestamps=record_timestamps,
                 eos_token_id=eos_token_id,
+                sampling_seed=sampling_seed,
                 **logit_processor_kwargs,
             )
         return request_ids
