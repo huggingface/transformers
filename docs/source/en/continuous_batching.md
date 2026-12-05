@@ -161,97 +161,18 @@ Each parameter in [`GenerationConfig`] must be a non-default value in order to c
 
 ### Request-local sampling seeds
 
-By default, stochastic continuous batching requests share the PyTorch random
-number generator. A request can therefore consume a different random sequence
-when other requests join or leave the batch.
-
-To give a request its own random stream, pass `sampling_seed` to
-[`~ContinuousBatchingManager.add_request`]. Use `sampling_seeds` with
-[`~ContinuousBatchingManager.add_requests`] to specify one optional seed per
-input in the original input order.
+Pass `sampling_seed` to [`~ContinuousBatchingManager.add_request`] or one optional seed per input through `sampling_seeds` in [`~ContinuousBatchingManager.add_requests`]. Omitting a seed or passing `None` preserves shared-RNG sampling.
 
 ```py
-generation_config = GenerationConfig(
-    do_sample=True,
-    max_new_tokens=32,
-)
-
-cb_config = ContinuousBatchingConfig(default_compile_level=0)
-
-with model.continuous_batching_context_manager(
-    generation_config=generation_config,
-    continuous_batching_config=cb_config,
-) as manager:
-    manager.add_request(
-        input_ids=inputs[0],
-        request_id="seeded",
-        sampling_seed=42,
-    )
-
-    # Seeds remain associated with their inputs even if the manager
-    # sorts requests for prefix caching.
-    request_ids = manager.add_requests(
-        inputs=inputs[1:],
-        sampling_seeds=[123, None],
-    )
-
-    results = {}
-    while len(results) < 1 + len(request_ids):
-        result = manager.get_result(timeout=10)
-        if result is None:
-            raise RuntimeError("No generation result received.")
-        if result.error is not None:
-            raise RuntimeError(result.error)
-        if result.is_finished():
-            results[result.request_id] = result
+manager.add_request(input_ids=inputs[0], sampling_seed=42)
+manager.add_requests(inputs=inputs[1:], sampling_seeds=[123, None])
 ```
 
-A seed must be an integer representing a 64-bit bit pattern, in the range
-`-2**63` through `2**64 - 1`. Passing `None`, or omitting the seed, retains
-the shared-RNG sampling behavior.
+Seeds are integers in the range `-2**63` through `2**64 - 1`. Their random streams are independent of request admission, cancellation, reordering and cache restoration. Identical sampled tokens require identical processed logits, sampling parameters and logical sampling positions; batch-dependent numerical differences can still change outputs.
 
-The request-local sampler derives its random values from the request seed
-and logical sampling position. It does not reseed or consume the shared RNG
-for seeded sampling rows. Other requests can be admitted, completed,
-cancelled or reordered without changing that request's random stream.
+Request-local sampling supports asynchronous batching and CUDA graphs. It requires `num_return_sequences=1` and does not currently support tensor parallelism, MPS or compiled continuous batching. Compatible CUDA devices can use optional Triton acceleration.
 
-> [!IMPORTANT]
-> Identical random streams do not guarantee identical model outputs in
-> every execution environment. Sampled-token reproducibility also requires
-> identical processed logits, sampling parameters and logical sampling
-> positions. Changes in floating-point precision, attention kernels or
-> batch-dependent numerical behavior may change those logits.
-
-Request-local sampling supports synchronous and asynchronous continuous
-batching, including CUDA graph execution. The current implementation
-requires `num_return_sequences=1` and does not support tensor parallelism,
-MPS or compiled continuous batching execution.
-
-The portable sampler uses Philox4x32-10 and FP64 inverse-CDF sampling.
-On compatible NVIDIA CUDA devices, an optional Triton implementation
-accelerates the Philox computation without changing the random stream.
-Triton is not required for the portable implementation.
-
-#### Request-local seeds in serving
-
-To interpret the existing API request `seed` as a request-local sampling
-seed, start the server with the opt-in flag:
-
-```bash
-transformers serve Qwen/Qwen3-4B \
-    --continuous-batching \
-    --cb-request-local-sampling
-```
-
-Programmatic serving configurations can enable the same behavior using
-`ContinuousBatchingConfig(request_local_sampling=True)`.
-
-With this option disabled, the existing serving seed behavior is unchanged.
-Requests without a seed continue using the shared RNG in either mode.
-
-The `sampling_seed` and `sampling_seeds` arguments are currently exposed
-through the manager API, rather than the `generate_batch` convenience
-method.
+For serving, enable `--cb-request-local-sampling` with `--continuous-batching` to interpret the existing request `seed` as a request-local seed. The equivalent programmatic option is `ContinuousBatchingConfig(request_local_sampling=True)`.
 
 ### Retrieving results
 
