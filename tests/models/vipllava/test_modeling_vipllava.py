@@ -199,7 +199,8 @@ class VipLlavaForConditionalGenerationModelTest(ModelTesterMixin, GenerationTest
         config = VipLlavaConfig.from_dict({"projector_layernorm": False, "vision_feature_layer": -2})
         self.assertEqual(config.vision_feature_layer, VipLlavaConfig().vision_feature_layer)
 
-        # A deliberate value saved from such a config (which keeps `projector_layernorm`) must survive a reload
+        # A deliberate `vision_feature_layer` value in a config saved after PR #49594 (from the 7b one, so it keeps
+        # `projector_layernorm`) must survive a reload
         for vision_feature_layer in ([-2, -5], -1, [-1, -3, -5, -7, -9]):
             config.vision_feature_layer = vision_feature_layer
             with tempfile.TemporaryDirectory() as tmpdirname:
