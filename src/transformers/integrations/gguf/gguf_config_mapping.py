@@ -117,7 +117,41 @@ def _lfm2_config(metadata: dict, tensor_names: tuple[str, ...]) -> dict:
     }
 
 
+def _qwen2_config(metadata: dict, tensor_names: tuple[str, ...]) -> dict:
+    """Qwen2: dense decoder with attention Q/K/V biases and optional sliding window."""
+    key = lambda name: metadata[f"qwen2.{name}"]  # noqa: E731
+    num_attention_heads = key("attention.head_count")
+    config = {
+        "model_type": "qwen2",
+        "architectures": ["Qwen2ForCausalLM"],
+        "max_position_embeddings": key("context_length"),
+        "hidden_size": key("embedding_length"),
+        "intermediate_size": key("feed_forward_length"),
+        "num_hidden_layers": key("block_count"),
+        "num_attention_heads": num_attention_heads,
+        "num_key_value_heads": metadata.get("qwen2.attention.head_count_kv", num_attention_heads),
+        "rms_norm_eps": key("attention.layer_norm_rms_epsilon"),
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": metadata.get("qwen2.rope.freq_base", 10000.0),
+        },
+        # `read_gguf_metadata` leaves the vocabulary as its length
+        "vocab_size": metadata["tokenizer.ggml.tokens"],
+        # llama.cpp writes the output projection only when it is not the embedding matrix
+        "tie_word_embeddings": "output.weight" not in tensor_names,
+        # absent ids stay `None`, as they are on a config by default
+        "eos_token_id": metadata.get("tokenizer.ggml.eos_token_id"),
+        "bos_token_id": metadata.get("tokenizer.ggml.bos_token_id"),
+        "pad_token_id": metadata.get("tokenizer.ggml.padding_token_id"),
+    }
+    if (sliding_window := metadata.get("qwen2.attention.sliding_window")) is not None:
+        config["use_sliding_window"] = True
+        config["sliding_window"] = sliding_window
+    return config
+
+
 GGUF_CONFIG_ARCHS = {
+    "qwen2": _qwen2_config,
     "qwen35": _qwen35_config,
     "qwen35moe": _qwen35moe_config,
     "lfm2": _lfm2_config,
