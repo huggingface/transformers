@@ -16,6 +16,8 @@
 
 import torch
 
+from ...utils import is_triton_available
+
 
 _MASK32 = 0xFFFFFFFF
 _MASK16 = 0xFFFF
@@ -131,6 +133,31 @@ def _sample_from_uniform(
     )
 
 
+def _use_fused_philox(seeds: torch.Tensor) -> bool:
+    """Select the optional NVIDIA CUDA implementation."""
+    return (
+        seeds.is_cuda
+        and seeds.ndim == 1
+        and torch.version.cuda is not None
+        and not torch.compiler.is_compiling()
+        and is_triton_available("3.6.0")
+        and torch.cuda.get_device_capability(seeds.device) >= (7, 5)
+    )
+
+
+def _sampling_uniform(
+    seeds: torch.Tensor,
+    counters: torch.Tensor,
+) -> torch.Tensor:
+    if _use_fused_philox(seeds):
+        # Import lazily: CPU and unsupported devices do not need Triton.
+        from ._sampling_triton import fused_uniform
+
+        return fused_uniform(seeds, counters)
+
+    return _request_uniform(seeds, counters)
+
+
 def sample_request_local(
     probs: torch.Tensor,
     seeds: torch.Tensor,
@@ -155,5 +182,5 @@ def sample_request_local(
     or consume PyTorch's global random state. The caller owns
     the sampling-counter lifecycle.
     """
-    uniforms = _request_uniform(seeds, counters)
+    uniforms = _sampling_uniform(seeds, counters)
     return _sample_from_uniform(probs, uniforms)

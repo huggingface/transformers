@@ -1832,6 +1832,148 @@ class RequestLocalRollbackTest(unittest.TestCase):
     "Test requires CUDA",
 )
 class RequestLocalCudaTest(unittest.TestCase):
+    def test_fused_production_dispatch_and_exact_parity(self):
+        from transformers.generation.continuous_batching import sampling
+        from transformers.utils import is_triton_available
+
+        if not is_triton_available("3.6.0"):
+            self.skipTest("Requires compatible Triton.")
+
+        device = torch.device("cuda:0")
+
+        probe = torch.zeros(1, dtype=torch.int64, device=device)
+
+        if not sampling._use_fused_philox(probe):
+            self.skipTest("Fused Philox is unsupported on this device.")
+
+        from transformers.generation.continuous_batching import _sampling_triton
+
+        generator = torch.Generator().manual_seed(2026)
+
+        comparisons = 0
+
+        # Includes empty, partial and multiple Triton blocks.
+        for n in (0, 1, 31, 127, 128, 129, 1024, 8192):
+            low = torch.randint(
+                0,
+                2**32,
+                (n,),
+                generator=generator,
+                dtype=torch.int64,
+            )
+
+            high = torch.randint(
+                0,
+                2**32,
+                (n,),
+                generator=generator,
+                dtype=torch.int64,
+            )
+
+            seeds = (high << 32) | low
+
+            counters = torch.randint(
+                0,
+                2**63 - 1,
+                (n,),
+                generator=generator,
+                dtype=torch.int64,
+            )
+
+            expected = sampling._request_uniform(seeds, counters)
+
+            with patch.object(
+                _sampling_triton,
+                "fused_uniform",
+                wraps=_sampling_triton.fused_uniform,
+            ) as fused:
+                actual = sampling._sampling_uniform(
+                    seeds.to(device),
+                    counters.to(device),
+                ).cpu()
+
+                fused.assert_called_once()
+
+            self.assertTrue(torch.equal(expected, actual))
+            comparisons += n
+
+        # Actual production sampling, including noncontiguous
+        # seeds and counters.
+        probs = (
+            torch.rand(
+                16,
+                32768,
+                generator=generator,
+            )
+            .softmax(dim=-1)
+            .to(device)
+        )
+
+        seeds = torch.arange(32, dtype=torch.int64, device=device)[::2]
+
+        counters = torch.arange(32, dtype=torch.int64, device=device)[1::2]
+
+        expected = sampling._sample_from_uniform(
+            probs,
+            sampling._request_uniform(seeds, counters),
+        )
+
+        rng_before = torch.cuda.get_rng_state(device)
+
+        actual = sampling.sample_request_local(probs, seeds, counters)
+
+        self.assertTrue(torch.equal(expected, actual))
+
+        self.assertTrue(
+            torch.equal(
+                rng_before,
+                torch.cuda.get_rng_state(device),
+            )
+        )
+
+        print(
+            "Production fused uniform comparisons:",
+            comparisons,
+            flush=True,
+        )
+
+    def test_optional_triton_fallback(self):
+        from transformers.generation.continuous_batching import sampling
+
+        device = torch.device("cuda:0")
+
+        seeds = torch.tensor(
+            [0, 42, -1],
+            dtype=torch.int64,
+            device=device,
+        )
+
+        counters = torch.tensor(
+            [0, 17, 2**32],
+            dtype=torch.int64,
+            device=device,
+        )
+
+        expected = sampling._request_uniform(seeds, counters)
+
+        with (
+            patch.object(
+                sampling,
+                "is_triton_available",
+                return_value=False,
+            ),
+            patch.object(
+                sampling,
+                "_request_uniform",
+                wraps=sampling._request_uniform,
+            ) as reference,
+        ):
+            actual = sampling._sampling_uniform(seeds, counters)
+
+            reference.assert_called_once()
+
+        self.assertTrue(torch.equal(expected, actual))
+
     def test_stateless_sampler_actual_cuda_graph_replay(self):
         device = torch.device("cuda:0")
 
