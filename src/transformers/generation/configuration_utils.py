@@ -1770,6 +1770,10 @@ class ContinuousBatchingConfig:
             Deprecated in 5.11: please use default_compile_level instead.
         max_cached_graphs (`int`, *optional*):
             Deprecated in 5.13: maximum number of graph is no longer an issue.
+        request_local_sampling (`bool`, *optional*, defaults to `False`):
+            In continuous batching serving, interpret each request's seed as a request-local sampling seed
+            instead of reseeding the shared PyTorch RNG. Reproducibility requires identical processed logits
+            and logical sampling positions. Requests without a seed keep the shared-RNG behavior.
         block_size (`int | None`, *optional*):
             Deprecated in 5.17: now page_size is used instead.
     """
@@ -1875,6 +1879,9 @@ class ContinuousBatchingConfig:
     use_default_compile_configs: bool | None = None
     max_cached_graphs: int | None = None
     block_size: int | None = None
+
+    # Opt-in request-local interpretation of serving request seeds.
+    request_local_sampling: bool = False
 
     def __post_init__(self):
         # Convert dicts to CompileConfig objects

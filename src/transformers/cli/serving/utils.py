@@ -945,19 +945,43 @@ class CBGenerateRunner(GenerateRunner):
     ):
         super().__init__(model, processor, send_results)
         self.active_requests: dict[int, list] = {}
+        self.request_local_sampling = cb_config is not None and cb_config.request_local_sampling
         self.manager = self._start_continuous_batching(model, cb_config, context_length)
 
     def generate(self, request_id: int, inputs: dict, generation_kwargs: dict, stream: bool) -> None:
-        seed = generation_kwargs.pop("seed", None)  # the request's: continuous batching shares the random numbers
-        if seed is not None:
+        seed = generation_kwargs.pop("seed", None)
+
+        if seed is not None and not self.request_local_sampling:
             set_torch_seed(seed)
+
         if self._fail_if_worker_died(request_id):
             return
+
         batching_kwargs = self._build_continuous_batching_kwargs(generation_kwargs)
+
+        if self.request_local_sampling and seed is not None:
+            batching_kwargs["sampling_seed"] = seed
+
         with self.lock:
             self.active_requests[request_id] = [stream, 0]
+
+        # Register before admission so a fast result cannot race with
+        # registration, but clean up if the manager rejects the request.
+        try:
+            admitted_id = self.manager.add_request(
+                inputs["input_ids"],
+                request_id=str(request_id),
+                streaming=stream,
+                **batching_kwargs,
+            )
+            if admitted_id is None:
+                raise RuntimeError("The continuous batching manager rejected the request.")
+        except Exception:
+            with self.lock:
+                self.active_requests.pop(request_id, None)
+            raise
+
         self.count_tokens(prompt=prompt_length(inputs))
-        self.manager.add_request(inputs["input_ids"], request_id=str(request_id), streaming=stream, **batching_kwargs)
 
     def cancel(self, request_id: int) -> None:
         with self.lock:
