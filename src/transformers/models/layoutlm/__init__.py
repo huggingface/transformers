@@ -26,6 +26,7 @@ from ...utils.import_utils import define_import_structure
 if TYPE_CHECKING:
     from .configuration_layoutlm import *
     from .modeling_layoutlm import *
+    from .processing_layoutlm import *
 else:
     import sys
 

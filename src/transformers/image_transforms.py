@@ -206,6 +206,35 @@ def to_pil_image(
     return PIL.Image.fromarray(image, mode=image_mode)
 
 
+def normalize_ocr_box(box, width, height):
+    """Map pixel coordinates (left, top, right, bottom) to the 0–1000 document coordinate system."""
+    return [
+        int(1000 * (box[0] / width)),
+        int(1000 * (box[1] / height)),
+        int(1000 * (box[2] / width)),
+        int(1000 * (box[3] / height)),
+    ]
+
+
+def apply_tesseract(
+    image: Union[np.ndarray, "PIL.Image.Image", "torch.Tensor"],
+    lang: str | None = None,
+    tesseract_config: str | None = None,
+) -> tuple[list[str], list[list[int]]]:
+    """Extract words and normalized word boxes from one document page with Tesseract OCR."""
+    requires_backends(apply_tesseract, ["pytesseract"])
+    import pytesseract
+
+    image = to_pil_image(image)
+    data = pytesseract.image_to_data(image, lang=lang, output_type="dict", config=tesseract_config or "")
+    words, boxes = [], []
+    for word, x, y, w, h in zip(data["text"], data["left"], data["top"], data["width"], data["height"], strict=True):
+        if word.strip():
+            words.append(word)
+            boxes.append(normalize_ocr_box((x, y, x + w, y + h), *image.size))
+    return words, boxes
+
+
 def get_size_with_aspect_ratio(image_size, size, max_size=None) -> tuple[int, int]:
     """
     Computes the output image size given the input image size and the desired output size.
