@@ -108,6 +108,8 @@ class RequestState:
         streaming (bool): Whether to stream tokens as they're generated
         created_time (float): The time the request was created.
         error (Optional[str]): Any error message associated with the request. When None, has had no error yet.
+        sampling_seed (int | None): Optional seed for request-local sampling.
+        sampling_counter (int): Logical sampling position within the request's random stream.
     """
 
     # Required fields
@@ -146,6 +148,10 @@ class RequestState:
     _new_tokens_limit: int = 2147483647  # An int to check the max number of new tokens w/out always comparing w/ None
     remaining_prefill_tokens: list[int] = field(default_factory=list)  # Initial tokens left to process
     is_cpu_offloaded: bool = False  # True when the request's KV cache is in the CPU swap pool
+
+    # Request-local sampling state
+    sampling_seed: int | None = field(default=None, kw_only=True)
+    sampling_counter: int = field(default=0, init=False)
 
     def __post_init__(self):
         # If no max length is set, we set an absurdly high value which will never be reached
@@ -290,6 +296,7 @@ class RequestState:
             "eos_token_id": self.eos_token_id,
             "num_children": self.num_children,
             "logit_processor_kwargs": deepcopy(self.logit_processor_kwargs),
+            "sampling_seed": self.sampling_seed,
         }
 
     def create_equivalent_initial_request(self) -> "RequestState":
@@ -309,6 +316,8 @@ class RequestState:
             _true_initial_tokens=self._true_initial_tokens + len(self.initial_tokens),
             **request_config,
         )
+        # Reconstructing the request must not restart its random stream.
+        new_state.sampling_counter = self.sampling_counter
         # If the request has been soft reset once already, this stays the same
         if self._true_initial_tokens:
             new_state._true_initial_tokens = self._true_initial_tokens
