@@ -113,8 +113,8 @@ class FullAttentionCacheAllocator(CacheAllocator):
             v_view = flattened_view[(2 * i + 1) * self.tokens_per_page :]
             self._kv_token_views[layer_idx] = (k_view, v_view)
 
-        # Precompute the same views at page granularity for the decode fast path. The block table kernel requires K and
-        # V to hold the same number of pages, so both are truncated to the shorter one (which is always V)
+        # Precompute the same views at page granularity for the block table. The block table kernel requires K and V
+        # to hold the same number of pages, so both are truncated to the shorter one (which is always V)
         page_shape = (-1, self.tokens_per_page, self.num_key_value_heads, self.head_dim)
         self._kv_page_views: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for layer_idx, (k_view, v_view) in self._kv_token_views.items():
