@@ -249,9 +249,18 @@ class StopStringCriteria(StoppingCriteria):
             self.stop_strings, self._stop_string_matching_mode
         )
         vocab = tokenizer.get_vocab()
-        # Tokenizers may return the same vocabulary in a different order on each call.
-        token_list = tuple(sorted(vocab))
-        token_indices = tuple(vocab[token] for token in token_list)
+        # Index by token ID to give dense vocabularies a stable order in linear time.
+        tokens_by_id = [None] * len(vocab)
+        for token, index in vocab.items():
+            if not 0 <= index < len(vocab) or tokens_by_id[index] is not None:
+                # Sparse IDs and aliases still need the full token-to-ID mapping in the key.
+                token_list = tuple(sorted(vocab))
+                token_indices = tuple(vocab[token] for token in token_list)
+                break
+            tokens_by_id[index] = token
+        else:
+            token_list = tuple(tokens_by_id)
+            token_indices = range(len(vocab))
         self.embedding_vec, self.max_valid_positions, self.max_valid_end_lens = self.clean_and_embed_tokens_with_cache(
             token_list, token_indices, tokenizer
         )
