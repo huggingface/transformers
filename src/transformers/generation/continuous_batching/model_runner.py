@@ -399,13 +399,16 @@ class ModelRunner:
         """Runs one eager varlen step on fake requests (`num_requests` requests of `num_q_tokens` query tokens, each with
         `past_length` tokens already in cache) and measures the memory it allocates. The step is split in two parts at
         the LM head: before the LM head (inputs preparation and decoder), and the LM head onwards (LM head, logits
-        processing and sampling). Returns, in bytes and relative to the memory allocated before the step:
+        processing and sampling) because the size of activations after the LM head only depends on the number of
+        requests, not tokens. If the model has no output embeddings to split the step on, both peaks are the peak of the
+        whole step and `allocated_at_lm_head` is 0. Errors are not caught.
+
+        Returns, in bytes and relative to the memory allocated before the step:
             - `pre_lm_head_peak`: the peak of the part before the LM head
             - `lm_head_peak`: the peak of the LM head onwards part
             - `allocated_at_lm_head`: the memory still allocated when the LM head starts, eg. the hidden states left by
               the decoder. The LM head onwards part allocates `lm_head_peak - allocated_at_lm_head` by itself.
-        If the model has no output embeddings to split the step on, both peaks are the peak of the whole step and
-        `allocated_at_lm_head` is 0. Errors are not caught."""
+        """
         device = torch.device(self.cache.device)
 
         # Right before the LM head, the peak so far is read and the peak tracking restarts for the rest of the step
