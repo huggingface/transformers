@@ -112,6 +112,9 @@ class ZeroShotClassificationPipelineTests(unittest.TestCase):
             ],
         )
 
+        with self.assertRaisesRegex(ValueError, "Pass a list of strings"):
+            classifier(("I am happy", "I am sad"), ["positive", "negative"])
+
         with self.assertRaises(ValueError):
             classifier("", candidate_labels="politics")
 
