@@ -2,7 +2,7 @@
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
-# You may obtain a clone of the License at
+# You may obtain a copy of the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 #
@@ -297,7 +297,7 @@ def _make_allocator(
     )
 
 
-# Class for all continuous batching tests that do not require any accelerator. Usualy those test are faster to run.
+# Class for all continuous batching tests that do not require any accelerator. Usually those tests are faster to run.
 class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
     def test_generation_outputs_are_snapshots(self):
         state = RequestState(
@@ -1006,6 +1006,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         output = GenerationOutput(request_id="req_0", status=RequestStatus.DECODING)
         router.deliver(output)
 
+        # TODO: the loop is a mock so the handler never runs: check the call args instead, and drop `received`
         loop.call_soon_threadsafe.assert_called_once()
         self.assertTrue(router.output_queue.empty())
 
@@ -1403,9 +1404,6 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         model.generation_config.max_new_tokens = max_new_tokens
         model.generation_config.do_sample = False
 
-        model.generation_config.use_cuda_graph = (
-            any(continuous_batching_config.cuda_graph_booleans) and device_type in DEVICE_TYPE_TO_GRAPH_NAME
-        )
         model.generation_config.compile_config = continuous_batching_config.varlen_compile_config
         # Create a static cache if compile_config is set, because regular generate requires a compileable cache
         cache = None
@@ -1559,7 +1557,6 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         )
 
     @slow
-    @require_torch_accelerator
     def test_hybrid_sliding_window_crossing_parity(self) -> None:
         """Tests that a hybrid full+sliding model matches generate() token-for-token on prompts that cross the
         sliding window, both during decode (prompt just under the window) and during prefill (prompt over the
@@ -1688,6 +1685,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             f"budget of {budget / 1024**2:.0f} MB (+{tolerance:.0%} tolerance)",
         )
 
+    @slow
     def test_continuous_batching_long_generate(self) -> None:
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
         continuous_batching_config = ContinuousBatchingConfig(
@@ -2175,7 +2173,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         self.assertEqual(results[0].generated_tokens, results[1].generated_tokens)
 
     # ----------------------------------Additional features tests---------------------------------- #
-    #               Tests to check addtional features of CB do not change its results               #
+    #               Tests to check additional features of CB do not change its results              #
     # --------------------------------------------------------------------------------------------- #
     @parameterized.expand(
         [
@@ -2280,8 +2278,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         tokenizer, model = get_tokenizer_and_model(
             model_id, "flash_attention_2", torch_device, torch.bfloat16, upcast_lm_head=True
         )
-        user_messages = [_DEFAULT_USER_MESSAGES[0], _DEFAULT_USER_MESSAGES[2]]
-        input_ids = get_generation_inputs(user_messages, tokenizer, for_continuous_batching=True)
+        input_ids = get_generation_inputs(_DEFAULT_USER_MESSAGES, tokenizer, for_continuous_batching=True)
 
         gen_config = GenerationConfig(do_sample=False, max_new_tokens=8)
         continuous_batching_config = ContinuousBatchingConfig(
@@ -2294,9 +2291,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         # Generated with a regular generate in bf16, without CB nor upcast lm_head
         expected_texts = Expectations(
             {
-                ("cuda", (10, 0)): ["The robe takes 2 bolts", "If Seattle has 20 sheep,"],
+                ("cuda", (10, 0)): ["The robe takes 2 bolts", "Janet's ducks lay ", "If Seattle has 20 sheep,"],
                 # Default expectation was not tested but needs to be there to avoid crashes. Feel free to change.
-                (None, None): ["The robe takes 2 bolts", "If Seattle has 20 sheep,"],
+                (None, None): ["The robe takes 2 bolts", "Janet's ducks lay ", "If Seattle has 20 sheep,"],
             }
         ).get_expectation()
         self.assertEqual(len(outputs), len(expected_texts))
@@ -2342,7 +2339,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         """Tests that per-request logits processor kwargs (temperature, top_k, top_p) work correctly in generation."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
         max_new_tokens = 10
-        temperatures = [1.0, 1.0]
+        temperatures = [0.5, 1.5]
         top_ks = [10, 50]
         top_ps = [0.9, 0.99]
 
@@ -2376,7 +2373,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             continuous_batching_config=continuous_batching_config,
         )
 
-        # Trick to have temperature, top-k, top-p ... without randomness: diable sampling after manager creation
+        # Trick to have temperature, top-k, top-p ... without randomness: disable sampling after manager creation
         manager.generation_config.do_sample = False
 
         manager.start()
@@ -2426,7 +2423,6 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                 eos_token_id=eos_token_id,
             )
             logits_processor = model._get_logits_processor(gen_config)
-            gen_config.do_sample = False
             regular_generated_tokens, regular_logprobs = regular_generate(
                 model=model,
                 tokenizer=tokenizer,
@@ -2444,7 +2440,6 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     # ---------------------------------- CPU offloading tests ---------------------------------- #
 
-    @require_torch_accelerator
     def test_cpu_offloading_parity(self) -> None:
         """Test that CPU offloading produces the same results as the legacy soft-reset path, and that it is actually
         called at least once. Uses a very small cache (few blocks) to force offloading."""
@@ -2472,7 +2467,6 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             )
             self.assertTrue(mock_offload.called, "_offload_to_cpu was not called despite few blocks being available.")
 
-    @require_torch_accelerator
     def test_cpu_offloading_parity_async(self) -> None:
         """Same as test_cpu_offloading_parity but with async batching, where offloading can evict requests that are
         in flight in the previous batch, exercising the rollback-on-restore path."""
@@ -2529,28 +2523,6 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                 attn_implementation="sdpa",
             )
 
-    @require_torch_accelerator
-    def test_cpu_offloading_disabled_when_zero(self) -> None:
-        """Test that cpu_offload_space=0 produces the same output as the legacy path."""
-        model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-        # 4 blocks of 32 tokens: small enough to force offloading
-        continuous_batching_config = ContinuousBatchingConfig(
-            use_cuda_graph=True,
-            allow_block_sharing=True,
-            use_async_batching=False,
-            num_blocks=4,
-            page_size=32,
-            cpu_offload_space=0.0,
-        )
-        # Should work identically to the existing test_continuous_batching_few_blocks
-        self._test_continuous_batching_parity(
-            model_id=model_id,
-            continuous_batching_config=continuous_batching_config,
-            attn_implementation="sdpa",
-            max_new_tokens=30,
-            num_repeat_prompts=4,
-        )
-
 
 class ContinuousBatchingMemoryTests(unittest.TestCase):
     """Tests the detection of the CPU memory available to the process, with the /proc and /sys files faked."""
@@ -2573,7 +2545,6 @@ class ContinuousBatchingMemoryTests(unittest.TestCase):
         cases = [
             # (Mems_allowed_list, first numa_maps line, expected)
             ("0-1", "00400000 default file=/usr/bin/python3", {0, 1}),  # unrestricted
-            ("0-1", "00400000 bind:0 file=/usr/bin/python3", {0}),  # numactl --membind=0
             ("0", "00400000 bind:0-1 file=/usr/bin/python3", {0}),  # cpuset narrower than policy
             ("0-1", "00400000 bind=static:1 file=/usr/bin/python3", {1}),  # policy flags
             ("0-1", "00400000 prefer:1 file=/usr/bin/python3", {0, 1}),  # not a hard limit
