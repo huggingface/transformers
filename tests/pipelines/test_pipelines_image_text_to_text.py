@@ -49,6 +49,30 @@ class ImageTextToTextPipelineTests(unittest.TestCase):
     model_mapping = MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING
 
     @require_torch
+    @require_torchvision
+    def test_mixed_text_image_batch_real_photo(self):
+        import torch
+
+        pipe = pipeline("image-text-to-text", model="trl-internal-testing/tiny-Qwen2_5_VLForConditionalGeneration")
+        photo = Image.open("./tests/fixtures/tests_samples/COCO/000000039769.png").convert("RGB")
+        visual = [
+            {
+                "role": "user",
+                "content": [{"type": "image", "image": photo}, {"type": "text", "text": "Describe the photograph."}],
+            }
+        ]
+        textual = [{"role": "user", "content": [{"type": "text", "text": "Say hello."}]}]
+        options = {"max_new_tokens": 1, "return_tensors": True, "generate_kwargs": {"do_sample": False}}
+        for chats in ((visual, textual), (textual, visual)):
+            individual = [
+                torch.as_tensor(pipe(text=chat, **options)[0]["generated_token_ids"])[-1].item() for chat in chats
+            ]
+            batched = pipe(text=list(chats), batch_size=2, **options)
+            self.assertEqual(
+                [torch.as_tensor(result[0]["generated_token_ids"])[-1].item() for result in batched], individual
+            )
+
+    @require_torch
     def test_string_assistant_prefill_full_text(self):
         import copy
 
