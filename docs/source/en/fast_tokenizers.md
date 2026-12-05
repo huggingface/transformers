@@ -267,6 +267,24 @@ tokenizer.backend
 'tokenizers'
 ```
 
+### Convert from a vocabulary file
+
+Some checkpoints ship a `tokenizer.json` that doesn't match their original vocabulary file. Pass `convert_from` to build the tokenizer from that file instead of `tokenizer.json`.
+
+| `convert_from`    | File converted from                   |
+| ----------------- | ------------------------------------- |
+| `"sentencepiece"` | a `.model` file, e.g. `spiece.model`  |
+| `"tiktoken"`      | `tiktoken.model` or `tokenizer.model` |
+| `"tekken"`        | `tekken.json`                         |
+
+Set `add_bos_token=True` and/or `add_eos_token=True` if the checkpoint adds these tokens and its `tokenizer_config.json` doesn't set them.
+
+```py
+from transformers import TokenizersBackend
+
+tokenizer = TokenizersBackend.from_pretrained("google/umt5-small", convert_from="sentencepiece", add_eos_token=True)
+```
+
 ## Inspect the tokenizer architecture
 
 Inspect a tokenizer's internal components (normalizer, pre-tokenizer, model, decoder) with the `_tokenizer` attribute.
