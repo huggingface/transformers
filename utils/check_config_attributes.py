@@ -89,6 +89,7 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     "OpenAIPrivacyFilterConfig": ["classifier_dropout", "router_aux_loss_coef"],
     "Qwen4ExpTextConfig": ["split_ngram_parts"],  # Used by Concatenate during checkpoint conversion
+    "Qwen4MoeTextConfig": ["split_ngram_parts", "mtp_layer_types"],  # Used by Concatenate during checkpoint conversion
     "NougatConfig": ["decoder", "encoder"],
     "PI0Config": ["vlm_projection_dim"],
     "EuroBertConfig": ["is_causal"],  # not used directly, allows causal-bidirectional switch
@@ -218,6 +219,10 @@ SPECIAL_CASES_TO_ALLOW = {
         "temporal_patch_size",
     ],
     "Cohere2MoeConfig": ["rope_scaling", "sliding_window_pattern"],
+    "ErgoConfig": [
+        "global_attention_every_n_layers",  # used to derive layer_types
+        "num_dense_blocks",  # used to derive mlp_layer_types
+    ],
     "CsmConfig": ["tie_codebooks_embeddings"],
     "DeepseekV2Config": ["norm_topk_prob"],
     "DeepseekV4Config": [
@@ -339,11 +344,31 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     # Consumed by cache_utils to select indexed-attention cache layers.
     "HYV4VLTextConfig": ["layer_types"],
+    # Geometry metadata, variables used by channel-layout properties, and loss settings read by `loss_weathernext2`.
+    "WeatherNext2Config": [
+        "attention_k_hop",
+        "loss_weights",
+        "vars_with_nan_targets",
+        "ball_query_radius_fraction",
+        "mesh_splits",
+        "atmospheric_variables",
+        "forcing_variables",
+        "global_variables",
+        "input_variables",
+        "num_input_timesteps",
+        "pressure_levels",
+        "static_variables",
+        "target_variables",
+        "time_step_hours",
+    ],
     "UnlimitedOcrTextConfig": ["sliding_window"],  # only used for cache init
     # Use the DeepseekV3 implementation, which the auto mappings point to
     "SarvamMLAConfig": True,
     # Use the GLM-4-MoE implementation, which the auto mappings point to
     "SarvamMoEConfig": True,
+    "Param2MoeConfig": True,
+    # Read by `generation_molmo3.py` (grounding head decoding), which this check does not scan
+    "Molmo3Config": ["seg_mask_id"],
 }
 
 # Common and important attributes, even if they do not always appear in the modeling files (can be a regex pattern)
