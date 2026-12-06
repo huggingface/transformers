@@ -461,6 +461,13 @@ class ContinuousBatchProcessor:
         for state in new_states:
             try:
                 self.logit_processor.check_kwargs(state.logit_processor_kwargs)
+                # A request too big for the cache could never be scheduled, so it is denied before it reaches the queue
+                if not self.cache.can_hold_request(len(state.initial_tokens) + 1):
+                    raise ValueError(
+                        f"Request {state.request_id} needs {len(state.initial_tokens) + 1} tokens (prompt and a new "
+                        f"token), but the KV cache holds at most {self.cache.max_single_request_tokens} tokens for a "
+                        "single request."
+                    )
                 self.scheduler.add_waiting_request(state)
             except Exception as e:
                 logger.error(f"Error processing new request: {e}", exc_info=True)
@@ -478,6 +485,9 @@ class ContinuousBatchProcessor:
             state.generated_tokens = []
         # Actual failing of the request
         self.output_router.fail_and_deliver(state, error)
+        # Children not forked yet fail too, otherwise callers waiting for every return sequence would hang
+        for i in range(state.num_children):
+            self.output_router.fail_and_deliver(state.fork(f"{state.request_id}__child#{i}"), error)
 
     def prepare_next_batch(self) -> bool:
         """Prepare tensors and metadata for the next model forward pass. Returns True if there are requests to process,
@@ -542,8 +552,8 @@ class ContinuousBatchProcessor:
         pending_outputs = []
         for future_state in requests_in_batch:
             state = future_state.state
-            # Early return if the request was finished or offloaded between scheduling and update (async mode)
-            if state.status in (RequestStatus.FINISHED, RequestStatus.PENDING):
+            # Early return if the request was finished, failed or offloaded between scheduling and update (async mode)
+            if state.status in (RequestStatus.FINISHED, RequestStatus.FAILED, RequestStatus.PENDING):
                 if self.use_async_batching:
                     # Skip this request, but still consume its token from new_tokens if it had one
                     if future_state.has_new_token:
@@ -564,9 +574,26 @@ class ContinuousBatchProcessor:
                 is_finished = state.update_and_check_completion(token, logprob)
                 # Register the hashes of the blocks completed in this forward pass (before the request may finish)
                 self.cache.mark_complete_blocks(state, future_state.complete_blocks)
+
+                # If the request is finished, we can schedule new requests again
                 if is_finished:
                     self.scheduler.finish_request(state.request_id)
                     self.scheduler.block_new_requests = False
+                # If the next token can't fit in the cache even if the request is alone, fail it. The current length
+                # counts the tokens in flight, so this check holds in async mode too.
+                elif not self.cache.can_hold_request(state.current_len() + 1):
+                    # TODO: in async mode, the token in flight may be an EOS or the last one allowed by max_new_tokens,
+                    # which would end the request instead
+                    error = RuntimeError(
+                        f"Request {state.request_id} filled the KV cache before its end or max_new_tokens: it needs "
+                        f"{state.current_len() + 1} tokens, but the KV cache holds at most "
+                        f"{self.cache.max_single_request_tokens} tokens for a single request."
+                    )
+                    self._handle_request_error(error, state)
+                    self.scheduler.finish_request(state.request_id)
+                    self.scheduler.block_new_requests = False
+                    continue  # no need to add to pending outputs because _handle_request_error takes care of it
+
                 if state.streaming or state.status == RequestStatus.FINISHED:
                     pending_outputs.append(state.to_generation_output())
             #  Otherwise, the request is still prefilling, but the prefill has been split
