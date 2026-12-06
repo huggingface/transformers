@@ -1404,7 +1404,8 @@ class Molmo3GroundingPointDecoder(nn.Module):
         batch_indices = torch.arange(queries.shape[0], device=queries.device)
         keys = state.image_encoder_output.subpatch_keys[batch_indices, state.pooled_patch_index]
         logits = (keys.float() @ queries.float().unsqueeze(-1)).squeeze(-1)
-        return logits * self.subpatch_scaling
+        pointable_mask = state.image_encoder_output.pointable_mask[batch_indices, state.pooled_patch_index]
+        return (logits * self.subpatch_scaling).masked_fill(~pointable_mask, self.masked_logit_value)
 
 
 def get_block_sequence_ids_for_mask(mm_token_type_ids: torch.Tensor, device: torch.device) -> torch.LongTensor:
