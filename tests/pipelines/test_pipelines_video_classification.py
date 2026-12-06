@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from unittest.mock import patch
 
 from huggingface_hub import VideoClassificationOutputElement, hf_hub_download
 
@@ -30,8 +31,10 @@ from transformers.testing_utils import (
     require_av,
     require_torch,
     require_torchcodec,
+    require_torchvision,
     require_vision,
 )
+from transformers.utils.import_utils import AV_IMPORT_ERROR, BACKENDS_MAPPING
 
 from ..models.vjepa2.test_modeling_vjepa2 import VJEPA2ModelTester
 from .test_pipelines_common import ANY
@@ -41,6 +44,19 @@ if is_torch_available():
     import torch
 
     from transformers import VJEPA2ForVideoClassification, VJEPA2VideoProcessor
+
+
+@is_pipeline_test
+@require_torch
+@require_vision
+@require_torchvision
+class VideoProcessorBackendTests(unittest.TestCase):
+    def test_video_processor_does_not_require_pyav(self):
+        model = VJEPA2ForVideoClassification(VJEPA2ModelTester(self).get_config()).eval()
+        processor = VJEPA2VideoProcessor()
+        with patch.dict(BACKENDS_MAPPING, {"av": (lambda: False, AV_IMPORT_ERROR)}):
+            classifier = pipeline("video-classification", model=model, video_processor=processor, device="cpu")
+        self.assertIs(classifier.video_processor, processor)
 
 
 @is_pipeline_test
