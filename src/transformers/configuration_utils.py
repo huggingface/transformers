@@ -950,6 +950,14 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
                 pretrained_model_name_or_path, _configuration_file=configuration_file, **original_kwargs
             )
 
+        # Amazon's original Chronos-2 checkpoints identify their encoder as T5.
+        if (
+            config_dict.get("model_type") == "t5"
+            and "chronos_config" in config_dict
+            and "Chronos2Model" in (config_dict.get("architectures") or [])
+        ):
+            config_dict["model_type"] = "chronos2"
+
         return config_dict, kwargs
 
     @classmethod
