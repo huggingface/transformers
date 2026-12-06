@@ -480,7 +480,7 @@ class Cohere2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 class Cohere2MoeVisionIntegrationTest(unittest.TestCase):
     """Integration tests for Cohere2VisionForConditionalGeneration with the Command A+ Model."""
 
-    model_checkpoint = "/root/repos/moe/engines/command_a+_bf16"
+    model_checkpoint = "CohereLabs/command-a-plus-05-2026-bf16"
 
     def tearDown(self):
         cleanup(torch_device, gc_collect=True)
