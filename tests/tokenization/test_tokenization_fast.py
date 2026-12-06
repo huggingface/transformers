@@ -23,7 +23,7 @@ import unittest
 from tokenizers import Tokenizer, decoders, pre_tokenizers, trainers
 from tokenizers.models import BPE, WordLevel
 
-from transformers import AutoTokenizer, PreTrainedTokenizerFast
+from transformers import AutoTokenizer, LlamaTokenizer, PreTrainedTokenizerFast
 from transformers.testing_utils import require_tiktoken, require_tokenizers
 
 
@@ -338,6 +338,47 @@ class TikTokenAddedTokensTest(unittest.TestCase):
             self.assertEqual(tokenizer.convert_ids_to_tokens(19), "<|reserved_token_19|>")
             # The vocabulary runs to the highest declared id and no further.
             self.assertEqual(len(tokenizer), max(self.ADDED_TOKENS) + 1)
+
+
+@require_tokenizers
+class TokenizerJsonAddedTokensTest(unittest.TestCase):
+    def test_added_tokens_only_in_tokenizer_json_survive_the_class_rebuild(self):
+        """A class with a custom `__init__` rebuilds the backend from the vocab and merges of `tokenizer.json`, so it
+        only gets added tokens through `added_tokens_decoder`. Tokens that `tokenizer.json` lists but the config does
+        not must not be lost, e.g. `<|im_start|>` in `01-ai/Yi-1.5-9B-Chat`."""
+        with tempfile.TemporaryDirectory() as directory:
+            vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "▁": 3, "h": 4, "i": 5}
+            source = LlamaTokenizer(vocab=vocab, merges=[])
+            source.add_special_tokens({"additional_special_tokens": ["<|im_start|>"]})
+            im_start_id = source.convert_tokens_to_ids("<|im_start|>")
+            source.save_pretrained(directory)
+
+            # The config lists only the base special tokens, so `<|im_start|>` is only in `tokenizer.json`.
+            base_tokens = {"0": "<unk>", "1": "<s>", "2": "</s>"}
+            config = {
+                "tokenizer_class": "LlamaTokenizer",
+                "added_tokens_decoder": {
+                    token_id: {
+                        "content": content,
+                        "lstrip": False,
+                        "normalized": False,
+                        "rstrip": False,
+                        "single_word": False,
+                        "special": True,
+                    }
+                    for token_id, content in base_tokens.items()
+                },
+            }
+            # For an id that both files list, the config entry wins.
+            config["added_tokens_decoder"]["2"]["rstrip"] = True
+            with open(os.path.join(directory, "tokenizer_config.json"), "w", encoding="utf-8") as config_file:
+                json.dump(config, config_file)
+
+            tokenizer = LlamaTokenizer.from_pretrained(directory)
+
+            self.assertEqual(tokenizer.convert_tokens_to_ids("<|im_start|>"), im_start_id)
+            self.assertEqual(tokenizer.encode("<|im_start|>", add_special_tokens=False), [im_start_id])
+            self.assertTrue(tokenizer.added_tokens_decoder[2].rstrip)
 
 
 @require_tokenizers
