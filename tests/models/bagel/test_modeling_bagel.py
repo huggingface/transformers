@@ -173,12 +173,13 @@ class BagelForConditionalGenerationIntegrationTest(unittest.TestCase):
             messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
         ).to(torch_device)
 
-        output = self.model.generate(**inputs, max_new_tokens=30, do_sample=False)
+        # BAGEL decodes greedily without a repetition penalty (the Hub generation config is Qwen's)
+        output = self.model.generate(**inputs, max_new_tokens=30, do_sample=False, repetition_penalty=1.0)
         generated_text = self.processor.decode(output[0, inputs.input_ids.shape[1] :], skip_special_tokens=True)
-        # TODO: fill from a GPU run, checked against the original BAGEL implementation
+        # Same text as the original BAGEL `chat()` (bf16, 2x T4)
         expected_text = Expectations(
             {
-                ("cuda", None): "",
+                ("cuda", None): "The main subject of the image is a bee collecting nectar from a pink flower.",
             }
         ).get_expectation()  # fmt: skip
         self.assertEqual(generated_text, expected_text)
