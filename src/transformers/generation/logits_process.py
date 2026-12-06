@@ -153,11 +153,12 @@ class MinLengthLogitsProcessor(LogitsProcessor):
 
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
-        vocab_tensor = torch.arange(scores.shape[-1], device=scores.device)
-        eos_token_mask = torch.isin(vocab_tensor, self.eos_token_id)
+        if input_ids.shape[-1] >= self.min_length or self.eos_token_id.numel() == 0:
+            return scores
+        if self.eos_token_id.device != scores.device:
+            self.eos_token_id = self.eos_token_id.to(scores.device)
         scores_processed = scores.clone()
-        if input_ids.shape[-1] < self.min_length:
-            scores_processed = torch.where(eos_token_mask, -math.inf, scores)
+        scores_processed[..., self.eos_token_id] = -math.inf
         return scores_processed
 
 
@@ -226,12 +227,12 @@ class MinNewTokensLengthLogitsProcessor(LogitsProcessor):
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
         new_tokens_length = input_ids.shape[-1] - self.prompt_length_to_skip
+        if new_tokens_length >= self.min_new_tokens or self.eos_token_id.numel() == 0:
+            return scores
+        if self.eos_token_id.device != scores.device:
+            self.eos_token_id = self.eos_token_id.to(scores.device)
         scores_processed = scores.clone()
-        vocab_tensor = torch.arange(scores.shape[-1], device=scores.device)
-        eos_token_mask = torch.isin(vocab_tensor, self.eos_token_id)
-        if new_tokens_length < self.min_new_tokens:
-            scores_processed = torch.where(eos_token_mask, -math.inf, scores)
-
+        scores_processed[..., self.eos_token_id] = -math.inf
         return scores_processed
 
 
@@ -1893,7 +1894,7 @@ class SuppressTokensAtBeginLogitsProcessor(LogitsProcessor):
     """
 
     def __init__(self, begin_suppress_tokens, begin_index, device: str = "cpu"):
-        self.begin_suppress_tokens = torch.tensor(list(begin_suppress_tokens), device=device)
+        self.begin_suppress_tokens = torch.tensor(list(begin_suppress_tokens), dtype=torch.long, device=device)
         self.begin_index = begin_index
 
     def set_begin_index(self, begin_index):
@@ -1901,12 +1902,12 @@ class SuppressTokensAtBeginLogitsProcessor(LogitsProcessor):
 
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
-        vocab_tensor = torch.arange(scores.shape[-1], device=scores.device)
-        suppress_token_mask = torch.isin(vocab_tensor, self.begin_suppress_tokens.to(scores.device))
-        scores_processed = scores
-        if input_ids.shape[-1] == self.begin_index:
-            scores_processed = torch.where(suppress_token_mask, -float("inf"), scores)
-
+        if input_ids.shape[-1] != self.begin_index or self.begin_suppress_tokens.numel() == 0:
+            return scores
+        if self.begin_suppress_tokens.device != scores.device:
+            self.begin_suppress_tokens = self.begin_suppress_tokens.to(scores.device)
+        scores_processed = scores.clone()
+        scores_processed[..., self.begin_suppress_tokens] = -float("inf")
         return scores_processed
 
 
@@ -1940,14 +1941,17 @@ class SuppressTokensLogitsProcessor(LogitsProcessor):
     """
 
     def __init__(self, suppress_tokens, device: str = "cpu"):
-        self.suppress_tokens = torch.tensor(list(suppress_tokens), device=device)
+        self.suppress_tokens = torch.tensor(list(suppress_tokens), dtype=torch.long, device=device)
 
     @add_start_docstrings(LOGITS_PROCESSOR_INPUTS_DOCSTRING)
     def __call__(self, input_ids: torch.LongTensor, scores: torch.Tensor) -> torch.Tensor:
-        vocab_tensor = torch.arange(scores.shape[-1], device=scores.device)
-        suppress_token_mask = torch.isin(vocab_tensor, self.suppress_tokens.to(scores.device))
-        scores = torch.where(suppress_token_mask, -float("inf"), scores)
-        return scores
+        if self.suppress_tokens.numel() == 0:
+            return scores
+        if self.suppress_tokens.device != scores.device:
+            self.suppress_tokens = self.suppress_tokens.to(scores.device)
+        scores_processed = scores.clone()
+        scores_processed[..., self.suppress_tokens] = -float("inf")
+        return scores_processed
 
 
 class WhisperTimeStampLogitsProcessor(LogitsProcessor):
