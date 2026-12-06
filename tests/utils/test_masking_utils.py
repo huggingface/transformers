@@ -31,6 +31,7 @@ if is_torch_available():
     from transformers import DynamicCache, LlamaConfig, Qwen3NextConfig, StaticCache
     from transformers.cache_utils import DynamicSlidingWindowLayer
     from transformers.masking_utils import (
+        add_offsets_to_mask_function,
         create_bidirectional_mask,
         create_causal_mask,
         create_chunked_causal_mask,
@@ -178,6 +179,17 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         )
         # cannot be skipped under compile, should result into a triu mask
         self.assertTrue(torch.equal(~torch.ones(*causal_mask.shape).triu(diagonal=1).bool(), causal_mask))
+
+    def test_offsets_are_snapshotted_in_mask_function(self):
+        """
+        Flex attention evaluates the mask function lazily, while a static cache updates its position counter in place
+        (it is passed as `q_offset`). The mask must keep the offset it was created with.
+        """
+        counter = torch.tensor(2)
+        mask_function = add_offsets_to_mask_function(lambda b, h, q, kv: kv <= q, counter, 0)
+        counter.add_(1)  # the layer's cache update, happening before the mask is evaluated
+        q_idx, kv_idx = torch.tensor(0), torch.tensor(3)
+        self.assertFalse(mask_function(0, 0, q_idx, kv_idx).item())  # q=2, kv=3 -> masked
 
     @require_torch_greater_or_equal("2.14")
     def test_mask_skip_without_padding_mask_under_compile(self):
