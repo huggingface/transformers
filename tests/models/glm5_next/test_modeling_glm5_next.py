@@ -21,6 +21,7 @@ import pytest
 from safetensors.torch import load_file
 
 from transformers import (
+    DataCollatorWithFlattening,
     Glm5NextConfig,
     Glm5NextForConditionalGeneration,
     Glm5NextModel,
@@ -29,6 +30,8 @@ from transformers import (
 )
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextLinearAttention
 from transformers.testing_utils import (
+    require_causal_conv1d,
+    require_flash_linear_attention,
     require_torch,
     require_torch_accelerator,
     skip_tpu,
@@ -404,6 +407,31 @@ class Glm5NextModelTest(VLMModelTest, unittest.TestCase):
         for name, parameter in layer.named_parameters():
             self.assertIsNotNone(parameter.grad, f"missing gradient for `{name}`")
             self.assertTrue(torch.isfinite(parameter.grad).all(), f"non-finite gradient for `{name}`")
+
+    @require_causal_conv1d
+    @require_flash_linear_attention
+    @require_torch_accelerator
+    def test_padding_free_sequences_do_not_see_each_other(self):
+        """
+        Tests that a sequence packed by `DataCollatorWithFlattening` after two different sequences gives the same logits:
+        the linear attention layers must not carry their recurrent state from one sequence to the next.
+        """
+        config = self.model_tester.get_config()
+        model = Glm5NextForConditionalGeneration(config).to(torch_device).eval()
+        data_collator = DataCollatorWithFlattening(
+            return_tensors="pt", return_seq_idx=True, return_flash_attn_kwargs=True
+        )
+        sequence = [17, 18, 19, 20, 21]
+
+        logits = []
+        for prefix in ([10, 11, 12, 13, 14, 15, 16], [22, 23, 24, 25, 26, 27, 28]):
+            padding_free_batch = {
+                key: value.to(torch_device) if torch.is_tensor(value) else value
+                for key, value in data_collator([{"input_ids": prefix}, {"input_ids": sequence}]).items()
+            }
+            with torch.no_grad():
+                logits.append(model(**padding_free_batch, use_cache=False).logits[0, len(prefix) :])
+        torch.testing.assert_close(logits[0], logits[1])
 
     @unittest.skip("MLA creates different head dims which avoids invoking the FA backend")
     def test_sdpa_can_dispatch_on_flash(self):
