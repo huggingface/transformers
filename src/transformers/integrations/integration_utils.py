@@ -1364,7 +1364,10 @@ class MLflowCallback(TrainerCallback):
             else:
                 logger.debug(f"MLflow tracking URI is set to {self._ml_flow.get_tracking_uri()}")
 
-            if self._ml_flow.active_run() is None or self._nested_run or self._run_id:
+            active_run = self._ml_flow.active_run()
+            # The caller already resumed MLFLOW_RUN_ID: log to it instead of starting it again.
+            resumed = self._run_id is not None and active_run is not None and active_run.info.run_id == self._run_id
+            if active_run is None or self._nested_run or (self._run_id and not resumed):
                 if self._experiment_name:
                     # Use of set_experiment() ensure that Experiment is created if not exists
                     self._ml_flow.set_experiment(self._experiment_name)
