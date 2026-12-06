@@ -21,6 +21,7 @@ import os
 import sys
 import time
 import traceback
+import unittest
 from datetime import timedelta
 from multiprocessing.connection import wait
 
@@ -182,6 +183,12 @@ def run_distributed(world_size: int, backend: str | None = None):
 
     def decorator(func):
         def wrapper(*args, **kwargs):
+            # Each rank uses its own device (see `_set_rank_device`)
+            device_type = _get_distributed_device_type()
+            if device_type != "cpu" and backend != "gloo" and torch.accelerator.device_count() < world_size:
+                raise unittest.SkipTest(
+                    f"{world_size} ranks need {world_size} {device_type} devices, found {torch.accelerator.device_count()}"
+                )
             workers = WorkerGroup.get_or_start(world_size, backend)
             try:
                 workers.run_test(func, *args, **kwargs)
