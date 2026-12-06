@@ -27,6 +27,7 @@ from transformers import (
     is_torch_available,
     set_seed,
 )
+from transformers.distributed.parallel_utils import _get_parameter_plan
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 from transformers.testing_utils import (
     Expectations,
@@ -37,6 +38,7 @@ from transformers.testing_utils import (
 )
 
 from ...test_modeling_common import floats_tensor, ids_tensor
+from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -125,8 +127,20 @@ class Qwen3VLVisionText2TextModelTester(VLMModelTester):
 
 
 @require_torch
-class Qwen3VLModelTest(VLMModelTest, unittest.TestCase):
+class Qwen3VLModelTest(VLMModelTest, TensorParallelTesterMixin, unittest.TestCase):
     model_tester_class = Qwen3VLVisionText2TextModelTester
+
+    def test_tp_plan_shards_decoder_layers(self):
+        """The text decoder's projections must have TP rules; otherwise `tp_plan="auto"` replicates every layer."""
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Qwen3VLForConditionalGeneration(config)
+        layer = "model.language_model.layers.0"
+        for proj in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                     "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):  # fmt: skip
+            self.assertIsNotNone(
+                _get_parameter_plan(f"{layer}.{proj}.weight", model.tp_plan, is_weight=True),
+                f"`{layer}.{proj}` has no tensor parallel rule",
+            )
 
     @pytest.mark.xfail(reason="This architecture seems to not compute gradients for some layer.")
     def test_training_gradient_checkpointing(self):
