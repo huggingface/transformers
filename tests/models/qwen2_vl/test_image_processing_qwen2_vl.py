@@ -16,6 +16,7 @@ import itertools
 import json
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
@@ -249,6 +250,52 @@ class Qwen2VLImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             process_out = image_processor_loaded(image_inputs, return_tensors="pt")
             expected_output_video_shape = [112, 1176]
             self.assertListEqual(list(process_out.pixel_values.shape), expected_output_video_shape)
+
+    def test_from_pretrained_size_override(self):
+        min_pixels = 3136
+        max_pixels = 12845056
+        requested_size = {"shortest_edge": 3136, "longest_edge": 3136}
+        image = Image.new("RGB", (800, 600))
+
+        for image_processing_class in self.image_processing_classes.values():
+            image_processing = image_processing_class(**self.image_processor_dict)
+            with tempfile.TemporaryDirectory() as tmpdirname:
+                image_processing.save_pretrained(tmpdirname)
+
+                config_path = Path(tmpdirname) / "preprocessor_config.json"
+                config = json.loads(config_path.read_text())
+                config.pop("size")
+                config["min_pixels"] = min_pixels
+                config["max_pixels"] = max_pixels
+                config_path.write_text(json.dumps(config))
+
+                config_snapshot = json.dumps(config, sort_keys=True)
+                image_processing_class.from_dict(config, size=requested_size.copy())
+                self.assertEqual(json.dumps(config, sort_keys=True), config_snapshot)
+
+                image_processor_loaded = image_processing_class.from_pretrained(tmpdirname)
+                self.assertEqual(
+                    dict(image_processor_loaded.size),
+                    {"shortest_edge": min_pixels, "longest_edge": max_pixels},
+                )
+
+                image_processor_with_override = image_processing_class.from_pretrained(
+                    tmpdirname, size=requested_size.copy()
+                )
+                legacy_override_cases = (
+                    ({"min_pixels": 1568}, {"shortest_edge": 1568, "longest_edge": 3136}),
+                    ({"max_pixels": 6272}, {"shortest_edge": 3136, "longest_edge": 6272}),
+                )
+                for legacy_kwargs, expected_size in legacy_override_cases:
+                    image_processor_with_legacy_override = image_processing_class.from_pretrained(
+                        tmpdirname, size=requested_size.copy(), **legacy_kwargs
+                    )
+                    self.assertEqual(dict(image_processor_with_legacy_override.size), expected_size)
+
+            self.assertEqual(dict(image_processor_with_override.size), requested_size)
+            process_out = image_processor_with_override(image, return_tensors="pt")
+            self.assertEqual(process_out.image_grid_thw.tolist(), [[1, 2, 4]])
+            self.assertEqual(tuple(process_out.pixel_values.shape), (8, 1176))
 
     def test_custom_pixels(self):
         pixel_choices = frozenset(itertools.product((100, 150, 200, 20000), (100, 150, 200, 20000)))

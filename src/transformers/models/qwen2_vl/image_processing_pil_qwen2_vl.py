@@ -16,6 +16,7 @@
 import math
 import warnings
 from collections.abc import Iterable
+from typing import Any
 
 import numpy as np
 
@@ -112,6 +113,15 @@ class Qwen2VLImageProcessorPil(PilBackend):
             size["longest_edge"] = max_pixels
             size.pop("max_pixels", None)
         super().__init__(size=size, **kwargs)
+
+    @classmethod
+    def from_dict(cls, image_processor_dict: dict[str, Any], **kwargs):
+        image_processor_dict = image_processor_dict.copy()
+        if kwargs.get("size") is not None:
+            for key in ("min_pixels", "max_pixels"):
+                if key not in kwargs:
+                    image_processor_dict.pop(key, None)
+        return super().from_dict(image_processor_dict, **kwargs)
 
     def _standardize_kwargs(
         self,
