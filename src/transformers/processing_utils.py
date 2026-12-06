@@ -64,6 +64,7 @@ from .utils import (
     direct_transformers_import,
     hf_api,
     is_torch_available,
+    is_torch_tensor,
     is_torchcodec_greater_or_equal,
     is_torchcodec_usable,
     list_repo_templates,
@@ -2659,14 +2660,22 @@ class ProcessorMixin(PushToHubMixin):
         if tokenized text was truncated, leading to issues in model code.
         """
         input_ids = text_inputs["input_ids"]
-        if hasattr(input_ids, "tolist"):
+        is_tensor_or_array = is_torch_tensor(input_ids) or isinstance(input_ids, np.ndarray)
+        if not is_tensor_or_array and hasattr(input_ids, "tolist"):
             input_ids = input_ids.tolist()
         for modality in modalities:
             token_str = getattr(self, f"{modality}_token", None)
             token_id = getattr(self, f"{modality}_token_id", None)
             if token_str is not None and token_id is not None:
-                ids_count = [list(ids).count(token_id) for ids in input_ids]
-                text_count = [len(re.findall(_UNMARKED + re.escape(token_str), sample)) for sample in text]
+                if is_tensor_or_array:
+                    ids_count = (input_ids == token_id).sum(-1).tolist()
+                else:
+                    ids_count = [
+                        ids.count(token_id) if isinstance(ids, list) else list(ids).count(token_id)
+                        for ids in input_ids
+                    ]
+                pattern = re.compile(_UNMARKED + re.escape(token_str))
+                text_count = [len(pattern.findall(sample)) for sample in text]
 
                 if ids_count != text_count:
                     raise ValueError(
