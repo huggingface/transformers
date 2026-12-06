@@ -138,12 +138,19 @@ class BagelModelTest(VLMModelTest, unittest.TestCase):
 @require_torch_accelerator
 class BagelForConditionalGenerationIntegrationTest(unittest.TestCase):
     model_id = "ByteDance-Seed/BAGEL-7B-MoT"
+    # TODO: drop once https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT/discussions/29 (processor, chat template,
+    # generation config) is merged
+    revision = "refs/pr/29"
 
     @classmethod
     def setUpClass(cls):
-        cls.processor = AutoProcessor.from_pretrained(cls.model_id)
+        cls.processor = AutoProcessor.from_pretrained(cls.model_id, revision=cls.revision)
         cls.model, cls.loading_info = BagelForConditionalGeneration.from_pretrained(
-            cls.model_id, dtype=torch.bfloat16, device_map=torch_device, output_loading_info=True
+            cls.model_id,
+            revision=cls.revision,
+            dtype=torch.bfloat16,
+            device_map=torch_device,
+            output_loading_info=True,
         )
 
     @classmethod
@@ -173,8 +180,7 @@ class BagelForConditionalGenerationIntegrationTest(unittest.TestCase):
             messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
         ).to(torch_device)
 
-        # BAGEL decodes greedily without a repetition penalty (the Hub generation config is Qwen's)
-        output = self.model.generate(**inputs, max_new_tokens=30, do_sample=False, repetition_penalty=1.0)
+        output = self.model.generate(**inputs, max_new_tokens=30, do_sample=False)
         generated_text = self.processor.decode(output[0, inputs.input_ids.shape[1] :], skip_special_tokens=True)
         # Same text as the original BAGEL `chat()` (bf16, 2x T4)
         expected_text = Expectations(
