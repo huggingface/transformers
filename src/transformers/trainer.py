@@ -1932,6 +1932,10 @@ class Trainer:
             for i, inputs in enumerate(batch_samples):
                 step += 1
                 do_sync_step = (step + 1) % self.args.gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch
+                # A dataloader without a length can run out in the middle of an accumulation window. Step on
+                # its last batch so the leftover gradients are not carried over into the next epoch.
+                if len(batch_samples) < num_batches and i == len(batch_samples) - 1:
+                    do_sync_step = True
                 # Since we perform prefetching, we need to manually set sync_gradients
                 self.accelerator.gradient_state._set_sync_gradients(do_sync_step)
 
