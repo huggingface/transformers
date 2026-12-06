@@ -164,13 +164,6 @@ class Nemotron3_5TranscribeForConditionalGenerationModelTest(ALMModelTest, unitt
     def test_num_layers_is_small(self):
         pass
 
-    @unittest.skip(
-        reason="As AudioFlamingo3: the audio embeddings replace the audio tokens of `input_ids`, an `inputs_embeds` "
-        "input without `input_ids` gets no audio."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
-
     # TODO: @eustlb, unskip once `revert_weight_conversion` lets a root converter win over a scoped sub-model converter
     # targeting the same parameter on save
     @unittest.skip(

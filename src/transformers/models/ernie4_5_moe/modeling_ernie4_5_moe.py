@@ -123,6 +123,7 @@ class Ernie4_5_MoeRotaryEmbedding(nn.Module):
         cos = emb.cos() * self.attention_scaling
         sin = emb.sin() * self.attention_scaling
 
+        # diff from parent: return float32, don't cast to x.dtype
         # keeping it in full precision
         return cos, sin
 
@@ -456,9 +457,10 @@ class Ernie4_5_MoePreTrainedModel(PreTrainedModel):
         "hidden_states": Ernie4_5_MoeDecoderLayer,
         "attentions": Ernie4_5_MoeAttention,
     }
-    # Not supporting multi-token prediction (MTP) atm
     _keys_to_ignore_on_load_unexpected = ["mtp"]
-    _keep_in_fp32_modules_strict = ["gate.weight", "moe_statics"]
+    # The final norm is also the post-norm of the MTP layer
+    _keys_shared_with_mtp = [r"^model\.norm\.weight$"]
+    _keep_in_fp32_modules_strict = ["gate.weight", "e_score_correction_bias"]
 
     def _init_weights(self, module):
         super()._init_weights(module)
