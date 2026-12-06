@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from .axk1 import *
     from .axk2 import *
     from .aya_vision import *
+    from .bagel import *
     from .bailing_hybrid import *
     from .bamba import *
     from .bark import *
