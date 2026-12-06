@@ -151,6 +151,11 @@ class DbrxConfig(PreTrainedConfig):
         # The experts read/write hidden states, so `ffn_config.hidden_size` must mirror the model's `hidden_size`.
         self.ffn_config.hidden_size = self.d_model
         self.num_key_value_heads = self.attn_config.kv_n_heads
+        if (
+            "rope_theta" not in kwargs
+            and (attn_rope_theta := getattr(self.attn_config, "rope_theta", None)) is not None
+        ):
+            kwargs["rope_theta"] = attn_rope_theta
         super().__post_init__(**kwargs)
 
     def validate_architecture(self):

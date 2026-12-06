@@ -99,6 +99,46 @@ class DbrxModelTest(CausalLMModelTest, unittest.TestCase):
     def test_disk_offload_bin(self):
         pass
 
+    def test_attn_config_rope_theta_sets_rope_parameters(self):
+        from transformers import DbrxConfig
+        from transformers.models.dbrx.modeling_dbrx import DbrxRotaryEmbedding
+
+        config = DbrxConfig(
+            d_model=64,
+            n_heads=4,
+            n_layers=1,
+            vocab_size=128,
+            attn_config={"kv_n_heads": 2, "rope_theta": 500000},
+        )
+        self.assertEqual(config.rope_parameters["rope_theta"], 500000)
+
+        rotary_emb = DbrxRotaryEmbedding(config)
+        dim = config.d_model // config.n_heads
+        expected_inv_freq = 1.0 / (500000.0 ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+        torch.testing.assert_close(rotary_emb.inv_freq.float(), expected_inv_freq)
+
+        # Explicit rope_parameters takes precedence over attn_config.rope_theta.
+        override_config = DbrxConfig(
+            d_model=64,
+            n_heads=4,
+            n_layers=1,
+            vocab_size=128,
+            attn_config={"kv_n_heads": 2, "rope_theta": 500000},
+            rope_parameters={"rope_type": "default", "rope_theta": 250000.0},
+        )
+        self.assertEqual(override_config.rope_parameters["rope_theta"], 250000.0)
+
+        # Explicit top-level rope_theta takes precedence over attn_config.rope_theta.
+        top_level_config = DbrxConfig(
+            d_model=64,
+            n_heads=4,
+            n_layers=1,
+            vocab_size=128,
+            attn_config={"kv_n_heads": 2, "rope_theta": 500000},
+            rope_theta=123456.0,
+        )
+        self.assertEqual(top_level_config.rope_parameters["rope_theta"], 123456.0)
+
 
 @require_torch
 class DbrxModelIntegrationTest(unittest.TestCase):
