@@ -6134,6 +6134,34 @@ class GenerationIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(torch.equal(greedy, assisted))
 
+    @parameterized.expand([0, 1])
+    def test_assisted_decoding_rejection_after_heuristic_growth(self, num_accepted: int):
+        torch.manual_seed(0)
+        config = Mamba2Config(
+            vocab_size=64, hidden_size=32, state_size=8, num_hidden_layers=2, head_dim=8, num_heads=8
+        )
+        model = Mamba2ForCausalLM(config).to(torch_device).eval()
+        assistant_config = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2)
+        assistant_model = LlamaForCausalLM(assistant_config).to(torch_device).eval()
+        assistant_model.generation_config.num_assistant_tokens = 2
+        assistant_model.generation_config.num_assistant_tokens_schedule = "heuristic"
+        assistant_model.generation_config.assistant_confidence_threshold = 0.0
+
+        # The bias makes both models continue the prompt with 11, 12, 13 (and 14 if one candidate is accepted), so the
+        # first round accepts its 2 candidates and the schedule drafts 4 in the next one, where the models disagree after
+        # the biased tokens
+        input_ids = torch.tensor([[4, 5, 6, 7, 8, 9, 10]], device=torch_device)
+        kwargs = {
+            "max_new_tokens": 8,
+            "do_sample": False,
+            "sequence_bias": {(token, token + 1): 100.0 for token in range(10, 13 + num_accepted)},
+            "output_logits": True,
+            "return_dict_in_generate": True,
+        }
+        greedy = model.generate(input_ids, **kwargs)
+        assisted = model.generate(input_ids, assistant_model=assistant_model, **kwargs)
+        torch.testing.assert_close(torch.stack(assisted.logits), torch.stack(greedy.logits))
+
 
 @require_torch
 class TokenHealingTestCase(unittest.TestCase):
