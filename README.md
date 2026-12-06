@@ -72,26 +72,51 @@ Transformers is the model-definition framework for machine learning models in te
 
 Training frameworks, inference engines, and local runtimes build on that definition instead of writing their own. Transformers adds new architectures as they're released and matches each one to its original results, so those tools get each new model as soon as it's added.
 
+
 <table>
 <tr>
-<td>
-<a href="https://huggingface.co/docs/transformers/community_integrations/unsloth"><img src="https://cdn.jsdelivr.net/gh/selfhst/icons/webp/unsloth.webp" alt="Unsloth" width="32" height="32"></a><br>
+<td align="center">
+<a href="https://huggingface.co/docs/transformers/community_integrations/unsloth">
+<img src="https://cdn.jsdelivr.net/gh/selfhst/icons/webp/unsloth.webp" alt="Unsloth" width="32" height="32">
+</a><br>
 Fine-tune with less memory. Unsloth trains LLMs in 4-bit, 8-bit, and 16-bit precision with custom kernels.
 </td>
-<td>
-<a href="https://huggingface.co/docs/transformers/community_integrations/vllm"><img src="https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/vllm.svg" alt="vLLM" width="40" height="40"></a><br>
+
+<td align="center">
+<a href="https://huggingface.co/docs/transformers/community_integrations/vllm">
+<img src="https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/vllm.svg" alt="vLLM" width="40" height="40">
+</a><br>
 Serve LLMs at scale. vLLM batches requests continuously and keeps KV cache memory compact with PagedAttention.
 </td>
-<td>
-<a href="https://huggingface.co/docs/transformers/community_integrations/sglang"><img src="https://www.sglang.io/images/logo.png" alt="SGLang" width="80" height="24"></a><br>
+
+<td align="center">
+<a href="https://huggingface.co/docs/transformers/community_integrations/sglang">
+<img src="https://www.sglang.io/images/logo.png" alt="SGLang" width="80" height="24">
+</a><br>
 Serve LLMs with low latency. SGLang is a high-throughput inference engine with a frontend language for agentic workflows.
 </td>
-<td>
-<a href="https://huggingface.co/docs/transformers/community_integrations/llama_cpp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/selfhst/icons/svg/llama-cpp-light.svg"><img src="https://cdn.jsdelivr.net/gh/selfhst/icons/svg/llama-cpp.svg" alt="llama.cpp" width="28" height="28"></picture></a><br>
+
+<td align="center">
+<a href="https://huggingface.co/docs/transformers/community_integrations/llama_cpp">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/selfhst/icons/svg/llama-cpp-light.svg">
+<img src="https://cdn.jsdelivr.net/gh/selfhst/icons/svg/llama-cpp.svg" alt="llama.cpp" width="28" height="28">
+</picture>
+</a><br>
 Run LLMs locally without Python. llama.cpp is a C/C++ inference engine that runs quantized models in the GGUF format.
+</td>
+
+<td align="center">
+<a href="https://github.com/HardikYerne">
+<img src="https://avatars.githubusercontent.com/u/205458896?v=4" alt="Hardik Yerne" width="80" height="80">
+<br>
+<b>Hardik Yerne</b>
+</a><br>
+Contributor to Hugging Face Transformers.
 </td>
 </tr>
 </table>
+
 
 Transformers standardizes how every model is written, so hundreds of architectures share one structure. Each model is one file that reads from top to bottom and stays simple without giving up performance. An improvement made once reaches every architecture, so if you find one, [contribute it](./contributing).
 
