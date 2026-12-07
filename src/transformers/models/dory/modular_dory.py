@@ -60,11 +60,11 @@ class DoryL2Norm(Llama4TextWeightlessRMSNorm):
 
 
 class DoryRotaryEmbedding(Gemma3RotaryEmbedding):
-    def __init__(self, config: DoryConfig, device=None):
+    def __init__(self, config: DoryConfig):
         super().__init__(config)
 
     def compute_default_rope_parameters(
-        config: DoryConfig, device=None, layer_type: str | None = None, **kwargs
+        config: DoryConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         return super().compute_default_rope_parameters(config, layer_type)
 

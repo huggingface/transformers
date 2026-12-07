@@ -66,7 +66,8 @@ class Qwen4TextModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = Qwen4TextModelTester
     # QSA indexer parameters are trained through a separate objective rather than the causal-LM loss.
     test_all_params_have_gradient = False
-    test_torch_exportable = False  # QSA index selection has data-dependent control flow
+    is_compression_based = True
+    test_torch_exportable = False  # TODO(vasqu): Needs investigation on what fails
 
     def _get_conv_state_shape(self, batch_size: int, config):
         conv_channels = (
@@ -125,18 +126,6 @@ class Qwen4TextModelTest(CausalLMModelTest, unittest.TestCase):
             with torch.no_grad():
                 hidden_states = model(**inputs_dict).hidden_states
             self.assertListEqual([state.shape for state in hidden_states], expected_shapes)
-
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
-    @unittest.skip("Indexer always forces a mask under SDPA")
-    def test_sdpa_can_dispatch_on_flash(self):
-        pass
 
 
 class Qwen4VisionText2TextModelTester(VLMModelTester):
@@ -233,7 +222,8 @@ class Qwen4VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Qwen4VisionText2TextModelTester
     model_split_percents = [0.5, 0.8, 0.9]
     test_all_params_have_gradient = False
-    test_torch_exportable = False  # QSA index selection has data-dependent control flow
+    is_compression_based = True
+    test_torch_exportable = False  # TODO(vasqu): Needs investigation on what fails
 
     def prepare_config_and_inputs_for_generate(self, batch_size=2):
         config, inputs = super().prepare_config_and_inputs_for_generate(batch_size)
@@ -300,18 +290,6 @@ class Qwen4VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
                     output_hidden_states=True,
                 )
             self.assertListEqual([hidden_state.shape for hidden_state in outputs.hidden_states], expected_shapes)
-
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
-    @unittest.skip("Indexer always forces a mask under SDPA")
-    def test_sdpa_can_dispatch_on_flash(self):
-        pass
 
     def test_video_forward(self):
         config, inputs = self.model_tester.prepare_config_and_inputs_for_common()

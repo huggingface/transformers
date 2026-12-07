@@ -71,7 +71,6 @@ ALLOWED_ATTN_LAYER_TYPES = (
     "indexed_attention",  # For indexer-based attentions
     "compressed_sparse_attention",  # CSA, used in deepseek_v4
     "heavily_compressed_attention",  # HCA, used in deepseek_v4
-    "minimax_m3_sparse",  # lightning-index sparse attention, used in minimax_m3_vl
     "conv",
     "moe",  # for nemotron_h, which uses either attention, mamba or moe
     "hybrid",  # layers that combine attention + mamba/linear-attention-shaped states (zamba2, falcon_h1, zaya1)
@@ -96,6 +95,7 @@ _LEGACY_LAYER_TYPE_REMAP = {
     "attention": "full_attention",
     "deepseek_sparse_attention": "indexed_attention",  # for models with DSA indexer (GLM MoE DSA, DeepSeek V32, ...)
     "qwen_sparse_attention": "indexed_attention",  # QSA with block-compressed indexer keys (Qwen4-Exp)
+    "minimax_m3_sparse": "indexed_attention",  # Minimax lightning indexer (minimax m3 vl)
 }
 
 
@@ -1639,6 +1639,10 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         # In some models this is used to discriminate between MLP or MoE layers, but MTP layers always use MoE -> artifically set to 0
         if hasattr(text_config, "first_k_dense_replace"):
             text_config.first_k_dense_replace = 0
+
+        # Per-layer embedding (PLE) ids index the main decoder stack, MTP layers never have PLE (e.g. Qwen4)
+        if getattr(text_config, "ple_layer_ids", None):
+            text_config.ple_layer_ids = []
 
         # MTP uses independent per-layer overrides
         text_config.per_layer_config = getattr(text_config, "mtp_per_layer_config", None)
