@@ -363,7 +363,7 @@ class ParakeetEncoderSubsamplingConv2D(nn.Module):
         self.layers.append(
             nn.Conv2d(1, self.channels, kernel_size=self.kernel_size, stride=self.stride, padding=self.padding)
         )
-        self.layers.append(nn.ReLU())
+        self.layers.append(ACT2FN[config.subsampler_hidden_act])
         for i in range(self.num_layers - 1):
             # depthwise conv
             self.layers.append(
@@ -379,7 +379,7 @@ class ParakeetEncoderSubsamplingConv2D(nn.Module):
             # pointwise conv
             self.layers.append(nn.Conv2d(self.channels, self.channels, kernel_size=1))
             # activation
-            self.layers.append(nn.ReLU())
+            self.layers.append(ACT2FN[config.subsampler_hidden_act])
 
         out_length = config.num_mel_bins // (self.stride**self.num_layers)
         self.linear = nn.Linear(config.subsampling_conv_channels * out_length, config.hidden_size, bias=True)
