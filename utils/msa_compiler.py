@@ -204,17 +204,17 @@ def parse_msa(text: str) -> dict[str, MSABlock]:
                 pending_value_key = None
             continue
 
-        # Field with type annotation: name: type = value
-        m = re.match(r'^(\w+(?:\[\])?)\s*:\s*.+?\s*=\s*(.+)$', line)
+        # Field with type annotation: name: type = value  OR  name: type (no default, from config.json)
+        m = re.match(r'^(\w+(?:\[\])?)\s*:\s*(.+?)\s*$', line)
         if m and not in_forward and m.group(1) not in ('forward', 'init', '_init_weights'):
-            current.fields[m.group(1)] = m.group(2).strip()
-            pending_value_key = None
-            continue
-
-        # Field without type: name: value  (e.g. use_sliding_window: true)
-        m = re.match(r'^(\w+(?:\[\])?)\s*:\s*(.+)$', line)
-        if m and not in_forward and m.group(1) not in ('forward', 'init', '_init_weights'):
-            current.fields[m.group(1)] = m.group(2).strip()
+            val = m.group(2).strip()
+            # Check if there's a = value part
+            eq = re.search(r'\s*=\s*(.+)$', val)
+            if eq:
+                current.fields[m.group(1)] = eq.group(1).strip()
+            else:
+                # No default — value comes from config.json
+                current.fields[m.group(1)] = None  # None means "from config.json"
             pending_value_key = None
             continue
 
@@ -320,6 +320,8 @@ def _compile_field_init(fields: dict[str, str], init_add: list[str], init_del: l
     """Generate __init__ body lines (no leading indent)."""
     lines = []
     for name, expr in fields.items():
+        if expr is None:
+            continue  # value comes from config.json, no init needed
         if expr in ('true', 'True'):
             lines.append(f"self.{name} = True")
         elif expr in ('false', 'False'):
@@ -339,7 +341,7 @@ def _compile_field_init(fields: dict[str, str], init_add: list[str], init_del: l
     return '\n'.join(lines)
 
 
-def compile_module(block: MSABlock, base_class: type) -> type:
+def compile_module(block: MSABlock, base_class: type, config_defaults: dict | None = None) -> type:
     """Compile a single MSABlock into a Python class."""
     class_dict = {}
     class_dict['__module__'] = 'msa_compiled'
@@ -435,21 +437,41 @@ def compile_module(block: MSABlock, base_class: type) -> type:
     return new_class
 
 
-def compile_msa(source: str) -> dict[str, type]:
+def compile_msa(source: str, checkpoint: str | None = None) -> dict[str, type]:
     """Compile a .msa source string into a dict of class name -> class.
     
-    Pass a repo ID like "ModelAdders/msa-ergo-2.0" to fetch from hub,
-    or a file path to read locally, or the raw .msa text.
+    Args:
+        source: repo ID like "ModelAdders/msa-ergo-2.0", file path, or raw .msa text.
+        checkpoint: optional hub model ID to load config.json defaults from.
     """
     # Fetch if it's a hub repo
-    if '/' in source and not source.endswith('.msa') and not '\n' in source:
+    if '/' in source and not source.endswith('.msa') and '\n' not in source:
         from huggingface_hub import hf_hub_download
         path = hf_hub_download(source, 'ergo.msa', repo_type='model')
         with open(path) as f:
             source = f.read()
+        # Also try to load config.json from the same repo for defaults
+        if checkpoint is None:
+            try:
+                config_path = hf_hub_download(source, 'config.json', repo_type='model')
+                import json
+                with open(config_path) as f:
+                    checkpoint_config = json.load(f)
+            except Exception:
+                checkpoint_config = {}
+        else:
+            checkpoint_config = {}
     elif source.endswith('.msa'):
         with open(source) as f:
             source = f.read()
+        checkpoint_config = {}
+    else:
+        checkpoint_config = {}
+    
+    # If a separate checkpoint is specified, load its config.json
+    if checkpoint:
+        from transformers import AutoConfig
+        checkpoint_config = AutoConfig.from_pretrained(checkpoint).to_dict()
 
     blocks = parse_msa(source)
 
