@@ -212,8 +212,6 @@ class PagedAttentionCache:
         self._released_address: int | None = None  # the cache's address before it was released, None if not released
         self._release_lock = threading.Lock()  # needed to prevent two threads copying the cache at the same time
 
-        # Helper attribute: the cache capacity expressed in whole-model blocks
-        self.num_blocks = non_trash_bytes // bytes_per_block
         # Helper attributes for the scheduler
         self.read_cache_limit = self._infer_read_cache_limit()
         self.max_decode_fast_path_length = self._infer_max_decode_fast_path_length()
