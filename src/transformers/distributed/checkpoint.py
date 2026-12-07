@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections import deque
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -28,7 +28,6 @@ from ..utils import (
     is_torch_greater_or_equal,
     logging,
 )
-from ..utils.hub import convert_file_size_to_int
 from .utils import (
     _check_distributed_checkpointing_available,
     _distributed_barrier,
@@ -312,6 +311,33 @@ class _SafetensorsWriter:
                     _write_at(self._fds[filename], memoryview(previous_buffer.numpy()), offset + previous_local_offset)
 
 
+def _interleave_output_files(groups, weight_map, world_size):
+    """Order one group per rank per round, preferring distinct files and then larger groups."""
+    groups = sorted(groups, key=lambda group: sum(tensor.nbytes for tensor in group[1].values()), reverse=True)
+    pending = defaultdict(deque)
+    for index, (_, outputs) in enumerate(groups):
+        files = frozenset(weight_map[name] for name in outputs)
+        pending[files].append(index)
+
+    ordered = []
+    file_uses = Counter()
+
+    def priority(files):
+        # For a group spanning several files, consider its busiest file this round.
+        busiest = max((file_uses[filename] for filename in files), default=0)
+        return busiest, pending[files][0]
+
+    while pending:
+        if len(ordered) % world_size == 0:
+            file_uses.clear()
+        files = min(pending, key=priority)
+        ordered.append(groups[pending[files].popleft()])
+        file_uses.update(files)
+        if not pending[files]:
+            del pending[files]
+    return ordered
+
+
 def save_sharded_state_dict(
     model,
     state_dict: dict[str, torch.Tensor],
@@ -327,10 +353,9 @@ def save_sharded_state_dict(
 
     1. Each rank uses meta tensors to plan which output weights go in each file. When `save_original_format=True`,
        the plan accounts for the weights produced by reversing each conversion.
-    2. Assign whole conversion groups to ranks so that each rank writes a similar number of bytes. Multiple
-       ranks can write to different offsets in the same file.
-    3. All ranks gather each group's inputs in the same order. The owner reverts the group if needed and
-       submits the outputs to a background writer while the main thread continues gathering.
+    2. Assign one conversion group per rank per round, preferring distinct files and then larger groups.
+    3. All ranks gather each group in the same order. Its assigned rank reverts the conversion if needed
+       and submits all outputs to its background writer, even when they span multiple files.
 
     Returns the shard plan and a mapping from output weight names to filenames.
     """
@@ -367,42 +392,15 @@ def save_sharded_state_dict(
     for _, output_tensors in groups:
         meta_state_dict_to_save.update(to_meta(output_tensors))
 
-    # Compute the size of each file.
-    total_bytes = sum(tensor.nbytes for tensor in meta_state_dict_to_save.values())
-
-    # For large models, cap the target file size to spread writes across ranks.
-    file_size = min(
-        convert_file_size_to_int(max_shard_size),
-        max(-(-total_bytes // world_size), _MIN_CAPPED_FILE_BYTES),
-    )
     state_dict_split = split_torch_state_dict_into_shards(
-        meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=file_size
+        meta_state_dict_to_save, filename_pattern=filename_pattern, max_shard_size=max_shard_size
     )
     weight_map = state_dict_split.tensor_to_filename
     headers, locations = _plan_safetensors_files(
         state_dict_split.filename_to_tensors, meta_state_dict_to_save, metadata
     )
 
-    # Rank `r` owns the groups of the `r`-th of `world_size` slices of equal size of all the files laid end to end,
-    # cut between groups. A slice can end in the middle of a file, so two ranks can write the same file.
-    file_indices = {filename: index for index, filename in enumerate(headers)}
-    position = [
-        min((file_indices[locations[name][0]], locations[name][1]) for name in outputs) if outputs else (0, 0)
-        for _, outputs in groups
-    ]
-    # Each rank goes through its slice front to back, and the gathers go through all the slices at the same pace in
-    # bytes, so that every rank's writer always has work queued.
-    group_owner = [0] * len(groups)
-    order, queued_bytes = [], [0] * world_size
-    written_bytes, total_bytes = 0, max(total_bytes, 1)
-    for group_index in sorted(range(len(groups)), key=lambda i: position[i]):
-        group_bytes = sum(tensor.nbytes for tensor in groups[group_index][1].values())
-        owner = min(int((written_bytes + group_bytes / 2) * world_size / total_bytes), world_size - 1)
-        group_owner[group_index] = owner
-        order.append((queued_bytes[owner], owner, group_index))
-        queued_bytes[owner] += group_bytes
-        written_bytes += group_bytes
-    order = [group_index for _, _, group_index in sorted(order)]
+    groups = _interleave_output_files(groups, weight_map, world_size)
 
     # Every file is created with its header before any rank writes into it.
     fds = {
@@ -411,35 +409,27 @@ def save_sharded_state_dict(
         if index % world_size == rank
     }
     _distributed_barrier()
-    for group_index, (_, outputs) in enumerate(groups):
-        if group_owner[group_index] != rank:
-            continue
+    for _, outputs in groups[rank::world_size]:
         for filename in {weight_map[name] for name in outputs} - fds.keys():
             fds[filename] = os.open(os.path.join(save_directory, filename), os.O_WRONLY | getattr(os, "O_BINARY", 0))
     device = next((tensor.device for tensor in state_dict.values()), torch.device("cpu"))
     writer = _SafetensorsWriter(fds, locations, device)
     try:
         with torch.no_grad():
-            for group_index in order:
-                owner = group_owner[group_index]
+            for index, (input_names, _) in enumerate(groups):
+                owns_output = index % world_size == rank
                 tensors = {}
-                input_names, planned = groups[group_index]
                 for name in input_names:
                     tensor = state_dict[name]
                     # Collective: every rank must gather, even if it does not own the group.
                     if is_dtensor(tensor):
                         tensor = tensor.full_tensor()
-                    if owner == rank:
+                    if owns_output:
                         tensors[name] = tensor.detach()
-                if owner != rank:
+                    del tensor
+                if not owns_output:
                     continue
                 outputs = revert(tensors)
-                if {name: (t.shape, t.dtype) for name, t in outputs.items()} != {
-                    name: (t.shape, t.dtype) for name, t in planned.items()
-                }:
-                    raise RuntimeError(
-                        f"The weights reverted from {input_names} do not match the ones planned on meta tensors."
-                    )
                 for name, tensor in outputs.items():
                     writer.submit(name, tensor)
                 del tensors, outputs

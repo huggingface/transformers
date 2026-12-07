@@ -43,6 +43,7 @@ if is_torch_available():
     from transformers.distributed import DistributedConfig
     from transformers.distributed.checkpoint import (
         _create_safetensors_file,
+        _interleave_output_files,
         _load_model_checkpoint_distributed,
         _SafetensorsWriter,
         consolidate_distributed_checkpoint,
@@ -110,7 +111,15 @@ def _test_save_sharded_model_files(rank, directory, source_config, max_shard_siz
         model = MixtralForCausalLM.from_pretrained(
             f"{directory}/seed", distributed_config=DistributedConfig(**source_config)
         )
-        model.save_pretrained(f"{directory}/saved", max_shard_size=max_shard_size)
+        if max_shard_size == "50GB":
+            # Every rank writes part of the same file.
+            with patch.object(
+                _SafetensorsWriter, "submit", autospec=True, side_effect=_SafetensorsWriter.submit
+            ) as submit:
+                model.save_pretrained(f"{directory}/saved", max_shard_size=max_shard_size)
+                submit.assert_called()
+        else:
+            model.save_pretrained(f"{directory}/saved", max_shard_size=max_shard_size)
 
 
 def _test_save_one_file_per_rank(rank, directory, source_config):
@@ -257,6 +266,18 @@ def _test_optimizer_checkpoint(rank, directory):
 
 
 class SafetensorsWriterTest(unittest.TestCase):
+    @require_torch
+    def test_interleave_output_files(self):
+        # The largest group writes both A and B. Rank 1 can write C without sharing either file.
+        outputs = [("a1", "b1"), ("b2",), ("b3",), ("c1",), ("a2",)]
+        groups = [
+            ([index], {name: torch.empty(10 - index, device="meta") for name in names})
+            for index, names in enumerate(outputs)
+        ]
+        weight_map = {name: name[0] for names in outputs for name in names}
+        ordered = _interleave_output_files(groups, weight_map, world_size=2)
+        self.assertEqual([inputs[0] for inputs, _ in ordered], [0, 3, 1, 4, 2])
+
     @require_torch_gpu
     @require_torch_greater_or_equal("2.7")
     def test_reuse_pinned_buffers(self):
