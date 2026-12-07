@@ -72,7 +72,7 @@ class DeepseekV41RMSNorm(nn.Module):
 class DeepseekV41RotaryEmbedding(nn.Module):
     """Interleaved RoPE with separate main and compression frequencies."""
 
-    def __init__(self, config: DeepseekV41Config, device=None):
+    def __init__(self, config: DeepseekV41Config):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -86,14 +86,14 @@ class DeepseekV41RotaryEmbedding(nn.Module):
             rope_init_fn = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            inv_freq, attention_scaling = rope_init_fn(config, device, layer_type=layer_type)
-            setattr(self, f"{layer_type}_inv_freq", nn.Buffer(inv_freq, persistent=False))
-            setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(inv_freq.clone(), persistent=False))
-            setattr(self, f"{layer_type}_attention_scaling", attention_scaling)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, layer_type=layer_type)
+            setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
+            setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
+            setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: DeepseekV41Config, device=None, layer_type: str | None = None, **kwargs
+        config: DeepseekV41Config, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -117,10 +117,10 @@ class DeepseekV41RotaryEmbedding(nn.Module):
 
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
-    def forward(self, x, position_ids, layer_type=None):
+    def forward(self, x, position_ids, layer_type):
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
         freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
@@ -1111,7 +1111,13 @@ class DeepseekV41PLELayer(nn.Module):
     def forward(
         self, hidden_streams: torch.Tensor, hash_ids: torch.Tensor, token_mask: torch.Tensor | None = None
     ) -> torch.Tensor:
-        key_value = self.kv_proj(self.ngram_embedding(hash_ids).flatten(-2).to(hidden_streams.dtype))
+        # The table can be left out of the device map (see `_no_placement_params`), so we take the ids to the
+        # table and only bring the rows back. An offloaded table is on `meta` until its hook loads it, and that
+        # hook moves the ids itself.
+        table_device = self.ngram_embedding.weight.device
+        table_device = table_device if table_device.type != "meta" else None
+        rows = self.ngram_embedding(hash_ids.to(table_device)).to(hidden_streams.device)
+        key_value = self.kv_proj(rows.flatten(-2).to(hidden_streams.dtype))
         key, value = key_value.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
         streams = hidden_streams.float()
@@ -1368,6 +1374,10 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
     input_modalities = ("image", "text")
     supports_gradient_checkpointing = True
     _no_split_modules = ["DeepseekV41DecoderLayer", "DeepseekV41VisionLayer"]
+    # The Engram tables are ~100 GB each in FP8, and a decoder layer cannot be split. So when a table's layer
+    # does not fit on an empty card, the device map leaves the table (and the scales of an FP8 one) out rather
+    # than sending that layer and every later one to the CPU. A table that is left out stays in CPU memory.
+    _no_placement_params = ["ple.ngram_embedding.weight", "ple.ngram_embedding.weight_scale"]
     # Eager only, for the same reasons as DeepSeek-V4: the head dim of 512 is above what FlashAttention
     # supports, SDPA has no attention sink, and the compressed entries are added to the KV axis inside the
     # attention, after the mask was built.
