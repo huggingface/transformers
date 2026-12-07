@@ -35,6 +35,7 @@ from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..deepseek_v32.modeling_deepseek_v32 import INDEXER_SCORES_PER_CHUNK
 from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_compression_indices
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..qwen3_5.modeling_qwen3_5 import (
@@ -443,11 +444,21 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+        # Score and select a chunk of queries at a time
+        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.index_n_heads * k.shape[1]))
+        indices = []
+        for start in range(0, seq_length, chunk_size):
+            chunk = slice(start, min(start + chunk_size, seq_length))
 
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size, **kwargs)
+            # Score groups of tokens
+            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+
+            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_length + chunk.stop]
+            indices.append(
+                select_compression_indices(scores, chunk_mask, self.token_budget, group_size=group_size, **kwargs)
+            )
+        return torch.cat(indices, dim=1)
 
 
 class Qwen4ExpTextAttention(Qwen3_5Attention):

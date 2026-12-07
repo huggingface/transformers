@@ -33,6 +33,7 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
 )
 from ..deepseek_v32.configuration_deepseek_v32 import DeepseekV32Config
 from ..deepseek_v32.modeling_deepseek_v32 import (
+    INDEXER_SCORES_PER_CHUNK,
     DeepseekV32DecoderLayer,
     DeepseekV32ForCausalLM,
     DeepseekV32Indexer,
@@ -187,16 +188,24 @@ class GlmMoeDsaIndexer(DeepseekV32Indexer):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
         weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+        # Score and select a chunk of queries at a time
+        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        indices = []
+        for start in range(0, seq_len, chunk_size):
+            chunk = slice(start, min(start + chunk_size, seq_len))
+
+            # Score each token
+            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            scores = F.relu(scores * self.softmax_scale)
+            scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
+
+            # Convert selection back to its token indices
+            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_len + chunk.stop]
+            indices.append(select_indexer_tokens(scores, chunk_mask, self.index_topk, **kwargs))
+        return torch.cat(indices, dim=1)
 
 
 class GlmMoeDsaAttention(AXK1Attention):
