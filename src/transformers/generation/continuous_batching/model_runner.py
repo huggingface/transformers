@@ -46,6 +46,7 @@ def _read_memory(device: torch.device) -> tuple[int, int]:
         raise RuntimeError(f"The peak of allocated memory is not tracked on {device}.")
     return memory
 
+
 class ModelRunner:
     """This class is the continuous batching entry point for running the model. As a rule of thumb, anything running on
     the device should happen from this class. The class is also used to size the cache through a few probe forwards."""
