@@ -128,6 +128,7 @@ def prepare_compression_groups(
     group_size: int,
     overlap_groups: int = 0,
     tail: torch.Tensor | None = None,
+    **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Combine retained history with incoming valid tokens. The attention mask contains
@@ -210,6 +211,7 @@ def select_compression_indices(
     attention_mask: torch.Tensor,
     budget: int,
     group_size: int,
+    **kwargs,
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups.
@@ -246,6 +248,7 @@ def compress_kv(
     attention_mask: torch.Tensor,
     tail: torch.Tensor | None = None,
     overlap_groups: int = 0,
+    **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pool projected KV states and return the compressed entries, RoPE positions and new tail."""
     seq_length = kv.shape[1]
@@ -256,6 +259,7 @@ def compress_kv(
         group_size=group_size,
         overlap_groups=overlap_groups,
         tail=tail,
+        **kwargs,
     )
     kv, gate = groups.chunk(2, dim=-1)
 
@@ -356,6 +360,7 @@ class DeepseekV4Indexer(nn.Module):
             attention_mask,
             tail=tail,
             overlap_groups=1,
+            **kwargs,
         )
         kv = self.kv_norm(kv)
         cos, sin = self.rotary_emb(kv, position_ids=positions, layer_type="compress")
@@ -377,7 +382,9 @@ class DeepseekV4Indexer(nn.Module):
         q = apply_rotary_pos_emb(q, cos, sin).transpose(1, 2)
 
         scores = self.scorer(q, kv, hidden_states)
-        return select_compression_indices(scores, attention_mask, self.index_topk, group_size=self.compress_rate)
+        return select_compression_indices(
+            scores, attention_mask, self.index_topk, group_size=self.compress_rate, **kwargs
+        )
 
 
 class DeepseekV4Compressor(nn.Module):
@@ -436,6 +443,7 @@ class DeepseekV4Compressor(nn.Module):
             attention_mask,
             tail=tail,
             overlap_groups=self.overlap_groups,
+            **kwargs,
         )
         kv = self.kv_norm(kv)
         cos, sin = self.rotary_emb(kv, position_ids=positions, layer_type="compress")

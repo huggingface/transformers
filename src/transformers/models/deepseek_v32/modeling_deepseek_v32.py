@@ -145,6 +145,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
 def prepare_indexer_keys(
     keys: torch.Tensor,
     attention_mask: torch.Tensor,
+    **kwargs,
 ) -> torch.Tensor:
     """
     Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
@@ -200,6 +201,7 @@ def select_indexer_tokens(
     scores: torch.Tensor,
     attention_mask: torch.Tensor,
     budget: int,
+    **kwargs,
 ) -> torch.Tensor:
     """
     Select causal tokens, accounting for padding and packed sequence boundaries.
@@ -321,7 +323,7 @@ class DeepseekV32Indexer(nn.Module):
         k = torch.cat([k_rot, k_pass], dim=-1).squeeze(2)
 
         # Get the raw tokens
-        k = prepare_indexer_keys(k, attention_mask)
+        k = prepare_indexer_keys(k, attention_mask, **kwargs)
 
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
@@ -335,7 +337,7 @@ class DeepseekV32Indexer(nn.Module):
         scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
         # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk)
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
