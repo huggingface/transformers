@@ -312,6 +312,17 @@ class TestHubKernels(MemoryCleanupTestCase):
 
         del model
 
+    @require_torch_multi_accelerator
+    def test_from_pretrained_on_second_accelerator_by_index(self):
+        # https://github.com/huggingface/transformers/issues/51745
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map={"": 1}
+        )
+        self.assertTrue(model.use_kernels)
+        self.assertEqual(model.device, torch.device(torch_device, 1))
+
+        del model
+
     def test_kernel_fusion(self):
         model_id = "michaelbenayoun/qwen3-tiny-4kv-heads-4layers-random"
         kernel_config = KernelConfig(
@@ -976,18 +987,6 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.assertTrue(any(m == Mode.TRAINING for m in last_modes))
             self.model.eval()
             self.assertTrue(any(m == Mode.INFERENCE for m in last_modes))
-
-
-@require_kernels
-@require_torch_multi_accelerator
-class TestKernelsIntegerDeviceMap(TestCasePlus):
-    def test_from_pretrained_on_second_accelerator_by_index(self):
-        # https://github.com/huggingface/transformers/issues/51745
-        model = AutoModelForCausalLM.from_pretrained(
-            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map={"": 1}
-        )
-        self.assertTrue(model.use_kernels)
-        self.assertEqual(model.device, torch.device(torch_device, 1))
 
 
 @require_kernels
