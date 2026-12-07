@@ -29,7 +29,7 @@ import torch
 from parameterized import parameterized
 
 from tests.test_memory_cleanup_mixin import MemoryCleanupTestCase
-from transformers import AutoModelForCausalLM, AutoTokenizer, KernelConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, KernelConfig, LlamaConfig, LlamaForCausalLM
 from transformers.integrations.hub_kernels import (
     _HUB_KERNEL_MAPPING,
     _KERNEL_MODULE_MAPPING,
@@ -1044,3 +1044,43 @@ class TestKernelMappingDeviceFiltering(TestCasePlus):
 
         result_mapping = kernel_config.kernel_mapping
         self.assertIn("RMSNorm", result_mapping, "RMSNorm should be in mapping")
+
+
+@require_kernels
+class TestKernelizeIntegerDeviceMap(TestCasePlus):
+    """Test that `kernelize` resolves integer accelerator indices (including 0 with CPU offload) accurately."""
+
+    @parameterized.expand(
+        [
+            (0, "cuda", "cuda"),
+            (1, "cuda", "cuda"),
+            (0, "xpu", "xpu"),
+            (1, "xpu", "xpu"),
+        ]
+    )
+    def test_integer_device_map_with_cpu_offload(self, gpu_index, accelerator_type, expected_device):
+        config = LlamaConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+        )
+        # Model parameters start on CPU (simulating CPU-offloaded embed_tokens where `model.device` is `cpu`)
+        model = LlamaForCausalLM(config)
+        self.assertEqual(model.device, torch.device("cpu"))
+
+        device_map = {"model.embed_tokens": "cpu", "model.layers": gpu_index, "lm_head": gpu_index}
+        with (
+            patch(
+                "transformers.utils.import_utils.get_current_accelerator",
+                return_value=torch.device(accelerator_type),
+            ),
+            patch("transformers.utils.import_utils.is_rocm_platform", return_value=False),
+            patch.object(hub_kernels_pkg, "register_kernel_mapping_transformers"),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize") as mock_kernelize,
+        ):
+            hub_kernels_pkg.kernelize(model, device_map=device_map)
+
+        self.assertEqual(model._kernels_device, gpu_index)
+        self.assertEqual(mock_kernelize.call_args.kwargs["device"], expected_device)

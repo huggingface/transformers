@@ -533,7 +533,8 @@ def kernelize(
     if device_map is not None:
         # Cache for future (re-)kernelizations
         model._kernels_device = next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu")
-    used_device = get_device_type(getattr(model, "_kernels_device", None) or model.device)
+    kernels_device = getattr(model, "_kernels_device", None)
+    used_device = get_device_type(model.device if kernels_device is None else kernels_device)
 
     with keep_accelerate_hooks(model):
         if used_kernel_config is not None:
