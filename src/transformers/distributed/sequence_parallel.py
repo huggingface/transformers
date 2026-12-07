@@ -48,26 +48,34 @@ def split_sequence(tensor: torch.Tensor, dim: int, sp_mesh: DeviceMesh) -> torch
 
 
 class SequenceParallelLayer:
+    context_around_forward = None
+
     def transform_inputs_pre_forward(self, module: nn.Module, args: tuple, kwargs: dict, sp_mesh: DeviceMesh):
         return args, kwargs
 
     def transform_output_post_forward(self, module: nn.Module, output, sp_mesh: DeviceMesh):
         return output
 
-    def context_around_forward(self, module: nn.Module, sp_mesh: DeviceMesh):
-        return contextlib.nullcontext()
-
     def install_forward(self, module: nn.Module, sp_mesh: DeviceMesh, **options):
-        original_forward = module.forward
+        # Forward hooks rather than wrapping `module.forward`: they stay in place when downstream libraries
+        # (e.g. TRL) replace `forward` after loading.
+        module.register_forward_pre_hook(
+            lambda module, args, kwargs: self.transform_inputs_pre_forward(module, args, kwargs, sp_mesh, **options),
+            with_kwargs=True,
+        )
+        module.register_forward_hook(
+            lambda module, args, kwargs, output: self.transform_output_post_forward(module, output, sp_mesh),
+            with_kwargs=True,
+        )
+        if self.context_around_forward is not None:
+            original_forward = module.forward
 
-        @wraps(original_forward)
-        def sp_forward(*args, **kwargs):
-            args, kwargs = self.transform_inputs_pre_forward(module, args, kwargs, sp_mesh, **options)
-            with self.context_around_forward(module, sp_mesh):
-                output = original_forward(*args, **kwargs)
-            return self.transform_output_post_forward(module, output, sp_mesh)
+            @wraps(original_forward)
+            def sp_forward(*args, **kwargs):
+                with self.context_around_forward(module, sp_mesh):
+                    return original_forward(*args, **kwargs)
 
-        module.forward = sp_forward
+            module.forward = sp_forward
         return module
 
 

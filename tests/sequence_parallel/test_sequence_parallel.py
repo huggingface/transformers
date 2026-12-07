@@ -14,6 +14,7 @@
 
 import types
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -30,7 +31,7 @@ from ..distributed_testing_utils import run_distributed
 
 def _mesh(size=2, rank=0):
     """An `sp` mesh that only has to report its size and the caller's rank."""
-    return types.SimpleNamespace(size=lambda: size, get_local_rank=lambda: rank)
+    return types.SimpleNamespace(size=lambda: size, get_local_rank=lambda: rank, get_group=lambda: None)
 
 
 def _config(**kwargs):
@@ -165,3 +166,26 @@ class TestModelSequenceParallel(unittest.TestCase):
                 {"input_ids": torch.ones(1, 4), "past_key_values": DynamicCache()},
                 _mesh(),
             )
+
+    def test_survives_patched_forward(self):
+        model = LlamaForCausalLM(_config(pad_token_id=0))
+        ALL_SP_STYLES["sp_model"].install_forward(model, _mesh(rank=0))
+
+        seen = {}
+        raw_loss = torch.tensor(1.0, requires_grad=True)
+
+        def patched_forward(self, **kwargs):
+            seen.update(kwargs)
+            return types.SimpleNamespace(loss=raw_loss)
+
+        model.forward = types.MethodType(patched_forward, model)
+        input_ids = torch.randint(1, 99, (2, 7), generator=torch.Generator().manual_seed(0))
+        with patch.object(dist, "all_reduce") as mock_all_reduce:
+            out = model(input_ids=input_ids, labels=input_ids)
+        out.loss.backward()
+
+        self.assertEqual(seen["input_ids"].shape, (2, 8))
+        self.assertEqual(seen["shift_labels"].shape, (2, 4))
+        self.assertEqual(seen["num_items_in_batch"].item(), 12)
+        mock_all_reduce.assert_called_once()
+        self.assertEqual(raw_loss.grad.item(), 2.0)
