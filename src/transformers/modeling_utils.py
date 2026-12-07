@@ -1891,7 +1891,7 @@ class PreTrainedModel(
         return applicable_attention
 
     def get_correct_experts_implementation(self, requested_experts: str | None) -> str:
-        applicable_experts = "grouped_mm" if requested_experts is None else requested_experts
+        applicable_experts = "auto" if requested_experts is None else requested_experts
         base_experts_fns = ["eager"] + list(set(ALL_EXPERTS_FUNCTIONS.keys()) | set(ALL_FP8_EXPERTS_FUNCTIONS.keys()))
         valid_experts_str_list = [f'`experts_implementation="{fn}"`' for fn in base_experts_fns]
         valid_experts_str_list[-1] = "and " + valid_experts_str_list[-1]
@@ -1904,7 +1904,8 @@ class PreTrainedModel(
             raise ValueError(message)
 
         # Perform relevant checks
-        if applicable_experts == "grouped_mm":
+        # `auto` picks between `grouped_mm` and `batched_mm`
+        if applicable_experts in ("grouped_mm", "auto"):
             try:
                 self._grouped_mm_can_dispatch()
             except (ValueError, ImportError) as e:
@@ -4576,7 +4577,7 @@ class PreTrainedModel(
         if is_deepspeed_zero3_enabled() and not is_quantized:
             if state_dict is None:
                 # Only rank 0 copies checkpoint values into the model, the other ranks only need the keys and shapes
-                map_location = "cpu" if torch.distributed.get_rank() == 0 else "meta"
+                map_location = "cpu" if torch.distributed.get_rank() == 0 else "meta"  # ty: ignore
                 merged_state_dict = {}
                 for ckpt_file in checkpoint_files:
                     merged_state_dict.update(
