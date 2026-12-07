@@ -161,6 +161,14 @@ class Inkling2VisionConfig(PreTrainedConfig):
     layer_scale_init_value: float = 0.1
     rope_parameters: dict | None = None
     attribute_map = {"native_patch_size": "patch_size", "adapter_merge_size": "spatial_merge_size"}
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        "layers.*.self_attn.out_proj": "rowwise",
+        "layers.*.mlp.fc1": "colwise",
+        "layers.*.mlp.fc2": "rowwise",
+    }
     spatial_merge_size: int = 2
     posemb_grid_size: int = 32
     projection_hidden_dim: int = 4096
