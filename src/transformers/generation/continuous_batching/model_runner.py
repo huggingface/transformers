@@ -22,6 +22,7 @@ from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
 from .requests import RequestState, RequestStatus, create_warmup_future_states
+from .sampling import _normalize_sampling_seed, sample_request_local
 from .utils import (
     accelerator_graph_capture_context,
     create_accelerator_graph,
@@ -139,22 +140,109 @@ class ModelRunner:
         # Get the appropriate forward function (compiled or not, based on current path)
         forward_fn, use_cuda_graph = self._get_forward_fn(use_block_table=self.inputs_and_outputs.use_block_table)
 
-        # If we are not using CUDA graphs, we perform the generation step and return
-        if not use_cuda_graph:
-            with stream_context(compute_stream):
-                forward_fn(model, batch_data, carry_over_ids, prev_output_ids, output_ids)
+        # Prepare request-local metadata outside graph capture.
+        # Updating the persistent buffers on the compute stream
+        # orders their writes before capture/replay.
+        with stream_context(compute_stream):
+            seeded_requests, sampling_metadata = self._prepare_request_sampling(
+                batch_data, use_cuda_graph=use_cuda_graph
+            )
 
-        # Otherwise, we either create or replay the graph (an accelerator is available in this path)
-        else:
-            graph = self.inputs_and_outputs.get_graph()
-            # Case: the graph already exists, so we replay it
+            graph = self.inputs_and_outputs.get_graph() if use_cuda_graph else None
             if graph is not None:
-                with stream_context(compute_stream):
-                    graph.replay()
-            # Otherwise, the graph does not exist, so we create it
+                graph.replay()
             else:
                 args = (model, batch_data, carry_over_ids, prev_output_ids, output_ids)
-                self._capture_graph(forward_fn, compute_stream, *args)
+                if sampling_metadata is not None:
+                    args += (sampling_metadata,)
+                if use_cuda_graph:
+                    self._capture_graph(forward_fn, compute_stream, *args)
+                else:
+                    forward_fn(*args)
+
+            # Reserve exactly one sampling position per submitted
+            # request. Warmup and graph capture do not advance it.
+            for state in seeded_requests:
+                state.sampling_counter += 1
+
+    def _prepare_request_sampling(
+        self, batch_data: dict, use_cuda_graph: bool = False
+    ) -> tuple[list[RequestState], tuple[torch.Tensor, ...] | None]:
+        """Pack sampling metadata in compacted logits-row order.
+
+        All metadata is transferred together. CUDA graph variants read
+        fixed-size views into persistent, IO-pair-specific storage.
+        """
+        request_io = device_io = self.inputs_and_outputs
+
+        if isinstance(request_io, ContinuousBatchingAsyncIOs):
+            pair = request_io.io_pairs[request_io.current_pair]
+            request_io, device_io = pair.host_io, pair.device_io
+
+        device_io.sampling_graph_key = ()
+
+        if not self.do_sample:
+            return [], None
+
+        seeded_requests = []
+        seeded_rows, unseeded_rows = [], []
+        seeds, counters = [], []
+
+        # Compact logits rows contain only requests that sample a token.
+        for future in request_io.requests_in_batch:
+            if not future.has_new_token:
+                continue
+
+            state = future.state
+            row = len(seeded_rows) + len(unseeded_rows)
+
+            if state.sampling_seed is None:
+                unseeded_rows.append(row)
+                continue
+
+            seed = _normalize_sampling_seed(state.sampling_seed)
+            counter = state.sampling_counter
+
+            if isinstance(counter, bool) or not isinstance(counter, int) or not 0 <= counter < 2**63 - 1:
+                raise ValueError("Invalid request-local sampling counter.")
+
+            seeded_requests.append(state)
+            seeded_rows.append(row)
+            seeds.append(seed)
+            counters.append(counter)
+
+        if not seeded_requests:
+            return [], None
+
+        if self._compiled_varlen is not None or self._compiled_decode is not None:
+            raise NotImplementedError("Request-local sampling currently does not support torch.compile.")
+
+        num_seeded = len(seeded_rows)
+        num_unseeded = len(unseeded_rows)
+        logits_indices = batch_data["logits_indices"]
+
+        if num_seeded + num_unseeded > logits_indices.numel():
+            raise RuntimeError("Request-local sampling rows exceed the logits buffer.")
+
+        host_metadata = torch.tensor(seeded_rows + unseeded_rows + seeds + counters, dtype=torch.int64, device="cpu")
+
+        if use_cuda_graph:
+            if device_io.sampling_buffers is None:
+                device_io.sampling_buffers = torch.empty(
+                    4 * device_io.max_requests_per_batch, dtype=torch.int64, device=logits_indices.device
+                )
+
+            packed = device_io.sampling_buffers[: host_metadata.numel()]
+            # This copy occurs on the compute stream outside capture.
+            # The source tensor is never mutated after submission.
+            packed.copy_(host_metadata, non_blocking=True)
+            # Counts determine view shapes and offsets, so they must
+            # remain part of the captured graph's cache key.
+            device_io.sampling_graph_key = (-1, num_seeded, num_unseeded)
+        else:
+            packed = host_metadata.to(logits_indices.device, non_blocking=True)
+
+        return seeded_requests, packed.split((num_seeded, num_unseeded, num_seeded, num_seeded))
 
     def _get_forward_fn(self, use_block_table: bool) -> tuple[Callable, bool]:
         """Helper function to get the appropriate forward function based on the block table and compile behavior."""
@@ -185,6 +273,7 @@ class ModelRunner:
         carry_over_ids: torch.Tensor,
         prev_output_ids: torch.Tensor,
         output_ids: torch.Tensor,
+        sampling_metadata: tuple[torch.Tensor, ...] | None = None,
     ) -> None:
         """This function performs the forward pass, logits processing, and sampling. This is what is either captured
         and/or compiled."""
@@ -215,9 +304,14 @@ class ModelRunner:
             scores = logits
 
         # Sample next tokens
-        self._sample(scores, output_ids)
+        self._sample(scores, output_ids, sampling_metadata)
 
-    def _sample(self, scores: torch.Tensor, output_ids: torch.Tensor) -> None:
+    def _sample(
+        self,
+        scores: torch.Tensor,
+        output_ids: torch.Tensor,
+        sampling_metadata: tuple[torch.Tensor, ...] | None = None,
+    ) -> None:
         """Private method to sample next tokens from the scores."""
         # Apply softmax if we are sampling or if we are generating log probabilities
         if self.do_sample or self.return_logprobs:
@@ -226,7 +320,25 @@ class ModelRunner:
             probs = scores.squeeze(0)  # shape [num_logits, vocab_size]
 
         # Retrieve next tokens through sampling or argmax
-        if self.do_sample:
+        if self.do_sample and sampling_metadata is not None:
+            seeded_rows, unseeded_rows, seeds, counters = sampling_metadata
+
+            if unseeded_rows.numel() == 0:
+                # Metadata is compacted in increasing logits-row order.
+                # With no unseeded rows, all active rows form a prefix.
+                num_seeded = seeds.numel()
+                next_tokens = sample_request_local(probs[:num_seeded], seeds, counters)
+
+                if num_seeded < probs.shape[0]:
+                    next_tokens = nn.functional.pad(next_tokens, (0, 0, 0, probs.shape[0] - num_seeded))
+            else:
+                next_tokens = torch.zeros((probs.shape[0], 1), dtype=torch.long, device=probs.device)
+                seeded_tokens = sample_request_local(probs.index_select(0, seeded_rows), seeds, counters)
+                next_tokens.index_copy_(0, seeded_rows, seeded_tokens)
+
+                unseeded_tokens = torch.multinomial(probs.index_select(0, unseeded_rows), num_samples=1)
+                next_tokens.index_copy_(0, unseeded_rows, unseeded_tokens)
+        elif self.do_sample:
             next_tokens = torch.multinomial(probs, num_samples=1)  # shape [num_logits, 1]
         else:
             next_tokens = torch.argmax(probs, dim=-1, keepdim=True)  # shape [num_logits, 1]

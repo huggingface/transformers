@@ -158,6 +158,22 @@ manager.add_request(input_ids=inputs_b, temperature=0.1, top_k=10)
 
 Each parameter in [`GenerationConfig`] must be a non-default value in order to create the associated logits processor at runtime. For example, set `temperature` to a value other than `None` or `1` to support per-request temperature control. Requests with temperatures of `1` can still be created afterwards.
 
+
+### Request-local sampling seeds
+
+Pass `sampling_seed` to [`~ContinuousBatchingManager.add_request`] or one optional seed per input through `sampling_seeds` in [`~ContinuousBatchingManager.add_requests`]. Omitting a seed or passing `None` preserves shared-RNG sampling.
+
+```py
+manager.add_request(input_ids=inputs[0], sampling_seed=42)
+manager.add_requests(inputs=inputs[1:], sampling_seeds=[123, None])
+```
+
+Seeds are integers in the range `-2**63` through `2**64 - 1`. Their random streams are independent of request admission, cancellation, reordering and cache restoration. Identical sampled tokens require identical processed logits, sampling parameters and logical sampling positions; batch-dependent numerical differences can still change outputs.
+
+Request-local sampling supports asynchronous batching and CUDA graphs. It requires `num_return_sequences=1` and does not currently support tensor parallelism, MPS or compiled continuous batching. Compatible CUDA devices can use optional Triton acceleration.
+
+For serving, enable `--cb-request-local-sampling` with `--continuous-batching` to interpret the existing request `seed` as a request-local seed. The equivalent programmatic option is `ContinuousBatchingConfig(request_local_sampling=True)`.
+
 ### Retrieving results
 
 Iterate over the manager to receive results as they arrive.

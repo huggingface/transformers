@@ -111,6 +111,10 @@ class Serve:
         cb_use_cuda_graph: Annotated[
             bool | None, typer.Option(help="Enable CUDA graphs for continuous batching.")
         ] = None,
+        cb_request_local_sampling: Annotated[
+            bool,
+            typer.Option(help="Use request-local RNG for seeded continuous batching requests."),
+        ] = False,
         # Server options
         host: Annotated[str, typer.Option(help="Server listen address.")] = "localhost",
         port: Annotated[int, typer.Option(help="Server listen port.")] = 8000,
@@ -154,6 +158,8 @@ class Serve:
             "max_memory_percent": cb_max_memory_percent,
             "use_cuda_graph": cb_use_cuda_graph,
         }
+        if cb_request_local_sampling:
+            cb_options["request_local_sampling"] = True
         cb_set = any(value is not None for value in cb_options.values())
         self.generation_state = GenerationState(
             continuous_batching=continuous_batching,
