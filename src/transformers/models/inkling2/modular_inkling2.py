@@ -1139,7 +1139,8 @@ class Inkling2VisionEmbeddings(nn.Module):
     ) -> torch.Tensor:
         merge, patch = self.merge_size, self.patch_size
         patches = pixel_values.reshape(-1, merge, patch, merge, patch, pixel_values.shape[-1]).transpose(2, 3)
-        patch_embeddings = self.patch_embedding(patches.reshape(-1, self.patch_embedding.in_features))
+        # Not `self.patch_embedding.in_features`: a runtime may swap the linear for one without it
+        patch_embeddings = self.patch_embedding(patches.reshape(-1, patch * patch * pixel_values.shape[-1]))
 
         interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
             patch_grid_thw,
