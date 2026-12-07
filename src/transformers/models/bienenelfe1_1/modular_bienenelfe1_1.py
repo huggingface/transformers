@@ -32,31 +32,31 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
-from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
-from ..kolibri1.configuration_kolibri1 import Kolibri1Config
-from ..kolibri1.modeling_kolibri1 import (
-    Kolibri1ForCausalLM,
-    Kolibri1MLP,
-    Kolibri1Model,
-    Kolibri1PreTrainedModel,
-    Kolibri1RMSNorm,
-    Kolibri1SparseMoeBlock,
+from ..bienenelfe1.configuration_bienenelfe1 import Bienenelfe1Config
+from ..bienenelfe1.modeling_bienenelfe1 import (
+    Bienenelfe1ForCausalLM,
+    Bienenelfe1MLP,
+    Bienenelfe1Model,
+    Bienenelfe1PreTrainedModel,
+    Bienenelfe1RMSNorm,
+    Bienenelfe1SparseMoeBlock,
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
+from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
 
 
-@auto_docstring(checkpoint="Aleph-Alpha/Kolibri-1.1")
+@auto_docstring(checkpoint="Aleph-Alpha/Bienenelfe-1.1")
 @strict
-class Kolibri1_1Config(Kolibri1Config):
+class Bienenelfe1_1Config(Bienenelfe1Config):
     r"""
     index_layers (`list[int]`, *optional*):
         Indices of the indexed-attention layers that select a new pool of candidate keys (indexers). Every other
         indexed-attention layer rescores the pool of the closest preceding indexer (reindexer). Must contain the first
-        indexed-attention layer. Defaults to Kolibri 1.1's layout: the 1st, 3rd, 4th and 6th indexed-attention layers.
+        indexed-attention layer. Defaults to Bienenelfe 1.1's layout: the 1st, 3rd, 4th and 6th indexed-attention layers.
     kv_source_layers (`list[int]`, *optional*):
         For each layer, the index of the layer whose keys and values it attends to. An indexed-attention layer that reads
-        those of an earlier layer has no key/value projections of its own. Defaults to Kolibri 1.1's layout: of its 10
+        those of an earlier layer has no key/value projections of its own. Defaults to Bienenelfe 1.1's layout: of its 10
         indexed-attention layers, the 2nd and 3rd read the keys and values of the 1st, the 7th to 9th those of the 6th
         and the 10th those of the 1st, while the 1st, 4th, 5th and 6th produce their own. Configs with more
         indexed-attention layers must set it explicitly. The entries of sliding-attention layers must be their own index.
@@ -73,21 +73,21 @@ class Kolibri1_1Config(Kolibri1Config):
     index_num_sink_tokens (`int`, *optional*, defaults to 8):
         Number of leading tokens that every query of a sparse layer attends to.
     mlp_only_layers (`list[int]`, *optional*):
-        Indices of the layers with a dense MLP instead of a mixture of experts. Defaults to Kolibri 1.1's layout: the
+        Indices of the layers with a dense MLP instead of a mixture of experts. Defaults to Bienenelfe 1.1's layout: the
         first two layers.
     mlp_only_intermediate_size (`int`, *optional*, defaults to 3584):
         Intermediate size of the dense MLPs of `mlp_only_layers`.
 
     ```python
-    >>> from transformers import Kolibri1_1Model, Kolibri1_1Config
+    >>> from transformers import Bienenelfe1_1Model, Bienenelfe1_1Config
 
-    >>> configuration = Kolibri1_1Config()
-    >>> model = Kolibri1_1Model(configuration)
+    >>> configuration = Bienenelfe1_1Config()
+    >>> model = Bienenelfe1_1Model(configuration)
     >>> configuration = model.config
     ```
     """
 
-    model_type = "kolibri1_1"
+    model_type = "bienenelfe1_1"
     # No attention entries: an indexer scores keys with the query heads of key head 0 and must select the same keys
     # on every rank, so the heads cannot be sharded
     base_model_tp_plan = {
@@ -249,7 +249,7 @@ def select_compression_indices(
 def nvfp4_fake_quantize(hidden_states: torch.Tensor) -> torch.Tensor:
     """
     Round to NVFP4 and back: E2M1 values with one E4M3 scale per 16 consecutive values of the last dimension, rounded
-    to nearest-even. Kolibri 1.1 was trained with its sparse attention keys and values, and its routing queries and
+    to nearest-even. Bienenelfe 1.1 was trained with its sparse attention keys and values, and its routing queries and
     keys, rounded like this.
     """
     blocks = hidden_states.float().unflatten(-1, (-1, 16))
@@ -262,7 +262,7 @@ def nvfp4_fake_quantize(hidden_states: torch.Tensor) -> torch.Tensor:
     return (rounded.copysign(scaled) * scale).flatten(-2).to(hidden_states.dtype)
 
 
-class Kolibri1_1Indexer(nn.Module):
+class Bienenelfe1_1Indexer(nn.Module):
     """
     Two-stage sparse attention indexer that first selects a pool of candidate keys by scoring compressed key groups,
     then selects the top-k individual keys within that pool. The candidate pool is shared across indexed attention
@@ -274,7 +274,7 @@ class Kolibri1_1Indexer(nn.Module):
     NOTE: Assumes left-padded or unpadded sequences.
     """
 
-    def __init__(self, config: Kolibri1_1Config, layer_idx: int):
+    def __init__(self, config: Bienenelfe1_1Config, layer_idx: int):
         super().__init__()
         self.is_pool_source = layer_idx in config.index_layers
         self.num_heads = config.index_num_heads
@@ -353,8 +353,8 @@ class Kolibri1_1Indexer(nn.Module):
         return indices, index_pool
 
 
-class Kolibri1_1Attention(nn.Module):
-    def __init__(self, config: Kolibri1_1Config, layer_idx: int):
+class Bienenelfe1_1Attention(nn.Module):
+    def __init__(self, config: Bienenelfe1_1Config, layer_idx: int):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -372,15 +372,15 @@ class Kolibri1_1Attention(nn.Module):
         self.store_full_length_kv = config.kv_sharing_modes[layer_idx] == "store"
 
         self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.q_norm = Kolibri1_1RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.q_norm = Bienenelfe1_1RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         # Layers reading the K/V of another layer don't need any key/value weights
         if not self.is_kv_shared_layer:
             self.k_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=False)
             self.v_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=False)
-            self.k_norm = Kolibri1_1RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+            self.k_norm = Bienenelfe1_1RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
 
-        self.indexer = None if self.is_sliding else Kolibri1_1Indexer(config, layer_idx)
+        self.indexer = None if self.is_sliding else Bienenelfe1_1Indexer(config, layer_idx)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -448,31 +448,31 @@ class Kolibri1_1Attention(nn.Module):
         return attn_output, attn_weights, index_pool
 
 
-class Kolibri1_1MLP(Kolibri1MLP):
+class Bienenelfe1_1MLP(Bienenelfe1MLP):
     pass
 
 
-class Kolibri1_1RMSNorm(Kolibri1RMSNorm):
+class Bienenelfe1_1RMSNorm(Bienenelfe1RMSNorm):
     pass
 
 
-class Kolibri1_1SparseMoeBlock(Kolibri1SparseMoeBlock):
+class Bienenelfe1_1SparseMoeBlock(Bienenelfe1SparseMoeBlock):
     pass
 
 
-class Kolibri1_1DecoderLayer(GradientCheckpointingLayer):
-    def __init__(self, config: Kolibri1_1Config, layer_idx: int):
+class Bienenelfe1_1DecoderLayer(GradientCheckpointingLayer):
+    def __init__(self, config: Bienenelfe1_1Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
-        self.self_attn = Kolibri1_1Attention(config=config, layer_idx=layer_idx)
+        self.self_attn = Bienenelfe1_1Attention(config=config, layer_idx=layer_idx)
         if layer_idx in config.mlp_only_layers:
-            self.mlp = Kolibri1_1MLP(config, intermediate_size=config.mlp_only_intermediate_size)
+            self.mlp = Bienenelfe1_1MLP(config, intermediate_size=config.mlp_only_intermediate_size)
         else:
-            self.mlp = Kolibri1_1SparseMoeBlock(config)
-        self.input_layernorm = Kolibri1_1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = Kolibri1_1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_self_attn_layernorm = Kolibri1_1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_mlp_layernorm = Kolibri1_1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            self.mlp = Bienenelfe1_1SparseMoeBlock(config)
+        self.input_layernorm = Bienenelfe1_1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = Bienenelfe1_1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_self_attn_layernorm = Bienenelfe1_1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_mlp_layernorm = Bienenelfe1_1RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -512,13 +512,13 @@ class Kolibri1_1DecoderLayer(GradientCheckpointingLayer):
         return hidden_states, index_pool
 
 
-class Kolibri1_1PreTrainedModel(Kolibri1PreTrainedModel):
+class Bienenelfe1_1PreTrainedModel(Bienenelfe1PreTrainedModel):
     # Sparse layers apply their key selection as an explicit mask
     _supports_flash_attn = False
     _supports_flex_attn = False
 
 
-class Kolibri1_1Model(Kolibri1Model):
+class Bienenelfe1_1Model(Bienenelfe1Model):
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
@@ -590,16 +590,16 @@ class Kolibri1_1Model(Kolibri1Model):
         )
 
 
-class Kolibri1_1ForCausalLM(Kolibri1ForCausalLM):
+class Bienenelfe1_1ForCausalLM(Bienenelfe1ForCausalLM):
     def forward(self, **super_kwargs):
         r"""
         Example:
 
         ```python
-        >>> from transformers import AutoTokenizer, Kolibri1_1ForCausalLM
+        >>> from transformers import AutoTokenizer, Bienenelfe1_1ForCausalLM
 
-        >>> model = Kolibri1_1ForCausalLM.from_pretrained("Aleph-Alpha/Kolibri-1.1")
-        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Kolibri-1.1")
+        >>> model = Bienenelfe1_1ForCausalLM.from_pretrained("Aleph-Alpha/Bienenelfe-1.1")
+        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Bienenelfe-1.1")
 
         >>> prompt = "Hey, are you conscious? Can you talk to me?"
         >>> inputs = tokenizer(prompt, return_tensors="pt")
@@ -612,8 +612,8 @@ class Kolibri1_1ForCausalLM(Kolibri1ForCausalLM):
 
 
 __all__ = [
-    "Kolibri1_1Config",
-    "Kolibri1_1ForCausalLM",
-    "Kolibri1_1Model",
-    "Kolibri1_1PreTrainedModel",
+    "Bienenelfe1_1Config",
+    "Bienenelfe1_1ForCausalLM",
+    "Bienenelfe1_1Model",
+    "Bienenelfe1_1PreTrainedModel",
 ]

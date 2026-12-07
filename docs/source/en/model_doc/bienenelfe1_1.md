@@ -15,13 +15,13 @@ rendered properly in your Markdown viewer.
 -->
 *This model was contributed to Hugging Face Transformers on 2026-11-23.*
 
-# Kolibri 1.1
+# Bienenelfe 1.1
 
-Kolibri 1.1 is Aleph Alpha's successor to [Kolibri 1](./kolibri1).
-Comparison to Kolibri 1:
-- It keeps the mixture-of-experts layers and the sliding-window attention layers of Kolibri 1.
+Bienenelfe 1.1 is Aleph Alpha's successor to [Bienenelfe 1](./bienenelfe1).
+Comparison to Bienenelfe 1:
+- It keeps the mixture-of-experts layers and the sliding-window attention layers of Bienenelfe 1.
 - The first two layers have a dense MLP instead of a mixture of experts.
-- Every fifth layer attends to the whole context, but sparsely. These layers replace the full-attention layers of Kolibri 1. They are the `"indexed_attention"` entries of `layer_types`.
+- Every fifth layer attends to the whole context, but sparsely. These layers replace the full-attention layers of Bienenelfe 1. They are the `"indexed_attention"` entries of `layer_types`.
 - Indexed-attention layers can attend to the keys and values of an earlier indexed-attention layer. Only the 5th, 20th, 25th and 30th layers compute their own. The other indexed-attention layers attend to those of the closest preceding of these, except the 50th layer, which attends to those of the 5th.
 
 The sparse attention is designed as follows:
@@ -37,8 +37,8 @@ This is a reference implementation. Sparse layers apply their key selection as a
 ```python
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Kolibri-1.1")
-model = AutoModelForCausalLM.from_pretrained("Aleph-Alpha/Kolibri-1.1", device_map="auto", attn_implementation="sdpa")
+tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Bienenelfe-1.1")
+model = AutoModelForCausalLM.from_pretrained("Aleph-Alpha/Bienenelfe-1.1", device_map="auto", attn_implementation="sdpa")
 
 messages = [{"role": "user", "content": "Erkläre kurz, was ein Mixture-of-Experts-Modell ist."}]
 inputs = tokenizer.apply_chat_template(
@@ -48,16 +48,16 @@ outputs = model.generate(**inputs, max_new_tokens=256)
 print(tokenizer.decode(outputs[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True))
 ```
 
-## Kolibri1_1Config
+## Bienenelfe1_1Config
 
-[[autodoc]] Kolibri1_1Config
+[[autodoc]] Bienenelfe1_1Config
 
-## Kolibri1_1Model
+## Bienenelfe1_1Model
 
-[[autodoc]] Kolibri1_1Model
+[[autodoc]] Bienenelfe1_1Model
     - forward
 
-## Kolibri1_1ForCausalLM
+## Bienenelfe1_1ForCausalLM
 
-[[autodoc]] Kolibri1_1ForCausalLM
+[[autodoc]] Bienenelfe1_1ForCausalLM
     - forward

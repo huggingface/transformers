@@ -33,20 +33,20 @@ from ..qwen3_moe.modeling_qwen3_moe import (
 )
 
 
-@auto_docstring(checkpoint="Aleph-Alpha/Kolibri-1")
+@auto_docstring(checkpoint="Aleph-Alpha/Bienenelfe-1")
 @strict
-class Kolibri1Config(Qwen3MoeConfig):
+class Bienenelfe1Config(Qwen3MoeConfig):
     r"""
     ```python
-    >>> from transformers import Kolibri1Model, Kolibri1Config
+    >>> from transformers import Bienenelfe1Model, Bienenelfe1Config
 
-    >>> configuration = Kolibri1Config()
-    >>> model = Kolibri1Model(configuration)
+    >>> configuration = Bienenelfe1Config()
+    >>> model = Bienenelfe1Model(configuration)
     >>> configuration = model.config
     ```
     """
 
-    model_type = "kolibri1"
+    model_type = "bienenelfe1"
     base_model_tp_plan = {
         "layers.*.self_attn.q_proj": "colwise",
         "layers.*.self_attn.k_proj": "colwise",
@@ -98,21 +98,21 @@ class Kolibri1Config(Qwen3MoeConfig):
             raise ValueError(f"Sliding-attention layers need a positive `sliding_window`, got {self.sliding_window}.")
 
 
-class Kolibri1Attention(Exaone4Attention):
-    def __init__(self, config: Kolibri1Config, layer_idx: int):
+class Bienenelfe1Attention(Exaone4Attention):
+    def __init__(self, config: Bienenelfe1Config, layer_idx: int):
         super().__init__(config, layer_idx)
         del self.sliding_window_pattern
 
 
-class Kolibri1MLP(Qwen3MoeMLP):
+class Bienenelfe1MLP(Qwen3MoeMLP):
     pass
 
 
-class Kolibri1Experts(Qwen3MoeExperts):
+class Bienenelfe1Experts(Qwen3MoeExperts):
     pass
 
 
-class Kolibri1TopKRouter(Qwen3MoeTopKRouter):
+class Bienenelfe1TopKRouter(Qwen3MoeTopKRouter):
     def __init__(self, config):
         super().__init__(config)
         self.e_score_correction_bias = nn.Buffer(torch.zeros(self.num_experts, dtype=torch.float32))
@@ -137,42 +137,42 @@ class Kolibri1TopKRouter(Qwen3MoeTopKRouter):
         return router_logits, router_scores, router_indices
 
 
-class Kolibri1SparseMoeBlock(DeepseekV3MoE):
-    def __init__(self, config: Kolibri1Config):
+class Bienenelfe1SparseMoeBlock(DeepseekV3MoE):
+    def __init__(self, config: Bienenelfe1Config):
         super().__init__(config)
-        self.gate = Kolibri1TopKRouter(config)
-        self.shared_experts = Kolibri1MLP(config, intermediate_size=config.shared_expert_intermediate_size)
+        self.gate = Bienenelfe1TopKRouter(config)
+        self.shared_experts = Bienenelfe1MLP(config, intermediate_size=config.shared_expert_intermediate_size)
 
 
-class Kolibri1DecoderLayer(Glm4DecoderLayer):
-    def __init__(self, config: Kolibri1Config, layer_idx: int):
+class Bienenelfe1DecoderLayer(Glm4DecoderLayer):
+    def __init__(self, config: Bienenelfe1Config, layer_idx: int):
         super().__init__(config, layer_idx)
-        self.mlp = Kolibri1SparseMoeBlock(config)
+        self.mlp = Bienenelfe1SparseMoeBlock(config)
 
 
-class Kolibri1PreTrainedModel(Qwen3MoePreTrainedModel):
+class Bienenelfe1PreTrainedModel(Qwen3MoePreTrainedModel):
     _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
 
     def _init_weights(self, module):
         super()._init_weights(module)
-        if isinstance(module, Kolibri1TopKRouter):
+        if isinstance(module, Bienenelfe1TopKRouter):
             init.zeros_(module.e_score_correction_bias)
 
 
-class Kolibri1Model(Qwen2MoeModel):
+class Bienenelfe1Model(Qwen2MoeModel):
     pass
 
 
-class Kolibri1ForCausalLM(DeepseekV3ForCausalLM):
+class Bienenelfe1ForCausalLM(DeepseekV3ForCausalLM):
     def forward(self, **super_kwargs):
         r"""
         Example:
 
         ```python
-        >>> from transformers import AutoTokenizer, Kolibri1ForCausalLM
+        >>> from transformers import AutoTokenizer, Bienenelfe1ForCausalLM
 
-        >>> model = Kolibri1ForCausalLM.from_pretrained("Aleph-Alpha/Kolibri-1")
-        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Kolibri-1")
+        >>> model = Bienenelfe1ForCausalLM.from_pretrained("Aleph-Alpha/Bienenelfe-1")
+        >>> tokenizer = AutoTokenizer.from_pretrained("Aleph-Alpha/Bienenelfe-1")
 
         >>> prompt = "Hey, are you conscious? Can you talk to me?"
         >>> inputs = tokenizer(prompt, return_tensors="pt")
@@ -185,8 +185,8 @@ class Kolibri1ForCausalLM(DeepseekV3ForCausalLM):
 
 
 __all__ = [
-    "Kolibri1Config",
-    "Kolibri1ForCausalLM",
-    "Kolibri1Model",
-    "Kolibri1PreTrainedModel",
+    "Bienenelfe1Config",
+    "Bienenelfe1ForCausalLM",
+    "Bienenelfe1Model",
+    "Bienenelfe1PreTrainedModel",
 ]

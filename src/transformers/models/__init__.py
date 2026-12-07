@@ -53,6 +53,8 @@ if TYPE_CHECKING:
     from .bert_generation import *
     from .bert_japanese import *
     from .bertweet import *
+    from .bienenelfe1 import *
+    from .bienenelfe1_1 import *
     from .big_bird import *
     from .bigbird_pegasus import *
     from .biogpt import *
@@ -265,8 +267,6 @@ if TYPE_CHECKING:
     from .jina_embeddings_v3 import *
     from .kimi_k25 import *
     from .kimi_linear import *
-    from .kolibri1 import *
-    from .kolibri1_1 import *
     from .kosmos2 import *
     from .kosmos2_5 import *
     from .kyutai_speech_to_text import *

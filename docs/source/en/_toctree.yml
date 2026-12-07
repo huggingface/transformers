@@ -559,6 +559,10 @@
         title: BertJapanese
       - local: model_doc/bertweet
         title: BERTweet
+      - local: model_doc/bienenelfe1
+        title: Bienenelfe1
+      - local: model_doc/bienenelfe1_1
+        title: Bienenelfe1_1
       - local: model_doc/big_bird
         title: BigBird
       - local: model_doc/bigbird_pegasus
@@ -769,10 +773,6 @@
         title: jina_embeddings_v3
       - local: model_doc/kimi_linear
         title: KimiLinear
-      - local: model_doc/kolibri1
-        title: Kolibri1
-      - local: model_doc/kolibri1_1
-        title: Kolibri1_1
       - local: model_doc/laguna
         title: Laguna
       - local: model_doc/lara_mini
