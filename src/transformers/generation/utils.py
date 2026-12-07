@@ -2506,7 +2506,7 @@ class GenerationMixin(ContinuousMixin):
         return can_compile
 
     def _get_model_forward(
-        self, should_compile: bool, cache: Cache, compile_config: "CompileConfig | None"
+        self: "GenerativePreTrainedModel", should_compile: bool, cache: Cache, compile_config: "CompileConfig | None"
     ) -> Callable:
         """Return the function to use as the model's `forward`, i.e. either a compiled wrapper or `self.__call__`. This will potentially
         override the `compile_config` depending on the `cache` if some arguments are incompatible."""
