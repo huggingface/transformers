@@ -1953,18 +1953,18 @@ class Trainer:
                 with sync_context():
                     tr_loss_step = self.training_step(model, inputs, num_items_in_batch)
 
-                if (
-                    self.args.logging_nan_inf_filter
-                    and not is_torch_xla_available()
-                    and (torch.isnan(tr_loss_step) or torch.isinf(tr_loss_step))
-                ):
+                if self._tr_loss.device != tr_loss_step.device:
+                    raise ValueError(
+                        f"Calculated loss must be on the original device: {self._tr_loss.device} but device in use is {tr_loss_step.device}"
+                    )
+                if self.args.logging_nan_inf_filter and not is_torch_xla_available():
                     # if loss is nan or inf simply add the average of previous logged losses
-                    self._tr_loss += self._tr_loss / (1 + self.state.global_step - self._globalstep_last_logged)
+                    self._tr_loss += torch.where(
+                        torch.isfinite(tr_loss_step),
+                        tr_loss_step,
+                        self._tr_loss / (1 + self.state.global_step - self._globalstep_last_logged),
+                    )
                 else:
-                    if self._tr_loss.device != tr_loss_step.device:
-                        raise ValueError(
-                            f"Calculated loss must be on the original device: {self._tr_loss.device} but device in use is {tr_loss_step.device}"
-                        )
                     self._tr_loss += tr_loss_step
 
                 self.current_flos += float(self.floating_point_ops(inputs))
