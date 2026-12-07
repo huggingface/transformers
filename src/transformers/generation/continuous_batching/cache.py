@@ -214,7 +214,7 @@ class PagedAttentionCache:
 
         # Helper attributes for the scheduler
         self.read_cache_limit = self._infer_read_cache_limit()
-        self.max_decode_fast_path_length = self._infer_max_decode_fast_path_length()
+        self.max_block_table_length = self._infer_max_block_table_length()
         # Helper attribute for the input/output classes
         self.max_tokens_read = max(ca.tokens_per_page * ca.num_blocks for ca in self.cache_allocators.values())
         # Helper attribute for the model runner and for admitting requests (computed while the cache is empty)
@@ -301,9 +301,9 @@ class PagedAttentionCache:
             return self.cache_allocators[SLIDING_ATTENTION].sliding_window  # type: ignore
         return None
 
-    def _infer_max_decode_fast_path_length(self) -> int:
-        """Infers the maximum length of a request for it to be eligible for the decode fast path. If any of the
-        attention type doesn't support block tables, the fast path is not available."""
+    def _infer_max_block_table_length(self) -> int:
+        """Infers the maximum length of a request for it to use the block table. If any of the
+        attention type doesn't support block tables, the block table is not available."""
         if not all(ca.supports_block_table for ca in self.cache_allocators.values()):
             return 0
         acc = float("inf")
