@@ -63,8 +63,8 @@ CHECKPOINT_QUANTIZATION_CONFIG = {
 }
 
 INPUTS_EMBEDS_SKIP_REASON = (
-    "The Engram layers hash n-grams of token ids, so the model needs `input_ids` and cannot run on `inputs_embeds` "
-    "alone."
+    "The Engram layers hash n-grams of token ids, so `inputs_embeds` need `ple_input_ids` next to them, and the "
+    "common tests pass `inputs_embeds` alone."
 )
 
 
@@ -112,7 +112,7 @@ class DeepseekV41ModelTester(VLMModelTester):
         "index_topk": 3,
         "hc_mult": 2,
         "hc_sinkhorn_iters": 3,
-        "ple_layer_ids": [0, 2],
+        "ple_layer_ids": [1, 3],
         "ngram_size": 3,
         "ngram_vocab_size_base": 50,
         "heads_per_ngram": 2,
@@ -489,6 +489,9 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         sliding_only = {"compress_ratios": [0] * 5, "kv_source_layer_ids": [], "index_source_layer_ids": []}
         with self.assertRaisesRegex(StrictDataclassClassValidationError, "ple_layer_ids"):
             DeepseekV41TextConfig.from_dict({**text_config, **sliding_only, "candidate_source_layer_id": None})
+        # `ple_layer_ids` counts the layers from 1, so a 0 can only be one of the checkpoint's zero-based ids
+        with self.assertRaisesRegex(StrictDataclassClassValidationError, "engram_layer_ids"):
+            DeepseekV41TextConfig.from_dict({**text_config, "ple_layer_ids": [0, 2]})
         # A layer cannot read compressed KV that no layer before it has made
         with self.assertRaisesRegex(StrictDataclassClassValidationError, "kv_source_layer_ids"):
             DeepseekV41TextConfig.from_dict(
@@ -502,7 +505,6 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         """The config of the checkpoint calls the n-gram fields `engram_*`, and they land in our names for them."""
         text_config = self.model_tester.get_config().text_config.to_dict()
         checkpoint_names = {
-            "ple_layer_ids": "engram_layer_ids",
             "ngram_num_embeddings": "engram_num_embeddings",
             "ngram_size": "engram_max_ngram_size",
             "ngram_vocab_size_base": "engram_vocab_size",
@@ -513,9 +515,12 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         }
         self.assertLessEqual(checkpoint_names.keys(), text_config.keys())
         checkpoint_config = {checkpoint_names.get(name, name): value for name, value in text_config.items()}
+        # The checkpoint counts its Engram layers from 0, and `ple_layer_ids` counts them from 1 like Qwen4-Exp
+        checkpoint_config["engram_layer_ids"] = [layer_id - 1 for layer_id in checkpoint_config.pop("ple_layer_ids")]
+        self.assertEqual(checkpoint_config["engram_layer_ids"], [0, 2])
         config = DeepseekV41TextConfig.from_dict(checkpoint_config)
         self.assertEqual(config.to_dict(), text_config)
-        self.assertEqual(config.engram_layer_ids, [0, 2])
+        self.assertEqual(config.ple_layer_ids, [1, 3])
 
     def test_ngram_hash_ids(self):
         """The n-gram hash ids match the ones of the reference implementation, with and without a masked token."""
@@ -619,11 +624,28 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
             # We only have one device to load on, so it stands in for all of the cards
             device_map = dict.fromkeys(device_map, torch_device)
             loaded_model = DeepseekV41ForCausalLM.from_pretrained(checkpoint_dir, device_map=device_map).eval()
-            for layer_idx in config.text_config.ple_layer_ids:
-                table = loaded_model.model.language_model.layers[layer_idx].ple.ngram_embedding
+            for layer_id in config.text_config.ple_layer_ids:
+                table = loaded_model.model.language_model.layers[layer_id - 1].ple.ngram_embedding
                 self.assertEqual(table.weight.device.type, "cpu")
             with torch.no_grad():
                 torch.testing.assert_close(loaded_model(input_ids=input_ids).logits, expected)
+
+    def test_inputs_embeds_with_ple_input_ids(self):
+        """
+        `inputs_embeds` cannot say which tokens they came from, so the ids that the Engram layers hash come in as
+        `ple_input_ids`. They also say where the image is.
+        """
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        model = DeepseekV41ForCausalLM(config).to(torch_device).eval()
+        input_ids = inputs.pop("input_ids")
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, **inputs).logits
+            inputs_embeds = model.get_input_embeddings()(input_ids)
+            logits = model(inputs_embeds=inputs_embeds, ple_input_ids=input_ids, **inputs).logits
+        torch.testing.assert_close(logits, expected)
+
+        with self.assertRaisesRegex(ValueError, "Engram.*ple_input_ids"):
+            model(inputs_embeds=inputs_embeds, attention_mask=inputs["attention_mask"])
 
     def test_resize_token_embeddings_is_not_supported(self):
         """A new token would have no entry in the Engram token map, so resizing raises instead."""
@@ -807,8 +829,8 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
             if isinstance(module, torch.nn.Linear):
                 is_bf16 = any(part in name for part in bf16_linears)
                 self.assertEqual(isinstance(module, FP8Linear), not is_bf16, name)
-        for layer_idx in config.text_config.ple_layer_ids:
-            table = model.model.language_model.layers[layer_idx].ple.ngram_embedding
+        for layer_id in config.text_config.ple_layer_ids:
+            table = model.model.language_model.layers[layer_id - 1].ple.ngram_embedding
             self.assertIsInstance(table, FP8Embedding)
             # One scale per block of 32 values, and the rows are a single block wide here
             self.assertEqual(table.weight_scale.shape, (table.num_embeddings, 1))
@@ -881,9 +903,9 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
             )
             loaded_model = loaded_model.to(torch_device).eval()
 
-        for layer_idx in config.text_config.ple_layer_ids:
+        for layer_id in config.text_config.ple_layer_ids:
             self.assertIsInstance(
-                loaded_model.model.language_model.layers[layer_idx].ple.ngram_embedding, FP8Embedding
+                loaded_model.model.language_model.layers[layer_id - 1].ple.ngram_embedding, FP8Embedding
             )
         input_ids = self.model_tester.prepare_text_ids(2, 9)
         with torch.no_grad():

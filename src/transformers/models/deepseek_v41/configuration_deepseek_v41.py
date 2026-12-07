@@ -109,8 +109,9 @@ class DeepseekV41TextConfig(PreTrainedConfig):
     index_topk (`int`):
         Number of compressed entries the indexer keeps per query.
     ple_layer_ids (`list[int]`, *optional*):
-        The layers that add an Engram n-gram lookup to the residual stream before their attention. These are
-        zero-based layer indices, as in the checkpoint's `engram_layer_ids`.
+        One-indexed ids of the layers that add an Engram n-gram lookup to the residual stream before their
+        attention. The checkpoint's config counts them from zero, as `engram_layer_ids`, and those are converted
+        when they are read.
     ngram_num_embeddings (`list[int]`, *optional*):
         Rows in the hash table of each Engram layer. This is the sum of the layer's bucket sizes, so it is only
         checked against them.
@@ -148,14 +149,12 @@ class DeepseekV41TextConfig(PreTrainedConfig):
 
     model_type = "deepseek_v41_text"
 
-    # The checkpoint's config calls the n-gram fields `engram_*`. We name them like Qwen4-Exp names its own n-gram
-    # tables (`ple_*` and `ngram_*`), and this map reads the checkpoint's names into them.
-    # TODO: that is the naming the review of Hy4-flash (#50903) asked for, but the PR itself still says
-    # `engram_*`. We're watching which one it merges with, to follow it.
+    # The checkpoint's config calls the n-gram fields `engram_*`. We name them like Qwen4-Exp and Qwen4-MoE name
+    # their own n-gram tables (`ple_*` and `ngram_*`), and this map reads the checkpoint's names into them.
+    # `engram_layer_ids` is not in it, because `ple_layer_ids` counts the layers from 1 (see `__post_init__`).
     attribute_map = {
         "num_local_experts": "n_routed_experts",
         "intermediate_size": "moe_intermediate_size",
-        "engram_layer_ids": "ple_layer_ids",
         "engram_num_embeddings": "ngram_num_embeddings",
         "engram_max_ngram_size": "ngram_size",
         "engram_vocab_size": "ngram_vocab_size_base",
@@ -322,6 +321,13 @@ class DeepseekV41TextConfig(PreTrainedConfig):
                 f"`candidate_source_layer_id` ({self.candidate_source_layer_id}) must be one of "
                 f"`index_source_layer_ids` ({index_source_layer_ids})."
             )
+        ple_layer_ids = self.ple_layer_ids or []
+        if any(layer_id < 1 or layer_id > self.num_hidden_layers for layer_id in ple_layer_ids):
+            raise ValueError(
+                "`ple_layer_ids` counts the layers from 1, so its entries must be between 1 and "
+                f"`num_hidden_layers` ({self.num_hidden_layers}). Got {ple_layer_ids}.\n"
+                "If these are the zero-based ids of a DeepSeek config, pass them as `engram_layer_ids` instead."
+            )
         if self.ple_layer_ids and not any(self.compress_ratios[: self.num_hidden_layers]):
             raise ValueError(
                 "The token ids that the Engram layers hash are cached with the compressed states, in the cache of "
@@ -333,8 +339,14 @@ class DeepseekV41TextConfig(PreTrainedConfig):
 
     def __post_init__(self, **kwargs):
         legacy_qk_rope_head_dim = kwargs.pop("qk_rope_head_dim", None)
+        engram_layer_ids = kwargs.pop("engram_layer_ids", None)
         super().__post_init__(**kwargs)
         n = self.num_hidden_layers
+
+        # `ple_layer_ids` counts the layers from 1, like in Qwen4-Exp, and the checkpoint's `engram_layer_ids`
+        # counts them from 0. priority: ple_layer_ids > engram_layer_ids
+        if self.ple_layer_ids is None and engram_layer_ids is not None:
+            self.ple_layer_ids = [layer_idx + 1 for layer_idx in engram_layer_ids]
 
         # Without a schedule, every layer is sliding-window attention only
         if self.compress_ratios is None:

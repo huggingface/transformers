@@ -108,7 +108,11 @@ print(processor.decode(outputs[0, inputs["input_ids"].shape[1] :]))
 
 ## Notes
 
-- The model needs `input_ids` even when you pass `inputs_embeds`, because Engram hashes token ids.
+- Engram hashes token ids, which `inputs_embeds` cannot give back. If you pass `inputs_embeds` instead of
+  `input_ids`, pass the token ids of the same positions as `ple_input_ids` too. This covers a forward pass, and
+  `generate` still needs `input_ids`.
+- `ple_layer_ids` counts the layers from 1, like in Qwen4-Exp. The checkpoint's config counts them from 0, as
+  `engram_layer_ids`, and those are converted when the config is loaded.
 - `resize_token_embeddings` is not supported, because the Engram token map and n-gram tables are fixed to the
   vocabulary of the checkpoint. If you need a new token, reuse one of the placeholder tokens that the tokenizer
   already has.
