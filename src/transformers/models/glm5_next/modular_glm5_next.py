@@ -800,6 +800,7 @@ def prepare_compression_groups(
     attention_mask: torch.Tensor,
     group_size: int,
     tail: torch.Tensor | None = None,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Combine retained history with incoming valid tokens. The attention mask contains
@@ -867,6 +868,7 @@ def select_compression_indices(
     budget: int,
     group_size: int,
     include_tail: bool = True,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups from the top-k selection.
@@ -982,7 +984,7 @@ class Glm5NextTextIndexer(GlmMoeDsaIndexer):
         states = torch.cat((k, gates), dim=-1)
 
         # Get pools and tails (of keys and gates) of size index_kpool
-        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
 
         # Compress groups by weighted average
         keys, gates = groups.split(self.head_dim, dim=-1)
@@ -1009,6 +1011,7 @@ class Glm5NextTextIndexer(GlmMoeDsaIndexer):
             group_size=group_size,
             # The tail is not scored but directly taken if true or just dropped if false
             include_tail=self.index_kpool_always_select_tail,
+            **kwargs,
         )
 
 
