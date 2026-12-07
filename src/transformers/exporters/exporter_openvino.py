@@ -89,7 +89,7 @@ if is_openvino_available():
     from openvino.frontend.pytorch import ConversionExtension
     from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
 
-    # OpenVINO 2026.5 converts exported programs without decomposing them, and drops its decomposition table.
+    # OpenVINO 2026.5 converts exported programs without decomposing them, and drops its list of ops to keep whole.
     if not is_openvino_greater_or_equal("2026.5", accept_dev=True):
         from openvino.frontend.pytorch.torchdynamo.export_decompositions import ops_to_not_decompose
 
@@ -780,14 +780,28 @@ def _run_openvino_decompositions(exported_program: ExportedProgram) -> ExportedP
 
     Decomposing up front lets the FX node fixes and the bare-name renames below operate on the
     graph OV actually decodes — ``convert_model(exported_program)`` would re-run decompositions
-    internally, regenerating node names and silently discarding those fixes. Since OpenVINO 2026.5
-    the frontend converts exported programs without decomposing them, and so does this.
+    internally, regenerating node names and silently discarding those fixes. OpenVINO 2026.5
+    dropped this pass and converts the raw graph, which its frontend can't (e.g. `tensor_split`
+    by symbolic indices), so we keep decomposing to core ATen, leaving whole the ops whose
+    decompositions it can't convert or that would bloat the graph: SDPA (into device-specific
+    `_scaled_dot_product_*_attention` kernels), `rms_norm` (into `_fused_rms_norm` on CUDA),
+    `col2im` (into `index_put` with `None` indices), `repeat_interleave` (into its `Tensor`
+    overload) and `linear` (a reshape on each side of its matmul).
     """
-    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
-        return exported_program
     decomp_table = CustomDecompTable()
-    for op in ops_to_not_decompose():
-        decomp_table.pop(op, None)
+    if is_openvino_greater_or_equal("2026.5", accept_dev=True):
+        for op in (
+            torch.ops.aten.scaled_dot_product_attention.default,
+            torch.ops.aten.rms_norm.default,
+            torch.ops.aten.col2im.default,
+            torch.ops.aten.repeat_interleave.self_int,
+            torch.ops.aten.repeat_interleave.self_Tensor,
+            torch.ops.aten.linear.default,
+        ):
+            decomp_table.pop(op, None)
+    else:
+        for op in ops_to_not_decompose():
+            decomp_table.pop(op, None)
     return exported_program.run_decompositions(decomp_table)
 
 
@@ -1426,7 +1440,8 @@ def _tiled_experts_forward(self, hidden_states, top_k_index, top_k_weights):
 
     # Apply optional post expert norm
     if self.has_post_expert_norm:
-        proj_out = self.post_expert_norm(proj_out)
+        expert_ids = torch.arange(self.num_experts, device=hidden_states.device).unsqueeze(-1)
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids)
 
     # Apply routing weights: zero for the experts a token isn't routed to
     routing_weights = torch.zeros(num_tokens, self.num_experts, dtype=dtype, device=hidden_states.device)

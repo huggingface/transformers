@@ -1016,10 +1016,8 @@ class Inkling2VisionRotaryEmbedding(Sam3ViTRotaryEmbedding):
         super().__init__(config)
 
     @staticmethod
-    def compute_axial_rope_parameters(
-        config: Inkling2VisionConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
-        return super().compute_axial_rope_parameters(config, device, **kwargs)
+    def compute_axial_rope_parameters(config: Inkling2VisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
+        return super().compute_axial_rope_parameters(config, **kwargs)
 
     def recomposition_frequencies(self, freq):
         """Concatenates width then height frequencies, each repeated for one interleaved channel pair."""
