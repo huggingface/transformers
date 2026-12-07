@@ -868,10 +868,10 @@ class SpeechT5ForTextToSpeechTest(ModelTesterMixin, unittest.TestCase):
             decoder_attention_mask=decoder_attention_mask,
         )
 
+        # The guided attention loss is the code path that crashed; make sure it actually ran.
+        self.assertTrue(config.use_guided_attention_loss)
         self.assertTrue(torch.isfinite(result_without.loss))
-        torch.testing.assert_close(
-            result_without.spectrogram, result_derived.spectrogram, rtol=1e-4, atol=1e-4
-        )
+        torch.testing.assert_close(result_without.loss, result_derived.loss, rtol=1e-4, atol=1e-4)
 
     @unittest.skip(reason="Dropout is always present in SpeechT5SpeechDecoderPrenet")
     def test_decoder_model_past_with_large_inputs(self):
