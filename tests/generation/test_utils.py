@@ -6410,12 +6410,12 @@ class DeferredStopCheckSupportTest(unittest.TestCase):
         is_supported = DeferredStopCheck.is_supported
         mps, cuda, cpu = torch.device("mps"), torch.device("cuda"), torch.device("cpu")
         self.assertTrue(is_supported(mps, None, False, is_assistant=False))
-        self.assertTrue(is_supported(mps, None, False, is_assistant=False, is_compiled=True))
+        self.assertTrue(is_supported(mps, None, False, is_assistant=False, will_compile=True))
         # An uncompiled CUDA forward is host-bound: deferring gains nothing there
         self.assertFalse(is_supported(cuda, None, False, is_assistant=False))
-        self.assertTrue(is_supported(cuda, None, False, is_assistant=False, is_compiled=True))
-        self.assertFalse(is_supported(cpu, None, False, is_assistant=False, is_compiled=True))
-        self.assertFalse(is_supported(cuda, None, False, is_assistant=True, is_compiled=True))
+        self.assertTrue(is_supported(cuda, None, False, is_assistant=False, will_compile=True))
+        self.assertFalse(is_supported(cpu, None, False, is_assistant=False, will_compile=True))
+        self.assertFalse(is_supported(cuda, None, False, is_assistant=True, will_compile=True))
 
 
 @require_torch_accelerator
