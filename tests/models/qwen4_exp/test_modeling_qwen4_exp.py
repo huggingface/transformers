@@ -646,3 +646,114 @@ class Qwen4ExpVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
             expected = base_model(input_ids=input_ids, use_cache=False).last_hidden_state
             actual = conditional_model.model(input_ids=input_ids, use_cache=False).last_hidden_state
         torch.testing.assert_close(actual, expected)
+
+    def test_qsa_indexer_chunked_matches_unchunked(self):
+        from transformers.cache_utils import DynamicCache, StaticCache
+        from transformers.masking_utils import create_compression_mask
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+            Qwen4ExpTextQSAIndexer,
+            Qwen4ExpTextRotaryEmbedding,
+        )
+
+        config = self.model_tester.get_config().text_config
+        layer_idx = next(i for i, lt in enumerate(config.layer_types) if lt != "linear_attention")
+        indexer = Qwen4ExpTextQSAIndexer(config, layer_idx=layer_idx).to(torch_device).eval()
+        rotary = Qwen4ExpTextRotaryEmbedding(config).to(torch_device)
+
+        def run_both(hidden_states, position_ids, attention_mask, cache_ref=None, cache_opt=None):
+            pos_3d = position_ids.unsqueeze(0).expand(3, -1, -1)
+            pe = rotary(hidden_states, pos_3d)
+            ref = indexer(
+                hidden_states,
+                pe,
+                attention_mask,
+                cache=cache_ref,
+                max_chunk_queries=10**9,
+                target_score_elements=10**12,
+            )
+            opt = indexer(
+                hidden_states,
+                pe,
+                attention_mask,
+                cache=cache_opt,
+                max_chunk_queries=16,
+                target_score_elements=10**12,
+            )
+            return ref, opt
+
+        with torch.no_grad():
+            # 1. Unpadded and left-padded prefill crossing multiple chunks
+            bsz, seq_len = 2, 67
+            hs = torch.randn(bsz, seq_len, config.hidden_size, device=torch_device)
+            for attn_2d in [
+                torch.ones(bsz, seq_len, device=torch_device, dtype=torch.long),
+                torch.cat(
+                    [
+                        torch.ones(1, seq_len, device=torch_device, dtype=torch.long),
+                        torch.cat(
+                            [
+                                torch.zeros(1, 13, device=torch_device, dtype=torch.long),
+                                torch.ones(1, seq_len - 13, device=torch_device, dtype=torch.long),
+                            ],
+                            dim=1,
+                        ),
+                    ],
+                    dim=0,
+                ),
+            ]:
+                pos = (attn_2d.cumsum(-1) - 1).clamp_min(0)
+                mask = create_compression_mask(config=config, inputs_embeds=hs, attention_mask=attn_2d)
+                ref, opt = run_both(hs, pos, mask)
+                self.assertTrue(torch.equal(opt, ref))
+
+            # 2. DynamicCache prefill + chunked prefill + decode
+            c_ref, c_opt = DynamicCache(config=config), DynamicCache(config=config)
+            full_attn = None
+            for step_len in (35, 29, 1, 1, 1):
+                hs_step = torch.randn(bsz, step_len, config.hidden_size, device=torch_device)
+                step_m = torch.ones(bsz, step_len, device=torch_device, dtype=torch.long)
+                full_attn = step_m if full_attn is None else torch.cat([full_attn, step_m], dim=1)
+                pos = (full_attn.cumsum(-1) - 1).clamp_min(0)[:, -step_len:]
+                m_ref = create_compression_mask(
+                    config=config, inputs_embeds=hs_step, attention_mask=full_attn, cache=c_ref, layer_idx=layer_idx
+                )
+                m_opt = create_compression_mask(
+                    config=config, inputs_embeds=hs_step, attention_mask=full_attn, cache=c_opt, layer_idx=layer_idx
+                )
+                self.assertTrue(torch.equal(m_ref, m_opt))
+                ref, opt = run_both(hs_step, pos, m_ref, cache_ref=c_ref, cache_opt=c_opt)
+                self.assertTrue(torch.equal(opt, ref))
+
+            # 3. StaticCache (negative prefix mask)
+            s_ref = StaticCache(config=config, max_cache_len=64)
+            s_opt = StaticCache(config=config, max_cache_len=64)
+            full_attn = None
+            for step_len in (45, 1, 1):
+                hs_step = torch.randn(bsz, step_len, config.hidden_size, device=torch_device)
+                step_m = torch.ones(bsz, step_len, device=torch_device, dtype=torch.long)
+                full_attn = step_m if full_attn is None else torch.cat([full_attn, step_m], dim=1)
+                pos = (full_attn.cumsum(-1) - 1).clamp_min(0)[:, -step_len:]
+                m_ref = create_compression_mask(
+                    config=config, inputs_embeds=hs_step, attention_mask=full_attn, cache=s_ref, layer_idx=layer_idx
+                )
+                m_opt = create_compression_mask(
+                    config=config, inputs_embeds=hs_step, attention_mask=full_attn, cache=s_opt, layer_idx=layer_idx
+                )
+                ref, opt = run_both(hs_step, pos, m_ref, cache_ref=s_ref, cache_opt=s_opt)
+                self.assertTrue(torch.equal(opt, ref))
+
+            # 4. Varlen packed sequences crossing chunk boundaries
+            cu = torch.tensor([0, 3, 21, 47, 67], device=torch_device, dtype=torch.int32)
+            hs_var = torch.randn(1, int(cu[-1]), config.hidden_size, device=torch_device)
+            pos_var = torch.cat(
+                [torch.arange(int(cu[i + 1] - cu[i]), device=torch_device) for i in range(len(cu) - 1)]
+            ).unsqueeze(0)
+            m_var = create_compression_mask(
+                config=config,
+                inputs_embeds=hs_var,
+                attention_mask=None,
+                cu_seq_lens_q=cu,
+                group_size=config.indexer_compress_ratio,
+            )
+            ref, opt = run_both(hs_var, pos_var, m_var)
+            self.assertTrue(torch.equal(opt, ref))
