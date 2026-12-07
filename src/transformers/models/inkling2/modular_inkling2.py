@@ -28,7 +28,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
 from ...image_utils import ChannelDimension, ImageInput, ImageType, SizeDict, get_image_type
-from ...integrations import use_experts_implementation, use_kernelized_func
+from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import (
     create_causal_mask,
@@ -435,6 +435,58 @@ class Inkling2ShortConvolution(InklingShortConvolution):
         return hidden_states.to(dtype=input_dtype)
 
 
+@use_kernel_forward_from_hub("dynamic_causal_conv1d_forward")
+def dynamic_causal_conv1d_forward(
+    hidden_states: torch.Tensor,
+    weights: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    state_idx: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """
+    Causal depthwise convolution with taps of its own for each token, reading and updating its conv state in `cache`.
+    Layers list it in `use_kernelized_func`, so that `kernelize` can replace it, e.g. with a runtime that manages the
+    conv state itself.
+
+    Args:
+        hidden_states (`torch.Tensor` of shape `(batch_size, channels, seq_len)`):
+            The input to the convolution.
+        weights (`torch.Tensor` of shape `(batch_size, seq_len, num_groups, 1, kernel_size)`):
+            The taps of each token, shared by the channels of each of the `num_groups` groups. `weights[..., lag]`
+            weights the input `lag` steps back.
+        cache (`Cache`, *optional*):
+            The cache holding the conv state, updated in place.
+        layer_idx (`int`):
+            The index of the layer in `cache`.
+        state_idx (`int`, *optional*, defaults to 0):
+            Which of the layer's conv states to use.
+        kwargs:
+            `seq_idx` (`torch.Tensor` of shape `(batch_size, seq_len)`), the sequence of each token of packed
+            sequences, keeps the taps within a sequence.
+
+    Returns:
+        `torch.Tensor` of shape `(batch_size, seq_len, channels)`: The output of the convolution.
+    """
+    batch_size, channels, seq_len = hidden_states.shape
+    num_groups, kernel_size = weights.shape[2], weights.shape[-1]
+    if cache is not None:
+        hidden_states = cache.update_conv_state(
+            hidden_states, layer_idx, state_idx=state_idx, conv_kernel_size=kernel_size
+        )
+    context = F.pad(hidden_states, (kernel_size - 1, 0))[..., -(seq_len + kernel_size - 1) :]
+    # windows[..., lag] is the token `lag` steps back
+    windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
+    windows = windows.reshape(batch_size, seq_len, num_groups, -1, kernel_size)
+    if (seq_idx := kwargs.get("seq_idx")) is not None:
+        seq_idx = seq_idx.to(windows.device)
+        context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, kernel_size - 1), seq_idx], dim=1)
+        window_seq_idx = context_seq_idx.unfold(-1, kernel_size, 1).flip(-1)
+        windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
+    return (windows * weights).sum(-1).reshape(batch_size, seq_len, channels)
+
+
+@use_kernelized_func(dynamic_causal_conv1d_forward)
 class Inkling2DynamicShortConvolution(nn.Module):
     """
     Short causal convolution whose taps are the sum of static per-channel weights and per-token weights projected from
@@ -468,7 +520,7 @@ class Inkling2DynamicShortConvolution(nn.Module):
             Offset added to `layer_idx` to get the cache layer holding the state of this call.
         """
         input_dtype = hidden_states.dtype
-        batch_size, seq_len, hidden_size = hidden_states.shape
+        batch_size, seq_len, _ = hidden_states.shape
         dynamic_weights = self.weight_proj(dynamic_input).float()
         dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, self.conv_kernel_size)
         weights = self.static_weight.float().T.view(self.num_heads, -1, self.conv_kernel_size) + dynamic_weights
@@ -476,23 +528,9 @@ class Inkling2DynamicShortConvolution(nn.Module):
         hidden_states = hidden_states.float()
         residual = hidden_states
         context = apply_mask_to_padding_states(hidden_states, conv_mask).transpose(1, 2)
-        if cache is not None:
-            context = cache.update_conv_state(
-                context,
-                self.layer_idx + cache_offset,
-                state_idx=self.conv_idx,
-                conv_kernel_size=self.conv_kernel_size,
-            )
-        context = F.pad(context, (self.conv_kernel_size - 1, 0))[..., -(seq_len + self.conv_kernel_size - 1) :]
-        # windows[..., lag] is the token `lag` steps back
-        windows = context.unfold(-1, self.conv_kernel_size, 1).flip(-1).transpose(1, 2)
-        windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, self.conv_kernel_size)
-        if (seq_idx := kwargs.get("seq_idx")) is not None:
-            seq_idx = seq_idx.to(windows.device)
-            context_seq_idx = torch.cat([seq_idx[:, :1].expand(-1, self.conv_kernel_size - 1), seq_idx], dim=1)
-            window_seq_idx = context_seq_idx.unfold(-1, self.conv_kernel_size, 1).flip(-1)
-            windows = windows * (window_seq_idx == seq_idx[..., None])[:, :, None, None, :]
-        hidden_states = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
+        hidden_states = dynamic_causal_conv1d_forward(
+            context, weights, cache, self.layer_idx + cache_offset, state_idx=self.conv_idx, **kwargs
+        )
         hidden_states = (hidden_states + residual) / math.sqrt(2 * self.conv_kernel_size + 1)
         return hidden_states.to(input_dtype)
 
