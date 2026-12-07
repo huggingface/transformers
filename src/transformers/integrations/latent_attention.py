@@ -47,7 +47,7 @@ def _latents_can_save_flops(
 
 @lru_cache
 @_make_compile_constant
-def _implem_can_use_latents(
+def _attention_supports_latents(
     attn_implementation: str,
     qk_rope_head_dim: int,
     kv_lora_rank: int,
@@ -103,6 +103,8 @@ def use_latents_for_attention(
           heads per key head, in tiles of 128)
         - no autograd, since the FA3 backward ignores `qv` and the FA4 one asserts
         - the weight of `kv_b_proj` itself: a plain linear layer in half precision, not offloaded (on the meta device)
+    This function is not cached because its args have a high variance, so the cache would have a low hit rate. The
+    expensive checks are performed in `_attention_supports_latents`, which is cached.
     """
     # Special case: if the implementation is vLLM's MLA, we never expand the latent and leave the choice to vLLM
     attn_implementation = module.config._attn_implementation  # type: ignore
@@ -113,7 +115,9 @@ def use_latents_for_attention(
 
     expanded_dims = module.qk_nope_head_dim + module.v_head_dim
     return (
-        _implem_can_use_latents(attn_implementation, module.qk_rope_head_dim, module.kv_lora_rank, module.num_heads)
+        _attention_supports_latents(
+            attn_implementation, module.qk_rope_head_dim, module.kv_lora_rank, module.num_heads
+        )
         and not torch.is_grad_enabled()  # no autograd: the FA3 backward ignores `qv` and the FA4 one asserts
         and isinstance(module.kv_b_proj, torch.nn.Linear)  # projection layer must be a linear layer
         and _weight_is_valid(module.kv_b_proj.weight)  # plain half-precision weight, not quantized nor offloaded
