@@ -36,7 +36,6 @@ from ..utils.import_utils import (
     is_torchdynamo_exporting,
     resolve_internal_import,
 )
-from .accelerate import keep_accelerate_hooks
 
 
 if TYPE_CHECKING:
@@ -51,6 +50,7 @@ if is_torch_available():
     from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
     from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
     from ..monkey_patching import register_patch_mapping
+    from .accelerate import keep_accelerate_hooks
     from .flash_attention import flash_attention_forward
 
 
