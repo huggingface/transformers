@@ -1556,20 +1556,21 @@ def build_selection_mask(
     kv_length: int,
 ) -> torch.Tensor:
     """Convert selected indices into a boolean mask, ignoring unavailable entries."""
-    # Empty KV edge case
-    if kv_length == 0:
-        return torch.zeros(*topk_indices.shape[:-1], 0, dtype=torch.bool, device=topk_indices.device)
-
-    # -1 (or out-of-range) is invalid as per convention; send invalid entries to a trailing dummy column
+    # -1 is invalid as per convention
     topk_valid = topk_indices.ge(0) & topk_indices.lt(kv_length)
-    mask = torch.zeros(
+
+    # Map invalid indices to an extra dummy column so scatter has a legal index
+    safe_indices = torch.where(topk_valid, topk_indices, kv_length)
+    selection_mask = torch.zeros(
         *topk_indices.shape[:-1],
         kv_length + 1,
         dtype=torch.bool,
         device=topk_indices.device,
     )
-    mask.scatter_(-1, torch.where(topk_valid, topk_indices, kv_length).long(), True)
-    return mask[..., :kv_length].contiguous()
+    selection_mask.scatter_(-1, safe_indices.long(), True)
+
+    # Drop the dummy column
+    return selection_mask[..., :kv_length].contiguous()
 
 
 def build_attention_mask_from_topk(
