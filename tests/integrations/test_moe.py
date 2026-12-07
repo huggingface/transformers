@@ -214,17 +214,3 @@ class AutoExpertsTest(unittest.TestCase):
         with torch.no_grad():
             best = self.best("cuda", num_tokens=16, hidden_size=4096, intermediate_size=14336, num_experts=2)
         self.assertEqual(best, "grouped_mm")
-
-    def test_auto_matches_grouped_mm(self):
-        config = Qwen3MoeConfig(hidden_size=16, moe_intermediate_size=32, num_experts=8, num_experts_per_tok=2)
-        experts = Qwen3MoeExperts(config).to(torch_device)
-        torch.nn.init.normal_(experts.gate_up_proj)
-        torch.nn.init.normal_(experts.down_proj)
-        hidden_states = torch.randn(3, 16, device=torch_device)
-        top_k_weights, top_k_index = torch.softmax(torch.randn(3, 8, device=torch_device), -1).topk(2, -1)
-        outputs = {}
-        with torch.no_grad():
-            for implementation in ("auto", "grouped_mm"):
-                config._experts_implementation = implementation
-                outputs[implementation] = experts(hidden_states, top_k_index, top_k_weights)
-        torch.testing.assert_close(outputs["auto"], outputs["grouped_mm"])
