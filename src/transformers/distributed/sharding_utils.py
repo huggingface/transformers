@@ -346,7 +346,11 @@ def _dtensor_from_local_like(local_tensor: torch.Tensor, ref: DTensor) -> DTenso
 
 
 def transpose_layout(shape: tuple[int, ...], placements: tuple, dim0: int, dim1: int) -> tuple[tuple[int, ...], tuple]:
-    """Swap `dim0` and `dim1` in `shape` and in any `Shard` / `_StridedShard` placements."""
+    """Swap `dim0` and `dim1` in `shape` and in any `Shard` / `_StridedShard` placements.
+
+    Example: [E, 2I, H] with [_StridedShard(1, sf=2)] transposed on (1, 2)
+    becomes  [E, H, 2I] with [_StridedShard(2, sf=2)].
+    """
     new_shape = list(shape)
     new_shape[dim0], new_shape[dim1] = new_shape[dim1], new_shape[dim0]
 
