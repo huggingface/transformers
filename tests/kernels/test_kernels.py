@@ -525,6 +525,21 @@ class TestKernelUtilities(TestCasePlus):
         self.assertIs(model.norm.forward, hooked_forward)
         self.assertIs(model.norm._old_forward, kernel_forward)
 
+    @require_torch_accelerator
+    def test_kernelize_with_integer_device_map(self):
+        for device_index in (0, 1):
+            with self.subTest(device_index=device_index):
+                model = torch.nn.Identity()
+                model.kernels_mode = Mode.INFERENCE
+                model.kernel_config = None
+                model.device = torch.device("cpu")
+
+                with patch.object(hub_kernels_pkg, "_kernels_kernelize") as kernelize_mock:
+                    hub_kernels_pkg.kernelize(model, device_map={"": device_index})
+
+                self.assertEqual(model._kernels_device, torch.device(device_index))
+                self.assertEqual(kernelize_mock.call_args.kwargs["device"], torch.device(device_index).type)
+
     def test_lazy_load_kernel_success_and_cache(self):
         sentinel = types.ModuleType("sentinel_kernel_module")
 
