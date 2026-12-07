@@ -1682,7 +1682,7 @@ class CompileConfig:
     # Used to flag our `generate` call to compile on e.g. CPU. Often not optimal, but useful for testing purposes.
     _compile_all_devices = None
     # We override some fields by default if the model's Cache does not support them - this allows to skip it
-    _allow_overrrides: bool = True
+    _allow_overrides: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this instance to a Python dictionary."""
@@ -1690,7 +1690,7 @@ class CompileConfig:
             {
                 key: value
                 for key, value in self.__dict__.items()
-                if key not in ("_compile_all_devices", "_allow_overrrides")
+                if key not in ("_compile_all_devices", "_allow_overrides")
             }
         )
 
