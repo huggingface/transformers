@@ -32,10 +32,8 @@ from ..cache_utils import (
     Cache,
     DynamicCache,
     EncoderDecoderCache,
-    LinearAttentionCacheLayerMixin,
     QuantizedCache,
     StaticCache,
-    StaticCompressedLayer,
 )
 from ..configuration_utils import get_head_shapes
 from ..distributed.fsdp import is_fsdp_managed_module
@@ -473,13 +471,8 @@ class DeferredStopCheck(StopCheck):
             return True
         # Otherwise we can only if the cache is croppable, and if it does NOT contain any Linear or Indexer layers (including hybrid
         # layers) because otherwise it will fail on cudagraphs, and cudagraphs is our default compile config
-        # TODO Cyril: fix this or add a proper flag on the caches to check is_compileable/is_cudagraph_compatible
         else:
-            decoder_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
-            return cache.is_croppable and not any(
-                isinstance(layer, (LinearAttentionCacheLayerMixin, StaticCompressedLayer))
-                for layer in decoder_cache.layers
-            )
+            return cache.is_croppable
 
     def __call__(self, unfinished_sequences: torch.Tensor, tokens: torch.Tensor, length: int) -> bool:
         should_stop, tokens_cpu, copy_done = self.slots[0]

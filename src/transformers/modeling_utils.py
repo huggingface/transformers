@@ -4878,7 +4878,7 @@ class PreTrainedModel(
         For TPU and Neuron devices, the specific torch build registers its own TorchDynamo backend named "tpu"/"neuron" instead of
         "inductor"."""
         if self.device.type in ("tpu", "neuron"):
-            return CompileConfig(backend=self.device.type, dynamic=False)
+            return CompileConfig(backend=self.device.type, dynamic=False, mode="default")
         return CompileConfig()
 
     def get_compiled_call(self, compile_config: CompileConfig | None) -> Callable:
