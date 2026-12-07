@@ -25,7 +25,7 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, ModelOutput
+from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, BaseModelOutputWithPooling, ModelOutput
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, is_torchdynamo_compiling, logging, torch_compilable_check
@@ -448,8 +448,8 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel):
         Merge input_ids with audio features into final embeddings
 
         Args:
-            audio_features (`torch.Tensor` of shape `(num_audios, max_audio_tokens, embed_dim)`):
-                All audio vectors of all audios in the batch
+            audio_features (`torch.Tensor` of shape `(sum(num_audio_tokens), embed_dim)`):
+                All audio vectors of all audios in the batch, concatenated
             num_audio_tokens (`torch.LongTensor` of shape `(num_audios)`):
                 The length of audio embeddings of each audio as stacked in `audio_features`
             inputs_embeds (`torch.Tensor` of shape `(batch_size, sequence_length, embed_dim)`):
@@ -527,11 +527,8 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel):
                         i j Y Y Y Y Y k l m n
                     ]
         """
-        num_audios, max_audio_tokens, embed_dim = audio_features.shape
-        audio_features_mask = torch.arange(max_audio_tokens).expand(num_audios, max_audio_tokens).to(
-            num_audio_tokens.device
-        ) < num_audio_tokens.unsqueeze(1)
-        masked_audio_features = audio_features[audio_features_mask].view(-1, embed_dim)
+        num_audios = num_audio_tokens.shape[0]
+        embed_dim = audio_features.shape[-1]
         batch_size, sequence_length = input_ids.shape
         _left_padding = torch.any(attention_mask[:, 0] == 0)
         _right_padding = torch.any(attention_mask[:, -1] == 0)
@@ -630,13 +627,83 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel):
                 f" the number of audio given to the model is {num_audios}. This prevents correct indexing and breaks batch generation."
             )
 
-        final_embedding[audio_to_overwrite] = (
-            masked_audio_features.contiguous().reshape(-1, embed_dim).to(target_device)
-        )
+        final_embedding[audio_to_overwrite] = audio_features.contiguous().to(target_device)
         final_attention_mask |= audio_to_overwrite
         position_ids = (final_attention_mask.cumsum(-1) - 1).masked_fill_((final_attention_mask == 0), 1)
 
         return final_embedding, final_attention_mask, final_labels, position_ids, final_input_ids
+
+    @can_return_tuple
+    @auto_docstring(
+        custom_intro="This method is used to get the audio embeddings from input features (a log mel spectrogram), meaning inferring the audio encoder and the multi-modal projector."
+    )
+    def get_audio_features(
+        self,
+        input_features: torch.FloatTensor,
+        feature_attention_mask: torch.Tensor,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple | BaseModelOutputWithPooling:
+        r"""
+        feature_attention_mask (`torch.Tensor` of shape `(batch_size, feature_sequence_length)`):
+            Mask to avoid performing attention on padding feature indices. Mask values selected in `[0, 1]`:
+
+            - 1 for tokens that are **not masked**,
+            - 0 for tokens that are **masked**.
+        """
+        audio_feat_lengths, audio_output_lengths = self.audio_tower._get_feat_extract_output_lengths(
+            feature_attention_mask.sum(-1)
+        )
+        batch_size, _, max_mel_seq_len = input_features.shape
+        max_seq_len = (max_mel_seq_len - 2) // 2 + 1
+        seq_range = torch.arange(max_seq_len, dtype=audio_feat_lengths.dtype, device=audio_feat_lengths.device)
+        audio_attention_mask_2d = (seq_range[None, :] < audio_feat_lengths[:, None]).long()
+        dummy_embeds = torch.zeros(
+            (batch_size, max_seq_len, 1), dtype=input_features.dtype, device=input_features.device
+        )
+        audio_attention_mask = create_bidirectional_mask(
+            config=self.audio_tower.config,
+            inputs_embeds=dummy_embeds,
+            attention_mask=audio_attention_mask_2d,
+        )
+
+        audio_outputs = self.audio_tower(input_features, attention_mask=audio_attention_mask, **kwargs)
+        audio_embeds = self.multi_modal_projector(audio_outputs.last_hidden_state)
+
+        # Keep only the valid (non-padded) audio embeddings
+        valid_mask = (
+            torch.arange(audio_embeds.shape[1], device=audio_embeds.device)[None, :]
+            < audio_output_lengths.to(audio_embeds.device)[:, None]
+        )
+        return BaseModelOutputWithPooling(
+            last_hidden_state=audio_outputs.last_hidden_state,
+            pooler_output=audio_embeds[valid_mask],
+            hidden_states=audio_outputs.hidden_states,
+            attentions=audio_outputs.attentions,
+        )
+
+    def get_placeholder_mask(
+        self, input_ids: torch.LongTensor, inputs_embeds: torch.Tensor, audio_features: torch.Tensor
+    ):
+        """
+        Obtains multimodal placeholder mask from `input_ids` or `inputs_embeds`, and checks that the placeholder token count is
+        equal to the length of multimodal features. If the lengths are different, an error is raised.
+        """
+        if input_ids is None:
+            special_audio_mask = inputs_embeds == self.get_input_embeddings()(
+                torch.full((), self.config.audio_token_id, dtype=torch.long, device=inputs_embeds.device)
+            )
+            special_audio_mask = special_audio_mask.all(-1)
+        else:
+            special_audio_mask = input_ids == self.config.audio_token_id
+
+        n_audio_tokens = special_audio_mask.sum()
+        n_audio_features = audio_features.shape[0]
+        special_audio_mask = special_audio_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
+        torch_compilable_check(
+            inputs_embeds[special_audio_mask].numel() == audio_features.numel(),
+            f"Audio features and audio tokens do not match, tokens: {n_audio_tokens}, features: {n_audio_features}",
+        )
+        return special_audio_mask
 
     @can_return_tuple
     @auto_docstring
@@ -672,70 +739,34 @@ class Qwen2AudioModel(Qwen2AudioPreTrainedModel):
             feature_attention_mask = feature_attention_mask.to(target_device)
 
         if inputs_embeds is None:
-            # 1. Extract the input embeddings
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
-            # 2. Merge text and audios
-            if input_features is not None and input_ids.shape[1] != 1:
-                audio_feat_lengths, audio_output_lengths = self.audio_tower._get_feat_extract_output_lengths(
+        if input_features is not None and inputs_embeds.shape[1] != 1:
+            audio_embeds = self.get_audio_features(
+                input_features, feature_attention_mask, return_dict=True
+            ).pooler_output
+
+            # Legacy processing: one audio token per audio in `input_ids` (no consecutive audio tokens), expanded here
+            audio_tokens = input_ids == self.config.audio_token_id if input_ids is not None else None
+            if (
+                audio_tokens is not None
+                and not is_torchdynamo_compiling()
+                and not (audio_tokens[:, :-1] & audio_tokens[:, 1:]).any()
+            ):
+                logger.warning_once("Expanding inputs for audio tokens in Qwen2Audio should be done in processing.")
+                _, audio_output_lengths = self.audio_tower._get_feat_extract_output_lengths(
                     feature_attention_mask.sum(-1)
                 )
-                batch_size, _, max_mel_seq_len = input_features.shape
-                max_seq_len = (max_mel_seq_len - 2) // 2 + 1
-                # Create a sequence tensor of shape (batch_size, max_seq_len)
-                seq_range = (
-                    torch.arange(0, max_seq_len, dtype=audio_feat_lengths.dtype, device=audio_feat_lengths.device)
-                    .unsqueeze(0)
-                    .expand(batch_size, max_seq_len)
+                inputs_embeds, attention_mask, labels, position_ids, _ = self._merge_input_ids_with_audio_features(
+                    audio_embeds, audio_output_lengths, inputs_embeds, input_ids, attention_mask, labels
                 )
-                lengths_expand = audio_feat_lengths.unsqueeze(1).expand(batch_size, max_seq_len)
-                # Create mask
-                padding_mask = seq_range >= lengths_expand
-                audio_attention_mask_2d = (~padding_mask).to(dtype=torch.long, device=audio_feat_lengths.device)
-
-                dummy_embeds = torch.zeros(
-                    (batch_size, max_seq_len, 1),
-                    dtype=inputs_embeds.dtype,
-                    device=inputs_embeds.device,
+            else:
+                special_audio_mask = self.get_placeholder_mask(
+                    input_ids, inputs_embeds=inputs_embeds, audio_features=audio_embeds
                 )
-
-                audio_attention_mask = create_bidirectional_mask(
-                    config=self.audio_tower.config,
-                    inputs_embeds=dummy_embeds,
-                    attention_mask=audio_attention_mask_2d,
+                inputs_embeds = inputs_embeds.masked_scatter(
+                    special_audio_mask, audio_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
                 )
-
-                audio_outputs = self.audio_tower(input_features, attention_mask=audio_attention_mask)
-                selected_audio_feature = audio_outputs.last_hidden_state
-                audio_features = self.multi_modal_projector(selected_audio_feature)
-
-                # if we have consecutive audio tokens, then it means we expanded input_ids in processing
-                audio_tokens = input_ids == self.config.audio_token_id
-                legacy_processing = (audio_tokens[:, :-1] & audio_tokens[:, 1:]).sum() == 0
-
-                if not is_torchdynamo_compiling() and legacy_processing:
-                    logger.warning_once(
-                        "Expanding inputs for audio tokens in Qwen2Audio should be done in processing."
-                    )
-                    inputs_embeds, attention_mask, labels, position_ids, _ = self._merge_input_ids_with_audio_features(
-                        audio_features, audio_output_lengths, inputs_embeds, input_ids, attention_mask, labels
-                    )
-                else:
-                    num_audios, max_audio_tokens, embed_dim = audio_features.shape
-                    audio_features_mask = torch.arange(max_audio_tokens, device=audio_features.device)[None, :]
-                    audio_features_mask = audio_features_mask < audio_output_lengths.to(audio_features.device)[:, None]
-                    audio_features = audio_features[audio_features_mask]
-
-                    n_audio_tokens = (input_ids == self.config.audio_token_id).sum().item()
-                    n_audio_features = audio_features.shape[0]
-                    torch_compilable_check(
-                        n_audio_tokens == n_audio_features,
-                        f"Audio features and audio tokens do not match, tokens: {n_audio_tokens}, features: {n_audio_features}",
-                    )
-                    special_audio_mask = (input_ids == self.config.audio_token_id).to(inputs_embeds.device)
-                    special_audio_mask = special_audio_mask.unsqueeze(-1)
-                    audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
-                    inputs_embeds = inputs_embeds.masked_scatter(special_audio_mask, audio_features)
 
         outputs = self.language_model(
             attention_mask=attention_mask,
@@ -775,6 +806,9 @@ class Qwen2AudioForConditionalGeneration(Qwen2AudioPreTrainedModel, GenerationMi
     @padding_side.setter
     def padding_side(self, padding_side: str):
         self.model.padding_side = padding_side
+
+    def get_audio_features(self, input_features, feature_attention_mask, **kwargs):
+        return self.model.get_audio_features(input_features, feature_attention_mask, **kwargs)
 
     @can_return_tuple
     @auto_docstring
