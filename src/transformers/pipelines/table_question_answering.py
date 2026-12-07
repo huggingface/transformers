@@ -385,7 +385,7 @@ class TableQuestionAnsweringPipeline(Pipeline):
                     answer["aggregator"] = aggregator
 
                 answers.append(answer)
-            if len(answer) == 0:
+            if len(answers) == 0:
                 raise PipelineException("Table question answering", self.model.name_or_path, "Empty answer")
         else:
             answers = [{"answer": answer} for answer in self.tokenizer.batch_decode(outputs, skip_special_tokens=True)]
