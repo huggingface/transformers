@@ -100,6 +100,8 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("cohere2_moe", "Cohere2MoeModel"),
         ("cohere2_vision", "Cohere2VisionModel"),
         ("cohere_asr", "CohereAsrModel"),
+        ("cohere_asr_v2", "CohereAsrV2Model"),
+        ("cohere_asr_v2_encoder", "CohereAsrV2Encoder"),
         ("cohere_compass", "CohereCompassModel"),
         ("cohere_compass_text", "CohereCompassTextModel"),
         ("cohere_compass_vision", "CohereCompassVisionModel"),
@@ -1524,6 +1526,7 @@ MODEL_FOR_SPEECH_SEQ_2_SEQ_MAPPING_NAMES = OrderedDict(
     [
         ("canary", "CanaryForConditionalGeneration"),
         ("cohere_asr", "CohereAsrForConditionalGeneration"),
+        ("cohere_asr_v2", "CohereAsrV2ForConditionalGeneration"),
         ("dia", "DiaForConditionalGeneration"),
         ("fun_asr_nano", "FunAsrNanoForConditionalGeneration"),
         ("granite_speech", "GraniteSpeechForConditionalGeneration"),

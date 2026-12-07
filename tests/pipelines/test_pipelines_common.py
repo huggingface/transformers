@@ -776,6 +776,25 @@ class PipelineUtilsTest(unittest.TestCase):
         pipe = pipeline("text-generation", model=model, device=target_device, tokenizer=tokenizer)
         self.assertEqual(pipe.model.device, torch.device(target_device))
 
+    def test_supported_tasks_default_models(self):
+        from transformers.pipelines import SUPPORTED_TASKS
+        from transformers.pipelines.base import get_default_model_and_revision
+
+        with mock.patch("transformers.pipelines.resolve_revision", side_effect=StopIteration) as mock_resolve:
+            with self.assertRaises(StopIteration):
+                pipeline("any-to-any")
+        mock_resolve.assert_called_once()
+        self.assertEqual(mock_resolve.call_args.args[:2], ("google/gemma-3n-E4B-it", "c1221e9"))
+
+        for task, task_dict in SUPPORTED_TASKS.items():
+            with self.subTest(task=task):
+                default = get_default_model_and_revision(task_dict, None)
+                self.assertIsInstance(default, tuple)
+                model_id, revision = default
+                self.assertIsInstance(model_id, str)
+                self.assertIsInstance(revision, str)
+                self.assertNotIn("tf", task_dict)
+
     @slow
     @require_torch
     def test_load_default_pipelines_pt(self):
