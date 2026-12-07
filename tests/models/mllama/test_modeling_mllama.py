@@ -44,6 +44,7 @@ from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
 
 if is_torch_available():
@@ -136,8 +137,15 @@ class MllamaForCausalLMModelTest(ModelTesterMixin, GenerationTesterMixin, unitte
     def test_model_base_model_prefix(self):
         pass
 
+    def test_tp_plan_matches_params(self):
+        # The tiny model has no cross-attention layer, so add one for the `cross_attn` rules to match
+        self.model_tester.text_config = {**self.model_tester.text_config, "cross_attention_layers": [1]}
+        super().test_tp_plan_matches_params()
+
 
 class MllamaVisionText2TextModelTester(ModelTesterConfigMixin):
+    conditional_generation_class = MllamaForConditionalGeneration
+
     defaults = {}
 
     small_config_overrides = {
@@ -271,7 +279,9 @@ class MllamaVisionText2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class MllamaForConditionalGenerationModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+class MllamaForConditionalGenerationModelTest(
+    ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, unittest.TestCase
+):
     """
     Model tester for `MllamaForConditionalGeneration`.
     """
@@ -396,6 +406,12 @@ class MllamaForConditionalGenerationModelTest(ModelTesterMixin, GenerationTester
 
     @unittest.skip("Mllama applies key/query norm which doesn't work with packing")
     def test_sdpa_padding_matches_padding_free_with_position_ids(self):
+        pass
+
+    @unittest.skip(
+        "Mllama's attention takes its head size from `hidden_size`, so the test can't keep the head size with one head"
+    )
+    def test_tp_unit_plan_forward_backward(self):
         pass
 
     # overridden because mllama has special cache for self and cross attentions

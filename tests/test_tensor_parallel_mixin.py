@@ -70,6 +70,7 @@ TP_DISTRIBUTED_TEST_MODEL_TYPES = {
     "beam",
     # VLM
     "glm4v_moe",
+    "mllama",
     # ALM
     "qwen2_audio",
     "voxtral",
