@@ -49,7 +49,7 @@ from ...utils.output_capturing import capture_outputs
 from .configuration_dory import DoryConfig
 
 
-class DoryL2Norm(torch.nn.Module):
+class DoryWeightlessL2Norm(torch.nn.Module):
     """Projects onto the unit sphere: nGPT keeps every hidden state at norm 1, not RMS 1."""
 
     def __init__(self, eps: float = 1e-6):
@@ -264,10 +264,10 @@ class DoryAttention(nn.Module):
         )
         self.is_local_attention = config.layer_types[layer_idx] == "sliding_attention"
         self.sliding_window = config.sliding_window if self.is_local_attention else None
-        self.q_norm = DoryL2Norm()
-        self.k_norm = DoryL2Norm()
+        self.q_norm = DoryWeightlessL2Norm()
+        self.k_norm = DoryWeightlessL2Norm()
         self.gate_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.attn_sub_norm = DoryL2Norm()
+        self.attn_sub_norm = DoryWeightlessL2Norm()
         self.sqk = nn.Parameter(torch.full((config.num_attention_heads * self.head_dim,), config.initializer_range))
         self.s_gate = nn.Parameter(torch.full((config.num_attention_heads * self.head_dim,), config.initializer_range))
         self.sqk_scale = self.head_dim**0.5 / config.initializer_range
@@ -337,7 +337,7 @@ class DoryMLP(nn.Module):
         self.suv_gate = nn.Parameter(torch.ones(config.intermediate_size))
         self.suv_up = nn.Parameter(torch.ones(config.intermediate_size))
         self.suv_scale = config.hidden_size**0.5
-        self.ffn_sub_norm = DoryL2Norm()
+        self.ffn_sub_norm = DoryWeightlessL2Norm()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate = self.gate_proj(hidden_states) * (self.suv_gate * self.suv_scale)
@@ -357,10 +357,10 @@ class DoryDecoderLayer(GradientCheckpointingLayer):
         self.config = config
         self.self_attn = DoryAttention(config=config, layer_idx=layer_idx)
         self.mlp = DoryMLP(config)
-        self.input_layernorm = DoryL2Norm()
-        self.post_attention_layernorm = DoryL2Norm()
-        self.pre_feedforward_layernorm = DoryL2Norm()
-        self.post_feedforward_layernorm = DoryL2Norm()
+        self.input_layernorm = DoryWeightlessL2Norm()
+        self.post_attention_layernorm = DoryWeightlessL2Norm()
+        self.pre_feedforward_layernorm = DoryWeightlessL2Norm()
+        self.post_feedforward_layernorm = DoryWeightlessL2Norm()
         self.attention_type = config.layer_types[layer_idx]
         self.lambda_1 = nn.Parameter(torch.full((config.hidden_size,), config.initializer_range))
         self.lambda_2 = nn.Parameter(torch.full((config.hidden_size,), config.initializer_range))
@@ -458,7 +458,7 @@ class DoryModel(DoryPreTrainedModel):
         self.layers = nn.ModuleList(
             [DoryDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.norm = DoryL2Norm()
+        self.norm = DoryWeightlessL2Norm()
         self.rotary_emb = DoryRotaryEmbedding(config)
         self.gradient_checkpointing = False
 
