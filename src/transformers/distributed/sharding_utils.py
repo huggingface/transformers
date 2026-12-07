@@ -347,20 +347,23 @@ def _dtensor_from_local_like(local_tensor: torch.Tensor, ref: DTensor) -> DTenso
 
 def transpose_layout(shape: tuple[int, ...], placements: tuple, dim0: int, dim1: int) -> tuple[tuple[int, ...], tuple]:
     """Swap `dim0` and `dim1` in `shape` and in any `Shard` / `_StridedShard` placements."""
-    ndim = len(shape)
-    if not (-ndim <= dim0 < ndim and -ndim <= dim1 < ndim):
-        raise IndexError(f"Dimension out of range (expected [{-ndim}, {ndim - 1}], got {(dim0, dim1)})")
-    d0, d1 = dim0 % ndim, dim1 % ndim
-    dim_map = {d0: d1, d1: d0}
-
     new_shape = list(shape)
-    new_shape[d0], new_shape[d1] = new_shape[d1], new_shape[d0]
+    new_shape[dim0], new_shape[dim1] = new_shape[dim1], new_shape[dim0]
+
+    ndim = len(shape)
+    dim_map = {dim0 % ndim: dim1 % ndim, dim1 % ndim: dim0 % ndim}
+
     new_placements = []
-    for p in placements:
-        if isinstance(p, (Shard, _StridedShard)):
-            d = dim_map.get(p.dim % ndim, p.dim % ndim)
-            p = _StridedShard(d, split_factor=p.split_factor) if isinstance(p, _StridedShard) else Shard(d)
-        new_placements.append(p)
+    for placement in placements:
+        if isinstance(placement, (Shard, _StridedShard)):
+            old_dim = placement.dim % ndim
+            new_dim = dim_map.get(old_dim, old_dim)
+            if isinstance(placement, _StridedShard):
+                placement = _StridedShard(new_dim, split_factor=placement.split_factor)
+            else:
+                placement = Shard(new_dim)
+        new_placements.append(placement)
+
     return tuple(new_shape), tuple(new_placements)
 
 
