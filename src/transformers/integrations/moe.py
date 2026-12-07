@@ -584,6 +584,7 @@ class ExpertsInterface(GeneralInterface):
 ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
 
 
+@lru_cache
 def _cuda_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
     """
     NVIDIA GPUs: memory bandwidth (bytes/s) from the memory clock (kHz) at double data rate, and a native grouped
@@ -595,6 +596,7 @@ def _cuda_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, boo
     return bandwidth, native_grouped_mm
 
 
+@lru_cache
 def _rocm_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
     """
     AMD GPUs: memory bandwidth (bytes/s) from the memory clock (kHz), which ROCm reports at half the data rate, at a
@@ -612,6 +614,7 @@ def _rocm_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, boo
     return bandwidth, False
 
 
+@lru_cache
 def _xpu_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
     """
     Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz), 0 on torch < 2.11 which doesn't report it.
@@ -645,8 +648,8 @@ def get_best_experts_implementation(
     training = is_training(hidden_states, weight)
     tracing = is_exporting(hidden_states)
     return _best_experts_implementation(
-        up_shape=tuple(weight.shape),
-        down_shape=tuple(experts.down_proj.shape),
+        up_shape=weight.shape,
+        down_shape=experts.down_proj.shape,
         num_tokens=hidden_states.shape[0],
         top_k=top_k_index.shape[-1],
         device=weight.device,
@@ -658,7 +661,6 @@ def get_best_experts_implementation(
     )
 
 
-@lru_cache(maxsize=1024)
 def _best_experts_implementation(
     up_shape: tuple[int, ...],
     down_shape: tuple[int, ...],
