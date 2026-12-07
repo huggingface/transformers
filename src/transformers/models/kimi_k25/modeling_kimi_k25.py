@@ -176,9 +176,7 @@ class Kimi_K25VisionRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_axial_rope_parameters(
-        config: Kimi_K25VisionConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    def compute_axial_rope_parameters(config: Kimi_K25VisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -194,10 +192,10 @@ class Kimi_K25VisionRotaryEmbedding(nn.Module):
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     def forward(self, x, position_ids):
-        # position_ids: (2, N) — row 0 = h coords, row 1 = w coords
+        # position_ids: (N, 2) — column 0 = h coords, column 1 = w coords
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
@@ -498,6 +496,8 @@ class Kimi_K25VisionModel(Kimi_K25PreTrainedModel):
         destination_index, frame_weight, num_merged_tokens = get_vision_temporal_merge_index(
             grid_thw, kernel_height, kernel_width, kwargs=kwargs
         )
+        destination_index = destination_index.to(hidden_states.device)
+        frame_weight = frame_weight.to(hidden_states.device)
         kernel_size = kernel_height * kernel_width
         pooled_states = hidden_states.new_zeros(
             num_merged_tokens * kernel_size, hidden_states.shape[-1], dtype=torch.float32

@@ -141,6 +141,17 @@ class TQAPipelineTests(unittest.TestCase):
         self.test_small_model_pt(dtype="float16")
 
     @require_torch
+    def test_batch_size(self):
+        table_querier = pipeline("table-question-answering", model="lysandre/tiny-tapas-random-sqa")
+        table = {"actors": ["brad pitt", "george clooney"], "age": ["56", "59"]}
+        inputs = [
+            {"table": table, "query": ["how old is brad pitt?", "who is 59?"]},
+            {"table": table, "query": "who is 59?"},
+        ]
+
+        self.assertEqual(table_querier(inputs, batch_size=2), table_querier(inputs))
+
+    @require_torch
     def test_slow_tokenizer_sqa_pt(self, dtype="float32"):
         model_id = "lysandre/tiny-tapas-random-sqa"
         model = AutoModelForTableQuestionAnswering.from_pretrained(model_id, dtype=dtype)
