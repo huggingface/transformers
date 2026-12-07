@@ -77,8 +77,8 @@ class GPTNeoSelfAttention(nn.Module):
         # local layers attend to the previous `window_size` tokens, the current one included
         self.attention_type = attention_type
         self.sliding_window = config.window_size if attention_type == "local" else None
-        self.attention_dropout = float(config.attention_dropout)
-        self.resid_dropout = nn.Dropout(float(config.resid_dropout))
+        self.attention_dropout = config.attention_dropout
+        self.resid_dropout = nn.Dropout(config.resid_dropout)
         self.is_causal = True
         self.layer_id = layer_id
 
@@ -97,11 +97,12 @@ class GPTNeoSelfAttention(nn.Module):
         self.q_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
         self.out_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=True)
 
+    @deprecate_kwarg("layer_past", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        layer_past: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
@@ -111,8 +112,8 @@ class GPTNeoSelfAttention(nn.Module):
         key = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
         value = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
-        if layer_past is not None:
-            key, value = layer_past.update(key, value, self.layer_id)
+        if cache is not None:
+            key, value = cache.update(key, value, self.layer_id)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -151,17 +152,18 @@ class GPTNeoAttention(nn.Module):
                 f"{config.attention_layers}. Select attn layer types from ['global', 'local'] only."
             )
 
+    @deprecate_kwarg("layer_past", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states,
-        layer_past=None,
+        cache=None,
         attention_mask=None,
         **kwargs: Unpack[TransformersKwargs],
     ):
         return self.attention(
             hidden_states,
             attention_mask=attention_mask,
-            layer_past=layer_past,
+            cache=cache,
             **kwargs,
         )
 
@@ -173,7 +175,7 @@ class GPTNeoMLP(nn.Module):
         self.c_fc = nn.Linear(embed_dim, intermediate_size)
         self.c_proj = nn.Linear(intermediate_size, embed_dim)
         self.act = ACT2FN[config.activation_function]
-        self.dropout = nn.Dropout(float(config.resid_dropout))
+        self.dropout = nn.Dropout(config.resid_dropout)
 
     def forward(self, hidden_states):
         hidden_states = self.c_fc(hidden_states)
@@ -193,10 +195,11 @@ class GPTNeoBlock(GradientCheckpointingLayer):
         self.ln_2 = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
         self.mlp = GPTNeoMLP(inner_dim, config)
 
+    @deprecate_kwarg("layer_past", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states,
-        layer_past=None,
+        cache=None,
         attention_mask=None,
         use_cache=False,
         output_attentions=False,
@@ -206,7 +209,7 @@ class GPTNeoBlock(GradientCheckpointingLayer):
         hidden_states = self.ln_1(hidden_states)
         attn_output, attn_weights = self.attn(
             hidden_states,
-            layer_past=layer_past,
+            cache=cache,
             attention_mask=attention_mask,
             **kwargs,
         )
@@ -233,7 +236,7 @@ class GPTNeoPreTrainedModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_attention_backend = True
-    _can_compile_fullgraph = False  # TODO: needs a hybrid cache
+    _can_compile_fullgraph = True
 
 
 @auto_docstring
@@ -244,7 +247,7 @@ class GPTNeoModel(GPTNeoPreTrainedModel):
         self.embed_dim = config.hidden_size
         self.wte = nn.Embedding(config.vocab_size, self.embed_dim)
         self.wpe = nn.Embedding(config.max_position_embeddings, self.embed_dim)
-        self.drop = nn.Dropout(float(config.embed_dropout))
+        self.drop = nn.Dropout(config.embed_dropout)
         self.h = nn.ModuleList([GPTNeoBlock(config, layer_id=i) for i in range(config.num_layers)])
         self.ln_f = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_epsilon)
 
@@ -316,17 +319,19 @@ class GPTNeoModel(GPTNeoPreTrainedModel):
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
 
-        mask_kwargs = {
-            "config": self.config,
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": attention_mask,
-            "cache": cache,
-            "position_ids": position_ids,
-        }
-        causal_mask_mapping = {
-            "full_attention": create_causal_mask(**mask_kwargs),
-            "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
-        }
+        # It may already have been prepared by e.g. `generate`
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": create_causal_mask(**mask_kwargs),
+                "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+            }
 
         position_embeds = self.wpe(position_ids)
         hidden_states = inputs_embeds + position_embeds
@@ -348,7 +353,7 @@ class GPTNeoModel(GPTNeoPreTrainedModel):
 
             outputs = block(
                 hidden_states,
-                layer_past=cache,
+                cache=cache,
                 attention_mask=causal_mask_mapping[self.config.layer_types[i]],
                 use_cache=use_cache,
                 output_attentions=output_attentions,

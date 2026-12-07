@@ -432,10 +432,8 @@ class GPTNeoModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
         )
 
     def test_local_attn_probs(self):
-        model = (
-            GPTNeoModel.from_pretrained("valhalla/gpt-neo-random-tiny", attn_implementation="eager")
-            .to(torch_device)
-            .eval()
+        model = GPTNeoModel.from_pretrained(
+            "valhalla/gpt-neo-random-tiny", attn_implementation="eager", device_map=torch_device
         )
         hidden_states = self._get_hidden_states()
         hidden_states = torch.cat([hidden_states, hidden_states - 0.5], dim=2)
