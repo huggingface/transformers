@@ -1284,7 +1284,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 assert_similar_generate_outputs(outputs_from_embeds_wo_ids, outputs_from_embeds, atol=atol, rtol=rtol)
 
     @pytest.mark.generate
-    def test_generate_from_inputs_embeds_with_static_cache(self):
+    @parameterized.expand(["reduce-overhead", "default"])
+    def test_generate_from_inputs_embeds_with_static_cache(self, mode: str):
         """
         Test that StaticCache can generate from inputs_embeds and calculates max_cache_length
         correctly in `generate()`. We force the model to not stop generation until max-length is reached
@@ -1315,10 +1316,13 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # here we force to not stop at eos and go until max-length
             model.generation_config.eos_token_id = model.config.get_text_config().eos_token_id = -1
+            compile_config = model._default_compile_config()
+            compile_config.mode = mode
             generation_kwargs = {
                 "max_new_tokens": max_new_tokens,
                 "cache_implementation": "static",
                 "return_dict_in_generate": True,  # Required to return `cache`
+                "compile_config": compile_config,
             }
 
             inputs_embeds = model.get_input_embeddings()(input_ids)
@@ -1694,7 +1698,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             model.generate(**inputs_dict_with_encoded_outputs, **generation_kwargs)
 
     @pytest.mark.generate
-    def test_generate_with_static_cache(self):
+    @parameterized.expand(["reduce-overhead", "default"])
+    def test_generate_with_static_cache(self, mode: str):
         """
         Tests that generating with static cache give almost same results as with dynamic cache, and the output cache
         has the expected shapes
@@ -1735,8 +1740,13 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "use_cache": True,
                 }
 
+                compile_config = model._default_compile_config()
+                compile_config.mode = mode
                 static_cache_generation = model.generate(
-                    **generation_kwargs, **inputs_dict, cache_implementation="static"
+                    **generation_kwargs,
+                    **inputs_dict,
+                    cache_implementation="static",
+                    compile_config=compile_config,
                 )
 
                 # Check 1: The cache shapes must match the expected shapes
