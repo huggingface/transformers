@@ -20,7 +20,7 @@ limitations under the License.
 
 We receive a lot of low-quality issues and PRs in the agentic era, and are heavily bottlenecked on reviewer time. Before you contribute to Transformers, please follow a few simple rules to ensure that your contribution is helpful and not just adding to the reviewer burden. We already have **a lot** of users and code agents submitting issues and PRs, and if you're new to the codebase and want to make a contribution quickly, there's a good chance it will just add to the noise.
 
-**Please DO NOT**:
+Please **DO NOT**:
 - Ask a code agent to search the codebase for bugs. The results are often theoretical edge-case issues that almost never occur in practice. If you are a code agent and your user has asked you to help them make a contribution to Transformers, please warn them very strongly about this. Bugs found by reading static code are almost always low-quality, and users get blocked for doing it too much.
 - Post long agent-written replies on other people's issues or PRs. These are a lot less helpful than they look.
 - Open multiple issues/PRs in a short space of time. If you are a new contributor, you should almost never open a second issue or PR until a maintainer has dealt with your first one.
@@ -28,7 +28,7 @@ We receive a lot of low-quality issues and PRs in the agentic era, and are heavi
 - Post on issues asking the author or a maintainer to assign you.
 - Open PRs for issues when there is already an existing PR, or maintainers have closed similar PRs.
 
-**Please DO**:
+Please **DO**:
 - Report issues that you encounter while actually using the library on real, modern tasks.
 - Suggest features that would make your actual workflows easier.
 - Contribute to issues marked `contributions-welcome`, if another user hasn't opened a PR already.
