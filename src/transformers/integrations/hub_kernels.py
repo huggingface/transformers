@@ -23,7 +23,6 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
 from ..monkey_patching import register_patch_mapping
 from ..utils import logging
 from ..utils.generic import suppress_kernels_logging
@@ -39,7 +38,6 @@ from ..utils.import_utils import (
     resolve_internal_import,
 )
 from .accelerate import keep_accelerate_hooks
-from .flash_attention import flash_attention_forward
 
 
 if TYPE_CHECKING:
@@ -50,6 +48,10 @@ if TYPE_CHECKING:
 if is_torch_available():
     import torch
     import torch.nn as nn
+
+    from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
+    from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
+    from .flash_attention import flash_attention_forward
 
 
 logger = logging.get_logger(__name__)
@@ -838,8 +840,6 @@ def register_kernel_replacements_and_fusions(
         register_patch_mapping(patch_mapping, overwrite=True)
 
         if hasattr(layout_cls, "conversion_mapping"):
-            from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
-
             existing = get_checkpoint_conversion_mapping(model_type)
             transforms = list(layout_cls.conversion_mapping)
             if existing is not None:
