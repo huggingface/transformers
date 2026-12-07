@@ -1181,13 +1181,14 @@ class EdgeTamVideoMemoryAttentionMLP(nn.Module):
         self.config = config
         self.hidden_size = config.memory_attention_hidden_size
         self.intermediate_size = config.memory_attention_mlp_hidden_size
+        self.act_fn = ACT2FN[config.memory_attention_mlp_hidden_act]
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size)
         self.dropout = nn.Dropout(config.memory_attention_dropout)
-        self.act_fn = ACT2FN[config.memory_attention_mlp_hidden_act]
 
-    def forward(self, x):
-        return self.down_proj(self.dropout(self.act_fn(self.up_proj(x))))
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        down_proj = self.down_proj(self.dropout(self.act_fn(self.up_proj(hidden_states))))
+        return down_proj
 
 
 class EdgeTamVideoMemoryAttentionLayer(nn.Module):

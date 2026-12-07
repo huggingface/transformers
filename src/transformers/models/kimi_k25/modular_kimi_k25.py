@@ -44,13 +44,13 @@ from ...vision_utils import (
 )
 from ..aria.modeling_aria import AriaCausalLMOutputWithPast, AriaModelOutputWithPast
 from ..auto import AutoConfig, AutoModel
+from ..clip.modeling_clip import CLIPMLP
 from ..glm4v.modeling_glm4v import Glm4vForConditionalGeneration
 from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import (
     Qwen2VLPreTrainedModel,
     Qwen2VLVisionBlock,
     VisionAttention,
-    VisionMlp,
     apply_rotary_pos_emb_vision,
     eager_attention_forward,
 )
@@ -278,7 +278,7 @@ class Kimi_K25VisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
         return torch.cat([freq_wh, freq_wh], dim=-1)
 
 
-class Kimi_K25VisionMLP(VisionMlp):
+class Kimi_K25VisionMLP(CLIPMLP):
     pass
 
 
@@ -371,7 +371,7 @@ class Kimi_K25VisionEncoderLayer(Qwen2VLVisionBlock):
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-5)
         self.norm2 = nn.LayerNorm(config.hidden_size, eps=1e-5)
         self.attn = Kimi_K25VisionAttention(config=config)
-        self.mlp = Kimi_K25VisionMLP(config.hidden_size, config.intermediate_size, config.hidden_act)
+        self.mlp = Kimi_K25VisionMLP(config)
 
 
 class Kimi_K25PreTrainedModel(Qwen2VLPreTrainedModel):

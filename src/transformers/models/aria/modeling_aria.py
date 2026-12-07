@@ -88,14 +88,13 @@ class AriaProjectorMLP(nn.Module):
 
     def __init__(self, in_features, hidden_features, output_dim):
         super().__init__()
-        self.linear_in = nn.Linear(in_features, hidden_features, bias=False)
-        self.linear_out = nn.Linear(hidden_features, output_dim, bias=False)
-        self.act = ACT2FN["gelu_new"]
+        self.up_proj = nn.Linear(in_features, hidden_features, bias=False)
+        self.down_proj = nn.Linear(hidden_features, output_dim, bias=False)
+        self.act_fn = ACT2FN["gelu_new"]
 
-    def forward(self, hidden_states):
-        hidden_states = self.act(self.linear_in(hidden_states))
-        hidden_states = self.linear_out(hidden_states)
-        return hidden_states
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        down_proj = self.down_proj(self.act_fn(self.up_proj(hidden_states)))
+        return down_proj
 
 
 class AriaCrossAttention(nn.Module):
