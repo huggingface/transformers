@@ -693,7 +693,7 @@ class NemotronAsrStreamingEncoderSubsamplingConv2D(nn.Module):
         self.layers = nn.ModuleList(
             NemotronAsrStreamingEncoderSubsamplingLayer(config, layer_idx=i) for i in range(1, num_layers)
         )
-        self.act_fn = nn.ReLU()
+        self.act_fn = ACT2FN[config.subsampler_hidden_act]
         self.linear = nn.Linear(config.subsampling_out_hidden_size, config.hidden_size, bias=True)
 
     def forward(

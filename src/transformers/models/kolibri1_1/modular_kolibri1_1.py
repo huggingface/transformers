@@ -186,6 +186,7 @@ def select_compression_indices(
     budget: int,
     group_size: int = 1,
     return_groups: bool = False,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal groups, allowing incomplete groups to compete within the budget
@@ -330,6 +331,7 @@ class Kolibri1_1Indexer(nn.Module):
                 self.pool_size // group_size,
                 group_size=group_size,
                 return_groups=True,
+                **kwargs,
             )
             index_pool = build_selection_mask(pool_indices, summaries.shape[1])
 
@@ -347,7 +349,7 @@ class Kolibri1_1Indexer(nn.Module):
         mandatory = (positions < self.num_sink_tokens) | (positions >= lengths - self.num_local_tokens)
         scores = scores.masked_fill(mandatory, float("inf"))
 
-        indices = select_compression_indices(scores, attention_mask, budget)
+        indices = select_compression_indices(scores, attention_mask, budget, **kwargs)
         return indices, index_pool
 
 
