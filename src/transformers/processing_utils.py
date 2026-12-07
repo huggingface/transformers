@@ -180,6 +180,19 @@ def _get_modality_for_attribute(attribute_name: str) -> str:
     )
 
 
+def _pop_sub_processor_kwargs(kwargs: dict, names) -> dict[str, dict]:
+    """
+    Pop each `<name>_kwargs` from `kwargs`: options for that sub-processor only, beside the shared `kwargs`.
+    """
+    sub_processor_kwargs = {name: kwargs.pop(f"{name}_kwargs", {}) for name in names}
+    for name, own_kwargs in sub_processor_kwargs.items():
+        if own_kwargs and kwargs.get(name) is not None:
+            raise ValueError(f"Pass either `{name}` or `{name}_kwargs`, not both.")
+        if duplicated_keys := sorted(set(own_kwargs) & set(kwargs)):
+            raise ValueError(f"Pass {duplicated_keys} either as shared kwargs or in `{name}_kwargs`, not both.")
+    return sub_processor_kwargs
+
+
 class TextKwargs(TypedDict, total=False):
     """
     Keyword arguments for text processing. For extended documentation, check out tokenization_utils_base methods and
@@ -2083,21 +2096,24 @@ class ProcessorMixin(PushToHubMixin):
 
         # get attributes from processor init signature
         sub_processors = cls.get_attributes()
+        # `<attribute>_kwargs` go to that sub-processor only, beside the shared kwargs
+        sub_processor_kwargs = _pop_sub_processor_kwargs(kwargs, sub_processors)
         for sub_processor_type in sub_processors:
             # user-provided and already loaded sub-processor, skip loading it again!
             if (attribute := kwargs.pop(sub_processor_type, None)) is not None:
                 processor_dict[sub_processor_type] = attribute
                 continue
+            loading_kwargs = {**kwargs, **sub_processor_kwargs[sub_processor_type]}
 
             if "tokenizer" in sub_processor_type:
                 # This is only necessary for real official checkpoints on the hub. DO NOT remove it
                 if "PixtralProcessor" in cls.__name__:
                     from .tokenization_utils_tokenizers import TokenizersBackend
 
-                    tokenizer = TokenizersBackend.from_pretrained(pretrained_model_name_or_path, **kwargs)
+                    tokenizer = TokenizersBackend.from_pretrained(pretrained_model_name_or_path, **loading_kwargs)
                 else:
                     tokenizer = cls._load_tokenizer_from_pretrained(
-                        sub_processor_type, pretrained_model_name_or_path, **kwargs
+                        sub_processor_type, pretrained_model_name_or_path, **loading_kwargs
                     )
                 processor_dict[sub_processor_type] = tokenizer
             elif (
@@ -2119,7 +2135,7 @@ class ProcessorMixin(PushToHubMixin):
                 sub_processor = auto_processor_class.from_pretrained(
                     pretrained_model_name_or_path,
                     processor_config=sub_processor_config,
-                    **{**kwargs, "return_unused_kwargs": True},
+                    **{**loading_kwargs, "return_unused_kwargs": True},
                 )
                 # Remote-code sub-processors may override `from_dict` / `from_pretrained` without supporting
                 # `return_unused_kwargs` and return the bare object: then none of the kwargs counts as used.

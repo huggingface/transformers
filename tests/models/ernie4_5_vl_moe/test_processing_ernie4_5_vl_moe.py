@@ -79,6 +79,14 @@ class Ernie4_5_VLMoeProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertIsInstance(processor.tokenizer, TokenizersBackend)
         self.assertIsInstance(processor.image_processor, Ernie4_5_VLMoeImageProcessor)
 
+    def test_from_pretrained_with_video_processor_kwargs(self):
+        # This processor loads its video processor in its own `from_pretrained`, so the kwargs have to be routed there
+        processor = Ernie4_5_VLMoeProcessor.from_pretrained(
+            self.tmpdirname, video_processor_kwargs={"do_resize": False}
+        )
+        self.assertFalse(processor.video_processor.do_resize)
+        self.assertTrue(processor.image_processor.do_resize)
+
     def test_image_processor(self):
         image_processor = self.get_component("image_processor")
         tokenizer = self.get_component("tokenizer")
