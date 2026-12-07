@@ -47,21 +47,6 @@ def _read_memory(device: torch.device) -> tuple[int, int]:
     return memory
 
 
-def infer_max_single_request_tokens(cache: PagedAttentionCache) -> int:
-    """Returns the largest total length a single request can have on an empty cache, i.e. the largest length for
-    which all allocators can be served enough sectors at the same time."""
-    dummy_state = RequestState(request_id="", initial_tokens=[])
-    # Solve using dichotomy
-    low, high = 0, cache.max_tokens_read
-    while low < high:
-        mid = (low + high + 1) // 2
-        if cache.can_store_request_tokens(dummy_state, mid, dry_run=True):
-            low = mid
-        else:
-            high = mid - 1
-    return low
-
-
 class ModelRunner:
     """This class is the continuous batching entry point for running the model. As a rule of thumb, anything running on
     the device should happen from this class. The class is also used to size the cache through a few probe forwards."""
@@ -303,7 +288,7 @@ class ModelRunner:
         for _ in range(iterations):
             # Warm up varlen batches, w/ the largest possible sizes to get the biggest pool and avoid fragmentation
             num_q_tokens = self.cache.max_batch_tokens
-            max_kv_read = max(0, infer_max_single_request_tokens(self.cache) - num_q_tokens)
+            max_kv_read = max(0, self.cache.max_single_request_tokens - num_q_tokens)
             total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens, max_kv_read=max_kv_read)
 
             # Warm up decode batches for every padded number of requests, with or without the block table

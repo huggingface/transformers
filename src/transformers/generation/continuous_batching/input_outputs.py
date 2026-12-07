@@ -599,6 +599,10 @@ class ContinuousBatchingIOs:
         self.graphs.set_graph(key, graph)
         logger.info(f"Setting graph for {key = }")
 
+    def clear_graphs(self) -> None:
+        """Drops the captured CUDA graphs, so the next batches capture them again."""
+        self.graphs = CudaGraphBuffer()
+
 
 class HostDeviceIOPair:
     def __init__(
@@ -838,6 +842,15 @@ class ContinuousBatchingAsyncIOs:
 
     def set_graph(self, graph: torch.cuda.CUDAGraph) -> None:
         self.io_pairs[self.current_pair].device_io.set_graph(graph)
+
+    def clear_graphs(self) -> None:
+        """Drops the CUDA graphs captured by both IO pairs, so the next batches capture them again."""
+        for io_pair in self.io_pairs:
+            io_pair.device_io.clear_graphs()
+
+    @property
+    def use_block_table(self) -> bool:
+        return self.io_pairs[self.current_pair].host_io.use_block_table
 
     # The retrieve_device_outputs method is where the D2H transfer happens AND where we switch IO pair
     def retrieve_device_outputs(self) -> None:

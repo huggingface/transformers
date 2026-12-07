@@ -310,7 +310,8 @@ class BackgroundThreadStatus:
             return self._pauses_requested > 0
 
     def pause_and_wait(self) -> None:
-        """Called by the generation loop to open the pause window and park until the last thread out closes it."""
+        """Called by the generation loop to open the pause window. The loop waits here until all threads close the
+        pause window."""
         with self._condition:
             self._paused = True
             self._condition.notify_all()
@@ -436,9 +437,9 @@ class ContinuousBatchProcessor:
         self.cache.free_all_requests()
 
     def _update_tp_group_state(self) -> bool:
-        """Communicates with the TP group to get A. the new requests and cancellations from the TP driver, and B. an
-        eventual stop signal from any process in the TP group. Returns True if the TP group is hard-stopping, False
-        otherwise"""
+        """Communicates with the TP group to get A. the new requests and cancellations from the TP driver, and B. a
+        possible stop signal from any process in the TP group. Returns True if the TP group is hard-stopping, False
+        otherwise."""
         # First the TP driver retrieves new requests and cancellations from the queues
         if self.input_queue is not None and self.cancel_queue is not None:
             payload = (drain_queue(self.input_queue), drain_queue(self.cancel_queue))
@@ -465,6 +466,18 @@ class ContinuousBatchProcessor:
             if self.inputs_and_outputs.compute_stream is not None:
                 self.inputs_and_outputs.compute_stream.synchronize()
             self.background_thread_status.pause_and_wait()
+            # A thread may have released the cache during the pause, so make sure it is restored before resuming
+            restored_at_same_address = self.cache.restore_memory()  # no-op if there was no release
+            # Under TP, the graphs run collectives, so all ranks drop them together if any rank's cache moved
+            same_address = torch.tensor(restored_at_same_address, dtype=torch.int32)
+            same_address_on_all_ranks = self.distributed_helper.tp_all_reduce_min(same_address, on_cpu=True).item()
+            if not same_address_on_all_ranks and any(self.cb_config.cuda_graph_booleans):
+                self.inputs_and_outputs.clear_graphs()
+                logger.warning_once(
+                    "The KV cache came back at a different address after `pause(release_memory=True)`, so the captured "
+                    "CUDA graphs were dropped and will be captured again. Free the tensors allocated during the pause "
+                    "before it ends, so the cache can take its memory back."
+                )
             if self.distributed_helper.cpu_comm_group is not None:
                 timeout = self.cb_config.cpu_group_timeout
                 dist.monitored_barrier(  # ty: ignore[possibly-missing-attribute]
@@ -483,6 +496,13 @@ class ContinuousBatchProcessor:
         for state in new_states:
             try:
                 self.logit_processor.check_kwargs(state.logit_processor_kwargs)
+                # A request too big for the cache could never be scheduled, so it is denied before it reaches the queue
+                if not self.cache.can_hold_request(len(state.initial_tokens) + 1):
+                    raise ValueError(
+                        f"Request {state.request_id} needs {len(state.initial_tokens) + 1} tokens (prompt and a new "
+                        f"token), but the KV cache holds at most {self.cache.max_single_request_tokens} tokens for a "
+                        "single request."
+                    )
                 self.scheduler.add_waiting_request(state)
             except Exception as e:
                 logger.error(f"Error processing new request: {e}", exc_info=True)
@@ -500,6 +520,9 @@ class ContinuousBatchProcessor:
             state.generated_tokens = []
         # Actual failing of the request
         self.output_router.fail_and_deliver(state, error)
+        # Children not forked yet fail too, otherwise callers waiting for every return sequence would hang
+        for i in range(state.num_children):
+            self.output_router.fail_and_deliver(state.fork(f"{state.request_id}__child#{i}"), error)
 
     def prepare_next_batch(self) -> bool:
         """Prepare tensors and metadata for the next model forward pass. Returns True if there are requests to process,
@@ -566,8 +589,8 @@ class ContinuousBatchProcessor:
         pending_outputs = []
         for future_state in requests_in_batch:
             state = future_state.state
-            # Early return if the request was finished or offloaded between scheduling and update (async mode)
-            if state.status in (RequestStatus.FINISHED, RequestStatus.PENDING):
+            # Early return if the request was finished, failed or offloaded between scheduling and update (async mode)
+            if state.status in (RequestStatus.FINISHED, RequestStatus.FAILED, RequestStatus.PENDING):
                 if self.use_async_batching:
                     # Skip this request, but still consume its token from new_tokens if it had one
                     if future_state.has_new_token:
@@ -588,9 +611,26 @@ class ContinuousBatchProcessor:
                 is_finished = state.update_and_check_completion(token, logprob)
                 # Register the hashes of the blocks completed in this forward pass (before the request may finish)
                 self.cache.mark_complete_blocks(state, future_state.complete_blocks)
+
+                # If the request is finished, we can schedule new requests again
                 if is_finished:
                     self.scheduler.finish_request(state.request_id)
                     self.scheduler.block_new_requests = False
+                # If the next token can't fit in the cache even if the request is alone, fail it. The current length
+                # counts the tokens in flight, so this check holds in async mode too.
+                elif not self.cache.can_hold_request(state.current_len() + 1):
+                    # TODO: in async mode, the token in flight may be an EOS or the last one allowed by max_new_tokens,
+                    # which would end the request instead
+                    error = RuntimeError(
+                        f"Request {state.request_id} filled the KV cache before its end or max_new_tokens: it needs "
+                        f"{state.current_len() + 1} tokens, but the KV cache holds at most "
+                        f"{self.cache.max_single_request_tokens} tokens for a single request."
+                    )
+                    self._handle_request_error(error, state)
+                    self.scheduler.finish_request(state.request_id)
+                    self.scheduler.block_new_requests = False
+                    continue  # no need to add to pending outputs because _handle_request_error takes care of it
+
                 if state.streaming or state.status == RequestStatus.FINISHED:
                     pending_outputs.append(state.to_generation_output())
             #  Otherwise, the request is still prefilling, but the prefill has been split
@@ -925,12 +965,17 @@ class ContinuousBatchingManager:
         self.distributed_helper.destroy_cpu_comm_group()
 
     @contextmanager
-    def pause(self):
+    def pause(self, release_memory: bool = False) -> Generator[int | None]:
         """A context manager that pauses the generation loop, so the calling thread can use the model, typically to
         update it in place. The thread only enters this context once the loop is paused, and the loop resumes on exit,
         keeping its cache and its in-flight requests: nothing is drained and no request is lost.
         Several threads may hold the pause at the same time, and the loop resumes once the last one leaves.
         If TP is on, all ranks must enter this context, otherwise other ranks will hang forever.
+        If `release_memory` is True, the KV cache is offloaded to host and the device memory is freed. When the
+        generation loop resumes, it copies it back to the device (captured graphs are dropped and captured again if the
+        cache comes back at a different address). The host-side buffer is kept alive for future releases.
+        If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
+        already released. If `release_memory` is False, this yields None.
         """
         # Error out if the caller asks for a pause while no generation loop is running
         if not self.is_running():
@@ -938,7 +983,13 @@ class ContinuousBatchingManager:
 
         self.background_thread_status.acquire_pause(self._wake_up_loop)
         try:
-            yield
+            released_bytes = None
+            if release_memory:
+                # Make sure the batch processor is still there
+                if self.batch_processor is None:
+                    raise RuntimeError("Cannot release the KV cache: the manager was stopped during the pause.")
+                released_bytes = self.batch_processor.cache.release_memory()
+            yield released_bytes
         finally:
             self.background_thread_status.release_pause()
 

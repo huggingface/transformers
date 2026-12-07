@@ -888,6 +888,44 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(len(outputs["req_0"].generated_tokens), 5)
         self.assertEqual(outputs["req_0"].generated_tokens, expected["req_0"].generated_tokens)
 
+    def test_generate_batch_requests_too_big_for_the_cache(self) -> None:
+        """A request whose prompt fits in the cache but not with all its new tokens fails once it fills the cache, and
+        one whose prompt doesn't fit is denied, both along with their return sequences, instead of crashing the
+        generation loop once the cache is full."""
+        _, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        generation_config = GenerationConfig(
+            do_sample=True, max_new_tokens=20, num_return_sequences=2, eos_token_id=-1
+        )
+        # The model only has full attention layers, so the cache holds exactly 16 * 16 = 256 tokens
+        continuous_batching_config = ContinuousBatchingConfig(
+            use_cuda_graph=False,
+            use_async_batching=False,
+            auto_switch_to_flash=False,
+            num_blocks=16,
+            page_size=16,
+            max_batch_tokens=256,
+        )
+
+        outputs = model.generate_batch(
+            inputs=[[1] * 10, [1] * 250, [1] * 256],
+            generation_config=generation_config,
+            continuous_batching_config=continuous_batching_config,
+        )
+        for request_id in ["req_0", "req_0__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FINISHED)
+            self.assertEqual(len(outputs[request_id].generated_tokens), 20)
+        # req_1 fills the cache with its prompt and 6 new tokens, and fails as it can't store the 7th it generated
+        for request_id in ["req_1", "req_1__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FAILED)
+            self.assertEqual(len(outputs[request_id].generated_tokens), 7)
+            self.assertIn("filled the KV cache", outputs[request_id].error)
+        # The prompt of req_2 leaves no room for a new token
+        for request_id in ["req_2", "req_2__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FAILED)
+            self.assertIn("needs 257 tokens", outputs[request_id].error)
+
     def test_continuous_batching_no_accelerators(self) -> None:
         """Test continuous batching generation when no accelerator is available. It uses a simulated CPU-only PyTorch
         environment by mocking all accelerator availability checks to return False"""
@@ -2125,6 +2163,49 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             manager.current_batch, batches_at_pause, "the loop did not resume after the last holder left"
         )
         self.assertEqual(len(outputs), num_requests, "some requests did not complete")
+
+    @parameterized.expand([("eager", False, False), ("cuda_graphs", True, False), ("async", True, True)])
+    @with_flush_memory
+    def test_release_memory_during_generation(self, _, use_cuda_graph: bool, use_async_batching: bool) -> None:
+        """Frees the KV cache while requests are in flight and overwrites its memory, like a trainer that needs the
+        memory for its step would. The memory must really be freed, and every request must finish with the tokens it
+        gets without the release, since its cache went to host memory and back."""
+        tokenizer, model = get_tokenizer_and_model("TinyLlama/TinyLlama-1.1B-Chat-v1.0", "sdpa", torch_device)
+        input_ids = get_generation_inputs(_DEFAULT_USER_MESSAGES, tokenizer, for_continuous_batching=True)
+        cb_config = ContinuousBatchingConfig(
+            use_cuda_graph=use_cuda_graph,
+            use_async_batching=use_async_batching,
+            auto_switch_to_flash=False,
+            max_memory_percent=0.3,  # the cache is copied to host memory, keep it small
+        )
+
+        def generate(release: bool) -> list[list[int]]:
+            manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+            manager.logit_processor.clear()
+            manager.warmup()
+            manager.start()
+            request_ids = [manager.add_request(ids, max_new_tokens=100) for ids in input_ids]
+            try:
+                if release:
+                    self._wait_until_generating(manager)
+                    cache_tensor = manager.batch_processor.cache.cache_tensor
+                    cache_address = cache_tensor.data_ptr()
+                    with manager.pause(release_memory=True) as released_bytes:
+                        self.assertTrue(manager.batch_processor.scheduler.active_requests, "no request in flight")
+                        self.assertEqual(released_bytes, cache_tensor.numel())
+                        self.assertEqual(cache_tensor.untyped_storage().nbytes(), 0, "the KV cache was not freed")
+                        # Overwrite the freed memory: the requests only finish right if their cache comes back from
+                        # host memory
+                        filler = torch.full((cache_tensor.numel(),), 255, dtype=torch.uint8, device=torch_device)
+                        self.assertEqual(filler.data_ptr(), cache_address, "the freed memory was not reused")
+                        del filler  # so the cache can come back at its address
+                outputs = self._collect_finished(manager, len(input_ids))
+            finally:
+                manager.stop(block=True)
+            self.assertEqual(len(outputs), len(input_ids), "some requests did not complete")
+            return [outputs[request_id].generated_tokens for request_id in request_ids]
+
+        self.assertEqual(generate(release=True), generate(release=False))
 
     def test_prefix_sharing(self) -> None:
         model_id = "Qwen/Qwen2.5-0.5B-Instruct"
