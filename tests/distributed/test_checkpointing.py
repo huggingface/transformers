@@ -262,13 +262,12 @@ class SafetensorsWriterTest(unittest.TestCase):
     def test_reuse_pinned_buffers(self):
         # Five chunks exercise both buffers twice and finish with a partial chunk.
         expected = torch.arange(37, dtype=torch.uint8)
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch("transformers.distributed.checkpoint._STAGING_BUFFER_BYTES", 8),
-        ):
+        with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "weights"
             fd = _create_safetensors_file(path, b"")
-            writer = _SafetensorsWriter({path.name: fd}, {"weight": (path.name, 0)}, torch.device("cuda"))
+            writer = _SafetensorsWriter(
+                {path.name: fd}, {"weight": (path.name, 0)}, torch.device("cuda"), buffer_size=8
+            )
             try:
                 with torch.cuda.stream(torch.cuda.Stream()):
                     # Produce the weight on a different stream from the writer.
