@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from unittest.mock import MagicMock
 
 from transformers import (
     MODEL_FOR_TABLE_QUESTION_ANSWERING_MAPPING,
@@ -21,6 +22,7 @@ from transformers import (
     TableQuestionAnsweringPipeline,
     pipeline,
 )
+from transformers.pipelines.base import PipelineException
 from transformers.testing_utils import (
     is_pipeline_test,
     require_torch,
@@ -150,6 +152,35 @@ class TQAPipelineTests(unittest.TestCase):
         ]
 
         self.assertEqual(table_querier(inputs, batch_size=2), table_querier(inputs))
+
+    @require_torch
+    def test_postprocess_empty_answer_raises_pipeline_exception(self):
+        """Regression test: `postprocess` must raise `PipelineException` (not an
+        unhandled `NameError`) when the model returns no answer coordinates.
+
+        Before the fix, `len(answer)` was checked instead of `len(answers)`, so an
+        empty `answer_coordinates_batch` left `answer` unassigned and raised
+        `NameError: cannot access local variable 'answer'` instead of the intended
+        `PipelineException("Empty answer")`.
+        """
+        p = TableQuestionAnsweringPipeline.__new__(TableQuestionAnsweringPipeline)
+        p.type = "tapas"
+        p.aggregate = False
+        p.model = MagicMock()
+        p.model.name_or_path = "test-model"
+        p.tokenizer = MagicMock()
+        # Simulate the model returning no cell predictions for the query.
+        p.tokenizer.convert_logits_to_predictions.return_value = ([],)
+
+        model_outputs = {
+            "model_inputs": {},
+            "table": [],
+            "outputs": [MagicMock()],
+        }
+
+        with self.assertRaises(PipelineException) as ctx:
+            p.postprocess(model_outputs)
+        self.assertIn("Empty answer", str(ctx.exception))
 
     @require_torch
     def test_slow_tokenizer_sqa_pt(self, dtype="float32"):
