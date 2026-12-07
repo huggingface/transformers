@@ -649,12 +649,12 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
     def test_build_selection_mask(self):
         from transformers.masking_utils import build_selection_mask
 
-        # Standard selection with -1 padding, out-of-range indices, duplicates, and column 0 present/absent
+        # Standard selection with -1 padding, out-of-range indices, duplicates, and boundary indices
         topk_indices = torch.tensor(
             [
                 [
                     [0, 2, 2, -1, 10],  # col 0 valid + duplicate + invalid
-                    [3, -1, -5, 8, 3],  # col 0 NOT valid, only invalid mapped to 0
+                    [3, -1, -5, 8, 3],  # col 0 absent + out-of-range (kv_length) + duplicates
                     [-1, -1, 8, 9, -2],  # all invalid
                 ]
             ],
