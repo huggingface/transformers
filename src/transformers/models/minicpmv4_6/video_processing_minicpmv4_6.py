@@ -285,15 +285,10 @@ class MiniCPMV4_6VideoProcessor(BaseVideoProcessor):
     def reshape_by_patch(self, videos: "torch.Tensor", patch_size: int) -> "torch.Tensor":
         "Reshape ``[B, T, C, H, W]`` into NaViT patchified format ``[B, T, C, patch_size, H*W/patch_size]``."
         batch, time, num_channels, height, width = videos.shape
-
-        # merge B and T so unfold sees 4D (B*T, C, H, W)
-        videos = videos.reshape(batch * time, num_channels, height, width)
-        patches = torch.nn.functional.unfold(videos, (patch_size, patch_size), stride=(patch_size, patch_size))
-
-        patches = patches.reshape(batch, time, num_channels, patch_size, patch_size, -1)
-        patches = patches.permute(0, 1, 2, 3, 5, 4)  # (B, T, C, patch_size, num_patches, patch_size)
-        patches = patches.reshape(batch, time, num_channels, patch_size, -1)  # (B, T, C, patch_size, H*W/patch_size)
-
+        num_patches_h, num_patches_w = height // patch_size, width // patch_size
+        videos = videos[..., : num_patches_h * patch_size, : num_patches_w * patch_size]
+        patches = videos.reshape(batch, time, num_channels, num_patches_h, patch_size, num_patches_w, patch_size)
+        patches = patches.permute(0, 1, 2, 4, 3, 5, 6).reshape(batch, time, num_channels, patch_size, -1)
         return patches
 
     @auto_docstring

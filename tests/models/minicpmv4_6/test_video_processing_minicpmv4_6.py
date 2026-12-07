@@ -315,3 +315,24 @@ class MiniCPMV4_6VideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase
                 else:
                     self.assertNotEqual(grid, main_grid, f"unit {i} should be a composite canvas")
             self.assertEqual(len(set(grids[1::2])), 1)
+
+    def test_reshape_by_patch_matches_unfold(self):
+        for video_processing_class in self.video_processor_list:
+            video_processor = video_processing_class(**self.video_processor_dict)
+            torch.manual_seed(0)
+            for patch_size in (14, 16):
+                for shape in ((2, 3, 3, 28, 42), (1, 4, 3, 224, 336), (1, 2, 3, 31, 45)):
+                    batch, time, channels, height, width = shape
+                    videos = torch.randn(*shape)
+                    got = video_processor.reshape_by_patch(videos, patch_size)
+                    ref = torch.nn.functional.unfold(
+                        videos.reshape(batch * time, channels, height, width),
+                        (patch_size, patch_size),
+                        stride=(patch_size, patch_size),
+                    )
+                    ref = (
+                        ref.reshape(batch, time, channels, patch_size, patch_size, -1)
+                        .permute(0, 1, 2, 3, 5, 4)
+                        .reshape(batch, time, channels, patch_size, -1)
+                    )
+                    self.assertTrue(torch.equal(got, ref))
