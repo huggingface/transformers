@@ -72,16 +72,19 @@ class DeepseekV41TextConfig(PreTrainedConfig):
     compress_ratios (`list[int]`, *optional*):
         Per-layer KV compression ratio. 0 is sliding-window attention only, and `r > 0` adds attention over
         KV that are pooled `r`-to-1. The checkpoint's config lists the DSpark layers after the main ones, and
-        those extra entries are ignored here. Defaults to sliding-window attention everywhere.
-    kv_source_layer_ids (`list[int]`, *optional*):
+        those extra entries are ignored here. Defaults to the schedule of DeepSeek-V4.1-Flash: 2 layers with a
+        ratio of 0, then 18 with a ratio of 2 and 20 with a ratio of 1. `None` is sliding-window attention
+        everywhere.
+    kv_source_layer_ids (`list[int]`, *optional*, defaults to `[2, 8, 14, 20]`):
         The layers that compress their own KV, and run an indexer to pick which compressed entries each query
         attends to. Every later layer with the same ratio reads that KV, up to the next source.
-    index_source_layer_ids (`list[int]`, *optional*):
+    index_source_layer_ids (`list[int]`, *optional*, defaults to `[2, 8, 14, 20, 24, 28, 32, 36]`):
         The layers that run an indexer. A layer that is not in `kv_source_layer_ids` runs it over the compressed
         KV that it reads, and the layers in between reuse the selection of the last indexer.
-    candidate_source_layer_id (`int`, *optional*):
+    candidate_source_layer_id (`int`, *optional*, defaults to 20):
         The indexer of this layer also keeps the `candidate_topk_blocks` best blocks of compressed positions per
-        query, and the indexers after it only choose inside those blocks.
+        query, and the indexers after it only choose inside those blocks. With `None`, every indexer chooses
+        among all the compressed positions.
     candidate_topk_blocks (`int`, *optional*, defaults to 2048):
         Number of blocks the candidate source keeps per query.
     candidate_block_size (`int`, *optional*, defaults to 8):
@@ -108,13 +111,13 @@ class DeepseekV41TextConfig(PreTrainedConfig):
         Indexer head dim.
     index_topk (`int`):
         Number of compressed entries the indexer keeps per query.
-    ple_layer_ids (`list[int]`, *optional*):
+    ple_layer_ids (`list[int]`, *optional*, defaults to `[2, 15]`):
         One-indexed ids of the layers that add an Engram n-gram lookup to the residual stream before their
         attention. The checkpoint's config counts them from zero, as `engram_layer_ids`, and those are converted
         when they are read.
-    ngram_num_embeddings (`list[int]`, *optional*):
+    ngram_num_embeddings (`list[int]`, *optional*, defaults to `[384006168, 384016682]`):
         Rows in the hash table of each Engram layer. This is the sum of the layer's bucket sizes, so it is only
-        checked against them.
+        checked against them, and `None` skips that check.
     ngram_size (`int`, *optional*, defaults to 4):
         Longest n-gram that is hashed. Every size from 2 up to this one gets its own lookups.
     ngram_vocab_size_base (`int`, *optional*, defaults to 16000000):
@@ -134,7 +137,7 @@ class DeepseekV41TextConfig(PreTrainedConfig):
         Number of tokens a DSpark draft predicts (not used yet).
     dspark_noise_token_id (`int`, *optional*, defaults to 128799):
         Token that fills the positions a DSpark draft has yet to predict (not used yet).
-    dspark_target_layer_ids (`list[int]`, *optional*):
+    dspark_target_layer_ids (`list[int]`, *optional*, defaults to `[37, 38, 39]`):
         The layers whose inputs the DSpark draft layers read (not used yet).
     dspark_markov_rank (`int`, *optional*, defaults to 256):
         Rank of the DSpark Markov head (not used yet).
@@ -239,15 +242,23 @@ class DeepseekV41TextConfig(PreTrainedConfig):
     _rope_type_labels = ("main", "compress")
     base_config_key = "text_config"
 
-    compress_ratios: list[int] | None = None
-    kv_source_layer_ids: list[int] | None = None
-    index_source_layer_ids: list[int] | None = None
-    candidate_source_layer_id: int | None = None
+    # The list defaults are the schedule of DeepSeek-V4.1-Flash. Its config lists the 3 DSpark layers after the 40
+    # main ones, so `compress_ratios` ends with 3 entries that no layer here reads.
+    # fmt: off
+    compress_ratios: list[int] | tuple[int, ...] | None = (
+        0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        0, 0, 0,
+    )
+    # fmt: on
+    kv_source_layer_ids: list[int] | tuple[int, ...] | None = (2, 8, 14, 20)
+    index_source_layer_ids: list[int] | tuple[int, ...] | None = (2, 8, 14, 20, 24, 28, 32, 36)
+    candidate_source_layer_id: int | None = 20
     candidate_topk_blocks: int = 2048
     candidate_block_size: int = 8
 
-    ple_layer_ids: list[int] | None = None
-    ngram_num_embeddings: list[int] | None = None
+    ple_layer_ids: list[int] | tuple[int, ...] | None = (2, 15)
+    ngram_num_embeddings: list[int] | tuple[int, ...] | None = (384006168, 384016682)
     ngram_size: int = 4
     ngram_vocab_size_base: int = 16000000
     heads_per_ngram: int = 8
@@ -257,7 +268,7 @@ class DeepseekV41TextConfig(PreTrainedConfig):
 
     dspark_block_size: int = 5
     dspark_noise_token_id: int = 128799
-    dspark_target_layer_ids: list[int] | None = None
+    dspark_target_layer_ids: list[int] | tuple[int, ...] | None = (37, 38, 39)
     dspark_markov_rank: int = 256
     dspark_n_routed_experts: int = 128
     dspark_num_experts_per_tok: int = 3
@@ -340,17 +351,30 @@ class DeepseekV41TextConfig(PreTrainedConfig):
     def __post_init__(self, **kwargs):
         legacy_qk_rope_head_dim = kwargs.pop("qk_rope_head_dim", None)
         engram_layer_ids = kwargs.pop("engram_layer_ids", None)
+        # Without any RoPE parameters, we use the YaRN ones of DeepSeek-V4.1-Flash, which its config has as
+        # `rope_scaling`. We have to set them before the base class runs, because it fills in plain RoPE.
+        # Plain RoPE in every layer is `rope_parameters={"rope_type": "default"}`.
+        if self.rope_parameters is None:
+            self.rope_parameters = kwargs.pop("rope_scaling", None) or {
+                "rope_type": "yarn",
+                "factor": 16.0,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "original_max_position_embeddings": 65536,
+            }
         super().__post_init__(**kwargs)
         n = self.num_hidden_layers
 
         # `ple_layer_ids` counts the layers from 1, like in Qwen4-Exp, and the checkpoint's `engram_layer_ids`
-        # counts them from 0. priority: ple_layer_ids > engram_layer_ids
-        if self.ple_layer_ids is None and engram_layer_ids is not None:
+        # counts them from 0. A config that has `engram_layer_ids` comes from DeepSeek and has no `ple_layer_ids`
+        # of its own, only our default. priority: engram_layer_ids > ple_layer_ids
+        if engram_layer_ids is not None:
             self.ple_layer_ids = [layer_idx + 1 for layer_idx in engram_layer_ids]
 
-        # Without a schedule, every layer is sliding-window attention only
+        # An explicit `None` turns the schedule off: every layer is sliding-window attention only
         if self.compress_ratios is None:
             self.compress_ratios = [0] * n
+        self.compress_ratios = list(self.compress_ratios)
         if len(self.compress_ratios) < n:
             raise ValueError(
                 f"`compress_ratios` needs an entry per layer, but has {len(self.compress_ratios)} entries for "
@@ -360,6 +384,8 @@ class DeepseekV41TextConfig(PreTrainedConfig):
         self.index_source_layer_ids = list(self.index_source_layer_ids or [])
         self.ple_layer_ids = list(self.ple_layer_ids or [])
         self.dspark_target_layer_ids = list(self.dspark_target_layer_ids or [])
+        if self.ngram_num_embeddings is not None:
+            self.ngram_num_embeddings = list(self.ngram_num_embeddings)
 
         # `layer_types` picks the cache class and the masks of each layer. The layers that read the compressed KV
         # of another layer get a cache for compressed states too, which they leave empty.

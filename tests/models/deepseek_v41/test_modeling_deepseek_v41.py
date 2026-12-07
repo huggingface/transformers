@@ -90,6 +90,8 @@ class DeepseekV41ModelTester(VLMModelTester):
         "head_dim": 32,
         # RoPE on 8 of the 32 head dims
         "partial_rotary_factor": 0.25,
+        # Plain RoPE in every layer. The default is the YaRN schedule of the checkpoint, for 1M positions.
+        "rope_parameters": {"rope_type": "default"},
         "q_lora_rank": 32,
         "o_groups": 2,
         "o_lora_rank": 16,
@@ -121,6 +123,7 @@ class DeepseekV41ModelTester(VLMModelTester):
         "ngram_num_embeddings": None,
         "num_nextn_predict_layers": 0,
         "dspark_noise_token_id": 3,
+        "dspark_target_layer_ids": [],
         "rms_norm_eps": 1e-6,
         # The vision tower. The fields that it shares with the language model take a `vision_` prefix.
         "vision_hidden_size": 32,
