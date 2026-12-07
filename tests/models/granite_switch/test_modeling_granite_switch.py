@@ -213,10 +213,18 @@ class GraniteSwitchModelTest(CausalLMModelTest, unittest.TestCase):
         """SingleSwitch and unfused Shadow Residual checkpoints raise instead of loading wrong."""
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         on_disk = config.to_dict()
+        self.assertEqual(on_disk["switch_type"], "multi")
         with self.assertRaisesRegex(ValueError, "SingleSwitch"):
             GraniteSwitchConfig.from_dict({**on_disk, "switch_type": "single"})
-        # A stale `switch_type: "multi"` is accepted and dropped.
-        self.assertFalse(hasattr(GraniteSwitchConfig.from_dict({**on_disk, "switch_type": "multi"}), "switch_type"))
+        # SingleSwitch checkpoints predate `switch_type`, so carrying no engine marker at all is legacy too.
+        unmarked = {key: value for key, value in on_disk.items() if key != "switch_type"}
+        with self.assertRaisesRegex(ValueError, "SingleSwitch"):
+            GraniteSwitchConfig.from_dict(unmarked)
+        # Checkpoints from the original Granite Switch composer mark the engine with `ms_code_m` instead.
+        legacy_marked = GraniteSwitchConfig.from_dict({**unmarked, "ms_code_m": 6})
+        self.assertEqual(legacy_marked.num_hidden_layers, config.num_hidden_layers)
+        # The marker is dropped on load.
+        self.assertFalse(hasattr(GraniteSwitchConfig.from_dict(on_disk), "switch_type"))
         with self.assertRaisesRegex(ValueError, "unfused_qkv"):
             GraniteSwitchConfig.from_dict({**on_disk, "unfused_qkv": True})
 

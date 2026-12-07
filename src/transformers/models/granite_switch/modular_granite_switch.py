@@ -184,15 +184,18 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
 
         A SingleSwitch checkpoint counts one switch layer slot in `num_hidden_layers` where this model
         drops `SWITCH_LAYER_SLOTS`, so it would load one decoder layer short. This is the one seam
-        that still sees the raw on-disk config, so the rejection lives here. A stale
-        `switch_type: "multi"` is stripped before delegating, so the removed parameter never reaches
-        the parent.
+        that still sees the raw on-disk config, so the rejection lives here. SingleSwitch checkpoints
+        carry no `switch_type`, so a checkpoint with adapters must mark itself as the current engine:
+        `switch_type: "multi"` (written by `to_dict`) or `ms_code_m` (written by the original Granite
+        Switch composer). The marker is stripped before delegating, so it never reaches the parent.
         """
-        if config_dict.get("num_adapters", 0) > 0 and config_dict.get("switch_type", "multi") != "multi":
-            raise ValueError(
-                "This checkpoint was built for the SingleSwitch engine, which has been removed. It was "
-                "sized for a different decoder-layer count; rebuild it from its source adapters."
-            )
+        if config_dict.get("num_adapters", 0) > 0:
+            switch_type = config_dict.get("switch_type")
+            if switch_type != "multi" and (switch_type is not None or "ms_code_m" not in config_dict):
+                raise ValueError(
+                    "This checkpoint was built for the SingleSwitch engine, which has been removed. It was "
+                    "sized for a different decoder-layer count; rebuild it from its source adapters."
+                )
         if "switch_type" in config_dict:
             config_dict = {k: v for k, v in config_dict.items() if k != "switch_type"}
         config = super().from_dict(config_dict, **kwargs)
@@ -248,7 +251,9 @@ class GraniteSwitchConfig(GraniteMoeHybridConfig):
     def to_dict(self) -> dict[str, Any]:
         output = super().to_dict()
         # Serialize the counts `__post_init__` converted from, so a reload converts them once more.
+        # `switch_type` tells `from_dict` this is not a SingleSwitch checkpoint.
         if self.num_adapters > 0:
+            output["switch_type"] = "multi"
             output["num_hidden_layers"] = self.num_hidden_layers + SWITCH_LAYER_SLOTS
             decoder_layer_types = [ATTENTION_LAYER_TYPE] + output["layer_types"][1:]
             output["layer_types"] = [ATTENTION_LAYER_TYPE] * SWITCH_LAYER_SLOTS + decoder_layer_types
