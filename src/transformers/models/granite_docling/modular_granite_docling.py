@@ -607,6 +607,7 @@ class GraniteDoclingProcessor(Idefics3Processor):
             [`BatchFeature`]: The tokenized prompts with `pixel_values` and `pixel_attention_mask`. The tile grids
             only build the prompt and are not returned.
         """
+        # Diff: unlike Idefics we have to pass `fine_route` arg down to the image replacing method
         images, text, *_ = self.prepare_inputs_layout(images=images, text=text, **kwargs)
         self.validate_inputs(images=images, text=text, **kwargs)
         merged_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
@@ -616,7 +617,6 @@ class GraniteDoclingProcessor(Idefics3Processor):
             image_inputs, images_replacements = self._process_images(
                 images, fine_route=merged_kwargs["fine_route"], **merged_kwargs["images_kwargs"]
             )
-            # The tile grids only build the prompt
             image_inputs.pop("rows", None)
             image_inputs.pop("cols", None)
 
@@ -1039,12 +1039,10 @@ class GraniteDoclingVisionModel(Idefics3VisionTransformer):
             Image tokens of every tile in tile order (`pooler_output`) and one projected DeepStack feature per
             tapped vision layer (`deepstack_features`), with the same tile order.
         """
-        last_hidden_state, deepstack_hidden_states = self.encode(pixel_values)
-        if fine is None:
-            return GraniteDoclingImageFeaturesOutput(
-                last_hidden_state=last_hidden_state, deepstack_features=deepstack_hidden_states
-            )
-        image_features, deepstack_features = self.connector(last_hidden_state, deepstack_hidden_states, fine=fine)
+        last_hidden_state, deepstack_features = self.encode(pixel_values)
+        image_features = None
+        if fine is not None:
+            image_features, deepstack_features = self.connector(last_hidden_state, deepstack_features, fine=fine)
         return GraniteDoclingImageFeaturesOutput(
             last_hidden_state=last_hidden_state,
             pooler_output=image_features,

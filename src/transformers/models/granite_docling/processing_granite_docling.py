@@ -73,6 +73,7 @@ class GraniteDoclingProcessor(ProcessorMixin):
             [`BatchFeature`]: The tokenized prompts with `pixel_values` and `pixel_attention_mask`. The tile grids
             only build the prompt and are not returned.
         """
+        # Diff: unlike Idefics we have to pass `fine_route` arg down to the image replacing method
         images, text, *_ = self.prepare_inputs_layout(images=images, text=text, **kwargs)
         self.validate_inputs(images=images, text=text, **kwargs)
         merged_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
@@ -82,7 +83,6 @@ class GraniteDoclingProcessor(ProcessorMixin):
             image_inputs, images_replacements = self._process_images(
                 images, fine_route=merged_kwargs["fine_route"], **merged_kwargs["images_kwargs"]
             )
-            # The tile grids only build the prompt
             image_inputs.pop("rows", None)
             image_inputs.pop("cols", None)
 

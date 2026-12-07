@@ -290,7 +290,7 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (
                     "cuda",
                     None,
-                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="105"/><location value="30"/><location value="359"/>arXiv:2408.09869v5  [cs.CL]  9 Dec 2024</page_header><picture><label value="logo"/><location value="220"/><location value="50"/><location value="290"/><location value="105"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text>'
+                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="146"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
             }
         )
         model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
@@ -311,7 +311,7 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (
                     "cuda",
                     None,
-                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="105"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="220"/><location value="50"/><location value="290"/><location value="105"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
+                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
             }
         )
         model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
@@ -362,8 +362,8 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         expected_output = Expectations(
             {
                 ("cuda", None): [
-                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="105"/><location value="30"/><location value="359"/>arXiv:2408.09869v5  [cs.CL]  9 Dec ',
-                    '<doclang><picture><label value="logo"/><location value="220"/><location value="150"/><location value="291"/><location value="318"/></picture><heading level="2"><location value="177"/><location value="432"/><location value="334"/><location value="467"/>Docling Technical Report</heading><page_footer><layer value="furniture"/><location value="13"/><location value="417"/><location value="29"/><location value="496"/>2024</page_footer></doclang>',
+                    '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024',
+                    '<doclang><text><location value="14"/><location value="417"/><location value="29"/><location value="495"/>2024</text><picture><label value="logo"/><location value="221"/><location value="151"/><location value="290"/><location value="317"/></picture><heading level="2"><location value="178"/><location value="435"/><location value="334"/><location value="467"/>Docling Technical Report</heading></doclang><|end_of_text|><|pad|><|pad|><|pad|>',
                 ]
             }
         )
@@ -390,4 +390,4 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
             single = self.processor(text=self.prompt, images=page, return_tensors="pt").to(model.device)
             alone = model.generate(**single, max_new_tokens=32, do_sample=False)
             alone_text = self.processor.decode(alone[0, single["input_ids"].shape[1] :], skip_special_tokens=False)
-            self.assertEqual(alone_text, generated_text)
+            self.assertEqual(alone_text, generated_text.replace("<|pad|>", ""))

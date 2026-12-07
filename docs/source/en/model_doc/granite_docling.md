@@ -28,7 +28,11 @@ rendered properly in your Markdown viewer.
 
 The page is split into tiles of 512x512 pixels laid out on the grid that best matches its aspect ratio, plus a thumbnail of the whole page when there is more than one tile. A vision encoder embeds every tile, and a pixel-shuffle connector maps vision patches to image tokens. Intermediate vision encoder states are projected as well and added to the image tokens after the first decoder layers. A dense Granite-style text decoder then generates the DocLang.
 
-GraniteDocling is the architecture of the Granite Docling V2 models, which are released in two sizes: [`ibm-granite/granite-docling-v2-500m`](https://huggingface.co/ibm-granite/granite-docling-v2-500m) and [`ibm-granite/granite-docling-v2-2b`](https://huggingface.co/ibm-granite/granite-docling-v2-2b). The 500M model uses 64 image tokens per tile and can switch a dense page to 256; a router chooses that per page. The 2B model uses a pixel-shuffle ratio of 2, which is 256 image tokens per tile, the same density as the 500M fine path.
+GraniteDocling is the architecture of the Granite Docling V2 models, which are released in two sizes:
+- [`ibm-granite/granite-docling-v2-500m`](https://huggingface.co/ibm-granite/granite-docling-v2-500m)
+- [`ibm-granite/granite-docling-v2-2b`](https://huggingface.co/ibm-granite/granite-docling-v2-2b)
+
+The 500M model uses 64 image tokens per tile and can switch a dense page to 256; a router chooses that per page. The 2B model uses a pixel-shuffle ratio of 2, which is 256 image tokens per tile, the same density as the 500M fine path.
 
 The [Docling project](https://huggingface.co/docling-project) created Granite Docling V2. Both models are published on the [IBM Granite](https://huggingface.co/ibm-granite) organization.
 
@@ -145,7 +149,7 @@ inputs = processor.apply_chat_template(
 output = model.generate(**inputs, fine_route=True, max_new_tokens=4096)
 ```
 
-The 500M model (`config.density_router_hidden_size` is set) has a density router that predicts from the vision encoder output which pages need the fine path. Call the processor without `fine_route` and pass `fine_route="auto"` to the model: it runs the vision encoder once, asks the router and gives each page the image tokens of the path it chooses:
+The 500M model (`config.density_router_hidden_size` is set) has a density router that predicts from the vision encoder output which pages need the fine path. Call the processor without `fine_route` and pass `fine_route="auto"` to the model: it runs the vision encoder once, asks the router and gives each page the image tokens of the path it chooses. By default `fine_route` is unset so generating without any parameters will encode all images with coarse path.
 
 ```python
 inputs = processor.apply_chat_template(
