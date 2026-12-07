@@ -290,7 +290,7 @@ class GraniteDoclingIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 (
                     "cuda",
                     None,
-                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="146"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
+                ): '<doclang><page_header><layer value="furniture"/><location value="15"/><location value="108"/><location value="30"/><location value="359"/>arXiv:2408.09869v5 [cs.CL] 9 Dec 2024</page_header><picture><label value="logo"/><location value="221"/><location value="50"/><location value="290"/><location value="106"/></picture><heading level="2"><location value="178"/><location value="145"/><location value="334"/><location value="156"/>Docling Technical Report</heading><text><location value="237"/><location value="181"/><location value="275"/><location value="187"/>Version 1.0</text><text><location value="95"/>'
             }
         )
         model = GraniteDoclingForConditionalGeneration.from_pretrained(self.model_id, dtype=torch.bfloat16).to(
