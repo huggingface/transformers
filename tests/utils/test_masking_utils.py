@@ -645,3 +645,44 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         # This must be correct
         self.assertEqual(causal_mask.shape, (1, 1, 1, prefill_size + 1))
         self.assertTrue(causal_mask.all())
+
+    def test_build_selection_mask(self):
+        from transformers.masking_utils import build_selection_mask
+
+        # Standard selection with -1 padding, out-of-range indices, duplicates, and column 0 present/absent
+        topk_indices = torch.tensor(
+            [
+                [
+                    [0, 2, 2, -1, 10],  # col 0 valid + duplicate + invalid
+                    [3, -1, -5, 8, 3],  # col 0 NOT valid, only invalid mapped to 0
+                    [-1, -1, 8, 9, -2],  # all invalid
+                ]
+            ],
+            dtype=torch.int32,
+        )
+        mask = build_selection_mask(topk_indices, kv_length=8)
+        expected = torch.tensor(
+            [
+                [
+                    [True, False, True, False, False, False, False, False],
+                    [False, False, False, True, False, False, False, False],
+                    [False, False, False, False, False, False, False, False],
+                ]
+            ],
+            dtype=torch.bool,
+        )
+        self.assertEqual(mask.dtype, torch.bool)
+        self.assertTrue(mask.is_contiguous())
+        self.assertTrue(torch.equal(mask, expected))
+
+        # Edge cases: kv_length == 0, kv_length == 1 (with/without 0), and empty selection dimension
+        empty_kv = build_selection_mask(topk_indices, kv_length=0)
+        self.assertEqual(empty_kv.shape, (1, 3, 0))
+        self.assertEqual(empty_kv.dtype, torch.bool)
+
+        kv1 = build_selection_mask(torch.tensor([[[-1, 0, 2], [-1, -1, 2]]], dtype=torch.int32), kv_length=1)
+        self.assertTrue(torch.equal(kv1, torch.tensor([[[True], [False]]], dtype=torch.bool)))
+
+        empty_k = build_selection_mask(torch.empty((2, 4, 0), dtype=torch.int32), kv_length=5)
+        self.assertEqual(empty_k.shape, (2, 4, 5))
+        self.assertFalse(empty_k.any().item())
