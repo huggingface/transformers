@@ -1650,7 +1650,7 @@ class CompileConfig:
             Whether to try to use dynamic shape graphs.
         backend (`str` or `Callable`, *optional*, defaults to `"inductor"`):
             Backend to be used.
-        mode (`str` or `None`, *optional*, defaults to `None`):
+        mode (`str` or `None`, *optional*):
             Controls balance between performance and overhead.
         options (`dict`, *optional*):
             A dictionary of options to pass to the backend.
