@@ -270,7 +270,10 @@ class SafetensorsWriterTest(unittest.TestCase):
             fd = _create_safetensors_file(path, b"")
             writer = _SafetensorsWriter({path.name: fd}, {"weight": (path.name, 0)}, torch.device("cuda"))
             try:
-                writer.submit("weight", expected.cuda())
+                with torch.cuda.stream(torch.cuda.Stream()):
+                    # Produce the weight on a different stream from the writer.
+                    weight = torch.arange(expected.numel(), dtype=expected.dtype, device="cuda")
+                    writer.submit("weight", weight)
             finally:
                 writer.close()
             self.assertEqual(path.read_bytes(), expected.numpy().tobytes())
