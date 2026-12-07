@@ -24,12 +24,15 @@ from ...generation.configuration_utils import ContinuousBatchingConfig
 from ...utils.generic import is_flash_attention_requested
 from .cache_allocators import (
     FULL_ATTENTION,
+    LINEAR_ATTENTION,
     SLIDING_ATTENTION,
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
+    LinearAttentionCacheAllocator,
     MLACacheAllocator,
     SlidingAttentionCacheAllocator,
+    StateSpec,
 )
 from .distributed import DistributedHelper
 from .requests import RequestState, RequestStatus
@@ -40,6 +43,7 @@ from .utils import find_head_dim, find_num_key_value_heads, get_device_and_memor
 ATTN_TYPE_TO_ALLOCATOR = {
     FULL_ATTENTION: FullAttentionCacheAllocator,
     SLIDING_ATTENTION: SlidingAttentionCacheAllocator,
+    LINEAR_ATTENTION: LinearAttentionCacheAllocator,
 }
 
 
@@ -125,6 +129,7 @@ class PagedAttentionCache:
         distributed_helper: DistributedHelper,
         dtype: torch.dtype = torch.float16,
         model_supports_logits_to_keep: bool = False,
+        cache_states: dict[int, dict[str, StateSpec]] | None = None,
     ) -> None:
         """Initialize a paged attention cache for efficient memory usage. Also turns in prefix sharing if the model has
         only full attention layers.
@@ -137,6 +142,8 @@ class PagedAttentionCache:
             dtype: Data type of the activation and the cache (for now, these are the same)
             model_supports_logits_to_keep: When True, memory sizing charges the LM head peak per request instead of
                 per batch token, since the model slices hidden states before the LM head
+            cache_states: The shape and dtype of the per-request states of each linear attention layer, by layer index
+                then by name, as the layers declare them through `cache_states`
         """
         self.config = config
         self.dtype = dtype
@@ -159,10 +166,15 @@ class PagedAttentionCache:
         # Construct the necessary cache allocator for each attention type
         self.cache_allocators: dict[str, CacheAllocator] = {}
         self.layer_to_allocator: dict[int, CacheAllocator] = {}
-        for index, (attn_type, layer_indices) in enumerate(group_layers_by_attn_type(config).items()):
+        # The linear attention allocator comes last: its blocks are sized to a multiple of the other allocators'
+        # blocks, which keeps the sectors (the LCM of all block sizes) small
+        layer_groups = group_layers_by_attn_type(config)
+        if LINEAR_ATTENTION in layer_groups:
+            layer_groups[LINEAR_ATTENTION] = layer_groups.pop(LINEAR_ATTENTION)
+        for index, (attn_type, layer_indices) in enumerate(layer_groups.items()):
             # Create the allocator and register it by name and layers indices
             allocator = self._create_allocator(
-                continuous_batching_config, attn_type, index, layer_indices, num_key_value_heads
+                continuous_batching_config, attn_type, index, layer_indices, num_key_value_heads, cache_states or {}
             )
             self.cache_allocators[attn_type] = allocator
             self.layer_to_allocator = self.layer_to_allocator | dict.fromkeys(layer_indices, allocator)
@@ -175,9 +187,11 @@ class PagedAttentionCache:
         self.tokens_per_sector = max(
             (self.bytes_per_sector // ca.bytes_per_block) * ca.tokens_per_page for ca in self.cache_allocators.values()
         )
-        # Bytes of one cache block (page_size tokens of KV for every layer of the model), used to convert the num_blocks
-        # config attribute to and from bytes
-        bytes_per_block = sum(ca.bytes_per_block for ca in self.cache_allocators.values())
+        # Bytes of one cache block (page_size tokens of KV for every layer of the model caching tokens, which linear
+        # attention layers do not), used to convert the num_blocks config attribute to and from bytes
+        bytes_per_block = sum(
+            ca.bytes_per_block for ca in self.cache_allocators.values() if isinstance(ca, FullAttentionCacheAllocator)
+        )
 
         max_batch_tokens, num_sectors = PagedAttentionMemoryHandler(
             config=config,
@@ -232,6 +246,7 @@ class PagedAttentionCache:
         index: int,
         layer_indices: list[int],
         num_key_value_heads: int,
+        cache_states: dict[int, dict[str, StateSpec]],
     ) -> CacheAllocator:
         """Creates the cache allocator for a given set of layers with the same attention type."""
         # Catch a special case: MLA layers are created with the same attention type as full attention layers
@@ -239,6 +254,13 @@ class PagedAttentionCache:
             allocator_class = MLACacheAllocator
         else:
             allocator_class = ATTN_TYPE_TO_ALLOCATOR[attn_type]
+
+        # Linear attention layers keep the states they declare, in blocks sized to a multiple of the blocks of the
+        # allocators created before them
+        linear_kwargs = {}
+        if attn_type == LINEAR_ATTENTION:
+            linear_kwargs["states"] = self._get_cache_states(layer_indices, cache_states)
+            linear_kwargs["block_alignment"] = lcm(*(ca.bytes_per_block for ca in self.cache_allocators.values()), 128)
 
         allocator = allocator_class(
             index=index,
@@ -248,8 +270,28 @@ class PagedAttentionCache:
             cache_dtype=self.dtype,
             page_size=continuous_batching_config.page_size,
             allow_block_sharing=continuous_batching_config.allow_block_sharing,
+            **linear_kwargs,
         )
         return allocator
+
+    @staticmethod
+    def _get_cache_states(
+        layer_indices: list[int], cache_states: dict[int, dict[str, StateSpec]]
+    ) -> dict[str, StateSpec]:
+        """The states the linear attention layers declare, which have to be the same for all of them since the
+        allocator gives every layer the same page."""
+        states = []
+        for layer_idx in layer_indices:
+            if layer_idx not in cache_states:
+                raise ValueError(
+                    f"Layer {layer_idx} is a linear attention layer that declares no states: continuous batching "
+                    "supports the linear attention layers that declare their per-request states through "
+                    "`cache_states`, like the gated delta net of Qwen3-Next."
+                )
+            states.append(cache_states[layer_idx])
+        if any(layer_states != states[0] for layer_states in states):
+            raise ValueError(f"The linear attention layers declare different states: {states}")
+        return states[0]
 
     def _infer_read_cache_limit(self) -> int | None:
         """The maximum number of tokens that can be read from the cache for a single request."""
@@ -266,7 +308,9 @@ class PagedAttentionCache:
             return 0
         acc = float("inf")
         for allocator in self.cache_allocators.values():
-            acc = min(acc, allocator.tokens_per_page * self.max_blocks_per_request)
+            # An allocator indexing by sequence holds one block per request whatever its length
+            if not allocator.indexes_by_sequence:
+                acc = min(acc, allocator.tokens_per_page * self.max_blocks_per_request)
         return int(acc)
 
     def can_store_request_tokens(self, state: RequestState, request_len: int, dry_run: bool = False) -> bool:
@@ -450,6 +494,43 @@ class PagedAttentionCache:
             key_states, value_states = (x.transpose(0, 1).unsqueeze(0) for x in (key_states, value_states))
 
         return key_states, value_states
+
+    @torch.compiler.disable  # does not play well with the views of the cache tensor
+    def read_cache_states(
+        self, layer_idx: int, names: tuple[str, ...], kwargs: dict[str, Any]
+    ) -> tuple[torch.Tensor, ...]:
+        """Reads the given states of a linear attention layer for the batch's sequences, in batch order, each of shape
+        [num_sequences, *shape]. A sequence with no past reads zeros, from the read trash block."""
+        allocator: LinearAttentionCacheAllocator = self.layer_to_allocator[layer_idx]  # type: ignore
+        index = self._linear_attention_state_index(allocator, kwargs, write=False)
+        views = allocator.state_views(layer_idx)
+        return tuple(views[name][index] for name in names)
+
+    @torch.compiler.disable  # does not play well with the views of the cache tensor
+    def write_cache_states(self, layer_idx: int, states: dict[str, torch.Tensor], kwargs: dict[str, Any]) -> None:
+        """Writes the given states of a linear attention layer, by name, for the batch's sequences, given in batch
+        order. Padding sequences write to the write trash block."""
+        allocator: LinearAttentionCacheAllocator = self.layer_to_allocator[layer_idx]  # type: ignore
+        index = self._linear_attention_state_index(allocator, kwargs, write=True)
+        views = allocator.state_views(layer_idx)
+        for name, state in states.items():
+            views[name].index_copy_(0, index, state.to(views[name].dtype))
+
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        """The number of intermediate recurrent states a linear attention layer keeps to roll back to: none, since
+        continuous batching never rolls a request back."""
+        return 0
+
+    @staticmethod
+    def _linear_attention_state_index(allocator: CacheAllocator, kwargs: dict[str, Any], write: bool) -> torch.Tensor:
+        """The block holding each sequence's states. On the decode fast path it comes from the block table, whose
+        padding rows hold -1 and are sent to the trash blocks; otherwise it is the allocator's read or write index."""
+        block_table = kwargs.get("block_table")
+        if block_table is None:
+            return kwargs["write_index" if write else "read_index"][allocator.index]
+        index = block_table[allocator.index][:, 0].to(torch.int64)
+        trash_index = allocator.write_trash_index if write else allocator.read_trash_index
+        return torch.where(index < 0, trash_index, index)
 
     def reset(self) -> None:
         """Frees the cache of all requests and returns all sectors to the global pool."""
