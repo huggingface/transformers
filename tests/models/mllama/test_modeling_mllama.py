@@ -13,6 +13,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch Mllama model."""
 
+import tempfile
 import unittest
 
 import pytest
@@ -25,12 +26,14 @@ from transformers import (
     MllamaForConditionalGeneration,
     MllamaModel,
     is_torch_available,
+    set_seed,
 )
 from transformers.cache_utils import Cache, StaticCache, StaticLayer
 from transformers.models.mllama.configuration_mllama import MllamaTextConfig
 from transformers.testing_utils import (
     Expectations,
     cleanup,
+    is_tensor_parallel_test,
     require_bitsandbytes,
     require_optimum_quanto,
     require_torch,
@@ -39,16 +42,23 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ...distributed_testing_utils import run_distributed
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
-from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
+from ...test_tensor_parallel_mixin import (
+    TensorParallelTesterMixin,
+    _load_tp_and_reference_models,
+    _reference_grad_shard,
+)
 
 
 if is_torch_available():
     import torch
+    import torch.distributed as dist
+    from torch.distributed.tensor import DTensor
 
 
 class MllamaText2TextModelTester(ModelTesterConfigMixin):
@@ -278,6 +288,27 @@ class MllamaVisionText2TextModelTester(ModelTesterConfigMixin):
         pass
 
 
+def _test_tp_image_forward_backward_impl(rank, model_path, inputs, atol, rtol):
+    """Compare the image+text logits, loss and gradients of the TP and unsharded models."""
+    model_tp, model, device = _load_tp_and_reference_models(model_path, MllamaForConditionalGeneration)
+    # Eval mode turns off the vision dropout, gradients still flow
+    model_tp.eval()
+    model.eval()
+    inputs = {name: tensor.to(device) for name, tensor in inputs.items()}
+
+    outputs = model(**inputs, labels=inputs["input_ids"])
+    outputs.loss.backward()
+    outputs_tp = model_tp(**inputs, labels=inputs["input_ids"])
+    outputs_tp.loss.backward()
+    torch.testing.assert_close(outputs_tp.logits, outputs.logits, atol=atol, rtol=rtol)
+    torch.testing.assert_close(outputs_tp.loss, outputs.loss, atol=atol, rtol=rtol)
+
+    for (name, param), param_tp in zip(model.named_parameters(), model_tp.parameters()):
+        grad_tp = param_tp.grad.to_local() if isinstance(param_tp.grad, DTensor) else param_tp.grad
+        grad = _reference_grad_shard(name, param.grad, grad_tp, rank, dist.get_world_size(), model_tp.tp_plan)
+        torch.testing.assert_close(grad_tp, grad, atol=atol, rtol=rtol, msg=lambda msg: f"{name}: {msg}")
+
+
 @require_torch
 class MllamaForConditionalGenerationModelTest(
     ModelTesterMixin, GenerationTesterMixin, TensorParallelTesterMixin, unittest.TestCase
@@ -413,6 +444,26 @@ class MllamaForConditionalGenerationModelTest(
     )
     def test_tp_unit_plan_forward_backward(self):
         pass
+
+    @is_tensor_parallel_test
+    def test_tp_image_forward_backward(self):
+        # The TP mixin tests only feed text, so the cross-attention layers never run
+        self._skip_if_not_supported()
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        del inputs["use_cache"]
+        config.text_config.num_key_value_heads = 2  # fewer KV heads than query heads, like the checkpoints
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            set_seed(42)
+            model = MllamaForConditionalGeneration(config)
+            # The gates start at zero, which would cancel the cross-attention layers
+            with torch.no_grad():
+                for name, param in model.named_parameters():
+                    if name.endswith(("cross_attn_attn_gate", "cross_attn_mlp_gate")):
+                        param.fill_(0.8)
+            model.save_pretrained(tmp_dir, save_original_format=True)
+            run_distributed(world_size=self.tensor_parallel_size)(_test_tp_image_forward_backward_impl)(
+                tmp_dir, inputs, self.tensor_parallel_atol, self.tensor_parallel_rtol
+            )
 
     # overridden because mllama has special cache for self and cross attentions
     def _check_cache_for_generate(self, batch_size, cache, seq_length, config):
