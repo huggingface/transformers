@@ -532,7 +532,7 @@ def kernelize(
     # Offloaded parameters may be on "meta", so we infer accelerate's actual executed device from the device map
     if device_map is not None:
         # Cache for future (re-)kernelizations
-        model._kernels_device = next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu")
+        model._kernels_device = torch.device(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
     used_device = get_device_type(getattr(model, "_kernels_device", None) or model.device)
 
     with keep_accelerate_hooks(model):

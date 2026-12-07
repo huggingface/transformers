@@ -2010,6 +2010,41 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.conv\.batch_norm", r".conv.norm"),
             WeightRenaming(r"log_softmax\.mlp\.layer0", r"proj_out"),
         ],
+        "cohere_asr_v2": [
+            WeightRenaming(r"encoder\.pre_encode\.conv\.", r"encoder.subsampler.layers."),
+            WeightRenaming(r"encoder\.pre_encode\.out\.", r"encoder.subsampler.linear."),
+            WeightRenaming(r"encoder\.final_norm\.", r"encoder.out_norm."),
+            WeightRenaming(r"encoder\.(.+)\.self_attn\.linear_q", r"encoder.\1.self_attn.q_proj"),
+            WeightRenaming(r"encoder\.(.+)\.self_attn\.linear_k", r"encoder.\1.self_attn.k_proj"),
+            WeightRenaming(r"encoder\.(.+)\.self_attn\.linear_v", r"encoder.\1.self_attn.v_proj"),
+            WeightRenaming(r"encoder\.(.+)\.self_attn\.linear_out", r"encoder.\1.self_attn.o_proj"),
+            WeightRenaming(r"\.conv\.batch_norm", r".conv.norm"),
+            WeightRenaming(r"transf_decoder\._decoder\.embedding\.token_embedding", r"decoder.embed_tokens"),
+            WeightRenaming(r"transf_decoder\._decoder\.encoder_bridge", r"multi_modal_projector.linear"),
+            WeightRenaming(r"transf_decoder\._decoder\.final_norm", r"decoder.norm"),
+            WeightRenaming(r"transf_decoder\._decoder\.layers", r"decoder.layers"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.self_norm", r"decoder.layers.\1.input_layernorm"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.self_attention", r"decoder.layers.\1.self_attn"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.cross_norm", r"decoder.layers.\1.post_attention_layernorm"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.cross_attention", r"decoder.layers.\1.encoder_attn"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.ffn_norm", r"decoder.layers.\1.final_layernorm"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.ffn\.", r"decoder.layers.\1.mlp."),
+            WeightRenaming(r"aux_ctc\.heads\.(\d+)\.net\.1\.", r"alignment_head.word_timestamp_head.\1."),
+            WeightRenaming(r"aux_ctc\.boundary_head\.enc_proj\.", r"alignment_head.projector.encoder_projection."),
+            WeightRenaming(r"aux_ctc\.boundary_head\.sub", r"alignment_head.projector.subframe_embeddings"),
+            WeightRenaming(r"aux_ctc\.boundary_head\.mel_proj\.", r"alignment_head.projector.mel_projection."),
+            WeightRenaming(
+                r"aux_ctc\.boundary_head\.blocks\.(\d+)\.norm\.", r"alignment_head.word_boundary_head.blocks.\1.norm."
+            ),
+            WeightRenaming(
+                r"aux_ctc\.boundary_head\.blocks\.(\d+)\.conv\.", r"alignment_head.word_boundary_head.blocks.\1.conv."
+            ),
+            WeightRenaming(
+                r"aux_ctc\.boundary_head\.blocks\.(\d+)\.pw\.",
+                r"alignment_head.word_boundary_head.blocks.\1.pointwise_conv.",
+            ),
+            WeightRenaming(r"aux_ctc\.boundary_head\.out\.", r"alignment_head.word_boundary_head.classifier."),
+        ],
         "qianfan_ocr": [
             WeightRenaming(r"^vision_model\.", r"model\.vision_tower\."),
             WeightRenaming(r"encoder\.layers\.", r"layers\."),
