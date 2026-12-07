@@ -323,6 +323,18 @@ class TestHubKernels(MemoryCleanupTestCase):
 
         del model
 
+    def test_from_pretrained_with_offloaded_first_module_on_accelerator_by_index(self):
+        # https://github.com/huggingface/transformers/pull/51810
+        device_map = {"model.embed_tokens": "cpu", "model.layers": 0, "model.norm": 0, "lm_head": 0}
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map=device_map
+        )
+        first_rms_norm = model.model.layers[0].input_layernorm
+
+        self.assertIsNot(first_rms_norm._old_forward.__func__, type(first_rms_norm).forward)  # exchanged
+
+        del model
+
     def test_kernel_fusion(self):
         model_id = "michaelbenayoun/qwen3-tiny-4kv-heads-4layers-random"
         kernel_config = KernelConfig(
