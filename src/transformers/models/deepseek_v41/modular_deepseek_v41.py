@@ -159,8 +159,9 @@ class DeepseekV41TextConfig(DeepseekV4Config):
     index_topk (`int`):
         Number of compressed entries the indexer keeps per query.
     ple_layer_ids (`list[int]`, *optional*):
-        The layers that add an Engram n-gram lookup to the residual stream before their attention. These are
-        zero-based layer indices, as in the checkpoint's `engram_layer_ids`.
+        One-indexed ids of the layers that add an Engram n-gram lookup to the residual stream before their
+        attention. The checkpoint's config counts them from zero, as `engram_layer_ids`, and those are converted
+        when they are read.
     ngram_num_embeddings (`list[int]`, *optional*):
         Rows in the hash table of each Engram layer. This is the sum of the layer's bucket sizes, so it is only
         checked against them.
@@ -209,14 +210,12 @@ class DeepseekV41TextConfig(DeepseekV4Config):
     rms_norm_eps: float = 1.0e-20
     pad_token_id: int | None = 2
 
-    # The checkpoint's config calls the n-gram fields `engram_*`. We name them like Qwen4-Exp names its own n-gram
-    # tables (`ple_*` and `ngram_*`), and this map reads the checkpoint's names into them.
-    # TODO: that is the naming the review of Hy4-flash (#50903) asked for, but the PR itself still says
-    # `engram_*`. We're watching which one it merges with, to follow it.
+    # The checkpoint's config calls the n-gram fields `engram_*`. We name them like Qwen4-Exp and Qwen4-MoE name
+    # their own n-gram tables (`ple_*` and `ngram_*`), and this map reads the checkpoint's names into them.
+    # `engram_layer_ids` is not in it, because `ple_layer_ids` counts the layers from 1 (see `__post_init__`).
     attribute_map = {
         "num_local_experts": "n_routed_experts",
         "intermediate_size": "moe_intermediate_size",
-        "engram_layer_ids": "ple_layer_ids",
         "engram_num_embeddings": "ngram_num_embeddings",
         "engram_max_ngram_size": "ngram_size",
         "engram_vocab_size": "ngram_vocab_size_base",
@@ -288,6 +287,13 @@ class DeepseekV41TextConfig(DeepseekV4Config):
                 f"`candidate_source_layer_id` ({self.candidate_source_layer_id}) must be one of "
                 f"`index_source_layer_ids` ({index_source_layer_ids})."
             )
+        ple_layer_ids = self.ple_layer_ids or []
+        if any(layer_id < 1 or layer_id > self.num_hidden_layers for layer_id in ple_layer_ids):
+            raise ValueError(
+                "`ple_layer_ids` counts the layers from 1, so its entries must be between 1 and "
+                f"`num_hidden_layers` ({self.num_hidden_layers}). Got {ple_layer_ids}.\n"
+                "If these are the zero-based ids of a DeepSeek config, pass them as `engram_layer_ids` instead."
+            )
         if self.ple_layer_ids and not any(self.compress_ratios[: self.num_hidden_layers]):
             raise ValueError(
                 "The token ids that the Engram layers hash are cached with the compressed states, in the cache of "
@@ -315,8 +321,14 @@ class DeepseekV41TextConfig(DeepseekV4Config):
 
     def __post_init__(self, **kwargs):
         legacy_qk_rope_head_dim = kwargs.pop("qk_rope_head_dim", None)
+        engram_layer_ids = kwargs.pop("engram_layer_ids", None)
         PreTrainedConfig.__post_init__(self, **kwargs)
         n = self.num_hidden_layers
+
+        # `ple_layer_ids` counts the layers from 1, like in Qwen4-Exp, and the checkpoint's `engram_layer_ids`
+        # counts them from 0. priority: ple_layer_ids > engram_layer_ids
+        if self.ple_layer_ids is None and engram_layer_ids is not None:
+            self.ple_layer_ids = [layer_idx + 1 for layer_idx in engram_layer_ids]
 
         # Without a schedule, every layer is sliding-window attention only
         if self.compress_ratios is None:
@@ -1044,8 +1056,9 @@ def _ngram_hash_multipliers(config: DeepseekV41TextConfig) -> np.ndarray:
     # are kept odd, and bounded so that `token_id * multiplier` cannot overflow int64.
     bound = max(1, (np.iinfo(np.int64).max // config.ngram_compressed_vocab_size) // 2)
     rows = []
-    for layer_idx in config.ple_layer_ids:
-        generator = np.random.default_rng(10007 * layer_idx)
+    for layer_id in config.ple_layer_ids:
+        # The seed is made from the zero-based index of the layer, which is how the reference counts them
+        generator = np.random.default_rng(10007 * (layer_id - 1))
         values = generator.integers(low=0, high=bound, size=(config.ngram_size,), dtype=np.int64)
         rows.append(values * 2 + 1)
     return np.stack(rows)
@@ -1220,7 +1233,7 @@ class DeepseekV41PLELayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.hc_mult = config.hc_mult
         self.eps = config.rms_norm_eps
-        ple_index = config.ple_layer_ids.index(layer_idx)
+        ple_index = config.ple_layer_ids.index(layer_idx + 1)
         num_embeddings = sum(_ngram_bucket_sizes(config)[ple_index])
         if config.ngram_num_embeddings is not None and config.ngram_num_embeddings[ple_index] != num_embeddings:
             raise ValueError(
@@ -1280,7 +1293,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # Unlike DeepSeek-V4, these norms are not kept in float32
         self.input_layernorm = DeepseekV41RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = DeepseekV41RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.ple = DeepseekV41PLELayer(config, layer_idx) if layer_idx in config.ple_layer_ids else None
+        self.ple = DeepseekV41PLELayer(config, layer_idx) if layer_idx + 1 in config.ple_layer_ids else None
 
     def forward(
         self,
@@ -1676,25 +1689,40 @@ class DeepseekV41TextModel(DeepseekV41PreTrainedModel):
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         image_mask: torch.BoolTensor | None = None,
+        ple_input_ids: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeModelOutputWithPast:
         r"""
         image_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
             `True` for the tokens of an image. They are routed with a separate bias and take no part in the
             Engram n-grams.
+        ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            The token ids that the Engram layers hash into n-grams. This is only needed when `inputs_embeds` are
+            passed instead of `input_ids`.
         """
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You must specify at least one of input_ids or inputs_embeds")
-        if self.ngram_hasher is not None and input_ids is None:
-            raise ValueError(
-                "DeepSeek-V4.1 hashes n-grams of token ids for its Engram layers, so it needs `input_ids` even "
-                "when `inputs_embeds` is passed."
-            )
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         batch_size, seq_len, _ = inputs_embeds.shape
+
+        # The Engram layers hash token ids, and embeddings cannot tell us which tokens they came from.
+        # priority: ple_input_ids > input_ids
+        if self.ngram_hasher is not None:
+            ple_input_ids = ple_input_ids if ple_input_ids is not None else input_ids
+            if ple_input_ids is None:
+                raise ValueError(
+                    "DeepSeek-V4.1 hashes n-grams of token ids for its Engram layers, so `inputs_embeds` are not "
+                    "enough on their own. Pass the token ids of the same positions as `ple_input_ids`."
+                )
+            if ple_input_ids.shape != inputs_embeds.shape[:2]:
+                raise ValueError(
+                    "`ple_input_ids` needs one token id for each position of the inputs.\n"
+                    f"ple_input_ids: {tuple(ple_input_ids.shape)}\n"
+                    f"inputs: {tuple(inputs_embeds.shape[:2])}"
+                )
 
         # First, the masks. Every layer attends over a sliding window. The layers that attend to compressed KV
         # also need to know which tokens are real: the pooling groups are made of consecutive real tokens, so
@@ -1731,7 +1759,7 @@ class DeepseekV41TextModel(DeepseekV41PreTrainedModel):
         if self.ngram_hasher is not None:
             if image_mask is not None:
                 ngram_mask = ~image_mask
-            ngram_hash_ids = self.ngram_hasher(input_ids, compression_mask, ngram_mask, cache)
+            ngram_hash_ids = self.ngram_hasher(ple_input_ids, compression_mask, ngram_mask, cache)
 
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         # The first attention reads the first stream as it is
@@ -1752,8 +1780,8 @@ class DeepseekV41TextModel(DeepseekV41PreTrainedModel):
                 hidden_states,
                 pre,
                 ngram_hash_ids=(
-                    ngram_hash_ids[:, :, self.config.ple_layer_ids.index(layer_idx)]
-                    if layer_idx in self.config.ple_layer_ids
+                    ngram_hash_ids[:, :, self.config.ple_layer_ids.index(layer_idx + 1)]
+                    if layer_idx + 1 in self.config.ple_layer_ids
                     else None
                 ),
                 ngram_mask=ngram_mask,
@@ -1868,6 +1896,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        ple_input_ids: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MultimodalMoeBaseModelOutputWithPast:
         r"""
@@ -1875,6 +1904,9 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             The flattened patches of all the images in the batch, one image after the other.
         image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
             The temporal size, height and width of each image's patch grid. The temporal size is always 1.
+        ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            The token ids that the Engram layers hash into n-grams, which also say where the images are. This is
+            only needed when `inputs_embeds` are passed instead of `input_ids`.
         """
         if input_ids is None and inputs_embeds is None:
             raise ValueError("You must specify at least one of input_ids or inputs_embeds")
@@ -1893,11 +1925,16 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 )
             mm_encoder_outputs["image"] = self.get_image_features(pixel_values, image_grid_thw, return_dict=True)
 
-        # Every position of an image carries `image_token_id`, the delimiters included
-        image_mask = input_ids == self.config.image_token_id if input_ids is not None else None
+        # Every position of an image carries `image_token_id`, the delimiters included. With `inputs_embeds`,
+        # the ids of the prompt can still come in as `ple_input_ids`.
+        token_ids = input_ids if input_ids is not None else ple_input_ids
+        image_mask = token_ids == self.config.image_token_id if token_ids is not None else None
         if mm_encoder_outputs.get("image") is not None:
             if image_mask is None:
-                raise ValueError("`input_ids` are needed to find where the images go in the prompt.")
+                raise ValueError(
+                    "Token ids are needed to find where the images go in the prompt. Pass `input_ids`, or "
+                    "`ple_input_ids` next to `inputs_embeds`."
+                )
             features_per_image = mm_encoder_outputs["image"].pooler_output
             image_features = torch.cat(features_per_image).to(inputs_embeds.device, inputs_embeds.dtype)
             num_image_tokens = image_mask.sum()
@@ -1918,6 +1955,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             image_mask=image_mask,
+            ple_input_ids=ple_input_ids,
             **kwargs,
         )
         return MultimodalMoeBaseModelOutputWithPast(**outputs, image_outputs=mm_encoder_outputs.get("image"))
@@ -1961,6 +1999,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
+        ple_input_ids: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MultimodalMoeCausalLMOutputWithPast:
         r"""
@@ -1968,6 +2007,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
             The flattened patches of all the images in the batch, one image after the other.
         image_grid_thw (`torch.LongTensor` of shape `(num_images, 3)`, *optional*):
             The temporal size, height and width of each image's patch grid. The temporal size is always 1.
+        ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            The token ids that the Engram layers hash into n-grams, which also say where the images are. This is
+            only needed when `inputs_embeds` are passed instead of `input_ids`.
         labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Labels for computing the language modeling loss. Indices should either be in `[0, ...,
             config.vocab_size]` or -100 (see `input_ids` docstring). Tokens with indices set to `-100` are ignored
@@ -1983,6 +2025,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel, GenerationMixin):
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             mm_encoder_outputs=mm_encoder_outputs,
+            ple_input_ids=ple_input_ids,
             **kwargs,
         )
         hidden_states = outputs.last_hidden_state
