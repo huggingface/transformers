@@ -41,8 +41,7 @@ def generated_ids(tokenizer, language, text):
 
 class CohereAsrV2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = CohereAsrV2Processor
-    # TODO set to official version
-    model_id = "cotv2-preview-11-2026/coscribe-0.5B-v1.1-rc08-hf"
+    model_id = "hf-internal-testing/tiny-processor-cohere-transcribe-2.0"
     # the processor returns the decoder prompt, not the input of an encoder
     text_input_name = "decoder_input_ids"
     # 8 spectrogram frames of 10 ms per frame of the word timestamp head

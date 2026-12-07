@@ -568,8 +568,7 @@ class CohereAsrV2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     reproducer (writes the fixtures): https://gist.github.com/shaun-cassini-cohere/2ddda77f7effaf74c990f3034362163d
     """
 
-    # TODO set to official version
-    checkpoint = "cotv2-preview-11-2026/coscribe-0.5B-v1.1-rc08-hf"
+    checkpoint = "CohereLabs/cohere-transcribe-2.0-nano"
     audio_url = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/"
     single = [("librispeech_mr_quilter.wav", "en")]
     batched = [("librispeech_mr_quilter.wav", "en"), ("mandarin_voxcpm_zh.wav", "zh")]
