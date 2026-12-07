@@ -848,10 +848,6 @@ class ContinuousBatchingAsyncIOs:
         for io_pair in self.io_pairs:
             io_pair.device_io.clear_graphs()
 
-    @property
-    def use_block_table(self) -> bool:
-        return self.io_pairs[self.current_pair].host_io.use_block_table
-
     # The retrieve_device_outputs method is where the D2H transfer happens AND where we switch IO pair
     def retrieve_device_outputs(self) -> None:
         io_pair = self.io_pairs[self.current_pair]
