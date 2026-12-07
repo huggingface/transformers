@@ -380,6 +380,36 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
         return q_rotated
 
 
+def score_and_select_compression_indices(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    chunk_size: int | None = 512,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Score each query `(batch, seq_len, heads, head_dim)` against the compressed keys `(batch, groups, head_dim)`
+    and select the top-k KV indices in query chunks to avoid materializing an `O(seq_len^2)` FP32 score tensor.
+    """
+    keys_t = keys.transpose(-1, -2).float().unsqueeze(1)
+    scale = math.sqrt(query.shape[-1])
+
+    def score_chunk(query_slice: slice) -> torch.Tensor:
+        return torch.matmul(query[:, query_slice].float(), keys_t).relu().sum(dim=-2) / scale
+
+    return select_compression_indices(
+        score_chunk,
+        attention_mask,
+        budget,
+        group_size=group_size,
+        seq_length=query.shape[1],
+        chunk_size=chunk_size,
+        **kwargs,
+    )
+
+
 class Qwen4ExpTextQSAIndexer(nn.Module):
     """Select QSA token indices from compressed key blocks."""
 
@@ -443,11 +473,9 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
-
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
+        return score_and_select_compression_indices(
+            q, k, attention_mask, self.token_budget, group_size=group_size, **kwargs
+        )
 
 
 class Qwen4ExpTextAttention(Qwen3_5Attention):

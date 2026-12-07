@@ -1181,11 +1181,14 @@ def prepare_compression_groups(
 
 
 def select_compression_indices(
-    scores: torch.Tensor,
+    scores: torch.Tensor | Callable[[slice], torch.Tensor],
     attention_mask: torch.Tensor,
     budget: int,
     group_size: int,
     include_tail: bool = True,
+    seq_length: int | None = None,
+    chunk_size: int | None = None,
+    **kwargs,
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups from the top-k selection.
@@ -1207,7 +1210,8 @@ def select_compression_indices(
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
     """
     attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    num_queries = scores.shape[-2] if isinstance(scores, torch.Tensor) else seq_length
+    counts = attention_mask[:, -(num_queries + 1) :, None]
     increments = counts.diff(dim=1)
     query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
 
@@ -1218,15 +1222,25 @@ def select_compression_indices(
     # Only complete groups are visible
     complete_groups = query_counts // group_size
 
-    candidates = torch.arange(scores.shape[-1], device=scores.device)
-    invalid = (candidates < first_group) | (candidates >= complete_groups)
-    scores = scores.masked_fill(invalid, float("-inf"))
-
     group_budget = budget // group_size
-    groups = select_topk_indices(scores, group_budget)
+    if callable(scores):
+        step = chunk_size or num_queries
+        group_chunks = []
+        for start in range(0, num_queries, step):
+            query_slice = slice(start, min(num_queries, start + step))
+            chunk_scores = scores(query_slice)
+            candidates = torch.arange(chunk_scores.shape[-1], device=chunk_scores.device)
+            invalid = (candidates < first_group[:, query_slice]) | (candidates >= complete_groups[:, query_slice])
+            group_chunks.append(select_topk_indices(chunk_scores.masked_fill(invalid, float("-inf")), group_budget))
+        groups = group_chunks[0] if len(group_chunks) == 1 else torch.cat(group_chunks, dim=1)
+    else:
+        candidates = torch.arange(scores.shape[-1], device=scores.device)
+        invalid = (candidates < first_group) | (candidates >= complete_groups)
+        scores = scores.masked_fill(invalid, float("-inf"))
+        groups = select_topk_indices(scores, group_budget)
 
     # Expand groups into valid-token ranks, preserving -1 for invalid selections
-    offsets = torch.arange(group_size, device=scores.device)
+    offsets = torch.arange(group_size, device=groups.device)
     indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
 
     if indices.shape[-1] < budget:
@@ -1288,6 +1302,36 @@ def apply_rotary_pos_emb(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
         return q_rotated, k_rotated
     else:
         return q_rotated
+
+
+def score_and_select_compression_indices(
+    query: torch.Tensor,
+    keys: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    chunk_size: int | None = 512,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Score each query `(batch, seq_len, heads, head_dim)` against the compressed keys `(batch, groups, head_dim)`
+    and select the top-k KV indices in query chunks to avoid materializing an `O(seq_len^2)` FP32 score tensor.
+    """
+    keys_t = keys.transpose(-1, -2).float().unsqueeze(1)
+    scale = math.sqrt(query.shape[-1])
+
+    def score_chunk(query_slice: slice) -> torch.Tensor:
+        return torch.matmul(query[:, query_slice].float(), keys_t).relu().sum(dim=-2) / scale
+
+    return select_compression_indices(
+        score_chunk,
+        attention_mask,
+        budget,
+        group_size=group_size,
+        seq_length=query.shape[1],
+        chunk_size=chunk_size,
+        **kwargs,
+    )
 
 
 class Qwen4MoeTextQSAIndexer(nn.Module):
@@ -1353,11 +1397,9 @@ class Qwen4MoeTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
-
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
+        return score_and_select_compression_indices(
+            q, k, attention_mask, self.token_budget, group_size=group_size, **kwargs
+        )
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
