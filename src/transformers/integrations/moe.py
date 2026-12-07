@@ -614,8 +614,9 @@ def _rocm_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, boo
 
 def _xpu_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
     """
-    Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz) at double data rate, 0 on torch < 2.11 which
-    doesn't report it. No native grouped matmul kernel.
+    Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz), 0 on torch < 2.11 which doesn't report it.
+    No native grouped matmul kernel. The clock is already the data rate, but Level Zero reports the address bits (64)
+    as the bus width (192 on the B60): the x2 offsets part of that, 304 against 456 GB/s.
     """
     properties = torch.xpu.get_device_properties(device)
     bandwidth = 2 * getattr(properties, "memory_clock_rate", 0) * 1e6 * getattr(properties, "memory_bus_width", 0) / 8
