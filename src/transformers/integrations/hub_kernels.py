@@ -23,9 +23,6 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
-from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
-from ..monkey_patching import register_patch_mapping
 from ..utils import logging
 from ..utils.generic import suppress_kernels_logging
 from ..utils.import_utils import (
@@ -39,8 +36,6 @@ from ..utils.import_utils import (
     is_torchdynamo_exporting,
     resolve_internal_import,
 )
-from .accelerate import keep_accelerate_hooks
-from .flash_attention import flash_attention_forward
 
 
 if TYPE_CHECKING:
@@ -51,6 +46,12 @@ if TYPE_CHECKING:
 if is_torch_available():
     import torch
     import torch.nn as nn
+
+    from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
+    from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
+    from ..monkey_patching import register_patch_mapping
+    from .accelerate import keep_accelerate_hooks
+    from .flash_attention import flash_attention_forward
 
 
 logger = logging.get_logger(__name__)
@@ -358,6 +359,7 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "deep-gemm": {"repo_id": "kernels-community/deep-gemm", "version": 2},
     "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "version": 4},
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
+    "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
 }
 
 _KERNEL_MODULE_MAPPING: dict[str, ModuleType | None] = {}
