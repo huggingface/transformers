@@ -1207,26 +1207,6 @@ class GraniteDoclingModel(Idefics3Model):
         router_logits = self.density_router(last_hidden_state, tile_sample_index, batch_size)
         return torch.sigmoid(router_logits) >= self.config.density_router_threshold
 
-    def _expand_fine_image_tokens(
-        self, input_ids: torch.LongTensor, attention_mask: torch.Tensor, fine_route_mask: torch.BoolTensor
-    ) -> tuple[torch.LongTensor, torch.Tensor]:
-        """Gives the samples on the fine connector path four image tokens for each image token of the prompt."""
-        is_image_token = input_ids == self.config.image_token_id
-        repeats = torch.where(is_image_token & fine_route_mask.to(input_ids.device)[:, None], 4, 1)
-        lengths = repeats.sum(-1)
-        max_length = int(lengths.max())
-        # Keep the padding side of the prompts
-        pad_left = bool((attention_mask[:, 0] == 0).any()) or not bool((attention_mask[:, -1] == 0).any())
-        pad_token_id = self.config.text_config.pad_token_id
-        expanded_ids = input_ids.new_full((input_ids.shape[0], max_length), pad_token_id or 0)
-        expanded_mask = attention_mask.new_zeros((input_ids.shape[0], max_length))
-        for sample_idx, sample_repeats in enumerate(repeats):
-            length = int(lengths[sample_idx])
-            positions = slice(max_length - length, max_length) if pad_left else slice(0, length)
-            expanded_ids[sample_idx, positions] = input_ids[sample_idx].repeat_interleave(sample_repeats)
-            expanded_mask[sample_idx, positions] = attention_mask[sample_idx].repeat_interleave(sample_repeats)
-        return expanded_ids, expanded_mask
-
     def _route_and_expand(
         self,
         input_ids: torch.LongTensor,
@@ -1242,17 +1222,30 @@ class GraniteDoclingModel(Idefics3Model):
         """
         mm_encoder_outputs = {} if mm_encoder_outputs is None else mm_encoder_outputs
         if mm_encoder_outputs.get("image") is None:
-            if pixel_values is None or pixel_attention_mask is None:
-                raise ValueError('`fine_route="auto"` needs `pixel_values` and `pixel_attention_mask`.')
             mm_encoder_outputs["image"] = self.get_image_features(
                 pixel_values, pixel_attention_mask, fine_route="auto", return_dict=True
             )
         if attention_mask is None:
             attention_mask = torch.ones_like(input_ids)
-        input_ids, attention_mask = self._expand_fine_image_tokens(
-            input_ids, attention_mask, mm_encoder_outputs["image"].fine_route_mask
-        )
-        return input_ids, attention_mask, mm_encoder_outputs
+
+        is_image_token = input_ids == self.config.image_token_id
+        fine_route_mask = mm_encoder_outputs["image"].fine_route_mask.to(input_ids.device)
+        repeats = torch.where(is_image_token & fine_route_mask[:, None], 4, 1)
+        lengths = repeats.sum(-1)
+        max_length = int(lengths.max())
+
+        # Keep the padding side of the prompts
+        pad_left = bool((attention_mask[:, 0] == 0).any()) or not bool((attention_mask[:, -1] == 0).any())
+        pad_token_id = self.config.text_config.pad_token_id
+        expanded_ids = input_ids.new_full((input_ids.shape[0], max_length), pad_token_id or 0)
+        expanded_mask = attention_mask.new_zeros((input_ids.shape[0], max_length))
+        for sample_idx, sample_repeats in enumerate(repeats):
+            length = int(lengths[sample_idx])
+            positions = slice(max_length - length, max_length) if pad_left else slice(0, length)
+            expanded_ids[sample_idx, positions] = input_ids[sample_idx].repeat_interleave(sample_repeats)
+            expanded_mask[sample_idx, positions] = attention_mask[sample_idx].repeat_interleave(sample_repeats)
+
+        return expanded_ids, expanded_mask, mm_encoder_outputs
 
     @can_return_tuple
     @auto_docstring(
@@ -1295,8 +1288,6 @@ class GraniteDoclingModel(Idefics3Model):
             raise ValueError("mm_encoder_outputs must be a dict of cached encoder outputs.")
 
         if fine_route == "auto":
-            if input_ids is None or position_ids is not None:
-                raise ValueError('`fine_route="auto"` needs `input_ids` and computes the positions itself.')
             if cache is not None and cache.get_seq_length() > 0:
                 raise ValueError('`fine_route="auto"` is only supported with an empty cache.')
             input_ids, attention_mask, mm_encoder_outputs = self._route_and_expand(
