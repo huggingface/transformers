@@ -2514,20 +2514,17 @@ class GenerationMixin(ContinuousMixin):
         if not should_compile:
             return self.__call__
 
-        new_compile_config = copy.deepcopy(compile_config)
+        new_compile_config = (
+            copy.deepcopy(compile_config) if compile_config is not None else self._default_compile_config()
+        )
         # If we use FA and a static cache, we cannot compile with fullgraph (but only warn if the user passed an explicit compile-config)
-        if (
-            is_flash_attention_requested(self.config)
-            and new_compile_config is not None
-            and new_compile_config.fullgraph
-        ):
+        if is_flash_attention_requested(self.config) and compile_config is not None and new_compile_config.fullgraph:
             logger.warning_once(
                 "When using Flash Attention and a static cache, you cannot use the option `CompileConfig(fullgraph=True)` as "
                 "FA introduces graph breaks. We overrode the option with `fullgraph=False`."
             )
             new_compile_config.fullgraph = False
 
-        new_compile_config = new_compile_config if new_compile_config is not None else self._default_compile_config()
         # At this point, since we validated compilation, the Cache should always exist - however recurrent gemma does not return it...
         if new_compile_config._allow_overrides and cache is not None:
             new_compile_config = cache.restrict_compile_config(new_compile_config, warnings=compile_config is not None)
