@@ -1415,7 +1415,7 @@ class WeightConverter(WeightTransform):
         checkpoint_shape = tuple(
             checkpoint_tensor.shape if isinstance(checkpoint_tensor, torch.Tensor) else checkpoint_tensor.get_shape()
         )
-        # NOTE: If multiple layout-changing ops are ever chained, iterate in reverse order to undo them.
+        # NOTE(3outeille): If more than 1 op in the chain changes layout, iterate in reverse order to get the proper dim to slice.
         for op in self.operations:
             shape, placements = op.pre_conversion_layout(shape, placements, checkpoint_shape)
         return shape, placements
