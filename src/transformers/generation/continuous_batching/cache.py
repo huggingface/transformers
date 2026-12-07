@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import inspect
+import threading
 import warnings
 from math import ceil, lcm
 from typing import TYPE_CHECKING, Any
@@ -31,7 +32,7 @@ from .cache_allocators import (
     SlidingAttentionCacheAllocator,
 )
 from .requests import RequestState, RequestStatus
-from .utils import logger
+from .utils import logger, synchronize_device
 
 
 if TYPE_CHECKING:
@@ -127,7 +128,7 @@ class PagedAttentionCache:
         cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         dtype: torch.dtype = torch.float16,
     ) -> None:
-        """Initialize a paged attention cache for efficient memory usage. Also turns in prefix sharing if the model has
+        """Initialize a paged attention cache for efficient memory usage. Also turns on prefix sharing if the model has
         only full attention layers.
 
         Args:
@@ -153,7 +154,7 @@ class PagedAttentionCache:
         self.cache_allocators: dict[str, CacheAllocator] = {}
         self.layer_to_allocator: dict[int, CacheAllocator] = {}
         for index, (attn_type, layer_indices) in enumerate(group_layers_by_attn_type(config).items()):
-            # Create the allocator and register it by name and layers indices
+            # Create the allocator and register it by name and layer indices
             allocator = self._create_allocator(
                 continuous_batching_config, attn_type, index, layer_indices, cached_tensor_meta
             )
@@ -164,7 +165,7 @@ class PagedAttentionCache:
         # cache allocator block sizes AND a default alignment of 128 bytes
         self.bytes_per_sector = lcm(*(ca.bytes_per_block for ca in self.cache_allocators.values()), 128)
 
-        # We plan for the "worst" sector, ie. the one with the most tokens and so the biggest index tensor
+        # We plan for the "worst" sector, i.e. the one with the most tokens and so the biggest index tensor
         self.tokens_per_sector = max(
             (self.bytes_per_sector // ca.bytes_per_block) * ca.tokens_per_page for ca in self.cache_allocators.values()
         )
@@ -205,6 +206,11 @@ class PagedAttentionCache:
         self.allow_block_sharing = continuous_batching_config.allow_block_sharing
         allocators_can_share = all(ca.use_block_sharing for ca in self.cache_allocators.values())
         self.use_prefix_sharing = allocators_can_share and self.allow_block_sharing
+
+        # Cache release, see `release_memory`: the host copy is allocated at the first release and kept afterwards
+        self._host_copy: torch.Tensor | None = None  # where the cache waits while it is released, see release_memory
+        self._released_address: int | None = None  # the cache's address before it was released, None if not released
+        self._release_lock = threading.Lock()  # needed to prevent two threads copying the cache at the same time
 
         # Helper attributes for the scheduler
         self.read_cache_limit = self._infer_read_cache_limit()
@@ -484,6 +490,48 @@ class PagedAttentionCache:
             key_states, value_states = (x.transpose(0, 1).unsqueeze(0) for x in (key_states, value_states))
 
         return key_states, value_states
+
+    def release_memory(self) -> int:
+        """Copies the cache tensor to host memory and frees its GPU memory, returning how much was released. The tensor
+        and every view of it stay valid objects and the requests keep their blocks, but nothing may read or write the
+        cache until `restore_memory` copies it back. Does nothing and returns 0 if the cache is already released."""
+        # Several threads holding the same pause may ask at once, so the release is in a lock
+        with self._release_lock:
+            if self._released_address is not None:
+                return 0
+            if self._host_copy is None:
+                self._host_copy = torch.empty(self.cache_tensor.numel(), dtype=torch.uint8, pin_memory=True)
+            self._host_copy.copy_(self.cache_tensor, non_blocking=True)
+            # The copy reads the memory about to be freed
+            synchronize_device(self.device)
+            self._released_address = self.cache_tensor.data_ptr()
+            self.cache_tensor.untyped_storage().resize_(0)
+            return self._host_copy.numel()
+
+    def restore_memory(self) -> bool:
+        """Reallocates the memory freed by `release_memory` and copies the cache back into it. Returns whether the cache
+        came back at the same address, which captured CUDA graphs rely on. Does nothing and returns True if the cache is
+        not released."""
+        if self._released_address is None:
+            return True
+        # Whatever used the memory in between can leave it reserved by the caching allocator in pieces, none of them
+        # large enough for the cache: hand them back to the device first
+        if hasattr(device_module := torch.get_device_module(), "empty_cache"):
+            device_module.empty_cache()
+        # A tensor allocated during the pause and still alive can hold the memory the cache needs
+        try:
+            self.cache_tensor.untyped_storage().resize_(self.cache_tensor.numel())
+        except torch.OutOfMemoryError as error:
+            raise RuntimeError(
+                "Could not allocate the KV cache again after `pause(release_memory=True)`. Free the tensors allocated "
+                "during the pause before it ends."
+            ) from error
+        self.cache_tensor.copy_(self._host_copy, non_blocking=True)
+        # The copy runs on the current stream, while the forward may read the cache on the compute stream
+        synchronize_device(self.device)
+        same_address = self.cache_tensor.data_ptr() == self._released_address
+        self._released_address = None
+        return same_address
 
     def reset(self) -> None:
         """Frees the cache of all requests and returns all sectors to the global pool."""
