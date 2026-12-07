@@ -49,6 +49,7 @@ if is_torch_available():
         consolidate_distributed_checkpoint,
         load_optimizer_distributed,
         save_optimizer_distributed,
+        save_sharded_state_dict,
     )
 
     if is_torch_distributed_available():
@@ -122,14 +123,21 @@ def _test_save_sharded_model_files(rank, directory, source_config, max_shard_siz
             model.save_pretrained(f"{directory}/saved", max_shard_size=max_shard_size)
 
 
-def _test_save_one_file_per_rank(rank, directory, source_config):
+def _test_requested_shard_size(rank, directory):
     with _distributed_context(rank, directory):
-        model = MixtralForCausalLM.from_pretrained(
-            f"{directory}/seed", distributed_config=DistributedConfig(**source_config)
-        )
-        # The tiny model is below the size where files are capped, so lower that limit.
-        with patch("transformers.distributed.checkpoint._MIN_CAPPED_FILE_BYTES", 1):
-            model.save_pretrained(f"{directory}/saved")
+        # Each view represents 512 MiB without allocating the payload. Only exercise file planning here.
+        state_dict = {str(i): torch.empty(1, dtype=torch.uint8).expand(512 * 2**20) for i in range(4)}
+        with patch.object(_SafetensorsWriter, "submit"):
+            split, _ = save_sharded_state_dict(
+                None,
+                state_dict,
+                directory,
+                filename_pattern="model{suffix}.safetensors",
+                max_shard_size=2**31,
+                metadata={},
+                save_original_format=False,
+            )
+        assert split.filename_to_tensors == {"model.safetensors": list(state_dict)}
 
 
 def _test_save_conversion_across_files(rank, directory):
@@ -419,21 +427,9 @@ class DistributedUtilsTest(unittest.TestCase):
                 saved, {f"base_model.model.{name}": tensor for name, tensor in expected.items()}
             )
 
-    @parameterized.expand(PARALLEL_CONFIGS.items())
-    def test_save_one_file_per_rank(self, _, source_config):
-        # With the default `max_shard_size`, the files are capped to a `world_size`-th of the model: one file per rank.
+    def test_requested_shard_size(self):
         with tempfile.TemporaryDirectory() as directory:
-            reference = MixtralForCausalLM(self.moe_config)
-            reference.save_pretrained(f"{directory}/seed")
-            mp.spawn(_test_save_one_file_per_rank, args=(directory, source_config), nprocs=4, join=True)
-
-            saved_index = json.loads(Path(f"{directory}/saved/{SAFE_WEIGHTS_INDEX_NAME}").read_text(encoding="utf-8"))
-            saved_files = set(saved_index["weight_map"].values())
-            self.assertGreaterEqual(len(saved_files), 4)
-            self.assertEqual(saved_files, {path.name for path in Path(f"{directory}/saved").glob("*.safetensors")})
-            torch.testing.assert_close(
-                MixtralForCausalLM.from_pretrained(f"{directory}/saved").state_dict(), reference.state_dict()
-            )
+            mp.spawn(_test_requested_shard_size, args=(directory,), nprocs=4, join=True)
 
     def test_consolidate_distributed_checkpoint_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
