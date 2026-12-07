@@ -51,7 +51,7 @@ the scores into answers:
 
 ```python
 import torch
-from transformers import AutoTokenizer, JevForDecision
+from transformers import AutoTokenizer, DecisionProcessor, JevForDecision
 
 repo = "autotrust/JEV-9B"
 model = JevForDecision.from_pretrained(repo, dtype=torch.bfloat16, device_map="auto")
@@ -59,6 +59,7 @@ tokenizer, config = AutoTokenizer.from_pretrained(repo), model.decision_config  
 if config.adapter:  # JEV keeps its LoRA in a subfolder: `from_pretrained` doesn't load it, the pipeline does
     model.load_adapter(repo, adapter_kwargs={"subfolder": config.adapter})
 
+decision_processor = DecisionProcessor(tokenizer, config, model.prepare_inputs_for_decision)
 request = {
     "state": "I was charged twice for my order and I want my money back today.",
     "questions": {
@@ -67,7 +68,7 @@ request = {
     },
 }
 answers = {}
-for inputs, questions in config.prepare_inputs(request, tokenizer):
+for inputs, questions in decision_processor.render(request):
     scores = model.decide(**inputs, decision_questions=questions)
     answers |= {q.name: q.answer(s.softmax(-1).tolist()) for q, s in zip(questions, scores)}
 ```
@@ -85,23 +86,15 @@ pipeline("decision", model="vllm-sr/d3")(request)  # or perplexity-ai/pplx-decid
 
 [JEV](https://huggingface.co/autotrust/JEV-9B#training-details) uses KL divergence over the active options and adds
 half the ranked probability score for ordered Score questions.
-Using the model and request above, train on the first option of each question:
+Use [`DecisionProcessor`] to render a request and build a batch. For JEV, each batch contains one rendered prompt.
+The targets for the `refund` question are ordered as null, false, and true.
 
 ```python
-from transformers.decision import Question
+refund_request = {"state": request["state"], "questions": {"refund": request["questions"]["refund"]}}
 
 model.train()
-inputs, questions = config.prepare_inputs(request, tokenizer)[0]
-counts = torch.tensor([[len(q.options) for q in questions]])
-types = torch.tensor([[Question.questions_types.index(q.type) for q in questions]])
-
-inputs.update(
-    marks=inputs["marks"][None],
-    num_options=counts,
-    question_type_ids=types,
-    labels=torch.zeros_like(counts),
-)
-outputs = model(**{name: tensor.to(model.device) for name, tensor in inputs.items()})
+batch = decision_processor(refund_request, targets=[[0.0, 0.1, 0.9]])
+outputs = model(**{name: tensor.to(model.device) for name, tensor in batch.items()})
 outputs.loss.backward()
 ```
 
@@ -116,7 +109,15 @@ different numbers of questions correctly. The standard `Trainer` averages the mi
 
 [[autodoc]] JevConfig
 
+## DecisionProcessor
+
+[[autodoc]] DecisionProcessor
+    - __call__
+    - render
+    - prepare_batch
+
 ## JevForDecision
 
 [[autodoc]] JevForDecision
     - forward
+    - prepare_inputs_for_decision
