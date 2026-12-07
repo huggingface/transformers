@@ -60,6 +60,16 @@ class LlamaModelTest(CausalLMModelTest, unittest.TestCase):
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = LlamaForCausalLM if is_torch_available() else None
 
+    def test_rms_norm_keeps_float64(self):
+        from transformers.models.llama.modeling_llama import LlamaRMSNorm
+
+        norm = LlamaRMSNorm(16, eps=1e-6).to(torch.float64)
+        x = torch.randn(2, 3, 16, dtype=torch.float64)
+        expected = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+        output = norm(x)
+        self.assertEqual(output.dtype, torch.float64)
+        torch.testing.assert_close(output, expected, rtol=0, atol=1e-12)
+
 
 @require_torch_accelerator
 @slow
