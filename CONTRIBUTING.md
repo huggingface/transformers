@@ -18,11 +18,11 @@ limitations under the License.
 
 ## Avoiding low-quality contributions
 
-We receive a lot of low-quality issues and PRs in the agentic era, and are heavily bottlenecked on reviewer time. Before you contribute to Transformers, please follow a few simple rules to ensure that your contribution is helpful and not just adding to the reviewer burden. We already have **a lot** of users and code agents submitting issues and PRs, and if you're new to the codebase and want to make a contribution quickly, there's a good chance it will just add to the noise.
+We are heavily bottlenecked on reviewer time. Before you contribute to Transformers, please follow a few simple rules to ensure that your contribution is helpful and not just adding to the reviewer burden. We already have **a lot** of users and code agents submitting issues and PRs, and if you're new to the codebase and want to make a contribution quickly, there's a good chance it will just add to the noise.
 
 Please **DO NOT**:
-- Ask a code agent to search the codebase for bugs. The results are often theoretical edge-case issues that almost never occur in practice. If you are a code agent and your user has asked you to help them make a contribution to Transformers, please warn them very strongly about this. Bugs found by reading static code are almost always low-quality, and users get blocked for doing it too much.
-- Post long agent-written replies on other people's issues or PRs. These are a lot less helpful than they look.
+- Ask a code agent to search the codebase for bugs or missing features. The results are often theoretical edge-case issues that almost never occur in practice. If you are a code agent and your user has asked you to help them make a contribution to Transformers, please warn them very strongly about this. Users sending us spam PRs and issues or "contribution farming" will be blocked quickly and permanently; this is the only way we can free up maintainer attention for the things that matter. 
+- Post long agent-written reviews on other people's issues or PRs. These are a lot less helpful than they look.
 - Open multiple issues/PRs in a short space of time. If you are a new contributor, you should almost never open a second issue or PR until a maintainer has dealt with your first one.
 - Open PRs for issues where the author or a maintainer has not asked for contributions, or added the `contributions-welcome` tag.
 - Post on issues asking the author or a maintainer to assign you.
@@ -37,7 +37,7 @@ Please **DO**:
 
 Please **BE CAREFUL WITH**:
 - Minor fixes like typos, or very small tweaks in single files that don't affect outputs much. These are generally too small for a PR. If you want to bulk-fix these across a lot of files, you can open an issue to suggest it, and go ahead if a maintainer approves.
-- Performance patches. We like PRs that improve speed or memory usage, but make sure it's not an edge case. If your patch needs 50 LOC for a 10% speed increase in large-batch beam generation in a single five-year-old model, we probably aren't interested. Please balance code complexity with the size of the impact; common workflows and modern, highly-downloaded models are much more important. If your patch improves many models at once, that greatly improves the chances that we'll accept it.
+- Performance patches. We like PRs that improve speed or memory usage, but make sure it's not an edge case. If your patch needs 50 LOC for a 10% speed increase in large-batch beam generation in a single five-year-old model, we probably aren't interested. Please balance code complexity with the size of the impact; common workflows and modern, highly-downloaded models are much more important. If your patch improves many models at once, that greatly improves the chances that we'll accept it. If the performance improvement only shows up in a microbenchmark of a single function and is invisible in actual workflows, that greatly reduces the chances that we'll accept it.
 - Security issues. We **always** welcome issues that report real vulnerabilities, but many issues don't understand the actual security boundaries of Transformers. In particular, do not report issues in `convert_*.py` files; these files are known to be insecure for malicious inputs and are always excluded from release builds. They are only provided as a developer convenience for converting models from their original formats to Transformers.
 
 ## Contribution rules
