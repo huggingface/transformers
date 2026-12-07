@@ -63,16 +63,11 @@ generation goes on, there are two dimensions that change:
 - the number of queries tokens (Q), which can vary from batch to batch
 - the number of keys/values tokens (KV), which grows as the cache does
 
-To solve this, we slice along those dimensions to fixed lengths. The size of the slices is controlled by interval sizes:
-- q_padding_interval_size: the padding granularity for queries (in tokens)
-- kv_padding_interval_size: the padding granularity for KV cache (in tokens)
-
-For example, with q_padding_interval_size=64 and an actual query length of 100, we pad to 128 tokens.
-
-Smaller intervals mean finer granularity and thus less padding, but more unique graph signatures. Since graphs take
-memory and time to create, we use an LRU cache with a fixed size to limit memory usage. Good defaults:
-- Q: 64 tokens gives ~4 graphs for max_batch_tokens=256, which is a good balance
-- KV: 8192 tokens (256 blocks at block_size=32) gives reasonable granularity for large caches
+To solve this, we pad those dimensions to powers of 2, with a lower bound of q_padding_lower_bound query tokens (64 by
+default) and kv_padding_lower_bound KV tokens read from cache (1024 by default). For example, with the defaults, a
+query length of 20 is padded to 64 tokens and one of 100 to 128 tokens. Raising a lower bound means fewer unique graph
+signatures, but more padding for small batches. Since graphs take memory and time to create, we use an LRU cache with
+a fixed size to limit memory usage.
 
 All defaults are stored in ContinuousBatchingConfig.resolve_sentinel_values().
 
@@ -80,14 +75,15 @@ There are two kinds of batches:
 - varlen batches, where requests can have any number of query tokens
 - decode batches, where each request has a single query token
 Each kind has its own CUDA graph and compile settings: `use_cuda_graph=(varlen, decode)`, `varlen_compile_config` and
-`decode_compile_config`. The intervals above pad varlen batches, while decode batches pad their number of requests to a
-power of 2, capped at max_requests_per_batch.
+`decode_compile_config`. A batch is only padded if its kind uses CUDA graphs or compile. The query tokens of varlen
+batches are padded as above, while decode batches pad their number of requests to a power of 2, capped at
+max_requests_per_batch.
 
 The padded sizes form the graph key. It also holds max_length_q, the longest query of a request: num_q_tokens for padded
 varlen batches and 1 for decode batches, so the key keeps the two kinds apart. Batches that use the block table read
 the cache through it and gather no KV, so they are keyed by (num_q_tokens, max_length_q) only. Other batches are keyed
 by (num_q_tokens, max_length_q, max_kv_read, *max_length_k), where max_length_k, the longest key of a request (one per
-attention type), is padded to a power of 2. For now, only decode batches use the block table, when the model and the
+attention type), is padded to a power of 4. For now, only decode batches use the block table, when the model and the
 attention kernel support it.
 """
 
@@ -568,7 +564,7 @@ class ContinuousBatchProcessor:
         self.offloading_manager.restore_scheduled_requests(requests_in_batch)
 
         # If inputs are static sized, eg. for compile, we find the padded sizes of the queries and keys/values
-        num_q_tokens, max_kv_read = self.model_runner.maybe_pad_inputs(
+        num_q_tokens, max_kv_read, use_padding = self.model_runner.maybe_pad_inputs(
             num_q_tokens, max_kv_read, len(requests_in_batch), use_block_table
         )
 
@@ -578,7 +574,7 @@ class ContinuousBatchProcessor:
             use_block_table=use_block_table,
             num_q_tokens=num_q_tokens,
             max_kv_read=max_kv_read,
-            use_padding=self.model_runner.pad_inputs,
+            use_padding=use_padding,
         )
         return True
 
@@ -700,7 +696,7 @@ class ContinuousBatchProcessor:
         """Perform a single generation step."""
         # Retrieve the model kwargs with or without padding. After this function returns, everything happens on the
         # device. Hence, to make the limit clear, this is left out of the model runner scope.
-        batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=self.model_runner.pad_inputs)
+        batch_data = self.inputs_and_outputs.get_model_kwargs()
 
         # This takes care of the forward pass, logits processing, and sampling. After this returns, the compute is
         # scheduled on the device's compute stream, but may not have finished yet. A batch with no query token, eg. a
