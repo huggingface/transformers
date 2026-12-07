@@ -29,7 +29,7 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_lo
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
+from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..cohere.modeling_cohere import CohereRotaryEmbedding
 from ..cohere2.modeling_cohere2 import rotate_half  # noqa: F401
@@ -268,7 +268,6 @@ class BltMLP(MllamaTextMLP):
     pass
 
 
-@no_inherit_decorator
 class BltRMSNorm(LlamaRMSNorm):
     pass
 

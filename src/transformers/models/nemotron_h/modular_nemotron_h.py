@@ -86,8 +86,6 @@ class NemotronHMamba2Mixer(Zamba2MambaMixer):
         self.out_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.use_bias)
 
 
-# Unlike Llama, the weight multiply is kept in fp32 and only the result is cast back to the input
-# dtype, matching the reference implementation.
 class NemotronHRMSNorm(Olmo2RMSNorm):
     pass
 

@@ -81,7 +81,7 @@ class LaraMiniRMSNormGated(nn.Module):
         self.variance_epsilon = eps
         self.activation = "silu"
 
-    def forward(self, hidden_states, gate=None) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
 
         # Strict FP32 norm (do not downcast on the weights)
