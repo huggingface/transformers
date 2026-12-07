@@ -16,8 +16,11 @@
 import copy
 import unittest
 
-from transformers import is_torch_available
-from transformers.testing_utils import require_torch, torch_device
+from parameterized import parameterized
+
+from transformers import Cache, DataCollatorWithFlattening, is_torch_available
+from transformers.cache_utils import LinearAttentionLayer
+from transformers.testing_utils import require_kernels, require_torch, require_torch_accelerator, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_modeling_common import floats_tensor
@@ -34,6 +37,7 @@ if is_torch_available():
         Qwen4MoeModel,
         Qwen4MoeTextModel,
     )
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextGatedDeltaNet
 
 
 class Qwen4MoeTextModelTester(CausalLMModelTester):
@@ -67,6 +71,7 @@ class Qwen4MoeTextModelTester(CausalLMModelTester):
         "moe_intermediate_size": 8,
         "shared_expert_intermediate_size": 8,
         "num_experts": 4,
+        "num_mtp_layers": 1,
     }
 
 
@@ -76,7 +81,8 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
     model_split_percents = [0.5, 0.8, 0.9]
     # QSA indexer parameters are trained through a separate objective rather than the causal-LM loss.
     test_all_params_have_gradient = False
-    test_torch_exportable = False  # QSA index selection has data-dependent control flow
+    is_compression_based = True
+    test_torch_exportable = False  # TODO(vasqu): Needs investigation on what fails
 
     def prepare_config_and_inputs_for_generate(self, batch_size=2):
         config, inputs = super().prepare_config_and_inputs_for_generate(batch_size)
@@ -150,13 +156,55 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
                 hidden_states = model(**inputs_dict).hidden_states
             self.assertListEqual([state.shape for state in hidden_states], expected_shapes)
 
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
+    @require_torch_accelerator
+    @require_kernels
+    def test_padding_free_matches_padded(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        config._attn_implementation = "sdpa"
+        model = Qwen4MoeForCausalLM(config).to(torch_device).eval()
+        model.use_kernels = True
+        with torch.no_grad():
+            # Zero at init, which would skip the PLE short conv
+            model.model.layers[0].ple.conv1d.weight.normal_(mean=0.0, std=0.2)
 
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compilation_all_outputs(self):
-        pass
+        data_collator = DataCollatorWithFlattening(
+            return_tensors="pt", return_seq_idx=True, return_flash_attn_kwargs=True
+        )
+        test_cases = [
+            (
+                torch.tensor([[0, 0, 0, 1, 2, 3], [0, 0, 0, 0, 4, 5]], device=torch_device),
+                torch.tensor([[0, 0, 0, 1, 1, 1], [0, 0, 0, 0, 1, 1]], dtype=torch.long, device=torch_device),
+                [{"input_ids": [1, 2, 3]}, {"input_ids": [4, 5]}],
+            ),
+            (
+                torch.tensor([[0, 1, 2, 3, 4, 5], [0, 0, 0, 0, 0, 6]], device=torch_device),
+                torch.tensor([[0, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 1]], dtype=torch.long, device=torch_device),
+                [{"input_ids": [1, 2, 3, 4, 5]}, {"input_ids": [6]}],
+            ),
+        ]
+
+        for padded_input_ids, attention_mask, features in test_cases:
+            position_ids = ((attention_mask == 1).long().cumsum(dim=1) - 1) * (attention_mask == 1).long()
+            padding_free_batch = data_collator(features)
+            padding_free_batch = {
+                key: value.to(torch_device) if torch.is_tensor(value) else value
+                for key, value in padding_free_batch.items()
+            }
+
+            with torch.no_grad():
+                res_padded = model(
+                    input_ids=padded_input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=False,
+                )
+                res_padfree = model(**padding_free_batch, use_cache=False)
+
+            logits_padded = res_padded.logits[attention_mask.bool()]
+            logits_padfree = res_padfree.logits[0]
+
+            torch.testing.assert_close(logits_padded, logits_padfree, atol=1e-5, rtol=1e-5)
 
     @unittest.skip(
         "Cannot generate from random embeds since the ple embedding needs to revert them if input_ids are not provided"
@@ -166,10 +214,6 @@ class Qwen4MoeTextModelTest(CausalLMModelTest, unittest.TestCase):
 
     @unittest.skip("Qwen4 needs the eos token explicitly inside the modeling for the ple embedding")
     def test_model_forward_default_config_values(self):
-        pass
-
-    @unittest.skip("Indexer always forces a mask under SDPA")
-    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
 
@@ -206,6 +250,7 @@ class Qwen4MoeVisionText2TextModelTester(VLMModelTester):
         "moe_intermediate_size": 8,
         "shared_expert_intermediate_size": 8,
         "num_experts": 4,
+        "num_mtp_layers": 1,
         "bos_token_id": 0,
         "eos_token_id": 1,
         "pad_token_id": 2,
@@ -277,7 +322,8 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Qwen4MoeVisionText2TextModelTester
     model_split_percents = [0.5, 0.8, 0.9]
     test_all_params_have_gradient = False
-    test_torch_exportable = False  # QSA index selection has data-dependent control flow
+    is_compression_based = True
+    test_torch_exportable = False  # TODO(vasqu): Needs investigation on what fails
 
     def prepare_config_and_inputs_for_generate(self, batch_size=2):
         config, inputs = super().prepare_config_and_inputs_for_generate(batch_size)
@@ -353,14 +399,6 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
                 )
             self.assertListEqual([hidden_state.shape for hidden_state in outputs.hidden_states], expected_shapes)
 
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compile_model_forward_fullgraph(self):
-        pass
-
-    @unittest.skip("QSA index selection has data-dependent control flow")
-    def test_generate_compilation_all_outputs(self):
-        pass
-
     @unittest.skip(
         "Cannot generate from random embeds since the ple embedding needs to revert them if input_ids are not provided"
     )
@@ -369,10 +407,6 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
 
     @unittest.skip("Qwen4 needs the eos token explicitly inside the modeling for the ple embedding")
     def test_model_forward_default_config_values(self):
-        pass
-
-    @unittest.skip("Indexer always forces a mask under SDPA")
-    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
     def test_video_forward(self):
@@ -386,3 +420,59 @@ class Qwen4MoeVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
             model = model_class(config).to(torch_device).eval()
             with torch.no_grad():
                 model(**inputs)
+
+    @parameterized.expand([(1, 1), (3, 0), (3, 1), (3, 2), (3, 3)])
+    def test_recurrent_state_rollback(self, num_drafts, num_rejected):
+        """Check that rejecting speculative tokens restores the correct recurrent state."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = config.get_text_config()
+
+        layer = Qwen4MoeTextGatedDeltaNet(config, layer_idx=0).eval()
+
+        batch_size, seq_length = inputs_dict["input_ids"].shape
+        prefix_length = max(seq_length, config.linear_conv_kernel_dim)
+
+        prefix = floats_tensor([batch_size, prefix_length, config.hidden_size]).cpu()
+        verification = floats_tensor([batch_size, num_drafts + 1, config.hidden_size]).cpu()
+        next_token = floats_tensor([batch_size, 1, config.hidden_size]).cpu()
+
+        reference_cache = Cache(layers=[LinearAttentionLayer()])
+        speculative_cache = Cache(layers=[LinearAttentionLayer()])
+
+        # Initialize both caches with the same prefix
+        for cache in (reference_cache, speculative_cache):
+            cache.activate_past_recording(recurrent_states_to_keep=0)
+            layer(prefix, cache=cache)
+            cache.crop(0)
+
+        # Only process the accepted tokens in the reference cache
+        num_accepted = verification.shape[1] - num_rejected
+        layer(verification[:, :num_accepted], cache=reference_cache)
+        reference_cache.crop(0)
+
+        # Process all speculative tokens, then reject the unwanted ones
+        speculative_cache.activate_past_recording(recurrent_states_to_keep=num_drafts)
+        layer(verification, cache=speculative_cache)
+        speculative_cache.crop(-num_rejected)
+
+        self.assertEqual(reference_cache.get_seq_length(), prefix_length + num_accepted)
+        self.assertEqual(speculative_cache.get_seq_length(), reference_cache.get_seq_length())
+
+        torch.testing.assert_close(
+            speculative_cache.get_conv_state(0),
+            reference_cache.get_conv_state(0),
+            atol=1e-6,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            speculative_cache.get_recurrent_state(0),
+            reference_cache.get_recurrent_state(0),
+            atol=1e-6,
+            rtol=1e-5,
+        )
+
+        # Both caches should produce the same output on the next token
+        expected = layer(next_token, cache=reference_cache)
+        actual = layer(next_token, cache=speculative_cache)
+
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
