@@ -3228,9 +3228,6 @@ class GenerationMixin(ContinuousMixin):
         if pad_token_id is not None:
             pad_token_id = pad_token_id.to(input_ids.device)
 
-        is_compiled = self._valid_auto_compile_criteria(model_kwargs, generation_config)
-        model_forward = self.get_compiled_call(generation_config.compile_config) if is_compiled else self.__call__
-
         prefill_consumed = False
         outputs = self._prefill(
             input_ids,
@@ -3246,6 +3243,8 @@ class GenerationMixin(ContinuousMixin):
         cache = outputs.get("cache")
         # The cache outlives `generate` if the user asked to return it, or if it is one they passed in.
         cache_is_returned = generation_config.return_dict_in_generate or getattr(cache, "_is_user_defined", False)
+        # Check if we are about to compile
+        is_compiled = self._valid_auto_compile_criteria(model_kwargs, generation_config)
         if DeferredStopCheck.is_supported(
             input_ids.device,
             cache,
@@ -3256,6 +3255,14 @@ class GenerationMixin(ContinuousMixin):
             stop_check = DeferredStopCheck(input_ids, stopping_criteria.max_length, cache, cache_is_returned, streamer)
         else:
             stop_check = StopCheck(streamer)
+
+        # If we are about to compile, we need to make sure our cache and the compile options are compatible
+        if is_compiled:
+            compile_config = generation_config.compile_config or self._default_compile_config()
+            compile_config = cache.restrict_compile_config(compile_config)
+            model_forward = self.get_compiled_call(compile_config)
+        else:
+            model_forward = self.__call__
 
         with self._optimize_model_for_decode():
             while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
@@ -4062,11 +4069,12 @@ class GenerationMixin(ContinuousMixin):
         outputs = None
         n_matches = 0
 
-        model_forward = (
-            self.get_compiled_call(generation_config.compile_config)
-            if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-            else self.__call__
-        )
+        if self._valid_auto_compile_criteria(model_kwargs, generation_config):
+            compile_config = generation_config.compile_config or self._default_compile_config()
+            compile_config = cache.restrict_compile_config(compile_config)
+            model_forward = self.get_compiled_call(compile_config)
+        else:
+            model_forward = self.__call__
 
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
             cur_len = input_ids.shape[1]
@@ -4402,11 +4410,13 @@ class GenerationMixin(ContinuousMixin):
                     "`prefill_chunk_size=None` or use a model that pre-encodes them."
                 )
 
-            model_forward = (
-                self.get_compiled_call(generation_config.compile_config)
-                if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-                else self.__call__
-            )
+            # If we are about to compile, we need to make sure our cache and the compile options are compatible
+            if self._valid_auto_compile_criteria(model_kwargs, generation_config):
+                compile_config = generation_config.compile_config or self._default_compile_config()
+                compile_config = cache.restrict_compile_config(compile_config)
+                model_forward = self.get_compiled_call(compile_config)
+            else:
+                model_forward = self.__call__
 
             attention_mask = model_kwargs.pop("attention_mask", None)
             position_ids = model_kwargs.pop("position_ids", None)
