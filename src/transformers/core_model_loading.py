@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from .distributed.sharding_utils import DtensorShardOperation, _dtensor_from_local_like, transpose_meta_dtensor
+from .distributed.sharding_utils import DtensorShardOperation, _dtensor_from_local_like, transpose_layout
 from .distributed.utils import is_dtensor
 from .integrations.accelerate import get_device, offload_weight
 from .utils import is_env_variable_true
@@ -97,9 +97,8 @@ class ConversionOps(ABC):
     ) -> dict[str, list[torch.Tensor]]:
         raise NotImplementedError
 
-    def param_in_checkpoint_layout(self, param: torch.Tensor, checkpoint_shape: tuple[int, ...]) -> torch.Tensor:
-        """Map the model's meta DTensor back to checkpoint layout for shard-on-read."""
-        return param
+    def pre_conversion_layout(self, shape: tuple[int, ...], placements: tuple, checkpoint_shape: tuple[int, ...]):
+        return shape, placements
 
     @property
     def reverse_op(self) -> ConversionOps:
@@ -361,12 +360,13 @@ class Transpose(ConversionOps):
         self.check_dims = check_dims
         self._needs_transpose = None
 
-    def param_in_checkpoint_layout(self, param: torch.Tensor, checkpoint_shape: tuple[int, ...]) -> torch.Tensor:
-        if self.check_dims and self._needs_transpose is None:
-            self._needs_transpose = checkpoint_shape != tuple(param.shape)
-        if self._needs_transpose is False:
-            return param
-        return transpose_meta_dtensor(param, self.dim0, self.dim1)
+    def pre_conversion_layout(self, shape: tuple[int, ...], placements: tuple, checkpoint_shape: tuple[int, ...]):
+        if self.check_dims:
+            if self._needs_transpose is None:
+                self._needs_transpose = checkpoint_shape != shape
+            if not self._needs_transpose:
+                return shape, placements
+        return transpose_layout(shape, placements, self.dim0, self.dim1)
 
     @torch.no_grad
     def convert(
@@ -375,11 +375,12 @@ class Transpose(ConversionOps):
         target_pattern = self.get_target_pattern(input_dict, source_patterns, target_patterns)
         tensors = next(iter(input_dict.values()))
         tensor = tensors[0] if isinstance(tensors, list) else tensors
-        if self.check_dims and self._needs_transpose is None:
-            expected_shape = kwargs["model"].get_parameter(kwargs["full_layer_name"]).shape
-            self._needs_transpose = tensor.shape != expected_shape
-        if self._needs_transpose is False:
-            return {target_pattern: tensor}
+        if self.check_dims:
+            if self._needs_transpose is None:
+                expected_shape = kwargs["model"].get_parameter(kwargs["full_layer_name"]).shape
+                self._needs_transpose = tensor.shape != expected_shape
+            if not self._needs_transpose:
+                return {target_pattern: tensor}
         return {target_pattern: torch.transpose(tensor, dim0=self.dim0, dim1=self.dim1).contiguous()}
 
     def get_target_pattern(
@@ -1163,9 +1164,9 @@ class WeightTransform:
         """
         return self._was_used
 
-    def param_in_checkpoint_layout(self, param: torch.Tensor, checkpoint_tensor: Any) -> torch.Tensor:
-        """Map the model's meta DTensor back to checkpoint layout for shard-on-read."""
-        return param
+    def pre_conversion_layout(self, param: torch.Tensor, checkpoint_tensor: Any):
+        """Return `(shape, placements)` in checkpoint layout so shard-on-read slices the right axis before `convert()`."""
+        return tuple(param.shape), tuple(param.placements)
 
 
 class WeightRenaming(WeightTransform):
@@ -1408,13 +1409,16 @@ class WeightConverter(WeightTransform):
         kwargs.setdefault("force_cpu", self.force_cpu)
         return super().copy(source_patterns, target_patterns, **kwargs)
 
-    def param_in_checkpoint_layout(self, param: torch.Tensor, checkpoint_tensor: Any) -> torch.Tensor:
-        checkpoint_shape = tuple(
+    def pre_conversion_layout(self, param: torch.Tensor, checkpoint_tensor: Any):
+        shape, placements = tuple(param.shape), tuple(param.placements)
+        ckpt_shape = tuple(
             checkpoint_tensor.shape if isinstance(checkpoint_tensor, torch.Tensor) else checkpoint_tensor.get_shape()
         )
-        for op in reversed(self.operations):
-            param = op.param_in_checkpoint_layout(param, checkpoint_shape)
-        return param
+        # NOTE: Today only `Transpose` (always a single-op converter) overrides this; if multi-op
+        # layout chains are added in the future, iterate in `reversed(self.operations)` to invert them.
+        for op in self.operations:
+            shape, placements = op.pre_conversion_layout(shape, placements, ckpt_shape)
+        return shape, placements
 
     def convert(
         self,
@@ -1957,7 +1961,8 @@ def convert_and_load_state_dict_in_model(
             param_device = get_device(device_map, renamed_key, valid_torch_device=True)
             sharding_op = None
             if is_dtensor(empty_param):
-                sharding_op = DtensorShardOperation(mapping.param_in_checkpoint_layout(empty_param, tensor))
+                shape, placements = mapping.pre_conversion_layout(empty_param, tensor)
+                sharding_op = DtensorShardOperation(empty_param, placements=placements, shape=shape)
 
             # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded
             # on-device, so defer to "cpu"; accelerate moves them back afterwards. Only for `device_map`,

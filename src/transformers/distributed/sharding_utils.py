@@ -28,7 +28,7 @@ if is_torch_available():
 
 if is_torch_distributed_available():
     import torch.distributed as dist
-    from torch.distributed.tensor import DTensor, distribute_tensor
+    from torch.distributed.tensor import DTensor
     from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
     from torch.distributed.tensor.placement_types import Shard, _StridedShard
 
@@ -93,16 +93,17 @@ class DtensorShardOperation:
        we skip it. Later, the converter (e.g. `MergeModulelist`) stacks the owned experts we kept into the rank's local shard
     """
 
-    def __init__(self, param: DTensor):
+    def __init__(self, param: DTensor, placements=None, shape=None):
         self.device_mesh = param.device_mesh
-        self.placements = tuple(param.placements)
-        self.param_ndim = param.ndim
-        local_shape, offsets = compute_local_shape_and_global_offset(param.shape, self.device_mesh, self.placements)
+        self.placements = tuple(param.placements if placements is None else placements)
+        shape = param.shape if shape is None else shape
+        self.param_ndim = len(shape)
+        local_shape, offsets = compute_local_shape_and_global_offset(shape, self.device_mesh, self.placements)
         # Axis-0 range owned by this rank (used to filter per-expert pieces)
         # [_axis0_offset, _axis0_offset + _axis0_local_size)
         self._axis0_offset = offsets[0]
         self._axis0_local_size = local_shape[0]
-        self._axis0_size = param.shape[0]
+        self._axis0_size = shape[0]
 
     def shard_tensor(
         self, source: torch.Tensor, tensor_idx: int | None = None, device=None, dtype=None
@@ -344,29 +345,23 @@ def _dtensor_from_local_like(local_tensor: torch.Tensor, ref: DTensor) -> DTenso
     )
 
 
-def transpose_meta_dtensor(param: DTensor, dim0: int, dim1: int) -> DTensor:
-    """Return a meta DTensor mirroring `param`, with `dim0` and `dim1` swapped in shape and placements.
+def transpose_layout(shape: tuple[int, ...], placements: tuple, dim0: int, dim1: int) -> tuple[tuple[int, ...], tuple]:
+    """Swap `dim0` and `dim1` in `shape` and in any `Shard` / `_StridedShard` placements."""
+    ndim = len(shape)
+    if not (-ndim <= dim0 < ndim and -ndim <= dim1 < ndim):
+        raise IndexError(f"Dimension out of range (expected [{-ndim}, {ndim - 1}], got {(dim0, dim1)})")
+    d0, d1 = dim0 % ndim, dim1 % ndim
+    dim_map = {d0: d1, d1: d0}
 
-    Example: [E, 2I, H] with [_StridedShard(1, sf=2)] transposed on (1, 2)
-    becomes  [E, H, 2I] with [_StridedShard(2, sf=2)].
-    """
-    transposed_meta = torch.empty(param.shape, dtype=param.dtype, device="meta").transpose(dim0, dim1).contiguous()
-
-    dim0, dim1 = dim0 % param.ndim, dim1 % param.ndim
-    dim_map = {dim0: dim1, dim1: dim0}
-
-    placements = []
-    for placement in param.placements:
-        if isinstance(placement, (Shard, _StridedShard)):
-            old_dim = placement.dim % param.ndim
-            new_dim = dim_map.get(old_dim, old_dim)
-            if isinstance(placement, _StridedShard):
-                placement = _StridedShard(new_dim, split_factor=placement.split_factor)
-            else:
-                placement = Shard(new_dim)
-        placements.append(placement)
-
-    return distribute_tensor(transposed_meta, param.device_mesh, placements, src_data_rank=None)
+    new_shape = list(shape)
+    new_shape[d0], new_shape[d1] = new_shape[d1], new_shape[d0]
+    new_placements = []
+    for p in placements:
+        if isinstance(p, (Shard, _StridedShard)):
+            d = dim_map.get(p.dim % ndim, p.dim % ndim)
+            p = _StridedShard(d, split_factor=p.split_factor) if isinstance(p, _StridedShard) else Shard(d)
+        new_placements.append(p)
+    return tuple(new_shape), tuple(new_placements)
 
 
 def _tied_params_are_equal(source: torch.Tensor, target: torch.Tensor) -> bool:
