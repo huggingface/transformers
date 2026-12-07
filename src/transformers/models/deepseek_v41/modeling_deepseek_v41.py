@@ -170,6 +170,7 @@ def prepare_compression_groups(
     group_size: int,
     overlap_groups: int = 0,
     tail: torch.Tensor | None = None,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Combine retained history with incoming valid tokens. The attention mask contains
