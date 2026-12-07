@@ -1681,10 +1681,18 @@ class CompileConfig:
     options: dict | None = None
     # Used to flag our `generate` call to compile on e.g. CPU. Often not optimal, but useful for testing purposes.
     _compile_all_devices = None
+    # We override some fields by default if the model's Cache does not support them - this allows to skip it
+    _allow_overrrides: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this instance to a Python dictionary."""
-        return copy.deepcopy({key: value for key, value in self.__dict__.items() if key != "_compile_all_devices"})
+        return copy.deepcopy(
+            {
+                key: value
+                for key, value in self.__dict__.items()
+                if key not in ("_compile_all_devices", "_allow_overrrides")
+            }
+        )
 
 
 # TODO: add the @strict decorator to prevent attributes passed as args rather than kwargs

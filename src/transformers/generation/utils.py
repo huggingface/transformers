@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     from .._typing import GenerativePreTrainedModel
     from ..modeling_utils import PreTrainedModel
     from ..tokenization_utils_base import PreTrainedTokenizerBase
+    from .configuration_utils import CompileConfig
     from .streamers import BaseStreamer
 
 logger = logging.get_logger(__name__)
@@ -447,7 +448,7 @@ class DeferredStopCheck(StopCheck):
         cache: "Cache | None",
         cache_is_returned: bool,
         is_assistant: bool,
-        is_compiled: bool = False,
+        will_compile: bool = False,
     ) -> bool:
         """
         Whether the stop decision can safely be deferred by a step, in this decoding context.
@@ -459,7 +460,7 @@ class DeferredStopCheck(StopCheck):
         # Skip if it's an assistant
         if is_assistant:
             return False
-        if not (device.type == "mps" or (device.type == "cuda" and is_compiled)):
+        if not (device.type == "mps" or (device.type == "cuda" and will_compile)):
             return False
         # Since this is called after prefill, if we still do not have any cache, it means we'll never have one
         if cache is None:
@@ -2514,6 +2515,36 @@ class GenerationMixin(ContinuousMixin):
 
         return can_compile
 
+    def _get_model_forward(
+        self, should_compile: bool, cache: Cache, compile_config: "CompileConfig | None"
+    ) -> Callable:
+        """Return the function to use as the model's `forward`, i.e. either a compiled wrapper or `self.__call__`. This will potentially
+        override the `compile_config` depending on the `cache` if some arguments are incompatible."""
+        # In this case, nothing to do
+        if not should_compile:
+            return self.__call__
+
+        new_compile_config = copy.deepcopy(compile_config)
+        # If we use FA and a static cache, we cannot compile with fullgraph (but only warn if the user passed an explicit compile-config)
+        if (
+            is_flash_attention_requested(self.config)
+            and new_compile_config is not None
+            and new_compile_config.fullgraph
+        ):
+            logger.warning_once(
+                "When using Flash Attention and a static cache, you cannot use the option `CompileConfig(fullgraph=True)` as "
+                "FA introduces graph breaks. We overrode the option with `fullgraph=False`."
+            )
+            new_compile_config.fullgraph = False
+
+        new_compile_config = new_compile_config if new_compile_config is not None else self._default_compile_config()
+        # At this point, since we validated compilation, the Cache should always exist - however recurrent gemma does not return it...
+        if new_compile_config._allow_overrides and cache is not None:
+            new_compile_config = cache.restrict_compile_config(new_compile_config, warnings=compile_config is not None)
+
+        # Return the compiled wrapper
+        return self.get_compiled_call(new_compile_config)
+
     def _get_deprecated_gen_repo(
         self,
         generation_mode: GenerationMode,
@@ -3207,28 +3238,20 @@ class GenerationMixin(ContinuousMixin):
         # The cache outlives `generate` if the user asked to return it, or if it is one they passed in.
         cache_is_returned = generation_config.return_dict_in_generate or getattr(cache, "_is_user_defined", False)
         # Check if we are about to compile
-        is_compiled = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+        will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
         if DeferredStopCheck.is_supported(
             input_ids.device,
             cache,
             cache_is_returned,
             is_assistant=generation_config.is_assistant,
-            is_compiled=is_compiled,
+            will_compile=will_compile,
         ):
             stop_check = DeferredStopCheck(input_ids, stopping_criteria.max_length, cache, cache_is_returned, streamer)
         else:
             stop_check = StopCheck(streamer)
 
-        # If we are about to compile, we need to make sure our cache and the compile options are compatible
-        if is_compiled:
-            compile_config = generation_config.compile_config or self._default_compile_config()
-            if cache is not None:
-                compile_config = cache.restrict_compile_config(
-                    compile_config, warnings=generation_config.compile_config is not None
-                )
-            model_forward = self.get_compiled_call(compile_config)
-        else:
-            model_forward = self.__call__
+        # If we compile, maybe override a few compilation options if they are incompatible with the cache
+        model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
 
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
             if prefill_consumed:
@@ -4034,14 +4057,9 @@ class GenerationMixin(ContinuousMixin):
         outputs = None
         n_matches = 0
 
-        if self._valid_auto_compile_criteria(model_kwargs, generation_config):
-            compile_config = generation_config.compile_config or self._default_compile_config()
-            compile_config = cache.restrict_compile_config(
-                compile_config, warnings=generation_config.compile_config is not None
-            )
-            model_forward = self.get_compiled_call(compile_config)
-        else:
-            model_forward = self.__call__
+        will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+        # If we compile, maybe override a few compilation options if they are incompatible with the cache
+        model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
 
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
             cur_len = input_ids.shape[1]
@@ -4375,15 +4393,9 @@ class GenerationMixin(ContinuousMixin):
                     "`prefill_chunk_size=None` or use a model that pre-encodes them."
                 )
 
-            # If we are about to compile, we need to make sure our cache and the compile options are compatible
-            if self._valid_auto_compile_criteria(model_kwargs, generation_config):
-                compile_config = generation_config.compile_config or self._default_compile_config()
-                compile_config = cache.restrict_compile_config(
-                    compile_config, warnings=generation_config.compile_config is not None
-                )
-                model_forward = self.get_compiled_call(compile_config)
-            else:
-                model_forward = self.__call__
+            will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+            # If we compile, maybe override a few compilation options if they are incompatible with the cache
+            model_forward = self._get_model_forward(will_compile, cache, generation_config.compile_config)
 
             attention_mask = model_kwargs.pop("attention_mask", None)
             position_ids = model_kwargs.pop("position_ids", None)
