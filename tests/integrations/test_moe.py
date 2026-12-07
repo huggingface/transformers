@@ -28,7 +28,7 @@ import torch
 from transformers import Qwen3MoeConfig
 from transformers.activations import ACT2FN
 from transformers.integrations.moe import (
-    _xpu_strategy,
+    _DEVICE_STRATEGIES,
     batched_mm_experts_forward,
     get_best_experts_implementation,
     grouped_mm_experts_forward,
@@ -162,6 +162,12 @@ class AutoExpertsTest(unittest.TestCase):
     """`experts_implementation="auto"` runs `batched_mm` only where its few kernel launches outweigh copying the
     selected experts' weights."""
 
+    def setUp(self):
+        # The strategies cache each device's properties, which some tests patch
+        for strategy in _DEVICE_STRATEGIES.values():
+            strategy.cache_clear()
+            self.addCleanup(strategy.cache_clear)
+
     def best(self, device, num_tokens, hidden_size=16, intermediate_size=32, num_experts=8, dtype=torch.bfloat16):
         config = Qwen3MoeConfig(
             hidden_size=hidden_size,
@@ -194,14 +200,12 @@ class AutoExpertsTest(unittest.TestCase):
     def test_xpu_decode_runs_batched_mm(self):
         # XPU reports its memory clock in MHz: read as kHz, the bandwidth would be 1000x too low to ever copy experts
         properties = types.SimpleNamespace(memory_clock_rate=2375, memory_bus_width=192)
-        _xpu_strategy.cache_clear()
         with (
             patch("transformers.integrations.moe.get_device_type", return_value="xpu"),
             patch("torch.xpu.get_device_properties", return_value=properties),
             torch.no_grad(),
         ):
             best = self.best("meta", num_tokens=1, hidden_size=1024, intermediate_size=512, num_experts=64)
-        _xpu_strategy.cache_clear()
         self.assertEqual(best, "batched_mm")
 
     @require_torch_gpu
