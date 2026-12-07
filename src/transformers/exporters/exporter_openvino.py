@@ -1473,26 +1473,26 @@ def _patch_layer_norm(original):
 
 @register_patch("openvino", "torch.nn.functional.interpolate")
 def _patch_interpolate(original):
-    """Carry `antialias=True` resampling into the graph as explicit weights.
+    """Represent antialiased resizing as two separable filters.
 
-    OV's ``Interpolate`` silently ignores ``antialias``, returning bit-for-bit the *non*-antialiased
-    result, so a model that resamples with it (siglip2's position embeddings) exports subtly wrong.
-    Antialiased resampling is linear and separable: each output sample is a normalised average of the
-    inputs under its footprint, weighted by torch's filter (triangle for bilinear, cubic for bicubic),
-    widened to the downsampling ratio. The weights depend only
-    on the two extents, so they are built here and applied as two matmuls that OV reproduces exactly --
-    a real ``interpolate`` call would instead leave an `aten._upsample_bilinear2d_aa` node OV cannot
-    convert. They are built from tensor ops throughout, so an extent read out of a tensor (siglip2 takes
-    its target from `spatial_shapes`) stays symbolic rather than guarding on an unbacked size.
+    The OpenVINO 2026.4 FX frontend cannot convert the AA operators. Even with newer frontends,
+    the graph must be portable: Intel GPU's native bilinear downsampling can skip input pixels
+    (openvinotoolkit/openvino#40700). Build the filters from tensor ops so a target extent read
+    from a tensor stays symbolic.
     """
 
-    def axis_weights(size_in, size_out, mode, dtype, device):
+    def axis_weights(size_in, size_out, mode, align_corners, dtype, device):
         in_index = torch.arange(size_in, dtype=torch.float32, device=device)
         out_index = torch.arange(size_out, dtype=torch.float32, device=device)
         # The ratio is carried into the graph as a tensor: OV miscompiles a `Divide` of two reduced
         # extents when it feeds only internal nodes (it comes out inverted), and reading the extents as
         # Python numbers would instead guard on an unbacked size.
-        scale = torch.zeros((), dtype=torch.float32, device=device) + size_in / size_out
+        if align_corners:
+            # PyTorch uses the distance between the endpoint centers, or zero for a singleton output.
+            out_span = torch.scalar_tensor(size_out, dtype=torch.float32, device=device) - 1
+            scale = torch.where(out_span > 0, (size_in - 1) / out_span.clamp(min=1), 0.0)
+        else:
+            scale = torch.zeros((), dtype=torch.float32, device=device) + size_in / size_out
         support = scale.clamp(min=1.0)
         center = (out_index + 0.5) * scale
         distance = ((in_index[None, :] + 0.5 - center[:, None]) / support).abs()
@@ -1513,9 +1513,9 @@ def _patch_interpolate(original):
                 input, size=size, scale_factor=scale_factor, mode=mode, align_corners=align_corners, **kwargs
             )
         height_in, width_in = input.shape[-2:]
-        height_weights = axis_weights(height_in, height_out, mode, input.dtype, input.device)
+        height_weights = axis_weights(height_in, height_out, mode, align_corners, input.dtype, input.device)
         resized = torch.einsum("nchw,oh->ncow", input, height_weights)
-        width_weights = axis_weights(width_in, width_out, mode, input.dtype, input.device)
+        width_weights = axis_weights(width_in, width_out, mode, align_corners, input.dtype, input.device)
         return torch.einsum("ncow,pw->ncop", resized, width_weights)
 
     return patch
