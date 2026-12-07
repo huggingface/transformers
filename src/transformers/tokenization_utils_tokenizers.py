@@ -196,6 +196,18 @@ class TokenizersBackend(PreTrainedTokenizerBase):
                 merges = [tuple(merge.split(" ")) if isinstance(merge, str) else tuple(merge) for merge in merges]
                 local_kwargs["merges"] = merges
 
+            # The rebuilt backend only gets added tokens through `added_tokens_decoder`, which may list fewer than
+            # tokenizer.json (e.g. `<|im_start|>` in 01-ai/Yi-1.5-9B-Chat). Add the missing ones; the config wins.
+            added_tokens_decoder = dict(local_kwargs.get("added_tokens_decoder") or {})
+            known_contents = {str(token) for token in added_tokens_decoder.values()}
+            for serialized_token in tokenizer_json.get("added_tokens", []):
+                token = dict(serialized_token)
+                token_id = token.pop("id")
+                if token_id not in added_tokens_decoder and token["content"] not in known_contents:
+                    added_tokens_decoder[token_id] = AddedToken(**token)
+                    known_contents.add(token["content"])
+            local_kwargs["added_tokens_decoder"] = added_tokens_decoder
+
             return local_kwargs
 
         vocab_file = local_kwargs.get("vocab_file")
