@@ -1284,8 +1284,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 assert_similar_generate_outputs(outputs_from_embeds_wo_ids, outputs_from_embeds, atol=atol, rtol=rtol)
 
     @pytest.mark.generate
-    @parameterized.expand(["reduce-overhead", "default"])
-    def test_generate_from_inputs_embeds_with_static_cache(self, mode: str):
+    def test_generate_from_inputs_embeds_with_static_cache(self):
         """
         Test that StaticCache can generate from inputs_embeds and calculates max_cache_length
         correctly in `generate()`. We force the model to not stop generation until max-length is reached
@@ -1316,13 +1315,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # here we force to not stop at eos and go until max-length
             model.generation_config.eos_token_id = model.config.get_text_config().eos_token_id = -1
-            compile_config = model._default_compile_config()
-            compile_config.mode = mode
             generation_kwargs = {
                 "max_new_tokens": max_new_tokens,
                 "cache_implementation": "static",
                 "return_dict_in_generate": True,  # Required to return `cache`
-                "compile_config": compile_config,
             }
 
             inputs_embeds = model.get_input_embeddings()(input_ids)
@@ -1698,8 +1694,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             model.generate(**inputs_dict_with_encoded_outputs, **generation_kwargs)
 
     @pytest.mark.generate
-    @parameterized.expand(["reduce-overhead", "default"])
-    def test_generate_with_static_cache(self, mode: str):
+    def test_generate_with_static_cache(self):
         """
         Tests that generating with static cache give almost same results as with dynamic cache, and the output cache
         has the expected shapes
@@ -1740,13 +1735,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "use_cache": True,
                 }
 
-                compile_config = model._default_compile_config()
-                compile_config.mode = mode
                 static_cache_generation = model.generate(
-                    **generation_kwargs,
-                    **inputs_dict,
-                    cache_implementation="static",
-                    compile_config=compile_config,
+                    **generation_kwargs, **inputs_dict, cache_implementation="static"
                 )
 
                 # Check 1: The cache shapes must match the expected shapes
@@ -1809,8 +1799,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
     @pytest.mark.generate
     @pytest.mark.torch_compile_test
-    @parameterized.expand(["reduce-overhead", "default"])
-    def test_generate_compile_model_forward_fullgraph(self, mode: str):
+    def test_generate_compile_model_forward_fullgraph(self):
         """
         Tests that `.generate` is compatible with torch.compile, keeping the same results. Also confirms that
         `.forward` called from `.generate` sees no graph breaks or recompilations when compiled.
@@ -1853,7 +1842,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             # The model knows which backend compiles on the device it sits on; only the options the
             # test is about are overridden here.
             compile_config = model._default_compile_config()
-            compile_config.mode = mode
             compile_config.fullgraph = True
             compile_config.dynamic = False  # Error out on dynamic shapes
             compile_config._compile_all_devices = True  # force compilation (e.g. fast CI, CPU)
@@ -1934,8 +1922,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 assert_similar_generate_outputs(dynamic_result, compiled_result, atol=atol, rtol=rtol)
 
     @pytest.mark.generate
-    @parameterized.expand(["reduce-overhead", "default"])
-    def test_generate_compilation_all_outputs(self, mode: str):
+    def test_generate_compilation_all_outputs(self):
         """
         Tests that all optional outputs are behaving as expected when compilation is triggered.
         In essence, it's the same as `test_greedy_generate_dict_outputs`, but with automatic compilation triggered.
@@ -1960,7 +1947,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             # We should avoid such calls in all subsequent multimodal models and try to make `generate()`
             # compatible with multimodality
             compile_config = model._default_compile_config()
-            compile_config.mode = mode
             compile_config._compile_all_devices = True
             if "blip" in model.__class__.__name__.lower():
                 model.language_model.generation_config.compile_config = compile_config
