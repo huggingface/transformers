@@ -1188,9 +1188,9 @@ class Inkling2VisionAttention(nn.Module):
                 The cosine and sine position embeddings for vision attention.
         """
         seq_length = hidden_states.shape[0]
-        query_states = self.q_proj(hidden_states).view(seq_length, self.num_heads, self.head_dim)
-        key_states = self.k_proj(hidden_states).view(seq_length, self.num_heads, self.head_dim)
-        value_states = self.v_proj(hidden_states).view(seq_length, self.num_heads, self.head_dim)
+        query_states = self.q_proj(hidden_states).view(seq_length, -1, self.head_dim)
+        key_states = self.k_proj(hidden_states).view(seq_length, -1, self.head_dim)
+        value_states = self.v_proj(hidden_states).view(seq_length, -1, self.head_dim)
 
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
