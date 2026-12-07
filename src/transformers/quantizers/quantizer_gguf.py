@@ -147,14 +147,16 @@ class GgufHfQuantizer(HfQuantizer):
         self.mapping = get_gguf_conversion_mapping(self.header.architecture, model.config)
         # Keys no converter claims get a bare one — the load op is attached by weight_converter later
         from ..integrations.gguf.utils import get_unconverted_keys
+
         unconverted = get_unconverted_keys(self.mapping, self.header)
         if unconverted:
             from ..core_model_loading import WeightConverter, _IdentityOp
             import re
+
             self.mapping = self.mapping + [
                 WeightConverter(
-                    source_patterns=[f"({re.escape(name)})" for name in unconverted],
-                    target_patterns=[r"\1"],
+                    source_patterns=[r"({k})" for k in unconverted],
+                    target_patterns=r"\1",
                     operations=[_IdentityOp()],  # placeholder — weight_converter adds the real load op
                 )
             ]
@@ -197,6 +199,7 @@ class GgufHfQuantizer(HfQuantizer):
         Both point to the same op class — it passes through uint8 (blocks) and casts the rest.
         """
         from ..integrations.gguf.gguf_conversion_mapping import GgufDequantize
+
         return {"dequantize": GgufDequantize, "deserialize": GgufDequantize}
 
     def param_needs_quantization(self, model, param_name: str, **kwargs) -> bool:
