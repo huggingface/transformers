@@ -318,7 +318,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
                     dist.destroy_process_group()
             return local_shards
 
-        # 1. Strided TP on transposed ckpt (2, 4, 8) -> model (2, 8, 4).
+        # 1. Strided TP on transposed ckpt (2, 4, 8) -> model (2, 8, 4); local shard (2, 4, 4) is square.
         w = torch.arange(2 * 8 * 4, dtype=torch.float32).reshape(2, 8, 4)
         r0, r1 = load_on_2_ranks(
             w.shape, _StridedShard(1, split_factor=2), w.transpose(1, 2).contiguous(), Transpose(1, 2, check_dims=True)
@@ -332,7 +332,13 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         torch.testing.assert_close(r0, w[:, :, 0:3])
         torch.testing.assert_close(r1, w[:, :, 3:6])
 
-        # 3. 2D FSDP on transposed ckpt (6, 4) -> model (4, 6).
+        # 3. EP on already-converted ckpt (4, 6, 4): shapes already match, so skip transposing.
+        w = torch.arange(4 * 6 * 4, dtype=torch.float32).reshape(4, 6, 4)
+        r0, r1 = load_on_2_ranks(w.shape, Shard(0), w.clone(), Transpose(1, 2, check_dims=True))
+        torch.testing.assert_close(r0, w[0:2])
+        torch.testing.assert_close(r1, w[2:4])
+
+        # 4. 2D FSDP on transposed ckpt (6, 4) -> model (4, 6).
         w = torch.arange(4 * 6, dtype=torch.float32).reshape(4, 6)
         r0, r1 = load_on_2_ranks(w.shape, Shard(0), w.transpose(0, 1).contiguous(), Transpose(0, 1))
         torch.testing.assert_close(r0, w[0:2])
