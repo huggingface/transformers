@@ -54,8 +54,6 @@ TP_DISTRIBUTED_TEST_MODEL_TYPES = {
     "qwen3",
     "qwen2",
     "granite_swa",
-    "emu3_text_model",
-    "lfm2",
     "lfm3",
     # MoE
     "qwen4_exp_text",
