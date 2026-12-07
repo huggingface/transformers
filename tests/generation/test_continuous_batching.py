@@ -70,6 +70,7 @@ from transformers.generation.continuous_batching.utils import (
     DEVICE_TYPE_TO_GRAPH_NAME,
     _get_allowed_numa_nodes,
     _get_numa_nodes_memory,
+    get_accelerator_graph_name,
     get_device_and_memory_breakdown,
 )
 from transformers.testing_utils import (
@@ -1739,16 +1740,16 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     @require_torch_multi_accelerator
     @with_flush_memory
     def test_cuda_graph_capture_on_non_default_device(self) -> None:
-        """The background generation thread does not inherit the main thread's current CUDA device: it's a thread-local
+        """The background generation thread does not inherit the main thread's current accelerator device: it's a thread-local
         variable. A freshly spawned thread starts on device 0. A model living on any other device therefore used to bind
-        its CUDA graph memory pool to device 0 while capturing on the model's device, which tripped an allocator assert
+        its graph memory pool to device 0 while capturing on the model's device, which tripped an allocator assert
         (`use_count > 0`) on the first in-thread capture. Regression test for #48312.
 
         The graphs must be captured by the background thread, so this test must not call `warmup()` before `start()`:
         warming up captures on the main thread instead, which is a documented workaround for the bug.
         """
-        if torch_device != "cuda":
-            self.skipTest("CUDA graph is only supported on CUDA devices. Skipping test.")
+        if get_accelerator_graph_name() is None:
+            self.skipTest("Graph capture is not supported on this accelerator. Skipping test.")
 
         # The whole point of the test is that the model does NOT live on device 0, where the background thread starts
         device = f"{torch_device}:1"
