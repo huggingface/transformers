@@ -23,7 +23,6 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
 from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
 from ..monkey_patching import register_patch_mapping
 from ..utils import logging
@@ -839,6 +838,8 @@ def register_kernel_replacements_and_fusions(
         register_patch_mapping(patch_mapping, overwrite=True)
 
         if hasattr(layout_cls, "conversion_mapping"):
+            from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
+
             existing = get_checkpoint_conversion_mapping(model_type)
             transforms = list(layout_cls.conversion_mapping)
             if existing is not None:
