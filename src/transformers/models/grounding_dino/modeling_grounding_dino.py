@@ -2398,8 +2398,9 @@ class GroundingDinoForObjectDetection(GroundingDinoPreTrainedModel):
         super().__init__(config)
 
         self.model = GroundingDinoModel(config)
-        if not config.decoder_bbox_embed_share:
-            # Convert to instance attribute before modifying
+        if not config.decoder_bbox_embed_share or config.decoder_layers <= 1:
+            # Convert to instance attribute before modifying.
+            # With a single decoder layer there is no `bbox_embed.1+` head to tie to `bbox_embed.0`.
             self._tied_weights_keys = self._tied_weights_keys.copy()
             del self._tied_weights_keys[r"bbox_embed.(?![0])\d+"]
 

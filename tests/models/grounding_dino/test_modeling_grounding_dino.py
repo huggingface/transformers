@@ -649,6 +649,18 @@ class GroundingDinoModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.Tes
                 f"Missing `_tied_weights_keys` for {model_class}: add all of {tied_params} except one.",
             )
 
+    def test_tied_weights_keys_single_decoder_layer(self):
+        # With a single decoder layer there are no `bbox_embed.1+` heads to tie to `bbox_embed.0`,
+        # so initialization must drop that entry instead of failing in `post_init`.
+        config, pixel_values, pixel_mask, input_ids, _ = self.model_tester.prepare_config_and_inputs()
+        config.decoder_layers = 1
+        model = GroundingDinoForObjectDetection(config).to(torch_device)
+        self.assertEqual(len(model.bbox_embed), 1)
+
+        with torch.no_grad():
+            outputs = model(pixel_values=pixel_values, pixel_mask=pixel_mask, input_ids=input_ids)
+        self.assertIsNotNone(outputs.logits)
+
 
 # We will verify our results on an image of cute cats
 def prepare_img():
