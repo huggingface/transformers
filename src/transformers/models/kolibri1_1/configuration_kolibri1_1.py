@@ -74,9 +74,6 @@ class Kolibri1_1Config(PreTrainedConfig):
     # No attention entries: an indexer scores keys with the query heads of key head 0 and must select the same keys
     # on every rank, so the heads cannot be sharded
     base_model_tp_plan = {
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -199,6 +196,10 @@ class Kolibri1_1Config(PreTrainedConfig):
             "reuse" if source != layer_idx else "store" if layer_idx in sources else None
             for layer_idx, source in enumerate(self.kv_source_layers)
         ]
+
+    @property
+    def index_group_size(self) -> int:
+        return self.index_compression
 
 
 __all__ = ["Kolibri1_1Config"]
