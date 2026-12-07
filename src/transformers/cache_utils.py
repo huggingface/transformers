@@ -743,13 +743,14 @@ class StaticSlidingWindowLayer(StaticLayer):
         # in the `__init__`
         return self._is_croppable
 
-    def restrict_compile_config(self, compile_config: CompileConfig) -> CompileConfig:
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
         # It can be None, which is valid, so checking is False
         if compile_config.dynamic is False:
-            logger.warning(
-                f"{self.__class__.__name__} will re-compile every forward with `dynamic=False`. We overrode the compile_config with "
-                "`dynamic=True`"
-            )
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} will re-compile every forward with `dynamic=False`. We overrode the compile_config with "
+                    "`dynamic=True`"
+                )
             compile_config.dynamic = True
         return compile_config
 
@@ -1418,13 +1419,14 @@ class LinearAttentionCacheLayerMixin(ABC):
         if state_idx == 0:
             self.cumulative_length_linear.add_(1)
 
-    def restrict_compile_config(self, compile_config: CompileConfig) -> CompileConfig:
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
         # It can be None, which is valid, so checking is False
         if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
-            logger.warning(
-                f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
-                "compile_config with `mode=None`"
-            )
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
+                    "compile_config with `mode=None`"
+                )
             compile_config.mode = None
         return compile_config
 
@@ -1694,9 +1696,9 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
     def get_seq_length(self) -> int:
         return StaticSlidingWindowLayer.get_seq_length(self)
 
-    def restrict_compile_config(self, compile_config: CompileConfig) -> CompileConfig:
-        compile_config = LinearAttentionLayer.restrict_compile_config(self, compile_config)
-        return StaticSlidingWindowLayer.restrict_compile_config(self, compile_config)
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        compile_config = LinearAttentionLayer.restrict_compile_config(self, compile_config, warnings)
+        return StaticSlidingWindowLayer.restrict_compile_config(self, compile_config, warnings)
 
 
 class DummyLayer:
@@ -2192,13 +2194,13 @@ class Cache:
         """
         self.layers[layer_idx].increase_count(state_idx)
 
-    def restrict_compile_config(self, compile_config: CompileConfig) -> CompileConfig:
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
         """
         Update the `compile_config` by overwriting any arguments that are incompatible with the current Cache object.
         """
         for layer in self.layers:
             if hasattr(layer, "restrict_compile_config"):
-                compile_config = layer.restrict_compile_config(compile_config)
+                compile_config = layer.restrict_compile_config(compile_config, warnings)
         return compile_config
 
     @property
@@ -2702,8 +2704,8 @@ class EncoderDecoderCache(Cache):
     def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
         return self.self_attention_cache.get_recurrent_states_to_keep(layer_idx)
 
-    def restrict_compile_config(self, compile_config: CompileConfig) -> CompileConfig:
-        return self.self_attention_cache.restrict_compile_config(compile_config)
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        return self.self_attention_cache.restrict_compile_config(compile_config, warnings)
 
 
 # Deprecated alias: SlidingWindowCache was removed in transformers v5. StaticCache is the replacement.
