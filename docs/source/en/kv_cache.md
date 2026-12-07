@@ -343,7 +343,7 @@ Passing `0` removes no tokens from the sequence. It's a no-op for full-attention
 
 In some situations, you may want to fill a [`Cache`] with kv pairs for a certain prefix prompt and reuse it to generate different sequences.
 
-The example below initializes a [`StaticCache`], and then caches an initial prompt. Now you can generate several sequences from the prefilled prompt.
+Tokenize the complete prompts before filling the cache. A trailing space can be a token on its own when you tokenize the prefix, but part of the next word when you tokenize the full prompt. Reuse only the token IDs shared by every prompt. If prompts arrive later, verify that their tokenized IDs start with the cached prefix before reusing the cache.
 
 ```py
 import copy
@@ -359,17 +359,25 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 prompt_cache = StaticCache(config=model.config, max_cache_len=1024)
 
 INITIAL_PROMPT = "You are a helpful assistant. "
-inputs_initial_prompt = tokenizer(INITIAL_PROMPT, return_tensors="pt").to(model.device.type)
-# This is the common prompt cached, we need to run forward without grad to be able to copy
-with torch.no_grad():
-     prompt_cache = model(**inputs_initial_prompt, cache = prompt_cache).cache
-
 prompts = ["Help me to write a blogpost about travelling.", "What is the capital of France?"]
+prompt_ids = tokenizer([INITIAL_PROMPT + prompt for prompt in prompts]).input_ids
+
+# Leave at least one token in each prompt for generate() to compute its first logits.
+prefix_ids = []
+for tokens in zip(*(ids[:-1] for ids in prompt_ids)):
+    if len(set(tokens)) != 1:
+        break
+    prefix_ids.append(tokens[0])
+
+with torch.no_grad():
+    if prefix_ids:
+        model(input_ids=torch.tensor([prefix_ids], device=model.device), cache=prompt_cache)
+
 responses = []
-for prompt in prompts:
-    new_inputs = tokenizer(INITIAL_PROMPT + prompt, return_tensors="pt").to(model.device.type)
+for ids in prompt_ids:
+    input_ids = torch.tensor([ids], device=model.device)
     cache = copy.deepcopy(prompt_cache)
-    outputs = model.generate(**new_inputs, cache=cache,max_new_tokens=20)
+    outputs = model.generate(input_ids=input_ids, cache=cache, max_new_tokens=20)
     response = tokenizer.batch_decode(outputs)[0]
     responses.append(response)
 
