@@ -848,6 +848,31 @@ class SpeechT5ForTextToSpeechTest(ModelTesterMixin, unittest.TestCase):
             (self.model_tester.batch_size, self.model_tester.decoder_seq_length, self.model_tester.num_mel_bins),
         )
 
+    def test_model_forward_with_labels_and_no_attention_mask(self):
+        """`attention_mask` is optional; the guided attention loss must not compare `None` to 1."""
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs()
+        config.use_guided_attention_loss = True
+        model = SpeechT5ForTextToSpeech(config=config).to(torch_device).eval()
+
+        input_ids = inputs_dict["input_ids"]
+        labels = inputs_dict["decoder_input_values"]
+        decoder_attention_mask = inputs_dict["decoder_attention_mask"]
+
+        # Omitting the mask means "no padding", so it must behave like the mask derived from the pad token.
+        result_without = model(input_ids, labels=labels, decoder_attention_mask=decoder_attention_mask)
+        derived_mask = 1 - (input_ids == config.pad_token_id).int()
+        result_derived = model(
+            input_ids,
+            attention_mask=derived_mask,
+            labels=labels,
+            decoder_attention_mask=decoder_attention_mask,
+        )
+
+        self.assertTrue(torch.isfinite(result_without.loss))
+        torch.testing.assert_close(
+            result_without.spectrogram, result_derived.spectrogram, rtol=1e-4, atol=1e-4
+        )
+
     @unittest.skip(reason="Dropout is always present in SpeechT5SpeechDecoderPrenet")
     def test_decoder_model_past_with_large_inputs(self):
         pass

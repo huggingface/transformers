@@ -2446,8 +2446,13 @@ class SpeechT5ForTextToSpeech(SpeechT5PreTrainedModel):
         loss = None
         if labels is not None:
             criterion = SpeechT5SpectrogramLoss(self.config)
+            # `attention_mask` is optional, but the guided attention loss needs a per-token mask. Derive it from the
+            # padding token the same way `generate` does, instead of comparing `None` to 1.
+            loss_attention_mask = attention_mask
+            if loss_attention_mask is None:
+                loss_attention_mask = 1 - (input_ids == self.config.pad_token_id).int()
             loss = criterion(
-                attention_mask,
+                loss_attention_mask,
                 outputs_before_postnet,
                 outputs_after_postnet,
                 logits,
