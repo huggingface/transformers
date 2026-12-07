@@ -306,8 +306,7 @@ class Gemma3Attention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
         self.attn_logit_softcapping = self.config.attn_logit_softcapping
-        # Flash Attention takes an exclusive bound, while bidirectional configs store the inclusive radius. Configs that
-        # inherit this one without the flag never convert, hence the `False` fallback.
+        # Bidirectional configs store the half window, +1 because flash attention sets inclusive boundaries
         self.sliding_window = (
             config.sliding_window + int(getattr(config, "use_bidirectional_attention", False))
             if self.layer_type == "sliding_attention"

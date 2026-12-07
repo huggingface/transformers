@@ -1104,8 +1104,12 @@ def create_reference_sliding_window_causal_mask(
     if or_mask_function is not None:
         prefill_mask_function = or_masks(prefill_mask_function, or_mask_function)
 
+    # Flash Attention attends to the whole cache (the prefill and the last window), which is right unless several
+    # tokens follow the prefill in one forward: the overlay is kept then, so that Flash Attention raises
     prefill_cumulative_length = 0 if layer is None else layer.prefill_cumulative_length
     num_tokens_after_prefill = inputs_embeds.shape[1] - (prefill_length - prefill_cumulative_length)
+    if is_flash_attention_requested(config) and num_tokens_after_prefill <= 1:
+        prefill_mask_function = or_mask_function
 
     return create_sliding_window_causal_mask(
         config=config,
@@ -1113,11 +1117,7 @@ def create_reference_sliding_window_causal_mask(
         attention_mask=attention_mask,
         cache=cache,
         position_ids=position_ids,
-        # Flash Attention attends to the whole cache (the prefill and the last window), which is right unless several
-        # tokens follow the prefill in one forward: the overlay is kept then, so that Flash Attention raises
-        or_mask_function=or_mask_function
-        if is_flash_attention_requested(config) and num_tokens_after_prefill <= 1
-        else prefill_mask_function,
+        or_mask_function=prefill_mask_function,
         and_mask_function=and_mask_function,
         block_sequence_ids=block_sequence_ids,
         layer_idx=layer_idx,

@@ -316,8 +316,7 @@ class Gemma3RotaryEmbedding(LlamaRotaryEmbedding):
 class Gemma3Attention(Gemma2Attention):
     def __init__(self, config: Gemma3TextConfig, layer_idx: int):
         super().__init__(config, layer_idx)
-        # Flash Attention takes an exclusive bound, while bidirectional configs store the inclusive radius. Configs that
-        # inherit this one without the flag never convert, hence the `False` fallback.
+        # Bidirectional configs store the half window, +1 because flash attention sets inclusive boundaries
         self.sliding_window = (
             config.sliding_window + int(getattr(config, "use_bidirectional_attention", False))
             if self.layer_type == "sliding_attention"
