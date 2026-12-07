@@ -4875,14 +4875,10 @@ class PreTrainedModel(
 
     def _default_compile_config(self) -> CompileConfig:
         """Build the default `CompileConfig` for `get_compiled_call`.
-
-        Inductor + `reduce-overhead` (the `CompileConfig` defaults) target CUDA.
-        torch_tpu registers its own TorchDynamo backend named `"tpu"`; route
-        `device.type == "tpu"` through it with static shapes to match the
-        common StaticCache + fixed-prefill usage. Neuron registers a `"neuron"`
-        backend and is handled the same way."""
+        For TPU and Neuron devices, the specific torch build registers its own TorchDynamo backend named "tpu"/"neuron" instead of
+        "inductor"."""
         if self.device.type in ("tpu", "neuron"):
-            return CompileConfig(backend=self.device.type, dynamic=False, mode="default")
+            return CompileConfig(backend=self.device.type, dynamic=False)
         return CompileConfig()
 
     def get_compiled_call(self, compile_config: CompileConfig | None) -> Callable:
@@ -4891,8 +4887,6 @@ class PreTrainedModel(
         want to use compiled version to avoid recomputing the graph with new shapes) and iterative decoding
         (where we want the speed-ups of compiled version with static shapes)."""
         # Only reset it if not present or different from previous config
-        if "llama4" in self.config.model_type:  # TODO try to enable for FULL COMPILE HYBRID CACHE SUPPORT
-            return self.__call__
         compile_config = compile_config or self._default_compile_config()
         default_config = getattr(self.generation_config, "compile_config", None) or self._default_compile_config()
         if (
