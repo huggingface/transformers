@@ -679,11 +679,17 @@ def hook_cached_tensor_meta(
 ) -> dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]]:
     """Runs a forward pass on a hooked model to get the meta-data of the model's cached tensors."""
     cache = HookedDummyCache()
+    # Use varlen kwargs like real CB forwards, since some kernels (e.g. flash-attn2 on CPU) only implement varlen
+    cu_seq_lens = torch.tensor([0, num_tokens], dtype=torch.int32, device=model.device)
     with torch.no_grad():
         model(
             input_ids=torch.zeros((1, num_tokens), dtype=torch.long, device=model.device),
             position_ids=torch.arange(num_tokens, device=model.device).unsqueeze(0),
             attention_mask=None,
             cache=cache,
+            cu_seq_lens_q=cu_seq_lens,
+            cu_seq_lens_k=cu_seq_lens,
+            max_length_q=num_tokens,
+            max_length_k=num_tokens,
         )
     return cache.hooked
