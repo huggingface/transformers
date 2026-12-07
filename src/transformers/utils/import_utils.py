@@ -1931,7 +1931,8 @@ def is_cuda_stream_capturing() -> bool:
     try:
         import torch
 
-        return torch.cuda.is_current_stream_capturing()
+        # Dynamo can't trace the query, and captures a compiled graph only after tracing it
+        return not is_torchdynamo_compiling() and torch.cuda.is_current_stream_capturing()
     except Exception:
         return False
 
@@ -1960,6 +1961,19 @@ def is_tracing(tensor=None) -> bool:
         _is_tracing |= is_jax_jitting(tensor)
 
     return _is_tracing
+
+
+def is_exporting(tensor=None) -> bool:
+    """Checks whether we are tracing a graph for export: `torch.export`, `torch.jit` or `torch.fx`. Unlike
+    [`is_tracing`], not when compiling or capturing a CUDA graph"""
+    return is_torchdynamo_exporting() or is_jit_tracing() or (tensor is not None and is_torch_fx_proxy(tensor))
+
+
+def is_training(*tensors) -> bool:
+    """Checks whether autograd records the ops on these tensors"""
+    import torch
+
+    return torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
 
 
 def torch_compilable_check(cond: Any, msg: str | Callable[[], str], error_type: type[Exception] = ValueError) -> None:
