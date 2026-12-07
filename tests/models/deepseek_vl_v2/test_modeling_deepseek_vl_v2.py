@@ -80,6 +80,8 @@ class DeepseekVLV2VisionText2TextModelTester(VLMModelTester):
 @require_torch
 class DeepseekVLV2ModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = DeepseekVLV2VisionText2TextModelTester
+    # The image features need the local tiles and their grid alongside `pixel_values`.
+    additional_model_inputs = ["pixel_values_local", "image_spatial_crop"]
 
     @unittest.skip(
         reason="DeepseekV2 computes RoPE in the complex domain; tests/models/deepseek_v2 overrides this check for it."
