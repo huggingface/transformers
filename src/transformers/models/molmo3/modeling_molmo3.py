@@ -789,8 +789,8 @@ class Molmo3PatchPositionEmbedding(nn.Module):
             config.vision_config.hidden_size * len(config.adapter_config.vision_feature_layer),
         )
 
-    def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
-        cos, sin = self.rotary_emb(self.proj.weight, position_ids, layer_type=self.rope_layer_type)
+    def forward(self, patch_features: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        cos, sin = self.rotary_emb(patch_features, position_ids, layer_type=self.rope_layer_type)
         # The tables repeat each frequency twice, keep one copy and interleave sin and cos
         half = cos.shape[-1] // 2
         embedding = torch.stack([sin[..., :half], cos[..., :half]], -1).flatten(-2)
@@ -1471,7 +1471,7 @@ class Molmo3Model(Molmo3PreTrainedModel):
         )
 
         # Difference from Molmo2: position embeddings are added before pooling
-        position_embeddings = self.patch_position_embedding(image_position_ids.clamp(min=0))
+        position_embeddings = self.patch_position_embedding(patch_features, image_position_ids.clamp(min=0))
         patch_features = patch_features + position_embeddings.to(patch_features.dtype)
         split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
         # As in Molmo2, the pooling indices of each image index its own patches

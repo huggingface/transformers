@@ -1559,20 +1559,18 @@ def build_selection_mask(
     # -1 is invalid as per convention
     topk_valid = topk_indices.ge(0) & topk_indices.lt(kv_length)
 
-    # Clamp only so scatter has a legal index
-    safe_indices = topk_indices.clamp(0, kv_length - 1)
-    selected_counts = torch.zeros(
+    # Map invalid indices to an extra dummy column so scatter has a legal index
+    safe_indices = torch.where(topk_valid, topk_indices, kv_length)
+    selection_mask = torch.zeros(
         *topk_indices.shape[:-1],
-        kv_length,
-        dtype=torch.int32,
+        kv_length + 1,
+        dtype=torch.bool,
         device=topk_indices.device,
     )
-    # On empty compression edge cases
-    if kv_length > 0:
-        selected_counts.scatter_add_(-1, safe_indices.long(), topk_valid.int())
+    selection_mask.scatter_(-1, safe_indices.long(), True)
 
-    # Final mask 0 == False (not visible), 1 == True (visible)
-    return selected_counts.ne(0)
+    # Drop the dummy column
+    return selection_mask[..., :kv_length].contiguous()
 
 
 def build_attention_mask_from_topk(
