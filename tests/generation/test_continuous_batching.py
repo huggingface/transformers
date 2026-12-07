@@ -70,6 +70,7 @@ from transformers.generation.continuous_batching.utils import (
     DEVICE_TYPE_TO_GRAPH_NAME,
     _get_allowed_numa_nodes,
     _get_numa_nodes_memory,
+    get_accelerator_graph_name,
     get_device_and_memory_breakdown,
 )
 from transformers.testing_utils import (
@@ -888,6 +889,44 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(len(outputs["req_0"].generated_tokens), 5)
         self.assertEqual(outputs["req_0"].generated_tokens, expected["req_0"].generated_tokens)
 
+    def test_generate_batch_requests_too_big_for_the_cache(self) -> None:
+        """A request whose prompt fits in the cache but not with all its new tokens fails once it fills the cache, and
+        one whose prompt doesn't fit is denied, both along with their return sequences, instead of crashing the
+        generation loop once the cache is full."""
+        _, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        generation_config = GenerationConfig(
+            do_sample=True, max_new_tokens=20, num_return_sequences=2, eos_token_id=-1
+        )
+        # The model only has full attention layers, so the cache holds exactly 16 * 16 = 256 tokens
+        continuous_batching_config = ContinuousBatchingConfig(
+            use_cuda_graph=False,
+            use_async_batching=False,
+            auto_switch_to_flash=False,
+            num_blocks=16,
+            page_size=16,
+            max_batch_tokens=256,
+        )
+
+        outputs = model.generate_batch(
+            inputs=[[1] * 10, [1] * 250, [1] * 256],
+            generation_config=generation_config,
+            continuous_batching_config=continuous_batching_config,
+        )
+        for request_id in ["req_0", "req_0__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FINISHED)
+            self.assertEqual(len(outputs[request_id].generated_tokens), 20)
+        # req_1 fills the cache with its prompt and 6 new tokens, and fails as it can't store the 7th it generated
+        for request_id in ["req_1", "req_1__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FAILED)
+            self.assertEqual(len(outputs[request_id].generated_tokens), 7)
+            self.assertIn("filled the KV cache", outputs[request_id].error)
+        # The prompt of req_2 leaves no room for a new token
+        for request_id in ["req_2", "req_2__child#0"]:
+            self.assertEqual(outputs[request_id].status, RequestStatus.FAILED)
+            self.assertIn("needs 257 tokens", outputs[request_id].error)
+
     def test_continuous_batching_no_accelerators(self) -> None:
         """Test continuous batching generation when no accelerator is available. It uses a simulated CPU-only PyTorch
         environment by mocking all accelerator availability checks to return False"""
@@ -1612,7 +1651,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     @require_flash_attn_3
     @slow
     def test_continuous_batching_tuple_cuda_graph(self, varlen_cg: bool, decode_cg: bool) -> None:
-        """Tests that use_cuda_graph can be a tuple to independently control varlen and decode paths."""
+        """Tests that use_cuda_graph can be a tuple to independently control varlen and decode batches."""
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
         continuous_batching_config = ContinuousBatchingConfig(
             use_cuda_graph=(varlen_cg, decode_cg),
@@ -1701,16 +1740,16 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     @require_torch_multi_accelerator
     @with_flush_memory
     def test_cuda_graph_capture_on_non_default_device(self) -> None:
-        """The background generation thread does not inherit the main thread's current CUDA device: it's a thread-local
+        """The background generation thread does not inherit the main thread's current accelerator device: it's a thread-local
         variable. A freshly spawned thread starts on device 0. A model living on any other device therefore used to bind
-        its CUDA graph memory pool to device 0 while capturing on the model's device, which tripped an allocator assert
+        its graph memory pool to device 0 while capturing on the model's device, which tripped an allocator assert
         (`use_count > 0`) on the first in-thread capture. Regression test for #48312.
 
         The graphs must be captured by the background thread, so this test must not call `warmup()` before `start()`:
         warming up captures on the main thread instead, which is a documented workaround for the bug.
         """
-        if torch_device != "cuda":
-            self.skipTest("CUDA graph is only supported on CUDA devices. Skipping test.")
+        if get_accelerator_graph_name() is None:
+            self.skipTest("Graph capture is not supported on this accelerator. Skipping test.")
 
         # The whole point of the test is that the model does NOT live on device 0, where the background thread starts
         device = f"{torch_device}:1"
@@ -2126,6 +2165,49 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         )
         self.assertEqual(len(outputs), num_requests, "some requests did not complete")
 
+    @parameterized.expand([("eager", False, False), ("cuda_graphs", True, False), ("async", True, True)])
+    @with_flush_memory
+    def test_release_memory_during_generation(self, _, use_cuda_graph: bool, use_async_batching: bool) -> None:
+        """Frees the KV cache while requests are in flight and overwrites its memory, like a trainer that needs the
+        memory for its step would. The memory must really be freed, and every request must finish with the tokens it
+        gets without the release, since its cache went to host memory and back."""
+        tokenizer, model = get_tokenizer_and_model("TinyLlama/TinyLlama-1.1B-Chat-v1.0", "sdpa", torch_device)
+        input_ids = get_generation_inputs(_DEFAULT_USER_MESSAGES, tokenizer, for_continuous_batching=True)
+        cb_config = ContinuousBatchingConfig(
+            use_cuda_graph=use_cuda_graph,
+            use_async_batching=use_async_batching,
+            auto_switch_to_flash=False,
+            max_memory_percent=0.3,  # the cache is copied to host memory, keep it small
+        )
+
+        def generate(release: bool) -> list[list[int]]:
+            manager = model.init_continuous_batching(continuous_batching_config=cb_config)
+            manager.logit_processor.clear()
+            manager.warmup()
+            manager.start()
+            request_ids = [manager.add_request(ids, max_new_tokens=100) for ids in input_ids]
+            try:
+                if release:
+                    self._wait_until_generating(manager)
+                    cache_tensor = manager.batch_processor.cache.cache_tensor
+                    cache_address = cache_tensor.data_ptr()
+                    with manager.pause(release_memory=True) as released_bytes:
+                        self.assertTrue(manager.batch_processor.scheduler.active_requests, "no request in flight")
+                        self.assertEqual(released_bytes, cache_tensor.numel())
+                        self.assertEqual(cache_tensor.untyped_storage().nbytes(), 0, "the KV cache was not freed")
+                        # Overwrite the freed memory: the requests only finish right if their cache comes back from
+                        # host memory
+                        filler = torch.full((cache_tensor.numel(),), 255, dtype=torch.uint8, device=torch_device)
+                        self.assertEqual(filler.data_ptr(), cache_address, "the freed memory was not reused")
+                        del filler  # so the cache can come back at its address
+                outputs = self._collect_finished(manager, len(input_ids))
+            finally:
+                manager.stop(block=True)
+            self.assertEqual(len(outputs), len(input_ids), "some requests did not complete")
+            return [outputs[request_id].generated_tokens for request_id in request_ids]
+
+        self.assertEqual(generate(release=True), generate(release=False))
+
     def test_prefix_sharing(self) -> None:
         model_id = "Qwen/Qwen2.5-0.5B-Instruct"
         input_msg = "What is the Transformers library known for?"
@@ -2232,7 +2314,7 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             use_async_batching=use_async,
         )
 
-        # Generate with varlen path only
+        # Generate without the block table
         continuous_batching_config.max_blocks_per_request = 0
         outputs_varlen = model.generate_batch(
             inputs=input_ids, generation_config=gen_config, continuous_batching_config=continuous_batching_config
@@ -2259,13 +2341,93 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         finally:
             fa_utils._flash_with_kvcache_fn = og_kvcache_fn
 
-        self.assertTrue(called[0], "flash_attn_with_kvcache decode path was not used.")
+        self.assertTrue(called[0], "The block table (flash_attn_with_kvcache) was not used.")
 
         self.assertEqual(len(outputs_varlen), len(outputs_kvcache))
         for (_, out_varlen), (_, out_kvcache) in zip(outputs_varlen.items(), outputs_kvcache.items()):
             text_varlen = tokenizer.decode(out_varlen.generated_tokens, skip_special_tokens=True)
             text_kvcache = tokenizer.decode(out_kvcache.generated_tokens, skip_special_tokens=True)
             self.assertEqual(text_varlen, text_kvcache, f"Mismatch:\nvarlen: {text_varlen}\nkvcache: {text_kvcache}")
+
+    @parameterized.expand(list(itertools.product([(False, True), (True, True)], [0, 16])))
+    @slow
+    @with_flush_memory
+    def test_decode_batches_have_their_own_graphs(
+        self, use_cuda_graph: tuple[bool, bool], max_blocks_per_request: int
+    ) -> None:
+        """Varlen and decode batches never share a graph: the longest query of a request is part of the graph key, and it
+        is the padded number of query tokens for varlen batches and 1 for decode batches. Decode batches use the decode
+        graphs, whether they read the cache through the block table or not. The warmup captures a decode graph for every
+        padded number of requests, and the outputs match the ones generated without CUDA graphs."""
+        flexible_flash_skip(self, "flash_attention_2")
+        device_type = torch_device.type if isinstance(torch_device, torch.device) else torch_device
+        if device_type not in DEVICE_TYPE_TO_GRAPH_NAME:
+            self.skipTest(f"CUDA graph is only supported on {list(DEVICE_TYPE_TO_GRAPH_NAME)}, but {device_type = }.")
+
+        model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+        # Upcast the lm_head: in bf16, near-tied logits round to the same value and padding (CUDA graphs) flips greedy picks
+        tokenizer, model = get_tokenizer_and_model(
+            model_id, "flash_attention_2", torch_device, torch.bfloat16, upcast_lm_head=True
+        )
+        input_ids = get_generation_inputs(_DEFAULT_USER_MESSAGES, tokenizer, for_continuous_batching=True)
+        gen_config = GenerationConfig(do_sample=False, max_new_tokens=20)
+
+        def get_cb_config(use_cuda_graph: bool | tuple[bool, bool]) -> ContinuousBatchingConfig:
+            return ContinuousBatchingConfig(
+                page_size=256,
+                num_blocks=64,
+                max_requests_per_batch=4,
+                max_blocks_per_request=max_blocks_per_request,
+                use_cuda_graph=use_cuda_graph,
+                use_async_batching=False,
+            )
+
+        # Reference outputs, without CUDA graphs
+        reference = model.generate_batch(
+            inputs=input_ids, generation_config=gen_config, continuous_batching_config=get_cb_config(False)
+        )
+        reference = {tuple(output.prompt_ids): output.generated_tokens for output in reference.values()}
+
+        manager = model.init_continuous_batching(
+            generation_config=gen_config, continuous_batching_config=get_cb_config(use_cuda_graph)
+        )
+        manager.warmup()
+        uses_block_table = manager.batch_processor.cache.max_block_table_length > 0
+        if uses_block_table != (max_blocks_per_request > 0):
+            self.skipTest("The block table is not available for flash_attention_2 on this setup.")
+        graphs = manager.batch_processor.inputs_and_outputs.graphs._storage
+
+        # The warmup captures a decode graph for every padded number of requests, up to max_requests_per_batch
+        decode_keys = [key for key in graphs if key[1] == 1]
+        self.assertEqual(sorted(key[0] for key in decode_keys), [1, 2, 4])
+        # Decode batches using the block table gather no KV, so their key only has the two query sizes
+        self.assertTrue(all((len(key) == 2) == uses_block_table for key in decode_keys), decode_keys)
+
+        # Generate with CUDA graphs and keep the graph keys before the manager is stopped
+        manager.start()
+        try:
+            outputs = {}
+            for _ in manager.add_requests(input_ids, max_new_tokens=20):
+                output = manager.get_result(timeout=120)
+                self.assertIsNotNone(output, "The generation thread died before returning a result")
+                self.assertIsNone(output.error, f"Request failed: {output.error}")
+                outputs[tuple(output.prompt_ids)] = output.generated_tokens
+            keys = list(graphs)
+        finally:
+            manager.stop(block=True, timeout=60)
+
+        # Other graphs are varlen graphs, whose longest query is the padded number of query tokens. There are some only
+        # if varlen batches use CUDA graphs: decode batches never fall back to them, even without the block table.
+        varlen_keys = [key for key in keys if key[1] != 1]
+        self.assertTrue(all(key[1] == key[0] for key in varlen_keys), varlen_keys)
+        self.assertEqual(len(varlen_keys) > 0, use_cuda_graph[0], keys)
+
+        # The outputs match the ones generated without CUDA graphs
+        self.assertEqual(outputs.keys(), reference.keys())
+        for prompt, generated_tokens in outputs.items():
+            text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
+            reference_text = tokenizer.decode(reference[prompt], skip_special_tokens=True)
+            self.assertEqual(text, reference_text, f"Mismatch:\nCUDA graphs: {text}\nreference: {reference_text}")
 
     @parameterized.expand([(False, False), (False, True), (True, True)])
     @slow
@@ -2303,8 +2465,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
 
     @parameterized.expand([("flash_attention_2",), ("flash_attention_3",)])
     @slow
-    def test_decode_fast_path_wide_batch_parity(self, attn_implementation: str) -> None:
-        """Decode-fast-path output must match varlen when more requests decode concurrently than
+    def test_block_table_wide_batch_parity(self, attn_implementation: str) -> None:
+        """Outputs with the block table must match the ones without it when more requests decode concurrently than
         `max_blocks_per_request` (regression test for the `pad_to_pow2` cap truncating the decode batch)."""
         # Skip the test if Flash Attention 2 or 3 is required but not available.
         flexible_flash_skip(self, attn_implementation)
@@ -2317,20 +2479,22 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         # CUDA graphs enable input padding, which is where the truncation happened
         cb_config = ContinuousBatchingConfig(page_size=256, num_blocks=64, use_cuda_graph=True)
 
-        cb_config.max_blocks_per_request = 0  # varlen reference
+        cb_config.max_blocks_per_request = 0  # reference, without the block table
         outputs_varlen = model.generate_batch(
             inputs=input_ids, generation_config=gen_config, continuous_batching_config=cb_config
         )
-        cb_config.max_blocks_per_request = 4  # decode fast path, narrower than the batch
-        outputs_fast = model.generate_batch(
+        cb_config.max_blocks_per_request = 4  # block table, narrower than the batch
+        outputs_block_table = model.generate_batch(
             inputs=input_ids, generation_config=gen_config, continuous_batching_config=cb_config
         )
 
-        self.assertEqual(len(outputs_varlen), len(outputs_fast))
-        for (_, out_varlen), (_, out_fast) in zip(outputs_varlen.items(), outputs_fast.items()):
+        self.assertEqual(len(outputs_varlen), len(outputs_block_table))
+        for (_, out_varlen), (_, out_block_table) in zip(outputs_varlen.items(), outputs_block_table.items()):
             text_varlen = tokenizer.decode(out_varlen.generated_tokens, skip_special_tokens=True)
-            text_fast = tokenizer.decode(out_fast.generated_tokens, skip_special_tokens=True)
-            self.assertEqual(text_varlen, text_fast, f"Mismatch:\nvarlen: {text_varlen}\nfast: {text_fast}")
+            text_block_table = tokenizer.decode(out_block_table.generated_tokens, skip_special_tokens=True)
+            self.assertEqual(
+                text_varlen, text_block_table, f"Mismatch:\nvarlen: {text_varlen}\nblock table: {text_block_table}"
+            )
 
     @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
     @slow
