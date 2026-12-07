@@ -36,6 +36,7 @@ from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
 from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
 from ...test_pipeline_mixin import PipelineTesterMixin
+from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
 
 if is_torch_available():
@@ -50,6 +51,8 @@ if is_torch_available():
 
 
 class Emu3Text2TextModelTester(ModelTesterConfigMixin):
+    causal_lm_class = Emu3ForCausalLM
+
     defaults = {}
     small_config_overrides = {
         "batch_size": 13,
@@ -62,6 +65,7 @@ class Emu3Text2TextModelTester(ModelTesterConfigMixin):
         "num_key_value_heads": 2,
         "intermediate_size": 37,
         "max_position_embeddings": 512,
+        "attention_dropout": 0.0,
         "initializer_range": 0.02,
         "pad_token_id": 0,
         "bos_token_id": 1,
@@ -90,6 +94,7 @@ class Emu3Text2TextModelTester(ModelTesterConfigMixin):
             num_key_value_heads=self.num_key_value_heads,
             intermediate_size=self.intermediate_size,
             max_position_embeddings=self.max_position_embeddings,
+            attention_dropout=self.attention_dropout,
             is_decoder=False,
             initializer_range=self.initializer_range,
             pad_token_id=self.pad_token_id,
@@ -109,7 +114,9 @@ class Emu3Text2TextModelTester(ModelTesterConfigMixin):
 
 
 @require_torch
-class Emu3Text2TextModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, unittest.TestCase):
+class Emu3Text2TextModelTest(
+    ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin, TensorParallelTesterMixin, unittest.TestCase
+):
     model_tester_class = Emu3Text2TextModelTester
 
     all_model_classes = (Emu3ForCausalLM,) if is_torch_available() else ()
