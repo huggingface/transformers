@@ -213,7 +213,7 @@ def prepare_compression_groups(
     group_size: int,
     overlap_groups: int = 0,
     tail: torch.Tensor | None = None,
-    **kwargs,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Combine retained history with incoming valid tokens. The attention mask contains
@@ -296,7 +296,7 @@ def select_compression_indices(
     attention_mask: torch.Tensor,
     budget: int,
     group_size: int,
-    **kwargs,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups.
@@ -333,7 +333,7 @@ def compress_kv(
     attention_mask: torch.Tensor,
     tail: torch.Tensor | None = None,
     overlap_groups: int = 0,
-    **kwargs,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pool projected KV states and return the compressed entries, RoPE positions and new tail."""
     seq_length = kv.shape[1]

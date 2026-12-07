@@ -154,7 +154,7 @@ class Dots3NoteTextRotaryEmbedding(nn.Module):
 def prepare_indexer_keys(
     keys: torch.Tensor,
     attention_mask: torch.Tensor,
-    **kwargs,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Compact incoming valid tokens. The attention mask contains cumulative valid-token counts,
@@ -210,7 +210,7 @@ def select_indexer_tokens(
     scores: torch.Tensor,
     attention_mask: torch.Tensor,
     budget: int,
-    **kwargs,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal tokens, accounting for padding and packed sequence boundaries.

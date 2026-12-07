@@ -186,7 +186,7 @@ def select_compression_indices(
     budget: int,
     group_size: int = 1,
     return_groups: bool = False,
-    **kwargs,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal groups, allowing incomplete groups to compete within the budget
