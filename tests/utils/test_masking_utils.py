@@ -17,6 +17,7 @@ import unittest
 from transformers.testing_utils import (
     is_torch_available,
     require_torch,
+    require_torch_accelerator,
     require_torch_greater_or_equal,
     torch_device,
 )
@@ -687,6 +688,8 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         self.assertEqual(empty_k.shape, (2, 4, 5))
         self.assertFalse(empty_k.any().item())
 
+    @require_torch_accelerator
+    @torch.enable_grad()
     def test_build_attention_mask_from_topk_sdpa_fully_masked_rows(self):
         from transformers.masking_utils import build_attention_mask_from_topk
 
@@ -695,16 +698,19 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         topk_indices = torch.tensor(
             [
                 [
-                    [0, 2, -1],  # valid indices including 0
-                    [3, -1, -1],  # valid index excluding 0
-                    [-1, -1, -1],  # fully masked row (e.g. padding)
+                    [0, 2, 2, -1, 10],  # col 0 valid + duplicate + invalid
+                    [3, -1, -5, 8, 3],  # col 0 absent + out-of-range + duplicate
+                    [-1, -1, 8, 9, -2],  # all invalid
+                    [1, 3, -1, -1, -1],  # multiple valid indices
+                    [0, 4, -1, -1, -1],  # first and last indices valid
                 ]
             ],
             dtype=torch.int32,
+            device=torch_device,
         )
-        query_states = torch.randn(1, 2, 3, 4, requires_grad=True)
-        key_states = torch.randn(1, 2, 5, 4, requires_grad=True)
-        value_states = torch.randn(1, 2, 5, 4, requires_grad=True)
+        query_states = torch.randn(1, 2, 5, 4, device=torch_device, requires_grad=True)
+        key_states = torch.randn(1, 2, 5, 4, device=torch_device, requires_grad=True)
+        value_states = torch.randn(1, 2, 5, 4, device=torch_device, requires_grad=True)
 
         mask = build_attention_mask_from_topk(config, topk_indices, query_states, kv_length=5)
         expected = torch.tensor(
@@ -713,11 +719,14 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
                     [
                         [True, False, True, False, False],
                         [False, False, False, True, False],
-                        [True, False, False, False, False],
+                        [False, False, True, False, False],
+                        [False, True, False, True, False],
+                        [True, False, False, False, True],
                     ]
                 ]
             ],
             dtype=torch.bool,
+            device=torch_device,
         )
         self.assertEqual(mask.dtype, torch.bool)
         self.assertTrue(torch.equal(mask, expected))
@@ -732,5 +741,5 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
 
         # Edge case: kv_length == 0 should not raise an IndexError
         empty_mask = build_attention_mask_from_topk(config, topk_indices, query_states, kv_length=0)
-        self.assertEqual(empty_mask.shape, (1, 1, 3, 0))
+        self.assertEqual(empty_mask.shape, (1, 1, 5, 0))
         self.assertEqual(empty_mask.dtype, torch.bool)

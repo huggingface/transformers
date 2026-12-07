@@ -1594,9 +1594,10 @@ def build_attention_mask_from_topk(
 
     # SDPA
     if config._attn_implementation == "sdpa":
-        if kv_length > 0:
-            # Unmask fully masked rows (e.g. padding queries with all -1 indices)
-            mask[..., 0] |= ~mask.any(dim=-1)
+        if kv_length > 0 and mask.shape[-2] == kv_length:
+            # Allow fully masked queries to attend to themselves to avoid NaNs during training
+            diagonal = mask.diagonal(dim1=-2, dim2=-1)
+            diagonal |= ~mask.any(dim=-1)
         return mask
 
     # Eager
