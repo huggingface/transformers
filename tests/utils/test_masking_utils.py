@@ -686,3 +686,51 @@ class MaskTest(MemoryCleanupMixin, unittest.TestCase):
         empty_k = build_selection_mask(torch.empty((2, 4, 0), dtype=torch.int32), kv_length=5)
         self.assertEqual(empty_k.shape, (2, 4, 5))
         self.assertFalse(empty_k.any().item())
+
+    def test_build_attention_mask_from_topk_sdpa_fully_masked_rows(self):
+        from transformers.masking_utils import build_attention_mask_from_topk
+
+        config = LlamaConfig()
+        config._attn_implementation = "sdpa"
+        topk_indices = torch.tensor(
+            [
+                [
+                    [0, 2, -1],  # valid indices including 0
+                    [3, -1, -1],  # valid index excluding 0
+                    [-1, -1, -1],  # fully masked row (e.g. padding)
+                ]
+            ],
+            dtype=torch.int32,
+        )
+        query_states = torch.randn(1, 2, 3, 4, requires_grad=True)
+        key_states = torch.randn(1, 2, 5, 4, requires_grad=True)
+        value_states = torch.randn(1, 2, 5, 4, requires_grad=True)
+
+        mask = build_attention_mask_from_topk(config, topk_indices, query_states, kv_length=5)
+        expected = torch.tensor(
+            [
+                [
+                    [
+                        [True, False, True, False, False],
+                        [False, False, False, True, False],
+                        [True, False, False, False, False],
+                    ]
+                ]
+            ],
+            dtype=torch.bool,
+        )
+        self.assertEqual(mask.dtype, torch.bool)
+        self.assertTrue(torch.equal(mask, expected))
+
+        # Verify SDPA forward and backward produce no NaNs on fully masked rows
+        attn_output = torch.nn.functional.scaled_dot_product_attention(
+            query_states, key_states, value_states, attn_mask=mask
+        )
+        self.assertFalse(torch.isnan(attn_output).any().item())
+        attn_output.sum().backward()
+        self.assertFalse(torch.isnan(query_states.grad).any().item())
+
+        # Edge case: kv_length == 0 should not raise an IndexError
+        empty_mask = build_attention_mask_from_topk(config, topk_indices, query_states, kv_length=0)
+        self.assertEqual(empty_mask.shape, (1, 1, 3, 0))
+        self.assertEqual(empty_mask.dtype, torch.bool)

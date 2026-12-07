@@ -1594,6 +1594,8 @@ def build_attention_mask_from_topk(
 
     # SDPA
     if config._attn_implementation == "sdpa":
+        if kv_length > 0:
+            mask[..., 0] |= ~mask.any(dim=-1)
         return mask
 
     # Eager
