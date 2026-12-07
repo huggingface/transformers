@@ -13,7 +13,6 @@
 # limitations under the License.
 from __future__ import annotations
 
-import math
 from collections.abc import Callable
 from functools import lru_cache, wraps
 from typing import Literal
@@ -585,19 +584,18 @@ ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
 
 
 @lru_cache
-def _cuda_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
+def _cuda_strategy(device: torch.device) -> tuple[float, bool]:
     """
     NVIDIA GPUs: memory bandwidth (bytes/s) from the memory clock (kHz) at double data rate, and a native grouped
-    matmul kernel on Hopper and Blackwell datacenter GPUs, in bf16.
+    matmul kernel on Hopper and Blackwell datacenter GPUs.
     """
     properties = torch.cuda.get_device_properties(device)
     bandwidth = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
-    native_grouped_mm = torch.cuda.get_device_capability(device)[0] in (9, 10) and dtype == torch.bfloat16
-    return bandwidth, native_grouped_mm
+    return bandwidth, torch.cuda.get_device_capability(device)[0] in (9, 10)
 
 
 @lru_cache
-def _rocm_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
+def _rocm_strategy(device: torch.device) -> tuple[float, bool]:
     """
     AMD GPUs: memory bandwidth (bytes/s) from the memory clock (kHz), which ROCm reports at half the data rate, at a
     quarter for HBM3 (MI300 and later, compute capability 9.4+) and at a sixteenth for GDDR6 (discrete Radeon, 10.0+).
@@ -615,7 +613,7 @@ def _rocm_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, boo
 
 
 @lru_cache
-def _xpu_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool]:
+def _xpu_strategy(device: torch.device) -> tuple[float, bool]:
     """
     Intel GPUs: memory bandwidth (bytes/s) from the memory clock (MHz), 0 on torch < 2.11 which doesn't report it.
     No native grouped matmul kernel. The clock is already the data rate, but Level Zero reports the address bits (64)
@@ -626,7 +624,7 @@ def _xpu_strategy(device: torch.device, dtype: torch.dtype) -> tuple[float, bool
     return bandwidth, False
 
 
-# Per device type: its memory bandwidth and whether `grouped_mm` runs a native kernel there
+# Per device type: its memory bandwidth and whether `grouped_mm` runs a native kernel there (in bf16)
 _DEVICE_STRATEGIES = {"cuda": _cuda_strategy, "rocm": _rocm_strategy, "xpu": _xpu_strategy}
 
 
@@ -634,47 +632,10 @@ def get_best_experts_implementation(
     experts: torch.nn.Module, hidden_states: torch.Tensor, top_k_index: torch.Tensor
 ) -> Literal["batched_mm", "grouped_mm"]:
     """
-    The faster of `batched_mm` and `grouped_mm` on these tokens:
+    The faster of `batched_mm` and `grouped_mm` on these tokens, by their estimated latency for a decoder layer:
     - `batched_mm` for few tokens and small experts, where its fewer kernel launches outweigh its expert copies
     - `grouped_mm` with gradients
     - `grouped_mm` when traced (`torch.export`, `torch.jit`, `torch.fx`)
-    """
-    weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
-    if get_device_type(weight.device) not in _DEVICE_STRATEGIES:
-        return "grouped_mm"
-
-    compiling = is_torchdynamo_compiling()
-    capturing = is_cuda_stream_capturing()
-    training = is_training(hidden_states, weight)
-    tracing = is_exporting(hidden_states)
-    return _best_experts_implementation(
-        up_shape=weight.shape,
-        down_shape=experts.down_proj.shape,
-        num_tokens=hidden_states.shape[0],
-        top_k=top_k_index.shape[-1],
-        device=weight.device,
-        dtype=weight.dtype,
-        compiling=compiling,
-        capturing=capturing,
-        training=training,
-        tracing=tracing,
-    )
-
-
-def _best_experts_implementation(
-    up_shape: tuple[int, ...],
-    down_shape: tuple[int, ...],
-    num_tokens: int,
-    top_k: int,
-    device: torch.device,
-    dtype: torch.dtype,
-    compiling: bool,
-    capturing: bool,
-    training: bool,
-    tracing: bool,
-) -> Literal["batched_mm", "grouped_mm"]:
-    """
-    Picks the implementation with the lower estimated latency for a decoder layer.
 
     Both are bound by bytes and kernel launches:
     - `batched_mm` copies one expert per token and top-k slot and reads the copies back (~3 x tokens x top-k x expert
@@ -689,19 +650,24 @@ def _best_experts_implementation(
     Before any estimate, a CUDA graph capture (which a sync breaks) forces `batched_mm` when `grouped_mm` syncs, and
     gradients, tracing or compilation (with no host work left to save) force `grouped_mm`.
     """
-    bandwidth, native_grouped_mm = _DEVICE_STRATEGIES[get_device_type(device)](device, dtype)
-    grouped_mm_syncs = dtype.itemsize > 1 and not native_grouped_mm
-    if grouped_mm_syncs and capturing:
-        return "batched_mm"
-    # `batched_mm`'s backward would keep the copies, and traced it would copy them at prefill sizes too
-    if training or tracing or (compiling and not grouped_mm_syncs):
-        return "grouped_mm"
-    if bandwidth == 0:
+    weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
+    device_type = get_device_type(weight.device)
+    if device_type not in _DEVICE_STRATEGIES:
         return "grouped_mm"
 
-    num_experts = up_shape[0]
+    bandwidth, native_grouped_mm = _DEVICE_STRATEGIES[device_type](weight.device)
+    dtype = weight.dtype
+    grouped_mm_syncs = dtype.itemsize > 1 and not (native_grouped_mm and dtype == torch.bfloat16)
+    if grouped_mm_syncs and is_cuda_stream_capturing():
+        return "batched_mm"
+    # `batched_mm`'s backward would keep the copies, and traced it would copy them at prefill sizes too
+    compiling = is_torchdynamo_compiling() and not grouped_mm_syncs
+    if is_training(hidden_states, weight) or is_exporting(hidden_states) or compiling or bandwidth == 0:
+        return "grouped_mm"
+
+    num_tokens, top_k, num_experts = hidden_states.shape[0], top_k_index.shape[-1], weight.shape[0]
     # Biases and scales are negligible next to the projections
-    expert_bytes = (math.prod(up_shape) + math.prod(down_shape)) * dtype.itemsize / num_experts
+    expert_bytes = (weight.numel() + experts.down_proj.numel()) * dtype.itemsize / num_experts
     # Experts hit by tokens routed uniformly
     experts_hit = num_experts * (1 - (1 - top_k / num_experts) ** num_tokens)
 

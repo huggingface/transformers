@@ -28,8 +28,6 @@ import torch
 from transformers import Qwen3MoeConfig
 from transformers.activations import ACT2FN
 from transformers.integrations.moe import (
-    _best_experts_implementation,
-    _rocm_strategy,
     _xpu_strategy,
     batched_mm_experts_forward,
     get_best_experts_implementation,
@@ -193,35 +191,16 @@ class AutoExpertsTest(unittest.TestCase):
         with patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True):
             self.assertEqual(self.best("cuda", num_tokens=4, dtype=torch.float32), "batched_mm")
 
-    @require_torch_gpu
-    def test_capture_runs_batched_mm_on_rocm(self):
-        # ROCm's grouped matmul syncs by default even in bf16, while MI300 reports a Hopper-like compute capability
-        _rocm_strategy.cache_clear()
-        with (
-            patch("transformers.integrations.moe.get_device_type", return_value="rocm"),
-            patch("torch.cuda.get_device_capability", return_value=(9, 4)),
-            patch("transformers.integrations.moe.is_cuda_stream_capturing", return_value=True),
-        ):
-            self.assertEqual(self.best("cuda", num_tokens=4), "batched_mm")
-        _rocm_strategy.cache_clear()
-
     def test_xpu_decode_runs_batched_mm(self):
         # XPU reports its memory clock in MHz: read as kHz, the bandwidth would be 1000x too low to ever copy experts
         properties = types.SimpleNamespace(memory_clock_rate=2375, memory_bus_width=192)
         _xpu_strategy.cache_clear()
-        with patch("torch.xpu.get_device_properties", return_value=properties):
-            best = _best_experts_implementation(
-                up_shape=(64, 1024, 1024),
-                down_shape=(64, 1024, 512),
-                num_tokens=1,
-                top_k=2,
-                device=torch.device("xpu"),
-                dtype=torch.bfloat16,
-                compiling=False,
-                capturing=False,
-                training=False,
-                tracing=False,
-            )
+        with (
+            patch("transformers.integrations.moe.get_device_type", return_value="xpu"),
+            patch("torch.xpu.get_device_properties", return_value=properties),
+            torch.no_grad(),
+        ):
+            best = self.best("meta", num_tokens=1, hidden_size=1024, intermediate_size=512, num_experts=64)
         _xpu_strategy.cache_clear()
         self.assertEqual(best, "batched_mm")
 

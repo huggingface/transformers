@@ -1970,10 +1970,10 @@ def is_exporting(tensor=None) -> bool:
 
 
 def is_training(*tensors) -> bool:
-    """Checks whether autograd records the ops on these tensors (any op, when none are given)"""
+    """Checks whether autograd records the ops on these tensors"""
     import torch
 
-    return torch.is_grad_enabled() and (not tensors or any(tensor.requires_grad for tensor in tensors))
+    return torch.is_grad_enabled() and any(tensor.requires_grad for tensor in tensors)
 
 
 def torch_compilable_check(cond: Any, msg: str | Callable[[], str], error_type: type[Exception] = ValueError) -> None:
