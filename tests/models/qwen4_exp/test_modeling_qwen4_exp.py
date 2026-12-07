@@ -663,22 +663,8 @@ class Qwen4ExpVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
         def run_both(hidden_states, position_ids, attention_mask, cache_ref=None, cache_opt=None):
             pos_3d = position_ids.unsqueeze(0).expand(3, -1, -1)
             pe = rotary(hidden_states, pos_3d)
-            ref = indexer(
-                hidden_states,
-                pe,
-                attention_mask,
-                cache=cache_ref,
-                max_chunk_queries=10**9,
-                target_score_elements=10**12,
-            )
-            opt = indexer(
-                hidden_states,
-                pe,
-                attention_mask,
-                cache=cache_opt,
-                max_chunk_queries=16,
-                target_score_elements=10**12,
-            )
+            ref = indexer(hidden_states, pe, attention_mask, cache=cache_ref, chunk_size=None)
+            opt = indexer(hidden_states, pe, attention_mask, cache=cache_opt, chunk_size=16)
             return ref, opt
 
         with torch.no_grad():

@@ -158,36 +158,14 @@ def prepare_compression_groups(
     return groups[:, :-1], tail
 
 
-def get_compression_query_bounds(
-    attention_mask: torch.Tensor,
-    seq_length: int,
-    group_size: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Compute per-query valid-token counts and causal complete-group bounds `[first_group, complete_groups)`
-    from the cumulative compression `attention_mask`.
-    """
-    attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(seq_length + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
-
-    # A jump in the counts marks a new packed sequence
-    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
-    first_group = sequence_starts // group_size
-
-    # Only complete groups are visible
-    complete_groups = query_counts // group_size
-    return query_counts, first_group, complete_groups
-
-
 def select_compression_indices(
-    scores: torch.Tensor,
+    scores: torch.Tensor | Callable[[slice], torch.Tensor],
     attention_mask: torch.Tensor,
     budget: int,
     group_size: int,
     include_tail: bool = True,
-    query_bounds: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    seq_length: int | None = None,
+    chunk_size: int | None = None,
     **kwargs,
 ) -> torch.Tensor:
     """
@@ -210,32 +188,41 @@ def select_compression_indices(
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
     """
     attention_mask = torch.atleast_2d(attention_mask)
-    if query_bounds is None:
-        query_counts, first_group, complete_groups = get_compression_query_bounds(
-            attention_mask, scores.shape[-2], group_size
-        )
-    else:
-        query_counts, first_group, complete_groups = query_bounds
+    num_queries = scores.shape[-2] if isinstance(scores, torch.Tensor) else seq_length
+    counts = attention_mask[:, -(num_queries + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
 
-    offsets = torch.arange(group_size, device=scores.device)
-    if scores.shape[-1] == 0:
-        indices = scores.new_full((*scores.shape[:-1], budget), -1, dtype=torch.long)
+    # A jump in the counts marks a new packed sequence
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_group = sequence_starts // group_size
+
+    # Only complete groups are visible
+    complete_groups = query_counts // group_size
+
+    group_budget = budget // group_size
+    if callable(scores):
+        step = chunk_size or num_queries
+        group_chunks = []
+        for start in range(0, num_queries, step):
+            query_slice = slice(start, min(num_queries, start + step))
+            chunk_scores = scores(query_slice)
+            candidates = torch.arange(chunk_scores.shape[-1], device=chunk_scores.device)
+            invalid = (candidates < first_group[:, query_slice]) | (candidates >= complete_groups[:, query_slice])
+            group_chunks.append(select_topk_indices(chunk_scores.masked_fill(invalid, float("-inf")), group_budget))
+        groups = group_chunks[0] if len(group_chunks) == 1 else torch.cat(group_chunks, dim=1)
     else:
         candidates = torch.arange(scores.shape[-1], device=scores.device)
         invalid = (candidates < first_group) | (candidates >= complete_groups)
-        if scores.requires_grad:
-            scores = scores.masked_fill(invalid, float("-inf"))
-        else:
-            scores.masked_fill_(invalid, float("-inf"))
-
-        group_budget = budget // group_size
+        scores = scores.masked_fill(invalid, float("-inf"))
         groups = select_topk_indices(scores, group_budget)
 
-        # Expand groups into valid-token ranks, preserving -1 for invalid selections
-        indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+    # Expand groups into valid-token ranks, preserving -1 for invalid selections
+    offsets = torch.arange(group_size, device=groups.device)
+    indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
 
-        if indices.shape[-1] < budget:
-            indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
 
     # Optionally append the unfinished group outside the budget
     if include_tail:
@@ -301,59 +288,28 @@ def score_and_select_compression_indices(
     attention_mask: torch.Tensor,
     budget: int,
     group_size: int,
-    max_chunk_queries: int = 1024,
-    target_score_elements: int = 32 * 1024 * 1024,
+    chunk_size: int | None = 512,
     **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
-    Score each query `(batch, seq_len, heads, head_dim)` against the compressed keys `(batch, groups, head_dim)`, as
-    the ReLU of each head's dot product summed over heads, and select the key positions of the best groups.
-
-    Scores and top-k selection are computed in memory-bounded query chunks so long contexts avoid materializing an
-    `O(batch * seq_len^2)` FP32 score tensor, while statically pruning future key groups for 2D causal masks.
+    Score each query `(batch, seq_len, heads, head_dim)` against the compressed keys `(batch, groups, head_dim)`
+    and select the top-k KV indices in query chunks to avoid materializing an `O(seq_len^2)` FP32 score tensor.
     """
-    batch_size, seq_length, n_heads, head_dim = query.shape
-    num_groups = keys.shape[1]
     keys_t = keys.transpose(-1, -2).float().unsqueeze(1)
-    scale = 1.0 / math.sqrt(head_dim)
+    scale = math.sqrt(query.shape[-1])
 
-    denom = max(1, batch_size * n_heads * max(1, num_groups))
-    chunk_size = min(seq_length, max_chunk_queries, max(1, target_score_elements // denom))
-    if 64 <= chunk_size < seq_length:
-        chunk_size = (chunk_size // 64) * 64
+    def score_chunk(query_slice: slice) -> torch.Tensor:
+        return torch.matmul(query[:, query_slice].float(), keys_t).relu().sum(dim=-2) / scale
 
-    if chunk_size >= seq_length:
-        scores = torch.matmul(query.float(), keys_t)
-        scores = F.relu(scores, inplace=not scores.requires_grad).sum(dim=-2) * scale
-        return select_compression_indices(scores, attention_mask, budget, group_size=group_size, **kwargs)
-
-    query_counts, first_group, complete_groups = get_compression_query_bounds(attention_mask, seq_length, group_size)
-    can_causal_prune = attention_mask.ndim == 2
-    past_length = (attention_mask.shape[-1] - 1) - seq_length
-
-    selected_indices = None
-    for qs in range(0, seq_length, chunk_size):
-        qe = min(seq_length, qs + chunk_size)
-        max_groups = min(num_groups, max(0, (past_length + qe) // group_size)) if can_causal_prune else num_groups
-        if max_groups == 0:
-            scores_chunk = query.new_empty((batch_size, qe - qs, 0), dtype=torch.float32)
-        else:
-            scores_chunk = torch.matmul(query[:, qs:qe].float(), keys_t[..., :max_groups])
-            scores_chunk = F.relu(scores_chunk, inplace=not scores_chunk.requires_grad).sum(dim=-2) * scale
-
-        chunk_indices = select_compression_indices(
-            scores_chunk,
-            attention_mask,
-            budget,
-            group_size=group_size,
-            query_bounds=(query_counts[:, qs:qe], first_group[:, qs:qe], complete_groups[:, qs:qe]),
-            **kwargs,
-        )
-        if selected_indices is None:
-            selected_indices = chunk_indices.new_empty((batch_size, seq_length, chunk_indices.shape[-1]))
-        selected_indices[:, qs:qe] = chunk_indices
-
-    return selected_indices
+    return select_compression_indices(
+        score_chunk,
+        attention_mask,
+        budget,
+        group_size=group_size,
+        seq_length=query.shape[1],
+        chunk_size=chunk_size,
+        **kwargs,
+    )
 
 
 class Qwen4TextQSAIndexer(nn.Module):
