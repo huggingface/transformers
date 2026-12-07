@@ -761,6 +761,8 @@ class ModelTesterMixin(ExportTesterMixin):
     # Models added before 2023 skip `test_can_init_all_missing_weights` unless they set this once their `_init_weights` is fixed
     test_can_init_all_missing_weights_before_2023 = False
     is_encoder_decoder = False
+    # DSA or compressed variations of it
+    is_compression_based = False
     has_attentions = True
     _is_composite = False
     model_split_percents = [0.5, 0.7, 0.9]
@@ -876,6 +878,7 @@ class ModelTesterMixin(ExportTesterMixin):
             "ZambaModelTest": 5,  # The minimum number to test beyond the initial ["mamba", "mamba", "hybrid"] in `ZambaConfig._layers_block_type`
             "Wav2Vec2BertModelTest": 4,
             "Lfm3ModelTest": 3,  # One layer per operator type: ["full_attention", "sliding_attention", "conv"]
+            "LiquidCodecModelTest": 3,  # Lfm3 halves: one layer per operator type
             "Inkling2LoopTextModelTest": 4,  # need to test all layer types (before loop, loop, after loop). 2 layers for loop because of sliding and full attention layers.
             "LaraMiniModelTest": 3,  # One layer per token mixer: ["linear_attention", "sliding_attention", "full_attention"]
         }
@@ -3466,17 +3469,17 @@ class ModelTesterMixin(ExportTesterMixin):
                 continue
 
             inputs_dict_class = self._prepare_for_class(inputs_dict, model_class)
-            model = model_class(config).eval()
-            model = model.to(torch_device)
-
-            set_seed(42)
-            base_output = model(**inputs_dict_class)
-
-            model_size = compute_module_sizes(model)[0][""]
-            # We test several splits of sizes to make sure it works.
-            max_gpu_sizes = [int(p * model_size) for p in self.model_split_percents[1:]]
             with tempfile.TemporaryDirectory() as tmp_dir:
-                model.cpu().save_pretrained(tmp_dir)
+                model = model_class(copy.deepcopy(config))
+                model.save_pretrained(tmp_dir)
+
+                model = model.from_pretrained(tmp_dir, device_map=torch_device)
+                set_seed(42)
+                base_output = model(**inputs_dict_class)
+
+                model_size = compute_module_sizes(model)[0][""]
+                # We test several splits of sizes to make sure it works.
+                max_gpu_sizes = [int(p * model_size) for p in self.model_split_percents[1:]]
 
                 for max_size in max_gpu_sizes:
                     max_memory = {0: max_size, 1: model_size * 2, "cpu": model_size * 2}
@@ -4107,6 +4110,9 @@ class ModelTesterMixin(ExportTesterMixin):
     @require_torch_accelerator
     @slow
     def test_sdpa_can_dispatch_on_flash(self):
+        if self.is_compression_based:
+            self.skipTest(reason="Model architecture (indexer) cannot support FA backend via SDPA")
+
         if not self.has_attentions:
             self.skipTest(reason="Model architecture does not support attentions")
 
@@ -4368,6 +4374,12 @@ class ModelTesterMixin(ExportTesterMixin):
 
                 dummy_input = inputs_dict[model.main_input_name]
                 dummy_attention_mask = inputs_dict.get("attention_mask", torch.ones_like(dummy_input))
+                # Some models need other inputs along the main one (e.g. audio codes for Moshi)
+                extra_inputs = {
+                    key: inputs_dict[key]
+                    for key in getattr(self, "additional_model_inputs", [])
+                    if key in inputs_dict and key != "attention_mask"
+                }
                 batch_size = dummy_attention_mask.shape[0]
 
                 is_padding_right = dummy_attention_mask[:, -1].sum().item() != batch_size
@@ -4401,9 +4413,9 @@ class ModelTesterMixin(ExportTesterMixin):
                         decoder_attention_mask=dummy_decoder_attention_mask,
                     )
                 else:
-                    _ = model(dummy_input)
+                    _ = model(dummy_input, **extra_inputs)
                     # with attention mask
-                    _ = model(dummy_input, attention_mask=dummy_attention_mask)
+                    _ = model(dummy_input, attention_mask=dummy_attention_mask, **extra_inputs)
 
     @require_flash_attn
     @require_torch_accelerator

@@ -66,7 +66,7 @@ class BambaRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_default_rope_parameters(config: BambaConfig, device=None, **kwargs) -> tuple[torch.Tensor, float]:
+    def compute_default_rope_parameters(config: BambaConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -77,14 +77,14 @@ class BambaRotaryEmbedding(nn.Module):
             post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
         """
         base = config.rope_parameters["rope_theta"]
-        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         partial_rotary_factor = config.rope_parameters.get("partial_rotary_factor", 1.0)
-        dim = int(dim * partial_rotary_factor)
+        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        dim = int(head_dim * partial_rotary_factor)
 
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
@@ -294,10 +294,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -305,6 +306,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -351,6 +353,7 @@ def causal_conv1d_forward(
 
     # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
     if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
         return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
 
     if cache is not None:
@@ -646,9 +649,13 @@ def mamba2_scan_forward(
         C = C.view(batch_size, module.n_groups, module.ssm_state_size)
         D = module.D[:, None].expand(-1, module.head_dim)
         dt_bias = module.dt_bias[:, None].expand(-1, module.head_dim)
+        # We need to clone here because the kernel below updates it in-place, and we want out-of-place for the Cache in case
+        # we record the history
+        next_state = recurrent_state.clone()
         scan_output = mamba2_selective_state_update(
-            recurrent_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=True, **kwargs
+            next_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=True, **kwargs
         )
+        cache.update_recurrent_state(next_state, module.layer_idx)
         return scan_output.view(batch_size, 1, -1)
 
     # Chunked form
@@ -696,6 +703,9 @@ def mamba2_scan_forward(
     last_recurrent_state = (
         last_scan_recurrent_state if last_scan_recurrent_state is not None else A.new_zeros(B.shape[0], *A.shape)
     )
+    # Keep the state at the scan/recurrent boundary to allow rolling back all sequential tokens
+    if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
+        intermediate_recurrent_states.append(last_recurrent_state.clone())
     for i in range(num_intermediate_recurrent_states):
         local_output = mamba2_selective_state_update(
             last_recurrent_state,

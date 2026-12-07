@@ -45,7 +45,7 @@ from .configuration_zaya import ZayaConfig
 
 
 class ZayaRotaryEmbedding(nn.Module):
-    def __init__(self, config: ZayaConfig, device=None):
+    def __init__(self, config: ZayaConfig):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -61,14 +61,14 @@ class ZayaRotaryEmbedding(nn.Module):
             rope_init_fn: Callable = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(self.config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(self.config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: ZayaConfig, device=None, layer_type: str | None = None, **kwargs
+        config: ZayaConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -92,7 +92,7 @@ class ZayaRotaryEmbedding(nn.Module):
 
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
@@ -201,7 +201,7 @@ class ZayaCCAProjection(nn.Module):
         if conv_mask is not None:
             hidden_states = hidden_states * conv_mask[:, :, None].to(hidden_states.dtype)
 
-        # Retrieve conv state if there is a cache. It may be None if the layer is not initialized.
+        # Retrieve states if there is a cache. It may be None if the layer is not initialized.
         if cache is not None:
             cached_qk_states = cache.get_conv_state(self.layer_idx, state_idx=0)
             recurrent_v_state = cache.get_recurrent_state(self.layer_idx, state_idx=0)
@@ -209,6 +209,7 @@ class ZayaCCAProjection(nn.Module):
             cached_qk_states, recurrent_v_state = None, None
 
         input_shape = hidden_states.shape[:-1]
+        seq_len = input_shape[-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
         projected_queries = self.q_proj(hidden_states)
@@ -222,18 +223,18 @@ class ZayaCCAProjection(nn.Module):
         key_residual = query_residual.view(*input_shape, -1, self.num_key_value_groups, self.head_dim).mean(dim=-2)
 
         qk_states = qk_states.transpose(1, 2)
-        if cached_qk_states is not None:
-            qk_states = torch.cat([cached_qk_states, qk_states], dim=-1)
-        else:
-            qk_states = F.pad(qk_states, (self.conv_kernel_size, 0))
 
         if cache is not None:
-            new_conv_state = qk_states[..., -self.conv_kernel_size :]
-            new_conv_state = F.pad(new_conv_state, (self.conv_kernel_size - new_conv_state.shape[-1], 0))
-            cache.update_conv_state(new_conv_state, self.layer_idx)
+            qk_states = cache.update_conv_state(qk_states, self.layer_idx, conv_kernel_size=self.conv_kernel_size)
+        if cached_qk_states is None:
+            qk_states = F.pad(qk_states, (self.conv_kernel_size, 0))
 
         qk_states = self.conv_qk_depthwise(qk_states)
         qk_states = self.conv_qk_grouped(qk_states).transpose(1, 2)
+
+        # Drop the previous states prepended by the cache
+        if cache is not None:
+            qk_states = qk_states[:, -seq_len:, :]
 
         query_hidden_size = query_residual.shape[-2] * query_residual.shape[-1]
         query = qk_states[..., :query_hidden_size].view(*hidden_shape) + query_residual

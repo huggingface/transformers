@@ -590,7 +590,7 @@ def build_response_parser(
     Returns ``None`` when no template is available for the model (then text
     streams through unparsed).
 
-    `input_ids` is decoded and passed to the parser as `prefix=` so templates
+    The parser is fed generated token ids, with `input_ids` as `prefix=` so templates
     that declare a `start_anchor` get prefill-aware parsing (e.g. for a future
     prefilled `<think>\\n` opener). Templates without `start_anchor` fail
     closed and ignore the prefix — safe for chat templates where the anchor
@@ -600,7 +600,7 @@ def build_response_parser(
     if template is None:
         return None
     tokenizer = getattr(processor, "tokenizer", processor)
-    return ResponseParser(template, prefix=_decode_prefix(tokenizer, input_ids), tools=tools)
+    return ResponseParser(template, prefix=_unwrap_ids(input_ids), tools=tools, tokenizer=tokenizer)
 
 
 def _normalize_tool_call(value: dict) -> ToolCall:
@@ -620,18 +620,18 @@ def _normalize_tool_call(value: dict) -> ToolCall:
     return ToolCall(name=fn["name"], arguments=args)
 
 
-def _decode_prefix(tokenizer, input_ids) -> str:
-    """Decode ``input_ids`` to the chat prompt string the parser expects as ``prefix=``.
+def _unwrap_ids(input_ids) -> list[int]:
+    """Unwrap ``input_ids`` to the token ids the parser expects as ``prefix=``.
 
     Its shape varies:
     ``apply_chat_template(return_tensors="pt")`` hands us a 2D ``[1, N]`` tensor
     while continuous batching hands us a flat ``list[int]``. Both forms hold a
-    single sequence; this helper unwraps it before decoding."""
+    single sequence."""
     if hasattr(input_ids, "tolist"):
         input_ids = input_ids.tolist()
     if input_ids and isinstance(input_ids[0], list):
         input_ids = input_ids[0]
-    return tokenizer.decode(input_ids)
+    return input_ids
 
 
 def parse_assistant_message(
@@ -649,16 +649,14 @@ def parse_assistant_message(
     ``(cleaned_content, None, None)`` — i.e., surface the raw model decode.
 
     ``cleaned_content`` is the ``skip_special_tokens=True`` decode of
-    ``generated_ids``. The parser itself runs on the raw decode (keeping
-    special tokens so it can match delimiters like Gemma 4's ``<|tool_call>``);
+    ``generated_ids``. The parser itself runs on the token ids (so it can match
+    special-token delimiters like Gemma 4's ``<|tool_call>``);
     ``cleaned_content`` is only used on the no-template path."""
     template = get_response_template(processor, config)
     if template is None:
         return cleaned_content, None, None
     tokenizer = getattr(processor, "tokenizer", processor)
-    parsed = tokenizer.parse_response(
-        generated_ids, template, prefix=_decode_prefix(tokenizer, input_ids), tools=tools
-    )
+    parsed = tokenizer.parse_response(generated_ids, template, prefix=_unwrap_ids(input_ids), tools=tools)
     # Absent ``content`` key means the model emitted only tool calls / thinking;
     # surface that as an empty string rather than swapping in the raw decode.
     content = parsed.get("content", "")
@@ -709,14 +707,14 @@ def response_events_to_chunks(events: list[dict]) -> list:
 class Detokenizer:
     """
     Turns one request's tokens into text, as they come from the model's process: decodes them incrementally (the Rust
-    tokenizer's ``DecodeStream``), and with a response parser, turns the text into typed items: plain ``str`` content,
+    tokenizer's ``DecodeStream``), or with a response parser, parses the tokens into typed items: plain ``str`` content,
     :class:`ReasoningText`, :class:`ToolCall`. The items go to `queue`, which ends with ``None`` (see `end`), or a
     `_StreamError`. `cancel` cancels the request (see `EngineClient.generate_streaming`).
 
     Args:
         tokenizer (`tokenizers.Tokenizer`): The Rust tokenizer (``tokenizer._tokenizer``).
         queue (`asyncio.Queue`): Receives the text, on the event loop.
-        response_parser (`ResponseParser`, *optional*): Parses the text into content, reasoning and tool calls.
+        response_parser (`ResponseParser`, *optional*): Parses the tokens into content, reasoning and tool calls.
             Without it, the text streams as is, without special tokens.
     """
 
@@ -726,7 +724,7 @@ class Detokenizer:
         from tokenizers.decoders import DecodeStream
 
         self._tokenizer, self._queue, self._parser = tokenizer, queue, response_parser
-        self._decode_stream = DecodeStream([], skip_special_tokens=response_parser is None)
+        self._decode_stream = DecodeStream([], skip_special_tokens=True)
         self.total_tokens = 0
         self.task: asyncio.Task | None = None
         if response_parser is not None:
@@ -736,14 +734,11 @@ class Detokenizer:
     def put_token(self, token_id: int) -> None:
         """A token from the model's process: decoded, and its text queued."""
         self.total_tokens += 1
-        text = self._decode_stream.step(self._tokenizer, token_id)
-        if text is None:
-            return
-        if self._parser is None:
-            self._queue.put_nowait(text)
-        else:
-            for item in response_events_to_chunks(self._parser.feed(text)):
+        if self._parser is not None:
+            for item in response_events_to_chunks(self._parser.feed([token_id])):
                 self._queue.put_nowait(item)
+        elif (text := self._decode_stream.step(self._tokenizer, token_id)) is not None:
+            self._queue.put_nowait(text)
 
     def end(self) -> None:
         """The request ended: flushes the parser's last events, then queues ``None``."""
