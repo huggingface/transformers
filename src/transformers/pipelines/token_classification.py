@@ -147,15 +147,16 @@ class TokenClassificationPipeline(ChunkPipeline):
         ignore_labels=None,
         aggregation_strategy: AggregationStrategy | None = None,
         offset_mapping: list[tuple[int, int]] | None = None,
-        is_split_into_words: bool = False,
+        is_split_into_words: bool | None = None,
         stride: int | None = None,
         delimiter: str | None = None,
     ):
         preprocess_params = {}
-        preprocess_params["is_split_into_words"] = is_split_into_words
+        if is_split_into_words is not None:
+            preprocess_params["is_split_into_words"] = is_split_into_words
 
-        if is_split_into_words:
-            preprocess_params["delimiter"] = " " if delimiter is None else delimiter
+        if delimiter is not None:
+            preprocess_params["delimiter"] = delimiter
 
         if offset_mapping is not None:
             preprocess_params["offset_mapping"] = offset_mapping
@@ -235,8 +236,19 @@ class TokenClassificationPipeline(ChunkPipeline):
         """
 
         _inputs, is_split_into_words, offset_mapping, delimiter = self._args_parser(inputs, **kwargs)
-        kwargs["is_split_into_words"] = is_split_into_words
-        kwargs["delimiter"] = delimiter
+        # Only forward call-time overrides so __init__ defaults in self._preprocess_params are not clobbered.
+        if "is_split_into_words" in kwargs and kwargs["is_split_into_words"] is not None:
+            kwargs["is_split_into_words"] = is_split_into_words
+        else:
+            kwargs.pop("is_split_into_words", None)
+            if is_split_into_words:
+                kwargs["is_split_into_words"] = True
+            else:
+                is_split_into_words = self._preprocess_params.get("is_split_into_words", False)
+        if delimiter is not None:
+            kwargs["delimiter"] = delimiter
+        elif "delimiter" in kwargs:
+            kwargs.pop("delimiter")
         if is_split_into_words and not all(isinstance(input, list) for input in inputs):
             return super().__call__([inputs], **kwargs)
         if offset_mapping:
@@ -249,9 +261,11 @@ class TokenClassificationPipeline(ChunkPipeline):
         truncation = self.tokenizer.model_max_length and self.tokenizer.model_max_length > 0
 
         word_to_chars_map = None
-        is_split_into_words = preprocess_params["is_split_into_words"]
+        is_split_into_words = preprocess_params.get("is_split_into_words", False)
         if is_split_into_words:
-            delimiter = preprocess_params["delimiter"]
+            delimiter = preprocess_params.get("delimiter", " ")
+            if delimiter is None:
+                delimiter = " "
             if not isinstance(sentence, list):
                 raise ValueError("When `is_split_into_words=True`, `sentence` must be a list of tokens.")
             words = sentence

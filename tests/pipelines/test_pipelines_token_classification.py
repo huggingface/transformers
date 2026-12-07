@@ -20,6 +20,9 @@ from transformers import (
     MODEL_FOR_TOKEN_CLASSIFICATION_MAPPING,
     AutoModelForTokenClassification,
     AutoTokenizer,
+    BertConfig,
+    BertForTokenClassification,
+    BertTokenizerFast,
     TokenClassificationPipeline,
     pipeline,
 )
@@ -29,6 +32,7 @@ from transformers.testing_utils import (
     is_pipeline_test,
     is_torch_available,
     nested_simplify,
+    require_tokenizers,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -1034,6 +1038,89 @@ class TokenClassificationPipelineTests(unittest.TestCase):
                 [],
             ],
         )
+
+    @require_torch
+    @require_tokenizers
+    def test_init_is_split_into_words_and_delimiter_persist(self):
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+
+        vocab = {
+            "[UNK]": 0,
+            "[CLS]": 1,
+            "[SEP]": 2,
+            "[PAD]": 3,
+            "Hello": 4,
+            "world": 5,
+            "My": 6,
+            "name": 7,
+        }
+        backend = Tokenizer(WordLevel(vocab=vocab, unk_token="[UNK]"))
+        backend.pre_tokenizer = Whitespace()
+        tokenizer = BertTokenizerFast(
+            tokenizer_object=backend,
+            unk_token="[UNK]",
+            cls_token="[CLS]",
+            sep_token="[SEP]",
+            pad_token="[PAD]",
+            do_lower_case=False,
+        )
+        config = BertConfig(
+            vocab_size=len(vocab),
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=32,
+            num_labels=2,
+            id2label={0: "O", 1: "B-PER"},
+            label2id={"O": 0, "B-PER": 1},
+        )
+        model = BertForTokenClassification(config)
+
+        ner = TokenClassificationPipeline(
+            model=model,
+            tokenizer=tokenizer,
+            is_split_into_words=True,
+            delimiter="",
+            ignore_labels=[],
+        )
+
+        # Single pre-tokenized sentence stays grouped as one result with delimiter=""
+        out_single = ner(["Hello", "world"])
+        self.assertEqual(len(out_single), 1)
+        self.assertEqual(
+            [(e["word"], e["start"], e["end"]) for e in out_single[0]], [("Hello", 0, 5), ("world", 5, 10)]
+        )
+
+        # Batched pre-tokenized inputs work without requiring is_split_into_words=True at call time
+        out_batch = ner([["Hello", "world"], ["My", "name"]])
+        self.assertEqual(len(out_batch), 2)
+        self.assertEqual([(e["start"], e["end"]) for e in out_batch[0]], [(0, 5), (5, 10)])
+        self.assertEqual([(e["start"], e["end"]) for e in out_batch[1]], [(0, 2), (2, 6)])
+
+        # Call-time overrides apply only to that call and do not overwrite __init__ params
+        out_str = ner("Hello world", is_split_into_words=False)
+        self.assertEqual([(e["word"], e["start"], e["end"]) for e in out_str], [("Hello", 0, 5), ("world", 6, 11)])
+
+        out_custom_delim = ner(["Hello", "world"], delimiter="-")
+        self.assertEqual([(e["start"], e["end"]) for e in out_custom_delim[0]], [(0, 5), (6, 11)])
+
+        out_after_overrides = ner(["Hello", "world"])
+        self.assertEqual([(e["start"], e["end"]) for e in out_after_overrides[0]], [(0, 5), (5, 10)])
+
+        # delimiter configured at __init__ without is_split_into_words is preserved for pre-tokenized calls
+        ner_delim_only = TokenClassificationPipeline(
+            model=model,
+            tokenizer=tokenizer,
+            delimiter="",
+            ignore_labels=[],
+        )
+        out_untokenized = ner_delim_only("Hello world")
+        self.assertEqual([(e["start"], e["end"]) for e in out_untokenized], [(0, 5), (6, 11)])
+
+        out_split_call = ner_delim_only(["Hello", "world"], is_split_into_words=True)
+        self.assertEqual([(e["start"], e["end"]) for e in out_split_call[0]], [(0, 5), (5, 10)])
 
 
 class TokenClassificationArgumentHandlerTestCase(unittest.TestCase):
