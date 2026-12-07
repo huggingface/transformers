@@ -56,11 +56,12 @@ class DoryWeightlessL2Norm(torch.nn.Module):
         super().__init__()
         self.variance_epsilon = eps
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + self.variance_epsilon)
-
-    def forward(self, x):
-        return self._norm(x.float()).type_as(x)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        squared_norm = hidden_states.pow(2).sum(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(squared_norm + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"eps={self.variance_epsilon}"
