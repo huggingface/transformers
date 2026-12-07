@@ -498,6 +498,21 @@ model = AutoModelForCausalLM.from_pretrained(
 
 [Prefix caching](#prefix-caching) and the [block table](#block-table) are disabled whenever sliding attention is present, including hybrid models that also have full attention layers.
 
+## Linear attention
+
+Models with linear attention layers, like Qwen3.5 and Qwen3.5-MoE, work with continuous batching. Their gated delta net layers keep fixed-size states per request instead of a KV cache, which `LinearAttentionCacheAllocator` stores in a single block per request. Continuous batching runs these layers with the [flash-linear-attention](https://github.com/fla-org/flash-linear-attention) kernels, so the package must be installed.
+
+```py
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen3.5-4B",
+    attn_implementation="flash_attention_2",
+    device_map="auto",
+    dtype=torch.bfloat16,
+)
+```
+
+These states can't be shared between requests, so [prefix caching](#prefix-caching) and the [block table](#block-table) are disabled. Varlen [CUDA graphs](#cuda-graphs) are turned off as well, because the linear attention kernel reads the sequence lengths on the host, but decode batches still use CUDA graphs.
+
 ## Next steps
 
 - The [Continuous batching blog post](https://huggingface.co/blog/continuous_batching) covers KV caching, chunked prefill, and dynamic scheduling with performance benchmark numbers.
