@@ -48,6 +48,7 @@ if is_torch_available():
 
 if is_accelerate_available():
     from accelerate import dispatch_model
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
     from accelerate.utils import get_max_memory as accelerate_max_memory
     from accelerate.utils.modeling import clean_device_map, get_max_layer_size
 
@@ -398,6 +399,28 @@ def skip_device_map_check():
         accelerate.big_modeling.check_device_map = original_func
 
 
+def _find_escaped_no_split_modules(model: nn.Module, device_map: dict | None) -> dict[str, int | str | torch.device]:
+    if (
+        not getattr(model, "_no_placement_params", None)
+        or not (no_split := getattr(model, "_no_split_modules", None))
+        or not isinstance(device_map, dict)
+        or "" in device_map
+    ):
+        return {}
+    no_split_set = set(no_split)
+    escaped: dict[str, int | str | torch.device] = {}
+    for mod_name, mod in model.named_modules():
+        if not mod_name or mod.__class__.__name__ not in no_split_set:
+            continue
+        parts = mod_name.split(".")
+        if any(".".join(parts[:i]) in device_map for i in range(1, len(parts) + 1)):
+            continue
+        child_devs = {dev for k, dev in device_map.items() if k.startswith(f"{mod_name}.")}
+        if len(child_devs) == 1:
+            escaped[mod_name] = next(iter(child_devs))
+    return escaped
+
+
 def accelerate_dispatch(model, hf_quantizer, device_map, offload_folder, offload_index, offload_buffers):
     device_map_kwargs = {
         "device_map": device_map,
@@ -405,13 +428,15 @@ def accelerate_dispatch(model, hf_quantizer, device_map, offload_folder, offload
         "offload_index": offload_index,
         "offload_buffers": offload_buffers,
     }
-    if "skip_keys" in inspect.signature(dispatch_model).parameters:
+    dispatch_params = inspect.signature(dispatch_model).parameters
+    if "skip_keys" in dispatch_params:
         device_map_kwargs["skip_keys"] = model._skip_keys_device_placement
-    # For HQQ method we force-set the hooks for single GPU envs
-    if (
-        "force_hooks" in inspect.signature(dispatch_model).parameters
-        and hf_quantizer is not None
-        and hf_quantizer.quantization_config.quant_method == QuantizationMethod.HQQ
+    escaped_no_split_modules = _find_escaped_no_split_modules(model, device_map)
+    # Force hooks on single-GPU maps when HQQ is used or when `_no_placement_params` omitted CPU-resident tensors
+    # (otherwise `dispatch_model` falls back to `model.to(device)` and moves omitted huge tables onto GPU 0).
+    if "force_hooks" in dispatch_params and (
+        bool(escaped_no_split_modules)
+        or (hf_quantizer is not None and hf_quantizer.quantization_config.quant_method == QuantizationMethod.HQQ)
     ):
         device_map_kwargs["force_hooks"] = True
     if (
@@ -428,6 +453,19 @@ def accelerate_dispatch(model, hf_quantizer, device_map, offload_folder, offload
         )
         with context_manager:
             dispatch_model(model, **device_map_kwargs)
+        if escaped_no_split_modules:
+
+            class _InputOnlyAlignDevicesHook(AlignDevicesHook):
+                def init_hook(self, mod):
+                    return mod
+
+            for mod_name, target_dev in escaped_no_split_modules.items():
+                mod = model.get_submodule(mod_name)
+                if target_dev not in ("cpu", "disk") and not hasattr(mod, "_hf_hook"):
+                    hook = _InputOnlyAlignDevicesHook(
+                        execution_device=target_dev, skip_keys=model._skip_keys_device_placement
+                    )
+                    add_hook_to_module(mod, hook)
 
 
 def expand_device_map(device_map: dict | None, param_names: list[str]):
@@ -641,6 +679,38 @@ def _init_infer_auto_device_map(
     )
 
 
+def _compute_no_placement_module_sizes(
+    model: nn.Module,
+    module_sizes: dict[str, int],
+    no_split_module_classes: list[str] | set[str] | tuple[str, ...],
+    no_placement_params: set[str] | list[str] | None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    if not no_placement_params or not no_split_module_classes:
+        return module_sizes, {}
+
+    no_placement_set, no_split_set = set(no_placement_params), set(no_split_module_classes)
+    max_layer_module_sizes = defaultdict(int, module_sizes)
+    excluded_module_sizes: dict[str, int] = {}
+
+    for mod_name, mod in model.named_modules():
+        if mod.__class__.__name__ not in no_split_set:
+            continue
+        excluded = sum(
+            module_sizes.get(f"{mod_name}.{n}" if mod_name else n, 0)
+            for n, _ in (*mod.named_parameters(), *mod.named_buffers())
+            if n in no_placement_set
+        )
+        if excluded > 0:
+            excluded_module_sizes[mod_name] = excluded
+            parts = mod_name.split(".") if mod_name else []
+            for idx in range(len(parts) + 1):
+                prefix = ".".join(parts[:idx])
+                if prefix in max_layer_module_sizes:
+                    max_layer_module_sizes[prefix] = max(0, max_layer_module_sizes[prefix] - excluded)
+
+    return max_layer_module_sizes, excluded_module_sizes
+
+
 def infer_auto_device_map(
     model: nn.Module,
     max_memory: dict[int | str, int | str] | None = None,
@@ -704,9 +774,16 @@ def infer_auto_device_map(
     device_memory_used = dict.fromkeys(devices, 0)
     device_buffer_sizes = {}
     device_minimum_assignment_memory = {}
+    escaped_any = False
+
+    max_layer_module_sizes, excluded_module_sizes = _compute_no_placement_module_sizes(
+        model, module_sizes, no_split_module_classes, no_placement_params
+    )
 
     # Initialize maximum largest layer, to know which space to keep in memory
-    max_layer_size, max_layer_names = get_max_layer_size(modules_to_treat, module_sizes, no_split_module_classes)
+    max_layer_size, max_layer_names = get_max_layer_size(
+        modules_to_treat, max_layer_module_sizes, no_split_module_classes
+    )
 
     # Ready ? This is going to be a bit messy.
     while len(modules_to_treat) > 0:
@@ -718,7 +795,7 @@ def infer_auto_device_map(
         if len(max_layer_names) == 0:
             max_layer_size, max_layer_names = get_max_layer_size(
                 [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
-                module_sizes,
+                max_layer_module_sizes,
                 no_split_module_classes,
             )
         # Assess size needed
@@ -758,8 +835,28 @@ def infer_auto_device_map(
             tied_params, module_size, module_sizes, modules_to_treat
         )
 
+        # Keep `_no_placement_params` on accelerators only when remaining accelerator capacity can fit both the
+        # remaining compute backbone and `_no_placement_params`; otherwise escape them so compute layers stay on GPUs.
+        module_excluded_size = module_sizes[name] - max_layer_module_sizes[name]
+        remaining_compute_size = 0
+        next_gpus_budget = 0
+        can_keep_no_placement_on_current_gpu = True
+        if module_excluded_size > 0 and device in gpus and current_max_size is not None:
+            remaining_compute_size = max_layer_module_sizes[name] + sum(
+                max_layer_module_sizes[n] for n, _ in modules_to_treat
+            )
+            next_gpus_budget = sum(
+                max(0, max_memory[d] - device_memory_used[d]) for d in devices[current_device + 1 :] if d in gpus
+            )
+            remaining_gpu_budget = max(0, current_max_size - device_memory_used[device]) + next_gpus_budget
+            can_keep_no_placement_on_current_gpu = (
+                remaining_compute_size + module_excluded_size <= remaining_gpu_budget
+            )
+
         # The module and its tied modules fit on the current device.
-        if current_max_size is None or device_memory_used[device] + module_size_with_ties <= current_max_size:
+        if can_keep_no_placement_on_current_gpu and (
+            current_max_size is None or device_memory_used[device] + module_size_with_ties <= current_max_size
+        ):
             if verbose:
                 output = f"Putting {name}"
 
@@ -800,7 +897,11 @@ def infer_auto_device_map(
             continue
 
         # The current module without tied submodules fits, so we try to split further
-        if len(tied_params) > 0 and device_memory_used[device] + module_size <= current_max_size:
+        if (
+            can_keep_no_placement_on_current_gpu
+            and len(tied_params) > 0
+            and device_memory_used[device] + module_size <= current_max_size
+        ):
             # can we split one of the tied modules to make it smaller or do we need to go on the next device?
             if verbose:
                 print(
@@ -829,7 +930,7 @@ def infer_auto_device_map(
                 # Update the max layer size.
                 max_layer_size, max_layer_names = get_max_layer_size(
                     [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
-                    module_sizes,
+                    max_layer_module_sizes,
                     no_split_module_classes,
                 )
                 split_happened = True
@@ -854,34 +955,51 @@ def infer_auto_device_map(
             # If we have a `no_placement_params` provided and we are one of the `no_split_module_classes`, try to escape completely
             # the `no_placement_params` and place only the other parameters on accelerator. We first check if it would fit on the next device
             # before doing it though, in case we have huge accelerators that could still fit the huge param without escaping
-            next_device = devices[current_device + 1]
-            next_max_size = max_memory[next_device] if next_device != "disk" else float("inf")
-            fits_on_next_device = device_memory_used[next_device] + module_size_with_ties <= next_max_size
-            # If it does not fit on the next fresh gpu, it would lead to offloading any following modules to cpu/disk without
-            # this workaround of `no_placement_params`
+            next_device = devices[current_device + 1] if current_device + 1 < len(devices) else None
+            next_max_size = (
+                max_memory[next_device] if (next_device is not None and next_device != "disk") else float("inf")
+            )
+            fits_full_on_next_gpu = (
+                next_device in gpus
+                and device_memory_used[next_device] + module_size_with_ties <= next_max_size
+                and (module_excluded_size == 0 or remaining_compute_size + module_excluded_size <= next_gpus_budget)
+            )
+            excluded_size = excluded_module_sizes.get(name, 0)
+            escaped_size_with_ties = module_size_with_ties - excluded_size
+            cpu_max_size = max_memory.get("cpu")
+            fits_excluded_on_cpu = (
+                cpu_max_size is None or device_memory_used.get("cpu", 0) + excluded_size <= cpu_max_size
+            )
+            # If no subsequent accelerator can fit the unescaped module (including on 1-GPU or the last GPU where
+            # `next_device` is `"cpu"`), escape `no_placement_params` whenever the remaining tensors fit on `device`.
             if (
-                no_placement_params is not None
-                and module.__class__.__name__ in no_split_module_classes
-                and any(name in no_placement_params for name, _ in module.named_parameters())
-                # Those 2 check that the next device is still a gpu, and that we cannot fit on it even when it's still empty
-                and next_device in gpus
-                and not fits_on_next_device
+                excluded_size > 0
+                and device in gpus
+                and not fits_full_on_next_gpu
+                and fits_excluded_on_cpu
+                and (
+                    current_max_size is None or device_memory_used[device] + escaped_size_with_ties <= current_max_size
+                )
             ):
                 if verbose:
                     print(
                         "This module cannot be split, but contains a `no_placement_params`. Trying to place all other params inside."
                     )
+                escaped_any = True
+                if "cpu" in device_memory_used:
+                    device_memory_used["cpu"] += excluded_size
+                no_placement_set = set(no_placement_params)
                 modules_children = [
                     (f"{name}.{child_name}", child)
-                    for child_name, child in module.named_parameters()
-                    if child_name not in no_placement_params
-                ]
-                modules_children += [
-                    (f"{name}.{child_name}", child)
-                    for child_name, child in module.named_buffers()
-                    if child_name not in no_placement_params
+                    for child_name, child in (*module.named_parameters(), *module.named_buffers())
+                    if child_name not in no_placement_set
                 ]
                 modules_to_treat = modules_children + modules_to_treat
+                max_layer_size, max_layer_names = get_max_layer_size(
+                    [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
+                    max_layer_module_sizes,
+                    no_split_module_classes,
+                )
                 continue
             # -> no split, we go to the next device
             else:
@@ -897,7 +1015,7 @@ def infer_auto_device_map(
             # Update the max layer size.
             max_layer_size, max_layer_names = get_max_layer_size(
                 [(n, m) for n, m in modules_to_treat if isinstance(m, torch.nn.Module)],
-                module_sizes,
+                max_layer_module_sizes,
                 no_split_module_classes,
             )
             continue
@@ -912,7 +1030,7 @@ def infer_auto_device_map(
 
     device_memory_used = {device: mem for device, mem in device_memory_used.items() if mem > 0}
 
-    if clean_result and no_placement_params is None:
+    if clean_result and not escaped_any:
         device_map = clean_device_map(device_map)
 
     non_gpu_buffer_size = device_buffer_sizes.get("cpu", 0) + device_buffer_sizes.get("disk", 0)

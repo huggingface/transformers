@@ -4522,3 +4522,181 @@ class GradientCheckpointingOffloadTest(unittest.TestCase):
             del output, model
 
         self.assertEqual(resident[0] - resident[1], saved_bytes)
+
+
+if is_torch_available():
+
+    class _NoPlacementPLEConfig(PreTrainedConfig):
+        model_type = "no_placement_ple_test"
+
+        def __init__(self, hidden_size=16, num_layers=4, table_rows=4096, ple_layer_idx=1, **kwargs):
+            super().__init__(**kwargs)
+            self.hidden_size = hidden_size
+            self.num_layers = num_layers
+            self.table_rows = table_rows
+            self.ple_layer_idx = ple_layer_idx
+
+    class _NoPlacementPLEBlock(torch.nn.Module):
+        def __init__(self, table_rows: int, hidden_size: int):
+            super().__init__()
+            self.table = torch.nn.Embedding(table_rows, hidden_size)
+            self.proj = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+
+        def forward(self, x: torch.Tensor, ngram_ids: torch.Tensor) -> torch.Tensor:
+            exec_dev = self.table.weight.device if self.table.weight.device.type != "meta" else None
+            looked_up = self.table(ngram_ids.to(exec_dev)).to(x.device)
+            return x + self.proj(looked_up)
+
+    class _NoPlacementDecoderLayer(torch.nn.Module):
+        def __init__(self, hidden_size: int, table_rows: int | None = None):
+            super().__init__()
+            self.lin1 = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+            self.ple = _NoPlacementPLEBlock(table_rows, hidden_size) if table_rows is not None else None
+            self.lin2 = torch.nn.Linear(hidden_size, hidden_size, bias=False)
+            self.scale = torch.nn.Buffer(torch.ones(hidden_size))
+
+        def forward(self, x: torch.Tensor, ngram_ids: torch.Tensor) -> torch.Tensor:
+            x = x + self.lin1(x) * self.scale
+            if self.ple is not None:
+                x = self.ple(x, ngram_ids)
+            return x + self.lin2(x)
+
+    class _NoPlacementToyModel(PreTrainedModel):
+        config_class = _NoPlacementPLEConfig
+        _no_split_modules = ["_NoPlacementDecoderLayer"]
+        _no_placement_params = ["ple.table.weight"]
+
+        def __init__(self, config: _NoPlacementPLEConfig):
+            super().__init__(config)
+            self.layers = torch.nn.ModuleList(
+                [
+                    _NoPlacementDecoderLayer(
+                        config.hidden_size,
+                        table_rows=config.table_rows if idx == config.ple_layer_idx else None,
+                    )
+                    for idx in range(config.num_layers)
+                ]
+            )
+            self.post_act = torch.nn.Sequential(torch.nn.GELU())
+            self.head = torch.nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            self.post_init()
+
+        def forward(self, hidden_states: torch.Tensor, ngram_ids: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                hidden_states = layer(hidden_states, ngram_ids)
+            return self.head(self.post_act(hidden_states))
+
+
+@require_torch
+@require_accelerate
+class NoPlacementParamsDeviceMapTest(unittest.TestCase):
+    def _build_model(self, num_layers=4, ple_layer_idx=1):
+        from transformers.integrations.accelerate import compute_module_sizes
+
+        model = _NoPlacementToyModel(_NoPlacementPLEConfig(num_layers=num_layers, ple_layer_idx=ple_layer_idx))
+        sizes, _ = compute_module_sizes(model, only_modules=False)
+        normal_idx = 0 if ple_layer_idx != 0 else 1
+        return model, sizes[f"layers.{normal_idx}"], sizes[f"layers.{ple_layer_idx}.ple.table.weight"]
+
+    def _infer(self, model, max_memory):
+        from transformers.integrations.accelerate import infer_auto_device_map
+
+        return infer_auto_device_map(
+            model,
+            max_memory=max_memory,
+            no_split_module_classes=model._no_split_modules,
+            no_placement_params=model._no_placement_params,
+        )
+
+    def test_infer_auto_device_map_no_placement_params(self):
+        from transformers.integrations.accelerate import expand_device_map
+
+        model, layer_size, table_size = self._build_model(ple_layer_idx=1)
+        param_names = [name for name, _ in model.named_parameters()]
+
+        # Single-GPU escape & CPU memory accounting
+        dmap = self._infer(model, {0: 8 * layer_size, "cpu": 10 * table_size})
+        self.assertNotIn("layers.1", dmap)
+        self.assertNotIn("layers.1.ple.table.weight", dmap)
+        self.assertEqual(
+            (dmap["layers.0"], dmap["layers.1.lin1.weight"], dmap["layers.1.scale"], dmap["layers.3"]), (0, 0, 0, 0)
+        )
+        self.assertEqual(set(dmap.values()), {0})
+
+        dmap_low_cpu = self._infer(model, {0: 8 * layer_size, "cpu": table_size // 2})
+        self.assertEqual(dmap_low_cpu["layers.1"], "disk")
+
+        dmap_spill = self._infer(model, {0: 4 * layer_size, "cpu": table_size + 2 * layer_size})
+        self.assertNotIn("layers.1.ple.table.weight", dmap_spill)
+        self.assertEqual((dmap_spill["layers.2"], dmap_spill["layers.3"]), ("cpu", "disk"))
+
+        # Multi-GPU GPU 0 staging budget, last-GPU escape, and intact `no_split` boundary
+        dmap_2gpu = self._infer(model, {0: 4 * layer_size, 1: 4 * layer_size, "cpu": 10 * table_size})
+        self.assertNotIn("layers.1.ple.table.weight", dmap_2gpu)
+        self.assertEqual(set(dmap_2gpu.values()), {0, 1})
+
+        model_late, _, _ = self._build_model(ple_layer_idx=3)
+        dmap_late = self._infer(model_late, {0: 4 * layer_size, 1: 4 * layer_size, "cpu": 10 * table_size})
+        self.assertNotIn("layers.3.ple.table.weight", dmap_late)
+        self.assertEqual(dmap_late["layers.3.ple.proj.weight"], 1)
+        self.assertNotIn("cpu", dmap_late.values())
+
+        dmap_boundary = self._infer(model, {0: int(2.5 * layer_size), 1: 6 * layer_size, "cpu": 10 * table_size})
+        self.assertEqual(dmap_boundary["layers.0"], 0)
+        self.assertEqual({dev for k, dev in dmap_boundary.items() if k.startswith("layers.1.")}, {1})
+
+        # Unescaped placement when accelerator capacity holds the full model
+        dmap_huge = self._infer(model, {0: 4 * table_size, "cpu": 10 * table_size})
+        self.assertEqual(dmap_huge, {"": 0})
+        dmap_next_huge = self._infer(model, {0: 3 * layer_size, 1: 4 * table_size, "cpu": 10 * table_size})
+        self.assertEqual((dmap_next_huge["layers.0"], dmap_next_huge["layers.1"]), (0, 1))
+        self.assertEqual(expand_device_map(dmap_next_huge, param_names)["layers.1.ple.table.weight"], 1)
+
+        # Early-layer PLE lookahead prevents HBM starvation of subsequent compute layers
+        model_early, early_layer, early_table = self._build_model(num_layers=8, ple_layer_idx=0)
+        dmap_early_1 = self._infer(model_early, {0: early_table + 4 * early_layer, "cpu": 10 * early_table})
+        self.assertNotIn("layers.0.ple.table.weight", dmap_early_1)
+        self.assertEqual(set(dmap_early_1.values()), {0})
+
+        dmap_early_2 = self._infer(
+            model_early, {0: 6 * early_layer, 1: early_table + 2 * early_layer, "cpu": 10 * early_table}
+        )
+        self.assertNotIn("layers.0.ple.table.weight", dmap_early_2)
+        self.assertEqual(set(dmap_early_2.values()), {0, 1})
+
+    @require_torch_accelerator
+    def test_from_pretrained_single_accelerator_no_placement_params(self):
+        src, layer_size, table_size = self._build_model(ple_layer_idx=1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src.save_pretrained(tmpdir)
+            loaded = _NoPlacementToyModel.from_pretrained(
+                tmpdir, device_map="auto", max_memory={0: 8 * layer_size, "cpu": 10 * table_size}
+            )
+
+        self.assertEqual(loaded.layers[1].ple.table.weight.device.type, "cpu")
+        self.assertEqual(loaded.layers[1].lin1.weight.device.type, torch_device)
+        out = loaded(
+            torch.randn(2, 3, src.config.hidden_size, device=torch_device),
+            torch.randint(0, src.config.table_rows, (2, 3), device=torch_device),
+        )
+        self.assertEqual(out.device.type, torch_device)
+
+    @require_torch_multi_accelerator
+    def test_from_pretrained_multi_accelerator_no_placement_params(self):
+        src, layer_size, table_size = self._build_model(ple_layer_idx=2)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src.save_pretrained(tmpdir)
+            loaded = _NoPlacementToyModel.from_pretrained(
+                tmpdir,
+                device_map="auto",
+                max_memory={0: int(3.5 * layer_size), 1: 6 * layer_size, "cpu": 10 * table_size},
+            )
+
+        self.assertEqual(loaded.layers[2].ple.table.weight.device.type, "cpu")
+        self.assertEqual(loaded.layers[0].lin1.weight.device, torch.device(torch_device, 0))
+        self.assertEqual(loaded.layers[2].lin1.weight.device, torch.device(torch_device, 1))
+
+        x = torch.randn(2, 3, src.config.hidden_size, device=f"{torch_device}:0")
+        ids = torch.randint(0, src.config.table_rows, (2, 3), device=f"{torch_device}:0")
+        self.assertEqual(loaded.layers[2](x, ids).device, torch.device(torch_device, 1))
+        self.assertEqual(loaded(x, ids).device, torch.device(torch_device, 0))
