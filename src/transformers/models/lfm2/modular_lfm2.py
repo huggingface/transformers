@@ -41,8 +41,6 @@ from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, caus
 from ..mistral.modeling_mistral import MistralMLP
 from ..qwen3_next.modeling_qwen3_next import (
     apply_mask_to_padding_states,
-    causal_conv1d_fn,
-    causal_conv1d_update,
 )
 from .configuration_lfm2 import Lfm2Config
 
