@@ -23,7 +23,6 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..monkey_patching import register_patch_mapping
 from ..utils import logging
 from ..utils.generic import suppress_kernels_logging
 from ..utils.import_utils import (
@@ -51,6 +50,7 @@ if is_torch_available():
 
     from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
     from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
+    from ..monkey_patching import register_patch_mapping
     from .flash_attention import flash_attention_forward
 
 
