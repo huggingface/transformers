@@ -40,6 +40,7 @@ if is_torch_available():
     )
     from transformers.cache_utils import DynamicSlidingWindowCompressedLayer, DynamicSlidingWindowLayer
     from transformers.integrations import FP8Embedding, FP8Linear
+    from transformers.integrations.accelerate import _get_device_map
     from transformers.models.deepseek_v41.modeling_deepseek_v41 import (
         DeepseekV41Compressor,
         DeepseekV41NGramHasher,
@@ -592,6 +593,37 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
         self.assertFalse(loading_info["missing_keys"])
         with self.assertRaisesRegex(ValueError, "set_ngram_token_map"):
             loaded_model.to(torch_device)(input_ids=input_ids)
+
+    @require_accelerate
+    def test_ngram_tables_stay_in_cpu_memory(self):
+        """
+        An Engram table is bigger than a card, and the layer that owns it cannot be split. The device map leaves
+        the tables out, so they stay in CPU memory and every layer still gets a card.
+        """
+        config = self.model_tester.get_config()
+        # Each table now takes more memory than the rest of the model
+        config.text_config.ngram_vocab_size_base = 20000
+        model = DeepseekV41ForCausalLM(config).to(torch_device).eval()
+        input_ids = self.model_tester.prepare_text_ids(2, 9)
+        with torch.no_grad():
+            expected = model(input_ids=input_ids).logits
+
+        # Three cards that hold the model without its tables between them, but none of them holds a table
+        max_memory = {0: 1_000_000, 1: 1_000_000, 2: 1_000_000, "cpu": 100_000_000}
+        device_map = _get_device_map(model, "sequential", max_memory, None)
+        self.assertNotIn("cpu", device_map.values())
+        self.assertFalse([name for name in device_map if "ngram_embedding" in name])
+
+        with tempfile.TemporaryDirectory() as checkpoint_dir:
+            model.save_pretrained(checkpoint_dir)
+            # We only have one device to load on, so it stands in for all of the cards
+            device_map = dict.fromkeys(device_map, torch_device)
+            loaded_model = DeepseekV41ForCausalLM.from_pretrained(checkpoint_dir, device_map=device_map).eval()
+            for layer_idx in config.text_config.ple_layer_ids:
+                table = loaded_model.model.language_model.layers[layer_idx].ple.ngram_embedding
+                self.assertEqual(table.weight.device.type, "cpu")
+            with torch.no_grad():
+                torch.testing.assert_close(loaded_model(input_ids=input_ids).logits, expected)
 
     def test_resize_token_embeddings_is_not_supported(self):
         """A new token would have no entry in the Engram token map, so resizing raises instead."""

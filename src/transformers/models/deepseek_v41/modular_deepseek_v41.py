@@ -1240,7 +1240,13 @@ class DeepseekV41PLELayer(nn.Module):
     def forward(
         self, hidden_streams: torch.Tensor, hash_ids: torch.Tensor, token_mask: torch.Tensor | None = None
     ) -> torch.Tensor:
-        key_value = self.kv_proj(self.ngram_embedding(hash_ids).flatten(-2).to(hidden_streams.dtype))
+        # The table can be left out of the device map (see `_no_placement_params`), so we take the ids to the
+        # table and only bring the rows back. An offloaded table is on `meta` until its hook loads it, and that
+        # hook moves the ids itself.
+        table_device = self.ngram_embedding.weight.device
+        table_device = table_device if table_device.type != "meta" else None
+        rows = self.ngram_embedding(hash_ids.to(table_device)).to(hidden_streams.device)
+        key_value = self.kv_proj(rows.flatten(-2).to(hidden_streams.dtype))
         key, value = key_value.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
         streams = hidden_streams.float()
@@ -1431,6 +1437,10 @@ class DeepseekV41PreTrainedModel(PreTrainedModel):
     input_modalities = ("image", "text")
     supports_gradient_checkpointing = True
     _no_split_modules = ["DeepseekV41DecoderLayer", "DeepseekV41VisionLayer"]
+    # The Engram tables are ~100 GB each in FP8, and a decoder layer cannot be split. So when a table's layer
+    # does not fit on an empty card, the device map leaves the table (and the scales of an FP8 one) out rather
+    # than sending that layer and every later one to the CPU. A table that is left out stays in CPU memory.
+    _no_placement_params = ["ple.ngram_embedding.weight", "ple.ngram_embedding.weight_scale"]
     # Eager only, for the same reasons as DeepSeek-V4: the head dim of 512 is above what FlashAttention
     # supports, SDPA has no attention sink, and the compressed entries are added to the KV axis inside the
     # attention, after the mask was built.

@@ -122,6 +122,9 @@ print(processor.decode(outputs[0, inputs["input_ids"].shape[1] :]))
 - The checkpoint stores its experts in FP4, and its Engram tables and most of its linear layers in FP8. The Engram
   tables stay in FP8 however you load the model, even with `FineGrainedFP8Config(dequantize=True)`, because they would
   double in size otherwise. Their rows are rescaled as they are looked up, so this changes nothing about the outputs.
+- Each of the two Engram tables takes about 100 GB, which is more than most accelerators hold. With
+  `device_map="auto"`, a table whose layer does not fit on a card stays in CPU memory, and the rest of that layer
+  still goes on the card. A lookup only copies the rows that it needs over.
 - The DSpark draft layers of the checkpoint (`mtp.*`) are not loaded.
 - The image processor resizes with torchvision, while the original preprocessing uses PIL. Sizes and padding are the
   same, but resampling leaves a fraction of a percent of the pixel values off by one or two levels out of 255.
