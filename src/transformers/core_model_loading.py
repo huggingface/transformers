@@ -1410,14 +1410,14 @@ class WeightConverter(WeightTransform):
         return super().copy(source_patterns, target_patterns, **kwargs)
 
     def pre_conversion_layout(self, param: torch.Tensor, checkpoint_tensor: Any):
-        shape, placements = tuple(param.shape), tuple(param.placements)
-        ckpt_shape = tuple(
+        shape = tuple(param.shape)
+        placements = tuple(param.placements)
+        checkpoint_shape = tuple(
             checkpoint_tensor.shape if isinstance(checkpoint_tensor, torch.Tensor) else checkpoint_tensor.get_shape()
         )
-        # NOTE: Today only `Transpose` (always a single-op converter) overrides this; if multi-op
-        # layout chains are added in the future, iterate in `reversed(self.operations)` to invert them.
+        # NOTE: If multiple layout-changing ops are ever chained, iterate in reverse order to undo them.
         for op in self.operations:
-            shape, placements = op.pre_conversion_layout(shape, placements, ckpt_shape)
+            shape, placements = op.pre_conversion_layout(shape, placements, checkpoint_shape)
         return shape, placements
 
     def convert(
