@@ -32,6 +32,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
+from ...integrations.linear_attention_packed import supports_varlen, varlen_causal_conv1d_forward
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
@@ -775,6 +776,7 @@ def causal_conv1d_fn(
 
 
 @use_kernel_forward_from_hub("causal_conv1d_forward")
+@supports_varlen(varlen_causal_conv1d_forward)
 def causal_conv1d_forward(
     conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,
