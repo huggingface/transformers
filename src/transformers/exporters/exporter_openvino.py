@@ -1112,7 +1112,8 @@ def _fix_empty_cat(gm, node):
     with ``Axis -2 out of the tensor rank range [-1, 0]``). Mathematically the cat is identity
     when one operand is 0-element, so replace its uses with the non-empty operand.
     """
-    if node.target is not torch.ops.aten.cat.default:
+    # OpenVINO 2026.5 skips rank-1 empty operands itself (openvinotoolkit/openvino#39434)
+    if node.target is not torch.ops.aten.cat.default or is_openvino_greater_or_equal("2026.5", accept_dev=True):
         return False
 
     operands = node.args[0]
