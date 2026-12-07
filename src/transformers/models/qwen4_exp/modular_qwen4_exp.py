@@ -25,6 +25,7 @@ from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernelized_func
+from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, MoeModelOutputWithPast
@@ -789,6 +790,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
 
         return hidden_states.transpose(1, 2)
 
+    @force_accelerate_hooks("conv1d")
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,

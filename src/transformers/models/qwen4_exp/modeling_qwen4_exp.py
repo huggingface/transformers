@@ -1459,6 +1459,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
 
         return hidden_states.transpose(1, 2)
 
+    @force_accelerate_hooks("conv1d")
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
