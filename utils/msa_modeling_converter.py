@@ -251,7 +251,7 @@ def _parse_base_init_assignments(base_cls) -> dict[str, str]:
 def _diff_init(
     mod_init_node: ast.FunctionDef | None,
     base_init_assignments: dict[str, str],
-) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str]]]:
+) -> tuple[list[str], list[tuple[str, str]], list[tuple[str, str, str]]]:
     mod_assignments = _detect_init_assignments(mod_init_node)
 
     deleted = [name for name in base_init_assignments if name not in mod_assignments]
@@ -267,7 +267,7 @@ def _diff_init(
             m = re.sub(r"\s+", "", mod_val)
             b = re.sub(r"\s+", "", base_val)
             if m != b:
-                overrides.append((name, mod_val))
+                overrides.append((name, base_val, mod_val))
 
     return deleted, added, overrides
 
@@ -488,7 +488,95 @@ def _format_forward_compact(forward_node: ast.FunctionDef) -> str:
     return f"forward: <{len(clean)} lines, see source>"
 
 
-def _generate_nn_module_definition(class_node: ast.ClassDef) -> list[str]:
+# ── attribute categorisation for grouped diff output ──
+
+# Order groups appear in output; uncategorised attrs go last under "other"
+_ATTR_CATEGORY_ORDER = [
+    "config",        # config, model_config, layer_idx, etc.
+    "scalar",        # head_dim, scaling, num_heads, is_causal, etc.
+    "linear",        # nn.Linear projections
+    "norm",          # LayerNorm, RMSNorm
+    "embedding",     # nn.Embedding
+    "activation",    # act_fn
+    "dropout",       # nn.Dropout
+    "submodule",     # other nn.Module submodules (indexer, compressor, experts, etc.)
+    "parameter",     # nn.Parameter
+    "buffer",        # nn.Buffer
+]
+
+
+def _categorise_attr(name: str, expr: str) -> str:
+    """Return the category label for an init assignment."""
+    e = expr.strip()
+    nl = name.lower()
+
+    # config / layer_idx / model_config
+    if name in ("config", "model_config", "layer_idx", "layer_id"):
+        return "config"
+    if re.match(r"^(config|model_config)\.", e):
+        return "scalar"  # simple config reads are scalars
+
+    # nn.Linear
+    if re.match(r"nn\.Linear\(", e):
+        return "linear"
+
+    # norms
+    if re.match(r"nn\.(LayerNorm|RMSNorm|GroupNorm|BatchNorm)\w*\(", e):
+        return "norm"
+    if "norm" in nl and ("RMS" in e or "Norm" in e or "norm" in e):
+        return "norm"
+
+    # embedding
+    if re.match(r"nn\.Embedding\(", e):
+        return "embedding"
+
+    # activation
+    if "act_fn" in nl or re.match(r"ACT2FN\[", e):
+        return "activation"
+
+    # dropout
+    if re.match(r"nn\.Dropout\w*\(", e):
+        return "dropout"
+
+    # nn.Parameter
+    if re.match(r"nn\.Parameter\(", e):
+        return "parameter"
+
+    # nn.Buffer
+    if re.match(r"nn\.Buffer\(", e):
+        return "buffer"
+
+    # submodule constructors: ClassName(config, ...) — any call that's not a simple config read
+    if re.match(r"\w+\(.*config.*\)", e) and not re.match(r"^(True|False|None|\d+|'.*'|\".*\"|config\.|self\.)", e):
+        return "submodule"
+
+    # nn.ModuleList, nn.Sequential
+    if re.match(r"nn\.(ModuleList|Sequential)\(", e):
+        return "submodule"
+
+    # scalars: config.xxx reads, simple arithmetic, constants
+    if re.match(r"^(True|False|None|\d+(?:\.\d+)?)$", e):
+        return "scalar"
+    if re.match(r"^config\.", e):
+        return "scalar"
+    if re.match(r"^self\.", e):
+        return "scalar"
+    # arithmetic expressions involving config or self attrs (no function calls)
+    if re.search(r"(config|self)\.\w+", e) and not re.match(r"\w+\(", e):
+        return "scalar"
+    # parenthesised arithmetic: (x / y) ** z
+    if re.match(r"^\(.+\)\s*\*\*", e):
+        return "scalar"
+
+    return "other"
+
+
+def _emit_full_diff_init(class_node: ast.ClassDef) -> list[str]:
+    """Emit ALL __init__ assignments with + prefix, grouped by category.
+
+    This is used when no parent class was discovered — everything is an addition
+    over the empty nn.Module base, but we still use diff notation for consistency.
+    """
     lines = []
     init_node = None
     forward_node = None
@@ -499,10 +587,44 @@ def _generate_nn_module_definition(class_node: ast.ClassDef) -> list[str]:
             elif item.name == "forward":
                 forward_node = item
 
-    if init_node:
-        assignments = _detect_init_assignments(init_node)
-        for name, expr in assignments.items():
-            lines.append(_simplify_init_assignment(name, expr, init_node))
+    if not init_node:
+        if forward_node:
+            fwd = _format_forward_compact(forward_node)
+            if fwd:
+                lines.append(fwd)
+        return lines
+
+    assignments = _detect_init_assignments(init_node)
+    if not assignments:
+        if forward_node:
+            fwd = _format_forward_compact(forward_node)
+            if fwd:
+                lines.append(fwd)
+        return lines
+
+    # Group by category
+    grouped: dict[str, list[tuple[str, str]]] = {cat: [] for cat in _ATTR_CATEGORY_ORDER}
+    grouped["other"] = []
+
+    for name, expr in assignments.items():
+        cat = _categorise_attr(name, expr)
+        if cat not in grouped:
+            cat = "other"
+        simplified = _simplify_init_assignment(name, expr, init_node)
+        grouped[cat].append((name, simplified))
+
+    # Emit grouped additions — separator only between non-empty categories
+    non_empty = [cat for cat in _ATTR_CATEGORY_ORDER if grouped.get(cat)]
+    if grouped.get("other"):
+        non_empty.append("other")
+    for i, cat in enumerate(non_empty):
+        items = grouped.get(cat, [])
+        if not items:
+            continue
+        if i > 0:
+            lines.append("  # --")
+        for _name, simplified in items:
+            lines.append(f"  + {simplified}")
 
     if forward_node:
         fwd = _format_forward_compact(forward_node)
@@ -830,6 +952,95 @@ def _build_canonical_atlas() -> dict[str, dict]:
         "module_path": ("transformers.modeling_utils", "PreTrainedModel"),
     }
 
+    # ── MLA (Multi-head Latent Attention) — DeepseekV3 style ──
+    atlas["MLAAttention"] = {
+        "required_attrs": {
+            "q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim",
+            "v_head_dim", "q_a_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj",
+        },
+        "optional_attrs": {
+            "q_proj", "q_b_proj", "q_a_layernorm", "kv_a_layernorm",
+            "k_rope_only_layernorm", "scaling", "q_lora_scale", "kv_lora_scale",
+            "config", "layer_idx", "hidden_size", "num_heads", "head_dim",
+            "num_key_value_groups", "attention_dropout", "is_causal",
+            "g_proj", "indexer", "compressor", "sliding_window",
+        },
+        "forbidden_attrs": set(),
+        "required_decorators": set(),
+        "optional_decorators": set(),
+        "required_methods": {"forward"},
+        "base_constraint": "nn.Module",
+        "module_path": ("transformers.models.deepseek_v3.modeling_deepseek_v3", "DeepseekV3Attention"),
+    }
+
+    # ── Per-layer-config attention (Dots3Note style) ──
+    # Key marker: config = config.per_layer_config[layer_idx] in __init__
+    atlas["PerLayerConfigAttention"] = {
+        "required_attrs": {
+            "config", "model_config", "layer_idx",
+            "q_proj", "k_proj", "v_proj", "o_proj",
+        },
+        "optional_attrs": {
+            "head_dim", "num_heads", "num_key_value_heads", "num_key_value_groups",
+            "scaling", "attention_dropout", "is_causal", "sliding_window",
+            "q_norm", "k_norm", "qk_norm",
+            "q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim",
+            "v_head_dim", "q_a_proj", "kv_a_proj_with_mqa",
+            "indexer", "g_proj", "compressor",
+        },
+        "forbidden_attrs": set(),
+        "required_decorators": set(),
+        "optional_decorators": set(),
+        "required_methods": {"forward"},
+        "base_constraint": "nn.Module",
+        "module_path": ("transformers.models.dots3_note.modeling_dots3_note", "Dots3NoteTextAttention"),
+    }
+
+    # ── Gated attention — attention with a gate_proj (g_proj) for gating ──
+    atlas["GatedAttention"] = {
+        "required_attrs": {"q_proj", "k_proj", "v_proj", "o_proj", "g_proj", "config", "layer_idx"},
+        "optional_attrs": {
+            "head_dim", "scaling", "num_key_value_groups", "attention_dropout",
+            "is_causal", "sliding_window", "q_norm", "k_norm",
+        },
+        "forbidden_attrs": set(),
+        "required_decorators": set(),
+        "optional_decorators": set(),
+        "required_methods": {"forward"},
+        "base_constraint": "nn.Module",
+        "module_path": ("transformers.models.dots3_note.modeling_dots3_note", "Dots3NoteTextAttention"),
+    }
+
+    # ── Indexed attention — attention with an indexer submodule ──
+    atlas["IndexedAttention"] = {
+        "required_attrs": {"q_proj", "k_proj", "v_proj", "o_proj", "indexer", "config", "layer_idx"},
+        "optional_attrs": {
+            "head_dim", "scaling", "num_key_value_groups", "attention_dropout",
+            "is_causal", "sliding_window", "q_norm", "k_norm",
+        },
+        "forbidden_attrs": set(),
+        "required_decorators": set(),
+        "optional_decorators": set(),
+        "required_methods": {"forward"},
+        "base_constraint": "nn.Module",
+        "module_path": ("transformers.models.dots3_note.modeling_dots3_note", "Dots3NoteTextAttention"),
+    }
+
+    # ── Compressed attention — attention with a compressor submodule ──
+    atlas["CompressedAttention"] = {
+        "required_attrs": {"q_proj", "k_proj", "v_proj", "o_proj", "compressor", "config", "layer_idx"},
+        "optional_attrs": {
+            "head_dim", "scaling", "num_key_value_groups", "attention_dropout",
+            "is_causal", "sliding_window", "q_norm", "k_norm",
+        },
+        "forbidden_attrs": set(),
+        "required_decorators": set(),
+        "optional_decorators": set(),
+        "required_methods": {"forward"},
+        "base_constraint": "nn.Module",
+        "module_path": ("transformers.models.dots3_note.modeling_dots3_note", "Dots3NoteTextAttention"),
+    }
+
     return atlas
 
 
@@ -913,6 +1124,9 @@ def _expected_attr_type(canonical_name: str, attr_name: str) -> str | None:
     # Attention linear projections
     if attr_name in ("q_proj", "k_proj", "v_proj", "o_proj", "qkv_proj"):
         return "Linear"
+    # MLA projections
+    if attr_name in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "g_proj"):
+        return "Linear"
     # MLP projections
     if attr_name in ("gate_proj", "up_proj", "down_proj", "gate_up_proj"):
         return "Linear"
@@ -935,11 +1149,22 @@ def _expected_attr_type(canonical_name: str, attr_name: str) -> str | None:
         return "Buffer"
     if attr_name in ("linear",):
         return "Linear"
+    # MLA-specific scalars
+    if attr_name in ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim",
+                     "v_head_dim", "q_lora_scale", "kv_lora_scale", "qk_head_dim"):
+        return "other"
+    # Submodule attrs (norms, etc.)
+    if attr_name in ("q_a_layernorm", "kv_a_layernorm", "k_rope_only_layernorm"):
+        return None  # submodule, type varies
+    # Indexer / compressor
+    if attr_name in ("indexer", "compressor"):
+        return None  # submodule, type varies
     # Scalars
     if attr_name in ("scaling", "head_dim", "num_key_value_groups", "attention_dropout",
                      "is_causal", "top_k", "routed_scaling_factor", "num_experts",
                      "vocab_size", "padding_idx", "hidden_size", "intermediate_size",
-                     "max_seq_len_cached", "original_max_seq_len"):
+                     "max_seq_len_cached", "original_max_seq_len", "num_heads",
+                     "num_key_value_heads", "sliding_window"):
         return "other"
     # Submodules
     if attr_name in ("self_attn", "mlp", "input_layernorm", "post_attention_layernorm",
@@ -949,6 +1174,8 @@ def _expected_attr_type(canonical_name: str, attr_name: str) -> str | None:
                      "shared_experts", "post_expert_norm", "q_norm", "k_norm"):
         return None  # submodule, type varies
     if attr_name == "config":
+        return None  # config type varies
+    if attr_name == "model_config":
         return None  # config type varies
     return None
 
@@ -1069,8 +1296,16 @@ def generate_msa_section(
     for d in _detect_class_decorators(class_node):
         lines.append(d)
 
-    # class-level attrs
+    # class-level attrs (skip transformers boilerplate — auto-deduced by compiler)
+    _skip_attrs = {'_no_split_modules', '_supports_flash_attn', '_supports_sdpa', '_supports_flex_attn',
+                   '_can_compile_fullgraph', '_supports_attention_backend', 'supports_gradient_checkpointing',
+                   '_can_record_outputs', '_keep_in_fp32_modules_strict', '_keep_in_fp32_modules',
+                   '_tied_weights_keys', 'base_model_prefix', '_keys_to_ignore_on_load_unexpected',
+                   '_tp_plan', '_pp_plan', '_ep_plan', '_fsdp_plan', 'attribute_map', 'base_model_tp_plan',
+                   'base_model_pp_plan', 'base_model_ep_plan', 'base_model_fsdp_plan'}
     for attr in _detect_class_level_attrs(class_node):
+        if attr['name'] in _skip_attrs:
+            continue
         parts = [attr["name"]]
         if attr["annotation"]:
             parts.append(f": {attr['annotation']}")
@@ -1078,11 +1313,15 @@ def generate_msa_section(
             parts.append(f" = {attr['value']}")
         lines.append("".join(parts))
 
-    # ── no discovered parent OR declared base is nn.Module without discovery → full definition ──
+    # ── no discovered parent → emit everything as additions over nn.Module ──
     if base_cls is None:
-        full_def = _generate_nn_module_definition(class_node)
+        full_def = _emit_full_diff_init(class_node)
         if full_def:
-            lines.append("----------")
+            if section_type not in ("layer", "model"):
+                lines.append("----------")
+                lines.append("init:")
+            else:
+                lines.append("----------")
             lines.extend(full_def)
         return lines
 
@@ -1117,7 +1356,7 @@ def generate_msa_section(
         swap_attrs = {s[0] for s in swaps}
         remaining_deleted = [d for d in deleted if d not in swap_attrs]
         remaining_added = [(n, v) for n, v in added if n not in swap_attrs]
-        remaining_overrides = [(n, v) for n, v in overrides if n not in swap_attrs]
+        remaining_overrides = [(n, b, m) for n, b, m in overrides if n not in swap_attrs]
 
         if remaining_deleted or remaining_added or remaining_overrides:
             if section_type not in ("layer", "model"):
@@ -1126,14 +1365,34 @@ def generate_msa_section(
             if remaining_deleted:
                 lines.append(f"  -- [{', '.join(remaining_deleted)}] --")
 
+            # Group additions by category
+            added_grouped: dict[str, list[tuple[str, str]]] = {cat: [] for cat in _ATTR_CATEGORY_ORDER}
+            added_grouped["other"] = []
             for name, expr in remaining_added:
-                lines.append(f"  + self.{name} = {expr}")
+                cat = _categorise_attr(name, expr)
+                if cat not in added_grouped:
+                    cat = "other"
+                simplified = _simplify_init_assignment(name, expr, mod_init_node)
+                added_grouped[cat].append((name, simplified))
 
-            for name, expr in remaining_overrides:
-                if "self." not in expr and not re.search(r"\w+\(", expr):
-                    lines.append(f"  {name} = {expr}")
-                else:
-                    lines.append(f"  ~ self.{name} = {expr}")
+            non_empty = [cat for cat in _ATTR_CATEGORY_ORDER if added_grouped.get(cat)]
+            if added_grouped.get("other"):
+                non_empty.append("other")
+            for i, cat in enumerate(non_empty):
+                items = added_grouped.get(cat, [])
+                if not items:
+                    continue
+                if i > 0:
+                    lines.append("  # --")
+                for _name, simplified in items:
+                    lines.append(f"  + {simplified}")
+
+            # Overrides: emit - old / + new
+            for name, base_val, mod_val in remaining_overrides:
+                simplified_old = _simplify_init_assignment(name, base_val, mod_init_node)
+                simplified_new = _simplify_init_assignment(name, mod_val, mod_init_node)
+                lines.append(f"  - {simplified_old}")
+                lines.append(f"  + {simplified_new}")
         else:
             has_init = False
 
