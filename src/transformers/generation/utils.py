@@ -2499,19 +2499,9 @@ class GenerationMixin(ContinuousMixin):
                 "will be skipped."
             )
 
+        # Finally: if we can compile, disable tokenizers parallelism
         if can_compile:
-            # Finally: if we can compile, disable tokenizers parallelism
             os.environ["TOKENIZERS_PARALLELISM"] = "0"
-
-            # If we use FA and a static cache, we cannot compile with fullgraph
-            if is_flash_attention_requested(self.config):
-                # only raise warning if the user passed an explicit compile-config
-                if generation_config.compile_config is not None and generation_config.compile_config.fullgraph:
-                    logger.warning_once(
-                        "When using Flash Attention and a static cache, you cannot use the option `CompileConfig(fullgraph=True)` as "
-                        "FA introduces graph breaks. We overrode the option with `fullgraph=False`."
-                    )
-                    generation_config.compile_config.fullgraph = False
 
         return can_compile
 
