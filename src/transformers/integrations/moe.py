@@ -109,6 +109,45 @@ def _batched_linear(
     return out
 
 
+def _unsort(rows: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
+    """Undo the sort `perm` of `rows` along their first dimension. In eager inference a gather is faster, but its backward
+    sorts and accumulates, while `index_copy_`'s is a gather, and compiled `index_copy_` is faster too."""
+    if (torch.is_grad_enabled() and rows.requires_grad) or is_torchdynamo_compiling():
+        return torch.empty_like(rows).index_copy_(0, perm, rows)
+    inv_perm = torch.empty_like(perm)
+    inv_perm[perm] = torch.arange(perm.size(0), device=perm.device)
+    return rows[inv_perm]
+
+
+def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 2**28) -> torch.Tensor:
+    """Sum each token's expert outputs weighted by their routing weights.
+
+    The sum uses reshape + sum rather than `index_add_`, which is non-deterministic on CUDA (atomicAdd) and accumulates
+    in the output's low-precision dtype; reshape + sum accumulates in float32. Routers often return float32 weights,
+    which would promote the whole (num_tokens * num_top_k, hidden_dim) product to float32, and its gradients with it,
+    so when gradients are needed the sum runs in chunks of tokens: the same float32 sums, with only one chunk of them
+    alive at a time.
+
+    Args:
+        rows (`torch.Tensor`): Expert outputs of shape (num_tokens, num_top_k, hidden_dim), in token order.
+        weights (`torch.Tensor`): Routing weights of shape (num_tokens, num_top_k).
+        chunk_bytes (`int`, *optional*, defaults to 256 MiB): Size of the weighted rows of one chunk.
+    Returns:
+        `torch.Tensor`: Output of shape (num_tokens, hidden_dim), in the dtype of `rows`.
+    """
+    # Compiled, the product fuses into the sum: no float32 rows to bound
+    if torch.is_grad_enabled() and (rows.requires_grad or weights.requires_grad) and not is_torchdynamo_compiling():
+        chunk = max(1, chunk_bytes // (rows[0].numel() * torch.promote_types(rows.dtype, weights.dtype).itemsize))
+        if rows.shape[0] > chunk:
+            return torch.cat(
+                [
+                    (r * w.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+                    for r, w in zip(rows.split(chunk), weights.split(chunk))
+                ]
+            )
+    return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+
+
 def batched_mm_experts_forward(
     self: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -129,7 +168,7 @@ def batched_mm_experts_forward(
     if self._is_expert_parallel:
         sentinel_mask = expert_ids >= self.num_experts
         # Clamp EP sentinels so `gate_up_proj[expert_ids]` stays in-bounds. Routing weights are already
-        # zero at sentinel slots (RouterParallel masks them at dispatch), so the weighted mul drops
+        # zero at sentinel slots (the EP implementation masks them at dispatch), so the weighted mul drops
         # those contributions — we pay the wasted GEMM compute because batched_mm has no offset to skip.
         # Out-of-place to avoid mutating the caller's routing tensor (a contiguous `reshape(-1)` aliases it).
         expert_ids = expert_ids.clamp(0, self.num_experts - 1)
@@ -166,19 +205,16 @@ def batched_mm_experts_forward(
 
     # Apply optional post expert norm
     if self.has_post_expert_norm:
-        proj_out = self.post_expert_norm(proj_out)
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids)
 
     # Apply routing weights
     if sentinel_mask is not None:
         # Zero weights already drop these from the output; the mask keeps them out of the router gradient.
         sample_weights = sample_weights.masked_fill(sentinel_mask, 0.0)
-    weighted_out = proj_out * sample_weights.unsqueeze(-1)  # (S, hidden_dim)
 
-    # Accumulate results using deterministic reshape+sum instead of index_add_
-    # index_add_ with duplicate indices is non-deterministic on CUDA due to atomicAdd
-    # index_add_ accumulates in-place using the dtype of the output tensor (fp16/bf16)
-    # reshape+sum accumulates in fp32 which is more stable for low precision training/inference.
-    final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)
+    final_hidden_states = _weighted_sum(
+        proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
+    )
 
     return final_hidden_states.to(hidden_states.dtype)
 
@@ -233,22 +269,43 @@ def _grouped_mm_fallback_setup_context(ctx, inputs, output):
     ctx.offs = inputs[2]
 
 
-def _grouped_mm_fallback_backward(ctx, grad_output):
-    """Backward pass for `_grouped_mm_fallback`. Computes grad_input and grad_weight per expert group; offs has no gradient."""
-    input, weight = ctx.saved_tensors
+def _grouped_mm_fallback_bwd(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    offs: torch.Tensor,
+    grad_output: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Backward implementation for the grouped matmul fallback."""
     grad_input = torch.zeros_like(input)
     grad_weight = torch.zeros_like(weight)
 
     start = 0
     # single cpu<->gpu sync point here,
     # avoids multiple syncs inside the loop
-    for i, end in enumerate(ctx.offs.tolist()):
+    for i, end in enumerate(offs.tolist()):
         if start == end:
             continue
         torch.mm(grad_output[start:end], weight[i].T, out=grad_input[start:end])
         torch.mm(input[start:end].T, grad_output[start:end], out=grad_weight[i])
         start = end
 
+    return grad_input, grad_weight
+
+
+def _grouped_mm_fallback_backward_fake(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    offs: torch.Tensor,
+    grad_output: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shape/dtype inference for the backward custom operator."""
+    return torch.empty_like(input), torch.empty_like(weight)
+
+
+def _grouped_mm_fallback_backward(ctx, grad_output):
+    """Backward pass for `_grouped_mm_fallback`."""
+    input, weight = ctx.saved_tensors
+    grad_input, grad_weight = torch.ops.transformers.grouped_mm_fallback_backward(input, weight, ctx.offs, grad_output)
     return grad_input, grad_weight, None
 
 
@@ -264,6 +321,17 @@ if is_torch_available():
         "transformers::grouped_mm_fallback",
         _grouped_mm_fallback_backward,
         setup_context=_grouped_mm_fallback_setup_context,
+    )
+    # extra bwd registration to make autograd avoid looking into the experts loop
+    torch.library.custom_op(
+        "transformers::grouped_mm_fallback_backward",
+        _grouped_mm_fallback_bwd,
+        mutates_args=(),
+        schema="(Tensor input, Tensor weight, Tensor offs, Tensor grad_output) -> (Tensor, Tensor)",
+    )
+    torch.library.register_fake(
+        "transformers::grouped_mm_fallback_backward",
+        _grouped_mm_fallback_backward_fake,
     )
 
 
@@ -407,7 +475,6 @@ def grouped_mm_experts_forward(
     # Sort by expert for grouped processing
     expert_ids_g, perm = torch.sort(expert_ids)
     selected_hidden_states_g = hidden_states[perm // num_top_k]
-    sample_weights_g = sample_weights[perm]
 
     # Compute offsets for grouped_mm
     # using histc instead of bincount to avoid cuda graph issues
@@ -486,21 +553,14 @@ def grouped_mm_experts_forward(
 
     # Apply optional post expert norm
     if self.has_post_expert_norm:
-        proj_out = self.post_expert_norm(proj_out)
-
-    # Apply routing weights
-    weighted_out = proj_out * sample_weights_g.unsqueeze(-1)  # (S, hidden_dim)
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids_g)
 
     # Restore original order
-    inv_perm = torch.empty_like(perm)
-    inv_perm[perm] = torch.arange(perm.size(0), device=device)
-    weighted_out = weighted_out[inv_perm]  # (S, hidden_dim)
+    proj_out = _unsort(proj_out, perm)  # (S, hidden_dim)
 
-    # Accumulate results using deterministic reshape+sum instead of index_add_
-    # index_add_ with duplicate indices is non-deterministic on CUDA due to atomicAdd
-    # index_add_ accumulates in-place using the dtype of the output tensor (fp16/bf16)
-    # reshape+sum accumulates in fp32 which is more stable for low precision training/inference.
-    final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)
+    final_hidden_states = _weighted_sum(
+        proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
+    )
 
     return final_hidden_states.to(hidden_states.dtype)
 
@@ -575,7 +635,8 @@ def use_experts_implementation(
             Whether the experts use a gating mechanism or not.
             Whether it has gate_up_proj weights or just up_proj weights.
         has_post_expert_norm (`bool`, *optional*, defaults to `False`):
-            Whether a post norm is applied after each expert application (up (-> gate) -> down).
+            Whether a post norm is applied after each expert application (up (-> gate) -> down), with the
+            class's `_apply_post_expert_norm(proj_out, expert_ids)`.
 
     Returns:
         `type[torch.nn.Module]`: The modified experts class.

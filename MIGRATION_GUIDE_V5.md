@@ -41,8 +41,8 @@ This new API is centered around the new `WeightConverter` class:
 ```python
 class WeightConverter(WeightTransform):
     operations: list[ConversionOps]
-    source_keys: Union[str, list[str]]
-    target_keys: Union[str, list[str]]
+    source_patterns: Union[str, list[str]]
+    target_patterns: Union[str, list[str]]
 ```
 
 The weight converter is designed to apply a list of operations on the source keys, resulting in target keys. A common
@@ -81,12 +81,14 @@ Just as we moved towards a single backend library for model definition, we want 
 Defining a new tokenizer object should be as simple as this:
 
 ```python
-from transformers import TokenizersBackend, generate_merges
-from tokenizers import pre_tokenizers, Tokenizer
-from tokenizers.model import BPE
+from tokenizers import Tokenizer, pre_tokenizers
+from tokenizers.models import BPE
+from transformers import TokenizersBackend
 
 class Llama5Tokenizer(TokenizersBackend):
-    def __init__(self, unk_token="<unk>",bos_token="<s>", eos_token="</s>", vocab=None, merges=None ):
+    model = BPE
+
+    def __init__(self, unk_token="<unk>", bos_token="<s>", eos_token="</s>", vocab=None, merges=None, **kwargs):
         if vocab is None:
             self._vocab = {
                 str(unk_token): 0,
@@ -103,13 +105,14 @@ class Llama5Tokenizer(TokenizersBackend):
             BPE(vocab=self._vocab, merges=self._merges, fuse_unk=True)
         )
         self._tokenizer.pre_tokenizer = pre_tokenizers.Metaspace(
-            replacement="▁", prepend_scheme=_get_prepend_scheme(self.add_prefix_space, self), split=False
+            replacement="▁", prepend_scheme="first", split=False
         )
         super().__init__(
             tokenizer_object=self._tokenizer,
             unk_token=unk_token,
             bos_token=bos_token,
             eos_token=eos_token,
+            **kwargs,
         )
 ```
 
@@ -177,8 +180,21 @@ These tokenizers can also be initialized from vocab and merges (if necessary), l
 ```py
 from transformers import LlamaTokenizer
 
-vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "hello": 3, "world": 4}
-merges = [("h", "e"), ("l", "l"), ("o", " ")]
+vocab = {
+    "<unk>": 0,
+    "<s>": 1,
+    "</s>": 2,
+    "▁": 3,
+    "h": 4,
+    "e": 5,
+    "l": 6,
+    "o": 7,
+    "he": 8,
+    "ll": 9,
+    "hell": 10,
+    "hello": 11,
+}
+merges = [("h", "e"), ("l", "l"), ("he", "ll"), ("hell", "o")]
 
 tokenizer = LlamaTokenizer(vocab=vocab, merges=merges)
 ```
@@ -298,7 +314,7 @@ model_inputs = tokenizer.prepare_seq2seq_batch(src_texts, tgt_texts, max_length=
 
 # v5
 model_inputs = tokenizer(src_texts, text_target=tgt_texts, max_length=128, return_tensors="pt")
-model_inputs["labels"] = model_inputs.pop("input_ids_target")
+# model_inputs["labels"] holds the tokenized targets
 ```
 
 - `BatchEncoding.words()`: Deprecated; use `word_ids()` instead.
@@ -475,6 +491,26 @@ This will match the previous behavior in the large majority of cases. If your mo
 
 Linked PR: https://github.com/huggingface/transformers/pull/42564
 
+### `hidden_states[-1]` of vision models is the pre-norm output
+
+For many vision encoders (ViT, DeiT, DINOv2, DINOv3, and others), `hidden_states[-1]` is the output of the last block *before* the final layernorm. `last_hidden_state` is the normalized output. Up to v4.57.1, the two tensors were identical. They differ starting in v4.57.2, and v5 keeps this behavior. This only affects you if you're upgrading from v4.57.1 or earlier.
+
+Code that uses `hidden_states[-1]` as the final features runs without errors but gets different values, and the difference can be large with pretrained weights. To check a model, compare the two tensors.
+
+```python
+outputs = model(pixel_values=pixel_values, output_hidden_states=True)
+features = outputs.last_hidden_state  # normalized; outputs.hidden_states[-1] is pre-norm
+```
+
+Use `last_hidden_state` for the normalized features. From v5.18.0 onward, you can also restore the old behavior by setting `tie_last_hidden_states=True` in the model config.
+
+```python
+from transformers import ViTConfig, ViTModel
+
+config = ViTConfig(tie_last_hidden_states=True)
+model = ViTModel(config)  # outputs.hidden_states[-1] is now identical to outputs.last_hidden_state
+```
+
 ## Quantization changes
 
 We clean up the quantization API in transformers, and significantly refactor the weight loading as highlighted
@@ -590,11 +626,11 @@ AutoImageProcessor.register(MyConfig, image_processor_classes={"pil": MyPilProce
 
 #### Custom backends
 
-The backend key space is open-ended. Any string (e.g. `"mlx"`, `"onnx"`) can be registered by subclassing `BaseImageProcessor`, implementing `process_image` and `_preprocess`, and calling `register_backend` on the processor class:
+The backend key space is open-ended. Any string (e.g. `"mlx"`, `"onnx"`) can be registered by subclassing `BaseImageProcessor`, implementing `process_image` and `_preprocess`, and registering it with `AutoImageProcessor.register` (pass `exist_ok=True` when extending a built-in model):
 
 ```python
-LlavaNextImageProcessor.register_backend(name="mlx", backend_class=LlavaNextMlxProcessor, availability_check=lambda: is_mlx_available())
-processor = LlavaNextImageProcessor.from_pretrained("...", backend="mlx")
+AutoImageProcessor.register(LlavaNextConfig, image_processor_classes={"mlx": LlavaNextMlxProcessor}, exist_ok=True)
+processor = AutoImageProcessor.from_pretrained("...", backend="mlx")
 ```
 
 Linked PR: https://github.com/huggingface/transformers/pull/43514
@@ -744,7 +780,7 @@ and `transformers serve` is to define clear boundaries between client and server
 but also makes the commands less bloated. The new signature of `transformers chat` is:
 
 ```
-Usage: transformers chat [OPTIONS] BASE_URL MODEL_ID [GENERATE_FLAGS]...
+Usage: transformers chat [OPTIONS] MODEL_ID [BASE_URL] [GENERATE_FLAGS]...
 
 Chat with a model from the command line.
 ```

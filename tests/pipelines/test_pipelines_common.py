@@ -38,7 +38,7 @@ from transformers import (
     pipeline,
 )
 from transformers.pipelines import PIPELINE_REGISTRY, REMOVED_TASKS, check_task, get_task
-from transformers.pipelines.base import Pipeline, _pad
+from transformers.pipelines.base import Pipeline, _pad, pad_collate_fn
 from transformers.testing_utils import (
     TOKEN,
     USER,
@@ -482,11 +482,40 @@ class PipelinePadTest(unittest.TestCase):
                 torch.LongTensor([[10, 10, 1, 23, 24, 2], [1, 23, 24, 43, 44, 2]]),
             )
         )
+        empty = [{"input_ids": torch.LongTensor([[]])}, {"input_ids": torch.LongTensor([[1, 2]])}]
+        self.assertTrue(torch.equal(_pad(empty, "input_ids", 10, "left"), torch.LongTensor([[10, 10], [1, 2]])))
         self.assertTrue(
             torch.allclose(
                 _pad(items, "attention_mask", 0, "right"), torch.LongTensor([[0, 1, 1, 0, 0, 0], [0, 1, 1, 1, 1, 0]])
             )
         )
+
+    @require_torch
+    def test_pipeline_padding_text_left_and_audio_features_right(self):
+        import torch
+
+        tokenizer = mock.Mock(pad_token_id=0, padding_side="left", model_input_names=["input_ids", "attention_mask"])
+        feature_extractor = mock.Mock(padding_value=0.0, padding_side="right", model_input_names=["input_features"])
+        items = [
+            {
+                "input_ids": torch.LongTensor([[5]]),
+                "attention_mask": torch.LongTensor([[1]]),
+                "input_features": torch.ones(1, 1, 2),
+                "input_features_mask": torch.LongTensor([[1]]),
+            },
+            {
+                "input_ids": torch.LongTensor([[5, 6]]),
+                "attention_mask": torch.LongTensor([[1, 1]]),
+                "input_features": torch.ones(1, 2, 2),
+                "input_features_mask": torch.LongTensor([[1, 1]]),
+            },
+        ]
+
+        batch = pad_collate_fn(tokenizer, feature_extractor)(items)
+        self.assertTrue(torch.equal(batch["input_ids"], torch.LongTensor([[0, 5], [5, 6]])))
+        self.assertTrue(torch.equal(batch["attention_mask"], torch.LongTensor([[0, 1], [1, 1]])))
+        self.assertTrue(torch.equal(batch["input_features"][:, :, 0], torch.tensor([[1.0, 0.0], [1.0, 1.0]])))
+        self.assertTrue(torch.equal(batch["input_features_mask"], torch.LongTensor([[1, 0], [1, 1]])))
 
     @require_torch
     def test_pipeline_image_padding(self):
@@ -721,6 +750,14 @@ class PipelineUtilsTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             pipe = pipeline("text-generation", model=model, device="cpu", tokenizer=tokenizer)
+
+    @require_torch_accelerator
+    def test_pipeline_single_device_device_map(self):
+        # A single-device `device_map` must not be overridden by the pipeline's fallback to device 0
+        import torch
+
+        pipe = pipeline("text-generation", model="hf-internal-testing/tiny-random-bert", device_map="cpu")
+        self.assertEqual(pipe.model.device, torch.device("cpu"))
 
     @require_torch_multi_accelerator
     def test_pipeline_device_not_equal_model_device(self):
@@ -969,6 +1006,36 @@ class CustomPipelineTest(unittest.TestCase):
             nested_simplify(results),
             [{"label": "LABEL_0", "score": 0.505}],
         )
+
+    @require_torch
+    def test_custom_decision_pipeline_keeps_its_model_class(self):
+        # A repo declaring its own 'decision' task in 'custom_pipelines' gets the model classes it declares, not the
+        # built-in decision model of its backbone
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from transformers.models.auto.modeling_auto import MODEL_FOR_DECISION_MAPPING
+
+        # We need a backbone whose config is a key in 'MODEL_FOR_DECISION_MAPPING'. We use Qwen 2 for its size.
+        self.assertIn(Qwen2Config, MODEL_FOR_DECISION_MAPPING)
+        builtin_class = MODEL_FOR_DECISION_MAPPING[Qwen2Config]
+
+        config = Qwen2Config(
+            vocab_size=99, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2
+        )
+        config.custom_pipelines = {
+            "decision": {"impl": "custom_pipeline.CustomPipeline", "pt": ["AutoModelForCausalLM"]}
+        }
+
+        # Loading the built-in decision model builds a full-size default backbone: fail fast instead
+        no_builtin_model = mock.patch.object(
+            builtin_class, "from_pretrained", side_effect=AssertionError("loaded the built-in decision model")
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir, no_builtin_model:
+            Qwen2ForCausalLM(config).save_pretrained(tmp_dir)
+            pipe = pipeline("decision", model=tmp_dir, pipeline_class=CustomPipeline)
+
+        self.assertIsInstance(pipe.model, Qwen2ForCausalLM)
+        self.assertEqual(pipe.task, "decision")
 
     @require_torch
     def test_cached_pipeline_has_minimum_calls_to_head(self):

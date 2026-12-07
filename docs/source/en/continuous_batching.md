@@ -204,13 +204,13 @@ By default, `max_batch_tokens` is `8192`, bounded by available GPU memory and ne
 
 | Feature | Memory | Throughput | Latency |
 |---|---|---|---|
-| `max_memory_percent` / `block_size` | ✓ controls KV budget | | |
+| `max_memory_percent` / `page_size` | ✓ controls KV budget | | |
 | `max_batch_tokens` | ↑ larger input buffers | ✓ bigger prefill batches | ✓ TTFT when prefill-bound |
 | `scheduler` | | ✓ scheduling policy | ✓ TTFT |
 | CUDA graphs | ↑ graph storage | ✓ less dispatch overhead | ✓ |
 | Async batching | ↑ ~2× I/O buffers | ✓ overlaps CPU/GPU | |
 | Compilation | ↑ warmup-time only | ✓ faster forward passes | ✓ |
-| Decode fast path | ↑ block table per request | ✓ faster decode-only steps | ✓ |
+| Block table | ↑ block table per request | ✓ faster decode-only steps | ✓ |
 | CPU offloading | ↑ pinned CPU memory | ✓ skips some re-prefills | |
 | Prefix caching | ↓ shared KV blocks | ✓ skips redundant prefill | ✓ TTFT |
 | Paged attention | ↓ no fragmentation | ✓ dynamic batch membership | |
@@ -223,8 +223,8 @@ By default, `max_batch_tokens` is `8192`, bounded by available GPU memory and ne
 from transformers.generation import ContinuousBatchingConfig
 
 cb_config = ContinuousBatchingConfig(
-    max_memory_percent=0.8,  # fraction of free GPU memory to use for the KV cache
-    block_size=256,          # KV cache block size in tokens
+    max_memory_percent=0.8,
+    page_size=256,           # KV cache page size in tokens
     scheduler_type="fifo",        # "fifo" or "prefill_first"
 )
 
@@ -235,12 +235,17 @@ outputs = model.generate_batch(
 )
 ```
 
-### KV cache block size
+### KV cache page size
 
-`block_size` sets how many tokens each KV cache block holds. It must be at least 4, and `generate_batch` raises a `ValueError` for any smaller value. The cache reserves two extra blocks for padding and sentinel bookkeeping, so very small blocks spend a large fraction of memory on this fixed overhead. Larger blocks cut bookkeeping but waste space when a sequence doesn't fill its last block. The default of 256 matches the `flash_attn_with_kvcache` decode kernel and works well in most cases. Keep `block_size` well above the minimum for an efficient cache.
+`page_size` sets how many tokens of KV a full attention page holds for one layer. It must be at least `4`, or initialization raises a `ValueError`. The default `256` works for most workloads.
+
+> [!NOTE]
+> The `block_size` parameter is deprecated and replaced by `page_size`.
+
+A larger page size cuts bookkeeping but wastes space when a sequence stops mid-page. Smaller pages waste less space but need more bookkeeping. You usually don't need to tune `page_size`. If your workload has many short requests, try a smaller value. If it has a few very long ones, try a larger value. See [Memory management](./continuous_batching_architecture#memory-management) for how pages, blocks, and chunks fit together.
 
 ```py
-cb_config = ContinuousBatchingConfig(block_size=128)
+cb_config = ContinuousBatchingConfig(page_size=128)
 ```
 
 ### Prefill batch size
@@ -263,7 +268,7 @@ cb_config = ContinuousBatchingConfig(max_batch_tokens=16384)
 cb_config = ContinuousBatchingConfig(max_requests_per_batch=256)
 ```
 
-`safety_margin` reserves a fraction of the KV cache for active requests. When free blocks fall below `safety_margin * num_blocks`, the scheduler stops admitting new prefills and only continues decoding the requests already in progress. This prioritizes finishing active work over starting new requests, which protects decode latency and delays [offloading](./continuous_batching_architecture#offloading). The value must fall between `0` and `1`, where `0` disables the margin.
+`safety_margin` reserves a fraction of free cache capacity for active requests. When free capacity falls below `safety_margin` (a fraction of total cache size), the scheduler stops admitting new prefills and only continues decoding requests already in progress. This prioritizes finishing active work over starting new requests, which protects decode latency and delays [offloading](./continuous_batching_architecture#offloading). The value must fall between `0` and `1`, where `0` disables the margin.
 
 ```py
 cb_config = ContinuousBatchingConfig(safety_margin=0.15)
@@ -294,7 +299,16 @@ CUDA graphs eliminate CPU dispatch overhead by recording the GPU execution graph
 cb_config = ContinuousBatchingConfig(use_cuda_graph=True)
 ```
 
-When active, the manager pads query and KV lengths to fixed intervals so shapes repeat and graphs reuse. Smaller values of `q_padding_interval_size` and `kv_padding_interval_size` reduce wasted compute on padding, but this means there are more unique shapes the graph has to record and store which costs more memory.
+The manager runs two kinds of batches, and each kind has its own graphs.
+
+- A varlen batch has requests with any number of query tokens, for example prefill chunks mixed with decoding requests.
+- A decode batch has a single query token per request.
+
+`use_cuda_graph` also accepts a `(varlen, decode)` tuple, to use graphs for one kind only.
+
+When active, the manager pads query and KV lengths to fixed intervals so shapes repeat and graphs reuse. Smaller values of `q_padding_interval_size` and `kv_padding_interval_size` reduce wasted compute on padding, but this means there are more unique shapes the graph has to record and store which costs more memory. Decode batches pad their number of requests to a power of 2 instead, up to `max_requests_per_batch`.
+
+The padded sizes form the graph key, and a new key triggers a new graph capture. The key also holds the longest query of a request, which is the padded number of query tokens for varlen batches and 1 for decode batches, so a varlen batch and a decode batch never share a graph. A decode batch that uses the [block table](#block-table) reads no KV through indices, so its key only has the number of query tokens and the longest query.
 
 ```py
 cb_config = ContinuousBatchingConfig(
@@ -332,13 +346,13 @@ The level ranges from `0` to `3`. Level `0` is the default and skips compilation
 cb_config = ContinuousBatchingConfig(default_compile_level=1)
 ```
 
-The level supplies a default [`CompileConfig`] to the varlen and decode execution paths. It only applies to a path that has no explicit config, so `varlen_compile_config` and `decode_compile_config` take precedence when set. Under FlashAttention, the varlen path skips compilation because `max_length_k` triggers frequent recompilation, so the level affects only the decode path in that case.
+The level supplies a default [`CompileConfig`] to varlen and decode batches. It only applies to a batch kind that has no explicit config, so `varlen_compile_config` and `decode_compile_config` take precedence when set. Under FlashAttention, the level doesn't compile varlen batches for now, because their `max_length_k` can trigger frequent recompilation. It always compiles decode batches, with or without the [block table](#block-table), because they are CPU bound.
 
-### Decode fast path
+### Block table
 
-When a batch contains only decode requests (one query token per sequence), the manager can dispatch to the `flash_attn_with_kvcache` kernel instead of the variable-length kernel. This is faster than the varlen path because the kernel reads and writes the paged KV cache in-place through a block table rather than going through a manual update. See [Paged attention](./paged_attention) for kernel-level details.
+Decode batches (one query token per request) can use the `flash_attn_with_kvcache` kernel instead of the variable-length kernel. This is faster because the kernel reads and writes the paged KV cache in-place through a block table, rather than gathering the KV through indices. A decode batch uses the block table if every request in it fits in the block table. For now, varlen batches never use it. See [Paged attention](./paged_attention) for kernel-level details.
 
-The fast path is sized by `max_blocks_per_request`, which dimensions the per-request block table. By default this is auto-inferred. If `max_prompt_length` and `max_generated_length` are set on the manager, the block table is sized to fit the maximum sequence length. Otherwise, a fallback default (32 blocks per request) is used.
+The block table is sized by `max_blocks_per_request`, which dimensions the per-request block table. By default this is auto-inferred. If `max_prompt_length` and `max_generated_length` are set on the manager, the block table is sized to fit the maximum sequence length. Otherwise, a fallback default (32 blocks per request) is used.
 
 Set `max_blocks_per_request` to a specific value to size the block table explicitly. This is useful when you know the maximum sequence length per request and want to bound the block table memory cost.
 
@@ -346,22 +360,22 @@ Set `max_blocks_per_request` to a specific value to size the block table explici
 cb_config = ContinuousBatchingConfig(max_blocks_per_request=64)
 ```
 
-Set `max_blocks_per_request=0` to disable the fast path and force every batch through the varlen kernel. This recovers the pre-default behavior and is useful when the fast path is unavailable for your attention implementation (the manager also disables it automatically when the underlying kernel can't be used).
+Set `max_blocks_per_request=0` to disable the block table and force every batch through the varlen kernel. This recovers the pre-default behavior and is useful when the block table is unavailable for your attention implementation (the manager also disables it automatically when the underlying kernel can't be used).
 
 ```py
 cb_config = ContinuousBatchingConfig(max_blocks_per_request=0)
 ```
 
-The fast path relies on the `flash_attn_with_kvcache` kernel, which is available for two device and attention implementation combinations.
+The block table relies on the `flash_attn_with_kvcache` kernel, which is available for two device and attention implementation combinations.
 
 | Device | `attn_implementation` |
 |---|---|
 | CUDA | `flash_attention_2` or `flash_attention_3` |
 | XPU | [flash_attention_2](https://huggingface.co/kernels-community/flash-attn2) |
 
-For any other combination, or when the kernel can't be imported, the manager falls back to the varlen path. It logs a warning only when you set `max_blocks_per_request` explicitly.
+For any other combination, or when the kernel can't be imported, varlen and decode batches both gather their KV through indices. It logs a warning only when you set `max_blocks_per_request` explicitly.
 
-Sliding window attention doesn't support block tables, so the cache forces `max_blocks_per_request` to `0` for any model with sliding window layers, regardless of the attention implementation. If you set a nonzero value, it's overridden and the cache logs `Sliding window attention groups detected: disabling block table support.`
+Full attention supports kernel block tables, but sliding attention does not. If the model has any sliding attention layers, including hybrid models that also use full attention, initialization forces `max_blocks_per_request` to `0`, and a nonzero value you set is overridden. The manager then logs that the block table is not available because some of the model's attention types do not support kernel block tables.
 
 ### CPU offloading
 
@@ -375,6 +389,15 @@ cb_config = ContinuousBatchingConfig(cpu_offload_space=8.0)
 
 By default, `cpu_offload_space_safety_threshold=0.8` limits the requested space to 80% of available system RAM when `psutil` is installed. Set `cpu_offload_space=None` to size the swap pool from the safety threshold.
 
+A caller that shares the device, like a training step, can also take the KV cache's memory while generation is paused. With `release_memory=True`, [`~ContinuousBatchingManager.pause`] copies the cache to pinned host memory and frees it, and the generation loop copies it back before it resumes, so every request carries on where it was.
+
+```py
+with manager.pause(release_memory=True):
+    ...  # the KV cache's memory is free for something else
+```
+
+Free the tensors allocated during the pause, like gradients or optimizer states, before it ends. If they still hold the memory the cache needs, the generation loop stops with an error and every request in flight fails. A smaller tensor still alive when the pause ends can sit in the middle of the freed memory, so the cache no longer fits in one piece. Set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to avoid this.
+
 ### Tensor parallel timeout
 
 Under tensor parallelism, the manager creates a CPU communication group to coordinate request submissions, cancellations, and shutdown across ranks. `cpu_group_timeout` limits how long a collective on this group can block before the process crashes. If one rank stalls, the timeout prevents the others from waiting forever.
@@ -387,7 +410,7 @@ cb_config = ContinuousBatchingConfig(cpu_group_timeout=600.0)
 
 ### Prefix caching
 
-When multiple requests share a common prefix, like a system prompt, the manager reuses their KV cache blocks instead of recomputing them. This is enabled by default and requires all model layers to use full attention (it's automatically disabled for sliding window models).
+When multiple requests share a common prefix, like a system prompt, the manager reuses their KV cache blocks instead of recomputing them. `allow_block_sharing` defaults to `True`. Prefix sharing is active only when every attention type allocator supports sharing, so only full attention-only models use it. Pure sliding and hybrid models turn it off even when `allow_block_sharing` is `True`.
 
 ```py
 cb_config = ContinuousBatchingConfig(
@@ -395,13 +418,14 @@ cb_config = ContinuousBatchingConfig(
 )
 ```
 
-## Paged attention
+## Choose an attention backend
 
-Continuous batching requires a paged-compatible attention backend: we support any flavour of flash attention (official flash attention package, flash attention kernel loaded with `kernels`), `sdpa` and `paged|eager`. Regular `eager` is not yet supported but will be in the future, at which point `paged|eager` will be deprecated. Set `attn_implementation` when loading the model.
+Continuous batching supports FlashAttention, SDPA, and `"paged|eager"`. Set `attn_implementation` when you load the model.
 
 | Backend | `attn_implementation` | Requirements |
 |---|---|---|
-| FlashAttention | <code>"flash_attention_2"</code> | `flash-attn` package |
+| FlashAttention 2 | <code>"flash_attention_2"</code> | `flash-attn` or `kernels` package |
+| FlashAttention 3 | <code>"flash_attention_3"</code> | `flash-attn-3` or `kernels` package |
 | SDPA (PyTorch native) | <code>"sdpa"</code> | None |
 | Eager | <code>"paged&#124;eager"</code> | None |
 
@@ -414,11 +438,9 @@ model = AutoModelForCausalLM.from_pretrained(
 )
 ```
 
-Also, continuous batching works much better with flash attention rather than eager or SDPA, mostly because flash does not require an attention mask.
-Hence, when flash attention is available, if a model uses `attn_implementation="eager"` or `attn_implementation="sdpa"`, the attention implementation will be replaced by flash.
-This works if flash is accessible through the `flash_attn` package or the `kernels` package.  
-To avoid this, you may set `auto_switch_to_flash = False` in the continuous batching config, and it will not switch to flash. This can be useful in the context of testing or
-in a setting where flash attention is hard to enable (although, thanks to the `kernels` package, this is becoming rare).
+Continuous batching runs faster with FlashAttention than with eager or SDPA, mostly because FlashAttention doesn't need an attention mask. If the model supports FlashAttention, a model loaded with `"eager"` or `"sdpa"` switches to FlashAttention 3, or to FlashAttention 2 when FlashAttention 3 isn't installed, and logs a warning. If neither version is installed, or the model isn't in `float16` or `bfloat16` (the only dtypes FlashAttention supports), the backend doesn't change.
+
+To keep eager or SDPA, for example when testing, set `auto_switch_to_flash=False` in [`ContinuousBatchingConfig`]. Whenever the backend stays `"eager"`, continuous batching runs `"paged|eager"` instead.
 
 
 ## Tensor parallelism
@@ -457,7 +479,7 @@ The tensor parallel size must divide the model's `num_key_value_heads` (check th
 
 ## Sliding window attention
 
-Models with sliding window attention (Mistral, Gemma 2) work with continuous batching. To manually configure a sliding window for fine-tuning or custom experiments, set it in the model config before loading.
+Models with sliding window attention (Mistral, Gemma 2) work with continuous batching. Sliding layers use `SlidingAttentionCacheAllocator`, which keeps only a fixed window of recent tokens by recycling a small set of pages. Attention type comes from the model's `layer_types` or `sliding_window`, not from [`ContinuousBatchingConfig`].
 
 ```py
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -474,7 +496,7 @@ model = AutoModelForCausalLM.from_pretrained(
 )
 ```
 
-Prefix caching and the [decode fast path](#decode-fast-path) are disabled automatically when sliding window attention is active.
+[Prefix caching](#prefix-caching) and the [block table](#block-table) are disabled whenever sliding attention is present, including hybrid models that also have full attention layers.
 
 ## Next steps
 

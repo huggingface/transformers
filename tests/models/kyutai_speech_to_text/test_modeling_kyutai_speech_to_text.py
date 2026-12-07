@@ -16,6 +16,7 @@
 import gc
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import datasets
 import pytest
@@ -30,6 +31,8 @@ from transformers import (
 from transformers.testing_utils import (
     cleanup,
     require_accelerate,
+    require_bitsandbytes,
+    require_flash_attn,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -335,42 +338,13 @@ class KyutaiSpeechToTextModelTest(ModelTesterMixin, GenerationTesterMixin, Pipel
         unpadded_custom_inputs = self.model_tester.prepare_config_and_inputs_for_common()[1]
         super().test_left_padding_compatibility(unpadded_custom_inputs=unpadded_custom_inputs)
 
-    def test_generate_continue_from_past_key_values(self):
+    def test_generate_continue_from_cache(self):
         # Tests that we can continue generating from past key values, returned from a previous `generate` call
         for model_class in self.all_generative_model_classes:
-            if any(model_name in model_class.__name__.lower() for model_name in ["imagegpt", "mllama"]):
-                self.skipTest(reason="Won't fix: old model with unique inputs/caches/other")
-            if any(model_name in model_class.__name__.lower() for model_name in ["umt5"]):
-                self.skipTest(reason="TODO: needs modeling or test input preparation fixes for compatibility")
-
-            config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
-
-            if not hasattr(config.get_text_config(), "use_cache"):
-                self.skipTest(reason=f"{model_class.__name__} doesn't support caching")
-
-            # Let's make it always:
-            # 1. use cache (for obvious reasons)
-            # 2. generate to max length (which can be achieved by setting the eos token to an invalid value), which
-            #    would make the test flaky (e.g. EOS is generated on iteration 1 on both generations, but the
-            #    continuation would force it to generate beyond an EOS token)
-            # 3. ignore `token_type_ids` for simplicity
-            # 4. ignore `forced_eos_token_id`, which requires further manipulation of the continuation inputs and is
-            #    active by default on some models
-            # 5. ignore `encoder_no_repeat_ngram_size`, which is set by default in some encoder-decoder models. When
-            #    we use their decoder as a stand-alone model, `encoder_no_repeat_ngram_size` actually prevents
-            #    repetition exclusively from the prompt. This test relies on comparing one call vs 2 calls
-            #    with cache, what is considered a prompt is different in the two cases.
-
-            if "token_type_ids" in inputs:
-                del inputs["token_type_ids"]
-
+            # DIFF WITH GENERAL TEST (use prepare_config_and_inputs_for_generate instead of prepare_config_and_inputs_for_common)
+            config, inputs = self.prepare_config_and_inputs_for_generate()
             model = model_class(config).to(torch_device)
             model.eval()
-
-            # If "past_key_values" is not returned, skip the test (e.g. RWKV uses a different cache name and format)
-            outputs = model(**inputs)
-            if "past_key_values" not in outputs:
-                self.skipTest(reason="This model doesn't return `past_key_values`")
 
             generate_kwargs = {
                 "pad_token_id": -1,
@@ -383,8 +357,6 @@ class KyutaiSpeechToTextModelTest(ModelTesterMixin, GenerationTesterMixin, Pipel
                 "output_scores": True,
             }
 
-            # Traditional way of generating text, with `return_dict_in_generate` to return the past key values
-            _, inputs = self.prepare_config_and_inputs_for_generate()
             outputs = model.generate(**inputs, **generate_kwargs, max_new_tokens=3)
 
             # Let's generate again, but passing the past key values in between (2 + 1 = 3 tokens). Note that the
@@ -392,26 +364,16 @@ class KyutaiSpeechToTextModelTest(ModelTesterMixin, GenerationTesterMixin, Pipel
             outputs_cached = model.generate(**inputs, **generate_kwargs, max_new_tokens=2)
 
             # Continue from the tokens generated above, preparing the inputs accordingly
-            inputs["past_key_values"] = outputs_cached.past_key_values
+            inputs["cache"] = outputs_cached.cache
             new_attention_len = outputs_cached.sequences.shape[-1]
-            if config.is_encoder_decoder:
-                inputs["decoder_input_ids"] = outputs_cached.sequences
-                if "decoder_attention_mask" in inputs:
-                    inputs["decoder_attention_mask"] = torch.nn.functional.pad(
-                        inputs["decoder_attention_mask"],
-                        (0, new_attention_len - inputs["decoder_attention_mask"].shape[1]),
-                        mode="constant",
-                        value=1,
-                    )
-            else:
-                inputs["input_ids"] = outputs_cached.sequences
-                if "attention_mask" in inputs:
-                    inputs["attention_mask"] = torch.nn.functional.pad(
-                        inputs["attention_mask"],
-                        (0, new_attention_len - inputs["attention_mask"].shape[1]),
-                        mode="constant",
-                        value=1,
-                    )
+            inputs["input_ids"] = outputs_cached.sequences
+            if "attention_mask" in inputs:
+                inputs["attention_mask"] = torch.nn.functional.pad(
+                    inputs["attention_mask"],
+                    (0, new_attention_len - inputs["attention_mask"].shape[1]),
+                    mode="constant",
+                    value=1,
+                )
             first_caches_scores = outputs_cached.scores
             outputs_cached = model.generate(**inputs, **generate_kwargs, max_new_tokens=1)
             full_cached_scores = first_caches_scores + outputs_cached.scores
@@ -419,7 +381,7 @@ class KyutaiSpeechToTextModelTest(ModelTesterMixin, GenerationTesterMixin, Pipel
 
             # The two sets of generated text and past kv should be equal to each other
             assert_similar_generate_outputs(outputs, outputs_cached)
-            self._check_caches_are_equal(outputs.past_key_values, outputs_cached.past_key_values)
+            self._check_caches_are_equal(outputs.cache, outputs_cached.cache)
 
     # skipping for anything FA related that is not FA2 (no attn interface implemented)
     def flash_attn_inference_equivalence(
@@ -521,6 +483,28 @@ class KyutaiSpeechToTextModelTest(ModelTesterMixin, GenerationTesterMixin, Pipel
     @unittest.skip("Model expects inputs to be fixed shape and thus we cannot test scaling with long inputs")
     def test_model_rope_scaling_from_config(self, scaling_type):
         pass
+
+    @require_flash_attn
+    @require_torch_accelerator
+    @require_bitsandbytes
+    @pytest.mark.flash_attn_test
+    @slow
+    def test_flash_attn_2_fp32_ln(self):
+        """Override for the mask edge case which can lead to device assertions worst case"""
+        original_prepare = self.model_tester.prepare_config_and_inputs_for_common
+
+        def prepare_without_padding():
+            config, inputs_dict = original_prepare()
+            # Kyutai has 3D input_ids but requires a 2D attention mask
+            inputs_dict["attention_mask"] = torch.ones_like(inputs_dict["attention_mask"])
+            return config, inputs_dict
+
+        with patch.object(
+            self.model_tester,
+            "prepare_config_and_inputs_for_common",
+            side_effect=prepare_without_padding,
+        ):
+            super().test_flash_attn_2_fp32_ln()
 
 
 @require_torch

@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .align import *
     from .altclip import *
     from .apertus import *
+    from .apertus1p5 import *
     from .arcee import *
     from .aria import *
     from .audio_spectrogram_transformer import *
@@ -130,7 +131,9 @@ if TYPE_CHECKING:
     from .distilbert import *
     from .doge import *
     from .donut import *
+    from .dory import *
     from .dots1 import *
+    from .dots3_note import *
     from .dpr import *
     from .dpt import *
     from .edgetam import *
@@ -144,6 +147,7 @@ if TYPE_CHECKING:
     from .encoder_decoder import *
     from .eomt import *
     from .eomt_dinov3 import *
+    from .ergo import *
     from .ernie import *
     from .ernie4_5 import *
     from .ernie4_5_moe import *
@@ -153,6 +157,7 @@ if TYPE_CHECKING:
     from .esmfold2 import *
     from .eurobert import *
     from .evolla import *
+    from .exaone import *
     from .exaone4 import *
     from .exaone4_5 import *
     from .exaone_moe import *
@@ -164,6 +169,7 @@ if TYPE_CHECKING:
     from .flaubert import *
     from .flava import *
     from .flex_olmo import *
+    from .flint import *
     from .florence2 import *
     from .fnet import *
     from .focalnet import *
@@ -203,8 +209,10 @@ if TYPE_CHECKING:
     from .gpt_oss import *
     from .gpt_sw3 import *
     from .gptj import *
+    from .gradium_phonon_tts import *
     from .granite import *
     from .granite4_vision import *
+    from .granite_docling import *
     from .granite_speech import *
     from .granite_speech5 import *
     from .granite_speech_plus import *
@@ -229,6 +237,7 @@ if TYPE_CHECKING:
     from .hunyuan_vl import *
     from .hy_v3 import *
     from .hy_v4 import *
+    from .hy_v4_vl import *
     from .hyperclovax import *
     from .hyperclovax_vision_v2 import *
     from .ibert import *
@@ -239,21 +248,28 @@ if TYPE_CHECKING:
     from .imagegpt import *
     from .informer import *
     from .inkling import *
+    from .inkling2 import *
+    from .inkling2_loop import *
     from .instructblip import *
     from .instructblipvideo import *
+    from .internlm3 import *
     from .internvl import *
+    from .iquestcoder import *
     from .jais2 import *
     from .jamba import *
     from .janus import *
     from .jetmoe import *
+    from .jev import *
     from .jina_embeddings_v3 import *
     from .kimi_k25 import *
     from .kimi_linear import *
     from .kolibri1 import *
+    from .kolibri1_1 import *
     from .kosmos2 import *
     from .kosmos2_5 import *
     from .kyutai_speech_to_text import *
     from .laguna import *
+    from .lara_mini import *
     from .lasr import *
     from .layoutlm import *
     from .layoutlmv2 import *
@@ -264,15 +280,19 @@ if TYPE_CHECKING:
     from .lfm2 import *
     from .lfm2_moe import *
     from .lfm2_vl import *
+    from .lfm3 import *
+    from .lfm3_vl import *
     from .lightglue import *
     from .lighton_ocr import *
     from .lilt import *
+    from .liquid_codec import *
     from .llama import *
     from .llama4 import *
     from .llava import *
     from .llava_next import *
     from .llava_next_video import *
     from .llava_onevision import *
+    from .llava_onevision1_5 import *
     from .longcat_flash import *
     from .longformer import *
     from .longt5 import *
@@ -295,6 +315,8 @@ if TYPE_CHECKING:
     from .mimi import *
     from .mimo_v2_flash import *
     from .minicpm3 import *
+    from .minicpm5_moe import *
+    from .minicpm_ocr import *
     from .minicpmv4_6 import *
     from .minicpmv4_7 import *
     from .minimax import *
@@ -305,6 +327,7 @@ if TYPE_CHECKING:
     from .mistral import *
     from .mistral3 import *
     from .mistral4 import *
+    from .mistral_large4 import *
     from .mixtral import *
     from .mlcd import *
     from .mllama import *
@@ -319,6 +342,7 @@ if TYPE_CHECKING:
     from .modernbert_decoder import *
     from .modernvbert import *
     from .molmo2 import *
+    from .molmo3 import *
     from .moonshine import *
     from .moonshine_streaming import *
     from .moshi import *
@@ -338,6 +362,7 @@ if TYPE_CHECKING:
     from .nanochat import *
     from .nemotron import *
     from .nemotron3_5_asr import *
+    from .nemotron3_5_transcribe import *
     from .nemotron3_diarization import *
     from .nemotron_asr_streaming import *
     from .nemotron_h import *
@@ -355,16 +380,20 @@ if TYPE_CHECKING:
     from .olmo_hybrid import *
     from .olmoe import *
     from .omdet_turbo import *
+    from .omniasr import *
+    from .omniasr_ctc import *
     from .oneformer import *
     from .openai import *
     from .openai_privacy_filter import *
     from .opt import *
     from .ovis2 import *
+    from .ovis2_5 import *
     from .owlv2 import *
     from .owlvit import *
     from .paddleocr_vl import *
     from .paligemma import *
     from .parakeet import *
+    from .param2moe import *
     from .patchtsmixer import *
     from .patchtst import *
     from .pe_audio import *
@@ -381,10 +410,13 @@ if TYPE_CHECKING:
     from .phimoe import *
     from .phobert import *
     from .pi0 import *
+    from .pi05 import *
     from .pix2struct import *
     from .pixio import *
     from .pixtral import *
     from .plbart import *
+    from .pocket_tts import *
+    from .pocket_tts_audio_tokenizer import *
     from .poolformer import *
     from .pop2piano import *
     from .pp_chart2table import *
@@ -423,7 +455,9 @@ if TYPE_CHECKING:
     from .qwen3_omni_moe import *
     from .qwen3_vl import *
     from .qwen3_vl_moe import *
+    from .qwen4 import *
     from .qwen4_exp import *
+    from .qwen4_moe import *
     from .radio import *
     from .rag import *
     from .recurrent_gemma import *
@@ -449,6 +483,8 @@ if TYPE_CHECKING:
     from .sam3_video import *
     from .sam_hq import *
     from .sapiens2 import *
+    from .sarvam_mla import *
+    from .sarvam_moe import *
     from .seamless_m4t import *
     from .seamless_m4t_v2 import *
     from .seed_oss import *
@@ -497,6 +533,7 @@ if TYPE_CHECKING:
     from .tvp import *
     from .udop import *
     from .ultrabert import *
+    from .ultravbert import *
     from .umt5 import *
     from .unispeech import *
     from .unispeech_sat import *
@@ -536,6 +573,8 @@ if TYPE_CHECKING:
     from .wav2vec2_phoneme import *
     from .wav2vec2_with_lm import *
     from .wavlm import *
+    from .wavtokenizer import *
+    from .weathernext2 import *
     from .whisper import *
     from .x_clip import *
     from .xcodec import *
