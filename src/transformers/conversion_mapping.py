@@ -43,7 +43,6 @@ from .fusion_mapping import get_fusion_weight_transforms
 
 if TYPE_CHECKING:
     from .modeling_utils import PreTrainedModel
-    from .quantizers import HfQuantizer
 
 
 _MODEL_TO_CONVERSION_PATTERN = {
@@ -772,13 +771,14 @@ def _build_checkpoint_conversion_mapping():
                 source_patterns=r"vision_tower.patch_embed.pos_emb.weight",
                 target_patterns="model.vision_tower.patch_embed.pos_emb.position_embeddings",
             ),
-            # Unfuse qkv and apply rope permutation
+            # Unfuse qkv and apply rope permutation. `.weight` is spelled out: a bare-word source only matches a key
+            # ending on it (`(?<![^.])wqkv$`), not `wqkv.weight`
             WeightConverter(
-                source_patterns=[r"wqkv"],
+                source_patterns=[r"wqkv.weight"],
                 target_patterns=[
-                    r"attn.q_proj",
-                    r"attn.k_proj",
-                    r"attn.v_proj",
+                    r"attn.q_proj.weight",
+                    r"attn.k_proj.weight",
+                    r"attn.v_proj.weight",
                 ],
                 operations=[
                     Chunk(dim=0),
@@ -2498,10 +2498,11 @@ def _build_checkpoint_conversion_mapping():
     mapping["sarvam_moe"] += [
         WeightRenaming(r"^model\.word_embeddings\.", "model.embed_tokens."),
         WeightRenaming(r"\.attention\.", ".self_attn."),
-        # GQA, so the fused rows `[q|k|v]` are split by each target's size
+        # GQA, so the fused rows `[q|k|v]` are split by each target's size. `.weight` is spelled out: a bare-word
+        # source only matches a key ending on it (`(?<![^.])query_key_value$`), not `query_key_value.weight`
         WeightConverter(
-            source_patterns="query_key_value",
-            target_patterns=["q_proj", "k_proj", "v_proj"],
+            source_patterns="query_key_value.weight",
+            target_patterns=["q_proj.weight", "k_proj.weight", "v_proj.weight"],
             operations=[Split(dim=0)],
         ),
         WeightRenaming(r"\.self_attn\.dense\.", ".self_attn.o_proj."),
@@ -2971,8 +2972,8 @@ def extract_weight_conversions_for_model(
 def get_model_conversion_mapping(
     model: PreTrainedModel,
     key_mapping: dict[str, str] | None = None,
-    hf_quantizer: HfQuantizer | None = None,
     add_legacy: bool = True,
+    mapping: list[WeightTransform] | None = None,
 ) -> list[WeightTransform]:
     """
     Collect the ordered list of weight transforms for `model` (used during
@@ -2984,10 +2985,17 @@ def get_model_conversion_mapping(
     sub-module is processed, both its class name and `model_type` are marked
     seen to prevent `XForY` / `XModel` pairs from applying the same mapping
     twice via different lookup paths.
+
+    Args:
+        mapping: If provided, returned as-is — the model's own mapping is skipped. GGUF
+            checkpoints use this to supply their architecture-specific converters.
     """
     from .modeling_utils import PreTrainedModel
 
     # note: this function is used in PEFT, so changing the API requires coordination
+    if mapping is not None:
+        return list(mapping)
+
     weight_conversions = []
 
     # Load models with explicit, user-provided key mapping
@@ -3075,8 +3083,5 @@ def get_model_conversion_mapping(
 
     if add_legacy:
         weight_conversions.extend(get_checkpoint_conversion_mapping("legacy"))
-
-    if hf_quantizer is not None:
-        weight_conversions = hf_quantizer.update_weight_conversions(weight_conversions, model)
 
     return weight_conversions

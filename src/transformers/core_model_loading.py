@@ -112,6 +112,10 @@ class _IdentityOp(ConversionOps):
     def convert(self, input_dict: dict[str, Any], **kwargs) -> dict[str, Any]:
         return input_dict
 
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return _IdentityOp()
+
 
 class Chunk(ConversionOps):
     """Split a tensor along `dim` into equally sized chunks. Additionally, `num_shards_attribute` is a config field to read
@@ -1010,9 +1014,13 @@ class WeightTransform:
         for i, source_pattern in sorted(enumerate(self.source_patterns), key=lambda item: -len(item[1])):
             group_name = f"g{i}"
             pattern = source_pattern.replace("*.", r".*\.")
-            # A pattern ends on a name boundary: `weight` matches `q_proj.weight`, not `q_proj.weight_scale_inv`.
-            # One ending with `_` is the start of a name, e.g. `hc_` for `hc_fn`
-            if re.search(r"[a-zA-Z0-9]$", pattern):
+            # `gate` matches `*.gate`, not `*.gate_*`
+            # `gate` in a WeightConverter matches `*.gate`, not `*.gate_*` nor `*.gate.weight`
+            # `gate_up_proj.weight` matches `gate_up_proj.weight` but also `gate_up_proj.weight_scale_inv`
+            # `gate_` matches `gate_*`
+            if isinstance(self, WeightConverter) and re.fullmatch(r"\w+", pattern):
+                pattern = rf"(?<![^.]){pattern}$"
+            elif re.search(r"[a-zA-Z0-9]$", pattern):
                 pattern += r"(?!\w)"
             branches.append(f"(?P<{group_name}>{pattern})")
         self.compiled_sources = re.compile("|".join(branches))
@@ -1859,6 +1867,10 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
+    if hasattr(hf_quantizer, "update_weight_conversions"): 
+        # TODO: will be replaced by hf_quantizer.weight_convert once all methods support
+        weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
+
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
     # When doing on-the-fly quantization, we also use sync loading to avoid worker threads loading full-precision
@@ -1884,43 +1896,37 @@ def convert_and_load_state_dict_in_model(
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
-        # 1. Rename the key according to all renaming and weight conversion patterns.
+        # 1. Scoped rename: the quantizer renames to our standard names.
+        key = original_key if hf_quantizer is None else hf_quantizer.rename_layer(original_key)
+        # 2. Unscoped rename: all renaming.
         renamed_key, source_pattern = rename_source_key(
-            original_key, renamings, converters, base_model_prefix, meta_model_state_dict
+            key, renamings, converters, base_model_prefix, meta_model_state_dict
         )
         if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
-            # Key should probably not have been renamed but we might need the `prefix` to be added.
+            # A rename landed outside the model: only re-add the base model prefix
             renamed_key, source_pattern = rename_source_key(
                 original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
             )
 
-        # 2. finally, collect the tensor into the proper converter
+        # 3. Collect the tensor into the proper converter
         if renamed_key in meta_model_state_dict:
             empty_param = meta_model_state_dict.get(renamed_key)
             # If we enter here, we have a WeightConverter operation to perform
             if source_pattern is not None:
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
-                # each target key gets its own converter instance
-                mapping = param_name_to_load.setdefault(renamed_key, new_converter)
             # Otherwise, only potential renaming
             else:
-                mapping = param_name_to_load.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))
+                new_converter = WeightRenaming(original_key, renamed_key)  # TODO: these do not have load ops
                 source_pattern = original_key
+            if hf_quantizer is not None and renamed_key not in param_name_to_load:
+                new_converter = hf_quantizer.weight_converter(new_converter, model, renamed_key)
+            mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 
             # 3. Handle dtype casting
-            needs_quantization = (
-                hf_quantizer
-                and not hf_quantizer.pre_quantized
-                and hf_quantizer.param_needs_quantization(model, renamed_key)
-            )
-            if needs_quantization:
-                mapping.quantization_operation = hf_quantizer.get_quantize_ops()
-
+            needs_quantization = mapping.quantization_operation is not None  # set by `weight_converter`
             _dtype = dtype
-            if dtype_plan != {} and dtype_policy_alt.search(renamed_key):
-                matched_dtype_pattern = dtype_policy_alt.search(renamed_key)
-                if matched_dtype_pattern is not None:
-                    _dtype = dtype_plan[dtype_policy_by_group_name[matched_dtype_pattern.lastgroup]]
+            if dtype_plan and (matched := dtype_policy_alt.search(renamed_key)):
+                _dtype = dtype_plan[dtype_policy_by_group_name[matched.lastgroup]]
             elif empty_param is not None and empty_param.dtype != _dtype and not needs_quantization:
                 # Skip params quantized on load. Casting them first would zero int8 storage or round fp8 twice.
                 _dtype = empty_param.dtype
@@ -1929,11 +1935,9 @@ def convert_and_load_state_dict_in_model(
 
             # A converter collects its checkpoint tensors into lists (e.g. one tensor per expert); the position in
             # the list lets the sharding op tell which slice of the param each one is
-            tensor_idx = (
-                len(mapping.collected_tensors.get(source_pattern, []))
-                if isinstance(mapping, WeightConverter)
-                else None
-            )
+            tensor_idx = None
+            if isinstance(mapping, WeightConverter):
+                tensor_idx = len(mapping.collected_tensors.get(source_pattern, []))
 
             # 4. Handle DTensor sharding or device_map placement
             param_device = get_device(device_map, renamed_key, valid_torch_device=True)

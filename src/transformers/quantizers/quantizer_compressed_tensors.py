@@ -138,12 +138,12 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
         """Models quantized using compressed tensors can be saved to disk"""
         return True
 
-    def get_weight_conversions(self):
+    def get_weight_conversions(self, model=None):
         """On the FP8 kernel path, a generic converter reshapes the checkpoint ``weight_scale``
         tensors into the row-wise kernel layout once at load time — see
         :class:`ConvertFP8LinearScale`."""
         if not self.use_fp8_kernel:
-            return super().get_weight_conversions()
+            return super().get_weight_conversions(model)
 
         from ..integrations.compressed_tensors import ConvertFP8LinearScale
 
