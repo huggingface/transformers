@@ -1799,7 +1799,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
     @pytest.mark.generate
     @pytest.mark.torch_compile_test
-    def test_generate_compile_model_forward_fullgraph(self):
+    @parameterized.expand(["reduce-overhead", "default"])
+    def test_generate_compile_model_forward_fullgraph(self, mode: str):
         """
         Tests that `.generate` is compatible with torch.compile, keeping the same results. Also confirms that
         `.forward` called from `.generate` sees no graph breaks or recompilations when compiled.
@@ -1842,6 +1843,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             # The model knows which backend compiles on the device it sits on; only the options the
             # test is about are overridden here.
             compile_config = model._default_compile_config()
+            compile_config.mode = mode
             compile_config.fullgraph = True
             compile_config.dynamic = False  # Error out on dynamic shapes
             compile_config._compile_all_devices = True  # force compilation (e.g. fast CI, CPU)
@@ -1922,7 +1924,8 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 assert_similar_generate_outputs(dynamic_result, compiled_result, atol=atol, rtol=rtol)
 
     @pytest.mark.generate
-    def test_generate_compilation_all_outputs(self):
+    @parameterized.expand(["reduce-overhead", "default"])
+    def test_generate_compilation_all_outputs(self, mode: str):
         """
         Tests that all optional outputs are behaving as expected when compilation is triggered.
         In essence, it's the same as `test_greedy_generate_dict_outputs`, but with automatic compilation triggered.
@@ -1947,6 +1950,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
             # We should avoid such calls in all subsequent multimodal models and try to make `generate()`
             # compatible with multimodality
             compile_config = model._default_compile_config()
+            compile_config.mode = mode
             compile_config._compile_all_devices = True
             if "blip" in model.__class__.__name__.lower():
                 model.language_model.generation_config.compile_config = compile_config
