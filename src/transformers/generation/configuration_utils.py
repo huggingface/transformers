@@ -1701,7 +1701,8 @@ class ContinuousBatchingConfig:
         num_blocks (`int`, *optional*):
             Size of the KV cache, as the number of blocks every cache allocator can hold at the same time. Each request
             needs at least one block of every allocator, so this is also the maximum number of concurrent requests.
-            Auto-inferred when `None` (preferable over choosing a value manually).
+            With linear attention layers, this reserves the states of `num_blocks` requests, which can be much larger
+            than their KV blocks. Auto-inferred when `None` (preferable over choosing a value manually).
         num_sectors (`int`, *optional*):
             Exact size of the KV cache, in sectors. Meant to be left to `None`: it is filled in when the cache is
             created, with the inferred size or the one converted from `num_blocks`, so that a re-created cache gets the
