@@ -3222,9 +3222,10 @@ class GenerationMixin(ContinuousMixin):
         # If we are about to compile, we need to make sure our cache and the compile options are compatible
         if is_compiled:
             compile_config = generation_config.compile_config or self._default_compile_config()
-            compile_config = cache.restrict_compile_config(
-                compile_config, warnings=generation_config.compile_config is not None
-            )
+            if cache is not None:
+                compile_config = cache.restrict_compile_config(
+                    compile_config, warnings=generation_config.compile_config is not None
+                )
             model_forward = self.get_compiled_call(compile_config)
         else:
             model_forward = self.__call__
