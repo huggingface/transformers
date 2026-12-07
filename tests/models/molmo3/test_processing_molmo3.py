@@ -350,6 +350,70 @@ class Molmo3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # The center of the image is on the optical axis
         torch.testing.assert_close(boxes["centers"], torch.tensor([[0.0, 0.0, 1.0]]), atol=0.1, rtol=0)
 
+    def test_post_process_grounding_found_none(self):
+        """A tag the model found nothing for gives an element with no rows, and the tags after it keep their points."""
+        processor = self.get_processor()
+        image = Image.fromarray(np.random.randint(255, size=(120, 90, 3), dtype=np.uint8))
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "points", "coordinates": [{"x": 45, "y": 60}]},
+                ],
+            }
+        ]
+        inputs = processor.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+        )
+        point_index = tuple(prompt_point_indices(processor, inputs)[0])
+        point = f"{POINT_PATCH}{POINT_SUBPATCH}{POINT_LOC}"
+        answer = (
+            f'<points coords="{POINT_PATCH}">dogs</points> <seg coords="{POINT_PATCH}">cats</seg> '
+            f'<points3d coords="{POINT_PATCH}">birds</points3d> <box3d coords="{CENTER_PATCH}"/> '
+            f'<points coords="{point}1{POINT_PATCH}">cup</points>'
+        )
+        ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
+        (elements,) = processor.post_process_grounding(
+            [ids], [generated_grounding([point_index])], inputs, target_sizes=[[(120, 90)]]
+        )
+
+        types = [(element["type"], element["label"]) for element in elements]
+        expected = [("points", "dogs"), ("segmentation", "cats"), ("points_3d", "birds"), ("boxes_3d", None)]
+        self.assertEqual(types, expected + [("points", "cup")])
+        for element in elements[:-1]:
+            self.assertEqual(len(element["masks"] if element["type"] == "segmentation" else element["points"]), 0)
+        self.assertEqual(tuple(elements[0]["points"].shape), (0, 2))
+        self.assertEqual(tuple(elements[3]["rotations"].shape), (0, 3, 3))
+        torch.testing.assert_close(elements[-1]["points"], torch.tensor([[45.0, 60.0]]), atol=4, rtol=0)
+
+    def test_post_process_grounding_self_closing_box3d(self):
+        """A `box3d` tag without a label may close itself."""
+        processor = self.get_processor()
+        image = Image.fromarray(np.random.randint(255, size=(120, 90, 3), dtype=np.uint8))
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": image},
+                    {"type": "points", "coordinates": [{"x": 45, "y": 60}]},
+                ],
+            }
+        ]
+        inputs = processor.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+        )
+        center_index = tuple(prompt_point_indices(processor, inputs)[0])
+        center = CENTER_PATCH + POINT_SUBPATCH + POINT_LOC
+        answer = f'<box3d coords="{center} 0.00 0.5 0.6 0.7 0.00 2.00 0.00 3.00 5.00 0.00{POINT_PATCH}"/>'
+        ids = processor.tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
+        ((boxes,),) = processor.post_process_grounding(
+            [ids], [generated_grounding([center_index])], inputs, target_sizes=[[(120, 90)]]
+        )
+        self.assertEqual((boxes["type"], boxes["label"]), ("boxes_3d", None))
+        torch.testing.assert_close(boxes["points"], torch.tensor([[45.0, 60.0]]), atol=4, rtol=0)
+        torch.testing.assert_close(boxes["sizes"], torch.tensor([[0.5, 0.6, 0.7]]))
+
     def test_post_process_grounding_batched(self):
         """Each sequence of a batch is decoded with the images of its own prompt, as the processor processed them."""
         processor = self.get_processor()
