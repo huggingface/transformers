@@ -680,12 +680,12 @@ def generate_msa_section(
     for d in _detect_class_decorators(class_node):
         lines.append(d)
 
-    # class-level attrs
+    # class-level attrs (for configs, values come from config.json — strip defaults)
     for attr in _detect_class_level_attrs(class_node):
         parts = [attr["name"]]
         if attr["annotation"]:
             parts.append(f": {attr['annotation']}")
-        if attr["value"]:
+        if attr["value"] and section_type != "config":
             parts.append(f" = {attr['value']}")
         lines.append("".join(parts))
 
