@@ -27,39 +27,6 @@ What happens once we merged their block ? -> is it BC because `model_type` is me
 
 Now, how are we gonna adress DEEPSEEK and moe dense / mlp.
 
-```json
-  "msa": {
-    "causal_lm": {
-      "base": "DeepseekV2ForCausalLM",
-      "class": "DeepseekV3ForCausalLM",
-      "model": {
-        "base": "DeepseekV2Model",
-        "class": "DeepseekV2Model",
-        "layers": {
-          "base": "LlamaDecoderLayer",
-          "class": "DeepseekV3DecoderLayer",
-          "self_attn": {"base": "nn.Module", "class": "Deepseekv3Attention"},
-          // mlp_layer_type from the config defines which one is used.
-          "mlp": {
-            "dense" : {base": "nn.Module", "class": "DeepseekV3Moe"}, 
-            "sparse": {
-                "base": "DeepseekV3MoE",
-                "class": "ErgoMoE",
-                "shared_expert": {"base": "nn.Module", "class": "ErgoSharedExpert"},
-                "gate":          {"base": "nn.Module", "class": "ErgoTopkRouter"},
-                "experts":       {"base": "nn.Module", "class": "ErgoExperts"},
-                "expert_norm":   {"base": "nn.Module", "class": "ErgoExpertNorm", "forward": ["hidden_states", "expert_ids"]}
-            },
-          }
-          "attention_residual_gate":   {"base": "nn.Module", "class": "ErgoResidualGate", "forward": ["hidden_states", "residual"]},
-          "feedforward_residual_gate": {"base": "nn.Module", "class": "ErgoResidualGate", "forward": ["hidden_states", "residual"]}
-        }
-      },
-      "lm_head": {"base": "nn.Linear", "class": "ErgoLinearWithFP32Output"}
-    }
-  }
-```
-
 # Comments from Lysandre to adress 
 - The format can’t describe several real blocks. Moondream’s text decoder and vision projection are functions over ModuleDict weights. DeepSeek chooses dense or MoE layers by index and config. I mapped the containers and representative indices, since the format has no function binding or repeated-layer rule.
 
