@@ -290,9 +290,13 @@ def _diff_init(
     """
     mod_assignments = _detect_init_assignments(mod_init_node)
 
-    deleted = [name for name in base_init_assignments if name not in mod_assignments]
+    # Only AttributeError() means explicit deletion. Everything else in base but not
+    # in modular is INHERITED from super().__init__() — don't mention it.
+    deleted = [name for name, val in mod_assignments.items() if 'AttributeError' in val]
     added = []
     for name, mod_val in mod_assignments.items():
+        if 'AttributeError' in mod_val:
+            continue  # handled as deletion above
         if name not in base_init_assignments:
             added.append((name, mod_val))
 
