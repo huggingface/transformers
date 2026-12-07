@@ -1649,7 +1649,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         ).to(input_ids.device)
 
         # Potentially allow some logits manipulation and sampling - in this case we need to loop over new tokens to correctly apply processors
-        if self.logits_processor is not None:
+        if self.logits_processor:
             candidate_ids = input_ids
             # Upcast for logit manipulations
             candidate_logits = candidate_logits.to(dtype=torch.float32)
