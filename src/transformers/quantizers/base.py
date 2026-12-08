@@ -444,14 +444,15 @@ class HfQuantizer(ABC):
         """
         if not self.pre_quantized:
             return key
+
         renames = self.serialized_names
         if not renames:
             return key
         import re
 
         if self.checkpoint_renames:
-            patterns = sorted(self.checkpoint_renames, key=len, reverse=True)
-            lookup = {p: self.checkpoint_renames[p] for p in patterns}
+            patterns = [f"({k})$" for k in sorted(self.checkpoint_renames, key=len, reverse=True)]
+            lookup = {p: self.checkpoint_renames[p] for p in self.checkpoint_renames}
             key = re.sub("|".join(patterns), lambda m: lookup[m.group(0)], key)
         for k, v in renames.items():
             key = re.sub("|".join(v[::-1]), k, key)
@@ -468,18 +469,20 @@ class HfQuantizer(ABC):
         """
         from ..core_model_loading import WeightConverter
 
+        if not self.pre_quantized:
+            if self.param_needs_quantization(model, param_name):
+                transform.quantization_operation = self.get_quantize_ops()
+            return transform, original_key
         operation = self.get_load_operation()
 
         if operation is None or not isinstance(transform, WeightConverter):
             return transform, original_key
 
         operation = operation(self)
-        sources = transform._original_source_patterns
         dequantize = getattr(self.quantization_config, "dequantize", False)
         if not dequantize:  # either deserialization or pass-through
-            # sources = [source.replace(param, names) for source in sources]
             operations = [*transform.operations, operation]
-            return transform.copy(sources, transform._original_target_patterns, operations=operations)
+            return transform
         else:
             operations = [operation, *transform.operations]
 

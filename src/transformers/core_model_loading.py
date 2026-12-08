@@ -206,9 +206,7 @@ class Concatenate(ConversionOps):
     ) -> dict[str, torch.Tensor]:
         target_pattern = self.get_target_pattern(target_patterns)
         all_tensors = []
-        # Very important to keep the relative order of the source patterns here, so we iterate over them not the
-        # input directly as it's unordered! Skip patterns that prior ops in the chain (e.g. `Fp8Dequantize`)
-        # have already consumed and dropped from `input_dict`.
+
         for source_pattern in source_patterns:
             if source_pattern not in input_dict:
                 continue
@@ -1913,19 +1911,16 @@ def convert_and_load_state_dict_in_model(
             # If we enter here, we have a WeightConverter operation to perform
             if source_pattern is not None:
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
-            # Otherwise, only potential renaming
-            elif new_converter := param_name_to_load.get(renamed_key) and hf_quantizer:
-                # non-quantized weight already has the weight there
-                # deserialize will copy the ocnverter here
-                new_converter, source_pattern = hf_quantizer.weight_converter(
-                    new_converter, model, renamed_key, original_key
-                )
-                param_name_to_load[renamed_key] = new_converter
-                mapping = new_converter
+            elif new_converter := param_name_to_load.get(source_pattern):
+                pass
             else:
                 new_converter = WeightConverter(original_key, renamed_key, [])
                 source_pattern = renamed_key
-                mapping = param_name_to_load.setdefault(renamed_key, new_converter)
+
+            if hf_quantizer:
+                new_converter, _ = hf_quantizer.weight_converter(new_converter, model, renamed_key, original_key)
+
+            mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 
             # 3. Handle dtype casting
             needs_quantization = mapping.quantization_operation is not None  # set by `weight_converter`
@@ -2004,7 +1999,7 @@ def convert_and_load_state_dict_in_model(
                     else:
                         set_param_for_module(
                             model,
-                            target_name,
+                            list(mapping.layer_targets)[0],
                             param,
                             loading_info,
                             hf_quantizer,
