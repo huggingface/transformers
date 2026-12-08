@@ -260,13 +260,23 @@ class AutoHfQuantizer:
     """
 
     @classmethod
-    def from_plan(cls, plan: dict, loading, pre_quantized: bool, checkpoint_names: bool = False):
+    def from_plan(
+        cls,
+        plan: dict,
+        loading,
+        pre_quantized: bool,
+        checkpoint_names: bool = False,
+        pre_quantized_patterns: set | None = None,
+    ):
         """
         The quantizer of each pattern of `plan`, one per distinct config. The saved plan may mix formats (e.g. fp8 +
         mxfp4).
 
         Loading a saved plan, the `quantization_config` passed to `from_pretrained` brings loading attributes: for
         every pattern (one config or dict, e.g. `{"dequantize": True}`), or per pattern (a plan of them).
+
+        `pre_quantized_patterns` names the patterns whose modules actually have quantized weights in the checkpoint.
+        Patterns not in it are user-added or were None in the saved plan, so their modules have bf16 weights.
         """
         if not is_quantization_plan(loading):
             loading = dict.fromkeys(plan, loading)
@@ -276,6 +286,12 @@ class AutoHfQuantizer:
             if config is None:
                 quantizers[pattern] = None
                 continue
+
+            # A pattern is only pre-quantized if it was in the saved plan with a non-None config
+            # (the checkpoint actually has quantized weights for its modules).
+            pattern_pre_quantized = (
+                pre_quantized and pre_quantized_patterns is not None and pattern in pre_quantized_patterns
+            )
 
             # The config, from the saved dict: AutoRound's own when it loads the checkpoint
             attributes = loading.get(pattern) if pre_quantized else None
@@ -302,14 +318,17 @@ class AutoHfQuantizer:
                 for key, value in attributes.items():
                     setattr(config, key, value)
 
-            # One quantizer per distinct config
-            if (key := repr(config)) not in shared:
+            # One quantizer per distinct (config, pre_quantized) pair.
+            # Patterns with the same config but different pre_quantized need separate quantizers
+            # (e.g. `*` was in the saved plan → pre_quantized=True, but `layers.0` is user-added → False).
+            cache_key = (repr(config), pattern_pre_quantized)
+            if cache_key not in shared:
                 if not pre_quantized and getattr(config, "dequantize", False):
                     logger.warning(
                         f"`dequantize=True` only applies to pre-quantized checkpoints: it is ignored for {pattern}."
                     )
-                shared[key] = cls.from_config(config, pre_quantized=pre_quantized)
-            quantizers[pattern] = shared[key]
+                shared[cache_key] = cls.from_config(config, pre_quantized=pattern_pre_quantized)
+            quantizers[pattern] = shared[cache_key]
 
         # A single-method plan `{"*": q}` with no checkpoint-name scheme returns the quantizer directly.
         # Checkpoint-name plans (e.g. ModelOpt) still need the plan wrapper for `map_module_to_quantizer` renaming.
@@ -553,8 +572,6 @@ class MixQuantizationQuantizer(HfQuantizer):
         """Rename a plan written in the checkpoint's module names, and add each format's own converters, for the params
         that no model converter matches (a serialized companion is one of them, e.g. `…q_proj.weight_scale_inv`)."""
         self.map_module_to_quantizer(model, weight_conversions)
-        # for q in self.all_quantizers:
-        #     weight_conversions += q.get_weight_conversions(model)
         return weight_conversions
 
     def weight_converter(self, transform, model, param_name, original_key):
@@ -786,6 +803,8 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
 
     saved_plan = quantization_params_from_config if plan_from_config else None
     user_plan = quantization_config if is_quantization_plan(quantization_config) else None
+    # Patterns that had non-None quantizers in the original saved plan have pre-quantized weights
+    saved_pre_quantized_patterns = {p for p, c in (saved_plan or {}).items() if c is not None}
     if user_plan is not None:
         if saved_plan is None:
             if pre_quantized:
@@ -811,7 +830,13 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
 
     hf_quantizer = None
     if plan is not None:
-        hf_quantizer = AutoHfQuantizer.from_plan(plan, quantization_config, pre_quantized, checkpoint_names)
+        hf_quantizer = AutoHfQuantizer.from_plan(
+            plan,
+            quantization_config,
+            pre_quantized,
+            checkpoint_names,
+            pre_quantized_patterns=saved_pre_quantized_patterns if user_plan is not None else None,
+        )
         if not checkpoint_names:  # else the checkpoint's own config is kept, e.g. ModelOpt's `quantized_layers`
             config.quantization_config = hf_quantizer.quantization_config
 

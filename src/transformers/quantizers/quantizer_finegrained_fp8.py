@@ -83,7 +83,7 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
 
         module, tensor_name = get_module_from_name(model, param_name)
         if isinstance(module, (FP8Linear, FP8Experts)):
-            if self.pre_quantized or tensor_name == "bias":
+            if self.pre_quantized or tensor_name in ("bias", "weight_scale_inv", "activation_scale", "input_scale"):
                 return False
             else:
                 return True

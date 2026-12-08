@@ -464,10 +464,11 @@ class HfQuantizer(ABC):
         from ..core_model_loading import WeightConverter
 
         operation = self.get_load_operation()
-        operation = operation(self)
+
         if operation is None or not isinstance(transform, WeightConverter):
             return transform
 
+        operation = operation(self)
         param = transform._original_source_patterns[0].rpartition(".")[2]
         names = self.serialized_names.get(param)
         if names is None:
@@ -483,9 +484,6 @@ class HfQuantizer(ABC):
         operations = [operation, *transform.operations]
         transform.operations = operations
         return transform, original_key
-
-    def update_weight_conversions(self, weight_mapping, model):
-        return self.get_weight_conversions(model)
 
 
 class SequentialLlama4TextExperts(ModuleList):
