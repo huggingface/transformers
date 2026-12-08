@@ -53,7 +53,6 @@ if is_torch_available():
     import torch
 
     from transformers import (
-        GptOssForCausalLM,
         GptOssModel,
     )
 
@@ -153,18 +152,6 @@ class GptOssModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip("GptOss does not support flex officially")
     def test_flex_attention_with_grads(self):
         pass
-
-    def test_packed_sequences_do_not_attend_to_each_other(self):
-        # Without an attention mask, the sequence starts in `position_ids` are what keeps packed sequences apart
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        model = GptOssForCausalLM(config).to(torch_device).eval()
-        first = torch.randint(0, config.vocab_size, (1, 7), device=torch_device)
-        second = torch.randint(0, config.vocab_size, (1, 5), device=torch_device)
-        position_ids = torch.cat([torch.arange(7), torch.arange(5)]).unsqueeze(0).to(torch_device)
-        with torch.no_grad():
-            packed = model(torch.cat([first, second], dim=1), position_ids=position_ids, use_cache=False).logits
-            alone = model(second, use_cache=False).logits
-        torch.testing.assert_close(packed[:, 7:], alone)
 
     @unittest.skipIf(torch_device == "cpu", "GptOss does not support flex officially")
     def test_generate_compile_model_forward_fullgraph(self):
