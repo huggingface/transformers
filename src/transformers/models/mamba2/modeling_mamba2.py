@@ -435,14 +435,11 @@ def mamba2_scan_forward(
     recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0) if cache is not None else None
     A = -torch.exp(module.A_log.float())
     dt_bias = module.dt_bias
-    dt_softplus = True
-    if module.time_step_limit is not None and (
-        module.time_step_limit[0] > 0.0 or module.time_step_limit[1] < float("inf")
-    ):
+    dt_softplus = not module.apply_time_step_limit
+    if module.apply_time_step_limit:
         # The recurrent update kernel has no dt_limit argument.
         dt = F.softplus(dt.float() + dt_bias.float()).clamp(*module.time_step_limit)
-        dt_bias = torch.zeros_like(dt_bias)  # Some kernel versions require a bias tensor.
-        dt_softplus = False
+        dt_bias = module.dt_bias_zeros  # Some kernel versions require a bias tensor.
 
     # Recurrent form
     if recurrent_state is not None and seq_len == 1:
@@ -606,6 +603,9 @@ class Mamba2Mixer(nn.Module):
         self.chunk_size = config.chunk_size
 
         self.time_step_limit = config.time_step_limit
+        self.apply_time_step_limit = self.time_step_limit is not None and (
+            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
+        )
         self.time_step_min = config.time_step_min
         self.time_step_max = config.time_step_max
         self.time_step_floor = config.time_step_floor
@@ -631,6 +631,7 @@ class Mamba2Mixer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
+        self.register_buffer("dt_bias_zeros", torch.zeros_like(self.dt_bias), persistent=False)
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -818,6 +819,8 @@ class Mamba2PreTrainedModel(PreTrainedModel):
                 # Having just p *= scale would repeatedly scale it down
                 p = module.out_proj.weight
                 p /= math.sqrt(self.config.num_hidden_layers)
+        if isinstance(module, Mamba2Mixer):
+            init.zeros_(module.dt_bias_zeros)
 
 
 @auto_docstring(

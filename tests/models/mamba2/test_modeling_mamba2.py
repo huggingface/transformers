@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import tempfile
 import unittest
 
 from transformers import AutoTokenizer, Mamba2Config, is_torch_available
@@ -340,6 +341,9 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
                 mixer.dt_bias[1::2].fill_(2.0)
 
                 full = model(input_ids, use_cache=True)
+                with tempfile.TemporaryDirectory() as checkpoint_dir:
+                    model.save_pretrained(checkpoint_dir)
+                    model = Mamba2Model.from_pretrained(checkpoint_dir).to(torch_device).eval()
                 for suffix_length in (1, 3):
                     with self.subTest(suffix_length=suffix_length):
                         prefix = model(input_ids[:, :-suffix_length], use_cache=True)

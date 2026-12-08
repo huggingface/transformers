@@ -300,6 +300,7 @@ class NemotronHPreTrainedModel(PreTrainedModel):
         """Initialize the weights."""
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2Mixer):
+            init.zeros_(module.dt_bias_zeros)
             # Only re-initialise params that were NOT loaded from a checkpoint.
             # `_is_hf_initialized` is set by `from_pretrained` on each loaded
             # parameter; without this guard a post-load safety pass of
