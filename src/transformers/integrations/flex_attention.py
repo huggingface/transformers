@@ -26,6 +26,7 @@ Citation:
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from typing import Optional, Union
 
 import torch
@@ -264,9 +265,17 @@ def flex_attention_forward(
     scaling: float | None = None,
     softcap: float | None = None,
     s_aux: torch.Tensor | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: torch.Tensor | Callable[..., torch.Tensor] | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    r"""
+    `s_aux` is the attention sink logit, either one per head (shape `(num_heads,)`) or one per head and query (any
+    shape that broadcasts to `(batch_size, num_heads, query_length, 1)`).
+
+    `position_bias` is either a tensor of shape `(batch_size, num_heads, query_length, key_length)` or a function
+    `(batch_idx, head_idx, q_idx, kv_idx) -> bias` returning the bias of each score. The function is traced into the
+    flex attention kernel, so a bias that can be computed from a compact tensor never has to be materialized.
+    """
     if kwargs.get("dropout", 0.0) > 0:
         raise ValueError(
             "`flex_attention` does not support `dropout`. Please use it with inference"
@@ -288,8 +297,10 @@ def flex_attention_forward(
             score = softcap * torch.tanh(score / softcap)
         if score_mask is not None:
             score = score + score_mask[batch_idx][0][q_idx][kv_idx]
-        if position_bias is not None:
+        if isinstance(position_bias, torch.Tensor):
             score = score + position_bias[batch_idx, head_idx, q_idx, kv_idx]
+        elif position_bias is not None:
+            score = score + position_bias(batch_idx, head_idx, q_idx, kv_idx)
         # Note: attention sinks cannot be correctly implemented in score_mod
         # because it requires operating on the full attention matrix before softmax.
         # ==> this is done after flex attention
@@ -338,13 +349,12 @@ def flex_attention_forward(
         else:
             attention_output, lse = flex_attention_output  # type: ignore[misc]
 
-        # lse is returned in float32
-        lse = lse.to(value.dtype)
-
+        # lse is returned in float32, it is kept so for the renormalization below and cast on return
         if s_aux is not None:
             # Apply attention sinks by renormalizing using LSE
             batch_size, num_heads, seq_len_q, _ = attention_output.shape  # batch, num_heads, seq_len, head_dim
-            sinks = s_aux.view(1, -1, 1, 1).expand(batch_size, num_heads, seq_len_q, 1)
+            sinks = s_aux.view(1, -1, 1, 1) if s_aux.ndim == 1 else s_aux
+            sinks = sinks.to(lse.dtype).expand(batch_size, num_heads, seq_len_q, 1)
 
             # We need to compute the normalization that includes the sinks
             # since log(sum(exp(scores))) = lse, exp(log(sum(exp(scores)))) = exp(lse)
@@ -356,6 +366,7 @@ def flex_attention_forward(
             renorm_factor = torch.exp(lse_expanded - combined_lse)
             attention_output = attention_output * renorm_factor
             attention_output = attention_output.to(query.dtype)
+        lse = lse.to(value.dtype)
     else:
         attention_output = flex_attention_output  # type: ignore[assignment]
         lse = None

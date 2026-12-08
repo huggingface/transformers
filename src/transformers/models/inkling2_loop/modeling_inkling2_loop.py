@@ -98,6 +98,60 @@ class Inkling2LoopMessageGate(nn.Module):
         return (1 - forget_gate) * hidden_states + message_gate * message
 
 
+class Inkling2LoopRelativeDistance:
+    """
+    Distance from each query position to each key position of the full or sliding attention layers, i.e.
+    `q_idx - kv_idx + offset` for the query and key indices of the scores. Flex attention computes it inside the kernel,
+    the other attention functions get the `(query_length, key_length)` matrix from `to_dense`.
+    """
+
+    def __init__(self, query_length: int, key_length: int, offset: int, device: torch.device):
+        self.query_length = query_length
+        self.key_length = key_length
+        self.offset = offset
+        self.device = device
+        self._dense = None
+
+    def to_dense(self) -> torch.Tensor:
+        if self._dense is None:
+            q_idx = torch.arange(self.query_length, device=self.device)
+            kv_idx = torch.arange(self.key_length, device=self.device)
+            self._dense = q_idx[:, None] - kv_idx[None, :] + self.offset
+        return self._dense
+
+
+class Inkling2LoopRelativeBias:
+    """
+    The relative position bias of the attention scores of one layer, as a function of the score position
+    `(batch_idx, head_idx, q_idx, kv_idx)`. Flex attention calls it inside the kernel, so the
+    `[batch, num_heads, q_len, kv_len]` bias is never materialized. The other attention functions turn it into that
+    tensor with `to_dense`.
+
+    Args:
+        rel_logits (`torch.Tensor` of shape `(batch_size, num_heads, query_length, rel_extent)`):
+            Each query's bias for each backward distance.
+        relative_distance (`Inkling2LoopRelativeDistance`):
+            Distance from each query position to each key position, see `get_relative_distance`.
+    """
+
+    def __init__(self, rel_logits: torch.Tensor, relative_distance: Inkling2LoopRelativeDistance):
+        self.rel_logits = rel_logits
+        self.relative_distance = relative_distance
+
+    def __call__(self, batch_idx, head_idx, q_idx, kv_idx):
+        rel_extent = self.rel_logits.shape[-1]
+        distance = q_idx - kv_idx + self.relative_distance.offset
+        bias = self.rel_logits[batch_idx, head_idx, q_idx, distance.clamp(0, rel_extent - 1)]
+        return torch.where((distance >= 0) & (distance < rel_extent), bias, torch.zeros_like(bias))
+
+    def to_dense(self) -> torch.Tensor:
+        rel_extent = self.rel_logits.shape[-1]
+        distance = self.relative_distance.to_dense()
+        gather_index = distance.clamp(0, rel_extent - 1).expand(*self.rel_logits.shape[:2], -1, -1)
+        position_bias = self.rel_logits.gather(-1, gather_index)
+        return position_bias.masked_fill((distance < 0) | (distance >= rel_extent), 0.0)
+
+
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     """
     This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
@@ -118,22 +172,24 @@ def eager_attention_forward(
     attention_mask: torch.Tensor | None,
     scaling: float,
     dropout: float = 0.0,
-    position_bias: torch.Tensor | None = None,
-    sinks: torch.Tensor | None = None,
+    position_bias: torch.Tensor | Inkling2LoopRelativeBias | None = None,
+    s_aux: torch.Tensor | None = None,
     **kwargs,
 ):
     key_states = repeat_kv(key, module.num_key_value_groups)
     value_states = repeat_kv(value, module.num_key_value_groups)
 
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    if isinstance(position_bias, Inkling2LoopRelativeBias):
+        position_bias = position_bias.to_dense()
     if position_bias is not None:
         attn_weights = attn_weights + position_bias
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
-    if sinks is not None:
+    if s_aux is not None:
         # The sink is one extra logit per query with a zero value: it only absorbs probability mass
-        combined_logits = torch.cat([attn_weights, sinks], dim=-1).float()
+        combined_logits = torch.cat([attn_weights, s_aux], dim=-1).float()
         attn_weights = F.softmax(combined_logits, dim=-1)[..., :-1].to(query.dtype)
     else:
         attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
@@ -166,10 +222,7 @@ class Inkling2LoopMessageAttentionResidual(nn.Module):
         hidden_size = stacked_states.shape[-1]
         query_states = self.query[loop_layer_idx].float()
         query_states = query_states.expand(*stacked_states.shape[:-2], -1, -1)
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
-        attn_output, _ = attention_interface(
+        attn_output, _ = eager_attention_forward(
             self, query_states, stacked_states, stacked_states, None, scaling=hidden_size**-0.5
         )
         return attn_output.transpose(1, 2)
@@ -260,16 +313,14 @@ class Inkling2LoopRelativePositionBias(nn.Module):
         self.proj = nn.Parameter(torch.empty(config.d_rel, rel_extent))
 
     def forward(
-        self, hidden_states: torch.Tensor, relative_distance: torch.Tensor, position_ids: torch.Tensor
-    ) -> torch.Tensor:
+        self, hidden_states: torch.Tensor, relative_distance: Inkling2LoopRelativeDistance, position_ids: torch.Tensor
+    ) -> Inkling2LoopRelativeBias:
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
 
-        # relative_states: [batch, q_len, num_heads, d_rel] -> bias: [batch, num_heads, q_len, kv_len]
+        # relative_states: [batch, q_len, num_heads, d_rel] -> rel_logits: [batch, num_heads, q_len, rel_extent]
         rel_logits = (relative_states @ self.proj).transpose(1, 2)
-        gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
-        position_bias = rel_logits.gather(-1, gather_index)
-        return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
+        return Inkling2LoopRelativeBias(rel_logits, relative_distance)
 
 
 def apply_mask_to_padding_states(hidden_states, attention_mask):
@@ -623,7 +674,7 @@ class Inkling2LoopSlidingAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        relative_distance: torch.Tensor,
+        relative_distance: Inkling2LoopRelativeDistance,
         conv_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         key_hidden_states: torch.Tensor | None = None,
@@ -632,7 +683,7 @@ class Inkling2LoopSlidingAttention(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
-        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`):
+        relative_distance (`Inkling2LoopRelativeDistance`):
             Distance from each query position to each key position, see `get_relative_distance`.
         key_hidden_states (`torch.Tensor`, *optional*):
             Input of the key projection, `hidden_states` by default.
@@ -674,7 +725,7 @@ class Inkling2LoopSlidingAttention(nn.Module):
             scaling=self.scaling,
             sliding_window=self.sliding_window,
             position_bias=position_bias,
-            sinks=sinks,
+            s_aux=sinks,
             **kwargs,
         )
 
@@ -718,14 +769,14 @@ class Inkling2LoopFullAttention(nn.Module):
         key_hidden_states: torch.Tensor,
         value_hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        relative_distance: torch.Tensor,
+        relative_distance: Inkling2LoopRelativeDistance,
         conv_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         cache_offset: int = 0,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         r"""
-        relative_distance (`torch.Tensor` of shape `(query_length, key_length)`):
+        relative_distance (`Inkling2LoopRelativeDistance`):
             Distance from each query position to each key position, see `get_relative_distance`.
         key_hidden_states (`torch.Tensor`):
             Input of the key projection and of the key convolution weights.
@@ -765,7 +816,7 @@ class Inkling2LoopFullAttention(nn.Module):
             scaling=self.scaling,
             sliding_window=self.sliding_window,
             position_bias=position_bias,
-            sinks=sinks,
+            s_aux=sinks,
             **kwargs,
         )
 
@@ -889,11 +940,9 @@ class Inkling2LoopBlockAttentionResidual(nn.Module):
         # (batch, seq_len, num_queries, hidden_size), the same queries at every position
         query_states = self.query.float().view(-1, hidden_size).expand(*stacked_states.shape[:-2], -1, -1)
 
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
-
-        attn_output, _ = attention_interface(
+        # Always eager: the hidden size is the head dimension and there is one key per block state, so no tensor grows
+        # with the square of the sequence length and flex attention, which does not support such head sizes, is not needed
+        attn_output, _ = eager_attention_forward(
             self, query_states, stacked_states, stacked_states, None, scaling=hidden_size**-0.5
         )
         return attn_output.transpose(1, 2).unbind(-2)
@@ -924,7 +973,7 @@ class Inkling2LoopSlidingDecoderLayer(GradientCheckpointingLayer):
         hidden_states: torch.Tensor,
         block_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        relative_distance: torch.Tensor | None = None,
+        relative_distance: Inkling2LoopRelativeDistance | None = None,
         conv_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -1070,7 +1119,7 @@ class Inkling2LoopFullDecoderLayer(GradientCheckpointingLayer):
         hidden_states: torch.Tensor,
         block_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        relative_distance: torch.Tensor | None = None,
+        relative_distance: Inkling2LoopRelativeDistance | None = None,
         conv_mask: torch.Tensor | None = None,
         cache: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -1229,10 +1278,10 @@ class Inkling2LoopPreTrainedModel(PreTrainedModel):
         "Inkling2LoopSlidingLoopDecoderLayer",
         "Inkling2LoopFullLoopDecoderLayer",
     ]
-    # Disabled because of the per-token attention sinks
+    # Flash attention and SDPA cannot apply the per-token attention sinks, flex attention does it from the logsumexp
     _supports_flash_attn = False
     _supports_sdpa = False
-    _supports_flex_attn = False
+    _supports_flex_attn = True
     _can_compile_fullgraph = False
     _supports_attention_backend = False
     _keep_in_fp32_modules_strict = [
@@ -1292,7 +1341,9 @@ class Inkling2LoopNormedEmbedding(nn.Embedding):
         return self.embed_norm(super().forward(input_ids))
 
 
-def get_relative_distance(inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool) -> torch.Tensor:
+def get_relative_distance(
+    inputs_embeds: torch.Tensor, cache: Cache | None, is_sliding: bool
+) -> Inkling2LoopRelativeDistance:
     """
     Distance from each query position to each key position, of shape `(query_length, key_length)`, for the full or
     sliding attention layers. The sizes and offsets come from the same cache layer as for the attention masks.
@@ -1309,9 +1360,7 @@ def get_relative_distance(inputs_embeds: torch.Tensor, cache: Cache | None, is_s
             layer_idx = 0
         kv_length, kv_offset = cache.get_mask_sizes(q_length, layer_idx)
         q_offset = cache.get_query_offset(layer_idx)
-    q_positions = torch.arange(q_length, device=inputs_embeds.device) + q_offset
-    kv_positions = torch.arange(kv_length, device=inputs_embeds.device) + kv_offset
-    return q_positions[:, None] - kv_positions[None, :]
+    return Inkling2LoopRelativeDistance(q_length, kv_length, q_offset - kv_offset, inputs_embeds.device)
 
 
 @auto_docstring
