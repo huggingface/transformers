@@ -1521,3 +1521,42 @@ class LogitsProcessorTest(unittest.TestCase):
         check_eos_logits(out=out, logits=logits, batch=1, channel=0, eos=eos)
         self.assertTrue(delay_pattern_processor.active_batches.all())
         self.assertTrue((delay_pattern_processor.delay_pattern == torch.tensor(delay_pattern) - 1).all())
+
+    def test_suppress_and_min_length_processors_empty_and_no_inplace_mutation(self):
+        from transformers.generation.logits_process import (
+            SuppressTokensAtBeginLogitsProcessor,
+            SuppressTokensLogitsProcessor,
+        )
+
+        vocab_size = 20
+        batch_size = 2
+        scores = self._get_uniform_logits(batch_size, vocab_size)
+        orig_scores = scores.clone()
+
+        # SuppressTokensLogitsProcessor: non-empty masks without mutating input scores; empty is a no-op
+        suppress_proc = SuppressTokensLogitsProcessor([1, 5, 19], device=torch_device)
+        out = suppress_proc(ids_tensor((batch_size, 3), vocab_size=vocab_size), scores)
+        self.assertListEqual(out[:, [1, 5, 19]].tolist(), [3 * [-float("inf")]] * batch_size)
+        self.assertTrue(torch.equal(scores, orig_scores))
+        empty_suppress = SuppressTokensLogitsProcessor([], device=torch_device)
+        self.assertTrue(
+            torch.equal(empty_suppress(ids_tensor((batch_size, 3), vocab_size=vocab_size), scores), scores)
+        )
+
+        # SuppressTokensAtBeginLogitsProcessor: masks only at begin_index, no-op otherwise, empty safe
+        begin_proc = SuppressTokensAtBeginLogitsProcessor([2, 7], begin_index=4, device=torch_device)
+        out_at_begin = begin_proc(ids_tensor((batch_size, 4), vocab_size=vocab_size), scores)
+        self.assertListEqual(out_at_begin[:, [2, 7]].tolist(), [2 * [-float("inf")]] * batch_size)
+        self.assertTrue(torch.equal(scores, orig_scores))
+        out_after = begin_proc(ids_tensor((batch_size, 5), vocab_size=vocab_size), scores)
+        self.assertTrue(torch.equal(out_after, scores))
+        empty_begin = SuppressTokensAtBeginLogitsProcessor([], begin_index=4, device=torch_device)
+        self.assertTrue(torch.equal(empty_begin(ids_tensor((batch_size, 4), vocab_size=vocab_size), scores), scores))
+
+        # MinLength / MinNewTokensLength: empty eos_token_id safe and active step does not mutate input
+        min_proc = MinLengthLogitsProcessor(min_length=5, eos_token_id=[], device=torch_device)
+        self.assertTrue(torch.equal(min_proc(ids_tensor((batch_size, 2), vocab_size=vocab_size), scores), scores))
+        min_new_proc = MinNewTokensLengthLogitsProcessor(
+            prompt_length_to_skip=3, min_new_tokens=2, eos_token_id=[], device=torch_device
+        )
+        self.assertTrue(torch.equal(min_new_proc(ids_tensor((batch_size, 3), vocab_size=vocab_size), scores), scores))
