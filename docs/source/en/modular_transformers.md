@@ -336,8 +336,6 @@ class MyNewDummyModel(DummyModel):
 - Call a specific parent class directly when you need the generated output to call a grandparent (`nn.Module.__init__`) rather than the modular parent.
 - Use `**super_kwargs` to inherit a parent method's full signature while adding a custom docstring or swapping a decorator.
 
-The parent body is only copied when the `super()` call is a statement of its own or a `return super().method(...)`. Anywhere else, like `model_inputs = super().prepare_inputs_for_generation(...)`, the call is kept as written, and in the generated file it reaches the parent of the *generated* class (`GenerationMixin` here), not the modular parent. That means it only works for methods the generated parent really has. `outputs = super().forward(...)` in a class generated as an `nn.Module` has no `forward` to call, so redefine the method instead.
-
 #### Call a grandparent class directly
 
 Be explicit about which class you're calling when you need `super()` to target the generated class parent rather than the modular parent. The example below calls `nn.Module.__init__(self)` directly. `DummyModule` is itself an `nn.Module`, so the converter writes it as `super().__init__()` in the generated `MyNewDummyModule`.
