@@ -193,6 +193,10 @@ class BloomModelTest(CausalLMModelTest, unittest.TestCase):
     def test_custom_4d_attention_mask(self):
         pass
 
+    @unittest.skip(reason="To support alibi, we are forced to create a mask in all cases")
+    def test_sdpa_can_dispatch_on_flash(self):
+        pass
+
     def test_generate_static_cache_without_attention_mask(self):
         # Regression test: `attention_mask=None` with a static cache used to pass a 4D mask to `build_alibi_tensor`
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
