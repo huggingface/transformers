@@ -42,13 +42,14 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
-from ...masking_utils import create_recurrent_attention_mask
+from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_outputs import (
     BaseModelOutputWithPast,
     BaseModelOutputWithPooling,
-    MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import ProcessingKwargs, Unpack
@@ -66,6 +67,7 @@ from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ...video_utils import VideoMetadata, group_videos_by_shape, reorder_videos
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3MoE, DeepseekV3TopkRouter
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection
+from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
 from ..exaone4_5.modeling_exaone4_5 import Exaone4_5_Model
 from ..glm46v.modeling_glm46v import Glm46VForConditionalGeneration
 from ..glm46v.processing_glm46v import Glm46VProcessor
@@ -81,8 +83,8 @@ from ..glm_ocr.modeling_glm_ocr import (
 from ..glmga.image_processing_glmga import GlmgaImageProcessor, GlmgaImageProcessorKwargs
 from ..glmga.image_processing_pil_glmga import GlmgaImageProcessorPil
 from ..glmga.video_processing_glmga import GlmgaVideoProcessor, GlmgaVideoProcessorInitKwargs
-from ..inkling.modeling_inkling import causal_conv1d_fn, causal_conv1d_update
 from ..llama.modeling_llama import LlamaRMSNorm, eager_attention_forward
+from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..minimax_m3_vl.modeling_minimax_m3_vl import MiniMaxM3VLExperts
 from ..mixtral.modeling_mixtral import load_balancing_loss_func
 from ..qwen2_moe.modeling_qwen2_moe import Qwen2MoeMLP
@@ -247,6 +249,10 @@ class Glm5NextTextConfig(GlmMoeDsaConfig):
                 f"Expecting NoPE for the DSA attention layers, but got {self.qk_rope_head_dim} as RoPE dim."
             )
 
+    @property
+    def index_group_size(self) -> int:
+        return self.index_kpool
+
 
 @auto_docstring(checkpoint="zai-org/GLM-5.3-Flash")
 @strict
@@ -294,7 +300,6 @@ class Glm5NextConfig(PreTrainedConfig):
         "vision_config": Glm5NextVisionConfig,
         "text_config": Glm5NextTextConfig,
     }
-    keys_to_ignore_at_inference = ["cache"]
 
     text_config: dict | PreTrainedConfig | None = None
     vision_config: dict | PreTrainedConfig | None = None
@@ -362,7 +367,11 @@ class Glm5NextTextMoE(DeepseekV3MoE):
 
 
 class Glm5NextTextHyperConnection(DeepseekV4HyperConnection):
-    pass
+    def __init__(self, config: Glm5NextTextConfig):
+        super().__init__(config)
+        concatenated_weights_size = (2 + self.hc_mult) * self.hc_mult
+        self.base = nn.Parameter(torch.empty(concatenated_weights_size, dtype=torch.float32))
+        self.scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
 
 
 class Glm5NextTextHyperHead(nn.Module):
@@ -381,8 +390,8 @@ class Glm5NextTextForgetGate(nn.Module):
 
         self.f_a_proj = nn.Linear(config.hidden_size, self.head_dim, bias=False)
         self.f_b_proj = nn.Linear(self.head_dim, self.qkv_dim, bias=False)
-        self.dt_bias = nn.Parameter(torch.empty(self.qkv_dim))
-        self.A_log = nn.Parameter(torch.empty(self.num_heads))
+        self.dt_bias = nn.Parameter(torch.empty(self.qkv_dim, dtype=torch.float32))
+        self.A_log = nn.Parameter(torch.empty(self.num_heads, dtype=torch.float32))
 
         self.safe_gate_lower_bound = config.linear_lower_bound
 
@@ -593,7 +602,13 @@ def chunk_kimi_delta_attention(
 
 
 @use_kernelized_func(
-    [chunk_kimi_delta_attention, recurrent_kimi_delta_attention, causal_conv1d_fn, causal_conv1d_update]
+    [
+        chunk_kimi_delta_attention,
+        recurrent_kimi_delta_attention,
+        causal_conv1d_forward,
+        causal_conv1d_fn,
+        causal_conv1d_update,
+    ]
 )
 class Glm5NextTextLinearAttention(nn.Module):
     """Kimi-style KDA (Kimi Linear Attention) for GLM-5.3-Flash."""
@@ -626,6 +641,7 @@ class Glm5NextTextLinearAttention(nn.Module):
             kernel_size=self.conv_kernel_size,
             groups=self.conv_dim,
             padding=self.conv_kernel_size - 1,
+            dtype=torch.float32,
         )
 
         self.forget_gate = Glm5NextTextForgetGate(config)
@@ -665,36 +681,18 @@ class Glm5NextTextLinearAttention(nn.Module):
 
         # Acts for normal prefill but also for multi-token prefill continue
         if cache is not None:
-            conv_state = cache.get_conv_state(self.layer_idx, state_idx=0)
             recurrent_state = cache.get_recurrent_state(self.layer_idx, state_idx=0)
         else:
-            conv_state, recurrent_state = None, None
+            recurrent_state = None
 
-        # Single token decode path
-        if conv_state is not None and seq_len == 1:
-            mixed_qkv = causal_conv1d_update(
-                mixed_qkv,
-                conv_state,
-                weight=self.conv1d.weight.squeeze(1),
-                bias=self.conv1d.bias,
-                activation=self.activation,
-            )
-        # Multi token prefill or simple "full" prefill
-        else:
-            # Concatenated state for prefill
-            if cache is not None:
-                mixed_qkv = cache.update_conv_state(mixed_qkv, self.layer_idx, conv_kernel_size=self.conv_kernel_size)
-
-            mixed_qkv = causal_conv1d_fn(
-                mixed_qkv,
-                weight=self.conv1d.weight.squeeze(1),
-                bias=self.conv1d.bias,
-                activation=self.activation,
-                **kwargs,
-            )
-
-            # Cut out any tail
-            mixed_qkv = mixed_qkv[:, :, -seq_len:]
+        mixed_qkv = causal_conv1d_forward(
+            self.conv1d,
+            mixed_qkv,
+            cache,
+            self.layer_idx,
+            activation=self.activation,
+            **kwargs,
+        )
 
         query, key, value = torch.split(
             mixed_qkv.transpose(1, 2),
@@ -724,20 +722,70 @@ class Glm5NextTextLinearAttention(nn.Module):
                 **kwargs,
             )
         else:
-            core_attn_out, last_recurrent_state = chunk_kimi_delta_attention(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
+            num_intermediate_recurrent_states = (
+                cache.get_recurrent_states_to_keep(self.layer_idx) if cache is not None else 0
+            )
+            # Cannot be more than the number of tokens
+            num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
+            # Since we want the last num_intermediate_recurrent_states, we need to artifically remove them from the chunks, and split the inputs
+            effective_sequence_length = seq_len - num_intermediate_recurrent_states
+            chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
+            chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
+            chunked_value, sequential_value = torch.tensor_split(value, [effective_sequence_length], dim=1)
+            chunked_beta, sequential_beta = torch.tensor_split(beta, [effective_sequence_length], dim=1)
+            chunked_g, sequential_g = torch.tensor_split(g, [effective_sequence_length], dim=1)
+
+            all_outputs = []
+            # First, perform the fast chunked computation
+            chunked_attn_out, chunked_last_recurrent_state = chunk_kimi_delta_attention(
+                chunked_query,
+                chunked_key,
+                chunked_value,
+                g=chunked_g,
+                beta=chunked_beta,
                 initial_state=recurrent_state,
                 output_final_state=cache is not None,
                 use_qk_l2norm_in_kernel=True,
                 **kwargs,
             )
+            chunked_last_recurrent_state = (
+                chunked_last_recurrent_state.to(torch.float32) if chunked_last_recurrent_state is not None else None
+            )
+            all_outputs.append(chunked_attn_out)
+            # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
+            intermediate_recurrent_states = []
+            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
+            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
+                intermediate_recurrent_states.append(chunked_last_recurrent_state)
+            last_recurrent_state = chunked_last_recurrent_state
+            for i in range(num_intermediate_recurrent_states):
+                local_attn_out, last_recurrent_state = recurrent_kimi_delta_attention(
+                    sequential_query[:, i : i + 1, ...],
+                    sequential_key[:, i : i + 1, ...],
+                    sequential_value[:, i : i + 1, ...],
+                    g=sequential_g[:, i : i + 1, ...],
+                    beta=sequential_beta[:, i : i + 1, ...],
+                    initial_state=last_recurrent_state,
+                    output_final_state=True,
+                    use_qk_l2norm_in_kernel=True,
+                    **kwargs,
+                )
+                # Combine them
+                all_outputs.append(local_attn_out)
+                intermediate_recurrent_states.append(last_recurrent_state.to(torch.float32))
+
+            # Cat all outputs
+            core_attn_out = torch.cat(all_outputs, dim=1)
+
+            # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
+            last_recurrent_state = (
+                intermediate_recurrent_states
+                if len(intermediate_recurrent_states) > 0
+                else chunked_last_recurrent_state
+            )
 
         if cache is not None:
-            cache.update_recurrent_state(last_recurrent_state.to(torch.float32), self.layer_idx)
+            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
         # Final gated norm and proj
         gate = self.g_b_proj(self.g_a_proj(hidden_states)).view(hidden_shape)
@@ -747,25 +795,147 @@ class Glm5NextTextLinearAttention(nn.Module):
         return output
 
 
+def prepare_compression_groups(
+    states: torch.Tensor,
+    attention_mask: torch.Tensor,
+    group_size: int,
+    tail: torch.Tensor | None = None,
+    **kwargs: Unpack[TransformersKwargs],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Combine retained history with incoming valid tokens. The attention mask contains
+    cumulative valid-token counts, allowing us to group tokens independently of padding.
+
+    Example with group_size=4:
+        Tokens:         [A, B, C, D, E, F]
+        Groups:         [ABCD, EF00]
+        Tail:           [E, F, 0, 0]
+
+    On the subsequent update:
+        Previous tail:  [E, F, 0, 0]
+        Incoming:       [G, H, I]
+        Groups:         [EFGH]
+        New tail:       [I, 0, 0, 0]
+
+    Output shapes:
+        - Groups `(batch_size, ceil(seq_length / group_size), group_size, dim)`
+        - Tails `(batch_size, group_size, dim)`
+
+    NOTE:
+        - We keep incomplete groups into uniform shapes across the batch (unused slots == 0).
+          They will be filtered out later on in `select_compression_indices`.
+        - Packed sequences may introduce additional candidate groups at sequence boundaries.
+    """
+    batch_size, seq_length, dim = states.shape
+    device = states.device
+
+    # Packed masks reserve additional capacity in their negative prefix
+    candidate_length = attention_mask.shape[-1] - 1 if attention_mask.ndim == 1 else seq_length
+    num_candidates = (candidate_length + group_size - 1) // group_size
+
+    counts = torch.atleast_2d(attention_mask[..., -(seq_length + 1) :])
+
+    past_groups = counts[:, :1] // group_size
+    new_groups = counts[:, -1:] // group_size - past_groups
+
+    if tail is None:
+        window = states.new_zeros(batch_size, (num_candidates + 1) * group_size, dim)
+    else:
+        window = F.pad(tail, (0, 0, 0, num_candidates * group_size))
+
+    # Append valid tokens without overwriting retained history
+    slots = (counts[:, 1:] - 1 - past_groups * group_size).clamp_min(0)
+    valid = counts.diff(dim=1) > 0
+
+    window.scatter_add_(
+        1,
+        slots[..., None].expand_as(states),
+        states.masked_fill(~valid[..., None], 0),
+    )
+
+    # Split the window into non-overlapping compression groups
+    groups = window.unflatten(1, (-1, group_size))
+
+    batch_indices = torch.arange(batch_size, device=device)
+    tail = groups[batch_indices, new_groups.squeeze(1)]
+
+    return groups[:, :-1], tail
+
+
+def select_compression_indices(
+    scores: torch.Tensor,
+    attention_mask: torch.Tensor,
+    budget: int,
+    group_size: int,
+    include_tail: bool = True,
+    **kwargs: Unpack[TransformersKwargs],
+) -> torch.Tensor:
+    """
+    Select causal groups, excluding incomplete groups from the top-k selection.
+    The budget counts tokens and selected groups are expanded into physical KV indices.
+
+    With `include_tail=True`, up to `group_size-1` additional tokens are selected outside
+    the token budget.
+
+    Example with group_size=2, budget=2 and include_tail=True:
+        Tokens:                     [PAD, A, B, PAD, C, D, E]
+        Cumulative mask:            [0, 0, 1, 2, 2, 3, 4, 5]
+        Complete groups:            [AB, CD]
+        Selected group:             1 [CD]
+        Valid-token ranks in mask:  [2, 3]
+        Physical indices:           [4, 5]
+        Tail indices:               [6]
+        Final selection:            [4, 5, 6]
+
+    Finally, we pad unavailable token selections with -1 to keep uniform shapes.
+    """
+    attention_mask = torch.atleast_2d(attention_mask)
+    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
+    increments = counts.diff(dim=1)
+    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+
+    # A jump in the counts marks a new packed sequence
+    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_group = sequence_starts // group_size
+
+    # Only complete groups are visible
+    complete_groups = query_counts // group_size
+
+    candidates = torch.arange(scores.shape[-1], device=scores.device)
+    invalid = (candidates < first_group) | (candidates >= complete_groups)
+    scores = scores.masked_fill(invalid, float("-inf"))
+
+    group_budget = budget // group_size
+    groups = select_topk_indices(scores, group_budget)
+
+    # Expand groups into valid-token ranks, preserving -1 for invalid selections
+    offsets = torch.arange(group_size, device=scores.device)
+    indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+
+    if indices.shape[-1] < budget:
+        indices = F.pad(indices, (0, budget - indices.shape[-1]), value=-1)
+
+    # Optionally append the unfinished group outside the budget
+    if include_tail:
+        tail = complete_groups * group_size + offsets[:-1]
+        indices = torch.cat((indices, tail.masked_fill(tail >= query_counts, -1)), dim=-1)
+
+    # Convert ranks into KV indices
+    return (
+        torch.searchsorted(attention_mask, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+        - 1  # boundary
+        + attention_mask[0, 0]  # negative prefix for static masks, zero otherwise
+    )
+
+
 class Glm5NextTextIndexer(GlmMoeDsaIndexer):
-    """
-    DeepSeek Sparse Attention (DSA) indexer with k-pool compression for GLM-5.3-Flash.
-
-    The indexer uses lightweight projections (`wq_b`, `wk`) separate from the main MLA
-    attention path. It scores compressed k-pool candidates, expands selected pools back
-    into raw cache indices, and optionally appends the current incomplete tail pool.
-
-    **Cache strategy**: the indexer state cache lives on the per-layer `DynamicIndexedLayer`
-    (or the `StaticIndexedLayer` for static caches) inside the shared cache, accessed via
-    `cache.update_indexer()`.
-    """
+    """GLM DSA indexer with learned key-pool compression."""
 
     def __init__(self, config, layer_idx: int):
         super().__init__(config, layer_idx)
 
         self.index_kpool = config.index_kpool
         self.index_kpool_always_select_tail = config.index_kpool_always_select_tail
-
         self.index_kpool_compress_ape = nn.Parameter(torch.zeros(self.index_kpool, self.head_dim))
         self.index_kpool_compress_gate = nn.Parameter(torch.zeros(self.head_dim, self.hidden_size))
 
@@ -775,253 +945,74 @@ class Glm5NextTextIndexer(GlmMoeDsaIndexer):
         self,
         hidden_states: torch.Tensor,
         q_resid: torch.Tensor,
-        attention_mask: torch.BoolTensor,
-        cache: Cache | None,
-    ) -> torch.LongTensor:
+        attention_mask: torch.Tensor,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
         """
-        Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA) based on grouping pools (and tails).
+        Selects the top-k tokens per query for DeepSeek Sparse Attention (DSA) with compressed indexer keys.
+
+        Unlike [`DeepseekV32Indexer`], the indexer compresses groups of `index_kpool` valid tokens into
+        a single key using a weighted average, with learned per-token gates and positional biases.
+
+        The scoring logic computes:
+            index_score[b,s,g] = Σ_h (weight[b,s,h] · ReLU(softmax_scale · (q[b,s,h,:] · k[b,g,:])))
+
+        Selected groups are expanded into physical KV indices. Tokens in the unfinished group are
+        additionally selected outside the token budget if `index_kpool_always_select_tail` is enabled.
 
         Args:
             hidden_states: Input hidden states `[B, S, hidden_size]`.
             q_resid: Query residual from `q_a_layernorm(q_a_proj(x))`, shape `[B, S, q_lora_rank]`.
-            attention_mask: Local boolean padding mask of shape `[B, S]`.
-            cache: Cache object containing the indexer state cache for this layer.
+            attention_mask: Right-aligned cumulative valid-token counts.
+            cache: Cache object containing the compressed indexer keys and the remaining uncompressed
+                keys and gates for this layer.
 
         Returns:
-            `torch.Tensor`: the `int32` top-k token indices of shape `[B, S, topk]` (or `[B, S, 2*topk - 1]` with tail).
-            The eager / SDPA paths turn these into an additive sparse mask.
+            `torch.Tensor`: the `int32` top-k physical KV indices of shape `[B, S, index_topk]`
+                or `[B, S, index_topk + index_kpool - 1]` if the tail is included, with -1 for
+                unavailable selections. The eager / SDPA paths turn these into additive / boolean masks,
+                respectively.
         """
-        batch_size, seq_len = hidden_states.shape[:2]
-        hidden_shape = (batch_size, seq_len, -1, self.head_dim)
+        batch_size, seq_len, _ = hidden_states.shape
+        group_size = self.index_kpool
+        tail = cache.get_compression_tail(self.layer_idx) if cache is not None else None
 
-        q = self.wq_b(q_resid).view(hidden_shape)
-        k = self.k_norm(self.wk(hidden_states)).view(hidden_shape).squeeze(2)
+        q = self.wq_b(q_resid).view(batch_size, seq_len, self.n_heads, self.head_dim)
+        k = self.k_norm(self.wk(hidden_states))
+        gates = F.linear(hidden_states, self.index_kpool_compress_gate)
+        states = torch.cat((k, gates), dim=-1)
 
-        gate_scores = F.linear(hidden_states, self.index_kpool_compress_gate)
-        valid_channel = attention_mask.to(k.dtype)[..., None]
+        # Get pools and tails (of keys and gates) of size index_kpool
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
 
-        packed_states = torch.cat([k, gate_scores, valid_channel], dim=-1)
+        # Compress groups by weighted average
+        keys, gates = groups.split(self.head_dim, dim=-1)
+        weights = (gates.float() + self.index_kpool_compress_ape.float()).softmax(dim=2)
+        k = (weights.to(keys.dtype) * keys).sum(dim=2)
 
-        kv_len = seq_len
-        current_length = seq_len
         if cache is not None:
-            cache_layer = cache.layers[self.layer_idx]
+            k = cache.update_compressed_states(
+                k, self.layer_idx, attention_mask, seq_len, group_size=group_size, tail=tail, groups=groups
+            )
 
-            packed_states = cache.update_indexer(packed_states, self.layer_idx)
-            # Only different on static caches where key is a static full tensor to max len
-            kv_len = cache_layer.keys.shape[-2]
-            current_length = cache_layer.get_seq_length()
-
-        # Get pools based on the valid key entries (based on padding / causality)
-        valid_keys = packed_states[..., -1].bool()
-        visible_tokens = self.get_visible_tokens(
-            valid_keys=valid_keys,
-            q_length=seq_len,
-            current_length=current_length,
-        )
-
-        # Key difference: Score across pools, not on a per token basis
-        pool_keys, pool_indices, pool_valid = self.get_pooled_states(packed_states=packed_states)
-        scores = torch.matmul(q.float(), pool_keys.transpose(-1, -2).float().unsqueeze(1))
+        # Score groups of tokens
+        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
         scores = F.relu(scores * self.softmax_scale)
 
-        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, P] -> [B, S, P]
-        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float() * (self.n_heads**-0.5)
-        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+        weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
+        weights = weights * self.n_heads**-0.5
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-        # Clamp invalid / static pool ends
-        pool_end = pool_indices[..., -1].clamp(0, kv_len - 1)
-        pool_visible = visible_tokens.gather(
-            dim=-1,
-            index=pool_end[:, None, :].expand(batch_size, seq_len, -1),
+        return select_compression_indices(
+            scores,
+            attention_mask,
+            self.index_topk,
+            group_size=group_size,
+            # The tail is not scored but directly taken if true or just dropped if false
+            include_tail=self.index_kpool_always_select_tail,
+            **kwargs,
         )
-        # A pool is selectable only if its final token is visible to the query
-        valid_candidates = pool_visible & pool_valid[:, None]
-
-        index_scores = index_scores.masked_fill(
-            ~valid_candidates,
-            torch.finfo(index_scores.dtype).min,
-        )
-
-        # Similar budgeting as in original but compressed by its pool size
-        select_k = min(self.index_topk // self.index_kpool, index_scores.shape[-1])
-
-        # Selection is based on 2 steps
-        #   1. The actual scores (selected indices)
-        #   2. And removing invalid rows based on padding (selected valid)
-        selected = index_scores.topk(select_k, dim=-1).indices
-        batch_idx = torch.arange(batch_size, device=hidden_states.device)[:, None, None]
-
-        selected_valid = valid_candidates.gather(-1, selected)
-        selected_indices = pool_indices[batch_idx, selected]
-
-        # Convert selected pools back into the raw tokens
-        # [B, S, K, P] -> [B, S, K * P]
-        topk_indices = selected_indices.flatten(-2)
-        topk_indices = topk_indices.masked_fill(
-            ~selected_valid[..., None].expand_as(selected_indices).flatten(-2),
-            -1,
-        )
-
-        output_width = self.index_topk
-        if self.index_kpool_always_select_tail:
-            topk_indices = self.append_visible_tail(topk_indices, visible_tokens, valid_keys)
-            output_width += self.index_kpool - 1  # expanded tail size maximum
-
-        # Pad so we fill up with invalid entries instead of gathered selections
-        topk_indices = F.pad(topk_indices, (0, output_width - topk_indices.shape[-1]), value=-1)
-
-        topk_indices = topk_indices[..., :output_width]
-        topk_indices = topk_indices.masked_fill(~attention_mask[..., None], -1)
-
-        return topk_indices.to(torch.int32)
-
-    def get_visible_tokens(
-        self,
-        valid_keys: torch.BoolTensor,
-        q_length: int,
-        current_length: int,
-    ) -> torch.BoolTensor:
-        """
-        Check whether a token is visible for Q based on
-            - Causality
-            - Padding status
-                - Valid keys which is a (cached) variation of the attention mask
-        """
-        device = valid_keys.device
-
-        kv_positions = torch.arange(valid_keys.shape[-1], device=device)
-        q_positions = current_length - q_length + torch.arange(q_length, device=device)
-        causal = kv_positions[None, None, :] <= q_positions[None, :, None]
-
-        return causal & valid_keys[:, None, :]
-
-    def get_pooled_states(
-        self,
-        packed_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.LongTensor, torch.BoolTensor]:
-        """
-        (Re-)Build compressed k-pool candidates from the packed state.
-
-        Pooling starts at the first real token, not raw slot 0. This is the part
-        that makes:
-
-            [P, P, A, B, C, D, ...]
-
-        behave like:
-
-            [A, B, C, D, ...]
-
-        for k-pool grouping.
-        """
-        # All states we need
-        #   1. The actual keys
-        #   2. The compressed gate scores
-        #   3. The valid keys based on padding and causality
-        keys, gate_scores, valid_keys = torch.split(
-            packed_states,
-            [self.head_dim, self.head_dim, 1],
-            dim=-1,
-        )
-        valid_keys = valid_keys.bool().squeeze(-1)
-
-        # Metadata
-        batch_size, seq_len = keys.shape[:2]
-        number_of_pools = (seq_len + self.index_kpool - 1) // self.index_kpool
-        device = keys.device
-
-        # Example, index_kpool=4:
-        #   [P, P, A, B, C, D, E, F]
-        #          ^
-        #      first_key
-        #
-        #   pool 0 -> first_key + [0, 1, 2, 3] -> [A, B, C, D]
-        #   pool 1 -> first_key + [4, 5, 6, 7] -> [E, F, out, out]
-        first_key = torch.where(
-            valid_keys.any(-1),
-            valid_keys.long().argmax(-1),
-            torch.full((batch_size,), seq_len, dtype=torch.long, device=device),
-        )
-        pool_offsets = torch.arange(number_of_pools * self.index_kpool, device=device)
-        pool_offsets = pool_offsets.view(1, number_of_pools, self.index_kpool)
-        pool_indices = first_key[:, None, None] + pool_offsets
-
-        batch_idx = torch.arange(batch_size, device=device)[:, None, None]
-        safe_indices = pool_indices.clamp(0, seq_len - 1)
-
-        grouped_keys = keys[batch_idx, safe_indices]
-        grouped_gate_scores = gate_scores[batch_idx, safe_indices]
-        grouped_valid_keys = valid_keys[batch_idx, safe_indices]
-
-        # Only allow those within range (clamp)
-        grouped_valid_keys = grouped_valid_keys & (pool_indices < seq_len)
-        pool_valid = grouped_valid_keys.all(-1)
-        pool_indices = pool_indices.masked_fill(~grouped_valid_keys, -1)
-
-        # Learn a weighted average over the tokens inside each complete pool
-        logits = grouped_gate_scores.float() + self.index_kpool_compress_ape.float()[None, None]
-        logits = logits.masked_fill(~grouped_valid_keys[..., None], float("-inf"))
-        probabilities = torch.nan_to_num(logits.softmax(dim=2)).to(
-            grouped_keys.dtype
-        )  # nan to num for full invalid pools
-        pool_keys = (probabilities * grouped_keys).sum(dim=2)
-
-        # Avoids static cache allocated positions
-        keep = pool_valid.any(0)
-
-        return pool_keys[:, keep], pool_indices[:, keep], pool_valid[:, keep]
-
-    def append_visible_tail(
-        self,
-        topk_indices: torch.Tensor,
-        token_visible: torch.BoolTensor,
-        key_valid: torch.BoolTensor,
-    ) -> torch.Tensor:
-        """
-        Append the current incomplete pool as raw token indices.
-        So we if we have a pool size of 4:
-            - [P P A B C D E F]
-            - [A B C D] (selected pool)
-            - [E F] (appended tail)
-        """
-        if (max_tail_width := self.index_kpool - 1) == 0:
-            return topk_indices
-
-        batch_size, _, kv_length = token_visible.shape
-        device = token_visible.device
-
-        # Example, index_kpool=4:
-        #   visible keys: [A, B, C, D, E, F]
-        #   full pools:   [A, B, C, D]
-        #   tail:                     [E, F]
-        #
-        # visible_count = 6
-        # tail_count    = 6 % 4 = 2
-        # tail_start    = first_key + visible_count - tail_count
-        # tail_indices  = tail_start + [0, 1, ..., index_kpool - 2]
-        first_key = torch.where(
-            key_valid.any(-1),
-            key_valid.long().argmax(-1),
-            torch.full((batch_size,), kv_length, dtype=torch.long, device=device),
-        )
-        visible_count = token_visible.long().sum(-1)
-        tail_count = visible_count.remainder(self.index_kpool)
-        tail_offsets = torch.arange(max_tail_width, device=device)
-
-        tail_start = first_key[:, None] + visible_count - tail_count
-        tail_indices = tail_start[..., None] + tail_offsets
-
-        # We exclude tails that are just use to fill in positions + those that go beyond the max length
-        tail_valid = (tail_offsets[None, None, :] < tail_count[..., None]) & tail_indices.lt(kv_length)
-
-        # Also check for padding based tokens
-        kv_idx = tail_indices.clamp(0, kv_length - 1)
-        tail_visible = token_visible.gather(dim=-1, index=kv_idx)
-
-        # Get the valid conclusion
-        tail_indices = tail_indices.masked_fill(~(tail_valid & tail_visible), -1)
-
-        return torch.cat([topk_indices, tail_indices], dim=-1)
 
 
 class Glm5NextTextAttention(GlmMoeDsaAttention):
@@ -1068,13 +1059,15 @@ class Glm5NextTextAttention(GlmMoeDsaAttention):
                 q_resid=q_resid,
                 attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
         else:
             if prev_topk_indices is None:
                 raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
             topk_indices = prev_topk_indices
 
-        attention_mask = self.build_attention_mask_from_topk(
+        attention_mask = build_attention_mask_from_topk(
+            self.config,
             topk_indices=topk_indices,
             query_states=query_states,
             kv_length=key_states.shape[2],
@@ -1092,52 +1085,13 @@ class Glm5NextTextAttention(GlmMoeDsaAttention):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            indices=topk_indices,
             **kwargs,
         )
 
         attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights, topk_indices if self.next_skip_topk else None
-
-    def build_attention_mask_from_topk(
-        self,
-        topk_indices: torch.Tensor,
-        query_states: torch.Tensor,
-        kv_length: int,
-    ) -> torch.Tensor | None:
-        """
-        Convert topk_indices into the mask expected by the active backend.
-
-        Only supporting SDPA and Eager as we have a 3D dependency which cannot be mapped to FA
-        without a custom kernel that can select on a per indices bases per row (query -> topk keys).
-        """
-        # -1 is invalid as per convention in the indexer
-        # NOTE: The indexer already took care of also excluding padding tokens and causality
-        topk_valid = topk_indices.ge(0) & topk_indices.lt(kv_length)
-
-        # Clamp only so scatter has a legal index
-        safe_indices = topk_indices.clamp(0, kv_length - 1)
-        selected_counts = torch.zeros(
-            topk_indices.shape[0],  # batch size
-            topk_indices.shape[1],  # q_length
-            kv_length,  # kv_length
-            dtype=torch.int32,
-            device=topk_indices.device,
-        )
-        selected_counts.scatter_add_(-1, safe_indices, topk_valid.to(torch.int32))
-
-        # Final mask 0 == False (not visible), 1 == True (visible)
-        mask = selected_counts.ne(0).unsqueeze(1)
-
-        # SDPA
-        if self.config._attn_implementation == "sdpa":
-            return mask
-
-        # Eager
-        min_dtype = torch.finfo(query_states.dtype).min
-        # we need 0s where the tokens should be taken into account, and -inf otherwise (mask is already of boolean type)
-        mask = torch.where(mask, torch.full((), 0.0, device=query_states.device, dtype=query_states.dtype), min_dtype)
-        return mask
 
 
 class Glm5NextTextDecoderLayer(GlmMoeDsaDecoderLayer):
@@ -1221,11 +1175,6 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
     _supports_attention_backend = True
 
     _no_split_modules = ["Glm5NextTextDecoderLayer", "Glm5NextVisionBlock", "Glm5NextVisionPatchMerger"]
-    _skip_keys_device_placement = ["cache"]
-    # TODO: this can be fixed but is limited by
-    # 1. assuming the cache name
-    # 2. linear attention not being considered atm
-    _is_stateful = True
     _can_compile_fullgraph = True
 
     _can_record_outputs = {
@@ -1235,6 +1184,7 @@ class Glm5NextPreTrainedModel(PreTrainedModel):
     }
     _keep_in_fp32_modules_strict = [
         "e_score_correction_bias",
+        "gate.weight",
         "conv1d",
         "dt_bias",
         "A_log",
@@ -1337,25 +1287,16 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
             position_ids = position_ids.unsqueeze(0)
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            attention_mask = create_recurrent_attention_mask(
-                config=self.config,
-                inputs_embeds=inputs_embeds,
-                attention_mask=attention_mask,
-                cache=cache,
-            )
-            # Guarantee the mask to exist for the indexer
-            if attention_mask is None:
-                attention_mask = torch.ones(
-                    inputs_embeds.shape[0],
-                    inputs_embeds.shape[1],
-                    dtype=torch.bool,
-                    device=inputs_embeds.device,
-                )
-            attention_mask = attention_mask.bool()
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+            }
 
             causal_mask_mapping = {
-                "indexed_attention": attention_mask,
-                "linear_attention": attention_mask,
+                "indexed_attention": create_compression_mask(**mask_kwargs, **kwargs),
+                "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
             }
 
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
@@ -1526,7 +1467,7 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
         video_grid_thw: torch.LongTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | BaseModelOutputWithPast:
+    ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -1578,12 +1519,8 @@ class Glm5NextModel(Exaone4_5_Model, Glm5NextPreTrainedModel):
         )
 
         # Only change is the output type to Moe
-        return MoeModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            cache=outputs.cache,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            router_logits=outputs.router_logits,
+        return MultimodalMoeBaseModelOutputWithPast(
+            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
 
 
@@ -1617,12 +1554,11 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
         pixel_values_videos: torch.Tensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
-        output_router_logits: bool | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple | MoeCausalLMOutputWithPast:
+    ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
         r"""
         labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
@@ -1654,11 +1590,6 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
         >>> generated_ids = model.generate(**inputs, max_new_tokens=64)
         ```
         """
-
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
-        )
-
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -1670,7 +1601,6 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
             mm_encoder_outputs=mm_encoder_outputs,
             **kwargs,
         )
@@ -1686,7 +1616,7 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
             )
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,
@@ -1696,47 +1626,46 @@ class Glm5NextForConditionalGeneration(Glm46VForConditionalGeneration, Glm5NextP
             if labels is not None:
                 loss += self.router_aux_loss_coef * aux_loss.to(loss.device)  # make sure to reside in the same device
 
-        return MoeCausalLMOutputWithPast(
+        return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=aux_loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
             router_logits=outputs.router_logits,
         )
 
     def _prepare_position_ids_for_generation(self, inputs_tensor, model_kwargs):
         raise AttributeError()
 
-    @staticmethod
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
-    def create_masks_for_generate(config, inputs_embeds, attention_mask, cache, **_):
-        # We only use the base 2D mask as the indexer is reliant on the padding, not the expanded masks.
-        # I.e. 4D masks are built afterwards after subsets have been selected in the indexer.
-        # Linear attention can reuse the mask as is, making the layer type difference only
-        # necessary for the cache.
-        attention_mask = create_recurrent_attention_mask(
-            config=config.get_text_config(),
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache=cache,
-        )
-        # Guarantee the mask to exist for the indexer
-        if attention_mask is None:
-            attention_mask = torch.ones(
-                inputs_embeds.shape[0],
-                inputs_embeds.shape[1],
-                dtype=torch.bool,
-                device=inputs_embeds.device,
-            )
-        attention_mask = attention_mask.bool()
-
-        return {"indexed_attention": attention_mask, "linear_attention": attention_mask}
-
 
 class Glm5NextProcessor(Glm46VProcessor):
-    pass
+    def __init__(
+        self,
+        image_processor=None,
+        tokenizer=None,
+        video_processor=None,
+        chat_template=None,
+        reorder_tool_results_in_template_order: bool = True,
+        **kwargs,
+    ):
+        r"""
+        reorder_tool_results_in_template_order (`bool`, *optional*, defaults to `True`):
+            Whether to reorder consecutive tool messages and expand aggregated `{"id": ..., "output": [...]}`
+            results to match the preceding assistant's `tool_calls` order when extracting multimodal inputs from
+            conversations.
+        """
+        super().__init__(
+            image_processor=image_processor,
+            tokenizer=tokenizer,
+            video_processor=video_processor,
+            chat_template=chat_template,
+            **kwargs,
+        )
+        self.reorder_tool_results_in_template_order = reorder_tool_results_in_template_order
 
 
 def smart_resize(
@@ -1955,13 +1884,13 @@ class Glm5NextImageProcessor(GlmgaImageProcessor):
         Returns:
             `int`: Number of image patches per image.
         """
-        images_kwargs = images_kwargs or {}
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        merge_size = images_kwargs.get("merge_size", self.merge_size)
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
+        patch_size = images_kwargs["patch_size"]
+        merge_size = images_kwargs["merge_size"]
 
         # Key difference is the dynamically based resize on min/max image tokens
-        min_image_tokens = images_kwargs.get("min_image_tokens", self.min_image_tokens)
-        max_image_tokens = images_kwargs.get("max_image_tokens", self.max_image_tokens)
+        min_image_tokens = images_kwargs["min_image_tokens"]
+        max_image_tokens = images_kwargs["max_image_tokens"]
 
         factor = patch_size * merge_size
         resized_height, resized_width = smart_resize(
@@ -2106,13 +2035,13 @@ class Glm5NextImageProcessorPil(GlmgaImageProcessorPil):
         Returns:
             `int`: Number of image patches per image.
         """
-        images_kwargs = images_kwargs or {}
-        patch_size = images_kwargs.get("patch_size", self.patch_size)
-        merge_size = images_kwargs.get("merge_size", self.merge_size)
+        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
+        patch_size = images_kwargs["patch_size"]
+        merge_size = images_kwargs["merge_size"]
 
         # Key difference is the dynamically based resize on min/max image tokens
-        min_image_tokens = images_kwargs.get("min_image_tokens", self.min_image_tokens)
-        max_image_tokens = images_kwargs.get("max_image_tokens", self.max_image_tokens)
+        min_image_tokens = images_kwargs["min_image_tokens"]
+        max_image_tokens = images_kwargs["max_image_tokens"]
 
         factor = patch_size * merge_size
         resized_height, resized_width = smart_resize(
@@ -2351,13 +2280,13 @@ class Glm5NextVideoProcessor(GlmgaVideoProcessor):
         Returns:
             `int`: Number of video patches per video.
         """
-        videos_kwargs = videos_kwargs if videos_kwargs is not None else {}
-        patch_size = videos_kwargs.get("patch_size", None) or self.patch_size
-        merge_size = videos_kwargs.get("merge_size", None) or self.merge_size
-        temporal_patch_size = videos_kwargs.get("temporal_patch_size", None) or self.temporal_patch_size
-        patch_expand_factor = videos_kwargs.get("patch_expand_factor", None) or self.patch_expand_factor
-        min_image_tokens = videos_kwargs.get("min_image_tokens", None) or self.min_image_tokens
-        max_image_tokens = videos_kwargs.get("max_image_tokens", None) or self.max_image_tokens
+        videos_kwargs = self._merge_and_standardize_kwargs(**(videos_kwargs or {}))
+        patch_size = videos_kwargs["patch_size"]
+        merge_size = videos_kwargs["merge_size"]
+        temporal_patch_size = videos_kwargs["temporal_patch_size"]
+        patch_expand_factor = videos_kwargs["patch_expand_factor"]
+        min_image_tokens = videos_kwargs["min_image_tokens"]
+        max_image_tokens = videos_kwargs["max_image_tokens"]
 
         resized_height, resized_width = smart_resize(
             height=height,
