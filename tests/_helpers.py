@@ -29,6 +29,9 @@ if is_torch_available():
     import torch
 
 
+global_rng = random.Random()
+
+
 def _get_output_tensors(outputs):
     output_tensors = []
 
@@ -112,34 +115,6 @@ def sdpa_kernel(enable_flash, enable_math, enable_mem_efficient):
     if enable_mem_efficient:
         backends += [torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION]
     return torch.nn.attention.sdpa_kernel(backends)
-
-
-# Language modeling heads that score every position against its own target instead of shifting `labels` by one:
-# the standalone decoders of encoder-decoder models (driven with already right-shifted `decoder_input_ids`), the
-# permutation/masked LM heads, and the per-codebook audio LMs. `shift_labels` -- pre-shifted targets, see
-# `test_causal_lm_loss_honors_shift_labels` -- carries no meaning for them, so that test does not apply.
-UNSHIFTED_LM_HEADS = {
-    "BartForCausalLM",
-    "BigBirdPegasusForCausalLM",
-    "BlenderbotForCausalLM",
-    "BlenderbotSmallForCausalLM",
-    "CpmAntForCausalLM",
-    "MBartForCausalLM",
-    "MarianForCausalLM",
-    "MusicgenForCausalLM",
-    "MusicgenMelodyForCausalLM",
-    "MvpForCausalLM",
-    "PLBartForCausalLM",
-    "PegasusForCausalLM",
-    "ProphetNetForCausalLM",
-    "TrOCRForCausalLM",
-    "WhisperForCausalLM",
-    "XLMWithLMHeadModel",
-    "XLNetLMHeadModel",
-}
-
-
-global_rng = random.Random()
 
 
 def compare_state_dicts(state_dict1, state_dict2) -> bool:
