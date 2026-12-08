@@ -553,9 +553,11 @@ class MixQuantizationQuantizer(HfQuantizer):
         """Rename a plan written in the checkpoint's module names, and add each format's own converters, for the params
         that no model converter matches (a serialized companion is one of them, e.g. `…q_proj.weight_scale_inv`)."""
         self.map_module_to_quantizer(model, weight_conversions)
+        # for q in self.all_quantizers:
+        #     weight_conversions += q.get_weight_conversions(model)
         return weight_conversions
 
-    def weight_converter(self, transform, model, param_name):
+    def weight_converter(self, transform, model, param_name, original_key):
         """
         Routes `param_name` to its pattern's quantizer, then delegates to it. The base
         `HfQuantizer.weight_converter` attaches the load op and expands serialized sources.
@@ -568,7 +570,7 @@ class MixQuantizationQuantizer(HfQuantizer):
             if quantizer.param_needs_quantization(model, param_name):
                 transform.quantization_operation = quantizer.get_quantize_ops()
             return transform
-        return quantizer.weight_converter(transform, model, param_name)
+        return quantizer.weight_converter(transform, model, param_name, original_key)
 
     def rename_layer(self, key):
         """
@@ -576,9 +578,14 @@ class MixQuantizationQuantizer(HfQuantizer):
         naming the key's last name. E.g. on an FP8 layer, `q_proj.scale` -> `q_proj.weight_scale_inv`, see
         `map_module_to_quantizer` for the regex. A key of a format without `checkpoint_renames` is kept.
         """
-        renamer, ours = self.renamers.get(self.get_quantizer(key), (None, None))
-        match = renamer.fullmatch(key) if renamer else None
-        return key if match is None else f"{key.rpartition('.')[0]}.{ours[int(match.lastgroup[1:])]}"
+        quantizer = self.get_quantizer(key)
+        if not quantizer:
+            return key
+        # renamer, ours = self.renamers.get(quantizer, (None, None))
+        # match = renamer.fullmatch(key) if renamer else None
+        key = quantizer.rename_layer(key)
+        return key
+        # return key if match is None else f"{key.rpartition('.')[0]}.{ours[int(match.lastgroup[1:])]}"
 
     def param_needs_quantization(self, model, param_name, **kwargs):
         quantizer = self.get_quantizer(param_name)
@@ -651,7 +658,7 @@ class MixQuantizationQuantizer(HfQuantizer):
                 self.patterns = [(f"*{p.removesuffix('.*')}.*", self.quantizers[p]) for p in order]
             exact = [glob for glob, _ in self.patterns if "*" not in glob[1:-2]]
             skips = [(f"*{name.removesuffix('$').removesuffix('.*')}.*", None) for name in dict.fromkeys(skipped)]
-            self.patterns = self.patterns[:len(exact)] + skips + self.patterns[len(exact):]
+            self.patterns = self.patterns[: len(exact)] + skips + self.patterns[len(exact) :]
             self.compile_matcher()
         super().replace_modules(model)
 

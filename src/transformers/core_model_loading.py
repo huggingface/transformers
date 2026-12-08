@@ -1398,8 +1398,8 @@ class WeightConverter(WeightTransform):
                 raise ValueError(
                     f"source keys={self.source_patterns}, target_patterns={self.target_patterns} but you can only have one to many, one to one or many to one."
                 )
-        if not self.operations:
-            raise ValueError("WeightConverter requires at least one operation.")
+        # if not self.operations:
+        #     raise ValueError("WeightConverter requires at least one operation.")
 
     def copy(self, source_patterns, target_patterns, **kwargs) -> WeightConverter:
         # a quantizer copies a converter for its scales, which must convert on cpu too
@@ -1421,7 +1421,7 @@ class WeightConverter(WeightTransform):
         for op in self.operations:
             with log_conversion_errors(layer_name, loading_info, (len(collected_tensors), layer_name), op):
                 collected_tensors = op.convert(
-                    collected_tensors,
+                    input_dict=collected_tensors,
                     source_patterns=self.source_patterns,
                     target_patterns=self.target_patterns,
                     # Additional kwargs, usually not used
@@ -1867,13 +1867,14 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
-    if hasattr(hf_quantizer, "update_weight_conversions"): 
-        # TODO: will be replaced by hf_quantizer.weight_convert once all methods support
+    if hasattr(hf_quantizer, "update_weight_conversions"):
         weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
+
+    # default_weight_converter = WeightRenaming if hf_quantizer is None else WeightConverter(load_operation)
 
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
-    # When doing on-the-fly quantization, we also use sync loading to avoid worker threads loading full-precision
+    # When doing on-t-fly quantization, we also use sync loading to avoid worker threads loading full-precision
     # tensors to GPU faster than the main thread can quantize them, which would cause a large memory spike.
     has_on_the_fly_quantization = hf_quantizer is not None and not hf_quantizer.pre_quantized
     if (
@@ -1915,11 +1916,16 @@ def convert_and_load_state_dict_in_model(
             if source_pattern is not None:
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
             # Otherwise, only potential renaming
+            if new_converter := param_name_to_load.get(renamed_key):
+                # non-quantized weight already has the weight there
+                # deserialize will copy the ocnverter here
+                new_converter, source_pattern = hf_quantizer.weight_converter(
+                    new_converter, model, renamed_key, original_key
+                )
             else:
-                new_converter = WeightRenaming(original_key, renamed_key)  # TODO: these do not have load ops
+                new_converter = WeightConverter(original_key, renamed_key, [])
                 source_pattern = original_key
-            if hf_quantizer is not None and renamed_key not in param_name_to_load:
-                new_converter = hf_quantizer.weight_converter(new_converter, model, renamed_key)
+
             mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 
             # 3. Handle dtype casting

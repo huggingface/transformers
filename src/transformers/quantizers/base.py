@@ -423,11 +423,9 @@ class HfQuantizer(ABC):
         # Deserializing keeps every serialized name on its own target: only a dequantization reads a weight and its
         # scales together. Collecting them here renames a scale param onto the weight's target, which collides with
         # the model's own converter (e.g. Mixtral's merged experts).
-        operation = self.get_load_operation()
+        operation = self.get_load_operation() | _IdentityOp
         return [
-            WeightConverter([name], name, [operation(self)] if operation else [_IdentityOp()])
-            for names in self.serialized_names.values()
-            for name in names
+            WeightConverter([name], name, [operation]) for names in self.serialized_names.values() for name in names
         ]
 
     # Globs of a checkpoint's keys (the first one naming a key wins) to our name, on the format's layers, see
@@ -439,22 +437,24 @@ class HfQuantizer(ABC):
         return self.checkpoint_renames
 
     def rename_layer(self, key: str) -> str:
-        """Rename a checkpoint key in this format's names: the first `checkpoint_renames` entry whose glob matches
-        the key's last name wins. E.g. `q_proj.scale` → `q_proj.weight_scale_inv` on an FP8 layer. A key of a
-        format without `checkpoint_renames` is kept."""
+        """
+        The new trick is we rename the serialized parameters to the normal counterparts this way never have to update any
+        of the general weight converters. Once renamed, we just change the converter that maps. Basically if we dequantize
+        we let it map to the same weight converter, otherwise we make a hard copy of it (to collect outside for deserialization).
+        """
         if not self.pre_quantized:
             return key
-        renames = self.get_checkpoint_renames(None)
+        renames = self.serialized_names
         if not renames:
             return key
-        last = key.rpartition(".")[2]
-        for theirs, ours in renames.items():
-            if theirs == last or ("*" in theirs and last.endswith(theirs.replace("*", ""))):
-                return f"{key.rpartition('.')[0]}.{ours}"
+        import re
+
+        for k, v in renames.items():
+            key = re.sub("|".join(v[::-1]), k, key)
         return key
 
     def weight_converter(
-        self, transform: "WeightTransform", model: "PreTrainedModel", param_name: str
+        self, transform: "WeightTransform", model: "PreTrainedModel", param_name: str, original_key: str
     ) -> "WeightTransform":
         """
         `transform`, with this format's load op and serialized sources.
@@ -464,22 +464,28 @@ class HfQuantizer(ABC):
         from ..core_model_loading import WeightConverter
 
         operation = self.get_load_operation()
+        operation = operation(self)
         if operation is None or not isinstance(transform, WeightConverter):
             return transform
+
         param = transform._original_source_patterns[0].rpartition(".")[2]
         names = self.serialized_names.get(param)
         if names is None:
             return transform
+
         sources = transform._original_source_patterns
         dequantize = getattr(self.quantization_config, "dequantize", False)
-        if dequantize and sources != names:
-            sources = [source.removesuffix(param) + name for source in sources for name in names]
-        operations = (
-            [operation(self), *transform.operations]
-            if dequantize
-            else [*transform.operations, operation(self)]
-        )
-        return transform.copy(sources, transform._original_target_patterns, operations=operations)
+        if not dequantize:  # either deserialization or pass-through
+            sources = [source.removesuffix(param) + original_key for source in sources]
+            operations = [*transform.operations, operation]
+            return transform.copy(sources, transform._original_target_patterns, operations=operations)
+
+        operations = [operation, *transform.operations]
+        transform.operations = operations
+        return transform, original_key
+
+    def update_weight_conversions(self, weight_mapping, model):
+        return self.get_weight_conversions(model)
 
 
 class SequentialLlama4TextExperts(ModuleList):

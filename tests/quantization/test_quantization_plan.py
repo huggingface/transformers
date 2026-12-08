@@ -73,6 +73,11 @@ class QuantizationPlanTest(unittest.TestCase):
             expected, logits = dense(input_ids).logits.float(), model(input_ids).logits.float()
         self.assertLess(((logits - expected).norm() / expected.norm()).item(), 0.2)
 
+    def test_custom_tests(self):
+        from transformers import AutoModelForCausalLM
+
+        AutoModelForCausalLM.from_pretrained("LiquidAI/LFM2.5-230M-GGUF", gguf_file="LFM2.5-230M-Q4_K_M.gguf")
+
     def test_dequantized(self):
         # Every pattern of the checkpoint's plan, without restating its recipe
         model = Mistral4ForCausalLM.from_pretrained(
