@@ -23,7 +23,7 @@ from transformers.generation.configuration_utils import ContinuousBatchingConfig
 
 from ...utils import get_available_devices
 from .cache import PagedAttentionCache
-from .cache_allocators import FULL_ATTENTION, SLIDING_ATTENTION
+from .cache_allocators import FULL_ATTENTION, LINEAR_ATTENTION, SLIDING_ATTENTION, LinearAttentionCacheAllocator
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .requests import TMP_TOKEN_ID, FutureRequestState
 from .utils import (
@@ -145,8 +145,8 @@ class ContinuousBatchingIOs:
         # Pin memory on CPU only when an accelerator is available, to speed up H2D transfers
         pin_memory = self.device.type == "cpu" and len(get_available_devices()) > 1
 
-        # Small inputs are allocated as slices in a larger tensor aligned to 128 bytes (32 * 4b). This reduces the
-        # reduces fragmentation, so it lowers the number of D2H transfers and speeds up transfers.
+        # Small inputs are allocated as slices in a larger tensor aligned to 128 bytes (32 * 4b). This reduces
+        # fragmentation, so it lowers the number of H2D transfers and speeds up transfers.
         bulk_lines = self.static_inputs + logit_processor.tensors_required
         bulk_columns = aligned_divide(max_batch_tokens + 1, 1, 32)
         self._bulk_input_tensor = torch.empty(
@@ -186,8 +186,8 @@ class ContinuousBatchingIOs:
         self.max_length_q = 0
         self.max_length_k: dict[str, int] = dict.fromkeys(self.cumulative_seqlens_k.keys(), 0)
 
-        # If the attention mask is needed, it is allocated separately
-        if attn_mask_is_needed(self.config):
+        # If the attention mask is needed, it is allocated separately. Models without attention layers need none.
+        if attn_mask_is_needed(self.config) and self.cumulative_seqlens_k:
             self.attention_mask = {}
             for layer_type in self.cumulative_seqlens_k.keys():
                 self.attention_mask[layer_type] = torch.empty(
@@ -259,7 +259,7 @@ class ContinuousBatchingIOs:
             # Otherwise, we transfer the write indices (and read indices if the batch uses any cache reads)
             else:
                 other.write_index_storage.copy_(self.write_index_storage, non_blocking=non_blocking)
-                if self.max_kv_read > 0:
+                if self.max_kv_read > 0 or self.cache._has_linear_layers:
                     other.read_index_storage.copy_(self.read_index_storage, non_blocking=non_blocking)
             # Transfer the attention masks if needed
             if self.attention_mask is not None and other.attention_mask is not None:
@@ -393,7 +393,9 @@ class ContinuousBatchingIOs:
         logits_indices = []
         cumulative_seqlens_k = {layer_type: [0] for layer_type in self.cumulative_seqlens_k.keys()}
         write_index = [[] for _ in range(num_attn_types)]
-        read_index = None if self.max_kv_read == 0 else [[] for _ in range(num_attn_types)]
+        # If there is nothing to read from the cache, leave read_index as None
+        no_read = self.max_kv_read == 0 and not self.cache._has_linear_layers  # linear layers always read the states
+        read_index = None if no_read else [[] for _ in range(num_attn_types)]
 
         # Go through all the requests in the batch
         for i, future_state in enumerate(requests_in_batch):
@@ -414,8 +416,9 @@ class ContinuousBatchingIOs:
             # Accumulate the key sequence lengths for the current request
             for layer_type, cache_allocator in self.cache.cache_allocators.items():
                 seqlen_k = cache_allocator.get_seqlen_k(past_length, query_length)
-                cumulative_seqlens_k[layer_type].append(cumulative_seqlens_k[layer_type][-1] + seqlen_k)
-                self.max_length_k[layer_type] = max(self.max_length_k[layer_type], seqlen_k)
+                if seqlen_k >= 0:  # some attention types, like linear attention, don't have a key cache
+                    cumulative_seqlens_k[layer_type].append(cumulative_seqlens_k[layer_type][-1] + seqlen_k)
+                    self.max_length_k[layer_type] = max(self.max_length_k[layer_type], seqlen_k)
 
             # We extend the read and write indices for the cache, or fill the block table if the kernel can read and
             # write the cache itself
@@ -547,14 +550,19 @@ class ContinuousBatchingIOs:
         kwargs["max_length_q"] = 1 if self.use_block_table else self.max_length_q
 
         # For the attributes that are lists of tensors, we construct list of tensor references
-        for i in range(len(self.cache.cache_allocators)):
-            write_index_size = q_size if use_padding else self.true_write_sizes[i]
-            kwargs["write_index"].append(self.write_index_storage[i, :write_index_size])
-            # If there is no cache to read, pass a list of empty tensors so `cache.update` uses the write-only fast path
-            if self.max_kv_read == 0:
-                read_index_size = 0
+        for i, cache_allocator in enumerate(self.cache.cache_allocators.values()):
+            # For linear attention layers, the max number of states is the number of sequences
+            if isinstance(cache_allocator, LinearAttentionCacheAllocator):
+                read_index_size = write_index_size = num_sequences
+            # For others, the size of the indexes depends on padding, with no read index if there's nothing to read
+            elif use_padding:
+                write_index_size = q_size
+                read_index_size = kv_size * int(self.max_kv_read > 0)
             else:
-                read_index_size = kv_size if use_padding else self.true_read_sizes[i]
+                write_index_size = self.true_write_sizes[i]
+                read_index_size = self.true_read_sizes[i] * int(self.max_kv_read > 0)
+
+            kwargs["write_index"].append(self.write_index_storage[i, :write_index_size])
             kwargs["read_index"].append(self.read_index_storage[i, :read_index_size])
 
         # For the attributes that are dict of tensors, we first fill the dict with the actual values
@@ -568,6 +576,9 @@ class ContinuousBatchingIOs:
         # The masking utils expect a single tensor if the model has only one layer type
         if len(self.cumulative_seqlens_k.keys()) == 1 and self.attention_mask is not None:
             kwargs["attention_mask"] = kwargs["attention_mask"].popitem()[1]  # type: ignore
+        # Otherwise, the model indexes the dict by layer type, and linear attention layers take no mask
+        elif self.attention_mask is not None and self.cache._has_linear_layers:
+            kwargs["attention_mask"][LINEAR_ATTENTION] = None  # type: ignore
 
         return kwargs
 

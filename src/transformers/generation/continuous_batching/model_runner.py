@@ -478,7 +478,7 @@ class ModelRunner:
         read_tokens = max(max_batch_tokens, cls._probe_read_tokens)
         return max(
             ceil(max_batch_tokens / page_size),  # one request with all the batch tokens
-            probed_rows,  # one-token requests, each holding one block
+            probed_rows,  # requests of 2 or 4 tokens, each holding one block -> one token would be a decode batch
             ceil((read_tokens + max(cls._probe_query_tokens)) / page_size),  # few query tokens reading a long context
         )
 
@@ -488,21 +488,23 @@ class ModelRunner:
         head onwards (LM head, logits processing and sampling) for `max_requests_per_batch` rows of logits. The cache
         must have at least `probe_num_blocks` blocks."""
         max_batch_tokens, num_rows = self.cache.max_batch_tokens, self.cb_config.max_requests_per_batch
-        probed_rows = min(num_rows, self._probe_max_rows)
+        probed_rows = min(num_rows, self._probe_max_rows, max_batch_tokens // 2)
         read_tokens = max(max_batch_tokens, self._probe_read_tokens)
 
         # Peaks of a batch made of a single request with all the batch tokens
         pre_lm_head_peak, lm_head_peak, _ = self._measure_peak_memory(model, 1, max_batch_tokens, 0)
-        # The peak of the LM head onwards grows with the number of logit rows: we extrapolate it linearly. The cost of a
-        # row is measured on one-token requests, so the decoder leaves almost nothing allocated when the LM head starts:
-        # in a large batch, the hidden states still allocated then can hide that cost behind them.
+        # Both peaks grow linearly with the number of requests. The slope is measured between two small forwards with
+        # the same number of tokens, so token activations cancel out, made of requests of 2+ tokens to take the varlen
+        # path, which can allocate per request (eg. linear attention states)
         if probed_rows > 1:
             half_rows = probed_rows // 2
-            _, half_lm_head_peak, half_allocated_at_lm_head = self._measure_peak_memory(model, half_rows, 1, 0)
-            _, full_lm_head_peak, full_allocated_at_lm_head = self._measure_peak_memory(model, probed_rows, 1, 0)
+            half_pre_peak, half_lm_head_peak, half_alloc_head = self._measure_peak_memory(model, half_rows, 4, 0)
+            full_pre_peak, full_lm_head_peak, full_alloc_head = self._measure_peak_memory(model, probed_rows, 2, 0)
+            pre_row_cost = max(0, full_pre_peak - half_pre_peak) / (probed_rows - half_rows)
+            pre_lm_head_peak += pre_row_cost * (num_rows - 1)
             # What the LM head onwards allocates by itself, on top of what the decoder left allocated
-            half_rows_cost = half_lm_head_peak - half_allocated_at_lm_head
-            full_rows_cost = full_lm_head_peak - full_allocated_at_lm_head
+            half_rows_cost = half_lm_head_peak - half_alloc_head
+            full_rows_cost = full_lm_head_peak - full_alloc_head
             row_cost = max(0, full_rows_cost - half_rows_cost) / (probed_rows - half_rows)
             lm_head_peak += row_cost * (num_rows - 1)
 
