@@ -87,7 +87,7 @@ RUN uv pip install --no-deps git+https://github.com/arcee-ai/mergekit.git
 
 RUN uv pip install onnxscript onnxruntime --no-cache-dir
 
-RUN uv pip install --no-cache-dir apollo-torch galore-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir \
+RUN uv pip install --no-cache-dir apollo-torch optuna python-multipart evaluate clearml dvclive trackio wandb tuna torchsde pytest-datadir \
     nvidia-ml-py orjson pwinput pydantic-settings pyecharts "pyroaring<1.0.4" wrapt && \
     uv pip install --no-cache-dir --no-deps swanlab==0.10.6
 
