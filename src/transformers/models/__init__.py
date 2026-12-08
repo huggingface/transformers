@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .axk2 import *
     from .aya_vision import *
     from .bailing_hybrid import *
+    from .bailing_moe import *
     from .bamba import *
     from .bark import *
     from .bart import *

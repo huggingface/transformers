@@ -103,8 +103,8 @@ from transformers.utils.import_utils import (
     is_torch_npu_available,
 )
 
+from .._helpers import compare_state_dicts
 from ..test_memory_cleanup_mixin import MemoryCleanupMixin
-from ..test_modeling_common import compare_state_dicts
 
 
 sys.path.append(str(Path(__file__).parent.parent.parent / "utils"))
