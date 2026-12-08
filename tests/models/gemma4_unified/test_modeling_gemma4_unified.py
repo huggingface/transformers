@@ -36,11 +36,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -388,6 +389,26 @@ class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin,
         self.model_tester = Gemma4UnifiedVision2TextModelTester(self)
         self.config_tester = ConfigTester(self, config_class=Gemma4UnifiedConfig, hidden_size=37)
         self.skip_mm_output_format()
+        self.skip_flash_attn_tests()
+
+    def skip_flash_attn_tests(self):
+        skippable_tests = [
+            "test_eager_matches_fa2_generate",
+            "test_eager_matches_fa3_generate",
+            "test_eager_matches_fa4_generate",
+            "test_flash_attention_2_continue_generate_with_position_ids",
+            "test_flash_attn_2_fp32_ln",
+            "test_flash_attn_2_from_config",
+            "test_flash_attn_3_from_config",
+            "test_flash_attn_4_from_config",
+            "test_flash_attn_2_inference_equivalence",
+            "test_flash_attn_3_inference_equivalence",
+            "test_flash_attn_4_inference_equivalence",
+            "test_flash_attn_kernels_inference_equivalence",
+        ]
+        for test in skippable_tests:
+            if self._testMethodName.startswith(test):
+                self.skipTest(reason="Flash Attention is refused with `use_bidirectional_attention='vision'`")
 
     def skip_mm_output_format(self):
         # This test doesn't have any audio/videos in input

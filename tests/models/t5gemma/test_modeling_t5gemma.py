@@ -29,9 +29,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -858,6 +859,13 @@ class T5GemmaModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
 
     @unittest.skip("T5Gemma eager/FA2 attention outputs are expected to be different")
     def test_flash_attn_2_equivalence(self):
+        pass
+
+    @unittest.skip(
+        "T5Gemma's encoder builds an attention mask from the padding tokens when none is given "
+        "(`make_default_2d_attention_mask`), and checking it for padding is data-dependent (graph break)"
+    )
+    def test_flash_attn_2_can_compile_with_attention_mask_None_without_graph_break(self):
         pass
 
     # Based on tests.test_modeling_common.ModelTesterMixin.test_attention_outputs

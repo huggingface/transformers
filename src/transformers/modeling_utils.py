@@ -61,6 +61,7 @@ from .distributed.sharding_utils import _dtensor_from_local_like, _tied_params_a
 from .distributed.tensor_parallel import verify_tp_plan
 from .distributed.utils import is_local_dist_rank_0
 from .dynamic_module_utils import custom_object_save
+from .fusion_mapping import get_fusion_patch_mapping
 from .generation import CompileConfig, GenerationConfig
 from .integrations import PeftAdapterMixin, deepspeed_config, hub_kernels, is_deepspeed_zero3_enabled, is_fsdp_enabled
 from .integrations.accelerate import (
@@ -1890,7 +1891,7 @@ class PreTrainedModel(
         return applicable_attention
 
     def get_correct_experts_implementation(self, requested_experts: str | None) -> str:
-        applicable_experts = "grouped_mm" if requested_experts is None else requested_experts
+        applicable_experts = "auto" if requested_experts is None else requested_experts
         base_experts_fns = ["eager"] + list(set(ALL_EXPERTS_FUNCTIONS.keys()) | set(ALL_FP8_EXPERTS_FUNCTIONS.keys()))
         valid_experts_str_list = [f'`experts_implementation="{fn}"`' for fn in base_experts_fns]
         valid_experts_str_list[-1] = "and " + valid_experts_str_list[-1]
@@ -1903,7 +1904,8 @@ class PreTrainedModel(
             raise ValueError(message)
 
         # Perform relevant checks
-        if applicable_experts == "grouped_mm":
+        # `auto` picks between `grouped_mm` and `batched_mm`
+        if applicable_experts in ("grouped_mm", "auto"):
             try:
                 self._grouped_mm_can_dispatch()
             except (ValueError, ImportError) as e:
@@ -2043,7 +2045,9 @@ class PreTrainedModel(
                         id(submodule.config), (None, None, requested_implementation)
                     )
                     # Check the module can use correctly, otherwise we raise an error if requested attention can't be set for submodule
-                    sub_implementation = submodule.get_correct_attn_implementation(sub_implementation)
+                    sub_implementation = submodule._check_and_adjust_attn_implementation(
+                        sub_implementation, is_init_check=False, allow_all_kernels=allow_all_kernels
+                    )
                     submodule.config._attn_implementation_internal = sub_implementation
 
                 # Still add it as "changed" even if it was skipped, as we would otherwise try to set it in the dark afterwards
@@ -3809,10 +3813,17 @@ class PreTrainedModel(
 
     @classmethod
     def get_init_context(
-        cls, dtype: torch.dtype, is_quantized: bool, _is_ds_init_called: bool, allow_all_kernels: bool | None
+        cls,
+        dtype: torch.dtype,
+        is_quantized: bool,
+        _is_ds_init_called: bool,
+        allow_all_kernels: bool | None,
+        config: PreTrainedConfig | None = None,
     ):
         # Need to instantiate with correct dtype
         init_contexts = [local_torch_dtype(dtype, cls.__name__), init.no_tie_weights(), apply_patches()]
+        if fusion_config := getattr(config, "fusion_config", None):
+            init_contexts.append(apply_patches(get_fusion_patch_mapping(cls, config, fusion_config)))
         # Needed as we cannot forward the `allow_all_kernels` arg in the model's __init__
         if allow_all_kernels:
             init_contexts.append(allow_all_hub_kernels())
@@ -4402,13 +4413,6 @@ class PreTrainedModel(
         if fusion_config is not None:
             config.fusion_config = copy.deepcopy(fusion_config)
 
-        # Register fusion patches
-        fusion_config = getattr(config, "fusion_config", None)
-        if fusion_config is not None:
-            from .fusion_mapping import register_fusion_patches
-
-            register_fusion_patches(cls, config, fusion_config)
-
         if not _kernels_enabled():  # Default is enabled
             if use_kernels is True:
                 logger.warning_once(
@@ -4428,7 +4432,7 @@ class PreTrainedModel(
             with ContextManagers(allow_all_kernels_context):
                 register_kernel_replacements_and_fusions(cls, config, kernel_config)
 
-        model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels)
+        model_init_context = cls.get_init_context(dtype, is_quantized, _is_ds_init_called, allow_all_kernels, config)
 
         config = copy.deepcopy(config)  # We do not want to modify the config inplace in from_pretrained.
         with ContextManagers(model_init_context):
@@ -4441,7 +4445,6 @@ class PreTrainedModel(
                     dtype=dtype,
                     device_map=device_map,
                     checkpoint_files=checkpoint_files,
-                    use_kernels=use_kernels,
                 )
 
         if gguf_file:
@@ -4574,7 +4577,7 @@ class PreTrainedModel(
         if is_deepspeed_zero3_enabled() and not is_quantized:
             if state_dict is None:
                 # Only rank 0 copies checkpoint values into the model, the other ranks only need the keys and shapes
-                map_location = "cpu" if torch.distributed.get_rank() == 0 else "meta"
+                map_location = "cpu" if torch.distributed.get_rank() == 0 else "meta"  # ty: ignore
                 merged_state_dict = {}
                 for ckpt_file in checkpoint_files:
                     merged_state_dict.update(
@@ -4873,12 +4876,8 @@ class PreTrainedModel(
 
     def _default_compile_config(self) -> CompileConfig:
         """Build the default `CompileConfig` for `get_compiled_call`.
-
-        Inductor + `reduce-overhead` (the `CompileConfig` defaults) target CUDA.
-        torch_tpu registers its own TorchDynamo backend named `"tpu"`; route
-        `device.type == "tpu"` through it with static shapes to match the
-        common StaticCache + fixed-prefill usage. Neuron registers a `"neuron"`
-        backend and is handled the same way."""
+        For TPU and Neuron devices, the specific torch build registers its own TorchDynamo backend named "tpu"/"neuron" instead of
+        "inductor"."""
         if self.device.type in ("tpu", "neuron"):
             return CompileConfig(backend=self.device.type, dynamic=False, mode="default")
         return CompileConfig()
@@ -4889,8 +4888,6 @@ class PreTrainedModel(
         want to use compiled version to avoid recomputing the graph with new shapes) and iterative decoding
         (where we want the speed-ups of compiled version with static shapes)."""
         # Only reset it if not present or different from previous config
-        if "llama4" in self.config.model_type:  # TODO try to enable for FULL COMPILE HYBRID CACHE SUPPORT
-            return self.__call__
         compile_config = compile_config or self._default_compile_config()
         default_config = getattr(self.generation_config, "compile_config", None) or self._default_compile_config()
         if (

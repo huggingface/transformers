@@ -561,7 +561,7 @@ class Qwen3ASRModel(Qwen3ASRPreTrainedModel):
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
         audio_outputs = None
-        if input_features is not None and input_ids is not None:
+        if input_features is not None:
             audio_outputs = self.get_audio_features(input_features, input_features_mask, return_dict=True)
             audio_embeds = audio_outputs.pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
 
