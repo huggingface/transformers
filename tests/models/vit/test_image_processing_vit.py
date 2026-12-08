@@ -58,3 +58,17 @@ class ViTImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
             pixel_values = image_processing(image_input, return_tensors="pt").pixel_values
             self.assertEqual(tuple(pixel_values.shape), (1, 3, 18, 18))
             torch.testing.assert_close(pixel_values, expected)
+
+    def test_call_grayscale_uint8_pil(self):
+        """
+        Check that PIL backend uint8 grayscale inputs are broadcast to the 3 channels of mean and std when not
+        converted to RGB, matching the torchvision backend. See https://github.com/huggingface/transformers/issues/51846
+        """
+        image_processing_class = self.image_processing_classes["pil"]
+        image_processing = image_processing_class(**{**self.image_processor_dict, "do_convert_rgb": False})
+        image = np.random.randint(0, 255, (18, 18), dtype=np.uint8)
+        expected = image_processing(np.repeat(image[None], 3, axis=0), return_tensors="pt").pixel_values
+        for image_input in [Image.fromarray(image), image[None], image[..., None]]:
+            pixel_values = image_processing(image_input, return_tensors="pt").pixel_values
+            self.assertEqual(tuple(pixel_values.shape), (1, 3, 18, 18))
+            torch.testing.assert_close(pixel_values, expected)

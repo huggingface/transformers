@@ -423,14 +423,14 @@ def normalize(
         image = image.astype(np.float32)
 
     if isinstance(mean, Collection):
-        if len(mean) != num_channels:
+        if len(mean) != num_channels and num_channels != 1:
             raise ValueError(f"mean must have {num_channels} elements if it is an iterable, got {len(mean)}")
     else:
         mean = [mean] * num_channels
     mean = np.array(mean, dtype=image.dtype)
 
     if isinstance(std, Collection):
-        if len(std) != num_channels:
+        if len(std) != num_channels and num_channels != 1:
             raise ValueError(f"std must have {num_channels} elements if it is an iterable, got {len(std)}")
     else:
         std = [std] * num_channels
