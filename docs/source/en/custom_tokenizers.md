@@ -72,9 +72,9 @@ trained_tokenizer.push_to_hub("finance-gemma-tokenizer")
 An empty tokenizer supports custom vocabulary with the `vocab` and `merges` arguments.
 
 - `vocab` is the complete set of tokens a tokenizer knows and each entry maps a token to its input id.
-- `merges` lists the pairs BPE can combine, in priority order. Each merged token must also be in the vocabulary.
+- `merges` lists the pairs BPE can combine, in priority order. At each step, BPE applies the highest-priority pair that appears anywhere in the word. List the merges that build a long token before any competing merge that would consume its pieces. Each merged token must also be in the vocabulary.
 
-This example includes the characters in the input and Gemma's space marker (`▁`). The merge rules build the token `rallied` and leave the other words as individual characters.
+This example includes the characters in the input and Gemma's space marker (`▁`). The merge rules build the token `rallied` and leave the other words as individual characters. The example adds the result of each merge to the vocabulary so every merged token has an ID.
 
 ```py
 from transformers import GemmaTokenizer
@@ -87,6 +87,7 @@ merges = [
     ("ralli", "e"),
     ("rallie", "d"),
 ]
+# The character list contains the input letters and Gemma's space marker (▁).
 tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "<mask>"] + list("▁acdehiklmorst")
 tokens.extend(left + right for left, right in merges)
 vocab = {token: i for i, token in enumerate(tokens)}
