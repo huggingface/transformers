@@ -151,16 +151,9 @@ class BambaMixer(Mamba2Mixer):
         del self.time_step_max
 
     @torch.no_grad()
-    def init_bamba_weights(self, initialize_mixer_weights: bool = True):
-        if self.time_step_limit is not None and (
-            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
-        ):
-            self.dt_bias_zeros = nn.Buffer(torch.zeros_like(self.dt_bias), persistent=False)
-        else:
-            self.dt_bias_zeros = None
-
-        if not initialize_mixer_weights:
-            return
+    def init_bamba_weights(self):
+        if self.dt_bias_zeros is not None:
+            init.zeros_(self.dt_bias_zeros)
         A = torch.arange(1, self.num_heads + 1, device=self.A_log.device, dtype=torch.float32)
         init.copy_(self.A_log, torch.log(A))
         init.ones_(self.D)

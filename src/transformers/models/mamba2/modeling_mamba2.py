@@ -628,6 +628,12 @@ class Mamba2Mixer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
+        if self.time_step_limit is not None and (
+            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
+        ):
+            self.dt_bias_zeros = nn.Buffer(torch.zeros_like(self.dt_bias), persistent=False)
+        else:
+            self.dt_bias_zeros = None
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -636,7 +642,8 @@ class Mamba2Mixer(nn.Module):
             self.intermediate_size, group_size=self.intermediate_size // self.n_groups, eps=self.layer_norm_epsilon
         )
         self.D = nn.Parameter(torch.empty(self.num_heads))
-        self.init_mamba2_weights(initialize_mixer_weights)
+        if initialize_mixer_weights:
+            self.init_mamba2_weights()
 
         self.out_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=config.use_bias)
         self.use_bias = config.use_bias
@@ -644,16 +651,9 @@ class Mamba2Mixer(nn.Module):
         self.layer_type = config.layer_types[layer_idx]
 
     @torch.no_grad()
-    def init_mamba2_weights(self, initialize_mixer_weights: bool = True):
-        if self.time_step_limit is not None and (
-            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
-        ):
-            self.dt_bias_zeros = nn.Buffer(torch.zeros_like(self.dt_bias), persistent=False)
-        else:
-            self.dt_bias_zeros = None
-
-        if not initialize_mixer_weights:
-            return
+    def init_mamba2_weights(self):
+        if self.dt_bias_zeros is not None:
+            init.zeros_(self.dt_bias_zeros)
         A = torch.arange(1, self.num_heads + 1, device=self.A_log.device, dtype=torch.float32)
         init.copy_(self.A_log, torch.log(A))
         init.ones_(self.D)

@@ -88,6 +88,7 @@ class Mamba2ModelTester:
         num_choices=4,
         scope=None,
         tie_word_embeddings=False,
+        time_step_limit=(0.0, float("inf")),
     ):
         self.parent = parent
         self.num_heads = num_heads
@@ -115,6 +116,7 @@ class Mamba2ModelTester:
         self.eos_token_id = vocab_size - 1
         self.pad_token_id = vocab_size - 1
         self.tie_word_embeddings = tie_word_embeddings
+        self.time_step_limit = time_step_limit
 
     def prepare_config_and_inputs(
         self, gradient_checkpointing=False, scale_attn_by_inverse_layer_idx=False, reorder_and_upcast_attn=False
@@ -166,6 +168,7 @@ class Mamba2ModelTester:
             pad_token_id=self.pad_token_id,
             gradient_checkpointing=gradient_checkpointing,
             tie_word_embeddings=self.tie_word_embeddings,
+            time_step_limit=self.time_step_limit,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -326,6 +329,11 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
         self.model_tester.create_and_check_mamba2_caching(*config_and_inputs)
 
     def test_mamba2_caching_with_time_step_limit(self):
+        """Both recurrent update paths must respect the same time-step bounds as the full scan.
+
+        The default caching test uses unbounded time steps, so it cannot detect a missing clamp. This test forces
+        both bounds and covers intermediate-state recording followed by single-token decoding on the same cache.
+        """
         config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
         config.time_step_limit = (0.5, 1.0)
         input_ids = input_ids[:2].to(torch_device)
@@ -349,13 +357,10 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
                 cache.get_recurrent_state(0), full.cache.get_recurrent_state(0), atol=1e-3, rtol=1e-3
             )
 
-    def test_mamba2_initialization_with_time_step_limit(self):
-        config = self.model_tester.get_config()
-        config.time_step_limit = (0.5, 1.0)
-        mixer = Mamba2Mixer(config, layer_idx=0, initialize_mixer_weights=False)
-        mixer.dt_bias_zeros.fill_(1)
-        mixer.init_mamba2_weights()
-        torch.testing.assert_close(mixer.dt_bias_zeros, torch.zeros_like(mixer.dt_bias))
+    def test_init_weights_can_init_buffers(self):
+        # Enable the non-persistent zero-bias buffer so the common test checks its initialization from meta.
+        self.model_tester.time_step_limit = (0.5, 1.0)
+        super().test_init_weights_can_init_buffers()
 
     def test_mamba2_grouped_rmsnorm(self):
         config = self.model_tester.get_config()

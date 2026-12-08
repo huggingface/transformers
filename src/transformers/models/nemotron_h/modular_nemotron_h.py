@@ -300,7 +300,8 @@ class NemotronHPreTrainedModel(PreTrainedModel):
         """Initialize the weights."""
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2Mixer):
-            module.init_nemotron_h_weights(initialize_mixer_weights=False)
+            if module.dt_bias_zeros is not None:
+                init.zeros_(module.dt_bias_zeros)
             A = torch.arange(1, self.config.mamba_num_heads + 1)
             init.copy_(module.A_log, torch.log(A))
             init.ones_(module.D)
