@@ -160,7 +160,7 @@ class GroupedMmFallbackCompileTest(unittest.TestCase):
 @require_torch_gpu
 class GroupedMmFallbackCudaGraphTest(unittest.TestCase):
     def test_fallback_runs_in_cuda_graph(self):
-        # `generate`'s compiled decode captures a CUDA graph, which can't capture the fallback's sync on `offs`
+        # The fallback syncs on `offs`, which a CUDA graph can't capture
         weight = torch.randn(4, 64, 32, device=torch_device, dtype=torch.float16)
         hidden_states = torch.randn(10, 64, device=torch_device, dtype=torch.float16)
 
@@ -168,7 +168,7 @@ class GroupedMmFallbackCudaGraphTest(unittest.TestCase):
             return torch.ops.transformers.grouped_mm_fallback(hidden_states, weight, offs)
 
         compiled_forward = torch.compile(forward, mode="reduce-overhead", fullgraph=True)
-        # The last one leaves rows past its last offset, which stay zero
+        # The last offsets leave rows out
         for offs in ([2, 4, 6, 8], [0, 5, 5, 10], [3, 3, 3, 3]):
             offs = torch.tensor(offs, device=torch_device, dtype=torch.int32)
             for _ in range(3):

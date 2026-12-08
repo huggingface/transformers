@@ -28,6 +28,7 @@ from ..utils.import_utils import (
     is_torch_less_or_equal,
     is_torchdynamo_compiling,
     is_training,
+    is_xpu_stream_capturing,
 )
 from .deepgemm import deepgemm_bf16_experts_forward
 from .sonicmoe import sonicmoe_experts_forward
@@ -239,14 +240,13 @@ def _grouped_mm_fallback(input: torch.Tensor, weight: torch.Tensor, offs: torch.
     Returns:
         `torch.Tensor`: Output of shape (S, output_dim).
     """
-    if input.is_cuda and torch.cuda.is_current_stream_capturing():
-        # A CUDA graph can't capture the sync on `offs`: gather each row's expert instead, as `batched_mm` does
+    if is_cuda_stream_capturing() or is_xpu_stream_capturing():
+        # A graph can't capture the sync below: one bmm over each row's expert instead
         rows = torch.arange(input.size(0), device=input.device, dtype=offs.dtype)
         expert_ids = torch.searchsorted(offs, rows, right=True)
-        # Rows past the last offset (dropped tokens) stay zero, as in the loop
-        valid = expert_ids < weight.size(0)
         output = torch.bmm(input.unsqueeze(1), weight[expert_ids.clamp(max=weight.size(0) - 1)]).squeeze(1)
-        return output.masked_fill(~valid.unsqueeze(-1), 0)
+        # Rows past the last offset stay zero
+        return output.masked_fill((expert_ids == weight.size(0)).unsqueeze(-1), 0)
 
     output = torch.zeros(input.size(0), weight.size(2), device=input.device, dtype=input.dtype)  # (S, output_dim)
 
