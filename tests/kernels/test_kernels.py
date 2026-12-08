@@ -1009,6 +1009,12 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
 
             self.assertFalse(self.model.use_kernels)
 
+    def test_local_files_only_kernelize_falls_back_to_torch(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]):
+            self.model.set_use_kernels(True, local_files_only=True)
+
+            self.assertFalse(self.model.use_kernels)
+
 
 @require_kernels
 class TestKernelMappingDeviceFiltering(TestCasePlus):
