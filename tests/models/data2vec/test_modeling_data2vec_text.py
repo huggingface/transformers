@@ -15,7 +15,7 @@
 
 import unittest
 
-from tests.test_modeling_common import floats_tensor, ids_tensor, random_attention_mask
+from tests._helpers import floats_tensor, ids_tensor, random_attention_mask
 from transformers import Data2VecTextConfig, is_torch_available
 from transformers.testing_utils import TestCasePlus, require_torch, slow, torch_device
 
