@@ -431,8 +431,12 @@ class ResponseHandler(BaseHandler):
         if isinstance(inp, str):
             messages = [{"role": "user", "content": inp}]
         elif isinstance(inp, list):
-            if inp and "role" not in inp[0]:
-                # Flat content list (single-turn, e.g. input_text/input_image)
+            # A replay can start with a tool call, tool result, or reasoning item, all of which omit the role.
+            if (
+                inp
+                and "role" not in inp[0]
+                and inp[0].get("type") not in {"function_call", "function_call_output", "reasoning"}
+            ):
                 messages = [{"role": "user", "content": inp}]
             else:
                 messages = ResponseHandler._normalize_response_items(inp)
