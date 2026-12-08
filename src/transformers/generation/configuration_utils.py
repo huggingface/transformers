@@ -1790,9 +1790,9 @@ class ContinuousBatchingConfig:
         block_size (`int | None`, *optional*):
             Deprecated in 5.17: now page_size is used instead.
         q_padding_interval_size (`int | None`, *optional*):
-            Deprecated in 5.27: now q_padding_lower_bound is used instead.
+            Deprecated in 5.27 and ignored: now q_padding_lower_bound is used instead.
         kv_padding_interval_size (`int | None`, *optional*):
-            Deprecated in 5.27: now kv_padding_lower_bound is used instead.
+            Deprecated in 5.27 and ignored: now kv_padding_lower_bound is used instead.
     """
 
     # The number of tokens stored inside a (full attention) page. A block storing the cache of N layers has N pages, one
