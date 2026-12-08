@@ -2475,6 +2475,19 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 atol = tol * logits_padded.abs().max().item()
                 torch.testing.assert_close(logits_padded, logits_padfree, rtol=tol, atol=atol)
 
+                # In training, the default `use_cache` must not create an (empty) cache that hides the packed sequences
+                model.train()
+                train_inputs = dict(padfree_inputs_dict)
+                if "mm_token_type_ids" in inspect.signature(model.forward).parameters:
+                    # Some multimodal models require it when training: the inputs are text only
+                    train_inputs["mm_token_type_ids"] = torch.zeros_like(train_inputs["input_ids"])
+                with torch.no_grad():
+                    torch.manual_seed(0)
+                    res_train_default = model(**train_inputs)
+                    torch.manual_seed(0)
+                    res_train_no_cache = model(**train_inputs, use_cache=False)
+                torch.testing.assert_close(res_train_default.logits, res_train_no_cache.logits)
+
     def test_eager_padding_matches_padding_free_with_position_ids(self):
         self.attention_mask_padding_matches_padding_free_with_position_ids(attn_implementation="eager")
 
