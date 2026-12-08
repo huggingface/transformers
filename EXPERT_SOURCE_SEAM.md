@@ -38,22 +38,26 @@ uniformly. Path 2 (safetensors `prefetch` into MPS) and path 1 (CUDA prefetch) s
 Linux path and the extension point. A reader may advertise `handles_device` to also take over
 paths 1–2.
 
-## Default implementations (shipped), chosen per OS by `default_expert_reader()`
+## Default implementation (shipped): `PreadvReader` (POSIX only)
 
-- **`PreadvReader`** (POSIX: Linux, macOS, BSD) — `os.preadv` per job into the dest address, GIL
-  released; positional, so one fd per path is shared lock-free. No-behaviour-change extraction of
-  the old `_read_into`.
-- **`WindowsReader`** (Windows) — `os.preadv` / `os.pread` don't exist there, so a raw unbuffered
-  file per path with a per-file lock, `seek` + `readinto` straight into the dest (no copy). Correct
-  baseline, serialised per file.
+- **`PreadvReader`** (Linux, macOS, BSD) — `os.preadv` per job into the dest address, GIL released;
+  positional, so one fd per path is shared lock-free. No-behaviour-change extraction of the old
+  `_read_into`. This is the only reader transformers bundles: a page-cached baseline, **not** the
+  fast path.
 
-Both are page-cached baselines, **not** the fast path — that's what a plugged-in reader adds
-(O_DIRECT / io_uring on Linux, F_NOCACHE on macOS, ReadFileScatter / overlapped on Windows).
-`ExpertByteReader` is the base carrying the contract; `default_expert_reader()` picks the right
-default, and `reader=` overrides it everywhere.
+**Windows and the fast path are safetensors' job, not transformers'.** transformers has no built-in
+Windows reader: `os.preadv` / `os.pread` don't exist there, and low-level per-OS byte movement
+(O_DIRECT / io_uring on Linux, F_NOCACHE on macOS, ReadFileScatter / overlapped on Windows) is
+exactly what the safetensors crate already does in Rust — cross-platform, GIL-free. Bundling a
+hand-rolled Windows file reader in transformers would be duplicated, untested scope creep.
 
-> Per-OS fast paths all land behind the same one-method `read_into(jobs)` seam — Luc's crate can
-> cover all three natively, or just Linux first and let the Python defaults hold the other two.
+`ExpertByteReader` is the base carrying the contract; `reader=` overrides the default everywhere.
+On a platform without `preadv`, `PreadvReader.read_into` raises a clear "pass a reader= (e.g.
+safetensors)" error — lazily, so a Windows + CUDA run (which reads through safetensors `prefetch`,
+never `store.reader`) still constructs fine.
+
+> All per-OS fast paths land behind the same one-method `read_into(jobs)` seam — Luc's crate covers
+> Linux/macOS/Windows natively; transformers keeps only the POSIX `preadv` baseline.
 
 ## What Luc ships
 

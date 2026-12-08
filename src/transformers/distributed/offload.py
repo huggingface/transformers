@@ -168,9 +168,10 @@ class ExpertsOffloadStore:
         reader=None,
     ):
         self.pin_layers = pin_layers  # the first layers keep all their experts: shallow routing predicts worst
-        # Pluggable disk byte-mover. Default per OS (preadv on POSIX, seek+readinto on Windows); pass a fast
-        # reader (safetensors O_DIRECT / io_uring, @McPatate) here -- the whole seam is `ExpertByteReader`.
-        self.reader = reader or default_expert_reader()
+        # Pluggable disk byte-mover. Default is PreadvReader (POSIX `preadv` -- the pre-existing behaviour).
+        # The fast path, and Windows (which has no `preadv`), come from a reader= implementing ExpertByteReader,
+        # e.g. the safetensors fast reader (@McPatate); transformers keeps only the POSIX baseline.
+        self.reader = reader or PreadvReader()
         if policy not in ("lru", "lfu"):
             raise ValueError(f"Unknown expert cache policy {policy!r}: use 'lru' or 'lfu'")
         self.policy = policy
@@ -558,8 +559,9 @@ class ReadJob(NamedTuple):
 
 class ExpertByteReader:
     # ========================= THE PLUG POINT FOR FAST DISK READS (@McPatate) =========================
-    # This base is the whole seam. A fast reader -- safetensors doing O_DIRECT + io_uring on Linux (and
-    # F_NOCACHE on macOS), or any other backend -- just subclasses this (or duck-types it) and implements
+    # This base is the whole seam. A fast reader -- safetensors doing O_DIRECT + io_uring on Linux (F_NOCACHE
+    # on macOS, and Windows, which has no `preadv` so there is no built-in default) -- subclasses this (or
+    # duck-types it) and implements
     # ONE method, `read_into(jobs)`, filling each ReadJob's `dest` address from its (path, offset, nbytes).
     # Pass the instance as `ExpertsOffloadStore(reader=...)` / `apply_experts_offload(..., reader=...)` /
     # `from_pretrained(..., reader=...)`. Nothing else changes -- the slot cache, the read-ahead, and the
@@ -573,8 +575,8 @@ class ExpertByteReader:
     #     SHOULD release the GIL for the duration of the I/O (that overlap is the whole point of offload);
     #   * bump `read_bytes` / `read_calls` -- `ExpertsOffloadStore.stats()` surfaces them.
     # ==================================================================================================
-    """Moves expert rows off disk into pool slots. Default implementations: `PreadvReader` (POSIX),
-    `WindowsReader` (Windows). A faster backend plugs in by implementing `read_into` -- see the banner above."""
+    """Moves expert rows off disk into pool slots. transformers bundles only `PreadvReader` (POSIX baseline);
+    the fast path and Windows plug in by implementing `read_into` (safetensors) -- see the banner above."""
 
     def __init__(self):
         self.read_bytes = 0
@@ -589,15 +591,11 @@ class PreadvReader(ExpertByteReader):
     syscall releases the GIL). `preadv` is positional, so one fd per path is shared across threads with no lock.
 
     This is the correct baseline, not a fast path: it reads through the page cache. The O_DIRECT / io_uring /
-    F_NOCACHE wins come from a plugged-in `ExpertByteReader` (see the banner on the base class)."""
+    F_NOCACHE wins -- and Windows, which has no `preadv` at all -- come from a plugged-in `ExpertByteReader`
+    (safetensors; see the banner on the base class), not from more per-OS file code in transformers."""
 
     def __init__(self):
         super().__init__()
-        if not hasattr(os, "preadv"):  # Windows has neither preadv nor pread
-            raise RuntimeError(
-                "PreadvReader needs os.preadv (POSIX). On Windows the default is WindowsReader; otherwise pass "
-                "a custom reader= to ExpertsOffloadStore / apply_experts_offload."
-            )
         self._fds: dict[str, int] = {}
         self._lock = threading.Lock()
 
@@ -611,6 +609,12 @@ class PreadvReader(ExpertByteReader):
         return fd
 
     def read_into(self, jobs: list[ReadJob]) -> None:
+        if not hasattr(os, "preadv"):  # Windows: no preadv/pread -- the fast read belongs in safetensors
+            raise RuntimeError(
+                "Streaming experts here needs os.preadv (POSIX). On Windows, pass a reader= that implements "
+                "ExpertByteReader (e.g. from safetensors) to ExpertsOffloadStore / apply_experts_offload / "
+                "from_pretrained."
+            )
         total = 0
         for path, offset, nbytes, dest in jobs:
             buffer = memoryview((ctypes.c_char * nbytes).from_address(dest)).cast("B")
@@ -619,49 +623,6 @@ class PreadvReader(ExpertByteReader):
             total += nbytes
         self.read_calls += 1
         self.read_bytes += total
-
-
-class WindowsReader(ExpertByteReader):
-    """Default on Windows, where `os.preadv` / `os.pread` do not exist: a raw (unbuffered) file per path with a
-    per-file lock, `seek` + `readinto` straight into the destination address (no extra copy). The lock serialises
-    the shared file offset that positional `preadv` avoids, so reads of one file are single-threaded here.
-
-    Correct baseline, page-cached and serialised per file -- a native reader (ReadFileScatter / overlapped I/O,
-    or safetensors) is the fast path on Windows too; plug it in via `reader=` (see `ExpertByteReader`)."""
-
-    def __init__(self):
-        super().__init__()
-        self._files: dict[str, tuple] = {}  # path -> (unbuffered file object, its lock)
-        self._lock = threading.Lock()
-
-    def _file(self, path: str) -> tuple:
-        entry = self._files.get(path)
-        if entry is None:
-            with self._lock:
-                entry = self._files.get(path)
-                if entry is None:
-                    entry = self._files[path] = (open(path, "rb", buffering=0), threading.Lock())
-        return entry
-
-    def read_into(self, jobs: list[ReadJob]) -> None:
-        total = 0
-        for path, offset, nbytes, dest in jobs:
-            handle, lock = self._file(path)
-            buffer = memoryview((ctypes.c_char * nbytes).from_address(dest)).cast("B")
-            with lock:  # seek + read share the file offset, so one file reads single-threaded
-                handle.seek(offset)
-                read = handle.readinto(buffer)
-            if read != nbytes:
-                raise OSError(f"short read of {nbytes} bytes from {path} at {offset}")
-            total += nbytes
-        self.read_calls += 1
-        self.read_bytes += total
-
-
-def default_expert_reader() -> ExpertByteReader:
-    """The default byte reader for this OS: `PreadvReader` on POSIX, `WindowsReader` on Windows. Override with
-    `ExpertsOffloadStore(reader=...)` -- e.g. @McPatate's safetensors fast reader (O_DIRECT / io_uring)."""
-    return WindowsReader() if os.name == "nt" else PreadvReader()
 
 
 class _MPSHostRouter:
