@@ -14,6 +14,7 @@
 """PyTorch MPT model."""
 
 import math
+from collections.abc import Callable
 
 import torch
 from torch import nn
@@ -31,8 +32,9 @@ from ...modeling_outputs import (
     SequenceClassifierOutputWithPast,
     TokenClassifierOutput,
 )
-from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
-from ...utils import auto_docstring, logging
+from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
+from ...processing_utils import Unpack
+from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from .configuration_mpt import MptConfig
 
@@ -48,19 +50,47 @@ def build_mpt_alibi_tensor(num_heads, sequence_length, alibi_bias_max=8, device=
     https://huggingface.co/mosaicml/mpt-7b/blob/main/attention.py#L292
     """
     alibi = torch.arange(1 - sequence_length, 1, dtype=torch.int32, device=device).view(1, 1, 1, sequence_length)
+    slopes = get_mpt_alibi_slopes(num_heads, alibi_bias_max, device).view(1, num_heads, 1, 1)
+    alibi = alibi * slopes
+    return alibi.squeeze(0)
+
+
+def get_mpt_alibi_slopes(num_heads, alibi_bias_max=8, device=None):
     num_heads_power_of_2 = 2 ** math.ceil(math.log2(num_heads))
 
     base = torch.arange(1, num_heads_power_of_2 + 1, dtype=torch.int64, device=device).float()
     base = base * (alibi_bias_max / num_heads_power_of_2)
 
     slopes = 1.0 / torch.pow(2, base)
-    slopes = slopes.view(1, num_heads_power_of_2, 1, 1)
 
     if num_heads_power_of_2 != num_heads:
-        slopes = torch.concat([slopes[:, 1::2, ...], slopes[:, ::2, ...]], dim=1)[:, :num_heads, ...]
+        slopes = torch.concat([slopes[1::2], slopes[::2]])[:num_heads]
 
-    alibi = alibi * slopes
-    return alibi.squeeze(0)
+    return slopes
+
+
+# Copied from transformers.models.siglip.modeling_siglip.eager_attention_forward
+def eager_attention_forward(
+    module: nn.Module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    scaling: float,
+    dropout: float = 0.0,
+    **kwargs,
+):
+    attn_weights = torch.matmul(query, key.transpose(-1, -2)) * scaling
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+
+    attn_output = torch.matmul(attn_weights, value)
+    attn_output = attn_output.transpose(1, 2).contiguous()
+
+    return attn_output, attn_weights
 
 
 class MptAttention(nn.Module):
@@ -70,15 +100,16 @@ class MptAttention(nn.Module):
 
     def __init__(self, config: MptConfig, layer_idx: int | None = None):
         super().__init__()
+        self.config = config
         self.hidden_size = config.hidden_size
         self.n_heads = config.n_heads
-        self.max_seq_length = config.max_seq_len
         self.head_dim = self.hidden_size // self.n_heads
-        self.softmax_scale = config.attn_config.softmax_scale
-        if self.softmax_scale is None:
-            self.softmax_scale = 1 / math.sqrt(self.hidden_size / self.n_heads)
+        self.scaling = config.attn_config.softmax_scale
+        if self.scaling is None:
+            self.scaling = 1 / math.sqrt(self.hidden_size / self.n_heads)
+        self.is_causal = True
 
-        self.attn_dropout_p = config.attn_config.attn_pdrop
+        self.attention_dropout = config.attn_config.attn_pdrop
         self.clip_qkv = config.attn_config.clip_qkv
         self.Wqkv = nn.Linear(self.hidden_size, 3 * self.hidden_size, bias=False)
         self.out_proj = nn.Linear(self.hidden_size, self.hidden_size, bias=False)
@@ -88,50 +119,39 @@ class MptAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_bias: torch.Tensor,
-        cache: Cache | None = None,
         attention_mask: torch.Tensor | None = None,
-        **kwargs,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ):
-        batch_size, seq_length = hidden_states.shape[:2]
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
 
         mixed_qkv = self.Wqkv(hidden_states)
         if self.clip_qkv:
             mixed_qkv = mixed_qkv.clamp(min=-self.clip_qkv, max=self.clip_qkv)
 
-        query_states, key_states, value_states = mixed_qkv.chunk(3, dim=2)
-        query_states = query_states.reshape(batch_size, seq_length, self.n_heads, self.head_dim).transpose(1, 2)
-        key_states = key_states.reshape(batch_size, seq_length, self.n_heads, self.head_dim).transpose(1, 2)
-        value_states = value_states.reshape(batch_size, seq_length, self.n_heads, self.head_dim).transpose(1, 2)
+        query_states, key_states, value_states = (
+            x.view(hidden_shape).transpose(1, 2) for x in mixed_qkv.chunk(3, dim=-1)
+        )
 
         if cache is not None:
-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx)
 
-        attention_scores = torch.matmul(query_states, key_states.transpose(-1, -2)) * self.softmax_scale
-        query_length = seq_length if cache is None else seq_length + cache.get_seq_length()
-
-        if position_bias is not None:
-            if len(position_bias.shape) != 3:
-                raise ValueError(f"Expecting position_bias shape to be 3 dimensions, got {len(position_bias.shape)}")
-            key_length = key_states.shape[-2]
-
-            position_bias_query_index = max(0, position_bias.size(1) - query_length)
-            position_bias_key_index = max(0, position_bias.size(2) - key_length)
-
-            position_bias = position_bias[:, position_bias_query_index:, position_bias_key_index:]
-
-            attention_scores = attention_scores + position_bias
-
-        if attention_mask is not None:
-            attention_scores = attention_scores.masked_fill(attention_mask, torch.finfo(query_states.dtype).min)
-
-        # (batch_size, n_heads, seq_length, key_length)
-        attn_weights = nn.functional.softmax(attention_scores.float(), dim=-1).to(value_states.dtype)
-        attn_weights = nn.functional.dropout(attn_weights, p=self.attn_dropout_p, training=self.training)
-
-        context_states = torch.matmul(attn_weights, value_states)
-        context_states = context_states.permute(0, 2, 1, 3).contiguous().view(batch_size, seq_length, -1)
-        attn_output = self.out_proj(context_states)
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            **kwargs,
+        )
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = self.out_proj(attn_output)
 
         return attn_output, attn_weights
 
@@ -178,15 +198,13 @@ class MptBlock(GradientCheckpointingLayer):
         self.dropout_rate = config.attn_config.attn_pdrop
         self.resid_attn_dropout = nn.Dropout(self.dropout_rate)
 
+    @deprecate_kwarg("layer_past", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_bias: torch.Tensor,
         attention_mask: torch.Tensor,
-        layer_past: Cache | None = None,
-        use_cache: bool = False,
-        output_attentions: bool = False,
-        **kwargs,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ):
         # hidden_states: [batch_size, seq_length, hidden_size]
         # Layer norm at the beginning of the transformer layer.
@@ -197,9 +215,9 @@ class MptBlock(GradientCheckpointingLayer):
         # Self attention.
         attn_outputs, attn_weights = self.attn(
             layernorm_output,
-            position_bias=position_bias,
             attention_mask=attention_mask,
-            cache=layer_past,
+            cache=cache,
+            **kwargs,
         )
 
         hidden_states = self.resid_attn_dropout(attn_outputs) + residual
@@ -220,6 +238,8 @@ class MptPreTrainedModel(PreTrainedModel):
     base_model_prefix = "transformer"
     supports_gradient_checkpointing = True
     _no_split_modules = ["MptBlock"]
+    _supports_sdpa = True
+    _can_compile_fullgraph = True
 
 
 @auto_docstring
@@ -316,15 +336,27 @@ class MptModel(MptPreTrainedModel):
         all_self_attentions = () if output_attentions else None
         all_hidden_states = () if output_hidden_states else None
 
-        # Compute alibi tensor: check build_alibi_tensor documentation
-        alibi = self.build_mpt_alibi_tensor(self.num_heads, self.config.max_seq_len, device=hidden_states.device)
-
         causal_mask = create_causal_mask(
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
             cache=cache,
-        ).to(torch.bool)
+            # Always materialize the mask so alibi can be added onto it below.
+            allow_is_causal_skip=False,
+        )
+        if causal_mask.dtype != torch.bool:
+            causal_mask = causal_mask == 0
+
+        # MPT's alibi is added to the already scaled scores, so it is folded into the additive mask. It is written
+        # relative to each query position, (key - query) * slope, instead of relative to the last key like the original
+        # implementation: softmax is invariant to this per-row shift, and the nearby keys that matter most get small
+        # values that stay precise in half precision. A query always attends to itself and to no later key, so its
+        # position is the last key it attends to.
+        key_positions = torch.arange(causal_mask.shape[-1], device=causal_mask.device)
+        query_positions = torch.where(causal_mask, key_positions, 0).amax(dim=-1, keepdim=True)
+        slopes = get_mpt_alibi_slopes(self.num_heads, device=hidden_states.device).view(1, -1, 1, 1)
+        alibi = (key_positions - query_positions) * slopes
+        causal_mask = torch.where(causal_mask, alibi.to(hidden_states.dtype), torch.finfo(hidden_states.dtype).min)
 
         for block in self.blocks:
             if output_hidden_states:
@@ -332,11 +364,9 @@ class MptModel(MptPreTrainedModel):
 
             outputs = block(
                 hidden_states,
-                layer_past=cache,
                 attention_mask=causal_mask,
-                use_cache=use_cache,
-                output_attentions=output_attentions,
-                position_bias=alibi,
+                cache=cache,
+                **kwargs,
             )
 
             hidden_states = outputs[0]
