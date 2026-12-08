@@ -200,11 +200,19 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
     def _get_modality_bad_words_kwargs(self, config):
         # Avoid generating modality tokens, which can cause crashes or wrong behavior (see #51654 and #51752)
-        # Models whose `_get_logits_processor_kwargs` drops `bad_words_ids` (e.g. HiggsAudioV2) can't use them
-        if "bad_words_ids" not in self._get_logits_processor_kwargs(config=config):
-            return {}
+        # Models that can't use `bad_words_ids` (e.g. HiggsAudioV2) override this to return `{}`
         token_ids = self._get_modality_token_ids(config)
         return {"bad_words_ids": [[token_id] for token_id in token_ids]} if token_ids else {}
+
+    @staticmethod
+    def _merge_generate_kwargs(*kwargs_dicts):
+        # Like `{**a, **b}`, but concatenates `bad_words_ids` (e.g. from `_get_logits_processor_kwargs` and
+        # `_get_modality_bad_words_kwargs`) instead of keeping only the last one
+        merged = {}
+        for kwargs in kwargs_dicts:
+            for key, value in kwargs.items():
+                merged[key] = merged[key] + value if key == "bad_words_ids" and key in merged else value
+        return merged
 
     def _get_logits_processor_kwargs(self, do_sample=False, config=None):
         logits_processor_kwargs = {
@@ -220,11 +228,6 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     "temperature": 0.7,
                 }
             )
-        if config is not None:
-            logits_processor_kwargs["bad_words_ids"] += [
-                [token_id] for token_id in self._get_modality_token_ids(config)
-            ]
-
         return logits_processor_kwargs
 
     def _get_beam_kwargs(self, num_return_sequences=1):
@@ -247,7 +250,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return_dict_in_generate=False,
         use_cache=True,
     ):
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=False,
             num_beams=1,
@@ -278,7 +284,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         use_cache=True,
     ):
         set_seed(42)
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=True, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=True, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=True,
             num_beams=1,
@@ -309,7 +318,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         return_dict_in_generate=False,
         use_cache=True,
     ):
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=False,
             max_new_tokens=self.max_new_tokens,
@@ -340,7 +352,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
         use_cache=True,
     ):
         set_seed(42)
-        logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=True, config=model.config)
+        logits_processor_kwargs = self._merge_generate_kwargs(
+            self._get_logits_processor_kwargs(do_sample=True, config=model.config),
+            self._get_modality_bad_words_kwargs(model.config),
+        )
         output_generate = model.generate(
             do_sample=True,
             max_new_tokens=self.max_new_tokens,
@@ -652,7 +667,9 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                     max_new_tokens=self.max_new_tokens,
                     num_beams=2,
                     **inputs_dict,
-                    **self._get_logits_processor_kwargs(config=config),
+                    **self._merge_generate_kwargs(
+                        self._get_logits_processor_kwargs(config=config), self._get_modality_bad_words_kwargs(config)
+                    ),
                 )
 
     @pytest.mark.generate
@@ -800,7 +817,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
 
             output_greedy = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
@@ -900,7 +920,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
 
             output_greedy = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
@@ -976,7 +999,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 "return_dict_in_generate": True,
                 "use_cache": True,
             }
-            logits_processor_kwargs = self._get_logits_processor_kwargs(config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
             output_assisted = model.generate(**generation_kwargs, **inputs_dict, **logits_processor_kwargs)
 
             self._check_generate_outputs(output_assisted, config, use_cache=True)
@@ -1976,7 +2002,10 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
                 if not has_defined_cache_implementation:
                     model.generation_config.cache_implementation = "static"
 
-            logits_processor_kwargs = self._get_logits_processor_kwargs(do_sample=False, config=model.config)
+            logits_processor_kwargs = self._merge_generate_kwargs(
+                self._get_logits_processor_kwargs(do_sample=False, config=model.config),
+                self._get_modality_bad_words_kwargs(model.config),
+            )
             output_generate = model.generate(
                 do_sample=False,
                 num_beams=1,
