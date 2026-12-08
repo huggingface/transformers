@@ -628,12 +628,12 @@ class Mamba2Mixer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
-        dt_bias_zeros = None
-        if self.time_step_limit is not None and (
-            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
-        ):
-            dt_bias_zeros = torch.zeros_like(self.dt_bias)
-        self.register_buffer("dt_bias_zeros", dt_bias_zeros, persistent=False)
+        self.dt_bias_zeros = (
+            nn.Buffer(torch.empty_like(self.dt_bias), persistent=False)
+            if self.time_step_limit is not None
+            and (self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf"))
+            else None
+        )
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -810,9 +810,7 @@ class Mamba2PreTrainedModel(PreTrainedModel):
                 init.zeros_(module.conv1d.bias)
             init.kaiming_uniform_(module.out_proj.weight, a=math.sqrt(5))
 
-            if self.config.rescale_prenorm_residual and not getattr(
-                module.out_proj.weight, "_is_hf_initialized", False
-            ):
+            if self.config.rescale_prenorm_residual:
                 # Reinitialize selected weights subject to the OpenAI GPT-2 Paper Scheme:
                 #   > A modified initialization which accounts for the accumulation on the residual path with model depth. Scale
                 #   > the weights of residual layers at initialization by a factor of 1/√N where N is the # of residual layers.
@@ -823,8 +821,7 @@ class Mamba2PreTrainedModel(PreTrainedModel):
                 # Following Pytorch init, except scale by 1/sqrt(2 * n_layer)
                 # We need to reinit p since this code could be called multiple times
                 # Having just p *= scale would repeatedly scale it down
-                p = module.out_proj.weight
-                p /= math.sqrt(self.config.num_hidden_layers)
+                init.copy_(module.out_proj.weight, module.out_proj.weight / math.sqrt(self.config.num_hidden_layers))
 
 
 @auto_docstring(

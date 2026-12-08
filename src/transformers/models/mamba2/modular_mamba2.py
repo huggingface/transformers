@@ -536,12 +536,12 @@ class Mamba2Mixer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
-        dt_bias_zeros = None
-        if self.time_step_limit is not None and (
-            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
-        ):
-            dt_bias_zeros = torch.zeros_like(self.dt_bias)
-        self.register_buffer("dt_bias_zeros", dt_bias_zeros, persistent=False)
+        self.dt_bias_zeros = (
+            nn.Buffer(torch.empty_like(self.dt_bias), persistent=False)
+            if self.time_step_limit is not None
+            and (self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf"))
+            else None
+        )
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded

@@ -152,6 +152,8 @@ class BambaMixer(Mamba2Mixer):
 
     @torch.no_grad()
     def init_bamba_weights(self):
+        if self.dt_bias_zeros is not None:
+            init.zeros_(self.dt_bias_zeros)
         A = torch.arange(1, self.num_heads + 1, device=self.A_log.device, dtype=torch.float32)
         init.copy_(self.A_log, torch.log(A))
         init.ones_(self.D)
