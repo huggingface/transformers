@@ -449,8 +449,11 @@ class HfQuantizer(ABC):
             return key
         import re
 
+        for a, b in self.checkpoint_renames.items():
+            key = re.sub("|".join(a[::-1]), b, key)
         for k, v in renames.items():
             key = re.sub("|".join(v[::-1]), k, key)
+
         return key
 
     def weight_converter(
@@ -466,13 +469,13 @@ class HfQuantizer(ABC):
         operation = self.get_load_operation()
 
         if operation is None or not isinstance(transform, WeightConverter):
-            return transform
+            return transform, original_key
 
         operation = operation(self)
         param = transform._original_source_patterns[0].rpartition(".")[2]
         names = self.serialized_names.get(param)
         if names is None:
-            return transform
+            return transform, original_key
 
         sources = transform._original_source_patterns
         dequantize = getattr(self.quantization_config, "dequantize", False)

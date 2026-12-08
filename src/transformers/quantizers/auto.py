@@ -524,14 +524,6 @@ class MixQuantizationQuantizer(HfQuantizer):
         self.patterns = [(f"*{pattern.removesuffix('.*')}.*", patterns[pattern]) for pattern in order]
         self.compile_matcher()
 
-        # Each quantization format's `checkpoint_renames` as one regex too, with our names in order, for `rename_layer`
-        self.renamers = {}
-        for quantizer in self.all_quantizers:
-            names = quantizer.get_checkpoint_renames(model)
-            if quantizer.pre_quantized and names:
-                renamer = re.compile("|".join(f"(?P<p{i}>.*\\.{n.replace('*', '.*')})" for i, n in enumerate(names)))
-                self.renamers[quantizer] = (renamer, list(names.values()))
-
     def compile_matcher(self):
         """
         `self.patterns` as one regex, the first matching pattern wins. In `*P.*`, the dots around `P` are module
@@ -601,11 +593,8 @@ class MixQuantizationQuantizer(HfQuantizer):
         quantizer = self.get_quantizer(key)
         if not quantizer:
             return key
-        # renamer, ours = self.renamers.get(quantizer, (None, None))
-        # match = renamer.fullmatch(key) if renamer else None
         key = quantizer.rename_layer(key)
         return key
-        # return key if match is None else f"{key.rpartition('.')[0]}.{ours[int(match.lastgroup[1:])]}"
 
     def param_needs_quantization(self, model, param_name, **kwargs):
         quantizer = self.get_quantizer(param_name)
