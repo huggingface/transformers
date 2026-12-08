@@ -289,9 +289,11 @@ class AutoHfQuantizer:
 
             # A pattern is only pre-quantized if it was in the saved plan with a non-None config
             # (the checkpoint actually has quantized weights for its modules).
-            pattern_pre_quantized = (
-                pre_quantized and pre_quantized_patterns is not None and pattern in pre_quantized_patterns
-            )
+            # `pre_quantized_patterns=None` means "no user plan, use the global `pre_quantized` for all."
+            if pre_quantized_patterns is not None:
+                pattern_pre_quantized = pre_quantized and pattern in pre_quantized_patterns
+            else:
+                pattern_pre_quantized = pre_quantized
 
             # The config, from the saved dict: AutoRound's own when it loads the checkpoint
             attributes = loading.get(pattern) if pre_quantized else None

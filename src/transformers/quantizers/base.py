@@ -449,12 +449,12 @@ class HfQuantizer(ABC):
             return key
         import re
 
-        for k, v in renames.items():
-            key = re.sub("|".join(v[::-1]), k, key)
         if self.checkpoint_renames:
             patterns = sorted(self.checkpoint_renames, key=len, reverse=True)
             lookup = {p: self.checkpoint_renames[p] for p in patterns}
             key = re.sub("|".join(patterns), lambda m: lookup[m.group(0)], key)
+        for k, v in renames.items():
+            key = re.sub("|".join(v[::-1]), k, key)
 
         return key
 

@@ -1920,11 +1920,12 @@ def convert_and_load_state_dict_in_model(
                 new_converter, source_pattern = hf_quantizer.weight_converter(
                     new_converter, model, renamed_key, original_key
                 )
+                param_name_to_load[renamed_key] = new_converter
+                mapping = new_converter
             else:
                 new_converter = WeightConverter(original_key, renamed_key, [])
                 source_pattern = renamed_key
-
-            mapping = param_name_to_load.setdefault(renamed_key, new_converter)
+                mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 
             # 3. Handle dtype casting
             needs_quantization = mapping.quantization_operation is not None  # set by `weight_converter`
