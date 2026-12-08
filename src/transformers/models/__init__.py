@@ -375,6 +375,7 @@ if TYPE_CHECKING:
     from .nomic_bert import *
     from .nougat import *
     from .nystromformer import *
+    from .olmicro import *
     from .olmo import *
     from .olmo2 import *
     from .olmo3 import *

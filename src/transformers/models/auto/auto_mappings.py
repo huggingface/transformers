@@ -530,6 +530,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("nomic_bert", "NomicBertConfig"),
         ("nougat", "NougatConfig"),
         ("nystromformer", "NystromformerConfig"),
+        ("olmicro", "OlmicroConfig"),
         ("olmo", "OlmoConfig"),
         ("olmo2", "Olmo2Config"),
         ("olmo3", "Olmo3Config"),

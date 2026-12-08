@@ -1453,6 +1453,17 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming("ff0", "fc1"),
             WeightRenaming("ff1", "fc2"),
         ],
+        "olmicro": [
+            WeightConverter(
+                source_patterns=[
+                    "linear_attn.q_conv1d.weight",
+                    "linear_attn.k_conv1d.weight",
+                    "linear_attn.v_conv1d.weight",
+                ],
+                target_patterns="linear_attn.conv1d.weight",
+                operations=[Concatenate(dim=0)],
+            ),
+        ],
         "olmo_hybrid": [
             WeightRenaming("attention_layer_norm", "input_layernorm"),
             WeightRenaming("feedforward_layer_norm", "post_attention_layernorm"),

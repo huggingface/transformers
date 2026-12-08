@@ -883,6 +883,8 @@
         title: NomicBERT
       - local: model_doc/nystromformer
         title: Nyströmformer
+      - local: model_doc/olmicro
+        title: Olmicro
       - local: model_doc/olmo
         title: OLMo
       - local: model_doc/olmo2
