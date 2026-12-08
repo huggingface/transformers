@@ -24,6 +24,7 @@ from transformers import (
     AutoModelForMultimodalLM,
     AutoProcessor,
     Lfm3AudioConfig,
+    Lfm3AudioDepthDecoderForMaskedLM,
     Lfm3AudioForConditionalGeneration,
     Lfm3AudioModel,
     LogitsProcessor,
@@ -346,6 +347,42 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
         config.depth_decoder_config.dtype = torch.bfloat16
         model = Lfm3AudioForConditionalGeneration(config)
         self.assertEqual(model.depth_decoder.dtype, torch.bfloat16)
+
+    def test_depth_decoder_loss_num_items_in_batch(self):
+        config = self.model_tester.get_config().depth_decoder_config
+        model = Lfm3AudioDepthDecoderForMaskedLM(config).to(torch_device).eval()
+
+        def prepare_inputs(num_frames, num_learned):
+            input_ids = ids_tensor([num_frames, config.num_codebooks], config.codebook_size)
+            labels = input_ids.clone()
+            labels.flatten()[num_learned:] = -100
+            hidden_states = floats_tensor([num_frames, config.backbone_hidden_size])
+            return {"input_ids": input_ids, "backbone_last_hidden_state": hidden_states, "labels": labels}
+
+        def summed_loss(inputs):
+            logits = model(**inputs).logits.float()
+            return torch.nn.functional.cross_entropy(logits.flatten(0, 1), inputs["labels"].flatten(), reduction="sum")
+
+        first, second = prepare_inputs(2, 5), prepare_inputs(2, 4)
+        with torch.no_grad():
+            # no count: mean over the learned codes
+            torch.testing.assert_close(model(**first).loss, summed_loss(first) / 5)
+
+            # the count of a gradient accumulation group: the two losses add up to the mean over the group
+            count = torch.tensor(9.0, device=torch_device)
+            group_loss = model(**first, num_items_in_batch=count).loss + model(**second, num_items_in_batch=count).loss
+            torch.testing.assert_close(group_loss, (summed_loss(first) + summed_loss(second)) / 9)
+
+            # a group without learned codes, as `Trainer` counts it
+            empty = prepare_inputs(2, 0)
+            loss = model(**empty, num_items_in_batch=torch.tensor(0.0, device=torch_device)).loss
+            self.assertEqual(loss.item(), 0.0)
+
+            # a zero count falls back to the local one, which no half precision dtype rounds
+            many = prepare_inputs(65, 257)
+            zero = torch.tensor(0, dtype=torch.bfloat16, device=torch_device)
+            torch.testing.assert_close(model(**many, num_items_in_batch=zero).loss, model(**many).loss, rtol=0, atol=0)
+            torch.testing.assert_close(model(**many).loss, summed_loss(many) / 257)
 
     def test_live_transcription_budgets_fall_back_when_unset(self):
         config = self.model_tester.get_config()
