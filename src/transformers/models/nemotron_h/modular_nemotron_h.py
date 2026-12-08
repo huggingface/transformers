@@ -302,10 +302,16 @@ class NemotronHPreTrainedModel(PreTrainedModel):
         if isinstance(module, NemotronHMamba2Mixer):
             if module.dt_softplus_bias is not None:
                 init.zeros_(module.dt_softplus_bias)
-            A = torch.arange(1, self.config.mamba_num_heads + 1)
-            init.copy_(module.A_log, torch.log(A))
-            init.ones_(module.D)
-            # Avoid drawing new time steps for checkpoint-loaded parameters.
+            # Only re-initialise params that were NOT loaded from a checkpoint.
+            # `_is_hf_initialized` is set by `from_pretrained` on each loaded
+            # parameter; without this guard a post-load safety pass of
+            # `_init_weights` would overwrite checkpoint values of
+            # A_log / D / dt_bias with fresh random draws.
+            if not getattr(module.A_log, "_is_hf_initialized", False):
+                A = torch.arange(1, self.config.mamba_num_heads + 1)
+                init.copy_(module.A_log, torch.log(A))
+            if not getattr(module.D, "_is_hf_initialized", False):
+                init.ones_(module.D)
             if not getattr(module.dt_bias, "_is_hf_initialized", False):
                 dt = torch.exp(
                     torch.rand(self.config.mamba_num_heads)
@@ -315,7 +321,8 @@ class NemotronHPreTrainedModel(PreTrainedModel):
 
                 # # Inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
                 inv_dt = dt + torch.log(-torch.expm1(-dt))
-                init.copy_(module.dt_bias, inv_dt)
+                with torch.no_grad():
+                    init.copy_(module.dt_bias, inv_dt)
         elif isinstance(module, NemotronHTopkRouter):
             init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
             init.zeros_(module.e_score_correction_bias)
