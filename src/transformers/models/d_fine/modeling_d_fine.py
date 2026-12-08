@@ -1167,14 +1167,14 @@ class DFineDecoder(DFinePreTrainedModel):
         # hack implementation for iterative bounding box refinement and two-stage Deformable DETR
         self.bbox_embed = None
         self.class_embed = None
-        self.reg_scale = nn.Parameter(torch.tensor([config.reg_scale]), requires_grad=False)
+        self.reg_scale = nn.Buffer(torch.tensor([config.reg_scale]))
         self.max_num_bins = config.max_num_bins
         self.d_model = config.d_model
         self.layer_scale = config.layer_scale
         self.pre_bbox_head = DFineMLP(config.hidden_size, config.hidden_size, 4, 3)
         self.integral = DFineIntegral(config)
         self.num_head = config.decoder_attention_heads
-        self.up = nn.Parameter(torch.tensor([config.up]), requires_grad=False)
+        self.up = nn.Buffer(torch.tensor([config.up]))
         self.lqe_layers = nn.ModuleList([DFineLQE(config) for _ in range(config.decoder_layers)])
 
         # Initialize weights and apply final processing

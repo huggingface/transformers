@@ -151,7 +151,7 @@ class LagunaTopKRouter(nn.Module):
         self.num_experts = config.num_experts
         self.hidden_dim = config.hidden_size
         self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
-        self.e_score_correction_bias = nn.Parameter(torch.zeros(config.num_experts), requires_grad=False)
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(config.num_experts))
         self.router_logit_softcapping = config.moe_router_logit_softcapping
 
     def forward(
