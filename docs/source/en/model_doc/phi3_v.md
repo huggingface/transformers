@@ -13,17 +13,18 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2024-04-22 and contributed to Hugging Face Transformers on 2026-11-26.*
+*This model was published in HF papers on 2024-04-22 and contributed to Hugging Face Transformers on 2026-12-08.*
 
 # Phi-3-vision
 
 ## Overview
 
 Phi-3-vision is the multimodal member of the Phi-3 family by Microsoft, described in the
-[Phi-3 Technical Report](https://huggingface.co/papers/2404.14219). It covers
-[microsoft/Phi-3-vision-128k-instruct](https://huggingface.co/microsoft/Phi-3-vision-128k-instruct) and
-[microsoft/Phi-3.5-vision-instruct](https://huggingface.co/microsoft/Phi-3.5-vision-instruct). The
-[TIGER-Lab/VLM2Vec-Full](https://huggingface.co/TIGER-Lab/VLM2Vec-Full) embedding model loads with the same classes.
+[Phi-3 Technical Report](https://huggingface.co/papers/2404.14219). Supported checkpoints:
+
+- [microsoft/Phi-3-vision-128k-instruct](https://huggingface.co/microsoft/Phi-3-vision-128k-instruct)
+- [microsoft/Phi-3.5-vision-instruct](https://huggingface.co/microsoft/Phi-3.5-vision-instruct)
+- [TIGER-Lab/VLM2Vec-Full](https://huggingface.co/TIGER-Lab/VLM2Vec-Full), an embedding model with the same architecture
 
 ## Architecture
 
@@ -38,13 +39,12 @@ tokens into the language model.
 Put one `<|image|>` in the prompt per image, in the order of `images`, where the model cards use `<|image_1|>`, `<|image_2|>`, ...
 
 ```python
-import torch
 from transformers import AutoModelForImageTextToText, AutoProcessor
 from transformers.image_utils import load_image
 
 model_id = "microsoft/Phi-3.5-vision-instruct"
 processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto")
+model = AutoModelForImageTextToText.from_pretrained(model_id, device_map="auto")
 
 image = load_image("https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000039769.jpg")
 prompt = "<|user|>\n<|image|>\nWhat is shown in this image?<|end|>\n<|assistant|>\n"
