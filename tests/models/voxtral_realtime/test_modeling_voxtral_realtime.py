@@ -41,8 +41,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
 
 
 if is_datasets_available():

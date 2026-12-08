@@ -49,6 +49,7 @@ from transformers.testing_utils import (
 )
 from transformers.utils import WEIGHTS_NAME
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...model_tester_config import ModelTesterConfigMixin
@@ -57,8 +58,6 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
-    floats_tensor,
-    ids_tensor,
 )
 from ...test_processing_common import url_to_local_path
 

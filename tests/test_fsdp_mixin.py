@@ -619,6 +619,7 @@ def _test_fsdp2_expert_parallel_bf16_grads_impl(rank, config_class, config_dict)
 
     with _deterministic_init_model_dir(rank, config, dtype) as init_model_dir:
         reference = AutoModelForCausalLM.from_pretrained(init_model_dir, torch_dtype=dtype).to(device)
+        reference.train()
         reference_loss = reference(input_ids=input_ids, labels=input_ids, use_cache=False).loss
         reference_loss.backward()
         expected = {name: param.grad.float() for name, param in reference.named_parameters() if param.grad is not None}
@@ -629,6 +630,7 @@ def _test_fsdp2_expert_parallel_bf16_grads_impl(rank, config_class, config_dict)
             torch_dtype=dtype,
             distributed_config=DistributedConfig(fsdp_size=world_size, ep_size=2),
         )
+        model.train()
         dp_rank = model._device_mesh["fsdp"].get_local_rank()
         dp_group = model._device_mesh["fsdp"].get_group()
         rows = slice(dp_rank * BATCH_SIZE, (dp_rank + 1) * BATCH_SIZE)
