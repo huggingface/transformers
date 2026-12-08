@@ -43,6 +43,7 @@ from transformers.testing_utils import (
 )
 
 from ...distributed_testing_utils import run_distributed
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester

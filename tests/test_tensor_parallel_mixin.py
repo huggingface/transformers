@@ -54,6 +54,7 @@ TP_DISTRIBUTED_TEST_MODEL_TYPES = {
     "qwen3",
     "qwen2",
     "granite_swa",
+    "lfm3",
     # MoE
     "qwen4_exp_text",
     "qwen3_moe",
@@ -71,6 +72,7 @@ TP_DISTRIBUTED_TEST_MODEL_TYPES = {
     # VLM
     "glm4v_moe",
     "mllama",
+    "qwen3_vl",
     # ALM
     "qwen2_audio",
     "voxtral",
