@@ -450,7 +450,7 @@ class HfQuantizer(ABC):
         import re
 
         for a, b in self.checkpoint_renames.items():
-            key = re.sub("|".join(a[::-1]), b, key)
+            key = re.sub(a, b, key)
         for k, v in renames.items():
             key = re.sub("|".join(v[::-1]), k, key)
 

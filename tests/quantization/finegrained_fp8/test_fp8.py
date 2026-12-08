@@ -680,7 +680,9 @@ class FP8Ue8m0LoadingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             MixtralForCausalLM(config).save_pretrained(f"{tmp}/bf16")
             quantized = AutoModelForCausalLM.from_pretrained(
-                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(scale_fmt="ue8m0"), device_map="cpu"
+                f"{tmp}/bf16",
+                quantization_config=FineGrainedFP8Config(scale_fmt="ue8m0", prequantize=False),
+                device_map="cpu",
             )
             expected = {k: v.float() for k, v in quantized.state_dict().items() if k.endswith("scale_inv")}
             quantized.save_pretrained(f"{tmp}/fp8")
