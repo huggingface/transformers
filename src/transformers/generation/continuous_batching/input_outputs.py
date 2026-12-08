@@ -273,7 +273,7 @@ class ContinuousBatchingIOs:
         else:
             q_len = self.current_batch.num_q_tokens
             kv_len = self.current_batch.max_kv_read
-            b_size = min(self.current_batch.num_q_tokens, self.max_requests_per_batch)
+            b_size = self._get_num_sequences()
 
         # Reset the attributes part of the bulk input tensor in one kernel
         self._bulk_input_tensor[: self.static_inputs, : q_len + 1].zero_()
@@ -478,11 +478,10 @@ class ContinuousBatchingIOs:
                     self.true_read_sizes[i] = len(group_read_indices)
         # Otherwise, if the numpy block table is not a view of the block table tensor, copy the array into the tensor
         elif self.device.type != "cpu":
-            b_size = min(self.current_batch.num_q_tokens, self.max_requests_per_batch)
+            b_size = self._get_num_sequences()
             tensor_view = torch.from_numpy(self.numpy_block_table[:, :b_size])
             self.block_table[:, :b_size].copy_(tensor_view)
 
-    # TODO: is this needed?
     def _get_num_sequences(self) -> int:
         """Get the number of sequences for the current batch, accounting for padding if there is any."""
         if self.current_batch.is_padded:
