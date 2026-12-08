@@ -19,7 +19,7 @@ from unittest.mock import patch
 from transformers import AutoTokenizer, is_torch_available
 from transformers.testing_utils import require_torch, torch_device
 
-from ..test_modeling_common import ids_tensor
+from .._helpers import ids_tensor
 
 
 if is_torch_available():

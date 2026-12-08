@@ -93,7 +93,7 @@ from transformers import AutoModelForMaskedLM, AutoTokenizer, BitsAndBytesConfig
 
 quantization_config = BitsAndBytesConfig(
     load_in_4bit=True,
-    bnb_4bit_compute_dtype=torch.bfloat16
+    bnb_4bit_compute_dtype=torch.bfloat16,
     bnb_4bit_quant_type="nf4",  # or "fp4" for float 4-bit quantization
     bnb_4bit_use_double_quant=True,  # use double quantization for better performance
 )
