@@ -1834,13 +1834,17 @@ def _patch_randint(original):
 
 @register_patch("openvino", "torch.nn.functional.embedding_bag")
 def _patch_embedding_bag(original):
-    """Decompose the 2-D form of ``embedding_bag`` into a gather and a reduction.
+    """Decompose ``embedding_bag`` into a gather and a per-bag reduction.
 
     OV's CPU plugin cannot compile `aten._embedding_bag` at all — the graph converts, then
-    `compile_model` raises ``to_shape was called on a dynamic shape``. With one bag per row (a 2-D
-    `input` and no `offsets`), the op is just an embedding lookup reduced along the bag axis, which
-    OV handles. Anything else — explicit offsets, `include_last_offset`, `padding_idx`, `max_norm`
-    — falls back to the original and fails the same way it did before.
+    `compile_model` raises ``to_shape was called on a dynamic shape``. Its translator also rejects
+    `include_last_offset`, and its ``EmbeddingBagOffsets`` rejects empty bags. A translation can't take
+    over: the op returns 4 tensors, and the FX frontend indexes into the first one for ``getitem``.
+
+    With one bag per row (a 2-D `input`, no `offsets`), the op is an embedding lookup reduced along the
+    bag axis. With a 1-D `input` and `offsets` in `sum` mode, each index's bag is the running count of
+    bag starts, and the rows are summed into their bags with ``index_add`` (empty bags stay 0, like torch).
+    Anything else — `padding_idx`, `max_norm`, `mean` / `max` over offsets — falls back to the original.
     """
 
     def patch(
@@ -1856,8 +1860,9 @@ def _patch_embedding_bag(original):
         include_last_offset=False,
         padding_idx=None,
     ):
-        supported = input.dim() == 2 and offsets is None and max_norm is None and padding_idx is None
-        if not supported or include_last_offset or mode not in ("sum", "mean", "max"):
+        two_d = input.dim() == 2 and offsets is None and mode in ("sum", "mean", "max") and not include_last_offset
+        with_offsets = input.dim() == 1 and offsets is not None and mode == "sum"
+        if max_norm is not None or padding_idx is not None or not (two_d or with_offsets):
             return original(
                 input,
                 weight,
@@ -1873,11 +1878,22 @@ def _patch_embedding_bag(original):
             )
 
         embedded = torch.nn.functional.embedding(input, weight)
-        if mode == "sum":
-            if per_sample_weights is not None:
-                embedded = embedded * per_sample_weights.unsqueeze(-1).to(embedded.dtype)
-            return embedded.sum(dim=1)
-        return embedded.mean(dim=1) if mode == "mean" else embedded.amax(dim=1)
+        if per_sample_weights is not None:
+            embedded = embedded * per_sample_weights.unsqueeze(-1).to(embedded.dtype)
+        if two_d:
+            if mode == "sum":
+                return embedded.sum(dim=1)
+            return embedded.mean(dim=1) if mode == "mean" else embedded.amax(dim=1)
+
+        num_indices = input.shape[0]
+        num_bags = offsets.shape[0] - 1 if include_last_offset else offsets.shape[0]
+        # A 1 at each offset after the first, whose running sum is each index's bag. Indices past the last
+        # bag (from `include_last_offset`'s end offset on) go to an extra bag, and an offset equal to
+        # `num_indices` to an extra slot: both are sliced off.
+        starts = offsets[1:]
+        marks = torch.zeros(num_indices + 1, dtype=torch.long, device=input.device)
+        bags = marks.index_add(0, starts, torch.ones_like(starts)).cumsum(0)[:num_indices]
+        return embedded.new_zeros(num_bags + 1, embedded.shape[-1]).index_add(0, bags, embedded)[:num_bags]
 
     return patch
 

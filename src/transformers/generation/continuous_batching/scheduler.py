@@ -68,8 +68,8 @@ class Scheduler(ABC):
         requests should be processed in the current batch, considering the budgets and the scheduler's prioritization
         rules. The token_budget is the maximum number of tokens that can be processed in a batch, and the cache_budget
         is the maximum number of KV cache entries that can be read in a batch.
-        Returns the list of scheduled requests in their "FutureRequestState" form, a boolean indicating if the decode
-        fast path can be used, the total number of query tokens and the maximum number of kv tokens read."""
+        Returns the list of scheduled requests in their "FutureRequestState" form, a boolean indicating if the batch
+        uses the block table, the total number of query tokens and the maximum number of kv tokens read."""
 
     def has_pending_requests(self) -> bool:
         """Checks if there are requests ready to be processed."""
@@ -210,7 +210,7 @@ class Scheduler(ABC):
         scheduled_requests = []
         one_allocation_failed = False
         self.starved_requests = []
-        decode_fast_path = self.cache.max_blocks_per_request > 0  # zeroed at resolution when the path is unavailable
+        use_block_table = self.cache.max_blocks_per_request > 0  # zeroed when the block table is unavailable
         original_token_budget, original_cache_budget = token_budget, cache_budget
         request_budget = self.max_requests_per_batch
 
@@ -236,15 +236,15 @@ class Scheduler(ABC):
             # Account for token budget
             request_len = min(len(request_tokens), token_budget)
 
-            # This block checks cache budget: decode batches have infinite budget, but varlen batches don't, because KV
-            # cache is read through a fixed-sized index tensor. We keep track of the current budget in case the batch
-            # goes from decode to varlen
-            is_decode_eligible = request_len == 1 and state.position_offset < self.cache.max_decode_fast_path_length
+            # This block checks cache budget: batches using the block table have infinite budget, but others don't,
+            # because KV cache is read through a fixed-sized index tensor. We keep track of the current budget in case
+            # the batch stops using the block table
+            can_use_block_table = request_len == 1 and state.position_offset < self.cache.max_block_table_length
             read_cache_needed = state.current_len()
             if self.cache.read_cache_limit is not None:
                 read_cache_needed = min(read_cache_needed, self.cache.read_cache_limit)
-            # A request that would change the batch from decode to varlen is rejected if the cache budget is too low
-            if not (decode_fast_path and is_decode_eligible) and cache_budget < read_cache_needed:
+            # A request that would stop the batch from using the block table is rejected if the cache budget is too low
+            if not (use_block_table and can_use_block_table) and cache_budget < read_cache_needed:
                 continue
 
             # Final check before we schedule the request: can the cache handle it, or is the request starved?
@@ -260,8 +260,8 @@ class Scheduler(ABC):
             self._schedule_request(state, request_tokens, token_budget, request_ids_to_remove_from_waiting)
             request_len = len(state.tokens_to_process)  # it may change after scheduling
 
-            # The decode fast path is only used if the request is a single token and its length is less than the max blocks per request
-            decode_fast_path &= request_len == 1 and state.position_offset < self.cache.max_decode_fast_path_length
+            # For now, only decode batches use the block table: every request has a single token and fits in it
+            use_block_table &= request_len == 1 and state.position_offset < self.cache.max_block_table_length
 
             # Update the token and cache budgets
             token_budget -= request_len
@@ -284,12 +284,12 @@ class Scheduler(ABC):
                 request_ids_to_remove_from_waiting.add(req_id)
 
             # Early exit of the loop if we have no budget left
-            if token_budget == 0 or (cache_budget <= 0 and not decode_fast_path) or request_budget <= 0:
+            if token_budget == 0 or (cache_budget <= 0 and not use_block_table) or request_budget <= 0:
                 break
 
         num_q_tokens = original_token_budget - token_budget
         max_kv_read = original_cache_budget - cache_budget
-        return scheduled_requests, one_allocation_failed, decode_fast_path, num_q_tokens, max_kv_read
+        return scheduled_requests, one_allocation_failed, use_block_table, num_q_tokens, max_kv_read
 
     def _get_waiting_candidates(self) -> list[RequestState]:
         """Returns waiting requests in priority order. Since CPU-offloaded requests are cheaper to restore than fresh
@@ -344,7 +344,7 @@ class FIFOScheduler(Scheduler):
 
         candidates = priority_states + second_priority_states
         request_ids_to_remove_from_waiting = set()
-        scheduled_requests, one_allocation_failed, decode_fast_path, num_q_tokens, max_kv_read = (
+        scheduled_requests, one_allocation_failed, use_block_table, num_q_tokens, max_kv_read = (
             self._process_candidates(
                 candidates,
                 token_budget,
@@ -358,9 +358,9 @@ class FIFOScheduler(Scheduler):
 
         # If no requests were scheduled and the cache is full, we signal it by returning None
         if not scheduled_requests and one_allocation_failed:
-            return None, decode_fast_path, 0, 0
+            return None, use_block_table, 0, 0
 
-        return scheduled_requests, decode_fast_path, num_q_tokens, max_kv_read
+        return scheduled_requests, use_block_table, num_q_tokens, max_kv_read
 
 
 # FIXME: prioritize adding from waiting reqs before scheduling `RequestStatus.DECODING` when cache space allows it
@@ -395,7 +395,7 @@ class PrefillFirstScheduler(Scheduler):
 
         candidates = priority_states + second_priority_states
         request_ids_to_remove_from_waiting = set()
-        scheduled_requests, one_allocation_failed, decode_fast_path, num_q_tokens, max_kv_read = (
+        scheduled_requests, one_allocation_failed, use_block_table, num_q_tokens, max_kv_read = (
             self._process_candidates(
                 candidates,
                 token_budget,
@@ -409,9 +409,9 @@ class PrefillFirstScheduler(Scheduler):
 
         # If no requests were scheduled and the cache is full, we signal it by returning None
         if not scheduled_requests and one_allocation_failed:
-            return None, decode_fast_path, 0, 0
+            return None, use_block_table, 0, 0
 
-        return scheduled_requests, decode_fast_path, num_q_tokens, max_kv_read
+        return scheduled_requests, use_block_table, num_q_tokens, max_kv_read
 
 
 SCHEDULER_MAPPING = {
