@@ -564,13 +564,16 @@ class MixQuantizationQuantizer(HfQuantizer):
         """
         quantizer = self.get_quantizer(param_name)
         if quantizer is None:
-            return transform
+            return transform, original_key
         # TODO: The on-the-fly quantization will move to the load operations in #50386
         if not quantizer.pre_quantized:
             if quantizer.param_needs_quantization(model, param_name):
                 transform.quantization_operation = quantizer.get_quantize_ops()
-            return transform
-        return quantizer.weight_converter(transform, model, param_name, original_key)
+            return transform, original_key
+        result = quantizer.weight_converter(transform, model, param_name, original_key)
+        if isinstance(result, tuple):
+            return result
+        return result, original_key
 
     def rename_layer(self, key):
         """
