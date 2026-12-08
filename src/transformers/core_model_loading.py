@@ -1915,6 +1915,7 @@ def convert_and_load_state_dict_in_model(
             # If we enter here, we have a WeightConverter operation to perform
             if source_pattern is not None:
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
+                mapping = param_name_to_load.setdefault(renamed_key, new_converter)
             # Otherwise, only potential renaming
             elif new_converter := param_name_to_load.get(renamed_key) and hf_quantizer:
                 # non-quantized weight already has the weight there
