@@ -50,7 +50,7 @@ import time
 import weakref
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from safetensors import safe_open
@@ -165,8 +165,10 @@ class ExpertsOffloadStore:
         lookahead: int = 1,
         policy: str = "lru",
         pin_layers: int = 0,
+        reader=None,
     ):
         self.pin_layers = pin_layers  # the first layers keep all their experts: shallow routing predicts worst
+        self.reader = reader or PreadvReader()  # pluggable disk byte-mover; the default is preadv, see PreadvReader
         if policy not in ("lru", "lfu"):
             raise ValueError(f"Unknown expert cache policy {policy!r}: use 'lru' or 'lfu'")
         self.policy = policy
@@ -218,6 +220,8 @@ class ExpertsOffloadStore:
             "covered": self.covered,  # misses whose read the lookahead had already started
             "sync_seconds": self.sync_seconds,
             "wait_seconds": self.wait_seconds,
+            "read_bytes": self.reader.read_bytes,
+            "read_calls": self.reader.read_calls,
         }
 
     def reset_stats(self):
@@ -541,9 +545,48 @@ def _prefetch_to_mps_supported() -> bool:
         return False
 
 
-def _read_into(job) -> bool:
-    fd, address, size, offset = job
-    return os.preadv(fd, [memoryview((ctypes.c_char * size).from_address(address)).cast("B")], offset) == size
+class ReadJob(NamedTuple):
+    """One row to move: `nbytes` from `path` at byte `offset`, into the raw destination address `dest`."""
+
+    path: str
+    offset: int
+    nbytes: int
+    dest: int
+
+
+class PreadvReader:
+    """Default expert byte reader: `os.preadv` per row straight into the destination address (the syscall releases
+    the GIL). Fds are opened once, under a lock, then only positionally read, so it is safe to call from the io
+    threads and the MPS host thread at once.
+
+    This is the seam a faster reader plugs into: a crate doing O_DIRECT / io_uring on Linux (or F_NOCACHE on macOS)
+    implements the same `read_into(jobs)` and `read_bytes` / `read_calls`, and is passed as
+    `ExpertsOffloadStore(reader=...)` (or `apply_experts_offload(..., reader=...)`)."""
+
+    def __init__(self):
+        self._fds: dict[str, int] = {}
+        self._lock = threading.Lock()
+        self.read_bytes = 0
+        self.read_calls = 0
+
+    def _fd(self, path: str) -> int:
+        fd = self._fds.get(path)
+        if fd is None:
+            with self._lock:
+                fd = self._fds.get(path)  # another thread may have opened it while we waited
+                if fd is None:
+                    fd = self._fds[path] = os.open(path, os.O_RDONLY)
+        return fd
+
+    def read_into(self, jobs: list[ReadJob]) -> None:
+        total = 0
+        for path, offset, nbytes, dest in jobs:
+            buffer = memoryview((ctypes.c_char * nbytes).from_address(dest)).cast("B")
+            if os.preadv(self._fd(path), [buffer], offset) != nbytes:
+                raise OSError(f"short read of {nbytes} bytes from {path} at {offset}")
+            total += nbytes
+        self.read_calls += 1
+        self.read_bytes += total
 
 
 class _MPSHostRouter:
@@ -591,8 +634,8 @@ class _MPSHostRouter:
         self.counter = 0
         self.jobs = queue.SimpleQueue()
         self.buffers: dict[str, torch.Tensor] = {}  # layer -> routing buffer (int32, -1 = not landed)
-        self.files: dict[str, int] = {}  # path -> fd
-        self.layout: dict[tuple[str, str], tuple[int, int, int]] = {}  # (layer, param) -> (fd, base offset, row bytes)
+        self.files: dict = {}  # (path, "header") -> (data start, parsed header)
+        self.layout: dict[tuple[str, str], tuple[str, int, int]] = {}  # (layer, param) -> (path, base offset, row bytes)
         self.error = None
         threading.Thread(target=self._run, daemon=True, name="experts-offload-mps").start()
 
@@ -610,8 +653,7 @@ class _MPSHostRouter:
         for reader in self.store.readers[layer]:
             for param, _, dtype, key in reader.banks:
                 path = self.store.key_files[key]
-                if path not in self.files:
-                    self.files[path] = os.open(path, os.O_RDONLY)
+                if (path, "header") not in self.files:
                     with open(path, "rb") as f:
                         size = struct.unpack("<Q", f.read(8))[0]
                         self.files[(path, "header")] = (8 + size, json.loads(f.read(size)))
@@ -619,7 +661,8 @@ class _MPSHostRouter:
                 info = header[key]
                 rows = info["shape"][0]
                 row_bytes = (info["data_offsets"][1] - info["data_offsets"][0]) // rows
-                self.layout[(layer, param)] = (self.files[path], start + info["data_offsets"][0], row_bytes)
+                # (path, not fd): the pluggable reader owns its own fds (e.g. opened O_DIRECT), see PreadvReader
+                self.layout[(layer, param)] = (path, start + info["data_offsets"][0], row_bytes)
                 self.keys[(layer, param)] = (path, key)
 
     def guess(self, layer, hidden_states, top_k_index):
@@ -751,6 +794,7 @@ class _MPSHostRouter:
         # one chunk per bank and row to share. One call per bank leaves them a single chunk each (one missed expert):
         # 0.98 -> 0.66 ms per miss on an M5 (Qwen3.8, 12 GiB cache)
         plans = {}
+        jobs = []
         for param in pool.layout:
             if self.prefetch_to_mps:
                 path, key = self.keys[(layer, param)]
@@ -759,12 +803,15 @@ class _MPSHostRouter:
                 plan[key] = [slice(e, e + 1) for e in experts]
                 out[key] = [bank[slots[e] : slots[e] + 1] for e in experts]
             else:
-                fd, base, row_bytes = self.layout[(layer, param)]
-                for e in experts:
-                    if not _read_into(
-                        (fd, self._slot_address(pool, param, slots[e]), row_bytes, base + e * row_bytes)
-                    ):
-                        raise OSError(f"short read of expert {e} of {layer}")
+                # Fallback / Linux path: hand the rows to the pluggable reader, one preadv-shaped job each, filled
+                # straight into the slots' unified memory. A fast reader (O_DIRECT / io_uring) replaces only this.
+                path, base, row_bytes = self.layout[(layer, param)]
+                jobs += [
+                    ReadJob(path, base + e * row_bytes, row_bytes, self._slot_address(pool, param, slots[e]))
+                    for e in experts
+                ]
+        if jobs:
+            self.store.reader.read_into(jobs)
         for path, (plan, out) in plans.items():
             handle = self.handles.get(path)
             if handle is None:
