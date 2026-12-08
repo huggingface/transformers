@@ -47,24 +47,28 @@ from .configuration_gpt_neo import GPTNeoConfig
 logger = logging.get_logger(__name__)
 
 
+# Copied from transformers.models.gpt_neox.modeling_gpt_neox.eager_attention_forward
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
+    attention_mask: torch.Tensor,
     scaling: float,
-    dropout: float = 0.0,
-    **kwargs: Unpack[TransformersKwargs],
+    dropout: float | int = 0.0,
+    **kwargs,
 ):
-    # GPT-Neo does not scale the scores, so they are computed in fp32 to avoid overflow
-    attn_weights = torch.matmul(query.to(torch.float32), key.to(torch.float32).transpose(2, 3)) * scaling
+    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
+
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1).to(value.dtype)
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+
     attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
     attn_output = torch.matmul(attn_weights, value)
+
+    # Reshape outputs
     attn_output = attn_output.transpose(1, 2).contiguous()
 
     return attn_output, attn_weights
@@ -78,7 +82,6 @@ class GPTNeoSelfAttention(nn.Module):
         self.attention_type = attention_type
         self.sliding_window = config.window_size if attention_type == "local" else None
         self.attention_dropout = config.attention_dropout
-        self.resid_dropout = nn.Dropout(config.resid_dropout)
         self.is_causal = True
         self.layer_id = layer_id
 
@@ -132,7 +135,6 @@ class GPTNeoSelfAttention(nn.Module):
 
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         attn_output = self.out_proj(attn_output)
-        attn_output = self.resid_dropout(attn_output)
 
         return attn_output, attn_weights
 
@@ -192,6 +194,7 @@ class GPTNeoBlock(GradientCheckpointingLayer):
         inner_dim = config.intermediate_size if config.intermediate_size is not None else 4 * hidden_size
         self.ln_1 = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
         self.attn = GPTNeoAttention(config, layer_id)
+        self.post_attention_dropout = nn.Dropout(config.resid_dropout)
         self.ln_2 = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
         self.mlp = GPTNeoMLP(inner_dim, config)
 
@@ -215,7 +218,7 @@ class GPTNeoBlock(GradientCheckpointingLayer):
         )
 
         # residual connection
-        hidden_states = attn_output + residual
+        hidden_states = self.post_attention_dropout(attn_output) + residual
 
         residual = hidden_states
         hidden_states = self.ln_2(hidden_states)
