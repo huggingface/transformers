@@ -1181,11 +1181,6 @@ class MllamaForCausalLM(MllamaPreTrainedModel, GenerationMixin):
 
         self.post_init()
 
-    @property
-    def base_model(self) -> nn.Module:
-        # `base_model_prefix` is the prefix of the text weights in full Mllama checkpoints, not the decoder attribute
-        return self.model
-
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
