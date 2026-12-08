@@ -163,7 +163,6 @@ class Step3p7TextConfig(PreTrainedConfig):
     mlp_layer_types: list[str] | None = None
     layer_types: list[str] | None = None
     gating = True
-    use_bidirectional_attention = False
     moe_intermediate_size: int = 1280
     n_routed_experts: int = 288
     share_expert_dim: int = 1280
