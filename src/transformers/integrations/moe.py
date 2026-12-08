@@ -342,6 +342,8 @@ if is_torch_available():
         _grouped_mm_fallback_bwd,
         mutates_args=(),
         schema="(Tensor input, Tensor weight, Tensor offs, Tensor grad_output) -> (Tensor, Tensor)",
+        # It syncs on `offs`: CUDA graphs run it outside their capture
+        tags=(torch.Tag.cudagraph_unsafe,) if hasattr(torch.Tag, "cudagraph_unsafe") else (),
     )
     torch.library.register_fake(
         "transformers::grouped_mm_fallback_backward",
