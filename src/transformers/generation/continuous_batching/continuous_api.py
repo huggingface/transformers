@@ -550,7 +550,7 @@ class ContinuousBatchProcessor:
             scheduled_batch = self.scheduler.schedule_batch(self.max_batch_tokens, self.cache.max_tokens_read)
 
         # If the list of scheduled requests is empty, it means we have no requests to process anymore
-        if not scheduled_batch.requests:  # TODO: add scheduled_batch.is_empty
+        if scheduled_batch.is_empty:
             return False
         # If some active requests could not get new blocks, offload enough of them so it won't happen again next batch
         if self.scheduler.starved_requests:

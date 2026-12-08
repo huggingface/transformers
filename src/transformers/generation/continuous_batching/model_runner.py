@@ -357,14 +357,17 @@ class ModelRunner:
         # Each fake request has at most one page in cache, which limits the compute cost of prefill warmup
         past_length = min(max_kv_read, self.cb_config.page_size)
         with self._fake_batch(num_requests, status, num_q_tokens, past_length, use_block_table) as batch:
-            if len(batch) < num_requests:
+            if batch.is_empty:
                 logger.warning(
                     f"Failed to warm up: no blocks allocated for {num_requests = }, {num_q_tokens = }, {past_length = }."
                 )
                 return 0.0
 
+            # A varlen warmup reads max_kv_read tokens through the padding, not only the page its fake request holds
+            if is_varlen_batch:
+                batch.max_kv_read = max_kv_read
             # Always pad the inputs so that warmup always sizes the graph pool as large as it can be
-            self.maybe_pad_inputs(batch)
+            self.maybe_pad_inputs(batch, force_padding=True)
 
             # Actual warmup, in a try-except block since a failed warmup only degrades performance
             start = time.perf_counter()
