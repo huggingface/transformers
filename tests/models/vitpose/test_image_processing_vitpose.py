@@ -28,6 +28,7 @@ from ...test_image_processing_common import (
 
 if is_torch_available():
     import torch
+
     from transformers.models.vitpose.modeling_vitpose import VitPoseEstimatorOutput
 
 
@@ -218,6 +219,7 @@ class VitPoseImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         self._assert_tensors_equivalence(
             output_eager.pixel_values, output_compiled.pixel_values, atol=1e-4, rtol=1e-4, mean_atol=1e-5
         )
+
     def test_post_process_pose_estimation_target_sizes(self):
         """Testing the post-processing of pose estimation outputs with target sizes in correct shape."""
 
@@ -230,12 +232,12 @@ class VitPoseImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         # Test data: Non-square, swapping the width and height gives wrong answers
         height, width = 400, 300
         norm_boxes = [[[0.1, 0.2, 0.5, 0.4]]]
-        pixel_boxes = [[[0.1*width, 0.2*height, 0.5*width, 0.4*height]]]
+        pixel_boxes = [[[0.1 * width, 0.2 * height, 0.5 * width, 0.4 * height]]]
 
         for image_processing_class in self.image_processing_classes.values():
             image_processor = image_processing_class(**self.image_processor_dict)
             expected = image_processor.post_process_pose_estimation(outputs, boxes=pixel_boxes)
-            actual = image_processor.post_process_pose_estimation(outputs, boxes=norm_boxes, target_sizes=[(height, width)])
-
+            actual = image_processor.post_process_pose_estimation(
+                outputs, boxes=norm_boxes, target_sizes=[(height, width)]
+            )
             torch.testing.assert_close(actual[0][0]["keypoints"], expected[0][0]["keypoints"])
-            
