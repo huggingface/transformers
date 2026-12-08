@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import tempfile
 import unittest
 
 from transformers.models.mluke.tokenization_mluke import MLukeTokenizer
@@ -136,6 +137,30 @@ class MLukeTokenizerTest(TokenizerTesterMixin, unittest.TestCase):
         expected_tokens = ["<s>", "<ent>", "▁B", "e", "y", "on", "ce", "<ent>", "▁live", "s", "▁in", "<ent2>", "▁", "L", "o", "s", "▁A", "ng", "e", "le", "<ent2>", "▁s", ".", "</s>"]
         # fmt: on
         self.assertEqual(tokenizer.convert_ids_to_tokens(encoding["input_ids"]), expected_tokens)
+
+    def test_fairseq_special_and_word_token_ids_and_normalization(self):
+        tokenizer = self.get_tokenizer()
+        self.assertEqual(
+            {
+                t: tokenizer.convert_tokens_to_ids(t)
+                for t in ["<s>", "<pad>", "</s>", "<unk>", "<mask>", "<ent>", "<ent2>"]
+            },
+            {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 1001, "<ent>": 1002, "<ent2>": 1003},
+        )
+        self.assertEqual(tokenizer.vocab_size, 1002)
+        self.assertEqual(len(tokenizer), 1004)
+        self.assertEqual(tokenizer.encode("the", add_special_tokens=False), [tokenizer.convert_tokens_to_ids("▁the")])
+        self.assertEqual(tokenizer.convert_tokens_to_ids("▁the"), 6)
+        self.assertEqual(tokenizer.tokenize("lower   "), ["▁l", "ow", "er"])
+        self.assertNotIn("[MASK]", tokenizer.get_vocab())
+        self.assertNotEqual(tokenizer.tokenize("Tokyo [MASK] Japan"), ["▁Tokyo", "▁", "[MASK]", "▁", "Japan"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tokenizer.save_pretrained(tmpdir)
+            reloaded = self.tokenizer_class.from_pretrained(tmpdir)
+            self.assertEqual(reloaded.get_vocab(), tokenizer.get_vocab())
+            self.assertEqual(reloaded.tokenize("lower   "), ["▁l", "ow", "er"])
+            self.assertNotIn("[MASK]", reloaded.get_vocab())
 
     # def test_if_tokenize_single_text_raise_error_with_invalid_inputs(self):
     #     tokenizer = self.get_tokenizer()
@@ -619,3 +644,17 @@ class MLukeTokenizerIntegrationTests(unittest.TestCase):
         self.assertEqual(encoding["entity_position_ids"].shape, (1, 16, tokenizer.max_mention_length))
         self.assertEqual(encoding["entity_start_positions"].shape, (1, 16))
         self.assertEqual(encoding["entity_end_positions"].shape, (1, 16))
+
+    def test_mluke_base_matches_fairseq_ids_and_normalization(self):
+        tokenizer = self.tokenizer
+        self.assertEqual(
+            {
+                t: tokenizer.convert_tokens_to_ids(t)
+                for t in ["<s>", "<pad>", "</s>", "<unk>", "<mask>", "<ent>", "<ent2>"]
+            },
+            {"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3, "<mask>": 250001, "<ent>": 250002, "<ent2>": 250003},
+        )
+        self.assertEqual(tokenizer("Hello world")["input_ids"], [0, 35378, 8999, 2])
+        self.assertEqual(tokenizer.tokenize("Ｈｅｌｌｏ ｗｏｒｌｄ"), ["▁Hello", "▁world"])
+        self.assertEqual(tokenizer.tokenize("hello   "), ["▁hell", "o"])
+        self.assertEqual(tokenizer.tokenize("Tokyo [MASK] Japan"), ["▁Tokyo", "▁[", "MAS", "K", "]", "▁Japan"])
