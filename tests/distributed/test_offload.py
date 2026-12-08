@@ -126,6 +126,49 @@ class ExpertsOffloadTest(unittest.TestCase):
             self.assertGreater(store.hits, 0)
 
 
+@require_torch
+class ExpertByteReaderTest(unittest.TestCase):
+    """The pluggable disk byte-mover seam (for a fast O_DIRECT / io_uring reader): default `PreadvReader`."""
+
+    def test_preadv_reader_moves_rows_into_destinations(self):
+        import os
+
+        from transformers.distributed.offload import PreadvReader, ReadJob
+
+        data = bytes(range(64))
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(data)
+            path = f.name
+        try:
+            reader = PreadvReader()
+            row2 = torch.empty(8, dtype=torch.uint8)
+            row0 = torch.empty(8, dtype=torch.uint8)
+            # fills arbitrary destination addresses (here torch buffers' data_ptr), batched in one call
+            reader.read_into([ReadJob(path, 16, 8, row2.data_ptr()), ReadJob(path, 0, 8, row0.data_ptr())])
+            self.assertEqual(bytes(row2.tolist()), data[16:24])
+            self.assertEqual(bytes(row0.tolist()), data[0:8])
+            self.assertEqual(reader.read_calls, 1)
+            self.assertEqual(reader.read_bytes, 16)
+            scratch = torch.empty(8, dtype=torch.uint8)  # bound: its data_ptr must outlive the read
+            with self.assertRaises(OSError):  # only 4 bytes past offset 60
+                reader.read_into([ReadJob(path, 60, 8, scratch.data_ptr())])
+        finally:
+            os.unlink(path)
+
+    def test_store_defaults_to_preadv_and_accepts_a_custom_reader(self):
+        # Windows / fast readers are NOT bundled here -- they plug in via reader= (e.g. safetensors)
+        from transformers.distributed.offload import ExpertByteReader, ExpertsOffloadStore, PreadvReader
+
+        self.assertIsInstance(ExpertsOffloadStore("cpu", cache_bytes=1 << 20).reader, PreadvReader)
+
+        class CustomReader(ExpertByteReader):
+            def read_into(self, jobs):
+                pass
+
+        spy = CustomReader()
+        self.assertIs(ExpertsOffloadStore("cpu", cache_bytes=1 << 20, reader=spy).reader, spy)
+
+
 @require_torch_mps
 @require_kernels
 class MetalExpertsOffloadTest(unittest.TestCase):
