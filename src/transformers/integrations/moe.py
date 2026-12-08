@@ -239,6 +239,15 @@ def _grouped_mm_fallback(input: torch.Tensor, weight: torch.Tensor, offs: torch.
     Returns:
         `torch.Tensor`: Output of shape (S, output_dim).
     """
+    if input.is_cuda and torch.cuda.is_current_stream_capturing():
+        # A CUDA graph can't capture the sync on `offs`: gather each row's expert instead, as `batched_mm` does
+        rows = torch.arange(input.size(0), device=input.device, dtype=offs.dtype)
+        expert_ids = torch.searchsorted(offs, rows, right=True)
+        # Rows past the last offset (dropped tokens) stay zero, as in the loop
+        valid = expert_ids < weight.size(0)
+        output = torch.bmm(input.unsqueeze(1), weight[expert_ids.clamp(max=weight.size(0) - 1)]).squeeze(1)
+        return output.masked_fill(~valid.unsqueeze(-1), 0)
+
     output = torch.zeros(input.size(0), weight.size(2), device=input.device, dtype=input.dtype)  # (S, output_dim)
 
     start = 0
