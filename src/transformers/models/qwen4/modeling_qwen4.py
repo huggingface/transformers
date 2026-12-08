@@ -97,6 +97,7 @@ def prepare_compression_groups(
     attention_mask: torch.Tensor,
     group_size: int,
     tail: torch.Tensor | None = None,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Combine retained history with incoming valid tokens. The attention mask contains
@@ -164,6 +165,7 @@ def select_compression_indices(
     budget: int,
     group_size: int,
     include_tail: bool = True,
+    **kwargs: Unpack[TransformersKwargs],
 ) -> torch.Tensor:
     """
     Select causal groups, excluding incomplete groups from the top-k selection.
@@ -316,7 +318,7 @@ class Qwen4TextQSAIndexer(nn.Module):
         states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
 
         # Get pools and tails (of keys, cos, and sin) of size compress_ratio
-        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
 
         # Compress pools by mean -> norm -> (grouped) rope
         keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
@@ -335,7 +337,7 @@ class Qwen4TextQSAIndexer(nn.Module):
         scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
         scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
 
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size)
+        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size, **kwargs)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -1763,7 +1765,7 @@ class Qwen4Model(Qwen4PreTrainedModel):
                         current_pos, grid_thw, 1, spatial_merge_size, device=input_ids.device
                     )
                     llm_pos_ids_list.append(vision_position_ids)
-                    current_pos += max(grid_thw[1], grid_thw[2]) // spatial_merge_size
+                    current_pos = vision_position_ids.max() + 1
             llm_positions = torch.cat(llm_pos_ids_list, dim=1).reshape(3, -1)
             if attention_mask is not None:
                 position_ids[:, batch_idx, attention_mask[batch_idx].bool()] = llm_positions.to(position_ids.device)

@@ -62,6 +62,7 @@ from transformers.testing_utils import (
     require_rocm,
     require_torch_accelerator,
     require_torch_gpu,
+    require_torch_multi_accelerator,
     slow,
     torch_device,
 )
@@ -323,6 +324,29 @@ class TestHubKernels(MemoryCleanupTestCase):
 
         self.assertTrue(model.use_kernels)
         self.assertIs(first_act_fn.forward.__func__, type(first_act_fn).forward)  # not exchanged
+
+        del model
+
+    @require_torch_multi_accelerator
+    def test_from_pretrained_on_second_accelerator_by_index(self):
+        # https://github.com/huggingface/transformers/issues/51745
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map={"": 1}
+        )
+        self.assertTrue(model.use_kernels)
+        self.assertEqual(model.device, torch.device(torch_device, 1))
+
+        del model
+
+    def test_from_pretrained_with_offloaded_first_module_on_accelerator_by_index(self):
+        # https://github.com/huggingface/transformers/pull/51810
+        device_map = {"model.embed_tokens": "cpu", "model.layers": 0, "model.norm": 0, "lm_head": 0}
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map=device_map
+        )
+        first_rms_norm = model.model.layers[0].input_layernorm
+
+        self.assertIsNot(first_rms_norm._old_forward.__func__, type(first_rms_norm).forward)  # exchanged
 
         del model
 
