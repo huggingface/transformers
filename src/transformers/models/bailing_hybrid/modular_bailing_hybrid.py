@@ -32,7 +32,6 @@ from ...models.deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3Attention,
     DeepseekV3ForCausalLM,
     DeepseekV3MoE,
-    DeepseekV3RotaryEmbedding,
     DeepseekV3TopkRouter,
     apply_rotary_pos_emb_interleave,
 )
@@ -54,6 +53,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.output_capturing import OutputRecorder
+from ..llama.modeling_llama import LlamaRotaryEmbedding
 from ..mamba.modeling_mamba import causal_conv1d_forward
 
 
@@ -214,7 +214,7 @@ class BailingHybridRMSNormGated(Glm5NextTextRMSNormGated):
     pass
 
 
-class BailingHybridRotaryEmbedding(DeepseekV3RotaryEmbedding):
+class BailingHybridRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
@@ -413,6 +413,9 @@ class BailingHybridDeltaAttention(Glm5NextTextLinearAttention):
             all_outputs.append(chunked_attn_out)
             # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
             intermediate_recurrent_states = []
+            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
+            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
+                intermediate_recurrent_states.append(chunked_last_recurrent_state)
             last_recurrent_state = chunked_last_recurrent_state
             for i in range(num_intermediate_recurrent_states):
                 local_attn_out, last_recurrent_state = recurrent_kimi_delta_attention(

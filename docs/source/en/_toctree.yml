@@ -931,6 +931,10 @@
         title: Qwen3MoE
       - local: model_doc/qwen3_next
         title: Qwen3Next
+      - local: model_doc/qwen4
+        title: Qwen4
+      - local: model_doc/qwen4_moe
+        title: Qwen4 MoE
       - local: model_doc/qwen4_exp
         title: Qwen4-Exp
       - local: model_doc/rag
@@ -1191,6 +1195,8 @@
         title: CLAP
       - local: model_doc/cohere_asr
         title: Cohere ASR
+      - local: model_doc/cohere_asr_v2
+        title: Cohere ASR v2
       - local: model_doc/csm
         title: CSM
       - local: model_doc/dac
@@ -1221,6 +1227,8 @@
         title: Kyutai Speech-To-Text
       - local: model_doc/lasr
         title: LASR
+      - local: model_doc/liquid_codec
+        title: Liquid Codec
       - local: model_doc/mimi
         title: Mimi
       - local: model_doc/mms
@@ -1529,6 +1537,8 @@
         title: MM Grounding DINO
       - local: model_doc/molmo2
         title: Molmo2
+      - local: model_doc/molmo3
+        title: Molmo3
       - local: model_doc/musicflamingo
         title: MusicFlamingo
       - local: model_doc/neomme
@@ -1689,6 +1699,8 @@
         title: TimesFM
       - local: model_doc/timesfm2_5
         title: TimesFM2.5
+      - local: model_doc/weathernext2
+        title: WeatherNext 2
       title: Time series models
     title: Models
   - sections:

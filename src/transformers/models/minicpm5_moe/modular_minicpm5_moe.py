@@ -33,12 +33,11 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
     DeepseekV3MoE,
     DeepseekV3PreTrainedModel,
     DeepseekV3RMSNorm,
-    DeepseekV3RotaryEmbedding,
     DeepseekV3TopkRouter,
 )
 from ..glm4_moe.configuration_glm4_moe import Glm4MoeConfig
 from ..glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteDecoderLayer
-from ..llama.modeling_llama import LlamaAttention, apply_rotary_pos_emb, eager_attention_forward
+from ..llama.modeling_llama import LlamaAttention, LlamaRotaryEmbedding, apply_rotary_pos_emb, eager_attention_forward
 
 
 @auto_docstring(checkpoint="openbmb/MiniCPM5-15B-A2.5B")
@@ -238,7 +237,7 @@ class MiniCPM5MoePreTrainedModel(DeepseekV3PreTrainedModel):
     _keys_to_ignore_on_load_unexpected = AttributeError()
 
 
-class MiniCPM5MoeRotaryEmbedding(DeepseekV3RotaryEmbedding):
+class MiniCPM5MoeRotaryEmbedding(LlamaRotaryEmbedding):
     pass
 
 
