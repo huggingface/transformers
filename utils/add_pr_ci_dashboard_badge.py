@@ -59,10 +59,12 @@ def has_unmarked_badge_link(body, dashboard_url):
     """True when the dashboard link for this PR is in the body but its marker comments are not.
 
     An author who edits the badge block by hand can drop the markers and keep the link; adding a
-    second badge on top of it would duplicate it.
+    second badge on top of it would duplicate it. Both markers must survive for the block to be
+    rewritten in place: if only one is left, ``replace_marked_block`` can't match it, so the link is
+    treated as unmarked and left alone instead of being duplicated.
     """
     existing_body = body or ""
-    if BADGE_START in existing_body:
+    if BADGE_START in existing_body and BADGE_END in existing_body:
         return False
     return re.search(f"{re.escape(dashboard_url)}(?!\\d)", existing_body) is not None
 

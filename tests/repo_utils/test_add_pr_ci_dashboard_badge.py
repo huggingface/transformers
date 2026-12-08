@@ -121,6 +121,12 @@ class BadgeUpdateTest(unittest.TestCase):
         request = self.run_main(body, event={"action": "edited", "pull_request": {"number": 123}})
         request.assert_called_once_with("https://api.github.com/repos/test/repo/pulls/123", token="test")
 
+    def test_half_deleted_end_marker_does_not_duplicate_the_badge(self):
+        badge = render_ci_badge(f"{badge_mod.DASHBOARD_URL}?var-pr=123")
+        body = badge.replace(f"\n{badge_mod.BADGE_END}", "")
+        request = self.run_main(f"{body}\n\nDescription", event={"action": "edited", "pull_request": {"number": 123}})
+        request.assert_called_once_with("https://api.github.com/repos/test/repo/pulls/123", token="test")
+
     def test_link_to_another_pr_does_not_count_as_the_badge(self):
         body = f"Follow-up of [#1234]({badge_mod.DASHBOARD_URL}?var-pr=1234)"
         request = self.run_main(body, event={"action": "edited", "pull_request": {"number": 123}})
