@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from transformers.integrations.finegrained_fp8 import Fp8Dequantize
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -30,7 +29,7 @@ from transformers import (
     NVFP4Config,
 )
 from transformers.conversion_mapping import get_model_conversion_mapping
-from transformers.core_model_loading import WeightConverter
+from transformers.integrations.finegrained_fp8 import FP8Linear
 from transformers.quantizers.auto import (
     AutoHfQuantizer,
     MixQuantizationQuantizer,
@@ -214,23 +213,29 @@ class QuantizationPlanTest(unittest.TestCase):
             self.assertIsInstance(model.hf_quantizer, MixQuantizationQuantizer)
             # Layer 0 down_proj is plain Linear, no scale_inv
             layer0 = model.model.layers[0].mlp.down_proj
-            self.assertIsInstance(layer0, torch.nn.Linear)
+            self.assertIs(type(layer0), torch.nn.Linear)
             self.assertFalse(any("scale_inv" in n for n, _ in layer0.named_parameters()))
 
             # Save: layer 0 is bf16, rest is fp8
             model.save_pretrained(f"{tmp}/mixed")
 
-            # Second load: dequantize layer 1 instead
+            # Second load: both layers fp8, layer 1 with a different block size
             model2 = LlamaForCausalLM.from_pretrained(
                 f"{tmp}/mixed",
+                ignore_mismatched_sizes=True,
                 quantization_config={
-                    "layers.1.mlp.down_proj": FineGrainedFP8Config(dequantize=True),
+                    "layers.0.mlp.down_proj": FineGrainedFP8Config(),
+                    "layers.1.mlp.down_proj": FineGrainedFP8Config(weight_block_size=(32, 32)),
                     "*": FineGrainedFP8Config(),
                 },
             )
-            # Layer 1 down_proj is Linear after dequantizing, layer 0 is FP8Linear
-            layer1 = model2.model.layers[1].mlp.down_proj
-            self.assertIsInstance(layer1, torch.nn.Linear)
+            self.assertIs(type(model2.model.layers[0].mlp.down_proj), FP8Linear)
+            self.assertIs(type(model2.model.layers[1].mlp.down_proj), FP8Linear)
+            # Different block sizes produce different scale shapes
+            self.assertNotEqual(
+                model2.model.layers[0].mlp.down_proj.weight_scale_inv.shape,
+                model2.model.layers[1].mlp.down_proj.weight_scale_inv.shape,
+            )
 
     def test_mixed_plan_config_has_a_quant_method(self):
         # vLLM/SGLang, `trainer_utils` and `save_pretrained`'s "not serializable" error all read
