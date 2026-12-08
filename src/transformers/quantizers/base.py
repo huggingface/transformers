@@ -472,19 +472,15 @@ class HfQuantizer(ABC):
             return transform, original_key
 
         operation = operation(self)
-        param = transform._original_source_patterns[0].rpartition(".")[2]
-        names = self.serialized_names.get(param)
-        if names is None:
-            return transform, original_key
-
         sources = transform._original_source_patterns
         dequantize = getattr(self.quantization_config, "dequantize", False)
         if not dequantize:  # either deserialization or pass-through
-            sources = [source.removesuffix(param) + original_key for source in sources]
+            # sources = [source.replace(param, names) for source in sources]
             operations = [*transform.operations, operation]
             return transform.copy(sources, transform._original_target_patterns, operations=operations)
+        else:
+            operations = [operation, *transform.operations]
 
-        operations = [operation, *transform.operations]
         transform.operations = operations
         return transform, original_key
 

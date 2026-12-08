@@ -1870,8 +1870,6 @@ def convert_and_load_state_dict_in_model(
     if hasattr(hf_quantizer, "update_weight_conversions"):
         weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
 
-    # default_weight_converter = WeightRenaming if hf_quantizer is None else WeightConverter(load_operation)
-
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
     # When doing on-t-fly quantization, we also use sync loading to avoid worker threads loading full-precision
@@ -1916,7 +1914,7 @@ def convert_and_load_state_dict_in_model(
             if source_pattern is not None:
                 new_converter = deepcopy(pattern_to_converter[source_pattern])
             # Otherwise, only potential renaming
-            if new_converter := param_name_to_load.get(renamed_key):
+            elif new_converter := param_name_to_load.get(renamed_key) and hf_quantizer:
                 # non-quantized weight already has the weight there
                 # deserialize will copy the ocnverter here
                 new_converter, source_pattern = hf_quantizer.weight_converter(
@@ -1924,7 +1922,7 @@ def convert_and_load_state_dict_in_model(
                 )
             else:
                 new_converter = WeightConverter(original_key, renamed_key, [])
-                source_pattern = original_key
+                source_pattern = renamed_key
 
             mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 
