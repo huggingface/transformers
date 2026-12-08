@@ -37,6 +37,7 @@ from transformers.quantizers.auto import (
     get_hf_quantizer,
 )
 from transformers.quantizers.base import HfQuantizer
+from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
 from transformers.testing_utils import require_kernels, require_torch, require_torch_gpu, slow
 from transformers.utils import is_torch_available
 
@@ -188,17 +189,21 @@ class QuantizationPlanTest(unittest.TestCase):
         self.assertIsNot(plan.get_quantizer("model.layersa1"), layer_1)  # `.` is not any-char
         self.assertIsNot(plan.get_quantizer("model.layers.11.mlp.up_proj"), layer_1)
 
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
     def test_only_a_dequantizing_layer_folds_its_scales(self):
-        plan = AutoHfQuantizer.from_plan(
-            {"layers.0.mlp.down_proj": FineGrainedFP8Config(dequantize=True), "*": FineGrainedFP8Config()},
-            None,
-            pre_quantized=True,
-        )
         with tempfile.TemporaryDirectory() as tmp:
-            tiny_model = DeepseekV4ForCausalLM(DeepseekV4Config(**TINY_DEEPSEEK))
-            tiny_model.save_pretrained(tmp)
-            model = DeepseekV4ForCausalLM.from_pretrained(tmp, quantization_config=plan.quantization_config)
+            config = LlamaConfig(vocab_size=64, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4)
+            tiny = LlamaForCausalLM(config)
+            tiny.save_pretrained(tmp)
+            model = LlamaForCausalLM.from_pretrained(
+                tmp,
+                quantization_config={
+                    "layers.0.mlp.down_proj": FineGrainedFP8Config(dequantize=True),
+                    "*": FineGrainedFP8Config(),
+                },
+            )
         assert model
+        self.assertIsInstance(model.hf_quantizer, MixQuantizationQuantizer)
 
     def test_mixed_plan_config_has_a_quant_method(self):
         # vLLM/SGLang, `trainer_utils` and `save_pretrained`'s "not serializable" error all read
