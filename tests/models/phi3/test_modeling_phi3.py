@@ -76,7 +76,7 @@ if is_torch_available():
 
             while current_token != end_of_text_token and len(response_tokens) < max_seq_len:
                 result = model.forward(
-                    input_ids=torch.tensor([[current_token]], dtype=torch.long),
+                    input_ids=torch.tensor([[current_token]], dtype=torch.long, device=prompt_tokens.device),
                 )
                 current_token = torch.argmax(result[:, -1, :], dim=-1).item()
                 response_tokens.append(current_token)
@@ -203,7 +203,7 @@ class Phi3IntegrationTest(unittest.TestCase):
         torch.testing.assert_close(EXPECTED_OUTPUT, output[0, :2, :30], rtol=1e-4, atol=1e-4)
 
     def test_phi3_mini_4k_instruct_generation(self):
-        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-4k-instruct")
+        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-4k-instruct", device_map=torch_device)
         tokenizer = AutoTokenizer.from_pretrained("microsoft/phi-3-mini-4k-instruct")
 
         messages = [
@@ -213,7 +213,9 @@ class Phi3IntegrationTest(unittest.TestCase):
             },
             {"role": "user", "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"},
         ]
-        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(
+            torch_device
+        )
 
         outputs = model.generate(**inputs, max_new_tokens=32)
         output_text = tokenizer.batch_decode(outputs)
@@ -222,13 +224,14 @@ class Phi3IntegrationTest(unittest.TestCase):
             {
                 (None, None): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious and healthy ways. Here are some creative ideas to enjoy these"],
                 ("cuda", 8): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious ways. Here are some creative and healthy recipes for you"],
+                ("xpu", 5): ["<|system|> You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user.<|end|><|user|> Can you provide ways to eat combinations of bananas and dragonfruits?<|end|><|assistant|> Certainly! Bananas and dragonfruits can be combined in various delicious ways. Here are some ideas for incorporating these fruits into your"],
             }
         ).get_expectation()  # fmt: skip
 
         self.assertListEqual(output_text, EXPECTED_OUTPUT)
 
     def test_phi3_mini_4k_instruct_with_static_cache(self):
-        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-4k-instruct")
+        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-4k-instruct", device_map=torch_device)
         tokenizer = AutoTokenizer.from_pretrained("microsoft/phi-3-mini-4k-instruct")
 
         messages = [
@@ -238,7 +241,9 @@ class Phi3IntegrationTest(unittest.TestCase):
             },
             {"role": "user", "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"},
         ]
-        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(
+            torch_device
+        )
 
         response_tokens = Phi3MiniWithStaticCache.generate(model, inputs["input_ids"], 64)
 
@@ -277,7 +282,7 @@ class Phi3IntegrationTest(unittest.TestCase):
         torch.testing.assert_close(EXPECTED_OUTPUT, output[0, :2, :30], rtol=1e-4, atol=1e-4)
 
     def test_phi3_mini_128k_instruct_generation(self):
-        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-128k-instruct")
+        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-128k-instruct", device_map=torch_device)
         tokenizer = AutoTokenizer.from_pretrained("microsoft/phi-3-mini-128k-instruct")
 
         messages = [
@@ -287,7 +292,9 @@ class Phi3IntegrationTest(unittest.TestCase):
             },
             {"role": "user", "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"},
         ]
-        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(
+            torch_device
+        )
 
         outputs = model.generate(**inputs, max_new_tokens=32)
         output_text = tokenizer.batch_decode(outputs)
@@ -302,7 +309,7 @@ class Phi3IntegrationTest(unittest.TestCase):
         self.assertListEqual(output_text, EXPECTED_OUTPUT)
 
     def test_phi3_mini_128k_instruct_with_static_cache(self):
-        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-128k-instruct")
+        model = Phi3ForCausalLM.from_pretrained("microsoft/phi-3-mini-128k-instruct", device_map=torch_device)
         tokenizer = AutoTokenizer.from_pretrained("microsoft/phi-3-mini-128k-instruct")
 
         messages = [
@@ -312,7 +319,9 @@ class Phi3IntegrationTest(unittest.TestCase):
             },
             {"role": "user", "content": "Can you provide ways to eat combinations of bananas and dragonfruits?"},
         ]
-        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt")
+        inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt").to(
+            torch_device
+        )
 
         response_tokens = Phi3MiniWithStaticCache.generate(model, inputs["input_ids"], 64)
 
@@ -408,9 +417,12 @@ class Phi3IntegrationTest(unittest.TestCase):
         inputs = tokenizer(input_text, return_tensors="pt").to(device=torch_device)
         outputs = model.generate(**inputs, max_new_tokens=100)
         output_text = tokenizer.batch_decode(outputs[:, inputs.input_ids.shape[1] :], skip_special_tokens=True)
-        EXPECTED_OUTPUT = [
-            '1. Coq au Vin: Coq au Vin is a classic French dish that translates to "rooster in wine." The dish consists of chicken braised in red wine, typically Burgundy, along with mushrooms, onions, and sometimes bacon. The dish is known for its rich, savory flavor and tender chicken.\n\n            2. Boeuf Bourguignon: Boeuf Bourguignon is a hearty'
-        ]
+        EXPECTED_OUTPUT = Expectations(
+            {
+                (None, None): ['1. Coq au Vin: Coq au Vin is a classic French dish that translates to "rooster in wine." The dish consists of chicken braised in red wine, typically Burgundy, along with mushrooms, onions, and sometimes bacon. The dish is known for its rich, savory flavor and tender chicken.\n\n            2. Boeuf Bourguignon: Boeuf Bourguignon is a hearty'],
+                ("xpu", 5): ['1. Coq au Vin: Coq au Vin is a classic French dish that translates to "rooster in wine." The dish consists of chicken braised with wine, lardons, mushrooms, and garlic. It is a hearty and flavorful dish that is often served with potatoes or rice.\n\n            2. Boeuf Bourguignon: Boeuf Bourguignon is a traditional French beef stew that'],
+            }
+        ).get_expectation()  # fmt: skip
 
         self.assertListEqual(output_text, EXPECTED_OUTPUT)
 
@@ -429,6 +441,7 @@ class Phi3IntegrationTest(unittest.TestCase):
         expected_text_completions = Expectations(
             {
                 ("xpu", None): ["You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user. A 45-year-old patient with a 10-year history of type 2 diabetes mellitus, who is currently on metformin and a SGLT2 inhibitor, presents with a 2-year history"],
+                ("xpu", 5): ["You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user. I need a C++ class for a 3D graphics application that can handle a collection of 3D objects. The class should be called \"Scene\" and it should be able to store and"],
                 ("rocm", (9, 5)): ["You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user. A 45-year-old patient with a 10-year history of type 2 diabetes mellitus presents with a 2-year history of progressive, non-healing, and painful, 2.5 cm"],
                 ("cuda", None): ["You are a helpful digital assistant. Please provide safe, ethical and accurate information to the user. A 45-year-old patient with a 10-year history of type 2 diabetes mellitus, who is currently on metformin and a SGLT2 inhibitor, presents with a 2-year history"],
             }
