@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import math
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import torch
@@ -21,6 +20,7 @@ from huggingface_hub.dataclasses import strict
 from torch import nn
 
 from ... import initialization as init
+from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...masking_utils import (
@@ -30,7 +30,8 @@ from ...masking_utils import (
     create_sliding_window_causal_mask,
 )
 from ...modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, CausalLMOutputWithPast, MaskedLMOutput
-from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, slice_logits_to_keep
+from ...modeling_rope_utils import dynamic_rope_update
+from ...modeling_utils import slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import (
     TransformersKwargs,
@@ -45,19 +46,21 @@ from ..auto import AutoConfig, AutoModel
 from ..higgs_audio_v2.modeling_higgs_audio_v2 import HiggsAudioV2Embeddings
 from ..internvl.modeling_internvl import InternVLMultiModalProjector
 from ..lfm3.configuration_lfm3 import Lfm3Config
-from ..lfm3.modeling_lfm3 import Lfm3Attention, Lfm3DecoderLayer, Lfm3Model, Lfm3PreTrainedModel
-from ..liquid_codec.modeling_liquid_codec import LiquidCodecRotaryEmbedding
-from ..llama.modeling_llama import eager_attention_forward
+from ..lfm3.modeling_lfm3 import (
+    Lfm3Attention,
+    Lfm3DecoderLayer,
+    Lfm3Model,
+    Lfm3PreTrainedModel,
+    Lfm3RotaryEmbedding,
+)
 from ..nemotron_asr_streaming.modeling_nemotron_asr_streaming import (
     NemotronAsrStreamingEncoderCausalConv2D,
     NemotronAsrStreamingEncoderCausalConv2dCacheLayer,
-    NemotronAsrStreamingEncoderCausalConvPaddingCache,
     NemotronAsrStreamingEncoderModelOutput,
     NemotronAsrStreamingEncoderSubsamplingConv2D,
     NemotronAsrStreamingEncoderSubsamplingLayer,
     _mask_subsampled_frames,
 )
-from ..olmo.modeling_olmo import rotate_half
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
 from .generation_lfm3_audio import Lfm3AudioGenerationMixin
 
@@ -222,7 +225,8 @@ class Lfm3AudioConfig(PreTrainedConfig):
     interleaved_n_text (`int`, *optional*, defaults to 6):
         The number of text tokens of a block of an interleaved answer.
     interleaved_n_audio (`int`, *optional*, defaults to 12):
-        Speech frames per block of an interleaved answer; also encoder tokens per block of a live transcription.
+        The number of speech frames of a block of an interleaved answer; also the number of encoder tokens of a block
+        of a live transcription.
     maskgit_schedule (`list[int]`, *optional*):
         Codebooks revealed per depth decoder pass, summing to `num_codebooks`. Defaults to three equal passes.
     projector_hidden_act (`str`, *optional*, defaults to `"gelu"`):
@@ -286,8 +290,19 @@ class Lfm3AudioConfig(PreTrainedConfig):
             )
 
 
-class Lfm3AudioRotaryEmbedding(LiquidCodecRotaryEmbedding):
-    pass
+class Lfm3AudioRotaryEmbedding(Lfm3RotaryEmbedding):
+    @dynamic_rope_update
+    def forward(self, x, position_ids, layer_type):
+        inv_freq = getattr(self, f"{layer_type}_inv_freq")
+        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
+
+        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * attention_scaling
+        sin = emb.sin() * attention_scaling
+
+        # diff -> as the original depth decoder: cos / sin rounded to the model dtype, rotation in float32
+        return cos.to(x.dtype).float(), sin.to(x.dtype).float()
 
 
 class Lfm3AudioAttention(Lfm3Attention):
@@ -298,63 +313,19 @@ class Lfm3AudioDecoderLayer(Lfm3DecoderLayer):
     pass
 
 
-class Lfm3AudioEncoderAttention(Lfm3Attention):
-    """RoPE in the model dtype: the speech encoder is an LFM2 model in the original."""
+class Lfm3AudioEncoderRotaryEmbedding(Lfm3AudioRotaryEmbedding):
+    @dynamic_rope_update
+    def forward(self, x, position_ids, layer_type):
+        inv_freq = getattr(self, f"{layer_type}_inv_freq")
+        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
 
-    def rotate(self, query_states, key_states, cos, sin):
-        cos, sin = cos.unsqueeze(1).to(query_states.dtype), sin.unsqueeze(1).to(query_states.dtype)
-        query_states = (query_states * cos) + (rotate_half(query_states) * sin)
-        key_states = (key_states * cos) + (rotate_half(key_states) * sin)
-        return query_states, key_states
+        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * attention_scaling
+        sin = emb.sin() * attention_scaling
 
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_mask: torch.Tensor | None,
-        cache: Cache | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)
-
-        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-
-        query_states, key_states = self.rotate(query_states, key_states, *position_embeddings)
-
-        if cache is not None:
-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
-
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
-
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
-        )
-        if self.g_proj is not None:
-            attn_output = attn_output * torch.sigmoid(self.g_proj(hidden_states)).unsqueeze(-1)
-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
-        return attn_output, attn_weights
-
-
-class Lfm3AudioEncoderLayer(Lfm3DecoderLayer):
-    def __init__(self, config: Lfm3AudioAudioConfig, layer_idx: int):
-        super().__init__(config, layer_idx)
-        if self.is_attention_layer:
-            self.self_attn = Lfm3AudioEncoderAttention(config, layer_idx)
+        # diff -> RoPE in the model dtype: the speech encoder is an LFM2 model in the original
+        return cos.to(x.dtype), sin.to(x.dtype)
 
 
 @auto_docstring
@@ -364,7 +335,6 @@ class Lfm3AudioPreTrainedModel(Lfm3PreTrainedModel):
     input_modalities = ("audio", "text")
     _no_split_modules = [
         "Lfm3AudioDecoderLayer",
-        "Lfm3AudioEncoderLayer",
         "Lfm3AudioEncoderSubsamplingConv2D",
         "Lfm3AudioDepthDecoderModel",
     ]
@@ -388,7 +358,7 @@ class Lfm3AudioPreTrainedModel(Lfm3PreTrainedModel):
 class Lfm3AudioEncoderCausalConv2dCacheLayer(NemotronAsrStreamingEncoderCausalConv2dCacheLayer): ...
 
 
-class Lfm3AudioEncoderCausalConvPaddingCache(NemotronAsrStreamingEncoderCausalConvPaddingCache):
+class Lfm3AudioEncoderCausalConvPaddingCache:
     def __init__(self):
         self.layers: dict[str, Lfm3AudioEncoderCausalConv2dCacheLayer] = {}
 
@@ -436,7 +406,7 @@ class Lfm3AudioEncoderSubsamplingLayer(NemotronAsrStreamingEncoderSubsamplingLay
 class Lfm3AudioEncoderSubsamplingConv2D(NemotronAsrStreamingEncoderSubsamplingConv2D):
     def __init__(self, config: Lfm3AudioAudioConfig):
         super().__init__(config)
-        self.act_fn = nn.SiLU()
+        self.act_fn = ACT2FN["silu"]
         # a pointwise convolution in place of Nemotron's linear
         self.conv_out = nn.Conv1d(config.subsampling_out_hidden_size, config.hidden_size, kernel_size=1)
 
@@ -495,16 +465,10 @@ class Lfm3AudioAudioModel(Lfm3Model):
     config: Lfm3AudioAudioConfig
     main_input_name = "input_features"
     input_modalities = "audio"
-    _can_record_outputs = {
-        "hidden_states": Lfm3AudioEncoderLayer,
-        "attentions": Lfm3AudioEncoderAttention,
-    }
 
     def __init__(self, config: Lfm3AudioAudioConfig):
         super().__init__(config)
-        self.layers = nn.ModuleList(
-            [Lfm3AudioEncoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
-        )
+        self.rotary_emb = Lfm3AudioEncoderRotaryEmbedding(config=config)
         self.subsampling = Lfm3AudioEncoderSubsamplingConv2D(config)
 
         del self.padding_idx
@@ -708,7 +672,7 @@ class Lfm3AudioDepthDecoderHead(nn.Module):
 
     def forward(self, hidden_states: torch.FloatTensor) -> torch.FloatTensor:
         hidden_states = self.norm(hidden_states)
-        return torch.bmm(hidden_states.transpose(0, 1), self.weight.transpose(1, 2)).transpose(0, 1).contiguous()
+        return (hidden_states.transpose(0, 1) @ self.weight.transpose(1, 2)).transpose(0, 1).contiguous()
 
 
 @auto_docstring(
@@ -749,12 +713,8 @@ class Lfm3AudioDepthDecoderForMaskedLM(Lfm3AudioPreTrainedModel):
 
         loss = None
         if labels is not None:
-            loss = self.loss_function(
-                logits=logits,
-                labels=labels,
-                vocab_size=self.config.codebook_size,
-                num_items_in_batch=(labels != -100).sum().clamp(min=1),
-            )
+            kwargs.setdefault("num_items_in_batch", (labels != -100).sum().clamp(min=1))
+            loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.codebook_size, **kwargs)
 
         return MaskedLMOutput(
             loss=loss, logits=logits, hidden_states=outputs.hidden_states, attentions=outputs.attentions
@@ -861,6 +821,9 @@ class Lfm3AudioModel(Lfm3AudioPreTrainedModel):
         Returns:
             [`Lfm3AudioAudioModelOutput`], `pooler_output`: projected valid tokens of all clips, flattened.
         """
+        if self.audio_model is None:
+            raise ValueError("`input_features` need the speech encoder, which `audio_config=None` dropped")
+
         encoder_outputs = self.audio_model(
             input_features,
             input_features_mask=input_features_mask,
@@ -947,9 +910,6 @@ class Lfm3AudioModel(Lfm3AudioPreTrainedModel):
 
         audio_embeds = None
         if input_features is not None:
-            if self.audio_model is None:
-                raise ValueError("`input_features` need the speech encoder, which `audio_config=None` dropped")
-
             audio_embeds = self.get_audio_features(
                 input_features, input_features_mask, padding_cache, encoder_cache, return_dict=True
             ).pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)
@@ -1010,7 +970,7 @@ class Lfm3AudioForConditionalGeneration(Lfm3AudioPreTrainedModel, Lfm3AudioGener
 
         self.depth_decoder = None
         if config.depth_decoder_config is not None:
-            self.depth_decoder = Lfm3AudioDepthDecoderForMaskedLM._from_config(config.depth_decoder_config)
+            self.depth_decoder = Lfm3AudioDepthDecoderForMaskedLM(config.depth_decoder_config)
             self._tied_weights_keys = {
                 **self._tied_weights_keys,
                 "depth_decoder.head.weight": "depth_decoder.model.embed_tokens.weight",

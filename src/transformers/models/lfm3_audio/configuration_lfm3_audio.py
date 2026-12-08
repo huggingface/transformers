@@ -228,7 +228,8 @@ class Lfm3AudioConfig(PreTrainedConfig):
     interleaved_n_text (`int`, *optional*, defaults to 6):
         The number of text tokens of a block of an interleaved answer.
     interleaved_n_audio (`int`, *optional*, defaults to 12):
-        Speech frames per block of an interleaved answer; also encoder tokens per block of a live transcription.
+        The number of speech frames of a block of an interleaved answer; also the number of encoder tokens of a block
+        of a live transcription.
     maskgit_schedule (`list[int]`, *optional*):
         Codebooks revealed per depth decoder pass, summing to `num_codebooks`. Defaults to three equal passes.
     projector_hidden_act (`str`, *optional*, defaults to `"gelu"`):

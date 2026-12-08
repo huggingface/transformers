@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 from transformers import TokenizersBackend
 from transformers.processing_utils import ProcessingKwargs, ProcessorMixin
@@ -207,3 +211,51 @@ class ProcessorMixinTest(unittest.TestCase):
         with CaptureLogger(logger) as caplog:
             processor._merge_kwargs(text_kwargs={"unknown_kwarg": True})
         self.assertEqual(caplog.out, "")
+
+    def test_from_pretrained_audio_tokenizer_kwargs(self):
+        """Check that `audio_tokenizer_kwargs` reaches only the audio tokenizer and overrides forwarded kwargs."""
+        received_audio_kwargs = {}
+        received_subprocessor_kwargs = {}
+
+        class FakeAudioTokenizer:
+            @classmethod
+            def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+                received_audio_kwargs["path"] = pretrained_model_name_or_path
+                received_audio_kwargs.update(kwargs)
+                instance = cls()
+                instance.name_or_path = pretrained_model_name_or_path
+                return instance
+
+        class AudioTokenizerProcessor(ProcessorMixin):
+            def __init__(self, audio_tokenizer=None):
+                self.audio_tokenizer = audio_tokenizer
+
+            @classmethod
+            def _get_arguments_from_pretrained(cls, pretrained_model_name_or_path, processor_dict=None, **kwargs):
+                received_subprocessor_kwargs.update(kwargs)
+                return ()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = {
+                "audio_tokenizer": {
+                    "audio_tokenizer_class": "FakeAudioTokenizer",
+                    "audio_tokenizer_name_or_path": "dummy/codec",
+                }
+            }
+            with open(os.path.join(tmpdir, "processor_config.json"), "w", encoding="utf-8") as f:
+                json.dump(config, f)
+
+            with mock.patch.object(
+                AudioTokenizerProcessor, "get_possibly_dynamic_module", return_value=FakeAudioTokenizer
+            ):
+                processor = AudioTokenizerProcessor.from_pretrained(
+                    tmpdir,
+                    device_map="cpu",
+                    audio_tokenizer_kwargs={"encoder_config": None, "device_map": "auto"},
+                )
+
+        self.assertIsInstance(processor.audio_tokenizer, FakeAudioTokenizer)
+        self.assertEqual(received_audio_kwargs["path"], "dummy/codec")
+        self.assertIsNone(received_audio_kwargs["encoder_config"])
+        self.assertEqual(received_audio_kwargs["device_map"], "auto")
+        self.assertNotIn("audio_tokenizer_kwargs", received_subprocessor_kwargs)

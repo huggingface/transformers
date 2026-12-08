@@ -454,6 +454,7 @@ class Lfm3AudioIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         path = Path(__file__).parent.parent.parent / "fixtures/lfm3_audio/expected_results.json"
         with open(path, encoding="utf-8") as handle:
             cls.expected = json.load(handle)

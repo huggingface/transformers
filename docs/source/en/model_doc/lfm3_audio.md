@@ -24,17 +24,6 @@ LFM3-Audio is the speech-and-text model built on [LFM3](./lfm3.md) by [Liquid AI
 model reads speech through a Liquid speech encoder and writes speech as frames of 12 codebook codes through a depth
 decoder, alongside text. Speech frames are turned into audio by the [Liquid codec](./liquid_codec.md).
 
-## Architecture
-
-- **Speech encoder**: three stride-2 convolutions over the 128-bin log-mel spectrogram, then a causal 17-layer LFM3
-  model with a sliding attention window of 32 frames. Every 8 spectrogram frames (80 ms) become one language token.
-- **Language model**: LFM3, with the text head tied to the input embeddings.
-- **Speech output**: every frame is 12 codes at 12.5 Hz. Their embeddings are summed on the way in. On the way out a
-  depth decoder projects the language model's hidden state into one slot per codebook and a 3-layer bidirectional
-  LFM3 model fills the codebooks in a random order over 3 passes (MaskGIT): in training a random subset of each
-  frame's codebooks is hidden and predicted from the others.
-- **Codec**: the [Liquid codec](./liquid_codec.md), 12 codebooks of 2016 codes at 12.5 frames per second, 24 kHz.
-
 ## Transcription
 
 ```python
@@ -129,8 +118,8 @@ processor.save_audio(audio, "out/answer.wav")
 
 ## Batching
 
-A batch can mix outputs: pass one `generation_mode` per conversation. Pad prompts on the left. With `"text"`, the
-model may still switch to speech; to forbid it, pass
+A batch can mix outputs: pass one `generation_mode` per conversation. With `"text"`, the model may still switch to
+speech; to forbid it, pass
 `suppress_tokens=[model.config.audio_start_token_id, model.config.mixed_start_token_id]` to `generate`.
 
 ```python
@@ -271,35 +260,22 @@ print(f"text {outputs.text_loss.item():.3f}, speech {outputs.audio_loss.item():.
 
 ## Loading parts of the model
 
+Sub-modules can be omitted at load time by passing `None` for their config:
+
+- **Transcription only (no depth decoder):** `depth_decoder_config=None`
+- **Speech output only (no speech encoder):** `audio_config=None`
+- **Codec decoder only (no codec encoder):** `audio_tokenizer_kwargs={"encoder_config": None}`
+
 ```python
 from transformers import AutoModelForMultimodalLM, AutoProcessor
 
 model_id, revision = "LiquidAI/LFM3-Audio-2B", "refs/pr/26"
-
-# full model: speech encoder, LM and depth decoder
-model = AutoModelForMultimodalLM.from_pretrained(
-    model_id, revision=revision, device_map="auto"
-)
-print(f"{model.num_parameters() / 1e9:.2f}B")  # 1.98B
-# transcription only: no depth decoder
-asr_model = AutoModelForMultimodalLM.from_pretrained(
-    model_id, revision=revision, depth_decoder_config=None, device_map="auto"
-)
-print(f"{asr_model.num_parameters() / 1e9:.2f}B")  # 1.84B
-# speech output only: no speech encoder
 tts_model = AutoModelForMultimodalLM.from_pretrained(
     model_id, revision=revision, audio_config=None, device_map="auto"
 )
-print(f"{tts_model.num_parameters() / 1e9:.2f}B")  # 1.86B
-
-# full codec: encoder and decoder
-processor = AutoProcessor.from_pretrained(model_id, revision=revision, device_map="auto")
-print(f"{processor.audio_tokenizer.num_parameters() / 1e6:.1f}M")  # 73.6M
-# speech output only: codec decoder
 tts_processor = AutoProcessor.from_pretrained(
     model_id, revision=revision, device_map="auto", audio_tokenizer_kwargs={"encoder_config": None}
 )
-print(f"{tts_processor.audio_tokenizer.num_parameters() / 1e6:.1f}M")  # 36.4M
 ```
 
 ## Lfm3AudioConfig
