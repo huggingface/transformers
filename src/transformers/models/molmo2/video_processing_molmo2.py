@@ -44,8 +44,9 @@ class Molmo2VideoProcessorKwargs(VideosKwargs, total=False):
     max_fps (`int`, *optional*):
         Maximum sampling rate in frames per second for short videos.
     uint8_resize (`bool`, *optional*, defaults to `False`):
-        Whether to resize uint8 images with torchvision's uint8 kernel, which is much faster on CPU, instead of in
-        float as the model was trained. The two can differ by one level of a pixel value.
+        Whether to resize uint8 images with torchvision's uint8 kernel instead of the float32 kernel. The float32
+        kernel is significantly slower on the CPU but matches how Molmo2 was trained exactly, whereas the uint8 kernel
+        is faster but produces very slightly different results due to rounding differences.
     """
 
     patch_size: int
