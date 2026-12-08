@@ -35,8 +35,8 @@ from transformers.utils import (
     is_torch_available,
 )
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import floats_tensor
 
 
 if is_torch_available():
