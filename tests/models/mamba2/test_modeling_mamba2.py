@@ -332,24 +332,22 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
         with torch.no_grad():
             model = Mamba2Model(config).to(torch_device).eval()
             mixer = model.layers[0].mixer
-            # Alternate small and large time steps to exercise both bounds.
+            # Force time steps across both bounds.
             mixer.in_proj.weight[-config.num_heads :].zero_()
-            mixer.dt_bias[::2].fill_(-2.0)
-            mixer.dt_bias[1::2].fill_(2.0)
+            mixer.dt_bias.copy_(torch.linspace(-2.0, 2.0, config.num_heads, device=torch_device))
 
             full = model(input_ids, use_cache=True)
-            for suffix_length in (1, 3):
-                with self.subTest(suffix_length=suffix_length):
-                    prefix = model(input_ids[:, :-suffix_length], use_cache=True)
-                    prefix.cache.activate_past_recording(recurrent_states_to_keep=2)
-                    decoded = model(input_ids[:, -suffix_length:], cache=prefix.cache, use_cache=True)
+            cache = model(input_ids[:, :-4], use_cache=True).cache
+            cache.activate_past_recording(recurrent_states_to_keep=2)
+            for start, end in ((-4, -1), (-1, None)):
+                decoded = model(input_ids[:, start:end], cache=cache, use_cache=True)
 
-                    torch.testing.assert_close(
-                        decoded.last_hidden_state, full.last_hidden_state[:, -suffix_length:], atol=1e-3, rtol=1e-3
-                    )
-                    torch.testing.assert_close(
-                        decoded.cache.get_recurrent_state(0), full.cache.get_recurrent_state(0), atol=1e-3, rtol=1e-3
-                    )
+                torch.testing.assert_close(
+                    decoded.last_hidden_state, full.last_hidden_state[:, start:end], atol=1e-3, rtol=1e-3
+                )
+            torch.testing.assert_close(
+                cache.get_recurrent_state(0), full.cache.get_recurrent_state(0), atol=1e-3, rtol=1e-3
+            )
 
     def test_mamba2_initialization_with_time_step_limit(self):
         config = self.model_tester.get_config()
