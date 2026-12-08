@@ -687,10 +687,6 @@ class AutoImageProcessor:
                 feature_extractor_auto_map = config_dict["auto_map"]["AutoFeatureExtractor"]
                 image_processor_auto_map = feature_extractor_auto_map.replace("FeatureExtractor", "ImageProcessor")
 
-        # Backward compat: image processors saved with the removed vision `XXXFeatureExtractor` classes
-        if image_processor_type is not None and image_processor_type.endswith("FeatureExtractor"):
-            image_processor_type = image_processor_type.replace("FeatureExtractor", "ImageProcessor")
-
         # If not in image processor config, try the model config
         if image_processor_type is None:
             try:
@@ -716,6 +712,8 @@ class AutoImageProcessor:
         if image_processor_type is not None:
             is_legacy_fast = image_processor_type.endswith("Fast")
             base_class_name = image_processor_type[:-4] if is_legacy_fast else image_processor_type
+            # Backward compat: image processors saved with the removed vision `XXXFeatureExtractor` classes
+            base_class_name = base_class_name.replace("FeatureExtractor", "ImageProcessor")
 
         backend = _resolve_backend(backend_kwarg, use_fast, base_class_name)
 
