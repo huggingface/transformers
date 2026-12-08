@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import itertools
 import json
 import tempfile
@@ -318,6 +319,60 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
             for layer in cache.layers:
                 if getattr(layer, "keys", None) is not None:
                     self.assertLessEqual(layer.keys.shape[-2], encoder.config.sliding_window)
+
+    def test_rotary_embedding_dtype(self):
+        config = self.model_tester.get_config()
+        model = Lfm3AudioForConditionalGeneration(config).to(torch_device, torch.bfloat16)
+        hidden_states = torch.zeros(1, 3, 8, device=torch_device, dtype=torch.bfloat16)
+        position_ids = torch.arange(3, device=torch_device)[None]
+
+        # speech encoder: rotation in the model dtype. Depth decoder: in float32
+        rotary_emb = model.model.audio_model.rotary_emb
+        cos, _ = rotary_emb(hidden_states, position_ids, rotary_emb.layer_types[0])
+        self.assertEqual(cos.dtype, torch.bfloat16)
+        rotary_emb = model.depth_decoder.model.rotary_emb
+        cos, _ = rotary_emb(hidden_states, position_ids, rotary_emb.layer_types[0])
+        self.assertEqual(cos.dtype, torch.float32)
+
+    def test_depth_decoder_follows_its_config_dtype(self):
+        config = self.model_tester.get_config()
+        config.depth_decoder_config.dtype = torch.bfloat16
+        model = Lfm3AudioForConditionalGeneration(config)
+        self.assertEqual(model.depth_decoder.dtype, torch.bfloat16)
+
+    def test_loss_without_learned_items(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_speech()
+        model = Lfm3AudioForConditionalGeneration(config).to(torch_device).eval()
+        labels = torch.full_like(inputs_dict["input_ids"], -100)
+        audio_labels = torch.full_like(inputs_dict["audio_input_ids"], -100)
+        hidden_states = floats_tensor([2, config.depth_decoder_config.backbone_hidden_size])
+
+        # an unset count is the same as no count
+        for loss_kwargs in ({}, {"num_items_in_batch": None}, {"num_items_in_batch": 0}):
+            with torch.no_grad():
+                loss = model(**inputs_dict, labels=labels, **loss_kwargs).loss
+                depth_loss = model.depth_decoder(
+                    input_ids=inputs_dict["audio_input_ids"],
+                    backbone_last_hidden_state=hidden_states,
+                    labels=audio_labels,
+                    **loss_kwargs,
+                ).loss
+            self.assertEqual(loss.item(), 0.0)
+            self.assertEqual(depth_loss.item(), 0.0)
+
+    def test_live_transcription_budgets_fall_back_when_unset(self):
+        config = self.model_tester.get_config()
+        model = Lfm3AudioForConditionalGeneration(config)
+
+        for unset in (None, 0):
+            generation_config = copy.deepcopy(model.generation_config)
+            generation_config.max_new_tokens_per_audio_chunk = unset
+            generation_config.max_new_tokens_last_audio_chunk = unset
+            self.assertEqual(model._audio_chunk_generation_config(generation_config, False).max_new_tokens, 48)
+            self.assertEqual(model._audio_chunk_generation_config(generation_config, True).max_new_tokens, 96)
+
+        generation_config.max_new_tokens_per_audio_chunk = 3
+        self.assertEqual(model._audio_chunk_generation_config(generation_config, False).max_new_tokens, 3)
 
     def test_windowed_repetition_penalty(self):
         processor = Lfm3AudioWindowedRepetitionPenaltyLogitsProcessor(penalty=2.0, window=2)

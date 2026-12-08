@@ -291,6 +291,15 @@ class Lfm3AudioConfig(PreTrainedConfig):
 
 
 class Lfm3AudioRotaryEmbedding(Lfm3RotaryEmbedding):
+    def __init__(
+        self,
+        config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig,
+        device=None,
+        rotate_in_float32: bool = True,
+    ):
+        super().__init__(config, device)
+        self.rotate_in_float32 = rotate_in_float32
+
     @dynamic_rope_update
     def forward(self, x, position_ids, layer_type):
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
@@ -301,8 +310,12 @@ class Lfm3AudioRotaryEmbedding(Lfm3RotaryEmbedding):
         cos = emb.cos() * attention_scaling
         sin = emb.sin() * attention_scaling
 
-        # diff -> as the original depth decoder: cos / sin rounded to the model dtype, rotation in float32
-        return cos.to(x.dtype).float(), sin.to(x.dtype).float()
+        # diff -> as the original: cos / sin rounded to the model dtype. The depth decoder then rotates in float32,
+        # the speech encoder (an LFM2 model in the original) in the model dtype
+        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+        if self.rotate_in_float32:
+            cos, sin = cos.float(), sin.float()
+        return cos, sin
 
 
 class Lfm3AudioAttention(Lfm3Attention):
@@ -311,21 +324,6 @@ class Lfm3AudioAttention(Lfm3Attention):
 
 class Lfm3AudioDecoderLayer(Lfm3DecoderLayer):
     pass
-
-
-class Lfm3AudioEncoderRotaryEmbedding(Lfm3AudioRotaryEmbedding):
-    @dynamic_rope_update
-    def forward(self, x, position_ids, layer_type):
-        inv_freq = getattr(self, f"{layer_type}_inv_freq")
-        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
-
-        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * attention_scaling
-        sin = emb.sin() * attention_scaling
-
-        # diff -> RoPE in the model dtype: the speech encoder is an LFM2 model in the original
-        return cos.to(x.dtype), sin.to(x.dtype)
 
 
 @auto_docstring
@@ -468,7 +466,7 @@ class Lfm3AudioAudioModel(Lfm3Model):
 
     def __init__(self, config: Lfm3AudioAudioConfig):
         super().__init__(config)
-        self.rotary_emb = Lfm3AudioEncoderRotaryEmbedding(config=config)
+        self.rotary_emb = Lfm3AudioRotaryEmbedding(config=config, rotate_in_float32=False)
         self.subsampling = Lfm3AudioEncoderSubsamplingConv2D(config)
 
         del self.padding_idx
@@ -713,7 +711,9 @@ class Lfm3AudioDepthDecoderForMaskedLM(Lfm3AudioPreTrainedModel):
 
         loss = None
         if labels is not None:
-            kwargs.setdefault("num_items_in_batch", (labels != -100).sum().clamp(min=1))
+            # mean over learned codes, zero without any
+            if not kwargs.get("num_items_in_batch"):
+                kwargs["num_items_in_batch"] = (labels != -100).sum().clamp(min=1)
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.codebook_size, **kwargs)
 
         return MaskedLMOutput(
@@ -970,7 +970,7 @@ class Lfm3AudioForConditionalGeneration(Lfm3AudioPreTrainedModel, Lfm3AudioGener
 
         self.depth_decoder = None
         if config.depth_decoder_config is not None:
-            self.depth_decoder = Lfm3AudioDepthDecoderForMaskedLM(config.depth_decoder_config)
+            self.depth_decoder = Lfm3AudioDepthDecoderForMaskedLM._from_config(config.depth_decoder_config)
             self._tied_weights_keys = {
                 **self._tied_weights_keys,
                 "depth_decoder.head.weight": "depth_decoder.model.embed_tokens.weight",
@@ -1064,7 +1064,8 @@ class Lfm3AudioForConditionalGeneration(Lfm3AudioPreTrainedModel, Lfm3AudioGener
         if labels is not None:
             # mean over learned tokens, zero without any
             text_count = (labels[..., 1:] != -100).sum()
-            kwargs.setdefault("num_items_in_batch", text_count.clamp(min=1))
+            if not kwargs.get("num_items_in_batch"):
+                kwargs["num_items_in_batch"] = text_count.clamp(min=1)
             text_loss = self.loss_function(
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )

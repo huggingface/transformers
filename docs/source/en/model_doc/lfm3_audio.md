@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-19.*
+*This model was contributed to Hugging Face Transformers on 2026-12-08.*
 
 
 # LFM3-Audio
@@ -78,7 +78,7 @@ inputs = processor.apply_chat_template(
 
 outputs = model.generate(**inputs, max_new_tokens=256)
 audio = processor.decode(outputs.audio_sequences, outputs.audio_sequences_mask)
-processor.save_audio(audio, "out/tts.wav")
+processor.save_audio(audio, "tts.wav")
 ```
 
 ## Speech conversation
@@ -113,7 +113,7 @@ outputs = model.generate(**inputs, max_new_tokens=1024)
 text = processor.decode(outputs.sequences[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
 print(text)
 audio = processor.decode(outputs.audio_sequences, outputs.audio_sequences_mask)
-processor.save_audio(audio, "out/answer.wav")
+processor.save_audio(audio, "answer.wav")
 ```
 
 ## Batching
@@ -154,7 +154,7 @@ transcription = processor.decode(outputs.sequences[0, inputs["input_ids"].shape[
 print(transcription)
 # one waveform per speech segment: only the second row speaks
 audio = processor.decode(outputs.audio_sequences, outputs.audio_sequences_mask)
-processor.save_audio(audio, ["out/batched_speech.wav"])
+processor.save_audio(audio, ["batched_speech.wav"])
 ```
 
 ## Live transcription

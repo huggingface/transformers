@@ -64,7 +64,12 @@ from .generation_lfm3_audio import Lfm3AudioGenerationMixin
 
 
 class Lfm3AudioRotaryEmbedding(nn.Module):
-    def __init__(self, config: Lfm3AudioConfig, device=None):
+    def __init__(
+        self,
+        config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig,
+        device=None,
+        rotate_in_float32: bool = True,
+    ):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -81,6 +86,7 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
+        self.rotate_in_float32 = rotate_in_float32
 
     @staticmethod
     def compute_default_rope_parameters(
@@ -118,8 +124,12 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
         cos = emb.cos() * attention_scaling
         sin = emb.sin() * attention_scaling
 
-        # diff -> as the original depth decoder: cos / sin rounded to the model dtype, rotation in float32
-        return cos.to(x.dtype).float(), sin.to(x.dtype).float()
+        # diff -> as the original: cos / sin rounded to the model dtype. The depth decoder then rotates in float32,
+        # the speech encoder (an LFM2 model in the original) in the model dtype
+        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+        if self.rotate_in_float32:
+            cos, sin = cos.float(), sin.float()
+        return cos, sin
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -491,21 +501,6 @@ class Lfm3AudioDecoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class Lfm3AudioEncoderRotaryEmbedding(Lfm3AudioRotaryEmbedding):
-    @dynamic_rope_update
-    def forward(self, x, position_ids, layer_type):
-        inv_freq = getattr(self, f"{layer_type}_inv_freq")
-        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
-
-        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * attention_scaling
-        sin = emb.sin() * attention_scaling
-
-        # diff -> RoPE in the model dtype: the speech encoder is an LFM2 model in the original
-        return cos.to(x.dtype), sin.to(x.dtype)
-
-
 @auto_docstring
 class Lfm3AudioPreTrainedModel(PreTrainedModel):
     config: Lfm3AudioConfig
@@ -785,7 +780,7 @@ class Lfm3AudioAudioModel(Lfm3AudioPreTrainedModel):
         self.layers = nn.ModuleList(
             [Lfm3AudioDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.rotary_emb = Lfm3AudioEncoderRotaryEmbedding(config=config)
+        self.rotary_emb = Lfm3AudioRotaryEmbedding(config=config, rotate_in_float32=False)
         self.gradient_checkpointing = False
         self.embedding_norm = Lfm3AudioRMSNorm(config.hidden_size, eps=config.norm_eps)
         self.subsampling = Lfm3AudioEncoderSubsamplingConv2D(config)
@@ -1063,7 +1058,9 @@ class Lfm3AudioDepthDecoderForMaskedLM(Lfm3AudioPreTrainedModel):
 
         loss = None
         if labels is not None:
-            kwargs.setdefault("num_items_in_batch", (labels != -100).sum().clamp(min=1))
+            # mean over learned codes, zero without any
+            if not kwargs.get("num_items_in_batch"):
+                kwargs["num_items_in_batch"] = (labels != -100).sum().clamp(min=1)
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.codebook_size, **kwargs)
 
         return MaskedLMOutput(
@@ -1328,7 +1325,7 @@ class Lfm3AudioForConditionalGeneration(Lfm3AudioPreTrainedModel, Lfm3AudioGener
 
         self.depth_decoder = None
         if config.depth_decoder_config is not None:
-            self.depth_decoder = Lfm3AudioDepthDecoderForMaskedLM(config.depth_decoder_config)
+            self.depth_decoder = Lfm3AudioDepthDecoderForMaskedLM._from_config(config.depth_decoder_config)
             self._tied_weights_keys = {
                 **self._tied_weights_keys,
                 "depth_decoder.head.weight": "depth_decoder.model.embed_tokens.weight",
@@ -1422,7 +1419,8 @@ class Lfm3AudioForConditionalGeneration(Lfm3AudioPreTrainedModel, Lfm3AudioGener
         if labels is not None:
             # mean over learned tokens, zero without any
             text_count = (labels[..., 1:] != -100).sum()
-            kwargs.setdefault("num_items_in_batch", text_count.clamp(min=1))
+            if not kwargs.get("num_items_in_batch"):
+                kwargs["num_items_in_batch"] = text_count.clamp(min=1)
             text_loss = self.loss_function(
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )

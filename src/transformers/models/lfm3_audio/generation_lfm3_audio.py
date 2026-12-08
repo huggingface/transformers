@@ -386,10 +386,10 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
         ]
 
         if is_last:
-            max_new_tokens = getattr(generation_config, "max_new_tokens_last_audio_chunk", 96)
+            max_new_tokens = getattr(generation_config, "max_new_tokens_last_audio_chunk", None) or 96
             eos_token_ids = [text_end_token_id, *eos_token_ids]
         else:
-            max_new_tokens = getattr(generation_config, "max_new_tokens_per_audio_chunk", 48)
+            max_new_tokens = getattr(generation_config, "max_new_tokens_per_audio_chunk", None) or 48
             # can not end before the last chunk
             suppress_tokens = [*suppress_tokens, config.mixed_end_token_id, *eos_token_ids]
             eos_token_ids = [text_end_token_id]
