@@ -45,10 +45,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import ModelOutput
 
+from ..._helpers import floats_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...distributed_testing_utils import run_distributed
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...test_tensor_parallel_mixin import _test_tp_forward_impl
 from ...vlm_tester import VLMModelTest, VLMModelTester
