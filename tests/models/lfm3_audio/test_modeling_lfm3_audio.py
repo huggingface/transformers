@@ -320,19 +320,26 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
                 if getattr(layer, "keys", None) is not None:
                     self.assertLessEqual(layer.keys.shape[-2], encoder.config.sliding_window)
 
-    def test_rotary_embedding_dtype(self):
+    def test_rotary_embedding_precision(self):
         config = self.model_tester.get_config()
         model = Lfm3AudioForConditionalGeneration(config).to(torch_device, torch.bfloat16)
-        hidden_states = torch.zeros(1, 3, 8, device=torch_device, dtype=torch.bfloat16)
-        position_ids = torch.arange(3, device=torch_device)[None]
+        hidden_states = torch.zeros(1, 1, 8, device=torch_device, dtype=torch.bfloat16)
+        position_ids = torch.tensor([[3]], device=torch_device)
 
-        # speech encoder: rotation in the model dtype. Depth decoder: in float32
-        rotary_emb = model.model.audio_model.rotary_emb
-        cos, _ = rotary_emb(hidden_states, position_ids, rotary_emb.layer_types[0])
-        self.assertEqual(cos.dtype, torch.bfloat16)
-        rotary_emb = model.depth_decoder.model.rotary_emb
-        cos, _ = rotary_emb(hidden_states, position_ids, rotary_emb.layer_types[0])
-        self.assertEqual(cos.dtype, torch.float32)
+        # cos / sin rounded to the model dtype: the speech encoder keeps it, the depth decoder goes back to float32
+        for rotary_emb, dtype in (
+            (model.model.audio_model.rotary_emb, torch.bfloat16),
+            (model.depth_decoder.model.rotary_emb, torch.float32),
+        ):
+            layer_type = rotary_emb.layer_types[0]
+            angles = position_ids[..., None].float() * getattr(rotary_emb, f"{layer_type}_inv_freq").float()
+            angles = torch.cat((angles, angles), dim=-1)
+            self.assertFalse(torch.equal(angles.cos(), angles.cos().to(torch.bfloat16).float()))
+
+            cos, sin = rotary_emb(hidden_states, position_ids, layer_type)
+            self.assertEqual((cos.dtype, sin.dtype), (dtype, dtype))
+            torch.testing.assert_close(cos, angles.cos().to(torch.bfloat16).to(dtype), rtol=0, atol=0)
+            torch.testing.assert_close(sin, angles.sin().to(torch.bfloat16).to(dtype), rtol=0, atol=0)
 
     def test_depth_decoder_follows_its_config_dtype(self):
         config = self.model_tester.get_config()
@@ -348,7 +355,12 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
         hidden_states = floats_tensor([2, config.depth_decoder_config.backbone_hidden_size])
 
         # an unset count is the same as no count
-        for loss_kwargs in ({}, {"num_items_in_batch": None}, {"num_items_in_batch": 0}):
+        for loss_kwargs in (
+            {},
+            {"num_items_in_batch": None},
+            {"num_items_in_batch": 0},
+            {"num_items_in_batch": torch.tensor(0)},
+        ):
             with torch.no_grad():
                 loss = model(**inputs_dict, labels=labels, **loss_kwargs).loss
                 depth_loss = model.depth_decoder(
@@ -359,6 +371,38 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
                 ).loss
             self.assertEqual(loss.item(), 0.0)
             self.assertEqual(depth_loss.item(), 0.0)
+
+    def test_loss_with_num_items_in_batch(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_speech()
+        model = Lfm3AudioForConditionalGeneration(config).to(torch_device).eval()
+        labels = inputs_dict["input_ids"]
+        depth_inputs = {
+            "input_ids": inputs_dict["audio_input_ids"],
+            "backbone_last_hidden_state": floats_tensor([2, config.depth_decoder_config.backbone_hidden_size]),
+            "labels": inputs_dict["audio_input_ids"],
+        }
+        num_text, num_codes = labels.shape[1] - 1, depth_inputs["labels"].numel()
+
+        with torch.no_grad():
+            text_loss = model(**inputs_dict, labels=labels).text_loss
+            depth_loss = model.depth_decoder(**depth_inputs).loss
+
+            # twice the learned items: half the loss, as a number or as a tensor
+            for count_type in (int, torch.tensor):
+                halved = model(**inputs_dict, labels=labels, num_items_in_batch=count_type(2 * num_text)).text_loss
+                torch.testing.assert_close(halved, text_loss / 2)
+                halved = model.depth_decoder(**depth_inputs, num_items_in_batch=count_type(2 * num_codes)).loss
+                torch.testing.assert_close(halved, depth_loss / 2)
+
+            # a tensor count does not break graph capture
+            compiled = torch.compile(model.depth_decoder, fullgraph=True, backend="eager")
+            halved = compiled(**depth_inputs, num_items_in_batch=torch.tensor(2 * num_codes)).loss
+            torch.testing.assert_close(halved, depth_loss / 2)
+            compiled = torch.compile(model, fullgraph=True, backend="eager")
+            halved = compiled(
+                input_ids=labels, labels=labels, num_items_in_batch=torch.tensor(2 * num_text), use_cache=False
+            ).text_loss
+            self.assertTrue(torch.isfinite(halved))
 
     def test_live_transcription_budgets_fall_back_when_unset(self):
         config = self.model_tester.get_config()

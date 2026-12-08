@@ -1020,6 +1020,17 @@ class Lfm3AudioDepthDecoderHead(nn.Module):
         return (hidden_states.transpose(0, 1) @ self.weight.transpose(1, 2)).transpose(0, 1).contiguous()
 
 
+def _num_items_in_batch(
+    num_items_in_batch: torch.Tensor | int | None, num_learned: torch.Tensor
+) -> torch.Tensor | int:
+    """Loss denominator: the caller's `num_items_in_batch`, the number of learned items when it is unset or zero."""
+    num_learned = num_learned.clamp(min=1)
+    if isinstance(num_items_in_batch, torch.Tensor):
+        num_items_in_batch = num_items_in_batch.to(num_learned.device)
+        return torch.where(num_items_in_batch == 0, num_learned, num_items_in_batch)
+    return num_items_in_batch or num_learned
+
+
 @auto_docstring(
     custom_intro="""
     The LFM3-Audio depth decoder with its per-codebook heads, predicting the masked codebooks of a speech frame from
@@ -1059,8 +1070,9 @@ class Lfm3AudioDepthDecoderForMaskedLM(Lfm3AudioPreTrainedModel):
         loss = None
         if labels is not None:
             # mean over learned codes, zero without any
-            if not kwargs.get("num_items_in_batch"):
-                kwargs["num_items_in_batch"] = (labels != -100).sum().clamp(min=1)
+            kwargs["num_items_in_batch"] = _num_items_in_batch(
+                kwargs.get("num_items_in_batch"), (labels != -100).sum()
+            )
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.codebook_size, **kwargs)
 
         return MaskedLMOutput(
@@ -1419,8 +1431,7 @@ class Lfm3AudioForConditionalGeneration(Lfm3AudioPreTrainedModel, Lfm3AudioGener
         if labels is not None:
             # mean over learned tokens, zero without any
             text_count = (labels[..., 1:] != -100).sum()
-            if not kwargs.get("num_items_in_batch"):
-                kwargs["num_items_in_batch"] = text_count.clamp(min=1)
+            kwargs["num_items_in_batch"] = _num_items_in_batch(kwargs.get("num_items_in_batch"), text_count)
             text_loss = self.loss_function(
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
