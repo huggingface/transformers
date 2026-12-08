@@ -33,7 +33,7 @@ from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hu
 from ...integrations.accelerate import force_accelerate_hooks
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
-from ...utils import ModelOutput, auto_docstring
+from ...utils import ModelOutput, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.import_utils import (
     is_mambapy_available,
@@ -42,6 +42,9 @@ from ...utils.import_utils import (
     is_torchdynamo_exporting,
 )
 from .configuration_falcon_mamba import FalconMambaConfig
+
+
+logger = logging.get_logger(__name__)
 
 
 class FalconMambaWeightlessRMSNorm(torch.nn.Module):
@@ -798,8 +801,12 @@ class FalconMambaModel(FalconMambaPreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embeddings(input_ids)
 
-        if self.gradient_checkpointing and self.training and use_cache:
-            use_cache = False
+        if self.gradient_checkpointing and self.training:
+            if use_cache:
+                logger.warning_once(
+                    "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`..."
+                )
+                use_cache = False
 
         if use_cache and cache is None:
             cache = DynamicCache(config=self.config)

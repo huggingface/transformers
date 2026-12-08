@@ -1131,6 +1131,26 @@ class ModelTesterMixin(ExportTesterMixin):
             model = model_class(copy.deepcopy(config))
             self.assertTrue(model.is_activation_checkpointing)
 
+    def test_gradient_checkpointing_with_cache_warns(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+
+        for model_class in self.all_generative_model_classes:
+            if not model_class.supports_gradient_checkpointing:
+                continue
+
+            model = model_class(copy.deepcopy(config)).to(torch_device)
+            model.activation_checkpointing_enable()
+
+            logger = logging.get_logger("transformers")
+            inputs_dict["use_cache"] = True
+
+            with CaptureLogger(logger) as cl:
+                model(**inputs_dict)
+            self.assertIn(
+                "`use_cache=True` is incompatible with gradient checkpointing. Setting `use_cache=False`", cl.out
+            )
+            logger.warning_once.cache_clear()
+
     def test_gradient_checkpointing_enable_disable(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
 
