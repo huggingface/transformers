@@ -24,8 +24,6 @@ class BailingMoeConfig(Glm4MoeConfig):
     r"""
     n_group (`int`, *optional*, defaults to 8):
         Number of groups for routed experts.
-    topk_group (`int`, *optional*, defaults to 4):
-        Number of selected groups for each token.
     first_k_dense_replace (`int`, *optional*, defaults to 1):
         Number of dense layers in shallow layers(embed->dense->moe->moe...->lm_head).
                                                         \--k dense layers--/
