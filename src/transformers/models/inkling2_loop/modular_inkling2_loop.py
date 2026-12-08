@@ -386,6 +386,13 @@ class Inkling2LoopPreTrainedModel(Inkling2PreTrainedModel):
         "Inkling2LoopSlidingLoopDecoderLayer",
         "Inkling2LoopFullLoopDecoderLayer",
     ]
+    # Not quantized to avoid downcasting the inputs of the message gates
+    _keep_in_fp32_modules = [
+        "q_message_gate.down_proj",
+        "k_message_gate.down_proj",
+        "v_message_gate.down_proj",
+        "mlp_message_gate.down_proj",
+    ]
     _keep_in_fp32_modules_strict = [
         "e_score_correction_bias",
         "mlp.gate.weight",
