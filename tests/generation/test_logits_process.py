@@ -1196,6 +1196,29 @@ class LogitsProcessorTest(unittest.TestCase):
         greenlist_id = 1
         self.assertTrue((out[:, greenlist_id] == scores_wo_bias + watermark.bias).all())
 
+    def test_watermark_detector_none_bos_token_id(self):
+        """WatermarkDetector should not raise TypeError when model_config.bos_token_id is None (#51839).
+
+        Some model configs (e.g. OLMo, OLMoE) set bos_token_id=None. The BOS-stripping
+        logic added in #49496 compares input_ids against bos_token_id, which yields a plain
+        Python False instead of a tensor when bos_token_id is None; torch.any(False) then
+        raises TypeError.  Wrapping the check in ``if self.bos_token_id is not None:`` is
+        sufficient because the BOS strip is a convenience, not a correctness requirement.
+        """
+        from transformers import PretrainedConfig
+        from transformers.generation.configuration_utils import WatermarkingConfig
+        from transformers.generation.watermarking import WatermarkDetector
+
+        config = PretrainedConfig(vocab_size=100, bos_token_id=None)
+        watermarking_config = WatermarkingConfig(bias=2.0, context_width=1)
+        detector = WatermarkDetector(model_config=config, device="cpu", watermarking_config=watermarking_config)
+
+        # Input has no BOS token (bos_token_id is None, so nothing should be stripped).
+        input_ids = torch.tensor([[5, 17, 42, 9, 11, 7, 8, 10, 24, 3]])
+        result = detector(input_ids, return_dict=True)
+        self.assertIsNotNone(result.z_score)
+        self.assertEqual(result.z_score.shape, (1,))
+
     @parameterized.expand([(5, 3, 10000), (10, 5, 1000)])
     def test_synthidtext_watermarking_processor_bias_uniformity(self, ngram_len, num_layers, vocab_size):
         """Test SynthID watermarked distribution bias uniformity over iterations."""
