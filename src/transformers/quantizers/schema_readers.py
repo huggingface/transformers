@@ -39,6 +39,13 @@ MODELOPT_ALGOS = {
 # TODO: MiniMax M3's `moe_quant_algo` (its MoE layers' own algo), once it is supported
 
 
+def mix_plan(config: dict) -> dict | None:
+    """A saved `MixQuantizationConfig`: `{"quant_method": "mix", "plan": {...}}`."""
+    if config.get("quant_method") != "mix" or "plan" not in config:
+        return None
+    return config["plan"]
+
+
 def modelopt_plan(config: dict) -> dict | None:
     """
     ModelOpt's per-layer `quantized_layers`, or its single `quant_algo` for every layer. The layers it leaves out keep
@@ -62,7 +69,7 @@ def modelopt_plan(config: dict) -> dict | None:
 
 
 # Tried in order, the first plan wins.
-SCHEMA_READERS = [modelopt_plan]
+SCHEMA_READERS = [mix_plan, modelopt_plan]
 
 
 def read_quantization_schema(config: dict) -> dict | None:
