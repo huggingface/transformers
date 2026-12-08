@@ -180,7 +180,7 @@ def _get_modality_for_attribute(attribute_name: str) -> str:
     )
 
 
-def _pop_sub_processor_kwargs(kwargs: dict, names) -> dict[str, dict]:
+def _pop_sub_processor_kwargs(kwargs: dict, names: list[str]) -> dict[str, dict]:
     """
     Pop each `<name>_kwargs` from `kwargs`: options for that sub-processor only, beside the shared `kwargs`.
     """
