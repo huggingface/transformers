@@ -242,7 +242,8 @@ class HYV4Indexer(DeepseekV32Indexer):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
+        # Each query head reads the same keys; batch over examples without expanding keys across queries.
+        scores = torch.bmm(q.float().flatten(1, 2), k.float().transpose(1, 2)).unflatten(1, (seq_len, self.n_heads))
         scores = F.relu(scores)
 
         # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
