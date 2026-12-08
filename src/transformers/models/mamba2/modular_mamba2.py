@@ -322,8 +322,8 @@ def mamba2_scan_forward(
     recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0) if cache is not None else None
     A = -torch.exp(module.A_log.float())
     dt_bias = module.dt_bias
-    dt_softplus = not module.apply_time_step_limit
-    if module.apply_time_step_limit:
+    dt_softplus = module.dt_bias_zeros is None
+    if not dt_softplus:
         # The recurrent update kernel has no dt_limit argument.
         dt = F.softplus(dt.float() + dt_bias.float()).clamp(*module.time_step_limit)
         dt_bias = module.dt_bias_zeros  # Some kernel versions require a bias tensor.
@@ -511,9 +511,6 @@ class Mamba2Mixer(nn.Module):
         self.chunk_size = config.chunk_size
 
         self.time_step_limit = config.time_step_limit
-        self.apply_time_step_limit = self.time_step_limit is not None and (
-            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
-        )
         self.time_step_min = config.time_step_min
         self.time_step_max = config.time_step_max
         self.time_step_floor = config.time_step_floor
@@ -539,7 +536,12 @@ class Mamba2Mixer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
-        self.register_buffer("dt_bias_zeros", torch.zeros_like(self.dt_bias), persistent=False)
+        dt_bias_zeros = None
+        if self.time_step_limit is not None and (
+            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
+        ):
+            dt_bias_zeros = torch.zeros_like(self.dt_bias)
+        self.register_buffer("dt_bias_zeros", dt_bias_zeros, persistent=False)
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -558,6 +560,8 @@ class Mamba2Mixer(nn.Module):
 
     @torch.no_grad()
     def init_mamba2_weights(self):
+        if self.dt_bias_zeros is not None:
+            init.zeros_(self.dt_bias_zeros)
         A = torch.arange(1, self.num_heads + 1, device=self.A_log.device, dtype=torch.float32)
         init.copy_(self.A_log, torch.log(A))
         init.ones_(self.D)
@@ -674,11 +678,6 @@ class Mamba2PreTrainedModel(MambaPreTrainedModel):
     _no_split_modules = ["Mamba2Block"]
     _can_compile_fullgraph = True
     _can_record_outputs = {"hidden_states": Mamba2Block}
-
-    def _init_weights(self, module):
-        super()._init_weights(module)
-        if isinstance(module, Mamba2Mixer):
-            init.zeros_(module.dt_bias_zeros)
 
 
 class Mamba2Output(MambaOutput):

@@ -561,8 +561,8 @@ def mamba2_scan_forward(
     recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0) if cache is not None else None
     A = -torch.exp(module.A_log.float())
     dt_bias = module.dt_bias
-    dt_softplus = not module.apply_time_step_limit
-    if module.apply_time_step_limit:
+    dt_softplus = module.dt_bias_zeros is None
+    if not dt_softplus:
         # The recurrent update kernel has no dt_limit argument.
         dt = F.softplus(dt.float() + dt_bias.float()).clamp(*module.time_step_limit)
         dt_bias = module.dt_bias_zeros  # Some kernel versions require a bias tensor.
@@ -731,9 +731,6 @@ class GraniteMoeHybridMambaLayer(nn.Module):
         self.chunk_size = config.mamba_chunk_size
 
         self.time_step_limit = config.time_step_limit
-        self.apply_time_step_limit = self.time_step_limit is not None and (
-            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
-        )
 
         self.conv_dim = self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
         self.conv1d = nn.Conv1d(
@@ -754,7 +751,12 @@ class GraniteMoeHybridMambaLayer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
-        self.register_buffer("dt_bias_zeros", torch.zeros_like(self.dt_bias), persistent=False)
+        dt_bias_zeros = None
+        if self.time_step_limit is not None and (
+            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
+        ):
+            dt_bias_zeros = torch.zeros_like(self.dt_bias)
+        self.register_buffer("dt_bias_zeros", dt_bias_zeros, persistent=False)
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -1160,7 +1162,8 @@ class GraniteMoeHybridPreTrainedModel(PreTrainedModel):
         elif isinstance(module, GraniteMoeHybridTopKRouter):
             init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
         if isinstance(module, GraniteMoeHybridMambaLayer):
-            init.zeros_(module.dt_bias_zeros)
+            if module.dt_bias_zeros is not None:
+                init.zeros_(module.dt_bias_zeros)
             init.ones_(module.dt_bias)
             init.copy_(module.A_log, torch.log(torch.arange(1, module.num_heads + 1)))
             init.ones_(module.D)

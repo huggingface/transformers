@@ -446,8 +446,8 @@ def mamba2_scan_forward(
     recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0) if cache is not None else None
     A = -torch.exp(module.A_log.float())
     dt_bias = module.dt_bias
-    dt_softplus = not module.apply_time_step_limit
-    if module.apply_time_step_limit:
+    dt_softplus = module.dt_bias_zeros is None
+    if not dt_softplus:
         # The recurrent update kernel has no dt_limit argument.
         dt = F.softplus(dt.float() + dt_bias.float()).clamp(*module.time_step_limit)
         dt_bias = module.dt_bias_zeros  # Some kernel versions require a bias tensor.
@@ -611,9 +611,6 @@ class NemotronHMamba2Mixer(nn.Module):
         self.head_dim = config.mamba_head_dim
         self.chunk_size = config.chunk_size
         self.time_step_limit = config.time_step_limit
-        self.apply_time_step_limit = self.time_step_limit is not None and (
-            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
-        )
 
         self.conv_dim = self.intermediate_size + 2 * self.n_groups * self.ssm_state_size
 
@@ -636,7 +633,12 @@ class NemotronHMamba2Mixer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
-        self.register_buffer("dt_bias_zeros", torch.zeros_like(self.dt_bias), persistent=False)
+        dt_bias_zeros = None
+        if self.time_step_limit is not None and (
+            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
+        ):
+            dt_bias_zeros = torch.zeros_like(self.dt_bias)
+        self.register_buffer("dt_bias_zeros", dt_bias_zeros, persistent=False)
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -1125,7 +1127,8 @@ class NemotronHPreTrainedModel(PreTrainedModel):
         """Initialize the weights."""
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2Mixer):
-            init.zeros_(module.dt_bias_zeros)
+            if module.dt_bias_zeros is not None:
+                init.zeros_(module.dt_bias_zeros)
             # Only re-initialise params that were NOT loaded from a checkpoint.
             # `_is_hf_initialized` is set by `from_pretrained` on each loaded
             # parameter; without this guard a post-load safety pass of
