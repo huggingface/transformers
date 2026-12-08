@@ -74,6 +74,7 @@ from transformers.generation.continuous_batching.utils import (
     get_accelerator_graph_name,
     get_device_and_memory_breakdown,
 )
+from transformers.integrations.linear_attention_packed import conv1d_and_update_varlen
 from transformers.testing_utils import (
     Expectations,
     require_deterministic_for_xpu,
@@ -974,6 +975,46 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         the float32 recurrent state on a misaligned offset, so it is refused."""
         with self.assertRaisesRegex(ValueError, "Misaligned linear attention states"):
             _make_linear_allocator(layer_indices=[0], conv_dim=3, conv_kernel_size=2)
+
+    @parameterized.expand(
+        [
+            # (sequence lengths, whether each sequence has a cached state, conv kernel size)
+            ([3, 1, 5], [True, False, True], 2),
+            ([3, 1, 5], [True, True, False], 4),
+            ([1, 1, 1], [True, True, True], 4),  # decode tokens only
+            ([2, 6], [False, True], 7),  # sequences shorter than the kernel
+        ]
+    )
+    def test_conv1d_and_update_varlen(
+        self, lengths: list[int], has_previous: list[bool], conv_kernel_size: int
+    ) -> None:
+        """Each packed sequence is convolved after the state at its read index (the zero-filled read trash if it has
+        none), as if it was convolved alone. The last inputs it sees become its new cached state, at its write index,
+        and the other cached states, including the read trash, are kept."""
+        torch.manual_seed(0)
+        conv_dim, state_len, cache_size = 5, conv_kernel_size - 1, 6
+        weight, bias = torch.randn(conv_dim, conv_kernel_size), torch.randn(conv_dim)
+        # The cache is channels-last, and handed out as [cache_size, conv_dim, state_len] like the paged cache does
+        conv_state = torch.randn(cache_size, state_len, conv_dim).transpose(1, 2)
+        conv_state[0] = 0  # the read trash
+        old_conv_state = conv_state.clone()
+        write_index = torch.tensor([4, 1, 3][: len(lengths)])
+        read_index = torch.where(torch.tensor(has_previous), write_index, 0)
+        hidden_states = torch.randn(conv_dim, sum(lengths))
+        cu_seq_lens_q = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
+
+        out = conv1d_and_update_varlen(
+            hidden_states, weight, bias, conv_state, cu_seq_lens_q, read_index, write_index, "silu"
+        )
+
+        bounds = cu_seq_lens_q.tolist()
+        for i, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+            window = torch.cat([old_conv_state[read_index[i]], hidden_states[:, start:end]], dim=-1)
+            expected = torch.nn.functional.conv1d(window[None], weight[:, None], bias, groups=conv_dim)[0]
+            torch.testing.assert_close(out[:, start:end], torch.nn.functional.silu(expected))
+            torch.testing.assert_close(conv_state[write_index[i]], window[:, -state_len:])
+        untouched = [j for j in range(cache_size) if j not in write_index.tolist()]
+        torch.testing.assert_close(conv_state[untouched], old_conv_state[untouched])
 
     def test_generate_batch_under_inference_mode(self) -> None:
         """The background generation thread runs in the caller's `torch.inference_mode()`."""
