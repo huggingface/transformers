@@ -66,10 +66,10 @@ generation goes on, there are two dimensions that change:
 To solve this, we pad those dimensions to powers of 2, with a lower bound of q_padding_lower_bound query tokens (64 by
 default) and kv_padding_lower_bound KV tokens read from cache (1024 by default). For example, with the defaults, a
 query length of 20 is padded to 64 tokens and one of 100 to 128 tokens. Raising a lower bound means fewer unique graph
-signatures, but more padding for small batches. Since graphs take memory and time to create, we use an LRU cache with
-a fixed size to limit memory usage.
+signatures, but more padding for small batches. Graphs take memory and time to create, and are kept until
+`clear_graphs` is called.
 
-All defaults are stored in ContinuousBatchingConfig.resolve_sentinel_values().
+The padding defaults are the fields of ContinuousBatchingConfig, other defaults are in initialization.FALLBACK_DEFAULTS.
 
 There are two kinds of batches:
 - varlen batches, where requests can have any number of query tokens

@@ -1781,9 +1781,9 @@ class ContinuousBatchingConfig:
         block_size (`int | None`, *optional*):
             Deprecated in 5.17: now page_size is used instead.
         q_padding_interval_size (`int | None`, *optional*):
-            Deprecated in 5.27: now q_padding_lower_bound is used instead.
+            Deprecated in 5.27 and ignored: now q_padding_lower_bound is used instead.
         kv_padding_interval_size (`int | None`, *optional*):
-            Deprecated in 5.27: now kv_padding_lower_bound is used instead.
+            Deprecated in 5.27 and ignored: now kv_padding_lower_bound is used instead.
     """
 
     # The number of tokens stored inside a (full attention) page. A block storing the cache of N layers has N pages, one
@@ -1933,18 +1933,14 @@ class ContinuousBatchingConfig:
             self.page_size = self.block_size
         if self.q_padding_interval_size is not None:  # Deprecated in 5.27
             logger.warning(
-                "q_padding_interval_size is deprecated: please use q_padding_lower_bound instead. For backwards "
-                "compatibility, it will be used as q_padding_lower_bound: query tokens are padded to a power of 2 of "
-                "at least this value, not to a multiple of it. It no longer turns on CUDA graphs: use use_cuda_graph."
+                "q_padding_interval_size is deprecated and ignored: query tokens are now padded to a power of 2 of at "
+                "least q_padding_lower_bound. It no longer turns on CUDA graphs either: use use_cuda_graph."
             )
-            self.q_padding_lower_bound = self.q_padding_interval_size
         if self.kv_padding_interval_size is not None:  # Deprecated in 5.27
             logger.warning(
-                "kv_padding_interval_size is deprecated: please use kv_padding_lower_bound instead. For backwards "
-                "compatibility, it will be used as kv_padding_lower_bound: KV tokens are padded to a power of 2 of "
-                "at least this value, not to a multiple of it. It no longer turns on CUDA graphs: use use_cuda_graph."
+                "kv_padding_interval_size is deprecated and ignored: KV tokens are now padded to a power of 2 of at "
+                "least kv_padding_lower_bound. It no longer turns on CUDA graphs either: use use_cuda_graph."
             )
-            self.kv_padding_lower_bound = self.kv_padding_interval_size
 
     @property
     def cuda_graph_booleans(self) -> tuple[bool, bool]:

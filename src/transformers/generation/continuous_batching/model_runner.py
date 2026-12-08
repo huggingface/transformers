@@ -123,6 +123,8 @@ class ModelRunner:
         if use_block_table:
             max_kv_read = 0
         else:
+            # TODO: keep max_kv_read at 0 when it is 0, so that pure-prefill batches use the write-only fast path of
+            # cache.update instead of gathering kv_padding_lower_bound tokens in every layer
             max_kv_read = pad_to_pow2(max_kv_read, self.cache.max_tokens_read, self.cb_config.kv_padding_lower_bound)
         return num_q_tokens, max_kv_read, True
 
@@ -151,8 +153,9 @@ class ModelRunner:
         # have max_length_q == 1
         forward_fn, use_cuda_graph = self._get_forward_fn(is_varlen_batch=batch_data["max_length_q"] > 1)
         # A request with no query token, eg. one waiting to be forked, can make a batch run as a different kind than it
-        # was padded for. An unpadded batch never uses CUDA graphs, since its graph key does not cover its shapes
-        use_cuda_graph = use_cuda_graph and self.inputs_and_outputs.use_padding
+        # was padded for. An unpadded batch always runs eagerly, since its shapes would trigger captures or recompiles
+        if not self.inputs_and_outputs.use_padding:
+            forward_fn, use_cuda_graph = self._forward_process_and_sample, False
 
         # If we are not using CUDA graphs, we perform the generation step and return
         if not use_cuda_graph:
@@ -364,7 +367,8 @@ class ModelRunner:
             )
 
             # Actual warmup, in a try-except block since a failed warmup only degrades performance. The batch is always
-            # padded, so that a varlen warmup that only sizes the graph pool still reads the whole KV
+            # padded, so that a varlen warmup that only sizes the graph pool reads max_kv_read tokens, not only the page
+            # its fake request holds
             start = time.perf_counter()
             try:
                 self.inputs_and_outputs.prepare_batch_tensors(
