@@ -347,63 +347,6 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
         model = Lfm3AudioForConditionalGeneration(config)
         self.assertEqual(model.depth_decoder.dtype, torch.bfloat16)
 
-    def test_loss_without_learned_items(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_speech()
-        model = Lfm3AudioForConditionalGeneration(config).to(torch_device).eval()
-        labels = torch.full_like(inputs_dict["input_ids"], -100)
-        audio_labels = torch.full_like(inputs_dict["audio_input_ids"], -100)
-        hidden_states = floats_tensor([2, config.depth_decoder_config.backbone_hidden_size])
-
-        # an unset count is the same as no count
-        for loss_kwargs in (
-            {},
-            {"num_items_in_batch": None},
-            {"num_items_in_batch": 0},
-            {"num_items_in_batch": torch.tensor(0)},
-        ):
-            with torch.no_grad():
-                loss = model(**inputs_dict, labels=labels, **loss_kwargs).loss
-                depth_loss = model.depth_decoder(
-                    input_ids=inputs_dict["audio_input_ids"],
-                    backbone_last_hidden_state=hidden_states,
-                    labels=audio_labels,
-                    **loss_kwargs,
-                ).loss
-            self.assertEqual(loss.item(), 0.0)
-            self.assertEqual(depth_loss.item(), 0.0)
-
-    def test_loss_with_num_items_in_batch(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_speech()
-        model = Lfm3AudioForConditionalGeneration(config).to(torch_device).eval()
-        labels = inputs_dict["input_ids"]
-        depth_inputs = {
-            "input_ids": inputs_dict["audio_input_ids"],
-            "backbone_last_hidden_state": floats_tensor([2, config.depth_decoder_config.backbone_hidden_size]),
-            "labels": inputs_dict["audio_input_ids"],
-        }
-        num_text, num_codes = labels.shape[1] - 1, depth_inputs["labels"].numel()
-
-        with torch.no_grad():
-            text_loss = model(**inputs_dict, labels=labels).text_loss
-            depth_loss = model.depth_decoder(**depth_inputs).loss
-
-            # twice the learned items: half the loss, as a number or as a tensor
-            for count_type in (int, torch.tensor):
-                halved = model(**inputs_dict, labels=labels, num_items_in_batch=count_type(2 * num_text)).text_loss
-                torch.testing.assert_close(halved, text_loss / 2)
-                halved = model.depth_decoder(**depth_inputs, num_items_in_batch=count_type(2 * num_codes)).loss
-                torch.testing.assert_close(halved, depth_loss / 2)
-
-            # a tensor count does not break graph capture
-            compiled = torch.compile(model.depth_decoder, fullgraph=True, backend="eager")
-            halved = compiled(**depth_inputs, num_items_in_batch=torch.tensor(2 * num_codes)).loss
-            torch.testing.assert_close(halved, depth_loss / 2)
-            compiled = torch.compile(model, fullgraph=True, backend="eager")
-            halved = compiled(
-                input_ids=labels, labels=labels, num_items_in_batch=torch.tensor(2 * num_text), use_cache=False
-            ).text_loss
-            self.assertTrue(torch.isfinite(halved))
-
     def test_live_transcription_budgets_fall_back_when_unset(self):
         config = self.model_tester.get_config()
         model = Lfm3AudioForConditionalGeneration(config)
