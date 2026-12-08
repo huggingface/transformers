@@ -460,7 +460,12 @@ class HfQuantizer(ABC):
         return key
 
     def weight_converter(
-        self, transform: "WeightTransform", model: "PreTrainedModel", param_name: str, original_key: str
+        self,
+        transform: "WeightTransform",
+        model: "PreTrainedModel",
+        param_name: str,
+        source_pattern: str,
+        original_key: str,
     ) -> "WeightTransform":
         """
         `transform`, with this format's load op and serialized sources.
@@ -472,22 +477,35 @@ class HfQuantizer(ABC):
         if not self.pre_quantized:
             if self.param_needs_quantization(model, param_name):
                 transform.quantization_operation = self.get_quantize_ops()
-            return transform, original_key
+            return transform, source_pattern
         operation = self.get_load_operation()
 
         if operation is None or not isinstance(transform, WeightConverter):
-            return transform, original_key
+            return transform, source_pattern
 
         operation = operation(self)
         dequantize = getattr(self.quantization_config, "dequantize", False)
         if not dequantize:  # either deserialization or pass-through
             operations = [*transform.operations, operation]
-            return transform
+            import re
+
+            # TODO: clean up, we rename the source pattern to create a new mapping
+            lookup = {
+                self.serialized_names[p][i]: p
+                for p in self.serialized_names
+                for i in range(len(self.serialized_names[p]))
+            }
+            _keys = sum(self.serialized_names.values(), [])
+            key = re.search("|".join(map(re.escape, sorted(_keys, key=len, reverse=True))), original_key)
+            if key:
+                key = key.group()
+                source_pattern = source_pattern.replace(lookup[key], key)
+            return transform, source_pattern
         else:
             operations = [operation, *transform.operations]
 
         transform.operations = operations
-        return transform, original_key
+        return transform, source_pattern
 
 
 class SequentialLlama4TextExperts(ModuleList):

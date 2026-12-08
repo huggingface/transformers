@@ -1918,7 +1918,11 @@ def convert_and_load_state_dict_in_model(
                 source_pattern = renamed_key
 
             if hf_quantizer:
-                new_converter, _ = hf_quantizer.weight_converter(new_converter, model, renamed_key, original_key)
+                # This will rename the source_pattern ex: '.experts.*.w1.weight' -> '.experts.*.w1.weight_scale_inv'
+                # It will thus be recorded in param_name_to_load as separate OP when pass through
+                new_converter, source_pattern = hf_quantizer.weight_converter(
+                    new_converter, model, renamed_key, source_pattern, original_key
+                )
 
             mapping = param_name_to_load.setdefault(renamed_key, new_converter)
 

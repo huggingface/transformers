@@ -683,7 +683,7 @@ class FP8Ue8m0LoadingTest(unittest.TestCase):
                 f"{tmp}/bf16",
                 quantization_config=FineGrainedFP8Config(scale_fmt="ue8m0", prequantize=False),
                 device_map="cpu",
-            )
+            )  # this is supposed to do OF quantization, scales should not be missing.
             expected = {k: v.float() for k, v in quantized.state_dict().items() if k.endswith("scale_inv")}
             quantized.save_pretrained(f"{tmp}/fp8")
             path = f"{tmp}/fp8/model.safetensors"
@@ -692,7 +692,7 @@ class FP8Ue8m0LoadingTest(unittest.TestCase):
                 for k, v in load_file(path).items()
             }
             save_file(state_dict, path, metadata={"format": "pt"})
-
+            # Now we load the CKPT, its now quantized
             loaded = AutoModelForCausalLM.from_pretrained(f"{tmp}/fp8", device_map="cpu")
         scales = {k: v for k, v in loaded.state_dict().items() if k.endswith("scale_inv")}
         self.assertEqual(scales.keys(), expected.keys())
