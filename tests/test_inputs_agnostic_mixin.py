@@ -2167,6 +2167,9 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         if not hasattr(text_config, "rope_parameters"):
             self.skipTest("This model does not have RoPE")
 
+        if base_model_class.main_input_name != "input_ids":
+            self.skipTest("This model requires non-text inputs")
+
         if not hasattr(text_config, "vocab_size"):
             self.skipTest("This model has no vocab size defined and the test doesn't yet support non-text modalities.")
 
@@ -2180,7 +2183,6 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
             self.skipTest("This model requires more than single main input, skip for now as it's not supported")
 
         input_ids = ids_tensor([1, 10], text_config.vocab_size)
-        model_kwargs = {}
         model_kwargs = {"input_ids": input_ids}
 
         if config.is_encoder_decoder:
