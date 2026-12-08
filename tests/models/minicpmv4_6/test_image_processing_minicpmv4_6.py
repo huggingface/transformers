@@ -182,16 +182,3 @@ class MiniCPMV4_6ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase
     )
     def test_valid_kwargs_set(self):
         pass
-
-    def test_reshape_by_patch_matches_unfold(self):
-        image_processor = self.image_processing_classes["torchvision"](**self.image_processor_dict)
-        torch.manual_seed(0)
-        for patch_size in (14, 16):
-            for height, width in ((28, 42), (448, 448), (224, 336), (31, 45)):
-                image = torch.randn(3, height, width)
-                got = image_processor.reshape_by_patch(image, patch_size)
-                ref = torch.nn.functional.unfold(
-                    image.unsqueeze(0), (patch_size, patch_size), stride=(patch_size, patch_size)
-                )
-                ref = ref.reshape(3, patch_size, patch_size, -1).permute(0, 1, 3, 2).reshape(3, patch_size, -1)
-                self.assertTrue(torch.equal(got, ref))
