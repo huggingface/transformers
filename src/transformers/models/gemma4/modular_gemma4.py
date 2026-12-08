@@ -2108,7 +2108,9 @@ class Gemma4Model(Gemma3nModel):
             # If the ids exist, we don't need the embeds to compute the PLE, and this `if` can cause issues with TP if the
             # embed_tokens is sharded so we try to skip it
             if llm_input_ids is None:
-                pad_embedding = self.language_model.embed_tokens.weight[self.config.text_config.pad_token_id, :]
+                pad_embedding = self.get_input_embeddings()(
+                    torch.full((), self.config.text_config.pad_token_id, dtype=torch.long, device=inputs_embeds.device)
+                )
                 multimodal_mask = multimodal_mask.to(inputs_embeds.device)
                 llm_inputs_embeds = torch.where(
                     multimodal_mask[..., None], pad_embedding.view(1, 1, -1), inputs_embeds
