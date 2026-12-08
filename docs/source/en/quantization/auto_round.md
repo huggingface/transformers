@@ -231,7 +231,7 @@ Supports 2-8 bits. We recommend using GPTQModel for 4 and 8 bits inference.
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 model_name = "OPEA/Qwen2.5-1.5B-Instruct-int4-sym-inc"
-model = AutoModelForCausalLM.from_pretrained(model_name, device_map="cuda", dtype="auto")
+model = AutoModelForCausalLM.from_pretrained(model_name, device_map="auto", dtype="auto")
 tokenizer = AutoTokenizer.from_pretrained(model_name)
 text = "There is a girl who likes adventure,"
 inputs = tokenizer(text, return_tensors="pt").to(model.device)

@@ -486,7 +486,7 @@ with torch.inference_mode():
     for _ in range(num_warmup):
         torch.compiler.cudagraph_mark_step_begin()
         _ = model.generate(**generate_kwargs)
-torch.cuda.synchronize()
+torch.accelerator.synchronize()
 print(f"Warmup complete in {time.time() - warmup_start:.2f}s. Ready!")
 
 # Apply model

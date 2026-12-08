@@ -266,7 +266,7 @@ num_runs = 20
 
 # Load processor + model
 processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForCausalLM.from_pretrained(model_id).to("cuda")
+model = AutoModelForCausalLM.from_pretrained(model_id, device_map="auto")
 
 # Prepare static inputs
 audio_url = "https://huggingface.co/datasets/itazap/audio_samples/resolve/main/intro_sample.wav"
@@ -326,7 +326,7 @@ model_id = "itazap/MOSS-Transcribe-Diarize-HF"
 num_warmup = 3
 
 processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForCausalLM.from_pretrained(model_id).to("cuda")
+model = AutoModelForCausalLM.from_pretrained(model_id, device_map="auto")
 
 audio_url = "https://huggingface.co/datasets/itazap/audio_samples/resolve/main/intro_sample.wav"
 inputs = processor.apply_transcription_request([audio_url] * 4).to(model.device, torch.bfloat16)

@@ -123,7 +123,7 @@ NUM_SAMPLES = 4
 num_warmup = 3
 
 processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForCTC.from_pretrained(model_id, dtype=torch.bfloat16).to("cuda").eval()
+model = AutoModelForCTC.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto").eval()
 
 ds = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
 ds = ds.cast_column("audio", Audio(sampling_rate=processor.feature_extractor.sampling_rate))
@@ -141,7 +141,7 @@ compile_config = CompileConfig(fullgraph=True, mode="reduce-overhead")
 # Warmup
 for _ in range(num_warmup):
     _ = model.generate(**inputs, compile_config=compile_config)
-torch.cuda.synchronize()
+torch.accelerator.synchronize()
 
 # Apply model
 outputs = model.generate(**inputs, compile_config=compile_config)
