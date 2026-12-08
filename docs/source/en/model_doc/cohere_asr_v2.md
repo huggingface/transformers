@@ -313,11 +313,13 @@ On a supported accelerator, `generate` can compile its per-token decoding steps 
 and subsequent calls with the same input shapes can reuse the compiled code.
 
 ```python
+import torch
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor, CompileConfig
 
 model_id = "CohereLabs/cohere-transcribe-2.0"
 processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id, device_map="auto").eval()
+device = torch.accelerator.current_accelerator()
+model = AutoModelForSpeechSeq2Seq.from_pretrained(model_id).to(device).eval()
 
 audio = "https://huggingface.co/datasets/hf-internal-testing/dummy-audio-samples/resolve/main/librispeech_mr_quilter.wav"
 inputs = processor.apply_transcription_request([audio] * 4, language="en").to(model.device, dtype=model.dtype)

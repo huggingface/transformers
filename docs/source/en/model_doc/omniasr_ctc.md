@@ -123,7 +123,8 @@ NUM_SAMPLES = 4
 num_warmup = 3
 
 processor = AutoProcessor.from_pretrained(model_id)
-model = AutoModelForCTC.from_pretrained(model_id, dtype=torch.bfloat16, device_map="auto").eval()
+device = torch.accelerator.current_accelerator()
+model = AutoModelForCTC.from_pretrained(model_id, dtype=torch.bfloat16).to(device).eval()
 
 ds = load_dataset("hf-internal-testing/librispeech_asr_dummy", "clean", split="validation")
 ds = ds.cast_column("audio", Audio(sampling_rate=processor.feature_extractor.sampling_rate))
