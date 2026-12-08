@@ -21,7 +21,7 @@
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
-from ...modeling_rope_utils import RopeParameters
+from ...modeling_rope_utils import RopeParameters, RotaryEmbeddingConfigMixin
 from ...utils import auto_docstring
 
 
@@ -121,11 +121,14 @@ class BailingMoeConfig(PreTrainedConfig):
     head_dim: int = 128
 
     def __post_init__(self, **kwargs):
+        kwargs.setdefault("partial_rotary_factor", 0.5)  # assign default for BC
+        super().__post_init__(**kwargs)
+
+    def convert_rope_params_to_dict(self, **kwargs):
         # The 1T checkpoints give the rotary width in channels instead of as a fraction of the head
         if (rotary_dim := kwargs.pop("rotary_dim", None)) is not None:
             kwargs["partial_rotary_factor"] = rotary_dim / self.head_dim
-        kwargs.setdefault("partial_rotary_factor", 0.5)  # assign default for BC
-        super().__post_init__(**kwargs)
+        return RotaryEmbeddingConfigMixin.convert_rope_params_to_dict(self, **kwargs)
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""

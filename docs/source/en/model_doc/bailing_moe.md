@@ -27,7 +27,7 @@ limitations under the License.
 
 # Ling 2
 
-Ling 2 (`BailingMoeV2`) is the architecture of the Ling 2.0 and Ring 2.0 Mixture of Experts (MoE) language models developed by [inclusionAI](https://huggingface.co/inclusionAI), from [Ling-mini-2.0](https://huggingface.co/inclusionAI/Ling-mini-2.0) (16B total, 1.4B active per token) to [Ling-1T](https://huggingface.co/inclusionAI/Ling-1T). Ring 2.0 models are reasoning models with the same architecture.
+Ling 2 (`BailingMoeV2`) is the architecture of the Ling 2.0 Mixture of Experts (MoE) language models developed by [inclusionAI](https://huggingface.co/inclusionAI), from [Ling-mini-2.0](https://huggingface.co/inclusionAI/Ling-mini-2.0) (16B total, 1.4B active per token) to [Ling-1T](https://huggingface.co/inclusionAI/Ling-1T). The Ring 2.0 reasoning models (for example [Ring-mini-2.0](https://huggingface.co/inclusionAI/Ring-mini-2.0)) use the same architecture.
 
 Key architectural features:
 
@@ -37,7 +37,8 @@ Key architectural features:
 
 The architecture is the same as [GLM-4-MoE](./glm4_moe), with different parameter and config names. The auto classes load it with the GLM-4-MoE implementation ([`Glm4MoeModel`] and [`Glm4MoeForCausalLM`]), so only [`BailingMoeConfig`] is specific to Ling 2. The released checkpoints are converted to the GLM-4-MoE names when loading and back when saving.
 
-Ling 1.x checkpoints (`BailingMoeForCausalLM`) share the `bailing_moe` model type but use softmax routing, so they are not supported and must be loaded with `trust_remote_code=True`.
+> [!NOTE]
+> Ling 1.x checkpoints (`BailingMoeForCausalLM`) share the `bailing_moe` model type but use softmax routing, so they are not supported and must be loaded with `trust_remote_code=True`.
 
 The example below demonstrates how to generate text with the [`AutoModelForCausalLM`] class.
 

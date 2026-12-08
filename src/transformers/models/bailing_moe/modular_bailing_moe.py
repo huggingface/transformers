@@ -14,6 +14,7 @@
 
 from huggingface_hub.dataclasses import strict
 
+from ...modeling_rope_utils import RotaryEmbeddingConfigMixin
 from ...utils import auto_docstring
 from ..glm4_moe.configuration_glm4_moe import Glm4MoeConfig
 
@@ -76,11 +77,11 @@ class BailingMoeConfig(Glm4MoeConfig):
     pad_token_id: int | None = 156892
     eos_token_id: int | list[int] | None = 156895
 
-    def __post_init__(self, **kwargs):
+    def convert_rope_params_to_dict(self, **kwargs):
         # The 1T checkpoints give the rotary width in channels instead of as a fraction of the head
         if (rotary_dim := kwargs.pop("rotary_dim", None)) is not None:
             kwargs["partial_rotary_factor"] = rotary_dim / self.head_dim
-        super().__post_init__(**kwargs)
+        return RotaryEmbeddingConfigMixin.convert_rope_params_to_dict(self, **kwargs)
 
     def validate_architecture(self):
         """Part of `@strict`-powered validation. Validates the architecture of the config."""
