@@ -652,9 +652,6 @@ class DeepseekV41Attention(nn.Module):
         )
         self.compress_ratio = config.compress_ratios[layer_idx]
         self.is_sliding = self.compress_ratio == 0
-        # TODO: one class that branches on the sharing mode is how the models on `main` do it. #50189 would
-        # replace the modes with an `attention_layer_types` field and one attention class per entry. We're
-        # watching for it to merge, to split this class the same way.
         kv_sharing_mode = config.kv_sharing_modes[layer_idx]
         self.kv_source_layer = config.kv_source_layers[layer_idx]
         self.is_kv_shared_layer = kv_sharing_mode in ("reuse_compressed", "reuse_compressed_but_indexer")
@@ -1048,9 +1045,9 @@ class DeepseekV41NGramHasher(nn.Module):
 
         # First, we line up the real tokens of each row, so that the token before a real token is always the
         # real token before it. With a cache, they go after the real tokens that the row already has.
-        # TODO: check in review. Skipping the padding is what `prepare_compression_groups` does for the pooling
-        # groups, but Qwen4-Exp hashes padding as EOS, which ends the look-back there like an image does here.
-        # The two only differ when padding sits between real tokens, so never for a left-padded batch.
+        # Skipping the padding is what `prepare_compression_groups` does for the pooling groups. Qwen4-Exp hashes
+        # padding as EOS instead, which ends the look-back there like an image does here. The two only differ
+        # when padding sits between real tokens, so never for a left-padded batch.
         history = prepare_compression_groups(compressed_ids.unsqueeze(-1), attention_mask, group_size=1)[0]
         history = history.flatten(1)
         if cache is not None:
