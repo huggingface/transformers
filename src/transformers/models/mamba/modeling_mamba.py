@@ -695,7 +695,9 @@ class MambaPreTrainedModel(PreTrainedModel):
                 init.zeros_(module.conv1d.bias)
             init.kaiming_uniform_(module.out_proj.weight, a=math.sqrt(5))
 
-            if self.config.rescale_prenorm_residual:
+            if self.config.rescale_prenorm_residual and not getattr(
+                module.out_proj.weight, "_is_hf_initialized", False
+            ):
                 # Reinitialize selected weights subject to the OpenAI GPT-2 Paper Scheme:
                 #   > A modified initialization which accounts for the accumulation on the residual path with model depth. Scale
                 #   > the weights of residual layers at initialization by a factor of 1/√N where N is the # of residual layers.

@@ -328,7 +328,7 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
 
     def test_mamba2_caching_with_time_step_limit(self):
         config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
-        config.num_hidden_layers = 1
+        config.rescale_prenorm_residual = True
         input_ids = input_ids[:2].to(torch_device)
         for limit in ((0.5, float("inf")), (0.0, 1.0), (0.0, float("inf"))):
             with self.subTest(time_step_limit=limit), torch.no_grad():
