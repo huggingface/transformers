@@ -85,6 +85,9 @@ RUN uv pip install git+https://github.com/linkedin/Liger-Kernel.git --extra-inde
 # install mergekit
 RUN uv pip install --no-deps git+https://github.com/arcee-ai/mergekit.git
 
+# install GaLore with XPU support (https://github.com/jiaweizzhao/GaLore/pull/73)
+RUN uv pip install git+https://github.com/yao-matrix/GaLore.git@5e4cf1d3a7734f514a649cdd0df1e23409a85f63
+
 RUN uv pip install onnxscript onnxruntime --no-cache-dir
 
 ENV OCL_ICD_VENDORS=/etc/OpenCL/vendors
