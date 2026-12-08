@@ -28,6 +28,7 @@ from ... import initialization as init
 from ...activations import gelu, get_activation
 from ...cache_utils import DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
+from ...generation.configuration_utils import ALL_STATIC_CACHE_IMPLEMENTATIONS
 from ...modeling_outputs import (
     BaseModelOutput,
     MaskedLMOutput,
@@ -63,7 +64,7 @@ def get_masks(slen, lengths, causal, padding_mask=None):
     if padding_mask is not None:
         mask = padding_mask
     else:
-        assert lengths.max().item() <= slen
+        torch._assert_async(torch.all(lengths <= slen), "lengths must not exceed sequence length")
         mask = alen < lengths[:, None]
 
     # attention mask is the same as mask, or triangular inferior attention (causal)
@@ -557,6 +558,8 @@ class MultiHeadAttention(nn.Module):
 
         q = q / math.sqrt(self.head_dim)  # (bs, n_heads, qlen, head_dim)
         scores = torch.matmul(q, k.transpose(2, 3))  # (bs, n_heads, qlen, klen)
+        if cache is not None and scores.shape[-1] > mask.shape[-1]:
+            mask = nn.functional.pad(mask, (0, scores.shape[-1] - mask.shape[-1]))
         mask = (mask == 0).view(mask_reshape).expand_as(scores)  # (bs, n_heads, qlen, klen)
         scores.masked_fill_(mask, torch.finfo(scores.dtype).min)  # (bs, n_heads, qlen, klen)
 
@@ -747,6 +750,7 @@ class XLMModel(XLMPreTrainedModel):
         output_attentions: bool | None = None,
         output_hidden_states: bool | None = None,
         return_dict: bool | None = None,
+        next_sequence_length: int | None = None,
         **kwargs,  # Dummy kwargs for now
     ) -> tuple | BaseModelOutput:
         r"""
@@ -762,6 +766,8 @@ class XLMModel(XLMPreTrainedModel):
             Length of each sentence that can be used to avoid performing attention on padding token indices. You can
             also use *attention_mask* for the same result (see above), kept here for compatibility. Indices selected in
             `[0, ..., input_ids.size(-1)]`.
+        next_sequence_length (`int`, *optional*):
+            Number of new tokens to process when continuing generation with a cache.
         cache (`dict[str, torch.Tensor]`, *optional*):
             Instance of `EncoderDecoderCache` that contains precomputed KV states. Can be used to speed up sequential
             decoding.
@@ -790,7 +796,7 @@ class XLMModel(XLMPreTrainedModel):
 
         # check inputs
         assert lengths.size(0) == bs
-        assert lengths.max().item() <= slen
+        torch._assert_async(torch.all(lengths <= slen), "lengths must not exceed sequence length")
 
         # generate masks
         mask, attn_mask = get_masks(slen, lengths, self.causal, padding_mask=attention_mask)
@@ -807,7 +813,7 @@ class XLMModel(XLMPreTrainedModel):
 
         # do not recompute cached elements
         if cache is not None and input_ids is not None:
-            _slen = slen - cache.get_seq_length()
+            _slen = next_sequence_length if next_sequence_length is not None else slen - cache.get_seq_length()
             input_ids = input_ids[:, -_slen:]
             position_ids = position_ids[:, -_slen:]
             if langs is not None:
@@ -927,6 +933,15 @@ class XLMWithLMHeadModel(XLMPreTrainedModel, GenerationMixin):
 
     def set_output_embeddings(self, new_embeddings):
         self.pred_layer.proj = new_embeddings
+
+    def _prepare_cache_for_generation(
+        self, generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
+    ):
+        if generation_config.cache_implementation in ALL_STATIC_CACHE_IMPLEMENTATIONS:
+            max_cache_length += 1
+        return super()._prepare_cache_for_generation(
+            generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
+        )
 
     def prepare_inputs_for_generation(self, input_ids, is_first_iteration=False, **kwargs):
         # Overwritten -- this model uses config options to prepare inputs

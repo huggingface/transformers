@@ -13,8 +13,11 @@
 # limitations under the License.
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from transformers import XLMConfig, is_torch_available
+from transformers import CompileConfig, DynamicCache, StaticCache, XLMConfig, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
 from ...generation.test_utils import GenerationTesterMixin
@@ -36,7 +39,8 @@ if is_torch_available():
         XLMModel,
         XLMWithLMHeadModel,
     )
-    from transformers.models.xlm.modeling_xlm import create_sinusoidal_embeddings
+    from transformers.modeling_utils import load_state_dict
+    from transformers.models.xlm.modeling_xlm import create_sinusoidal_embeddings, get_masks
 
 
 class XLMModelTester(ModelTesterConfigMixin):
@@ -441,6 +445,62 @@ class XLMModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin,
     def test_xlm_lm_head(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_xlm_lm_head(*config_and_inputs)
+
+    def test_xlm_rejects_lengths_beyond_sequence(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        lengths = torch.tensor([4])
+        with self.assertRaisesRegex(RuntimeError, "lengths must not exceed sequence length"):
+            XLMModel(config)(torch.tensor([[5, 6, 7]]), lengths=lengths)
+        with self.assertRaisesRegex(RuntimeError, "lengths must not exceed sequence length"):
+            get_masks(3, lengths, causal=False)
+
+    def test_xlm_lm_head_static_cache(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        model = XLMWithLMHeadModel(config).eval()
+        input_ids = torch.tensor([[5, 6, 7]])
+        dynamic_cache = DynamicCache(config=config)
+        static_cache = StaticCache(config=config, max_cache_len=8)
+
+        with torch.no_grad():
+            expected = model(input_ids, cache=dynamic_cache).logits
+            actual = model(input_ids, cache=static_cache).logits
+        torch.testing.assert_close(actual, expected)
+        extended_input_ids = torch.tensor([[5, 6, 7, 8, 9]])
+        with torch.no_grad():
+            expected = model(extended_input_ids, cache=dynamic_cache).logits
+            actual = torch.compile(model, backend="eager")(
+                extended_input_ids, cache=static_cache, next_sequence_length=2
+            ).logits
+        torch.testing.assert_close(actual, expected)
+        expected_tokens = model.generate(
+            input_ids, max_new_tokens=2, cache_implementation="dynamic", disable_compile=True
+        )
+        actual_tokens = model.generate(
+            input_ids, max_new_tokens=2, cache_implementation="static", disable_compile=True
+        )
+        torch.testing.assert_close(actual_tokens, expected_tokens)
+        compile_config = CompileConfig(backend="eager")
+        compile_config._compile_all_devices = True
+        compiled_tokens = model.generate(
+            input_ids,
+            max_new_tokens=2,
+            cache_implementation="static",
+            compile_config=compile_config,
+        )
+        torch.testing.assert_close(compiled_tokens, expected_tokens)
+
+    def test_from_pretrained_legacy_checkpoint_with_weights_only_false(self):
+        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        model = XLMWithLMHeadModel(config)
+        with TemporaryDirectory() as directory:
+            config.save_pretrained(directory)
+            torch.save(model.state_dict(), Path(directory) / "pytorch_model.bin", _use_new_zipfile_serialization=False)
+            with patch("transformers.modeling_utils.load_state_dict", wraps=load_state_dict) as load_checkpoint:
+                loaded = XLMWithLMHeadModel.from_pretrained(directory, weights_only=False)
+            weight_loads = [call for call in load_checkpoint.call_args_list if "disable_mmap" in call.kwargs]
+            self.assertEqual(len(weight_loads), 1)
+            self.assertIs(weight_loads[0].kwargs["weights_only"], False)
+            torch.testing.assert_close(loaded.state_dict(), model.state_dict())
 
     def test_xlm_simple_qa(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
