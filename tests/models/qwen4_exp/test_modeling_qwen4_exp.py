@@ -17,6 +17,7 @@ import copy
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from huggingface_hub.errors import StrictDataclassClassValidationError
 
@@ -24,7 +25,7 @@ from transformers import DataCollatorWithFlattening, is_torch_available
 from transformers.testing_utils import require_kernels, require_torch, require_torch_accelerator, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor
+from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -46,6 +47,8 @@ if is_torch_available():
     )
     from transformers.distributed.fsdp import ALL_FSDP_STYLES
     from transformers.integrations import FP8Embedding
+    from transformers.models.qwen4_exp import modeling_qwen4_exp
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
     from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
 
 
@@ -336,6 +339,56 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
 
         for actual in actual_outputs:
             torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+    def test_chunked_indexer_matches_unchunked(self):
+        torch.manual_seed(0)
+        # Packed linear attention needs flash-linear-attention
+        config = Qwen4ExpTextModelTester(
+            self, layer_types=["indexed_attention", "indexed_attention"], ple_layer_ids=[]
+        ).get_config()
+        model = Qwen4ExpTextModel(config).to(torch_device).eval()
+        indices = []
+        for module in model.modules():
+            if isinstance(module, Qwen4ExpTextQSAIndexer):
+                module.register_forward_hook(lambda module, args, output: indices.append(output))
+
+        input_ids = ids_tensor([2, 24], config.vocab_size)
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[1, :5] = 0
+        packed_batch = DataCollatorWithFlattening(return_tensors="pt", return_flash_attn_kwargs=True)(
+            [{"input_ids": input_ids[0, :9].tolist()}, {"input_ids": input_ids[0, 9:].tolist()}]
+        )
+        packed_batch = {
+            key: value.to(torch_device) if torch.is_tensor(value) else value
+            for key, value in packed_batch.items()
+            if key != "labels"
+        }
+
+        def run_indexer():
+            indices.clear()
+            with torch.no_grad():
+                model(input_ids, attention_mask=attention_mask, use_cache=False)
+                model(**packed_batch, use_cache=False)
+
+                # Prefill, chunked prefill and decode
+                cache = DynamicCache(config=config)
+                model(input_ids[:, :13], attention_mask=attention_mask[:, :13], cache=cache)
+                model(input_ids[:, 13:23], attention_mask=attention_mask[:, :23], cache=cache)
+                model(input_ids[:, 23:], attention_mask=attention_mask, cache=cache)
+
+                cache = StaticCache(config=config, max_cache_len=32)
+                model(input_ids[:, :23], cache=cache)
+                model(input_ids[:, 23:], cache=cache)
+            return list(indices)
+
+        expected = run_indexer()
+        # One query per chunk
+        with patch.object(modeling_qwen4_exp, "INDEXER_SCORES_PER_CHUNK", 1):
+            actual = run_indexer()
+
+        self.assertEqual(len(actual), len(expected))
+        for actual_indices, expected_indices in zip(actual, expected):
+            torch.testing.assert_close(actual_indices, expected_indices, rtol=0, atol=0)
 
     def test_ple_sharded_checkpoint_loads_and_forwards(self):
         config = self.model_tester.get_config()

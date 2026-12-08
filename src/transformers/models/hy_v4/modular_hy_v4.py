@@ -38,7 +38,12 @@ from ..deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4HyperHead,
     DeepseekV4UnweightedRMSNorm,
 )
-from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer, prepare_indexer_keys, select_indexer_tokens
+from ..deepseek_v32.modeling_deepseek_v32 import (
+    INDEXER_SCORES_PER_CHUNK,
+    DeepseekV32Indexer,
+    prepare_indexer_keys,
+    select_indexer_tokens,
+)
 from ..glm4_moe_lite.modeling_glm4_moe_lite import (
     Glm4MoeLiteForCausalLM,
     Glm4MoeLiteMLP,
@@ -242,20 +247,28 @@ class HYV4Indexer(DeepseekV32Indexer):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores)
-
-        # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
         # Apply softmax scale later
         weights = (
             self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
             * (self.n_heads**-0.5)
             * self.softmax_scale
         )
-        index_scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-        # Convert selection back to its token indices
-        return select_indexer_tokens(index_scores, attention_mask, self.index_topk, **kwargs)
+        # Score and select a chunk of queries at a time
+        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        indices = []
+        for start in range(0, seq_len, chunk_size):
+            chunk = slice(start, min(start + chunk_size, seq_len))
+            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            scores = F.relu(scores)
+
+            # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
+            index_scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
+
+            # Convert selection back to its token indices
+            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_len + chunk.stop]
+            indices.append(select_indexer_tokens(index_scores, chunk_mask, self.index_topk, **kwargs))
+        return torch.cat(indices, dim=1)
 
 
 class HYV4Attention(GlmMoeDsaAttention):

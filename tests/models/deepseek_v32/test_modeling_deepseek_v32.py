@@ -14,13 +14,15 @@
 """Testing suite for the PyTorch DeepSeekV3.2 model."""
 
 import unittest
+from unittest.mock import patch
 
 import pytest
 
-from transformers import is_torch_available
-from transformers.testing_utils import require_torch, require_torch_accelerator, skip_tpu, slow
+from transformers import DataCollatorWithFlattening, is_torch_available
+from transformers.testing_utils import require_torch, require_torch_accelerator, skip_tpu, slow, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
+from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():
@@ -30,7 +32,11 @@ if is_torch_available():
         AutoTokenizer,
         DeepseekV32ForCausalLM,
         DeepseekV32Model,
+        DynamicCache,
+        StaticCache,
     )
+    from transformers.models.deepseek_v32 import modeling_deepseek_v32
+    from transformers.models.deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer
 
 
 # Opening of "Alice's Adventures in Wonderland" by Lewis Carroll (public domain, Project Gutenberg).
@@ -153,6 +159,53 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip("MoE routing on a tiny randomly-initialized model makes the overfit target unstable.")
     def test_training_overfit(self):
         pass
+
+    def test_chunked_indexer_matches_unchunked(self):
+        torch.manual_seed(0)
+        config = self.model_tester.get_config()
+        model = DeepseekV32Model(config).to(torch_device).eval()
+        indices = []
+        for module in model.modules():
+            if isinstance(module, DeepseekV32Indexer):
+                module.register_forward_hook(lambda module, args, output: indices.append(output))
+
+        input_ids = ids_tensor([2, 24], config.vocab_size)
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[1, :5] = 0
+        packed_batch = DataCollatorWithFlattening(return_tensors="pt", return_flash_attn_kwargs=True)(
+            [{"input_ids": input_ids[0, :9].tolist()}, {"input_ids": input_ids[0, 9:].tolist()}]
+        )
+        packed_batch = {
+            key: value.to(torch_device) if torch.is_tensor(value) else value
+            for key, value in packed_batch.items()
+            if key != "labels"
+        }
+
+        def run_indexer():
+            indices.clear()
+            with torch.no_grad():
+                model(input_ids, attention_mask=attention_mask, use_cache=False)
+                model(**packed_batch, use_cache=False)
+
+                # Prefill, chunked prefill and decode
+                cache = DynamicCache(config=config)
+                model(input_ids[:, :13], attention_mask=attention_mask[:, :13], cache=cache)
+                model(input_ids[:, 13:23], attention_mask=attention_mask[:, :23], cache=cache)
+                model(input_ids[:, 23:], attention_mask=attention_mask, cache=cache)
+
+                cache = StaticCache(config=config, max_cache_len=32)
+                model(input_ids[:, :23], cache=cache)
+                model(input_ids[:, 23:], cache=cache)
+            return list(indices)
+
+        expected = run_indexer()
+        # One query per chunk
+        with patch.object(modeling_deepseek_v32, "INDEXER_SCORES_PER_CHUNK", 1):
+            actual = run_indexer()
+
+        self.assertEqual(len(actual), len(expected))
+        for actual_indices, expected_indices in zip(actual, expected):
+            torch.testing.assert_close(actual_indices, expected_indices, rtol=0, atol=0)
 
 
 @slow

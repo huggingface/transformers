@@ -178,6 +178,10 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     return q_embed, k_embed
 
 
+# Indexer scores per chunk of queries
+INDEXER_SCORES_PER_CHUNK = 2**26
+
+
 def prepare_indexer_keys(
     keys: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -254,12 +258,12 @@ def select_indexer_tokens(
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
     """
     attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+    increments = attention_mask.diff(dim=1)[..., None]
+    counts = attention_mask[:, 1:, None].masked_fill(increments == 0, 0)
 
     # A jump in the counts marks a new packed sequence
-    first_token = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    first_token = torch.where(increments > 1, counts - 1, 0).cummax(dim=1)[0][:, -scores.shape[-2] :]
+    query_counts = counts[:, -scores.shape[-2] :]
 
     # Only causal tokens belonging to the current sequence are visible
     candidates = torch.arange(scores.shape[-1], device=scores.device)
@@ -364,16 +368,24 @@ class AXK2Indexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = F.relu(scores * self.softmax_scale)
-
         weights = self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype)).float()
         weights = weights * self.n_heads**-0.5
-        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
-        # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
+        # Score and select a chunk of queries at a time
+        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        indices = []
+        for start in range(0, seq_len, chunk_size):
+            chunk = slice(start, min(start + chunk_size, seq_len))
+
+            # Score each token
+            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            scores = F.relu(scores * self.softmax_scale)
+            scores = torch.matmul(weights[:, chunk].unsqueeze(-2), scores).squeeze(-2)
+
+            # Convert selection back to its token indices
+            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_len + chunk.stop]
+            indices.append(select_indexer_tokens(scores, chunk_mask, self.index_topk, **kwargs))
+        return torch.cat(indices, dim=1)
 
 
 class AXK2TopkRouter(nn.Module):

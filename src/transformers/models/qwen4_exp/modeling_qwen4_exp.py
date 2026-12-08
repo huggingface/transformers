@@ -724,6 +724,10 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         return output
 
 
+# Indexer scores per chunk of queries
+INDEXER_SCORES_PER_CHUNK = 2**26
+
+
 def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
     """Select the highest-scoring entries, returning -1 for masked selections."""
     k = min(budget, scores.shape[-1])
@@ -831,12 +835,12 @@ def select_compression_indices(
     Finally, we pad unavailable token selections with -1 to keep uniform shapes.
     """
     attention_mask = torch.atleast_2d(attention_mask)
-    counts = attention_mask[:, -(scores.shape[-2] + 1) :, None]
-    increments = counts.diff(dim=1)
-    query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+    increments = attention_mask.diff(dim=1)[..., None]
+    counts = attention_mask[:, 1:, None].masked_fill(increments == 0, 0)
 
     # A jump in the counts marks a new packed sequence
-    sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+    sequence_starts = torch.where(increments > 1, counts - 1, 0).cummax(dim=1)[0][:, -scores.shape[-2] :]
+    query_counts = counts[:, -scores.shape[-2] :]
     first_group = sequence_starts // group_size
 
     # Only complete groups are visible
@@ -977,11 +981,21 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
                 k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
             )
 
-        # Score groups of tokens
-        scores = torch.matmul(q.float(), k.transpose(-1, -2).float().unsqueeze(1))
-        scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+        # Score and select a chunk of queries at a time
+        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.index_n_heads * k.shape[1]))
+        indices = []
+        for start in range(0, seq_length, chunk_size):
+            chunk = slice(start, min(start + chunk_size, seq_length))
 
-        return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size, **kwargs)
+            # Score groups of tokens
+            scores = torch.matmul(q[:, chunk].float(), k.transpose(-1, -2).float().unsqueeze(1))
+            scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)
+
+            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_length + chunk.stop]
+            indices.append(
+                select_compression_indices(scores, chunk_mask, self.token_budget, group_size=group_size, **kwargs)
+            )
+        return torch.cat(indices, dim=1)
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
