@@ -22,8 +22,10 @@ import math
 from collections.abc import Callable
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
+from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from ...generation import GenerationMixin
@@ -31,6 +33,7 @@ from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
+    BaseModelOutput,
     BaseModelOutputWithPastAndCrossAttentions,
     BaseModelOutputWithPooling,
     Seq2SeqLMOutput,
@@ -38,12 +41,11 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torchdynamo_compiling, logging
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..auto import AutoModel
-from .configuration_nemotron_parse import NemotronParseConfig, NemotronParseTextConfig
+from .configuration_nemotron_parse import NemotronParseConfig, NemotronParseTextConfig, NemotronParseVisionConfig
 
 
 logger = logging.get_logger(__name__)
@@ -57,59 +59,91 @@ class NemotronParsePreTrainedModel(PreTrainedModel):
     input_modalities = ("image", "text")
     supports_gradient_checkpointing = True
     _supports_sdpa = True
-    # splitting the vision encoder would leave the direct `summary_idxs` buffer of `RadioModel` without a device
-    _no_split_modules = ["NemotronParseVisionEncoder", "NemotronParseDecoderLayer"]
+    # splitting the vision model would leave its direct `summary_idxs` buffer without a device
+    _no_split_modules = ["NemotronParseVisionModel", "NemotronParseDecoderLayer"]
     # the image processor normalizes the pixel values, so the RADIO input conditioner is not used
     _keys_to_ignore_on_load_unexpected = [r"input_conditioner\."]
 
 
-@auto_docstring
-class NemotronParseVisionEncoder(NemotronParsePreTrainedModel):
-    def __init__(self, config: NemotronParseConfig):
-        super().__init__(config)
-        vision_config = config.vision_config
-        hidden_size = config.text_config.d_model
-        self.vision_model = AutoModel.from_config(vision_config)
-        self.vision_model.make_preprocessor_external()
-        self.conv1 = nn.Conv1d(vision_config.hidden_size, hidden_size, kernel_size=1)
+class NemotronParseMultiModalProjector(nn.Module):
+    def __init__(self, config: NemotronParseVisionConfig):
+        super().__init__()
+        hidden_size = config.decoder_hidden_size
+        self.conv1 = nn.Conv1d(config.hidden_size, hidden_size, kernel_size=1)
         self.layer_norm1 = nn.LayerNorm(hidden_size, eps=1e-6)
         self.conv2 = nn.Conv2d(hidden_size, hidden_size, kernel_size=(1, 4), stride=(1, 4), bias=False)
         self.layer_norm2 = nn.LayerNorm(hidden_size, eps=1e-6)
-        self.sum_proj = nn.Linear(len(vision_config.summary_idxs) * vision_config.hidden_size, hidden_size)
+        self.sum_proj = nn.Linear(len(config.summary_idxs) * config.hidden_size, hidden_size)
         self.layer_norm3 = nn.LayerNorm(hidden_size, eps=1e-6)
-        self.post_init()
 
-    @can_return_tuple
-    @auto_docstring
-    def forward(self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> BaseModelOutputWithPooling:
-        vision_outputs = self.vision_model(pixel_values.to(self.dtype), **kwargs)
-        patch_size = self.config.vision_config.patch_size
-        grid = (pixel_values.shape[-2] // patch_size, pixel_values.shape[-1] // patch_size)
-
-        features = self.layer_norm1(self.conv1(vision_outputs.features.transpose(1, 2)).transpose(1, 2))
+    def forward(self, features: torch.Tensor, summary: torch.Tensor, grid: tuple[int, int]) -> torch.Tensor:
+        features = self.layer_norm1(self.conv1(features.transpose(1, 2)).transpose(1, 2))
         features = self.conv2(features.transpose(1, 2).unflatten(2, grid))
         features = self.layer_norm2(features.flatten(2).transpose(1, 2))
-        summary = self.layer_norm3(self.sum_proj(vision_outputs.summary))
+        summary = self.layer_norm3(self.sum_proj(summary))
+        return torch.cat([features, summary.unsqueeze(1)], dim=1)
 
-        return BaseModelOutputWithPooling(
-            last_hidden_state=vision_outputs.last_hidden_state,
-            pooler_output=torch.cat([features, summary.unsqueeze(1)], dim=1),
-            hidden_states=vision_outputs.hidden_states,
-            attentions=vision_outputs.attentions,
+
+class NemotronParseVisionPatchEmbeddings(nn.Module):
+    """Cropped Position Embedding (CPE) patch generator.
+
+    Splits the image into patches, projects them, adds a resolution-interpolated
+    absolute position embedding, and prepends learned cls + register tokens.
+    """
+
+    def __init__(self, config: NemotronParseVisionConfig):
+        super().__init__()
+        self.patch_size = config.patch_size
+        self.num_channels = config.num_channels
+
+        self.max_rows = config.max_img_size // config.patch_size
+        self.max_cols = config.max_img_size // config.patch_size
+        num_positions = self.max_rows * self.max_cols
+
+        self.patch_projection = nn.Linear(config.patch_dim, config.hidden_size, bias=False)
+        self.position_embedding = nn.Parameter(torch.zeros(1, num_positions, config.hidden_size))
+        self.cls_register_token = nn.Parameter(
+            torch.zeros(config.num_cls_tokens + config.num_registers, config.hidden_size)
         )
 
+    def _image_to_patches(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        ps = self.patch_size
+        batch, channels, height, width = pixel_values.shape
+        rows, cols = height // ps, width // ps
+        patches = pixel_values.reshape(batch, channels, rows, ps, cols, ps)
+        patches = patches.permute(0, 2, 4, 1, 3, 5).reshape(batch, rows * cols, channels * ps * ps)
+        return patches
 
-class NemotronParseScaledWordEmbedding(nn.Embedding):
-    """
-    This module overrides nn.Embeddings' forward by multiplying with embeddings scale.
-    """
+    def _interpolate_position_embedding(self, input_dims: tuple[int, int], dtype: torch.dtype) -> torch.Tensor:
+        pos = self.position_embedding.reshape(1, self.max_rows, self.max_cols, -1).permute(0, 3, 1, 2)
+        max_dim = max(input_dims)
+        pos = F.interpolate(pos.float(), size=(max_dim, max_dim), mode="bilinear", align_corners=False).to(dtype)
+        if input_dims[0] < pos.shape[-2]:
+            pos = pos[..., : input_dims[0], :]
+        if input_dims[1] < pos.shape[-1]:
+            pos = pos[..., :, : input_dims[1]]
+        if pos.shape[-2:] != tuple(input_dims):
+            pos = F.interpolate(pos.float(), size=tuple(input_dims), mode="bilinear", align_corners=False).to(dtype)
+        return pos.flatten(2).permute(0, 2, 1)
 
-    def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int, embed_scale: float | None = 1.0):
-        super().__init__(num_embeddings, embedding_dim, padding_idx)
-        self.embed_scale = embed_scale
+    def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        return self._embed_dense_patches(pixel_values, self.patch_projection)
 
-    def forward(self, input_ids: torch.Tensor):
-        return super().forward(input_ids) * self.embed_scale
+    def _embed_dense_patches(self, pixel_values: torch.Tensor, projection: nn.Linear) -> torch.Tensor:
+        patches = projection(self._image_to_patches(pixel_values))
+        input_dims = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
+        patches = patches + self._interpolate_position_embedding(input_dims, patches.dtype)
+        prefix = self.cls_register_token.unsqueeze(0).expand(patches.shape[0], -1, -1)
+        return torch.cat([prefix, patches], dim=1)
+
+
+class NemotronParseVisionLayerScale(nn.Module):
+    def __init__(self, config) -> None:
+        super().__init__()
+        self.lambda1 = nn.Parameter(config.layerscale_value * torch.ones(config.hidden_size))
+
+    def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        return hidden_state * self.lambda1
 
 
 def eager_attention_forward(
@@ -138,6 +172,229 @@ def eager_attention_forward(
     attn_output = attn_output.transpose(1, 2).contiguous()
 
     return attn_output, attn_weights
+
+
+class NemotronParseVisionAttention(nn.Module):
+    def __init__(self, config: NemotronParseVisionConfig):
+        super().__init__()
+        self.config = config
+        self.num_attention_heads = config.num_attention_heads
+        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        self.attention_dropout = config.attention_probs_dropout_prob
+        self.scaling = self.head_dim**-0.5
+        self.is_causal = False
+
+        self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.qkv_bias)
+        self.k_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.qkv_bias)
+        self.v_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.qkv_bias)
+        self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=True)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+
+        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, eager_attention_forward
+        )
+
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
+            **kwargs,
+        )
+
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = self.o_proj(attn_output)
+
+        return attn_output, attn_weights
+
+
+class NemotronParseVisionMLP(nn.Module):
+    def __init__(self, config) -> None:
+        super().__init__()
+        self.config = config
+        self.activation_fn = ACT2FN[config.hidden_act]
+        # the hidden size comes from mlp_ratio; the config has no intermediate_size
+        self.fc1 = nn.Linear(config.hidden_size, int(config.hidden_size * config.mlp_ratio))
+        self.fc2 = nn.Linear(int(config.hidden_size * config.mlp_ratio), config.hidden_size)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.fc1(hidden_states)
+        hidden_states = self.activation_fn(hidden_states)
+        hidden_states = self.fc2(hidden_states)
+
+        return hidden_states
+
+
+class NemotronParseVisionSwiGLUFFN(nn.Module):
+    def __init__(self, config) -> None:
+        super().__init__()
+        hidden_features = int(config.hidden_size * config.mlp_ratio)
+        # SwiGLU keeps two thirds of the MLP hidden size, rounded up to a multiple of 8
+        hidden_features = (int(hidden_features * 2 / 3) + 7) // 8 * 8
+        self.gate_proj = nn.Linear(config.hidden_size, hidden_features, bias=True)
+        self.up_proj = nn.Linear(config.hidden_size, hidden_features, bias=True)
+        self.down_proj = nn.Linear(hidden_features, config.hidden_size, bias=True)
+        self.act_fn = ACT2FN["silu"]
+
+    def forward(self, x):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return down_proj
+
+
+class NemotronParseVisionDropPath(nn.Module):
+    """Stochastic depth (DropPath) per sample, for residual blocks.
+
+    Identity when ``drop_prob`` is 0 or outside training. See `Deep Networks with Stochastic Depth
+    <https://arxiv.org/abs/1603.09382>`_.
+    """
+
+    def __init__(self, drop_prob: float = 0.0) -> None:
+        super().__init__()
+        self.drop_prob = drop_prob
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.drop_prob == 0.0 or not self.training:
+            return hidden_states
+        keep_prob = 1 - self.drop_prob
+        shape = (hidden_states.shape[0],) + (1,) * (hidden_states.ndim - 1)
+        random_tensor = torch.rand(shape, dtype=hidden_states.dtype, device=hidden_states.device)
+        random_tensor = torch.floor(random_tensor + keep_prob)
+        return hidden_states.div(keep_prob) * random_tensor
+
+    def extra_repr(self) -> str:
+        return f"p={self.drop_prob}"
+
+
+class NemotronParseVisionLayer(GradientCheckpointingLayer):
+    """This corresponds to the Block class in the original implementation."""
+
+    def __init__(self, config: NemotronParseVisionConfig) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        self.attention = NemotronParseVisionAttention(config)
+        self.layer_scale1 = NemotronParseVisionLayerScale(config)
+        self.drop_path = (
+            NemotronParseVisionDropPath(config.drop_path_rate) if config.drop_path_rate > 0.0 else nn.Identity()
+        )
+        self.norm2 = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
+        self.mlp = NemotronParseVisionSwiGLUFFN(config) if config.use_swiglu_ffn else NemotronParseVisionMLP(config)
+        self.layer_scale2 = NemotronParseVisionLayerScale(config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> torch.Tensor:
+        # Self Attention
+        residual = hidden_states
+        hidden_states = self.norm1(hidden_states)
+        hidden_states, _ = self.attention(hidden_states, attention_mask=attention_mask, **kwargs)
+        hidden_states = self.layer_scale1(hidden_states)
+        hidden_states = self.drop_path(hidden_states) + residual
+
+        # Fully Connected
+        residual = hidden_states
+        hidden_states = self.norm2(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.layer_scale2(hidden_states)
+        hidden_states = self.drop_path(hidden_states) + residual
+        return hidden_states
+
+
+@auto_docstring
+class NemotronParseVisionPreTrainedModel(PreTrainedModel):
+    config: NemotronParseVisionConfig
+    base_model_prefix = "model"
+    main_input_name = "pixel_values"
+    supports_gradient_checkpointing = True
+    _no_split_modules = ["NemotronParseVisionLayer"]
+    _keys_to_ignore_on_load_missing = [r"layer_scale\d+\.lambda1"]
+    _supports_sdpa = True
+    _supports_flash_attn = True
+    _can_record_outputs = {
+        "hidden_states": NemotronParseVisionLayer,
+        "attentions": NemotronParseVisionAttention,
+    }
+
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        std = self.config.initializer_range
+        if isinstance(module, NemotronParseVisionPatchEmbeddings):
+            init.trunc_normal_(module.position_embedding, mean=0.0, std=std)
+            init.trunc_normal_(module.cls_register_token, mean=0.0, std=std)
+        elif isinstance(module, NemotronParseVisionLayerScale):
+            init.constant_(module.lambda1, self.config.layerscale_value)
+        elif isinstance(module, NemotronParseVisionModel):
+            init.copy_(module.summary_idxs, torch.tensor(self.config.summary_idxs, dtype=torch.long))
+
+
+class NemotronParseVisionEncoder(NemotronParseVisionPreTrainedModel):
+    def __init__(self, config: NemotronParseVisionConfig):
+        super().__init__(config)
+        self.layer = nn.ModuleList([NemotronParseVisionLayer(config) for _ in range(config.num_hidden_layers)])
+        self.post_init()
+
+    @merge_with_config_defaults
+    @capture_outputs(tie_last_hidden_states=False)
+    @auto_docstring
+    def forward(self, hidden_states: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> BaseModelOutput:
+        for layer in self.layer:
+            hidden_states = layer(hidden_states, **kwargs)
+        return BaseModelOutput(last_hidden_state=hidden_states)
+
+
+@auto_docstring
+class NemotronParseVisionModel(NemotronParseVisionPreTrainedModel):
+    def __init__(self, config: NemotronParseVisionConfig):
+        super().__init__(config)
+        self.config = config
+        self.embeddings = NemotronParseVisionPatchEmbeddings(config)
+        self.encoder = NemotronParseVisionEncoder(config)
+        self.summary_idxs = nn.Buffer(torch.tensor(config.summary_idxs, dtype=torch.long), persistent=True)
+        self.multi_modal_projector = NemotronParseMultiModalProjector(config)
+        self.post_init()
+
+    @property
+    def patch_size(self) -> int:
+        return self.config.patch_size
+
+    @can_return_tuple
+    @auto_docstring
+    def forward(self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> BaseModelOutputWithPooling:
+        r"""
+        pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, height, width)`):
+            The pixel values of the padded pages.
+        """
+        hidden_states = self.embeddings(pixel_values.to(self.dtype))
+        encoder_outputs = self.encoder(hidden_states, **kwargs)
+        last_hidden_state = encoder_outputs.last_hidden_state
+
+        summary = last_hidden_state[:, self.summary_idxs].flatten(1)
+        features = last_hidden_state[:, self.config.num_summary_tokens :]
+        grid = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
+
+        return BaseModelOutputWithPooling(
+            last_hidden_state=last_hidden_state,
+            pooler_output=self.multi_modal_projector(features, summary, grid),
+            hidden_states=encoder_outputs.hidden_states,
+            attentions=encoder_outputs.attentions,
+        )
 
 
 class NemotronParseAttention(nn.Module):
@@ -259,13 +516,13 @@ class NemotronParseAttention(nn.Module):
 
 
 class NemotronParseDecoderLayer(GradientCheckpointingLayer):
-    def __init__(self, config: NemotronParseConfig, layer_idx: int | None = None):
+    def __init__(self, config: NemotronParseTextConfig, layer_idx: int | None = None):
         super().__init__()
-        self.embed_dim = config.d_model
+        self.embed_dim = config.hidden_size
 
         self.self_attn = NemotronParseAttention(
             embed_dim=self.embed_dim,
-            num_heads=config.decoder_attention_heads,
+            num_heads=config.num_attention_heads,
             dropout=config.attention_dropout,
             is_decoder=True,
             is_causal=True,
@@ -273,21 +530,21 @@ class NemotronParseDecoderLayer(GradientCheckpointingLayer):
             layer_idx=layer_idx,
         )
         self.dropout = config.dropout
-        self.activation_fn = ACT2FN[config.activation_function]
+        self.activation_fn = ACT2FN[config.hidden_act]
         self.activation_dropout = config.activation_dropout
 
         self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
         self.encoder_attn = NemotronParseAttention(
             self.embed_dim,
-            config.decoder_attention_heads,
+            config.num_attention_heads,
             dropout=config.attention_dropout,
             is_decoder=True,
             config=config,
             layer_idx=layer_idx,
         )
         self.encoder_attn_layer_norm = nn.LayerNorm(self.embed_dim)
-        self.fc1 = nn.Linear(self.embed_dim, config.decoder_ffn_dim)
-        self.fc2 = nn.Linear(config.decoder_ffn_dim, self.embed_dim)
+        self.fc1 = nn.Linear(self.embed_dim, config.intermediate_size)
+        self.fc2 = nn.Linear(config.intermediate_size, self.embed_dim)
         self.final_layer_norm = nn.LayerNorm(self.embed_dim)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache", expose_in_signature=True)
@@ -352,6 +609,19 @@ class NemotronParseDecoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
+class NemotronParseScaledWordEmbedding(nn.Embedding):
+    """
+    This module overrides nn.Embeddings' forward by multiplying with embeddings scale.
+    """
+
+    def __init__(self, num_embeddings: int, embedding_dim: int, padding_idx: int, embed_scale: float | None = 1.0):
+        super().__init__(num_embeddings, embedding_dim, padding_idx)
+        self.embed_scale = embed_scale
+
+    def forward(self, input_ids: torch.Tensor):
+        return super().forward(input_ids) * self.embed_scale
+
+
 @auto_docstring
 class NemotronParseTextModel(NemotronParsePreTrainedModel):
     """MBart decoder without position embeddings."""
@@ -366,23 +636,17 @@ class NemotronParseTextModel(NemotronParsePreTrainedModel):
     def __init__(self, config: NemotronParseTextConfig):
         super().__init__(config)
         self.dropout = config.dropout
-        self.layerdrop = config.decoder_layerdrop
         self.padding_idx = config.pad_token_id
-        embed_scale = math.sqrt(config.d_model) if config.scale_embedding else 1.0
-
+        embed_scale = math.sqrt(config.hidden_size) if config.scale_embedding else 1.0
         self.embed_tokens = NemotronParseScaledWordEmbedding(
-            config.vocab_size, config.d_model, self.padding_idx, embed_scale=embed_scale
+            config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=embed_scale
         )
         self.layers = nn.ModuleList(
-            [NemotronParseDecoderLayer(config, layer_idx=i) for i in range(config.decoder_layers)]
+            [NemotronParseDecoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)]
         )
-        self.config = config
-
-        self.layernorm_embedding = nn.LayerNorm(config.d_model)
-        self.layer_norm = nn.LayerNorm(config.d_model)
-
+        self.layernorm_embedding = nn.LayerNorm(config.hidden_size)
+        self.layer_norm = nn.LayerNorm(config.hidden_size)
         self.gradient_checkpointing = False
-        # Initialize weights and apply final processing
         self.post_init()
 
     @merge_with_config_defaults
@@ -407,34 +671,19 @@ class NemotronParseTextModel(NemotronParsePreTrainedModel):
             Mask to avoid performing cross-attention on padding tokens of the encoder outputs.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You cannot specify both decoder_input_ids and decoder_inputs_embeds at the same time")
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        # initialize `cache`
         if use_cache and cache is None:
-            cache = (
-                EncoderDecoderCache(DynamicCache(config=self.config), DynamicCache(config=self.config))
-                if encoder_hidden_states is not None or self.config.is_encoder_decoder
-                else DynamicCache(config=self.config)
-            )
-
-        batch_size, seq_length = inputs_embeds.size()[:-1]
-        cache_length = cache.get_seq_length() if cache is not None else 0
-
-        if attention_mask is None and not is_torchdynamo_compiling():
-            # required mask seq length can be calculated via length of past cache
-            mask_seq_length = cache_length + seq_length
-            attention_mask = torch.ones(batch_size, mask_seq_length, device=inputs_embeds.device)
-
-        self_attn_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
+            cache = EncoderDecoderCache(DynamicCache(config=self.config), DynamicCache(config=self.config))
 
         causal_mask = create_causal_mask(
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-            cache=self_attn_cache,
+            cache=cache.self_attention_cache if cache is not None else None,
         )
         encoder_attention_mask = create_bidirectional_mask(
             config=self.config,
@@ -444,16 +693,9 @@ class NemotronParseTextModel(NemotronParsePreTrainedModel):
         )
 
         hidden_states = self.layernorm_embedding(inputs_embeds)
-
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
-        for idx, decoder_layer in enumerate(self.layers):
-            # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
-            if self.training and self.layerdrop > 0.0:
-                dropout_probability = torch.rand([])
-                if dropout_probability < self.layerdrop:
-                    continue
-
+        for decoder_layer in self.layers:
             hidden_states = decoder_layer(
                 hidden_states,
                 causal_mask,
@@ -472,11 +714,16 @@ class NemotronParseTextModel(NemotronParsePreTrainedModel):
         )
 
 
-def shift_tokens_right(input_ids: torch.Tensor, pad_token_id: int):
+def shift_tokens_right(input_ids: torch.Tensor | None, pad_token_id: int):
     """
-    Shift input ids one token to the right, and wrap the last non pad token (the <LID> token) Note that NemotronParse does not
-    have a single `decoder_start_token_id` in contrast to other Bart-like models.
+    Shift input ids one token to the right and move the last non-pad token to the front, as mBART does with its
+    language id.
     """
+    if input_ids is None:
+        raise ValueError(
+            "NemotronParse needs `decoder_input_ids`: the task prompt from the processor, or for training the labels "
+            "shifted right by one."
+        )
     prev_output_tokens = input_ids.clone()
 
     if pad_token_id is None:
@@ -498,7 +745,7 @@ class NemotronParseModel(NemotronParsePreTrainedModel):
         super().__init__(config)
 
         self.decoder = NemotronParseTextModel(config.text_config)
-        self.encoder = NemotronParseVisionEncoder(config)
+        self.encoder = NemotronParseVisionModel(config=config.vision_config)
 
         self.post_init()
 
@@ -671,6 +918,8 @@ class NemotronParseForConditionalGeneration(NemotronParsePreTrainedModel, Genera
 __all__ = [
     "NemotronParsePreTrainedModel",
     "NemotronParseTextModel",
+    "NemotronParseVisionPreTrainedModel",
+    "NemotronParseVisionModel",
     "NemotronParseModel",
     "NemotronParseForConditionalGeneration",
 ]

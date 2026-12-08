@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-11-24.*
+*This model was contributed to Hugging Face Transformers on 2026-12-08.*
 
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
@@ -23,7 +23,7 @@ rendered properly in your Markdown viewer.
 
 # Nemotron-Parse
 
-[Nemotron-Parse](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0) is NVIDIA's document parsing model, released as [v1.2](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.2) and [2.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0). It reads a page image and writes its text in reading order, with the bounding box and semantic class (title, table, caption, ...) of every element. A [C-RADIOv2-H](https://huggingface.co/nvidia/C-RADIOv2-H) vision encoder is followed by a small convolutional neck and an mBART-style decoder without position embeddings.
+[Nemotron-Parse](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0) is NVIDIA's document parsing model, released as [v1.2](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.2) and [2.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0). It reads a page image and writes its text in reading order, with the bounding box and semantic class (title, table, caption, ...) of every element. It is an encoder-decoder model: a [C-RADIOv2-H](https://huggingface.co/nvidia/C-RADIOv2-H) vision encoder and a small convolutional projector encode the page, and an mBART-style decoder without position embeddings cross-attends to the encoded page.
 
 The task prompt selects the output format. The default prompt below asks for boxes, classes and markdown text.
 
@@ -43,9 +43,12 @@ generated_ids = model.generate(**inputs, max_new_tokens=4096)
 print(processor.batch_decode(generated_ids, skip_special_tokens=True)[0])
 ```
 
-The image processor follows the 2.0 preprocessing for both checkpoints: pages are shrunk with antialiasing and padded with white. v1.2's original processor pads with black and resizes without antialiasing, so v1.2 outputs can differ from it in single box coordinates.
+## Notes
 
-Box coordinates are relative to the padded 1664x2048 page; the `postprocessing.py` script in the model repositories maps them back to the original image. For training, pass `labels` together with `decoder_input_ids` (the labels shifted right by one); the model does not derive `decoder_input_ids` from `labels`.
+- The task prompt is decoder input: the processor returns it as `decoder_input_ids` and `decoder_attention_mask`, and the decoder sees no image tokens.
+- The image processor follows the 2.0 preprocessing for both checkpoints: pages are shrunk with antialiasing and padded with white. v1.2's original processor pads with black and resizes without antialiasing, so v1.2 outputs can differ from it in single box coordinates.
+- Box coordinates are relative to the padded 1664x2048 page; the `postprocessing.py` script in the model repositories maps them back to the original image.
+- For training, pass `labels` together with `decoder_input_ids` (the labels shifted right by one); the model does not derive `decoder_input_ids` from `labels`.
 
 ## NemotronParseConfig
 
@@ -54,6 +57,10 @@ Box coordinates are relative to the padded 1664x2048 page; the `postprocessing.p
 ## NemotronParseTextConfig
 
 [[autodoc]] NemotronParseTextConfig
+
+## NemotronParseVisionConfig
+
+[[autodoc]] NemotronParseVisionConfig
 
 ## NemotronParseImageProcessor
 
@@ -73,6 +80,11 @@ Box coordinates are relative to the padded 1664x2048 page; the `postprocessing.p
 ## NemotronParseTextModel
 
 [[autodoc]] NemotronParseTextModel
+    - forward
+
+## NemotronParseVisionModel
+
+[[autodoc]] NemotronParseVisionModel
     - forward
 
 ## NemotronParseForConditionalGeneration

@@ -43,6 +43,9 @@ class NemotronParseModelTester(ModelTesterConfigMixin):
     small_config_overrides = {
         "batch_size": 2,
         "seq_length": 7,
+        "decoder_seq_length": 7,
+        # (16 // 4) * (32 // 4) patches + 8 cls and register tokens
+        "encoder_seq_length": 40,
         "is_training": True,
         "image_height": 16,
         "image_width": 32,
@@ -62,27 +65,17 @@ class NemotronParseModelTester(ModelTesterConfigMixin):
             "num_cls_tokens": 4,
             "num_registers": 4,
             "summary_idxs": [0, 1, 2],
+            "decoder_hidden_size": 32,
         },
         "text_config": {
             "vocab_size": 99,
-            "d_model": 32,
-            "decoder_layers": 2,
-            "decoder_attention_heads": 2,
-            "decoder_ffn_dim": 37,
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "intermediate_size": 37,
             "pad_token_id": 1,
-            "decoder_start_token_id": 2,
         },
     }
-
-    @classmethod
-    def get_small_config_defaults(cls, **kwargs):
-        values = super().get_small_config_defaults(**kwargs)
-        patch_size = values["vision_config"]["patch_size"]
-        values["decoder_seq_length"] = values["seq_length"]
-        values["encoder_seq_length"] = (values["image_height"] // patch_size) * (
-            values["image_width"] // patch_size
-        ) + 8
-        return values
 
     def __init__(self, parent, **kwargs):
         self.parent = parent
@@ -113,6 +106,7 @@ class NemotronParseModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTe
     )
     is_encoder_decoder = True
     _is_composite = True
+    test_resize_embeddings = False
 
     def setUp(self):
         self.model_tester = NemotronParseModelTester(self)
@@ -121,15 +115,32 @@ class NemotronParseModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTe
     def test_config(self):
         self.config_tester.run_common_tests()
 
-    @unittest.skip(
-        reason="The neck shortens the encoder output, so cross-attention keys differ from the encoder length"
-    )
     def test_attention_outputs(self):
-        pass
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        vision_config = self.model_tester.vision_config
+        grid_height = self.model_tester.image_height // vision_config["patch_size"]
+        grid_width = self.model_tester.image_width // vision_config["patch_size"]
+        # the projector merges 4 patches along the width and appends one summary token
+        cross_attention_length = grid_height * grid_width // 4 + 1
+        encoder_seq_length = self.model_tester.encoder_seq_length
+        decoder_seq_length = self.model_tester.decoder_seq_length
+        num_heads = self.model_tester.num_attention_heads
+        num_layers_text = self.model_tester.text_config["num_hidden_layers"]
+        expected = {
+            "encoder_attentions": [vision_config["num_attention_heads"], encoder_seq_length, encoder_seq_length],
+            "decoder_attentions": [num_heads, decoder_seq_length, decoder_seq_length],
+            "cross_attentions": [num_heads, decoder_seq_length, cross_attention_length],
+        }
 
-    @unittest.skip(reason="The strict RadioConfig rejects the scalar `norm_std` set by `_config_zero_init`")
-    def test_can_load_ignoring_mismatched_shapes(self):
-        pass
+        for model_class in self.all_model_classes:
+            model = model_class._from_config(config, attn_implementation="eager").to(torch_device).eval()
+            with torch.no_grad():
+                outputs = model(**self._prepare_for_class(inputs_dict, model_class), output_attentions=True)
+            for name, shape in expected.items():
+                attentions = getattr(outputs, name)
+                num_layers = vision_config["num_hidden_layers"] if name == "encoder_attentions" else num_layers_text
+                self.assertEqual(len(attentions), num_layers)
+                self.assertListEqual(list(attentions[0].shape[-3:]), shape)
 
     @unittest.skip(reason="NemotronParse needs `pixel_values` to generate")
     def test_generate_without_input_ids(self):
@@ -146,14 +157,6 @@ class NemotronParseModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTe
 
     @unittest.skip(reason="No `input_ids`")
     def test_forward_with_logits_to_keep(self):
-        pass
-
-    @unittest.skip(reason="No `input_ids`")
-    def test_resize_tokens_embeddings(self):
-        pass
-
-    @unittest.skip(reason="No `input_ids`")
-    def test_resize_embeddings_untied(self):
         pass
 
 

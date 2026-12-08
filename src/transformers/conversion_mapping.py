@@ -118,6 +118,7 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
     "pi05": "pi0",
+    "nemotron_parse_vision": "radio",
     # class-based mappings
     "AriaModel": "LlavaModel",
     "PaliGemmaModel": "LlavaModel",
@@ -477,7 +478,13 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Chunk(dim=0)],
             ),
         ],
-        "nemotron_parse": [WeightRenaming(r"encoder\.model_encoder\.", "encoder.vision_model.")],
+        "nemotron_parse": [
+            WeightRenaming(r"model_encoder\.radio_model\.", "radio_model."),
+            WeightRenaming(
+                r"encoder\.(conv1|layer_norm1|conv2|layer_norm2|sum_proj|layer_norm3)\.",
+                r"encoder.multi_modal_projector.\1.",
+            ),
+        ],
         "NemotronH_Omni_Reasoning_V3": [
             WeightRenaming(r"^mlp1\.0\.", r"multi_modal_projector\.layer_norm\."),
             WeightRenaming(r"^mlp1\.1\.", r"multi_modal_projector\.linear_1\."),

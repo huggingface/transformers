@@ -432,6 +432,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("nemotron_h", "NemotronHModel"),
         ("nemotron_parse", "NemotronParseModel"),
         ("nemotron_parse_text", "NemotronParseTextModel"),
+        ("nemotron_parse_vision", "NemotronParseVisionModel"),
         ("neomme", "NeoMMEModel"),
         ("neucodec", "NeuCodecModel"),
         ("nllb-moe", "NllbMoeModel"),

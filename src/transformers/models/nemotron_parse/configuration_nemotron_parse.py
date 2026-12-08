@@ -20,15 +20,86 @@
 
 from huggingface_hub.dataclasses import strict
 
-from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...configuration_utils import PreTrainedConfig
 from ...utils import auto_docstring
-from ..auto import AutoConfig
+
+
+@auto_docstring(checkpoint="nvidia/NVIDIA-Nemotron-Parse-2.0")
+@strict
+class NemotronParseVisionConfig(PreTrainedConfig):
+    r"""
+    mlp_ratio (`float`, *optional*, defaults to 4.0):
+        Ratio of the hidden size of the MLP relative to `hidden_size`.
+    use_swiglu_ffn (`bool`, *optional*, defaults to `False`):
+        Whether to use a SwiGLU feed-forward network in the encoder layers instead of the standard MLP.
+    layerscale_value (`float`, *optional*, defaults to 1.0):
+        Initial value for the LayerScale parameters. C-RADIO has no LayerScale; the default of `1.0` makes the
+        (inherited) LayerScale an identity operation.
+    max_img_size (`int`, *optional*, defaults to 2048):
+        Maximum supported image size (in pixels) used to size the position embedding table of the CPE patch generator.
+    num_cls_tokens (`int`, *optional*, defaults to 4):
+        Number of learned class (summary) tokens prepended to the patch sequence.
+    num_registers (`int`, *optional*, defaults to 4):
+        Number of learned register tokens prepended to the patch sequence.
+    patch_dim (`int`, *optional*):
+        Flattened size of one image patch. Derived from `num_channels` and `patch_size`.
+    summary_idxs (`list[int]`, *optional*, defaults to `[0, 1, 2]`):
+        Indices of the class tokens to gather and flatten into the summary token of the projector.
+    decoder_hidden_size (`int`, *optional*, defaults to 1024):
+        Hidden size of the text decoder, which the multimodal projector maps the vision features to.
+    """
+
+    model_type = "nemotron_parse_vision"
+
+    hidden_size: int = 1280
+    num_hidden_layers: int = 32
+    num_attention_heads: int = 16
+    mlp_ratio: float = 4.0
+    hidden_act: str = "gelu"
+    layer_norm_eps: float = 1e-6
+    attention_probs_dropout_prob: float = 0.0
+    drop_path_rate: float = 0.0
+    use_swiglu_ffn: bool = False
+    qkv_bias: bool = True
+
+    # C-RADIO has no layerscale; 1.0 makes the (inherited) layerscale an identity op.
+    layerscale_value: float = 1.0
+    # patch / image
+    num_channels: int = 3
+    patch_size: int = 16
+    # CPE patch generator
+    max_img_size: int = 2048
+    # C-RADIOv2-H: one cls token per teacher, padded with registers to 8 prefix tokens
+    num_cls_tokens: int = 4
+    num_registers: int = 4
+    # derived in `__post_init__` from the patch geometry above
+    patch_dim: int | None = None
+    summary_idxs: list[int] | None = None
+    initializer_range: float = 0.02
+    base_config_key = "vision_config"
+    decoder_hidden_size: int = 1024
+
+    def __post_init__(self, **kwargs):
+        self.patch_dim = self.num_channels * self.patch_size**2
+        if self.summary_idxs is None:
+            self.summary_idxs = [0, 1, 2]
+        super().__post_init__(**kwargs)
+
+    @property
+    def num_summary_tokens(self) -> int:
+        """Number of skipped prefix tokens (cls + registers) before spatial features."""
+        return self.num_cls_tokens + self.num_registers
 
 
 @auto_docstring(checkpoint="nvidia/NVIDIA-Nemotron-Parse-2.0")
 @strict
 class NemotronParseTextConfig(PreTrainedConfig):
     r"""
+    activation_dropout (`float`, *optional*, defaults to 0.0):
+        The dropout ratio for activations inside the feed-forward layers.
+    scale_embedding (`bool`, *optional*, defaults to `True`):
+        Whether to scale the token embeddings by `sqrt(hidden_size)`.
+
     Example:
 
     ```python
@@ -40,32 +111,25 @@ class NemotronParseTextConfig(PreTrainedConfig):
     ```"""
 
     model_type = "nemotron_parse_text"
-    attribute_map = {
-        "num_attention_heads": "decoder_attention_heads",
-        "hidden_size": "d_model",
-        "num_hidden_layers": "decoder_layers",
-    }
+    base_config_key = "text_config"
+
     vocab_size: int = 72256
-    decoder_layers: int = 10
-    decoder_ffn_dim: int = 4096
-    decoder_attention_heads: int = 16
-    decoder_layerdrop: float | int = 0.0
-    use_cache: bool = True
-    is_encoder_decoder: bool = True
-    activation_function: str = "gelu"
-    d_model: int = 1024
+    hidden_size: int = 1024
+    intermediate_size: int = 4096
+    num_hidden_layers: int = 10
+    num_attention_heads: int = 16
+    hidden_act: str = "gelu"
     dropout: float | int = 0.1
     attention_dropout: float | int = 0.0
     activation_dropout: float | int = 0.0
-    init_std: float = 0.02
+    initializer_range: float = 0.02
     scale_embedding: bool = True
+    use_cache: bool = True
     pad_token_id: int | None = 1
     bos_token_id: int | None = 0
     eos_token_id: int | list[int] | None = 2
-    decoder_start_token_id: int | None = 2
-    forced_eos_token_id: int | list[int] | None = 2
+    is_encoder_decoder: bool = True
     tie_word_embeddings: bool = True
-    base_config_key = "text_config"
 
 
 @auto_docstring(checkpoint="nvidia/NVIDIA-Nemotron-Parse-2.0")
@@ -74,29 +138,43 @@ class NemotronParseConfig(PreTrainedConfig):
     model_type = "nemotron_parse"
     sub_configs_defaults = {
         "text_config": NemotronParseTextConfig,
-        # C-RADIOv2-H: one cls token per teacher, padded with registers to 8 prefix tokens
-        "vision_config": SubConfigSpec(
-            config_class=AutoConfig,
-            model_type="radio",
-            init_kwargs={"num_cls_tokens": 4, "num_registers": 4, "summary_idxs": [0, 1, 2]},
-        ),
+        "vision_config": NemotronParseVisionConfig,
     }
 
     text_config: dict | NemotronParseTextConfig | None = None
-    vision_config: dict | PreTrainedConfig | None = None
+    vision_config: dict | NemotronParseVisionConfig | None = None
+    decoder_start_token_id: int | None = 2
     is_encoder_decoder: bool = True
     tie_word_embeddings: bool = True
 
     def __post_init__(self, **kwargs):
-        # The released checkpoints store the sub-configs as `encoder`/`decoder`. Their encoder has an empty
+        # BC: the released checkpoints store the sub-configs as `encoder`/`decoder`. Their encoder has an empty
         # `model_type` and forces eager attention, which would materialize 16 x 13k x 13k attention weights per
-        # layer for a page, and their decoder carries a stale `num_hidden_layers` next to the real `decoder_layers`.
+        # layer for a page. Their decoder is a standalone mBART decoder config: mBART names next to a stale
+        # `num_hidden_layers` and a `hidden_size`, and `is_encoder_decoder: false`.
+        if (decoder := kwargs.pop("decoder", None)) is not None:
+            renamed = {
+                "d_model": "hidden_size",
+                "decoder_layers": "num_hidden_layers",
+                "decoder_attention_heads": "num_attention_heads",
+                "decoder_ffn_dim": "intermediate_size",
+                "activation_function": "hidden_act",
+                "init_std": "initializer_range",
+            }
+            dropped = {*renamed.values(), "is_encoder_decoder"}
+            self.text_config = {renamed.get(k, k): v for k, v in decoder.items() if k not in dropped}
         if (encoder := kwargs.pop("encoder", None)) is not None:
             encoder = {k: v for k, v in encoder.items() if k not in ("model_type", "attn_implementation", "auto_map")}
-            self.vision_config = {**self.sub_configs_defaults["vision_config"].init_kwargs, **encoder}
-        if (decoder := kwargs.pop("decoder", None)) is not None:
-            self.text_config = {k: v for k, v in decoder.items() if k != "num_hidden_layers"}
+            self.vision_config = {**encoder, "decoder_hidden_size": self.text_config["hidden_size"]}
         super().__post_init__(**kwargs)
 
+    def validate_architecture(self):
+        super().validate_architecture()
+        if self.vision_config.decoder_hidden_size != self.text_config.hidden_size:
+            raise ValueError(
+                f"`vision_config.decoder_hidden_size` ({self.vision_config.decoder_hidden_size}) and "
+                f"`text_config.hidden_size` ({self.text_config.hidden_size}) must be equal."
+            )
 
-__all__ = ["NemotronParseConfig", "NemotronParseTextConfig"]
+
+__all__ = ["NemotronParseConfig", "NemotronParseTextConfig", "NemotronParseVisionConfig"]

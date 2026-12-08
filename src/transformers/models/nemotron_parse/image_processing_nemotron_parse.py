@@ -18,6 +18,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+
 import torch
 from torchvision.transforms.v2 import functional as tvF
 
@@ -60,7 +61,7 @@ class NemotronParseImageProcessor(TorchvisionBackend):
     do_convert_rgb = True
 
     def __init__(self, **kwargs: Unpack[NemotronParseImageProcessorKwargs]):
-        # the released `preprocessor_config.json` files also store the size as a redundant `longest_edge`
+        # BC: the released `preprocessor_config.json` files also store the size as a redundant `longest_edge`
         if isinstance(size := kwargs.get("size"), dict):
             kwargs["size"] = {key: value for key, value in size.items() if key != "longest_edge"}
         size = kwargs.pop("size", None)
@@ -117,12 +118,16 @@ class NemotronParseImageProcessor(TorchvisionBackend):
         height, width = image.shape[-2:]
         aspect_ratio = width / height
         new_height, new_width = height, width
+
         if new_height > size.height:
             new_height, new_width = size.height, int(size.height * aspect_ratio)
+
         if new_width > size.width:
             new_height, new_width = int(size.width / aspect_ratio), size.width
+
         if (new_height, new_width) == (height, width):
             return image
+
         return self.resize(image, SizeDict(height=new_height, width=new_width), resample, **kwargs)
 
     def _preprocess(

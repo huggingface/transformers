@@ -12,32 +12,41 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
 from torchvision.transforms.v2 import functional as tvF
 
+from ... import initialization as init
+from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache, EncoderDecoderCache
-from ...configuration_utils import PreTrainedConfig, SubConfigSpec
+from ...configuration_utils import PreTrainedConfig
 from ...image_processing_utils import BatchFeature
 from ...image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, ImageInput, PILImageResampling, SizeDict
 from ...masking_utils import create_bidirectional_mask, create_causal_mask
 from ...modeling_outputs import BaseModelOutputWithPastAndCrossAttentions, BaseModelOutputWithPooling
+from ...modeling_utils import PreTrainedModel
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torchdynamo_compiling, logging
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
-from ..auto import AutoConfig, AutoModel
+from ..dinov2.modeling_dinov2 import Dinov2Attention
 from ..donut.image_processing_donut import DonutImageProcessor, DonutImageProcessorKwargs
-from ..mbart.configuration_mbart import MBartConfig
 from ..pp_formulanet.modeling_pp_formulanet import (
+    PPFormulaNetAttention,
+    PPFormulaNetDecoderLayer,
     PPFormulaNetForConditionalGeneration,
     PPFormulaNetModel,
     PPFormulaNetPreTrainedModel,
+    PPFormulaNetScaledWordEmbedding,
     PPFormulaNetTextModel,
 )
+from ..radio.configuration_radio import RadioConfig
+from ..radio.modeling_radio import RadioLayerScale, RadioModel, RadioPatchEmbeddings, RadioPreTrainedModel
 
 
 logger = logging.get_logger(__name__)
@@ -45,8 +54,64 @@ logger = logging.get_logger(__name__)
 
 @auto_docstring(checkpoint="nvidia/NVIDIA-Nemotron-Parse-2.0")
 @strict
-class NemotronParseTextConfig(MBartConfig):
+class NemotronParseVisionConfig(RadioConfig):
     r"""
+    mlp_ratio (`float`, *optional*, defaults to 4.0):
+        Ratio of the hidden size of the MLP relative to `hidden_size`.
+    use_swiglu_ffn (`bool`, *optional*, defaults to `False`):
+        Whether to use a SwiGLU feed-forward network in the encoder layers instead of the standard MLP.
+    layerscale_value (`float`, *optional*, defaults to 1.0):
+        Initial value for the LayerScale parameters. C-RADIO has no LayerScale; the default of `1.0` makes the
+        (inherited) LayerScale an identity operation.
+    max_img_size (`int`, *optional*, defaults to 2048):
+        Maximum supported image size (in pixels) used to size the position embedding table of the CPE patch generator.
+    num_cls_tokens (`int`, *optional*, defaults to 4):
+        Number of learned class (summary) tokens prepended to the patch sequence.
+    num_registers (`int`, *optional*, defaults to 4):
+        Number of learned register tokens prepended to the patch sequence.
+    patch_dim (`int`, *optional*):
+        Flattened size of one image patch. Derived from `num_channels` and `patch_size`.
+    summary_idxs (`list[int]`, *optional*, defaults to `[0, 1, 2]`):
+        Indices of the class tokens to gather and flatten into the summary token of the projector.
+    decoder_hidden_size (`int`, *optional*, defaults to 1024):
+        Hidden size of the text decoder, which the multimodal projector maps the vision features to.
+    """
+
+    model_type = "nemotron_parse_vision"
+    base_config_key = "vision_config"
+
+    # C-RADIO has no layerscale; 1.0 makes the (inherited) layerscale an identity op.
+    layerscale_value: float = 1.0
+    # C-RADIOv2-H: one cls token per teacher, padded with registers to 8 prefix tokens
+    num_cls_tokens: int = 4
+    num_registers: int = 4
+    decoder_hidden_size: int = 1024
+    hidden_dropout_prob = AttributeError()
+    image_size = AttributeError()
+    video_temporal_patch_size = AttributeError()
+    video_patch_dim = AttributeError()
+    norm_mean = AttributeError()
+    norm_std = AttributeError()
+
+    def __post_init__(self, **kwargs):
+        self.patch_dim = self.num_channels * self.patch_size**2
+        if self.summary_idxs is None:
+            self.summary_idxs = [0, 1, 2]
+        PreTrainedConfig.__post_init__(self, **kwargs)
+
+    def validate_architecture(self):
+        raise AttributeError("Not needed for NemotronParse")
+
+
+@auto_docstring(checkpoint="nvidia/NVIDIA-Nemotron-Parse-2.0")
+@strict
+class NemotronParseTextConfig(PreTrainedConfig):
+    r"""
+    activation_dropout (`float`, *optional*, defaults to 0.0):
+        The dropout ratio for activations inside the feed-forward layers.
+    scale_embedding (`bool`, *optional*, defaults to `True`):
+        Whether to scale the token embeddings by `sqrt(hidden_size)`.
+
     Example:
 
     ```python
@@ -59,22 +124,24 @@ class NemotronParseTextConfig(MBartConfig):
 
     model_type = "nemotron_parse_text"
     base_config_key = "text_config"
-    attribute_map = {
-        "num_attention_heads": "decoder_attention_heads",
-        "hidden_size": "d_model",
-        "num_hidden_layers": "decoder_layers",
-    }
+
     vocab_size: int = 72256
-    decoder_layers: int = 10
+    hidden_size: int = 1024
+    intermediate_size: int = 4096
+    num_hidden_layers: int = 10
+    num_attention_heads: int = 16
+    hidden_act: str = "gelu"
+    dropout: float | int = 0.1
+    attention_dropout: float | int = 0.0
+    activation_dropout: float | int = 0.0
+    initializer_range: float = 0.02
     scale_embedding: bool = True
-    decoder_start_token_id: int | None = 2
-    max_position_embeddings = AttributeError()
-    encoder_layers = AttributeError()
-    encoder_ffn_dim = AttributeError()
-    encoder_attention_heads = AttributeError()
-    encoder_layerdrop = AttributeError()
-    classifier_dropout = AttributeError()
-    is_decoder = AttributeError()
+    use_cache: bool = True
+    pad_token_id: int | None = 1
+    bos_token_id: int | None = 0
+    eos_token_id: int | list[int] | None = 2
+    is_encoder_decoder: bool = True
+    tie_word_embeddings: bool = True
 
 
 @auto_docstring(checkpoint="nvidia/NVIDIA-Nemotron-Parse-2.0")
@@ -83,29 +150,43 @@ class NemotronParseConfig(PreTrainedConfig):
     model_type = "nemotron_parse"
     sub_configs_defaults = {
         "text_config": NemotronParseTextConfig,
-        # C-RADIOv2-H: one cls token per teacher, padded with registers to 8 prefix tokens
-        "vision_config": SubConfigSpec(
-            config_class=AutoConfig,
-            model_type="radio",
-            init_kwargs={"num_cls_tokens": 4, "num_registers": 4, "summary_idxs": [0, 1, 2]},
-        ),
+        "vision_config": NemotronParseVisionConfig,
     }
 
     text_config: dict | NemotronParseTextConfig | None = None
-    vision_config: dict | PreTrainedConfig | None = None
+    vision_config: dict | NemotronParseVisionConfig | None = None
+    decoder_start_token_id: int | None = 2
     is_encoder_decoder: bool = True
     tie_word_embeddings: bool = True
 
     def __post_init__(self, **kwargs):
-        # The released checkpoints store the sub-configs as `encoder`/`decoder`. Their encoder has an empty
+        # BC: the released checkpoints store the sub-configs as `encoder`/`decoder`. Their encoder has an empty
         # `model_type` and forces eager attention, which would materialize 16 x 13k x 13k attention weights per
-        # layer for a page, and their decoder carries a stale `num_hidden_layers` next to the real `decoder_layers`.
+        # layer for a page. Their decoder is a standalone mBART decoder config: mBART names next to a stale
+        # `num_hidden_layers` and a `hidden_size`, and `is_encoder_decoder: false`.
+        if (decoder := kwargs.pop("decoder", None)) is not None:
+            renamed = {
+                "d_model": "hidden_size",
+                "decoder_layers": "num_hidden_layers",
+                "decoder_attention_heads": "num_attention_heads",
+                "decoder_ffn_dim": "intermediate_size",
+                "activation_function": "hidden_act",
+                "init_std": "initializer_range",
+            }
+            dropped = {*renamed.values(), "is_encoder_decoder"}
+            self.text_config = {renamed.get(k, k): v for k, v in decoder.items() if k not in dropped}
         if (encoder := kwargs.pop("encoder", None)) is not None:
             encoder = {k: v for k, v in encoder.items() if k not in ("model_type", "attn_implementation", "auto_map")}
-            self.vision_config = {**self.sub_configs_defaults["vision_config"].init_kwargs, **encoder}
-        if (decoder := kwargs.pop("decoder", None)) is not None:
-            self.text_config = {k: v for k, v in decoder.items() if k != "num_hidden_layers"}
+            self.vision_config = {**encoder, "decoder_hidden_size": self.text_config["hidden_size"]}
         super().__post_init__(**kwargs)
+
+    def validate_architecture(self):
+        super().validate_architecture()
+        if self.vision_config.decoder_hidden_size != self.text_config.hidden_size:
+            raise ValueError(
+                f"`vision_config.decoder_hidden_size` ({self.vision_config.decoder_hidden_size}) and "
+                f"`text_config.hidden_size` ({self.text_config.hidden_size}) must be equal."
+            )
 
 
 class NemotronParseImageProcessorKwargs(DonutImageProcessorKwargs):
@@ -121,7 +202,7 @@ class NemotronParseImageProcessor(DonutImageProcessor):
     do_convert_rgb = True
 
     def __init__(self, **kwargs: Unpack[NemotronParseImageProcessorKwargs]):
-        # the released `preprocessor_config.json` files also store the size as a redundant `longest_edge`
+        # BC: the released `preprocessor_config.json` files also store the size as a redundant `longest_edge`
         if isinstance(size := kwargs.get("size"), dict):
             kwargs["size"] = {key: value for key, value in size.items() if key != "longest_edge"}
         super().__init__(**kwargs)
@@ -137,12 +218,16 @@ class NemotronParseImageProcessor(DonutImageProcessor):
         height, width = image.shape[-2:]
         aspect_ratio = width / height
         new_height, new_width = height, width
+
         if new_height > size.height:
             new_height, new_width = size.height, int(size.height * aspect_ratio)
+
         if new_width > size.width:
             new_height, new_width = int(size.width / aspect_ratio), size.width
+
         if (new_height, new_width) == (height, width):
             return image
+
         return self.resize(image, SizeDict(height=new_height, width=new_width), resample, **kwargs)
 
     def pad_image(self, image: "torch.Tensor", size: SizeDict, random_padding: bool = False) -> "torch.Tensor":
@@ -184,8 +269,8 @@ class NemotronParseProcessor(ProcessorMixin):
 
 @auto_docstring
 class NemotronParsePreTrainedModel(PPFormulaNetPreTrainedModel):
-    # splitting the vision encoder would leave the direct `summary_idxs` buffer of `RadioModel` without a device
-    _no_split_modules = ["NemotronParseVisionEncoder", "NemotronParseDecoderLayer"]
+    # splitting the vision model would leave its direct `summary_idxs` buffer without a device
+    _no_split_modules = ["NemotronParseVisionModel", "NemotronParseDecoderLayer"]
     _keep_in_fp32_modules_strict = AttributeError()
     _supports_sdpa = True
     input_modalities = ("image", "text")
@@ -196,40 +281,139 @@ class NemotronParsePreTrainedModel(PPFormulaNetPreTrainedModel):
         raise AttributeError("Not needed for NemotronParse")
 
 
-@auto_docstring
-class NemotronParseVisionEncoder(NemotronParsePreTrainedModel):
-    def __init__(self, config: NemotronParseConfig):
-        super().__init__(config)
-        vision_config = config.vision_config
-        hidden_size = config.text_config.d_model
-        self.vision_model = AutoModel.from_config(vision_config)
-        self.vision_model.make_preprocessor_external()
-        self.conv1 = nn.Conv1d(vision_config.hidden_size, hidden_size, kernel_size=1)
+class NemotronParseMultiModalProjector(nn.Module):
+    def __init__(self, config: NemotronParseVisionConfig):
+        super().__init__()
+        hidden_size = config.decoder_hidden_size
+        self.conv1 = nn.Conv1d(config.hidden_size, hidden_size, kernel_size=1)
         self.layer_norm1 = nn.LayerNorm(hidden_size, eps=1e-6)
         self.conv2 = nn.Conv2d(hidden_size, hidden_size, kernel_size=(1, 4), stride=(1, 4), bias=False)
         self.layer_norm2 = nn.LayerNorm(hidden_size, eps=1e-6)
-        self.sum_proj = nn.Linear(len(vision_config.summary_idxs) * vision_config.hidden_size, hidden_size)
+        self.sum_proj = nn.Linear(len(config.summary_idxs) * config.hidden_size, hidden_size)
         self.layer_norm3 = nn.LayerNorm(hidden_size, eps=1e-6)
-        self.post_init()
+
+    def forward(self, features: torch.Tensor, summary: torch.Tensor, grid: tuple[int, int]) -> torch.Tensor:
+        features = self.layer_norm1(self.conv1(features.transpose(1, 2)).transpose(1, 2))
+        features = self.conv2(features.transpose(1, 2).unflatten(2, grid))
+        features = self.layer_norm2(features.flatten(2).transpose(1, 2))
+        summary = self.layer_norm3(self.sum_proj(summary))
+        return torch.cat([features, summary.unsqueeze(1)], dim=1)
+
+
+class NemotronParseVisionPatchEmbeddings(RadioPatchEmbeddings):
+    def __init__(self, config: NemotronParseVisionConfig):
+        super().__init__(config)
+        del self.video_patch_projection
+
+    def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        return self._embed_dense_patches(pixel_values, self.patch_projection)
+
+    def embed_image(self):
+        raise AttributeError("Not needed for NemotronParse")
+
+    def embed_video(self):
+        raise AttributeError("Not needed for NemotronParse")
+
+    def _embed_packed_patches(self):
+        raise AttributeError("Not needed for NemotronParse")
+
+
+class NemotronParseVisionLayerScale(RadioLayerScale):
+    pass
+
+
+class NemotronParseVisionAttention(Dinov2Attention):
+    pass
+
+
+class NemotronParseVisionPreTrainedModel(RadioPreTrainedModel):
+    def _init_weights(self, module):
+        PreTrainedModel._init_weights(self, module)
+        std = self.config.initializer_range
+        if isinstance(module, NemotronParseVisionPatchEmbeddings):
+            init.trunc_normal_(module.position_embedding, mean=0.0, std=std)
+            init.trunc_normal_(module.cls_register_token, mean=0.0, std=std)
+        elif isinstance(module, NemotronParseVisionLayerScale):
+            init.constant_(module.lambda1, self.config.layerscale_value)
+        elif isinstance(module, NemotronParseVisionModel):
+            init.copy_(module.summary_idxs, torch.tensor(self.config.summary_idxs, dtype=torch.long))
+
+
+@auto_docstring
+class NemotronParseVisionModel(RadioModel):
+    def __init__(self, config: NemotronParseVisionConfig):
+        super().__init__(config)
+        del self.input_conditioner
+        self.multi_modal_projector = NemotronParseMultiModalProjector(config)
+
+    def make_preprocessor_external(self):
+        raise AttributeError("Not needed for NemotronParse")
+
+    def _forward_packed(self):
+        raise AttributeError("Not needed for NemotronParse")
 
     @can_return_tuple
     @auto_docstring
     def forward(self, pixel_values: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> BaseModelOutputWithPooling:
-        vision_outputs = self.vision_model(pixel_values.to(self.dtype), **kwargs)
-        patch_size = self.config.vision_config.patch_size
-        grid = (pixel_values.shape[-2] // patch_size, pixel_values.shape[-1] // patch_size)
+        r"""
+        pixel_values (`torch.Tensor` of shape `(batch_size, num_channels, height, width)`):
+            The pixel values of the padded pages.
+        """
+        hidden_states = self.embeddings(pixel_values.to(self.dtype))
+        encoder_outputs = self.encoder(hidden_states, **kwargs)
+        last_hidden_state = encoder_outputs.last_hidden_state
 
-        features = self.layer_norm1(self.conv1(vision_outputs.features.transpose(1, 2)).transpose(1, 2))
-        features = self.conv2(features.transpose(1, 2).unflatten(2, grid))
-        features = self.layer_norm2(features.flatten(2).transpose(1, 2))
-        summary = self.layer_norm3(self.sum_proj(vision_outputs.summary))
+        summary = last_hidden_state[:, self.summary_idxs].flatten(1)
+        features = last_hidden_state[:, self.config.num_summary_tokens :]
+        grid = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
 
         return BaseModelOutputWithPooling(
-            last_hidden_state=vision_outputs.last_hidden_state,
-            pooler_output=torch.cat([features, summary.unsqueeze(1)], dim=1),
-            hidden_states=vision_outputs.hidden_states,
-            attentions=vision_outputs.attentions,
+            last_hidden_state=last_hidden_state,
+            pooler_output=self.multi_modal_projector(features, summary, grid),
+            hidden_states=encoder_outputs.hidden_states,
+            attentions=encoder_outputs.attentions,
         )
+
+
+class NemotronParseAttention(PPFormulaNetAttention):
+    pass
+
+
+class NemotronParseDecoderLayer(PPFormulaNetDecoderLayer):
+    def __init__(self, config: NemotronParseTextConfig, layer_idx: int | None = None):
+        nn.Module.__init__(self)
+        self.embed_dim = config.hidden_size
+
+        self.self_attn = NemotronParseAttention(
+            embed_dim=self.embed_dim,
+            num_heads=config.num_attention_heads,
+            dropout=config.attention_dropout,
+            is_decoder=True,
+            is_causal=True,
+            config=config,
+            layer_idx=layer_idx,
+        )
+        self.dropout = config.dropout
+        self.activation_fn = ACT2FN[config.hidden_act]
+        self.activation_dropout = config.activation_dropout
+
+        self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
+        self.encoder_attn = NemotronParseAttention(
+            self.embed_dim,
+            config.num_attention_heads,
+            dropout=config.attention_dropout,
+            is_decoder=True,
+            config=config,
+            layer_idx=layer_idx,
+        )
+        self.encoder_attn_layer_norm = nn.LayerNorm(self.embed_dim)
+        self.fc1 = nn.Linear(self.embed_dim, config.intermediate_size)
+        self.fc2 = nn.Linear(config.intermediate_size, self.embed_dim)
+        self.final_layer_norm = nn.LayerNorm(self.embed_dim)
+
+
+class NemotronParseScaledWordEmbedding(PPFormulaNetScaledWordEmbedding):
+    pass
 
 
 @auto_docstring
@@ -237,9 +421,20 @@ class NemotronParseTextModel(PPFormulaNetTextModel):
     """MBart decoder without position embeddings."""
 
     def __init__(self, config: NemotronParseTextConfig):
-        super().__init__(config)
-        del self.max_target_positions
-        del self.embed_positions
+        NemotronParsePreTrainedModel.__init__(self, config)
+        self.dropout = config.dropout
+        self.padding_idx = config.pad_token_id
+        embed_scale = math.sqrt(config.hidden_size) if config.scale_embedding else 1.0
+        self.embed_tokens = NemotronParseScaledWordEmbedding(
+            config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=embed_scale
+        )
+        self.layers = nn.ModuleList(
+            [NemotronParseDecoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)]
+        )
+        self.layernorm_embedding = nn.LayerNorm(config.hidden_size)
+        self.layer_norm = nn.LayerNorm(config.hidden_size)
+        self.gradient_checkpointing = False
+        self.post_init()
 
     @merge_with_config_defaults
     @capture_outputs
@@ -263,34 +458,19 @@ class NemotronParseTextModel(PPFormulaNetTextModel):
             Mask to avoid performing cross-attention on padding tokens of the encoder outputs.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You cannot specify both decoder_input_ids and decoder_inputs_embeds at the same time")
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        # initialize `cache`
         if use_cache and cache is None:
-            cache = (
-                EncoderDecoderCache(DynamicCache(config=self.config), DynamicCache(config=self.config))
-                if encoder_hidden_states is not None or self.config.is_encoder_decoder
-                else DynamicCache(config=self.config)
-            )
-
-        batch_size, seq_length = inputs_embeds.size()[:-1]
-        cache_length = cache.get_seq_length() if cache is not None else 0
-
-        if attention_mask is None and not is_torchdynamo_compiling():
-            # required mask seq length can be calculated via length of past cache
-            mask_seq_length = cache_length + seq_length
-            attention_mask = torch.ones(batch_size, mask_seq_length, device=inputs_embeds.device)
-
-        self_attn_cache = cache.self_attention_cache if isinstance(cache, EncoderDecoderCache) else cache
+            cache = EncoderDecoderCache(DynamicCache(config=self.config), DynamicCache(config=self.config))
 
         causal_mask = create_causal_mask(
             config=self.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
-            cache=self_attn_cache,
+            cache=cache.self_attention_cache if cache is not None else None,
         )
         encoder_attention_mask = create_bidirectional_mask(
             config=self.config,
@@ -300,16 +480,9 @@ class NemotronParseTextModel(PPFormulaNetTextModel):
         )
 
         hidden_states = self.layernorm_embedding(inputs_embeds)
-
         hidden_states = nn.functional.dropout(hidden_states, p=self.dropout, training=self.training)
 
-        for idx, decoder_layer in enumerate(self.layers):
-            # add LayerDrop (see https://huggingface.co/papers/1909.11556 for description)
-            if self.training and self.layerdrop > 0.0:
-                dropout_probability = torch.rand([])
-                if dropout_probability < self.layerdrop:
-                    continue
-
+        for decoder_layer in self.layers:
             hidden_states = decoder_layer(
                 hidden_states,
                 causal_mask,
@@ -328,12 +501,33 @@ class NemotronParseTextModel(PPFormulaNetTextModel):
         )
 
 
+def shift_tokens_right(input_ids: torch.Tensor | None, pad_token_id: int):
+    """
+    Shift input ids one token to the right and move the last non-pad token to the front, as mBART does with its
+    language id.
+    """
+    if input_ids is None:
+        raise ValueError(
+            "NemotronParse needs `decoder_input_ids`: the task prompt from the processor, or for training the labels "
+            "shifted right by one."
+        )
+    prev_output_tokens = input_ids.clone()
+
+    if pad_token_id is None:
+        raise ValueError("self.model.config.pad_token_id has to be defined.")
+    # replace possible -100 values in labels by `pad_token_id`
+    prev_output_tokens.masked_fill_(prev_output_tokens == -100, pad_token_id)
+
+    index_of_eos = (prev_output_tokens.ne(pad_token_id).sum(dim=1) - 1).unsqueeze(-1)
+    decoder_start_tokens = prev_output_tokens.gather(1, index_of_eos).squeeze()
+    prev_output_tokens[:, 1:] = prev_output_tokens[:, :-1].clone()
+    prev_output_tokens[:, 0] = decoder_start_tokens
+
+    return prev_output_tokens
+
+
 @auto_docstring
 class NemotronParseModel(PPFormulaNetModel):
-    def __init__(self, config: NemotronParseConfig):
-        super().__init__(config)
-        self.encoder = NemotronParseVisionEncoder(config)
-
     def get_input_embeddings(self):
         return self.decoder.embed_tokens
 
@@ -371,10 +565,13 @@ class NemotronParseForConditionalGeneration(PPFormulaNetForConditionalGeneration
 __all__ = [
     "NemotronParseConfig",
     "NemotronParseTextConfig",
+    "NemotronParseVisionConfig",
     "NemotronParseImageProcessor",
     "NemotronParseProcessor",
     "NemotronParsePreTrainedModel",
     "NemotronParseTextModel",
+    "NemotronParseVisionPreTrainedModel",
+    "NemotronParseVisionModel",
     "NemotronParseModel",
     "NemotronParseForConditionalGeneration",
 ]
