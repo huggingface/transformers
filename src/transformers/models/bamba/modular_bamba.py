@@ -152,8 +152,6 @@ class BambaMixer(Mamba2Mixer):
 
     @torch.no_grad()
     def init_bamba_weights(self):
-        if self.dt_bias_zeros is not None:
-            init.zeros_(self.dt_bias_zeros)
         A = torch.arange(1, self.num_heads + 1, device=self.A_log.device, dtype=torch.float32)
         init.copy_(self.A_log, torch.log(A))
         init.ones_(self.D)
@@ -247,7 +245,11 @@ class BambaPreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, BambaMixer):
-            module.init_bamba_weights()
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
+            init.ones_(module.dt_bias)
+            init.copy_(module.A_log, torch.log(torch.arange(1, module.num_heads + 1)))
+            init.ones_(module.D)
 
 
 @auto_docstring

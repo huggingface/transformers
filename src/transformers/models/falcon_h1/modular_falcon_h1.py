@@ -372,7 +372,11 @@ class FalconH1PreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, FalconH1Mixer):
-            module.init_falcon_h1_weights()
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
+            init.ones_(module.dt_bias)
+            init.copy_(module.A_log, torch.log(torch.arange(1, module.num_heads + 1)))
+            init.ones_(module.D)
         elif isinstance(module, FalconH1Model):
             mup_vector = compute_mup_vector(module.config)
             for layer in module.layers:
