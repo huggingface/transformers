@@ -15,8 +15,6 @@
 
 import unittest
 
-import pytest
-
 from transformers import (
     AutoProcessor,
     Phi3VConfig,
@@ -26,13 +24,13 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
-    cleanup,
     require_torch,
     slow,
     torch_device,
 )
 
 from ...test_image_processing_common import load_test_image
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -63,18 +61,8 @@ class Phi3VVisionText2TextModelTester(VLMModelTester):
 class Phi3VForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Phi3VVisionText2TextModelTester
     skip_test_image_features_output_shape = True
-
-    @pytest.mark.xfail(reason="The vision tower's post_layernorm is not used.")
-    def test_training_gradient_checkpointing(self):
-        super().test_training_gradient_checkpointing()
-
-    @pytest.mark.xfail(reason="The vision tower's post_layernorm is not used.")
-    def test_training_gradient_checkpointing_use_reentrant_false(self):
-        super().test_training_gradient_checkpointing_use_reentrant_false()
-
-    @pytest.mark.xfail(reason="The vision tower's post_layernorm is not used.")
-    def test_training_gradient_checkpointing_use_reentrant_true(self):
-        super().test_training_gradient_checkpointing_use_reentrant_true()
+    # The vision tower's post_layernorm is not used
+    test_all_params_have_gradient = False
 
     def test_longrope_generation_crossing_boundary(self):
         config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
@@ -115,13 +103,8 @@ class Phi3VForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
                 ).logits[:, -1]
                 torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-4)
 
-    @unittest.skip(reason="The common test keeps `pixel_values[:1]`, but the crops of all images are packed")
-    def test_flash_attn_2_inference_equivalence(self):
-        pass
-
-    @unittest.skip(reason="The common test keeps `pixel_values[:1]`, but the crops of all images are packed")
-    def test_flash_attn_2_inference_equivalence_right_padding(self):
-        pass
+    def flash_attn_inference_equivalence(self, **kwargs):
+        self.skipTest(reason="The common test keeps `pixel_values[:1]`, but the crops of all images are packed")
 
     def test_reverse_loading_mapping(self):
         # The Hub checkpoints are saved from the model with head, the mapping is written for that layout
@@ -129,11 +112,8 @@ class Phi3VForConditionalGenerationModelTest(VLMModelTest, unittest.TestCase):
 
 
 @require_torch
-class Phi3VForConditionalGenerationIntegrationTest(unittest.TestCase):
+class Phi3VForConditionalGenerationIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     model_id = "microsoft/Phi-3.5-vision-instruct"
-
-    def tearDown(self):
-        cleanup(torch_device, gc_collect=True)
 
     @slow
     def test_small_model_integration_test(self):
