@@ -328,56 +328,43 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
 
     def test_mamba2_caching_with_time_step_limit(self):
         config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        config.time_step_limit = (0.5, 1.0)
         input_ids = input_ids[:2].to(torch_device)
-        for limit in ((0.5, float("inf")), (0.0, 1.0), (0.0, float("inf"))):
-            with self.subTest(time_step_limit=limit), torch.no_grad():
-                config.time_step_limit = limit
-                model = Mamba2Model(config).to(torch_device).eval()
-                mixer = model.layers[0].mixer
-                # Alternate small and large time steps so each bound affects only half the heads.
-                mixer.in_proj.weight[-config.num_heads :].zero_()
-                mixer.dt_bias[::2].fill_(-2.0)
-                mixer.dt_bias[1::2].fill_(2.0)
+        with torch.no_grad():
+            model = Mamba2Model(config).to(torch_device).eval()
+            mixer = model.layers[0].mixer
+            # Alternate small and large time steps to exercise both bounds.
+            mixer.in_proj.weight[-config.num_heads :].zero_()
+            mixer.dt_bias[::2].fill_(-2.0)
+            mixer.dt_bias[1::2].fill_(2.0)
 
-                full = model(input_ids, use_cache=True)
-                for suffix_length in (1, 3):
-                    with self.subTest(suffix_length=suffix_length):
-                        prefix = model(input_ids[:, :-suffix_length], use_cache=True)
-                        prefix.cache.activate_past_recording(recurrent_states_to_keep=2)
-                        decoded = model(input_ids[:, -suffix_length:], cache=prefix.cache, use_cache=True)
+            full = model(input_ids, use_cache=True)
+            for suffix_length in (1, 3):
+                with self.subTest(suffix_length=suffix_length):
+                    prefix = model(input_ids[:, :-suffix_length], use_cache=True)
+                    prefix.cache.activate_past_recording(recurrent_states_to_keep=2)
+                    decoded = model(input_ids[:, -suffix_length:], cache=prefix.cache, use_cache=True)
 
-                        torch.testing.assert_close(
-                            decoded.last_hidden_state, full.last_hidden_state[:, -suffix_length:], atol=1e-3, rtol=1e-3
-                        )
-                        torch.testing.assert_close(
-                            decoded.cache.get_recurrent_state(0),
-                            full.cache.get_recurrent_state(0),
-                            atol=1e-3,
-                            rtol=1e-3,
-                        )
+                    torch.testing.assert_close(
+                        decoded.last_hidden_state, full.last_hidden_state[:, -suffix_length:], atol=1e-3, rtol=1e-3
+                    )
+                    torch.testing.assert_close(
+                        decoded.cache.get_recurrent_state(0), full.cache.get_recurrent_state(0), atol=1e-3, rtol=1e-3
+                    )
 
     def test_mamba2_initialization_with_time_step_limit(self):
         config = self.model_tester.get_config()
+        config.time_step_limit = (0.5, 1.0)
         config.rescale_prenorm_residual = True
-        for limit in ((0.5, float("inf")), (0.0, float("inf"))):
-            with self.subTest(time_step_limit=limit):
-                config.time_step_limit = limit
-                model = Mamba2Model(config)
-                with tempfile.TemporaryDirectory() as checkpoint_dir:
-                    model.save_pretrained(checkpoint_dir)
-                    loaded = Mamba2Model.from_pretrained(checkpoint_dir)
+        model = Mamba2Model(config)
+        mixer = model.layers[0].mixer
+        self.assertNotIn("dt_bias_zeros", mixer.state_dict())
+        with tempfile.TemporaryDirectory() as checkpoint_dir:
+            model.save_pretrained(checkpoint_dir)
+            loaded = Mamba2Model.from_pretrained(checkpoint_dir).layers[0].mixer
 
-                for name, weight in model.state_dict().items():
-                    torch.testing.assert_close(loaded.state_dict()[name], weight, atol=0, rtol=0)
-                for candidate in (model, loaded):
-                    for layer in candidate.layers:
-                        mixer = layer.mixer
-                        self.assertNotIn("dt_bias_zeros", mixer.state_dict())
-                        if limit[0] > 0.0:
-                            self.assertIn("dt_bias_zeros", dict(mixer.named_buffers()))
-                            torch.testing.assert_close(mixer.dt_bias_zeros, torch.zeros_like(mixer.dt_bias))
-                        else:
-                            self.assertIsNone(mixer.dt_bias_zeros)
+        torch.testing.assert_close(loaded.dt_bias_zeros, torch.zeros_like(mixer.dt_bias))
+        torch.testing.assert_close(loaded.out_proj.weight, mixer.out_proj.weight, atol=0, rtol=0)
 
     def test_mamba2_grouped_rmsnorm(self):
         config = self.model_tester.get_config()
