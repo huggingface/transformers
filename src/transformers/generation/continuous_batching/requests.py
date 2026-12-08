@@ -333,41 +333,64 @@ class FutureRequestState:
         self.query_length = query_length
 
 
-class FutureBatch:
-    """A container to describe a batch to be scheduled."""
+class ScheduledBatch:
+    """A batch of requests that has been scheduled successfully and is going to be processed."""
 
-    # This makes instantiating this class faster
-    __slots__ = ("requests", "token_budget", "cache_budget")
-
-    def __init__(self, requests: list[FutureRequestState], token_budget: int, cache_budget: int) -> None:
+    def __init__(
+        self, requests: list[FutureRequestState], use_block_table: bool, num_q_tokens: int, max_kv_read: int
+    ) -> None:
+        """Initialize a successfully scheduled batch. Args:
+            - requests: the list of scheduled requests in their "FutureRequestState" form
+            - use_block_table: a boolean indicating if the batch uses the block table
+            - num_q_tokens: the total number of query tokens
+            - max_kv_read: the maximum number of kv tokens read. Zeroed if use_block_table is True
+        """
         self.requests = requests
-        self.token_budget = token_budget
-        self.cache_budget = cache_budget
+        self.use_block_table = use_block_table
+        self.num_q_tokens = num_q_tokens
+        self.max_kv_read = 0 if use_block_table else max_kv_read
+
+        self.is_decode = len(requests) == num_q_tokens  # TODO: this is false if we allows for 0 token requests
+        self.is_padded = False
+
+    @classmethod
+    def fake_batch(
+        cls, cache: "PagedAttentionCache", num_requests: int, status: RequestStatus, num_q_tokens: int, max_kv_read: int, use_block_table: bool
+    ) -> "ScheduledBatch":
+        """Returns a fake ScheduledBatch with the required characteristics."""
+        # Setup
+        request_ids = [f"__warmup_{status.name}_{i}__" for i in range(num_requests)]
+        total_tokens = num_q_tokens + max_kv_read
+        # Main loop
+        future_states = []
+        for req_id in request_ids:
+            state = RequestState(request_id=req_id, initial_tokens=[0] * total_tokens, max_new_tokens=1)
+            state._status = status  # bypass the property setter to avoid the lifecycle side effects
+            state.tokens_to_process = [0] * num_q_tokens
+            state.position_offset = max_kv_read
+            # Stop if allocation fails for any request. Since position_offset acts as the past length, this allocates
+            # enough cache for the whole fake request (past + query).
+            if not cache.can_store_request_tokens(state, num_q_tokens):
+                return future_states
+            future_states.append(
+                FutureRequestState(state, has_new_token=True, complete_blocks=0, query_length=num_q_tokens)
+            )
+        return cls(future_states, use_block_table=use_block_table, num_q_tokens=num_q_tokens, max_kv_read=max_kv_read)
+
+    def __len__(self) -> int:
+        return len(self.requests)
 
 
-def create_warmup_future_states(
-    num: int,
-    status: RequestStatus,
-    num_q_tokens: int,
-    max_kv_read: int,
-    cache: "PagedAttentionCache",
-) -> list[FutureRequestState]:
-    """A utility function to create a list of FutureRequestStates for the warmup of CB."""
-    # Setup
-    request_ids = [f"__warmup_{status.name}_{i}__" for i in range(num)]
-    total_tokens = num_q_tokens + max_kv_read
-    # Main loop
-    future_states = []
-    for req_id in request_ids:
-        state = RequestState(request_id=req_id, initial_tokens=[0] * total_tokens, max_new_tokens=1)
-        state._status = status  # bypass the property setter to avoid the lifecycle side effects
-        state.tokens_to_process = [0] * num_q_tokens
-        state.position_offset = max_kv_read
-        # Stop if allocation fails for any request. Since position_offset acts as the past length, this allocates
-        # enough cache for the whole fake request (past + query).
-        if not cache.can_store_request_tokens(state, num_q_tokens):
-            return future_states
-        future_states.append(
-            FutureRequestState(state, has_new_token=True, complete_blocks=0, query_length=num_q_tokens)
-        )
-    return future_states
+# Deprecated functions
+def create_warmup_future_states(num: int, status, num_q_tokens: int, max_kv_read: int, cache) -> list:
+    """A deprecated utility function to create a list of FutureRequestStates for the warmup of CB."""
+
+    warnings.warn(
+        "`create_warmup_future_states` has been replaced by ScheduledBatch.fake_batch() and will be deleted from "
+        "requests.py in v5.32. Please use ScheduledBatch.fake_batch() instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+
+    fake_batch = ScheduledBatch.fake_batch(cache, num, status, num_q_tokens, max_kv_read, False)
+    return fake_batch.requests
