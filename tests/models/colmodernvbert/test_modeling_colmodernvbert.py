@@ -19,8 +19,9 @@ from typing import ClassVar
 from huggingface_hub import hf_hub_download
 from PIL import Image
 
+from tests._helpers import floats_tensor, ids_tensor
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from tests.test_modeling_common import ModelTesterMixin
 from transformers import (
     is_torch_available,
 )
