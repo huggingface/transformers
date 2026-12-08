@@ -1164,11 +1164,7 @@ class GraniteMoeHybridPreTrainedModel(PreTrainedModel):
         elif isinstance(module, GraniteMoeHybridTopKRouter):
             init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
         if isinstance(module, GraniteMoeHybridMambaLayer):
-            if module.dt_bias_zeros is not None:
-                init.zeros_(module.dt_bias_zeros)
-            init.ones_(module.dt_bias)
-            init.copy_(module.A_log, torch.log(torch.arange(1, module.num_heads + 1)))
-            init.ones_(module.D)
+            module.init_granitemoehybrid_weights()
         elif isinstance(module, GraniteMoeHybridRMSNormGated):
             init.ones_(module.weight)
 

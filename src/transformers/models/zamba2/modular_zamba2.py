@@ -406,8 +406,7 @@ class Zamba2PreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, Zamba2MambaMixer):
-            if module.dt_bias_zeros is not None:
-                init.zeros_(module.dt_bias_zeros)
+            module.init_zamba2_weights(initialize_mixer_weights=False)
             dt = torch.exp(
                 torch.rand(self.config.n_mamba_heads)
                 * (math.log(self.config.time_step_max) - math.log(self.config.time_step_min))
