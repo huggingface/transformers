@@ -84,6 +84,17 @@ class Molmo2ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCase):
         alone = image_processing(image_inputs[-1], return_tensors="pt")["image_token_pooling"]
         torch.testing.assert_close(together[-len(alone) :], alone)
 
+    def test_uint8_resize(self):
+        image_processing = self.image_processing_class(**self.image_processor_dict)
+        image = Image.fromarray(np.random.default_rng(0).integers(0, 256, (300, 500, 3), dtype=np.uint8))
+        default = image_processing(image, return_tensors="pt")
+        uint8 = image_processing(image, uint8_resize=True, return_tensors="pt")
+        self.assertEqual(default.pixel_values.shape, uint8.pixel_values.shape)
+        torch.testing.assert_close(default.image_token_pooling, uint8.image_token_pooling)
+        # One level of a uint8 value, after rescaling to [0, 1] and normalizing with std 0.5
+        torch.testing.assert_close(uint8.pixel_values, default.pixel_values, atol=2 / 255 + 1e-6, rtol=0)
+        self.assertFalse(torch.equal(uint8.pixel_values, default.pixel_values))
+
     def test_call_pil(self):
         for image_processing_class in [self.image_processing_class]:
             image_processing = image_processing_class(**self.image_processor_dict)

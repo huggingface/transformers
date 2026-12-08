@@ -18,10 +18,14 @@ import numpy as np
 
 from transformers.image_utils import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
-from transformers.utils import is_torchvision_available, is_vision_available
+from transformers.utils import is_torch_available, is_torchvision_available, is_vision_available
 from transformers.video_utils import VideoMetadata
 
 from ...test_video_processing_common import VideoProcessingTestMixin, prepare_video_inputs
+
+
+if is_torch_available():
+    import torch
 
 
 if is_vision_available() and is_torchvision_available():
@@ -152,6 +156,18 @@ class Molmo2VideoProcessingTest(VideoProcessingTestMixin, unittest.TestCase):
         together = video_processing(video_inputs, return_tensors="np")["video_token_pooling"]
         alone = video_processing(video_inputs[-1], return_tensors="np")["video_token_pooling"]
         np.testing.assert_array_equal(together[-len(alone) :], alone)
+
+    def test_uint8_resize(self):
+        video_processor = self.fast_video_processing_class(
+            **{**self.video_processor_dict, "do_rescale": True, "do_normalize": False}
+        )
+        video = np.random.default_rng(0).integers(0, 256, (4, 240, 320, 3), dtype=np.uint8)
+        default = video_processor(video, do_sample_frames=False, return_tensors="pt")
+        uint8 = video_processor(video, do_sample_frames=False, uint8_resize=True, return_tensors="pt")
+        self.assertEqual(default.pixel_values_videos.shape, uint8.pixel_values_videos.shape)
+        # One level of a uint8 value, after rescaling to [0, 1]
+        torch.testing.assert_close(uint8.pixel_values_videos, default.pixel_values_videos, atol=1 / 255 + 1e-6, rtol=0)
+        self.assertFalse(torch.equal(uint8.pixel_values_videos, default.pixel_values_videos))
 
     def test_call_numpy(self):
         for video_processing_class in self.video_processor_list:

@@ -43,12 +43,16 @@ class Molmo2ImageProcessorKwargs(ImagesKwargs, total=False):
         The spatial patch size of the vision encoder.
     pooling_size (`list[int]`, *optional*, defaults to `[2, 2]`):
         The pooling size of the vision adapter.
+    uint8_resize (`bool`, *optional*, defaults to `False`):
+        Whether to resize uint8 images with torchvision's uint8 kernel, which is much faster on CPU, instead of in
+        float as the model was trained. The two can differ by one level of a pixel value.
     """
 
     max_crops: int
     overlap_margins: list[int]
     patch_size: int
     pooling_size: list[int]
+    uint8_resize: bool
 
 
 def select_tiling(height: int, width: int, patch_size: int, max_num_crops: int) -> tuple[int, int]:
@@ -139,18 +143,21 @@ def resize_and_normalize_image(
     do_normalize: bool,
     image_mean: list[float],
     image_std: list[float],
+    uint8_resize: bool = False,
 ) -> torch.Tensor:
-    # Under `torch.compile`, torchvision's uint8 bilinear resize can produce values slightly outside 0-255,
-    # which overflow and wrap around (-1 becomes 255, so a near-black pixel becomes white). Resizing in
-    # float, then rounding and clamping back, avoids that and gives the exact same bytes in eager mode.
-    is_integer_input = not image.dtype.is_floating_point
+    # Integer images are resized in float by default, then rounded back, as the model was trained. This also
+    # avoids an overflow under `torch.compile`, where torchvision's uint8 bilinear resize can produce values
+    # slightly outside 0-255 that wrap around (-1 becomes 255, so a near-black pixel becomes white). With
+    # `uint8_resize`, they are resized with torchvision's uint8 kernel instead, which is much faster on CPU
+    # but can differ by one level from the float resize.
+    resize_in_float = not image.dtype.is_floating_point and not uint8_resize
     resized = backend.resize(
-        image.float() if is_integer_input else image,
+        image.float() if resize_in_float else image,
         size=SizeDict(height=output_size[0], width=output_size[1]),
         resample=resample,
         antialias=False,
     )
-    if is_integer_input:
+    if resize_in_float:
         resized = resized.round().clamp(0, 255).to(image.dtype)
     return backend.rescale_and_normalize(resized, do_rescale, rescale_factor, do_normalize, image_mean, image_std)
 
@@ -166,6 +173,7 @@ def build_resized_image(
     image_mean: list[float],
     image_std: list[float],
     image_patch_size: int,
+    uint8_resize: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # `images`: a batch of same-shape images `[N, C, H, W]`; resize the whole batch at once.
     resized = resize_and_normalize_image(
@@ -178,6 +186,7 @@ def build_resized_image(
         do_normalize=do_normalize,
         image_mean=image_mean,
         image_std=image_std,
+        uint8_resize=uint8_resize,
     )
     # [N, C, S, S] -> [N, 1, S, S, C]: one global (low-res) view per image.
     resized = resized.permute(0, 2, 3, 1).unsqueeze(1)
@@ -205,6 +214,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
     overlap_margins = [4, 4]
     patch_size = 14
     pooling_size = [2, 2]
+    uint8_resize = False
 
     def __init__(self, **kwargs: Unpack[Molmo2ImageProcessorKwargs]):
         super().__init__(**kwargs)
@@ -222,6 +232,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
         image_mean: list[float],
         image_std: list[float],
         image_patch_size: int,
+        uint8_resize: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Tile a batch of same-shape images `[N, C, H, W]` into overlapping square crops. The tiling and the per-patch index grid depend only on the (shared) shape, so they are computed once and the resize/unfold are batched over N."""
         left_margin, right_margin = overlap_margins
@@ -249,6 +260,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
             do_normalize=do_normalize,
             image_mean=image_mean,
             image_std=image_std,
+            uint8_resize=uint8_resize,
         )
 
         # [N, C, canvas_height, canvas_width] -> unfold spatial dims -> [N, C, tiling_h, tiling_w, crop, crop]
@@ -291,6 +303,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
         image_patch_size: int,
         image_pooling_w: int,
         image_pooling_h: int,
+        uint8_resize: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Process a batch of same-shape images `[N, C, H, W]`. The grid and pooling indices are
         shape-dependent (shared across the batch) and returned expanded to `[N, ...]` so the caller
@@ -309,6 +322,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
             image_mean=image_mean,
             image_std=image_std,
             image_patch_size=image_patch_size,
+            uint8_resize=uint8_resize,
         )
         pooling_indices, num_patch_rows, num_patch_cols = arange_for_pooling(
             patch_index_grid, image_pooling_h, image_pooling_w
@@ -325,6 +339,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
             image_mean=image_mean,
             image_std=image_std,
             image_patch_size=image_patch_size,
+            uint8_resize=uint8_resize,
         )
         # [N, 1, S, S, C] + [N, ncrops, S, S, C] -> [N, 1 + ncrops, S, S, C]
         crops = torch.cat([resized, crops], dim=1)
@@ -376,6 +391,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
         pooling_size: list[int],
         disable_grouping: bool | None,
         return_tensors: str | TensorType | None,
+        uint8_resize: bool = False,
         **kwargs,
     ) -> BatchFeature:
         if size.height != size.width:
@@ -406,6 +422,7 @@ class Molmo2ImageProcessor(TorchvisionBackend):
                 image_patch_size=patch_size,
                 image_pooling_w=image_pooling_w,
                 image_pooling_h=image_pooling_h,
+                uint8_resize=uint8_resize,
             )
             grids_grouped[shape] = image_grid
             patches_grouped[shape] = patches

@@ -43,11 +43,15 @@ class Molmo2VideoProcessorKwargs(VideosKwargs, total=False):
         `[pool_h, pool_w]` pooling window applied to video patch features.
     max_fps (`int`, *optional*):
         Maximum sampling rate in frames per second for short videos.
+    uint8_resize (`bool`, *optional*, defaults to `False`):
+        Whether to resize uint8 images with torchvision's uint8 kernel, which is much faster on CPU, instead of in
+        float as the model was trained. The two can differ by one level of a pixel value.
     """
 
     patch_size: int
     pooling_size: list[int]
     max_fps: int
+    uint8_resize: bool
 
 
 def batch_pixels_to_patches(images: torch.Tensor, patch_size: int) -> torch.Tensor:
@@ -95,18 +99,21 @@ def resize_and_normalize_image(
     do_normalize: bool,
     image_mean: list[float],
     image_std: list[float],
+    uint8_resize: bool = False,
 ) -> torch.Tensor:
-    # Under `torch.compile`, torchvision's uint8 bilinear resize can produce values slightly outside 0-255,
-    # which overflow and wrap around (-1 becomes 255, so a near-black pixel becomes white). Resizing in
-    # float, then rounding and clamping back, avoids that and gives the exact same bytes in eager mode.
-    is_integer_input = not image.dtype.is_floating_point
+    # Integer images are resized in float by default, then rounded back, as the model was trained. This also
+    # avoids an overflow under `torch.compile`, where torchvision's uint8 bilinear resize can produce values
+    # slightly outside 0-255 that wrap around (-1 becomes 255, so a near-black pixel becomes white). With
+    # `uint8_resize`, they are resized with torchvision's uint8 kernel instead, which is much faster on CPU
+    # but can differ by one level from the float resize.
+    resize_in_float = not image.dtype.is_floating_point and not uint8_resize
     resized = backend.resize(
-        image.float() if is_integer_input else image,
+        image.float() if resize_in_float else image,
         size=SizeDict(height=output_size[0], width=output_size[1]),
         resample=resample,
         antialias=False,
     )
-    if is_integer_input:
+    if resize_in_float:
         resized = resized.round().clamp(0, 255).to(image.dtype)
     return backend.rescale_and_normalize(resized, do_rescale, rescale_factor, do_normalize, image_mean, image_std)
 
@@ -122,6 +129,7 @@ def build_resized_image(
     image_mean: list[float],
     image_std: list[float],
     image_patch_size: int,
+    uint8_resize: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # `images`: a batch of same-shape images `[N, C, H, W]`; resize the whole batch at once.
     resized = resize_and_normalize_image(
@@ -134,6 +142,7 @@ def build_resized_image(
         do_normalize=do_normalize,
         image_mean=image_mean,
         image_std=image_std,
+        uint8_resize=uint8_resize,
     )
     # [N, C, S, S] -> [N, 1, S, S, C]: one global (low-res) view per image.
     resized = resized.permute(0, 2, 3, 1).unsqueeze(1)
@@ -156,6 +165,7 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
     num_frames = 64
     do_sample_frames = True
     max_fps = 2
+    uint8_resize = False
     valid_kwargs = Molmo2VideoProcessorKwargs
     model_input_names = ["pixel_values_videos", "video_token_pooling", "video_grids"]
 
@@ -214,6 +224,7 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
         image_patch_size: int,
         image_pooling_h: int,
         image_pooling_w: int,
+        uint8_resize: bool = False,
     ) -> tuple[list[int], torch.Tensor, torch.Tensor]:
         # `build_resized_image` takes a whole `[N, C, H, W]` batch, so all frames of a video are resized in one call.
         resized_frames, resized_index_grid = build_resized_image(
@@ -227,6 +238,7 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
             image_mean=image_mean,
             image_std=image_std,
             image_patch_size=image_patch_size,
+            uint8_resize=uint8_resize,
         )
         # The pooling index grid is shape-dependent only, hence shared by every frame.
         pooling_indices, num_patch_rows, num_patch_cols = arange_for_pooling(
@@ -249,6 +261,7 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
         patch_size: int,
         pooling_size: list[int],
         return_tensors: str | TensorType | None = None,
+        uint8_resize: bool = False,
         **kwargs,
     ) -> BatchFeature:
         if size.height != size.width:
@@ -273,6 +286,7 @@ class Molmo2VideoProcessor(BaseVideoProcessor):
                 image_patch_size=patch_size,
                 image_pooling_h=image_pooling_h,
                 image_pooling_w=image_pooling_w,
+                uint8_resize=uint8_resize,
             )
             num_frames, patches_per_frame = patches.shape[:2]
             frame_offsets = torch.arange(num_frames, device=pooling_indices.device).view(-1, 1, 1) * patches_per_frame
