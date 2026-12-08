@@ -78,6 +78,19 @@ class Lfm3Config(Lfm2Config):
     model_type = "lfm3"
     attribute_map = {"rms_norm_eps": "norm_eps"}
     _rope_type_labels = ("full_attention", "sliding_attention")
+    base_model_tp_plan = {
+        "layers.*.self_attn.q_proj": "colwise",
+        "layers.*.self_attn.k_proj": "colwise",
+        "layers.*.self_attn.v_proj": "colwise",
+        # The attention gate has one output per head, so it splits with the heads
+        "layers.*.self_attn.g_proj": "colwise",
+        "layers.*.self_attn.q_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.k_norm": "replicated_with_grad_allreduce",
+        "layers.*.self_attn.o_proj": "rowwise",
+        "layers.*.feed_forward.w1": "colwise",
+        "layers.*.feed_forward.w3": "colwise",
+        "layers.*.feed_forward.w2": "rowwise",
+    }
 
     vocab_size: int = 128_000
     hidden_size: int = 2048
