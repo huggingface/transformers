@@ -692,3 +692,28 @@ class FP8ModulesToNotConvertTest(unittest.TestCase):
         forget_gate = model.model.layers[0].self_attn.forget_gate
         self.assertNotIsInstance(forget_gate.f_a_proj, FP8Linear)
         self.assertIsInstance(forget_gate.f_b_proj, FP8Linear)
+
+    @parameterized.expand([False, True])
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_unquantized_weights_merged_on_load_take_the_requested_dtype(self, dequantize):
+        # The checkpoint's bf16 `q_conv1d`, `k_conv1d` and `v_conv1d` load merged into `conv1d`
+        from transformers import KimiLinearConfig, KimiLinearForCausalLM
+
+        config = KimiLinearConfig(
+            vocab_size=64, pad_token_id=0, bos_token_id=1, eos_token_id=2, hidden_size=64, intermediate_size=64,
+            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=4, layer_types=["linear_attention"],
+            mlp_layer_types=["dense"], linear_conv_kernel_dim=2, linear_head_dim=16, linear_num_heads=4,
+        )  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            KimiLinearForCausalLM(config).to(torch.bfloat16).save_pretrained(f"{tmp}/bf16")
+            quantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/bf16", quantization_config=FineGrainedFP8Config(weight_block_size=(16, 16)), device_map="cpu"
+            )
+            quantized.save_pretrained(f"{tmp}/fp8")
+            model = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/fp8",
+                quantization_config=FineGrainedFP8Config(dequantize=dequantize),
+                dtype=torch.float32,
+                device_map="cpu",
+            )
+        self.assertEqual(model.model.layers[0].self_attn.conv1d.weight.dtype, torch.float32)
