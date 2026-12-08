@@ -23,9 +23,9 @@ from ...modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import can_return_tuple, merge_with_config_defaults
+from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from .configuration_phi import PhiConfig
 
@@ -235,6 +235,8 @@ class PhiAttention(nn.Module):
         return attn_output, attn_weights
 
 
+# Keeps `fc1` / `fc2` (the names of `CLIPMLP` before the renames) for now: they are in PEFT's default LoRA targets
+# for phi, so the rename waits for PEFT to remap them
 class PhiMLP(nn.Module):
     def __init__(self, config):
         super().__init__()

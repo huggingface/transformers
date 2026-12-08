@@ -24,12 +24,12 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, logging
 from ...utils.deprecation import deprecate_kwarg
-from ..gemma.modeling_gemma import GemmaMLP
 from ..llama.modeling_llama import (
     LlamaAttention,
     LlamaRMSNorm,
     LlamaRotaryEmbedding,
 )
+from ..mistral.modeling_mistral import MistralMLP
 from ..qwen2.modeling_qwen2 import (
     Qwen2ForCausalLM,
     Qwen2ForQuestionAnswering,
@@ -50,7 +50,7 @@ class Qwen3RMSNorm(LlamaRMSNorm):
     pass
 
 
-class Qwen3MLP(GemmaMLP):
+class Qwen3MLP(MistralMLP):
     pass
 
 

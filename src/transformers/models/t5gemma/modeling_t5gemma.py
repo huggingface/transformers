@@ -90,10 +90,10 @@ class T5GemmaMLP(nn.Module):
         self.act_fn = ACT2FN[config.hidden_activation]
         self.dropout = nn.Dropout(config.dropout_rate)
 
-    def forward(self, x):
-        hidden_states = self.act_fn(self.gate_proj(x)) * self.up_proj(x)
-        hidden_states = self.dropout(hidden_states)
-        down_proj = self.down_proj(hidden_states)
+    def forward(self, hidden_states):
+        down_proj = self.down_proj(
+            self.dropout(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
+        )
         return down_proj
 
 

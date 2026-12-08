@@ -808,7 +808,7 @@ class Gemma3nAudioConformerAttention(nn.Module):
         return audio_encodings_input_to_attn + self.post_norm(audio_encodings)
 
 
-class Gemma3nAudioConformerFeedForward(nn.Module):
+class Gemma3nAudioConformerMLP(nn.Module):
     def __init__(self, config: Gemma3nAudioConfig):
         super().__init__()
         self.config = config
@@ -881,10 +881,10 @@ class Gemma3nAudioConformerBlock(nn.Module):
         super().__init__()
         self.config = config
 
-        self.ffw_layer_start = Gemma3nAudioConformerFeedForward(self.config)
+        self.ffw_layer_start = Gemma3nAudioConformerMLP(self.config)
         self.attention = Gemma3nAudioConformerAttention(self.config)
         self.lconv1d = Gemma3nAudioConformerLightConv1d(self.config)
-        self.ffw_layer_end = Gemma3nAudioConformerFeedForward(self.config)
+        self.ffw_layer_end = Gemma3nAudioConformerMLP(self.config)
         self.gradient_clipping = nn.Buffer(torch.tensor(self.config.gradient_clipping), persistent=False)
         self.norm = Gemma3nRMSNorm(self.config.hidden_size)
 
@@ -949,12 +949,10 @@ class Gemma3nTextMLP(nn.Module):
         self.std_multiplier = nn.Buffer(self._compute_std_multiplier(), persistent=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        gate_proj = self.gate_proj(hidden_states)
+        gate = self.gate_proj(hidden_states)
         if self.activation_sparsity > 0.0:
-            gate_proj = self._gaussian_topk(gate_proj)
-        activations = self.act_fn(gate_proj)
-        up_proj = self.up_proj(hidden_states)
-        down_proj = self.down_proj(activations * up_proj)
+            gate = self._gaussian_topk(gate)
+        down_proj = self.down_proj(self.act_fn(gate) * self.up_proj(hidden_states))
         return down_proj
 
     def _compute_std_multiplier(self) -> torch.Tensor:

@@ -23,7 +23,6 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import logging
 from ...utils.deprecation import deprecate_kwarg
-from ..gemma.modeling_gemma import GemmaMLP
 from ..llama.modeling_llama import (
     LlamaAttention,
     LlamaDecoderLayer,
@@ -33,6 +32,7 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
+from ..mistral.modeling_mistral import MistralMLP
 from .configuration_bitnet import BitNetConfig
 
 
@@ -43,13 +43,15 @@ class BitNetRMSNorm(LlamaRMSNorm):
     pass
 
 
-class BitNetMLP(GemmaMLP):
+class BitNetMLP(MistralMLP):
     def __init__(self, config: BitNetConfig):
         super().__init__(config)
         self.ffn_sub_norm = BitNetRMSNorm(config.intermediate_size, eps=config.rms_norm_eps)
 
-    def forward(self, x):
-        down_proj = self.down_proj(self.ffn_sub_norm(self.act_fn(self.gate_proj(x)) * self.up_proj(x)))
+    def forward(self, hidden_states):
+        down_proj = self.down_proj(
+            self.ffn_sub_norm(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
+        )
         return down_proj
 
 

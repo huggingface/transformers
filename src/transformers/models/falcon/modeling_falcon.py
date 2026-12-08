@@ -348,10 +348,10 @@ class FalconMLP(nn.Module):
         self.dense_4h_to_h = FalconLinear(config.ffn_hidden_size, hidden_size, bias=config.bias)
         self.hidden_dropout = config.hidden_dropout
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.act(self.dense_h_to_4h(x))
-        x = self.dense_4h_to_h(x)
-        return x
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.act(self.dense_h_to_4h(hidden_states))
+        hidden_states = self.dense_4h_to_h(hidden_states)
+        return hidden_states
 
 
 class FalconDecoderLayer(GradientCheckpointingLayer):

@@ -64,6 +64,7 @@ class Ernie4_5_MoeConfig(PreTrainedConfig):
         "num_experts": "moe_num_experts",
         "num_experts_per_tok": "moe_k",
         "num_mtp_layers": "num_nextn_predict_layers",
+        "mlp_bias": "use_bias",
     }
     default_theta = 500000.0
 

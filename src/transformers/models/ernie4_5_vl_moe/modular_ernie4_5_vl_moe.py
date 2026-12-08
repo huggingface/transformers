@@ -122,7 +122,7 @@ class Ernie4_5_VLMoeTextConfig(Ernie4_5_MoeConfig):
     """
 
     model_type = "ernie4_5_vl_moe_text"
-    attribute_map = {"num_experts": "moe_num_experts", "num_experts_per_tok": "moe_k"}
+    attribute_map = {"num_experts": "moe_num_experts", "num_experts_per_tok": "moe_k", "mlp_bias": "use_bias"}
     base_config_key = "text_config"
 
     base_model_tp_plan = {

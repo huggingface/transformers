@@ -40,6 +40,7 @@ from .configuration_weathernext2 import WeatherNext2Config, WeatherNext2GraphCon
 from .generation_weathernext2 import WeatherNext2GenerationConfig, WeatherNext2GenerationMixin
 
 
+# Keeps the `fc1` / `fc2` names of `FocalNetMlp`: the `weathernext2-banded-attention` hub kernel reads them
 class WeatherNext2MLP(nn.Module):
     def __init__(self, config, in_features, hidden_features=None, out_features=None, drop=0.0):
         super().__init__()

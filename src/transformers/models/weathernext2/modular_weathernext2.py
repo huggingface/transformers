@@ -36,13 +36,28 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..bert.modeling_bert import eager_attention_forward
-from ..focalnet.modeling_focalnet import FocalNetMlp
 from .configuration_weathernext2 import WeatherNext2Config, WeatherNext2GraphConfig
 from .generation_weathernext2 import WeatherNext2GenerationConfig, WeatherNext2GenerationMixin
 
 
-class WeatherNext2MLP(FocalNetMlp):
-    pass
+# Keeps the `fc1` / `fc2` names of `FocalNetMlp`: the `weathernext2-banded-attention` hub kernel reads them
+class WeatherNext2MLP(nn.Module):
+    def __init__(self, config, in_features, hidden_features=None, out_features=None, drop=0.0):
+        super().__init__()
+        out_features = out_features or in_features
+        hidden_features = hidden_features or in_features
+        self.fc1 = nn.Linear(in_features, hidden_features)
+        self.activation = ACT2FN[config.hidden_act]
+        self.fc2 = nn.Linear(hidden_features, out_features)
+        self.drop = nn.Dropout(drop)
+
+    def forward(self, hidden_state):
+        hidden_state = self.fc1(hidden_state)
+        hidden_state = self.activation(hidden_state)
+        hidden_state = self.drop(hidden_state)
+        hidden_state = self.fc2(hidden_state)
+        hidden_state = self.drop(hidden_state)
+        return hidden_state
 
 
 class WeatherNext2ConditionedNorm(nn.Module):

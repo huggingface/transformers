@@ -224,7 +224,7 @@ class DecisionTransformerGPT2Attention(nn.Module):
 
 # Copied from transformers.models.gpt2.modeling_gpt2.GPT2MLP with GPT2->DecisionTransformerGPT2
 class DecisionTransformerGPT2MLP(nn.Module):
-    def __init__(self, intermediate_size, config):
+    def __init__(self, config, intermediate_size):
         super().__init__()
         embed_dim = config.hidden_size
         self.c_fc = Conv1D(intermediate_size, embed_dim)
@@ -258,7 +258,7 @@ class DecisionTransformerGPT2Block(GradientCheckpointingLayer):
             )
             self.ln_cross_attn = nn.LayerNorm(hidden_size, eps=config.layer_norm_epsilon)
 
-        self.mlp = DecisionTransformerGPT2MLP(inner_dim, config)
+        self.mlp = DecisionTransformerGPT2MLP(config, inner_dim)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(

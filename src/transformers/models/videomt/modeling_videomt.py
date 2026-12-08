@@ -153,8 +153,8 @@ class VideomtGatedMLP(nn.Module):
         self.down_proj = nn.Linear(hidden_features, config.hidden_size, bias=True)
         self.act_fn = ACT2FN["silu"]
 
-    def forward(self, x):
-        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+    def forward(self, hidden_states):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
         return down_proj
 
 
@@ -251,8 +251,8 @@ class VideomtSwiGLUFFN(nn.Module):
         self.down_proj = nn.Linear(hidden_features, config.hidden_size, bias=True)
         self.act_fn = ACT2FN["silu"]
 
-    def forward(self, x):
-        down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+    def forward(self, hidden_states):
+        down_proj = self.down_proj(self.act_fn(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
         return down_proj
 
 
