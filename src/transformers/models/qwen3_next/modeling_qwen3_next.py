@@ -917,6 +917,7 @@ class Qwen3NextExperts(nn.Module):
         return final_hidden_states
 
 
+@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen3NextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()
