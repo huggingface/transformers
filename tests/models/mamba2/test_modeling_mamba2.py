@@ -501,6 +501,52 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
             model.backbone.embeddings.weight.data_ptr(),
         )
 
+    def test_selective_state_update_fp32_contraction_matches_chunk_scan(self):
+        """Regression test: pure-PyTorch `mamba2_selective_state_update` must keep `ssm_states @ C` in fp32
+        (matching `mamba2_chunk_scan` and `mamba_ssm`'s Triton `selective_state_update` kernel) rather than
+        truncating the fp32 recurrent state to bf16/fp16 before `torch.bmm`."""
+        from transformers.models.mamba2.modeling_mamba2 import mamba2_chunk_scan, mamba2_selective_state_update
+
+        gen = torch.Generator().manual_seed(1234)
+        batch, heads, head_dim, state_size, groups = 1, 8, 8, 8, 2
+        state_init = torch.randn(batch, heads, head_dim, state_size, generator=gen, dtype=torch.float32) * 16.0
+        hidden = torch.randn(batch, 1, heads, head_dim, generator=gen).to(torch.bfloat16)
+        dt = (torch.randn(batch, 1, heads, generator=gen) - 3.0).to(torch.bfloat16)
+        B = torch.randn(batch, 1, groups, state_size, generator=gen).to(torch.bfloat16)
+        C = torch.randn(batch, 1, groups, state_size, generator=gen).to(torch.bfloat16)
+        A = -0.1 * torch.arange(1, heads + 1, dtype=torch.float32)
+        D = torch.linspace(0.5, 1.5, heads).to(torch.bfloat16)
+        dt_bias = torch.linspace(-1.0, 1.0, heads).to(torch.bfloat16)
+
+        chunk_out, chunk_state = mamba2_chunk_scan(
+            hidden,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size=8,
+            D=D,
+            dt_bias=dt_bias,
+            initial_states=state_init.clone(),
+            dt_softplus=True,
+            return_final_states=True,
+        )
+
+        step_state = state_init.clone()
+        step_out = mamba2_selective_state_update(
+            step_state,
+            hidden[:, 0],
+            dt[:, 0, :, None].expand(-1, -1, head_dim),
+            A[:, None, None].expand(-1, head_dim, state_size),
+            B[:, 0],
+            C[:, 0],
+            D[:, None].expand(-1, head_dim),
+            dt_bias=dt_bias[:, None].expand(-1, head_dim),
+            dt_softplus=True,
+        )
+        torch.testing.assert_close(step_out, chunk_out[:, 0].to(torch.bfloat16), rtol=0.0, atol=0.0)
+        torch.testing.assert_close(step_state, chunk_state, rtol=1e-5, atol=1e-5)
+
 
 @require_torch
 @slow
