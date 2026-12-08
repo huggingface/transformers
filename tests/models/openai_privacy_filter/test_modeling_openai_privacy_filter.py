@@ -33,6 +33,7 @@ from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
+    _test_eager_matches_batched_and_grouped_inference,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
@@ -192,7 +193,7 @@ class OpenAIPrivacyFilterModelTest(
     def test_eager_matches_batched_and_grouped_inference(self, name, dtype):
         if dtype == "bf16":
             self.skipTest("Bf16 may cause biggers fluctuations when used in combination with float casting")
-        self._test_eager_matches_batched_and_grouped_inference(name, dtype)
+        _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
 
 
 @slow
