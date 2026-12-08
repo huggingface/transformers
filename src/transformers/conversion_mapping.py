@@ -1508,8 +1508,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(
                 r"^model\.vision_embed_tokens\.img_projection\.2\.", "model.multi_modal_projector.linear_2."
             ),
-            WeightRenaming(r"^model\.vision_embed_tokens\.sub_GN", "model.image_newline"),
-            WeightRenaming(r"^model\.vision_embed_tokens\.glb_GN", "model.image_separator"),
+            WeightRenaming(r"^model\.vision_embed_tokens\.sub_GN", "model.multi_modal_projector.image_newline"),
+            WeightRenaming(r"^model\.vision_embed_tokens\.glb_GN", "model.multi_modal_projector.image_separator"),
             WeightRenaming(r"^model\.(embed_tokens|layers|norm)\.", r"model.language_model.\1."),
         ],
         "phimoe": [

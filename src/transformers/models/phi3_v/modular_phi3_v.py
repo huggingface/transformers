@@ -106,15 +106,19 @@ class Phi3VMultiModalProjector(LlavaNextMultiModalProjector):
         self.linear_2 = nn.Linear(
             config.text_config.hidden_size, config.text_config.hidden_size, bias=config.multimodal_projector_bias
         )
+        # Learned row newline and separator before the global image, projected like the patches. Shaped like the Hub
+        # checkpoints' `sub_GN` and `glb_GN`
+        self.image_newline = nn.Parameter(torch.zeros(1, 1, 1, 4 * config.vision_config.hidden_size))
+        self.image_separator = nn.Parameter(torch.zeros(1, 1, 4 * config.vision_config.hidden_size))
 
 
 class Phi3VPreTrainedModel(LlavaNextPreTrainedModel):
-    # VLM2Vec-Full stores a copy of the tied input embeddings
+    # VLM2Vec-Full also saved the remote image embedding's reference to the text embeddings (vision_embed_tokens.wte)
     _keys_to_ignore_on_load_unexpected = [r"vision_embed_tokens\.wte\."]
 
     def _init_weights(self, module):
         PreTrainedModel._init_weights(self, module)
-        if isinstance(module, Phi3VModel):
+        if isinstance(module, Phi3VMultiModalProjector):
             init.zeros_(module.image_newline)
             init.zeros_(module.image_separator)
 
@@ -129,9 +133,6 @@ class Phi3VModel(LlavaNextModel):
         PreTrainedModel.__init__(self, config)
         self.vision_tower = AutoModel.from_config(config.vision_config)
         self.multi_modal_projector = Phi3VMultiModalProjector(config)
-        # Shaped like the Hub checkpoints' `sub_GN` and `glb_GN`
-        self.image_newline = nn.Parameter(torch.zeros(1, 1, 1, 4 * config.vision_config.hidden_size))
-        self.image_separator = nn.Parameter(torch.zeros(1, 1, 4 * config.vision_config.hidden_size))
         self.language_model = AutoModel.from_config(config.text_config)
         self.post_init()
 
@@ -165,9 +166,9 @@ class Phi3VModel(LlavaNextModel):
         # Merge each 2x2 block of patches into one token and project: (crops, side, side, text hidden size)
         side = self.config.vision_config.image_size // self.config.vision_config.patch_size // 2
         image_features = image_features.view(-1, side, 2, side, 2, image_features.shape[-1])
-        image_features = self.multi_modal_projector(image_features.permute(0, 1, 3, 2, 4, 5).flatten(3))
-        newline = self.multi_modal_projector(self.image_newline[0])
-        separator = self.multi_modal_projector(self.image_separator[0])
+        image_features = self.multi_modal_projector(image_features.transpose(2, 3).flatten(3))
+        newline = self.multi_modal_projector(self.multi_modal_projector.image_newline[0])
+        separator = self.multi_modal_projector(self.multi_modal_projector.image_separator[0])
 
         grids = image_sizes.tolist()
         num_crops = [rows * cols + 1 for rows, cols in grids]
