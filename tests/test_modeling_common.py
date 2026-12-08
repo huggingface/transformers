@@ -1142,6 +1142,7 @@ class ModelTesterMixin(ExportTesterMixin):
             model.activation_checkpointing_enable()
 
             logger = logging.get_logger("transformers")
+            logger.warning_once.cache_clear()
             inputs_dict["use_cache"] = True
 
             with CaptureLogger(logger) as cl:
