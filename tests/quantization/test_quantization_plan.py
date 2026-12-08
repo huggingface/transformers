@@ -230,7 +230,7 @@ class QuantizationPlanTest(unittest.TestCase):
             )
             # Layer 1 down_proj is Linear after dequantizing, layer 0 is FP8Linear
             layer1 = model2.model.layers[1].mlp.down_proj
-            self.assertIsInstance(layer1, nn.Linear)
+            self.assertIsInstance(layer1, torch.nn.Linear)
 
     def test_mixed_plan_config_has_a_quant_method(self):
         # vLLM/SGLang, `trainer_utils` and `save_pretrained`'s "not serializable" error all read
