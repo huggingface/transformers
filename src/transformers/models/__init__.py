@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .axk2 import *
     from .aya_vision import *
     from .bailing_hybrid import *
+    from .bailing_moe import *
     from .bamba import *
     from .bark import *
     from .bart import *
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
     from .cohere2_moe import *
     from .cohere2_vision import *
     from .cohere_asr import *
+    from .cohere_asr_v2 import *
     from .cohere_compass import *
     from .colmodernvbert import *
     from .colpali import *

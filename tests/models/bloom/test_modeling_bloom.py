@@ -19,9 +19,9 @@ import unittest
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import assert_similar_generate_outputs
-from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():
