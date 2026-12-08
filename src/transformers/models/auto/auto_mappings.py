@@ -49,6 +49,7 @@ CONFIG_MAPPING_NAMES = OrderedDict(
         ("axk2", "AXK2Config"),
         ("aya_vision", "AyaVisionConfig"),
         ("bailing_hybrid", "BailingHybridConfig"),
+        ("bailing_moe", "BailingMoeConfig"),
         ("bamba", "BambaConfig"),
         ("bark", "BarkConfig"),
         ("bart", "BartConfig"),

@@ -2544,8 +2544,9 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.self_attn\.key_layernorm\.", ".self_attn.k_norm."),
         WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
     ]
-    # Param2Moe checkpoints use the same original names as SarvamMoE
+    # Ling 2 (BailingMoeV2) and Param2Moe checkpoints use the same original names as SarvamMoE
     mapping["param2moe"] = mapping["sarvam_moe"].copy()
+    mapping["bailing_moe"] = mapping["sarvam_moe"].copy()
 
     mapping["ernie4_5_moe"] = mapping["qwen2_moe"].copy()
     mapping["ernie4_5_moe"] += [
