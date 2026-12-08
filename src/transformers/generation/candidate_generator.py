@@ -1124,7 +1124,7 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
                     #    logits as input.
                     # 3. compare the output logits with the next candidate token. If they are -inf, then the next
                     #    candidate token is forbidden and we don't want to generate it.
-                    if self.logits_processor is not None:
+                    if self.logits_processor:
                         sequence_with_candidate = input_ids
                         fake_input_logits = torch.ones(
                             (bsz, self.vocab_size), device=input_ids.device, dtype=torch.float32
@@ -1690,7 +1690,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         ).to(input_ids.device)
 
         # Potentially allow some logits manipulation and sampling - in this case we need to loop over new tokens to correctly apply processors
-        if self.logits_processor is not None:
+        if self.logits_processor:
             candidate_ids = input_ids
             # Upcast for logit manipulations
             candidate_logits = candidate_logits.to(dtype=torch.float32)

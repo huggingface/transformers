@@ -635,7 +635,7 @@ def _process_flash_attention_kwargs(
     is_causal: bool,
     dropout: float = 0.0,
     softmax_scale: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     use_top_left_mask: bool = False,
     softcap: float | None = None,
     deterministic: bool | None = None,
@@ -664,8 +664,9 @@ def _process_flash_attention_kwargs(
             Attention dropout.
         softmax_scale (`float`, *optional*):
             The scaling of QK^T before applying softmax. Default to `1 / sqrt(head_dim)`.
-        sliding_window (`int`, *optional*):
-            The size of the sliding window, i.e. we look at a max of `sliding_window` tokens back.
+        sliding_window (`int` or `tuple[int, int]`, *optional*):
+            The size of the sliding window, i.e. we look at a max of `sliding_window` tokens back. A tuple sets an
+            asymmetric window as the inclusive `(left, right)` bounds of the flash attention API.
         use_top_left_mask (`bool`):
             Deprecated behavior of older versions of flash attention requiring different masking.
         softcap (`float`, *optional*):
@@ -694,12 +695,17 @@ def _process_flash_attention_kwargs(
     if supports_mapping["dropout_p"]:
         flash_kwargs["dropout_p"] = dropout
 
-    if supports_mapping["window_size"] and sliding_window is not None and key_length > sliding_window:
-        # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
-        # and the current token for a total size of 5. However, we usually define our window sizes by
-        # their total window size (when causal). Encoder models as of now seldom use SWA and when they
-        # do, they must align with this symmetric logic, i.e. for a total of `2*sliding_window + 1`.
-        flash_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
+    if supports_mapping["window_size"]:
+        if isinstance(sliding_window, tuple):
+            # Asymmetric windows are passed as is, i.e. as the inclusive (left, right) bounds of the flash
+            # attention API
+            flash_kwargs["window_size"] = sliding_window
+        elif sliding_window is not None and key_length > sliding_window:
+            # The flash attention API sets inclusive boundaries, i.e. (4, 0) would take 4 tokens to the left
+            # and the current token for a total size of 5. However, we usually define our window sizes by
+            # their total window size (when causal). Encoder models as of now seldom use SWA and when they
+            # do, they must align with this symmetric logic, i.e. for a total of `2*sliding_window + 1`.
+            flash_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
 
     if supports_mapping["deterministic"]:
         flash_kwargs["deterministic"] = (
@@ -762,7 +768,7 @@ def _flash_attention_forward(
     dropout: float = 0.0,
     position_ids: torch.Tensor | None = None,
     softmax_scale: float | None = None,
-    sliding_window: int | None = None,
+    sliding_window: int | tuple[int, int] | None = None,
     use_top_left_mask: bool = False,
     softcap: float | None = None,
     deterministic: bool | None = None,
@@ -775,7 +781,6 @@ def _flash_attention_forward(
     block_table: torch.Tensor | None = None,
     k_cache: torch.Tensor | None = None,
     v_cache: torch.Tensor | None = None,
-    cache_seqlens: torch.Tensor | None = None,
     **kwargs,
 ):
     """
@@ -830,18 +835,6 @@ def _flash_attention_forward(
         deterministic=deterministic,
         **kwargs,
     )
-
-    # Varlen queries on the paged cache (FA3): each sequence appends its new K/V to its pages and attends over them. The
-    # padded tail of the queries belongs to no sequence (cu_seq_lens_q plateaus) and max_length_q is the padded size
-    if is_fa_with_paged_kwargs and cache_seqlens is not None:
-        q, k, v = (x.reshape(-1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
-        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, block_table=block_table, cache_seqlens=cache_seqlens)
-        out = flash_kvcache_fn(
-            q, k_cache, v_cache, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k_new=cu_seq_lens_q, pack_gqa=True,
-            num_splits=1, **flash_kwargs,
-        )  # fmt: skip
-        out = out[0] if isinstance(out, tuple) else out
-        return out.view(batch_size, -1, *out.shape[-2:])
 
     # There is a block table: we use the paged flash function to compute attention and update the cache
     if is_fa_with_paged_kwargs:
