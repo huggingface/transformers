@@ -88,7 +88,7 @@ if is_torch_available():
 @require_torch
 class ModelWeightsIOTesterMixin(ModelTesterHost):
     def test_from_pretrained_no_checkpoint(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             model = model_class(copy.deepcopy(config))
             state_dict = model.state_dict()
@@ -111,7 +111,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
     def test_keep_in_fp32_modules_exist(self):
         """Test that both the `_keep_in_fp32` and `_keep_in_fp32_strict` targets match some layers, to avoid any typo"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             with self.subTest(model_class.__name__):
                 model = model_class(copy.deepcopy(config))
@@ -147,7 +147,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
     def test_keep_in_fp32_modules(self):
         """Test that the flag `_keep_in_fp32_modules` and `_keep_in_fp32_modules_strict`  is correctly respected."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             with self.subTest(model_class.__name__):
                 model = model_class(copy.deepcopy(config))
@@ -193,7 +193,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
         from transformers.core_model_loading import build_glob_alternation
         from transformers.modeling_utils import local_torch_dtype
 
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             with self.subTest(model_class.__name__):
@@ -220,7 +220,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                 )
 
     def test_save_load_keys_to_ignore_on_save(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             model = model_class(copy.deepcopy(config))
@@ -260,7 +260,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
         operation from `core_model_loading` may have affected the original weights.
         """
         for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
 
             model = model_class(config)
             self.assertTrue(all(param.is_contiguous() for param in list(model.parameters())))
@@ -273,7 +273,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
     def test_can_init_all_missing_weights(self):
         """Ensure that all weights are correctly taken into account in `_init_weights`"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         # This is used to get the addition year of the model
         filename = inspect.getfile(config.__class__)
@@ -360,7 +360,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
     def test_init_weights_can_init_buffers(self):
         """Ensure that all buffers (persistent and non-persistent) are correctly taken into account in `_init_weights`"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         # Usually, buffers are not initialized randomly (it's kind of the point of having a Buffer instead of a Parameter...)
         # However, some PositionalEmbedding modules have a `positional_embedding` buffer, initialized randomly with normal
@@ -421,7 +421,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
             )
 
     def test_torch_save_load(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         if config.__class__ not in MODEL_MAPPING:
             self.skipTest(reason=f"{config.__class__.__name__} not in MODEL_MAPPING")
 
@@ -473,7 +473,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
         if not self.test_resize_embeddings:
             self.skipTest(reason="test_resize_embeddings is set to `False`")
 
-        original_config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        original_config = self.model_tester.get_config()
         original_config.tie_word_embeddings = False
         try:
             original_config.get_text_config().tie_word_embeddings = False
@@ -523,7 +523,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
             self.skipTest(reason="test_missing_keys is set to `False`")
 
         for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
             model = model_class(config)
             base_model_prefix = model.base_model_prefix
 
@@ -549,7 +549,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
         `base_model_prefix` has to be the attribute a head stores the base model under: the loader strips or prepends
         it to bridge base and head checkpoints, so any other value silently leaves every base weight random.
         """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         base_model_names = MODEL_MAPPING_NAMES.get(config.model_type, ())
         base_model_names = (base_model_names,) if isinstance(base_model_names, str) else base_model_names
         for model_class in self.all_model_classes:
@@ -573,7 +573,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
     def test_can_use_safetensors(self):
         for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
             model_tied = model_class(config)
             with tempfile.TemporaryDirectory() as d:
                 try:
@@ -619,7 +619,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
     def test_load_save_without_tied_weights(self):
         for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
             config.tie_word_embeddings = False
 
             model = model_class(config)  # we init the model without tie
@@ -652,7 +652,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                 )
 
     def test_tied_weights_keys(self):
-        original_config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        original_config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             copied_config = copy.deepcopy(original_config)
             copied_config.get_text_config().tie_word_embeddings = True
@@ -694,7 +694,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
     def test_model_weights_reload_no_missing_tied_weights(self):
         for model_class in self.all_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
             model = model_class(config)
             with tempfile.TemporaryDirectory() as tmp_dir:
                 model.save_pretrained(tmp_dir)
@@ -757,7 +757,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
         # Set seed for deterministic weight initialization
         set_seed(42)
 
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         configs_no_init = _config_zero_init(config)
         configs_no_init.num_labels = 3
@@ -842,7 +842,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                             self.assertLessEqual(v1.data.mean().item(), 1e-1, f"Issue with {k1}")
 
     def test_can_be_initialized_on_meta(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             # If it does not raise here, the test passes
             with torch.device("meta"):
@@ -850,7 +850,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
 
     @require_torch_accelerator
     def test_can_load_with_device_context_manager(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         # Need to specify index 0 here, as `torch_device` is simply the str of the type, e.g. "cuda"
         device = torch.device(torch_device, index=0)
         for model_class in self.all_model_classes:
@@ -877,7 +877,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
     @run_test_using_subprocess
     @require_torch_accelerator
     def test_can_load_with_global_device_set(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         # Need to specify index 0 here, as `torch_device` is simply the str of the type, e.g. "cuda"
         device = torch.device(torch_device, index=0)
         default_device = torch.get_default_device()
@@ -906,7 +906,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
             )
 
     def test_cannot_load_with_meta_device_context_manager(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             # Need to deepcopy here as it is modified in-place in save_pretrained (it sets sdpa for default attn, which
             # is not supported for e.g. dpt_hybrid)
@@ -940,7 +940,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
                 is the case. In practice, the mappings are still coherent and a base model can still be loaded from
                 the head model, thanks to the `base_model_prefix` which will remove the prefix automatically.
         """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         #  Some MoE models alternate between a classic MLP and a MoE layer, in which case we want to have at
         # lest one MoE layer here to check the mapping
@@ -1048,7 +1048,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
         """Test that we can correctly reload a model if we chose `save_original_format=False` in `save_pretrained`,
         i.e. we do not reapply weight conversions when reloading if it was saved correctly already.
         """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             # Each individual model is a subtest
@@ -1071,7 +1071,7 @@ class ModelWeightsIOTesterMixin(ModelTesterHost):
     @require_kernels
     def test_kernels_can_load_without_crashing(self):
         """Check whether activating kernels leads to an (value) error"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             model = model_class(config).to(torch_device)
@@ -1096,7 +1096,7 @@ class AttnImplementationTesterMixin(ModelTesterHost):
             if not self._is_composite:
                 self.skipTest("Model is not a composite model.")
 
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
 
             # set eager as it will be the one supported in all models
             # we just need to test if passing 'attn_implementation' as a dict fails or not
@@ -1156,7 +1156,7 @@ class AttnImplementationTesterMixin(ModelTesterHost):
             self.skipTest(f"{self.all_model_classes[0].__name__} does not support SDPA")
 
         for model_class in self.all_model_classes:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
             model = model_class(config)
 
             with tempfile.TemporaryDirectory() as tmpdirname:
@@ -1199,7 +1199,7 @@ class AttnImplementationTesterMixin(ModelTesterHost):
             self.skipTest(f"{self.all_model_classes[0].__name__} does not support SDPA")
 
         for model_class in self.all_model_classes:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
             model = model_class(config)
 
             with tempfile.TemporaryDirectory() as tmpdirname:
@@ -1272,7 +1272,7 @@ class AttnImplementationTesterMixin(ModelTesterHost):
             expected_attn_implementations.add(FLASH_ATTN_KERNEL_FALLBACK[attn_implementation])
 
         for model_class in self.all_model_classes:
-            config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
             model = model_class(config)
             if not self._is_composite:
                 self.skipTest("This model is not a composite model!")
@@ -1332,7 +1332,7 @@ class AttnImplementationTesterMixin(ModelTesterHost):
         self.flash_attn_can_dispatch_composite_models(attn_implementation="flash_attention_4")
 
     def test_config_attn_implementation_setter(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         def check_attn_implementation_setter(config: PreTrainedConfig, attn_implementation: str):
             if not config._attn_implementation == attn_implementation:
@@ -1361,7 +1361,7 @@ class AttnImplementationTesterMixin(ModelTesterHost):
 
     def test_can_set_attention_dynamically(self):
         """Tests `set_attn_implementation` with a `str`, which should be applied to the model and all its submodels."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             if not model_class._can_set_attn_implementation():
                 self.skipTest(reason="This model does not support setting its attention dynamically")
@@ -1415,7 +1415,7 @@ class AttnImplementationTesterMixin(ModelTesterHost):
 
     def test_can_set_attention_dynamically_composite_model(self):
         """Tests `set_attn_implementation` with a `dict`, where each value should only be applied to its sub-config tree."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             if not model_class._can_set_attn_implementation():
                 self.skipTest(reason="This model does not support setting its attention dynamically")
@@ -1486,7 +1486,7 @@ class AttnImplementationTesterMixin(ModelTesterHost):
 @require_torch
 class ModelInterfaceTesterMixin(ModelTesterHost):
     def test_gradient_checkpointing_backward_compatibility(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             if not model_class.supports_gradient_checkpointing:
@@ -1497,7 +1497,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
             self.assertTrue(model.is_activation_checkpointing)
 
     def test_gradient_checkpointing_enable_disable(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             if not model_class.supports_gradient_checkpointing:
@@ -1536,7 +1536,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
                     )
 
     def test_peft_gradient_checkpointing_enable_disable(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             if not model_class.supports_gradient_checkpointing:
@@ -1574,7 +1574,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
                     )
 
     def test_enable_input_require_grads(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             model = model_class(copy.deepcopy(config))
             if not hasattr(model, "get_input_embeddings"):
@@ -1587,7 +1587,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
                 model.disable_input_require_grads()
 
     def test_model_get_set_embeddings(self):
-        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             model = model_class(copy.deepcopy(config))
@@ -1617,12 +1617,12 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
         a reason in description.
         """
         for model_class in self.all_generative_model_classes:
-            config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+            config = self.model_tester.get_config()
             model = model_class(config)
             self.assertTrue(model.base_model is not model)
 
     def test_internal_model_config_and_subconfig_are_same(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         subconfig_keys = list(config.sub_configs.keys())
         for model_class in self.all_model_classes:
             if len(config.sub_configs) == 0:
@@ -1665,7 +1665,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
         """
         Test that we can still use `torch_dtype` argument correctly, for BC.
         """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             if "TimmBackbone" in model_class.__name__:
                 self.skipTest("TimmBackbone should not run this test")
@@ -1690,7 +1690,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
     def test_tp_plan_matches_params(self):
         """Make sure that each entry of the tp plan matches at least one param (this avoid typos and/or edge cases
         with regexes)"""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         # If none of the config and subconfigs have a tp_plan, then skip (otherwise we should make sure to respect the plan)
         if config.base_model_tp_plan is None and all(
             getattr(getattr(config, key), "base_model_tp_plan", None) is None for key in config.sub_configs
@@ -1732,7 +1732,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
         """A tied head IS the embedding's parameter, so the TP plan must shard both or neither: a sharded head over a
         replicated embedding gathers `tp x vocab` logits, and a sharded embedding gives a head without an entry of its
         own a plain input and a DTensor weight in `F.linear`."""
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             model = model_class(copy.deepcopy(config))
             try:
@@ -1758,7 +1758,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
         if "@use_experts_implementation" not in modeling_source:
             self.skipTest("This model has no sparse experts.")
 
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         for model_class in self.all_model_classes:
             model = model_class(copy.deepcopy(config))
             recordable_outputs = set().union(
@@ -1781,7 +1781,7 @@ class ModelInterfaceTesterMixin(ModelTesterHost):
         a dictionnary with output names as keys and a recorder or list of recorders as values. A recorder can be an
         OutputRecorder instance, a module class we want to record outputs of or the name of this module class (a str).
         """
-        config = self.model_tester.prepare_config_and_inputs_for_common()[0]
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             # Each individual model is a subtest
@@ -1816,7 +1816,7 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         that a few basic model output properties are honored.
         Note that we test only text backbone's rope module - if vision/audio backbone has RoPE then it will NOT be tested.
         """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         text_config = config.get_text_config(decoder=True)
         base_model_class = None
         for model_class in self.all_model_classes:
@@ -1900,7 +1900,7 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         Tests the frequency properties of the different RoPE scaling types on the model RoPE layer.
         Note that we test only text backbone's rope module - if vision/audio backbone has RoPE then it will NOT be tested.
         """
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         text_config = config.get_text_config(decoder=True)
         base_model_class = None
         for model_class in self.all_model_classes:
@@ -2090,7 +2090,7 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
             torch.testing.assert_close(yarn_sin_long, original_sin_long)
 
     def test_vision_axial_rope(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         base_model_class = None
         for model_class in self.all_model_classes:
@@ -2151,7 +2151,7 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         self.assertEqual(cos.shape[-1], inv_freq.shape[-1] * 4)  # the freq are `//4` of head dim
 
     def test_model_rope_with_partial_rotation(self):
-        config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
         text_config = config.get_text_config(decoder=True)
         base_model_class = None
         for model_class in self.all_model_classes:
@@ -2181,10 +2181,7 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
 
         input_ids = ids_tensor([1, 10], text_config.vocab_size)
         model_kwargs = {}
-        if base_model_class.main_input_name != "input_ids":
-            model_kwargs[base_model_class.main_input_name] = input_dict[base_model_class.main_input_name][:1]
-        else:
-            model_kwargs = {"input_ids": input_ids}
+        model_kwargs = {"input_ids": input_ids}
 
         if config.is_encoder_decoder:
             model_kwargs["decoder_input_ids"] = input_ids.clone()
@@ -2261,7 +2258,7 @@ class TesterInterfaceMixin(ModelTesterHost):
 
     def test_model_is_small(self):
         # Just a consistency check to make sure we are not running tests on 1M parameter models.
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
+        config = self.model_tester.get_config()
 
         for model_class in self.all_model_classes:
             model = model_class(copy.deepcopy(config))
