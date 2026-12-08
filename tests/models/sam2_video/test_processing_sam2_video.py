@@ -46,7 +46,6 @@ class Sam2VideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         or a list of PyTorch tensors if one specifies torchify=True.
         """
         image_inputs = torch.randint(0, 256, size=(1, 3, 30, 400), dtype=torch.uint8)
-        # image_inputs = [Image.fromarray(np.moveaxis(x, 0, -1)) for x in image_inputs]
         return image_inputs
 
     def prepare_mask_inputs(self):

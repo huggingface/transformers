@@ -15,8 +15,6 @@
 import shutil
 import unittest
 
-import numpy as np
-
 from transformers import Gemma4UnifiedProcessor
 from transformers.testing_utils import get_tests_dir, require_vision
 
@@ -113,12 +111,9 @@ class Gemma4UnifiedProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         }  # fmt: skip
 
     # Override as Gemma4Unified needs images to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
+    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False, **kwargs):
         """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
+        return super().prepare_images_inputs(batch_size, nested=True, **kwargs)
 
     def test_text_with_image_tokens(self):
         feature_extractor = self.get_component("feature_extractor")
@@ -174,29 +169,3 @@ class Gemma4UnifiedProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 padding=True,
                 max_length=5,
             )
-
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        "Tests that the helper used internally in vLLM works correctly"
-
-        processor = self.get_processor()
-        if processor.tokenizer.pad_token_id is None:
-            processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
-
-        if not hasattr(processor, "_get_num_multimodal_tokens"):
-            self.skipTest("Processor doesn't support `_get_num_multimodal_tokens` yet")
-
-        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
-
-        # Overwritten because Gemma3 needs nested image inputs
-        image_inputs = []
-        for h, w in image_sizes:
-            image_inputs.append([np.random.randint(255, size=(h, w, 3), dtype=np.uint8)])
-
-        text = [f"This is an image {getattr(self, 'image_token', '')}"] * len(image_inputs)
-        inputs = processor(
-            text=text, images=image_inputs, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
-        )
-
-        num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
-        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])

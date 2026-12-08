@@ -55,10 +55,6 @@ class PI05ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_processor_dict():
         return {"state_q01": [-1.0] * 8, "state_q99": [1.0] * 8, "chunk_size": 10}
 
-    @require_vision
-    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = True):
-        return super().prepare_images_inputs(batch_size, nested=nested)
-
     def test_subprocessor_defaults_1_images(self):
         image_processor = self.get_component("image_processor")
         processor = self.get_processor()
@@ -120,10 +116,6 @@ class PI05ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
         self.assertEqual(outputs["pixel_values"].shape[:2], torch.Size([2, 2]))
         self.assertTrue(torch.equal(outputs["pixel_attention_mask"], torch.tensor([[True, True], [True, False]])))
-
-    @unittest.skip("PI0.5 doesn't need vLLM integration")
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        pass
 
     @unittest.skip("PI05Processor requires images and can't be called with text only")
     def test_processor_single_text_same_as_batched(self):

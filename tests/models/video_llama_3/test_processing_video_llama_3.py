@@ -46,14 +46,6 @@ class VideoLlama3ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def _setup_from_pretrained(cls, model_id, **kwargs):
         return super()._setup_from_pretrained(model_id, patch_size=4, max_pixels=56 * 56, min_pixels=28 * 28, **kwargs)
 
-    def prepare_images_inputs(self, batch_size: int | None = None):
-        """This function prepares a list of PIL images for testing"""
-        if batch_size is None:
-            return prepare_images_inputs()[0]
-        if batch_size < 1:
-            raise ValueError("batch_size must be greater than 0")
-        return prepare_images_inputs() * batch_size
-
     @property
     def video_sampling_expectations(self):
         return [

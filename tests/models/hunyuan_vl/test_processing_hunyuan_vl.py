@@ -52,7 +52,9 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         cls.image_start_token = processor.image_start_token
         cls.image_end_token = processor.image_end_token
 
-    def prepare_text_inputs(self, batch_size: int | None = None, modalities: str | list | None = None):
+    def prepare_text_inputs(
+        self, batch_size: int | None = None, modalities: str | list | None = None, num_mm_per_sample: int = 1
+    ):
         if isinstance(modalities, str):
             modalities = [modalities]
 
@@ -62,6 +64,7 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 # we hae non-uniform naming conventions for image/videos
                 if modality in ["images", "image"]:
                     special_token_to_add += f"{self.image_start_token}{self.image_token}{self.image_end_token}"
+            special_token_to_add *= num_mm_per_sample
 
         if batch_size is None:
             return f"lower newer {special_token_to_add}"
@@ -166,7 +169,7 @@ class HunYuanVLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(input_ids.count(processor.image_token_id), expected_image_tokens)
         self.assertEqual(input_ids.count(processor.image_end_token_id), 1)
 
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
+    def _test_get_num_multimodal_tokens_matches_processor_call(self):
         "Tests that the helper used internally in vLLM works correctly"
 
         processor = self.get_processor()

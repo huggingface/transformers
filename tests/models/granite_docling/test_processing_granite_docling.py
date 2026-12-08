@@ -108,19 +108,3 @@ class GraniteDoclingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertTrue(torch.all(inputs["pixel_values"][1, 1:] == 0))
         image_tokens_per_sample = (inputs["input_ids"] == self.image_token_id).sum(dim=1).tolist()
         self.assertEqual(image_tokens_per_sample, [12 * self.image_seq_len, 4 * self.image_seq_len])
-
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        processor = self.small_processor()
-        image_sizes = [(64, 32), (16, 16), (20, 300)]
-        images = [np.random.randint(0, 255, size=(height, width, 3), dtype=np.uint8) for height, width in image_sizes]
-        for fine_route in (False, True):
-            num_tokens = processor._get_num_multimodal_tokens(image_sizes=image_sizes, fine_route=fine_route)
-            for image, expected_num_tokens, expected_num_patches in zip(
-                images, num_tokens["num_image_tokens"], num_tokens["num_image_patches"]
-            ):
-                inputs = processor(text=processor.image_token, images=image, fine_route=fine_route)
-                self.assertEqual(
-                    inputs["input_ids"][0].count(self.image_token_id),
-                    expected_num_patches * processor.image_seq_len * (4 if fine_route else 1),
-                )
-                self.assertEqual(len(inputs["input_ids"][0]), expected_num_tokens)

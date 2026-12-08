@@ -77,38 +77,9 @@ class EmbeddingGemma2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         ]
 
     # Override as EmbeddingGemma 2 needs images to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
+    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False, **kwargs):
         """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
-
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        "Tests that the helper used internally in vLLM works correctly"
-
-        processor = self.get_processor()
-        if processor.tokenizer.pad_token_id is None:
-            processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
-
-        if not hasattr(processor, "_get_num_multimodal_tokens"):
-            self.skipTest("Processor doesn't support `_get_num_multimodal_tokens` yet")
-
-        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
-
-        # Overwritten because EmbeddingGemma 2 (like Gemma 3/4) needs nested image inputs
-        image_inputs = []
-        for h, w in image_sizes:
-            image_inputs.append([np.random.randint(255, size=(h, w, 3), dtype=np.uint8)])
-
-        text = [f"This is an image {getattr(self, 'image_token', '')}"] * len(image_inputs)
-        inputs = processor(text=text, images=image_inputs, padding=True, return_tensors="pt")
-
-        # EmbeddingGemma 2 does not return `mm_token_type_ids`, so count the image placeholders
-        # directly in `input_ids`.
-        num_image_tokens_from_call = (inputs.input_ids == processor.image_token_id).sum(-1).tolist()
-        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-        self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
+        return super().prepare_images_inputs(batch_size, nested=True, **kwargs)
 
     def test_get_num_multimodal_tokens_matches_processor_call_audio(self):
         """Tests the audio branch of the helper used internally in vLLM.

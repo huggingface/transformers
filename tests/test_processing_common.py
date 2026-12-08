@@ -118,9 +118,10 @@ MODALITY_TEST_SPECS = {
 }
 
 
-def prepare_images_inputs():
+def prepare_images_inputs(image_size: list[int, int] | None = None):
     """This function prepares a list of PIL images"""
-    image_inputs = [np.random.randint(255, size=(3, 30, 400), dtype=np.uint8)]
+    image_size = image_size if image_size is not None else [30, 400]
+    image_inputs = [np.random.randint(255, size=(3, *image_size), dtype=np.uint8)]
     image_inputs = [Image.fromarray(np.moveaxis(x, 0, -1)) for x in image_inputs]
     return image_inputs
 
@@ -475,7 +476,9 @@ class ProcessorTesterMixin:
             return self.processor_class.from_pretrained(self.full_tmpdirname)
         return self.processor_class.from_pretrained(self.tmpdirname)
 
-    def prepare_text_inputs(self, batch_size: int | None = None, modalities: str | list | None = None):
+    def prepare_text_inputs(
+        self, batch_size: int | None = None, modalities: str | list | None = None, num_mm_per_sample: int = 1
+    ):
         if isinstance(modalities, str):
             modalities = [modalities]
 
@@ -488,6 +491,7 @@ class ProcessorTesterMixin:
                 elif modality == "videos":
                     modality = "video"
                 special_token_to_add += getattr(self, f"{modality}_token", "")
+            special_token_to_add *= num_mm_per_sample
 
         if batch_size is None:
             return f"lower newer {special_token_to_add}"
@@ -502,15 +506,20 @@ class ProcessorTesterMixin:
         ] * (batch_size - 2)
 
     @require_vision
-    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False):
+    def prepare_images_inputs(
+        self, batch_size: int | None = None, nested: bool = False, image_sizes: list[list[int, int]] | None = None
+    ):
         """This function prepares a list of PIL images for testing"""
+        if image_sizes is not None:
+            batch_size = len(image_sizes)
+
         if batch_size is None:
             return prepare_images_inputs()[0]
         if batch_size < 1:
             raise ValueError("batch_size must be greater than 0")
         if nested:
-            return [prepare_images_inputs()] * batch_size
-        return prepare_images_inputs() * batch_size
+            return [prepare_images_inputs(size) for size in image_sizes]
+        return [prepare_images_inputs(size)[0] for size in image_sizes]
 
     @require_vision
     def prepare_videos_inputs(self, batch_size: int | None = None):
@@ -1899,13 +1908,9 @@ class ProcessorTesterMixin:
         if processor.tokenizer.pad_token_id is None:
             processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
 
-        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
-        image_inputs = []
-        for h, w in image_sizes:
-            image_inputs.append(np.random.randint(255, size=(h, w, 3), dtype=np.uint8))
-
-        image_token = getattr(self, "image_token", "")
-        text = [f"This is an image {image_token}"] * len(image_inputs)
+        image_sizes = [[100, 100], [300, 100], [500, 30], [213, 167]]
+        image_inputs = self.prepare_images_inputs(image_sizes=image_sizes)
+        text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"])
         inputs = processor(
             text=text,
             images=image_inputs,
@@ -1920,10 +1925,14 @@ class ProcessorTesterMixin:
         self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
         # Test with two images per single text
-        text = [f"These are two images {image_token}{image_token}"] * len(image_inputs)
+        text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"], num_mm_per_sample=2)
+        image_inputs = [
+            item for image in image_inputs for item in ([image * 2] if isinstance(image, list) else [image, image])
+        ]
+        image_sizes = [size for size in image_sizes for _ in range(2)]
         inputs = processor(
             text=text,
-            images=image_inputs * 2,
+            images=image_inputs,
             **kwargs,
             padding=True,
             return_text_replacement_offsets=True,
@@ -1931,7 +1940,7 @@ class ProcessorTesterMixin:
         )
 
         num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
-        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes * 2, **kwargs)
+        num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes, **kwargs)
         self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
     def test_get_num_multimodal_tokens_matches_processor_call_video(self):

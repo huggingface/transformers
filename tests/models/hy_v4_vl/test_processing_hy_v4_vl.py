@@ -39,8 +39,6 @@ if is_tokenizers_available():
     from transformers import TokenizersBackend
 
 if is_vision_available():
-    from PIL import Image
-
     if is_torchvision_available():
         from transformers import (
             HunYuanVLImageProcessor,
@@ -97,13 +95,14 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             )
         }
 
-    def prepare_text_inputs(self, batch_size=None, modalities=None):
+    def prepare_text_inputs(self, batch_size=None, modalities=None, num_mm_per_sample=1):
         modalities = [modalities] if isinstance(modalities, str) else modalities or []
         placeholders = "".join(
             f"<{modality}_start><{modality}><{modality}_end>"
             for modality in [name.rstrip("s") for name in modalities]
             if modality in ("image", "video")
         )
+        placeholders *= num_mm_per_sample
         if batch_size is None:
             return f"lower newer {placeholders}"
         if batch_size < 1:
@@ -113,11 +112,10 @@ class HYV4VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             for i in range(batch_size)
         ]
 
-    def prepare_images_inputs(self, batch_size=None, nested=False):
-        images = [Image.new("RGB", (64, 32), color=(10 + i, 20, 30)) for i in range(batch_size or 1)]
-        if batch_size is None:
-            return images[0]
-        return [[image] for image in images] if nested else images
+    def prepare_images_inputs(self, batch_size=None, nested=False, image_sizes=None):
+        if not image_sizes:
+            image_sizes = [[64, 32]] * (batch_size or 1)
+        return super().prepare_images_inputs(batch_size=batch_size, nested=nested, image_sizes=image_sizes)
 
     def prepare_videos_inputs(self, batch_size=None):
         videos = [np.full((3, 32, 64, 3), 10 + i, dtype=np.uint8) for i in range(batch_size or 1)]

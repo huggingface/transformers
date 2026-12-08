@@ -93,12 +93,9 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         ]
 
     # Override as SmolVLM needs images/video to be an explicitly nested batch
-    def prepare_images_inputs(self, batch_size: int | None = None):
+    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False, **kwargs):
         """This function prepares a list of PIL images for testing"""
-        images = super().prepare_images_inputs(batch_size)
-        if isinstance(images, (list, tuple)):
-            images = [[image] for image in images]
-        return images
+        return super().prepare_images_inputs(batch_size, nested=True, **kwargs)
 
     def prepare_videos_inputs(self, batch_size: int | None = None):
         """This function prepares a list of numpy videos."""
@@ -109,37 +106,6 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         if batch_size is None:
             return [[video_input]]
         return [[video_input]] * batch_size
-
-    # Override as SmolVLM needs images to be an explicitly nested batch
-    def test_get_num_multimodal_tokens_matches_processor_call(self):
-        "Tests that the helper used internally in vLLM works correctly"
-        image_sizes = [(100, 100), (300, 100), (500, 30), (213, 167)]
-        image_inputs = [np.random.randint(255, size=(h, w, 3), dtype=np.uint8) for h, w in image_sizes]
-
-        processor = self.get_processor()
-        for do_image_splitting in [False, True]:
-            with self.subTest(do_image_splitting=do_image_splitting):
-                processor.image_processor.do_image_splitting = do_image_splitting
-
-                text = [f"This is an image {self.image_token}"] * len(image_inputs)
-                images = [[image] for image in image_inputs]
-                inputs = processor(
-                    text=text, images=images, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
-                )
-                num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
-                num_image_tokens_from_helper = processor._get_num_multimodal_tokens(image_sizes=image_sizes)
-                self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
-
-                text = [f"These are two images {self.image_token}{self.image_token}"] * len(image_inputs)
-                images = [[image, image] for image in image_inputs]
-                inputs = processor(
-                    text=text, images=images, padding=True, return_text_replacement_offsets=True, return_tensors="pt"
-                )
-                num_image_tokens_from_call = self._count_embed_tokens(processor, inputs, "image")
-                num_image_tokens_from_helper = processor._get_num_multimodal_tokens(
-                    image_sizes=[s for s in image_sizes for _ in range(2)]
-                )
-                self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
     def _count_embed_tokens(self, processor, inputs, modality):
         if modality != "video":

@@ -173,13 +173,15 @@ class NeoMMEProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     def prepare_processor_dict():
         return {}
 
-    def prepare_text_inputs(self, batch_size: int | None = None, modalities: str | list | None = None):
+    def prepare_text_inputs(
+        self, batch_size: int | None = None, modalities: str | list | None = None, num_mm_per_sample: int = 1
+    ):
         if isinstance(modalities, str):
             modalities = [modalities]
 
         batch_size = batch_size if batch_size is not None else 1
         if modalities is not None and ("image" in modalities or "images" in modalities):
-            return ["<doc><img>"] * batch_size
+            return [f"<doc>{'<img>' * num_mm_per_sample}"] * batch_size
         else:
             return ["<doc> lower newer"] * batch_size
 
