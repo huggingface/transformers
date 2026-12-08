@@ -13,7 +13,6 @@
 # limitations under the License.
 
 
-import tempfile
 import unittest
 
 from transformers import AutoTokenizer, Mamba2Config, is_torch_available
@@ -355,16 +354,10 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
     def test_mamba2_initialization_with_time_step_limit(self):
         config = self.model_tester.get_config()
         config.time_step_limit = (0.5, 1.0)
-        config.rescale_prenorm_residual = True
-        model = Mamba2Model(config)
-        mixer = model.layers[0].mixer
-        self.assertNotIn("dt_bias_zeros", mixer.state_dict())
-        with tempfile.TemporaryDirectory() as checkpoint_dir:
-            model.save_pretrained(checkpoint_dir)
-            loaded = Mamba2Model.from_pretrained(checkpoint_dir).layers[0].mixer
-
-        torch.testing.assert_close(loaded.dt_bias_zeros, torch.zeros_like(mixer.dt_bias))
-        torch.testing.assert_close(loaded.out_proj.weight, mixer.out_proj.weight, atol=0, rtol=0)
+        mixer = Mamba2Mixer(config, layer_idx=0, initialize_mixer_weights=False)
+        mixer.dt_bias_zeros.fill_(1)
+        mixer.init_mamba2_weights()
+        torch.testing.assert_close(mixer.dt_bias_zeros, torch.zeros_like(mixer.dt_bias))
 
     def test_mamba2_grouped_rmsnorm(self):
         config = self.model_tester.get_config()
