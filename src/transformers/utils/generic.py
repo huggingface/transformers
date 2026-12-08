@@ -1181,7 +1181,7 @@ def merge_with_config_defaults(func):
 
                     # Same condition as in `GradientCheckpointingLayer`: without gradients, nothing is checkpointed
                     if (
-                        getattr(self, "gradient_checkpointing", False)
+                        getattr(self, "is_activation_checkpointing", False)
                         and self.training
                         and torch.is_grad_enabled()
                         and arg_value
