@@ -87,8 +87,8 @@ The padded sizes form the graph key. It also holds max_length_q, the longest que
 varlen batches and 1 for decode batches, so the key keeps the two kinds apart. Batches that use the block table read
 the cache through it and gather no KV, so they are keyed by (num_q_tokens, max_length_q) only. Other batches are keyed
 by (num_q_tokens, max_length_q, max_kv_read, *max_length_k), where max_length_k, the longest key of a request (one per
-attention type), is padded to a power of 2. For now, only decode batches use the block table, when the model and the
-attention kernel support it.
+attention type), is padded to a power of 2. Decode batches use the block table when the model and the attention kernel
+support it. With FA3, varlen batches whose requests all fit in the block table use it too.
 """
 
 

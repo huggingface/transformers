@@ -70,6 +70,11 @@ def resolve_continuous_batching_config(
 
     # Check if the block table is available
     ensure_block_table_is_available(config, cb_config, user_requested_block_table)
+    # With FA3, varlen batches use the block table too, and FA3 checks the new tokens of a whole batch against the width
+    # of the block table, so it must hold max_batch_tokens
+    if cb_config.max_blocks_per_request > 0 and is_flash_attention_requested(config, version=3):
+        min_blocks_per_request = ceil(cb_config.max_batch_tokens / cb_config.page_size)
+        cb_config.max_blocks_per_request = max(cb_config.max_blocks_per_request, min_blocks_per_request)
 
     # Decide if compile should be used. Must happen before CUDA graphs are decided.
     resolve_compile_configs(

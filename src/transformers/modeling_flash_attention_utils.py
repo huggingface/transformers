@@ -836,11 +836,26 @@ def _flash_attention_forward(
         **kwargs,
     )
 
-    # There is a block table: we use the paged flash function to compute attention and update the cache
+    # There is a block table and a request has several query tokens (only with FA3, which takes varlen queries): each
+    # sequence appends its new K/V to its pages and attends over them. The padded tail of the queries belongs to no
+    # sequence, as cu_seq_lens_q plateaus
+    if is_fa_with_paged_kwargs and max_length_q > 1:
+        q, k, v = (x.reshape(-1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
+        cache_seqlens = cu_seq_lens_k.diff() - cu_seq_lens_q.diff()  # number of tokens of each sequence in the cache
+        flash_kwargs = flash_kwargs_fn(max_seqlen_q=max_length_q, block_table=block_table, cache_seqlens=cache_seqlens)
+        out = flash_kvcache_fn(
+            q, k_cache, v_cache, k, v, cu_seqlens_q=cu_seq_lens_q, cu_seqlens_k_new=cu_seq_lens_q, pack_gqa=True,
+            num_splits=1, **flash_kwargs,
+        )  # fmt: skip
+        out = out[0] if isinstance(out, tuple) else out
+        return out.view(batch_size, -1, *out.shape[-2:])
+
+    # There is a block table and each request has one query token: we use the paged flash function to compute attention
+    # and update the cache
     if is_fa_with_paged_kwargs:
         # Flash paged happens in [seq_len, 1, num_heads, head_dim] format to match the cache
         q, k, v = (x.reshape(-1, 1, *x.shape[-2:]) for x in (query_states, key_states, value_states))
-        # NOTE: here k.size(0) is the number of sequences because this is decode only (for now)
+        # NOTE: here k.size(0) is the number of sequences because each sequence has one query token
         cache_seqlens = cu_seq_lens_k[1 : k.size(0) + 1] - cu_seq_lens_k[: k.size(0)] - 1
         flash_kwargs = flash_kwargs_fn(
             max_seqlen_q=max_length_q, max_seqlen_k=max_length_k, block_table=block_table, cache_seqlens=cache_seqlens

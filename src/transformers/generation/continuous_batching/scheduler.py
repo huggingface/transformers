@@ -230,7 +230,7 @@ class Scheduler(ABC):
             # This block checks cache budget: batches using the block table have infinite budget, but others don't,
             # because KV cache is read through a fixed-sized index tensor. We keep track of the current budget in case
             # the batch stops using the block table
-            can_use_block_table = request_len == 1 and state.position_offset < self.cache.max_block_table_length
+            can_use_block_table = self._can_use_block_table(state, request_len)
             read_cache_needed = state.current_len()
             if self.cache.read_cache_limit is not None:
                 read_cache_needed = min(read_cache_needed, self.cache.read_cache_limit)
@@ -251,8 +251,8 @@ class Scheduler(ABC):
             self._schedule_request(state, request_tokens, token_budget, request_ids_to_remove_from_waiting)
             request_len = len(state.tokens_to_process)  # it may change after scheduling
 
-            # For now, only decode batches use the block table: every request has a single token and fits in it
-            use_block_table &= request_len == 1 and state.position_offset < self.cache.max_block_table_length
+            # The batch uses the block table only if every request can
+            use_block_table &= self._can_use_block_table(state, request_len)
 
             # Update the token and cache budgets
             token_budget -= request_len
@@ -279,6 +279,13 @@ class Scheduler(ABC):
         num_q_tokens = original_token_budget - token_budget
         max_kv_read = original_cache_budget - cache_budget
         return scheduled_requests, one_allocation_failed, use_block_table, num_q_tokens, max_kv_read
+
+    def _can_use_block_table(self, state: RequestState, request_len: int) -> bool:
+        """Whether a request can use the block table: its tokens must fit in it, and it must have a single query token
+        unless the kernel takes varlen queries (FA3). A request with no query token never uses it, because a batch whose
+        longest query has one token is read as one token per request."""
+        fits = state.position_offset + request_len <= self.cache.max_block_table_length
+        return fits and (request_len == 1 or (request_len > 1 and self.cache.use_varlen_block_table))
 
     def _get_waiting_candidates(self) -> list[RequestState]:
         """Returns waiting requests in priority order. Since CPU-offloaded requests are cheaper to restore than fresh

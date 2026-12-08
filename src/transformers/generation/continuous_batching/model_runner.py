@@ -290,6 +290,9 @@ class ModelRunner:
             num_q_tokens = self.cache.max_batch_tokens
             max_kv_read = max(0, self.cache.max_single_request_tokens - num_q_tokens)
             total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens, max_kv_read=max_kv_read)
+            # With FA3, varlen batches that fit in the block table use it, so we also warm up the largest of them
+            if self.cache.use_varlen_block_table:
+                total_duration += self.run_one_warmup(model=model, num_q_tokens=num_q_tokens, max_kv_read=0)
 
             # Warm up decode batches for every padded number of requests, with or without the block table
             num_requests = 1
@@ -337,8 +340,12 @@ class ModelRunner:
             # Each request has one page in cache, which the batch reads unless it uses the block table
             max_kv_read = num_requests * self.cb_config.page_size
             logger.debug(f"Warming up decode batch for {num_requests = }.")
-        # As in the scheduler, only decode batches use the block table, if it is available
-        use_block_table = not is_varlen_batch and self.cache.max_block_table_length > 0
+        # As in the scheduler, decode batches use the block table if it is available. With FA3, so do varlen batches that
+        # fit in it, which a varlen batch reading no cache stands for
+        if is_varlen_batch:
+            use_block_table = max_kv_read == 0 and self.cache.use_varlen_block_table
+        else:
+            use_block_table = self.cache.max_block_table_length > 0
         # Each fake request has at most one page in cache, which limits the compute cost of prefill warmup
         past_length = min(max_kv_read, self.cb_config.page_size)
         with self._fake_requests(num_requests, status, num_q_tokens, past_length) as future_states:
@@ -369,8 +376,9 @@ class ModelRunner:
                 if max_positions is not None:
                     batch_data["position_ids"].remainder_(max_positions)
                 # Flash sizes the workspace according to max_length_k, so we set it to the maximum value for one request.
-                # Decode batches keep the padded max_length_k of their requests, as real decode batches do
-                if is_varlen_batch:
+                # Decode batches keep the padded max_length_k of their requests, as real decode batches do, and batches
+                # using the block table read no KV
+                if is_varlen_batch and not use_block_table:
                     # The graph key is read from the IO holding the graphs, so we update it there as well
                     io = self.inputs_and_outputs
                     io = io.io_pairs[io.current_pair].device_io if isinstance(io, ContinuousBatchingAsyncIOs) else io
