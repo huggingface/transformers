@@ -343,7 +343,7 @@ Passing `0` removes no tokens from the sequence. It's a no-op for full-attention
 
 In some situations, you may want to fill a [`Cache`] with kv pairs for a certain prefix prompt and reuse it to generate different sequences.
 
-Tokenize the complete prompts before filling the cache. A trailing space can be a token on its own when you tokenize the prefix, but part of the next word when you tokenize the full prompt. Reuse only the token IDs shared by every prompt. If prompts arrive later, verify that their tokenized IDs start with the cached prefix before reusing the cache.
+The example below caches the token IDs that every prompt shares, then generates a response for each prompt from its own copy of that cache. [`~GenerationMixin.generate`] skips as many prompt tokens as the cache already holds and doesn't check that they match. Tokenize the complete prompts first, because a prefix tokenized on its own can end in different tokens. For example, the Llama 2 tokenizer turns the trailing space in `"You are a helpful assistant. "` into a separate token, but in the full prompt it merges the space into the next word. If prompts arrive later, check that their token IDs start with the cached prefix before you reuse the cache.
 
 ```py
 import copy
