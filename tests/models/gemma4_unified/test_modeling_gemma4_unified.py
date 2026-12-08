@@ -29,15 +29,13 @@ from transformers import (
 from transformers.testing_utils import (
     Expectations,
     cleanup,
-    require_kernels,
+    require_flash_attn,
     require_torch,
     require_torch_accelerator,
-    require_torch_gpu,
     require_torch_multi_gpu,
     slow,
     torch_device,
 )
-from transformers.utils import is_rocm_platform
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import GenerationTesterMixin
@@ -470,8 +468,8 @@ class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin,
     def test_sdpa_can_dispatch_on_flash(self):
         pass
 
-    @require_kernels
-    @require_torch_gpu
+    @require_flash_attn
+    @require_torch_accelerator
     @pytest.mark.flash_attn_test
     def test_flash_attention_on_language_model_without_images(self):
         # Without images there is no bidirectional mask to drop, so Flash Attention can run the language model
@@ -481,9 +479,7 @@ class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin,
         model = Gemma4UnifiedForConditionalGeneration(config).to(torch_device, dtype=torch.bfloat16).eval()
         with torch.no_grad():
             expected = model(input_ids=input_ids).logits
-            model.get_decoder().set_attn_implementation(
-                "kernels-community/aiter-flash-attn" if is_rocm_platform() else "kernels-community/flash-attn3"
-            )
+            model.get_decoder().set_attn_implementation("flash_attention_2")
             output = model(input_ids=input_ids).logits
         torch.testing.assert_close(output, expected, atol=4e-2, rtol=4e-2)
 
