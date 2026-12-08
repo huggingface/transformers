@@ -167,40 +167,28 @@ class BloomGelu(nn.Module):
         return GeLUFunction.apply(x)
 
 
-# Copied from transformers.models.llama.modeling_llama.repeat_kv
-def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """
-    This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
-    num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
-    """
-    batch, num_key_value_heads, slen, head_dim = hidden_states.shape
-    if n_rep == 1:
-        return hidden_states
-    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
-    return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
-
-
-# Copied from transformers.models.llama.modeling_llama.eager_attention_forward
+# Copied from transformers.models.gpt_neox.modeling_gpt_neox.eager_attention_forward
 def eager_attention_forward(
     module: nn.Module,
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
+    attention_mask: torch.Tensor,
     scaling: float,
-    dropout: float = 0.0,
-    **kwargs: Unpack[TransformersKwargs],
+    dropout: float | int = 0.0,
+    **kwargs,
 ):
-    key_states = repeat_kv(key, module.num_key_value_groups)
-    value_states = repeat_kv(value, module.num_key_value_groups)
+    attn_weights = torch.matmul(query, key.transpose(2, 3)) * scaling
 
-    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
     if attention_mask is not None:
         attn_weights = attn_weights + attention_mask
 
     attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+
     attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
-    attn_output = torch.matmul(attn_weights, value_states)
+    attn_output = torch.matmul(attn_weights, value)
+
+    # Reshape outputs
     attn_output = attn_output.transpose(1, 2).contiguous()
 
     return attn_output, attn_weights
@@ -226,7 +214,6 @@ class BloomAttention(nn.Module):
                 f" {self.num_heads})."
             )
 
-        self.num_key_value_groups = 1
         self.scaling = 1.0 / math.sqrt(self.head_dim)
         self.is_causal = True
         self.layer_idx = layer_idx
@@ -241,13 +228,14 @@ class BloomAttention(nn.Module):
         self.dense = nn.Linear(self.hidden_size, self.hidden_size)
         self.attention_dropout = config.attention_dropout
 
+    @deprecate_kwarg("layer_past", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         residual: torch.Tensor,
         attention_mask: torch.Tensor,
-        layer_past: Cache | None = None,
-        **kwargs,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, 3 * self.head_dim)
@@ -256,8 +244,8 @@ class BloomAttention(nn.Module):
         fused_qkv = self.query_key_value(hidden_states).view(hidden_shape)
         query_states, key_states, value_states = (x.transpose(1, 2) for x in fused_qkv.chunk(3, dim=-1))
 
-        if layer_past is not None:
-            key_states, value_states = layer_past.update(key_states, value_states, self.layer_idx)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx)
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -336,12 +324,13 @@ class BloomBlock(GradientCheckpointingLayer):
         self.apply_residual_connection_post_layernorm = config.apply_residual_connection_post_layernorm
         self.hidden_dropout = config.hidden_dropout
 
+    @deprecate_kwarg("layer_past", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor,
-        layer_past: Cache | None = None,
-        **kwargs,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ):
         # hidden_states: [batch_size, seq_length, hidden_size]
 
@@ -358,7 +347,7 @@ class BloomBlock(GradientCheckpointingLayer):
         attention_output, attn_weights = self.self_attention(
             layernorm_output,
             residual,
-            layer_past=layer_past,
+            cache=cache,
             attention_mask=attention_mask,
             **kwargs,
         )
@@ -516,7 +505,7 @@ class BloomModel(BloomPreTrainedModel):
 
             outputs = block(
                 hidden_states,
-                layer_past=cache,
+                cache=cache,
                 attention_mask=causal_mask,
             )
 
