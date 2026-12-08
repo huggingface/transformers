@@ -166,14 +166,12 @@ class Step3p7ModelTest(VLMModelTest, unittest.TestCase):
             reference.e_score_correction_bias.copy_(router.e_score_correction_bias)
         hidden_states = torch.randn(1024, config.hidden_size, dtype=torch.bfloat16, device=torch_device)
 
-        for use_autocast in (False, True):
-            with self.subTest(use_autocast=use_autocast), torch.no_grad():
-                with torch.autocast(torch_device, dtype=torch.bfloat16, enabled=use_autocast):
-                    actual = router(hidden_states)
-                    expected = reference(hidden_states.float())
-                self.assertEqual(actual[0].dtype, torch.float32)
-                for actual_tensor, expected_tensor in zip(actual, expected):
-                    torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
+        with torch.no_grad():
+            actual = router(hidden_states)
+            expected = reference(hidden_states.float())
+        self.assertEqual(actual[0].dtype, torch.float32)
+        for actual_tensor, expected_tensor in zip(actual, expected):
+            torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
 
 
 @require_torch

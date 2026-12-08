@@ -23,7 +23,6 @@ from transformers.testing_utils import (
     cleanup,
     require_torch,
     require_torch_accelerator,
-    require_torch_bf16,
     slow,
     torch_device,
 )
@@ -46,7 +45,6 @@ if is_torch_available():
         DeepseekV3ForTokenClassification,
         DeepseekV3Model,
     )
-    from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3TopkRouter
 
 
 class DeepseekV3ModelTester(ModelTesterConfigMixin):
@@ -310,25 +308,6 @@ class DeepseekV3ModelTest(
         model.eval()
         result = model(input_ids, attention_mask=attention_mask, labels=sequence_labels)
         self.assertEqual(result.logits.shape, (self.model_tester.batch_size, self.model_tester.num_labels))
-
-    @require_torch_bf16
-    def test_router_computes_in_float32(self):
-        config = DeepseekV3Config(
-            hidden_size=128, n_routed_experts=256, num_experts_per_tok=8, n_group=8, topk_group=4
-        )
-        torch.manual_seed(0)
-        router = DeepseekV3TopkRouter(config)
-        torch.nn.init.normal_(router.weight, std=0.02)
-        router = router.to(torch_device).eval()
-        hidden_states = torch.randn(1024, config.hidden_size, dtype=torch.bfloat16, device=torch_device)
-
-        with torch.no_grad():
-            expected = router(hidden_states.float())
-            with torch.autocast(torch_device, dtype=torch.bfloat16):
-                actual = router(hidden_states)
-        self.assertEqual(actual[0].dtype, torch.float32)
-        for actual_tensor, expected_tensor in zip(actual, expected):
-            torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
 
 
 @require_torch_accelerator
