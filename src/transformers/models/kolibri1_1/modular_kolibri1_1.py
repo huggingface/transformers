@@ -62,6 +62,9 @@ class Kolibri1_1Config(Kolibri1Config):
         indexed-attention layers must set it explicitly. The entries of sliding-attention layers must be their own index.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of keys each query of a sparse layer selects from its pool, besides the sink and local tokens.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_pool_size (`int`, *optional*, defaults to 16384):
         Number of keys in an indexer's pool. Queries that see no more keys than this select from all of them.
     index_compression (`int`, *optional*, defaults to 16):
@@ -102,6 +105,7 @@ class Kolibri1_1Config(Kolibri1Config):
     index_layers: list[int] | None = None
     kv_source_layers: list[int] | None = None
     index_topk: int = 2048
+    index_chunk_size: int | None = None
     index_pool_size: int = 16384
     index_compression: int = 16
     index_num_heads: int = 12
@@ -284,6 +288,7 @@ class Kolibri1_1Indexer(nn.Module):
         self.num_local_tokens = config.index_num_local_tokens
         self.num_sink_tokens = config.index_num_sink_tokens
         self.head_weight = config.head_dim**-0.5 / config.index_num_heads
+        self.index_chunk_size = config.index_chunk_size
 
     @torch.no_grad()
     def forward(
@@ -312,45 +317,59 @@ class Kolibri1_1Indexer(nn.Module):
         k = key_states[:, 0]
         k = k.gather(1, (start + positions).clamp_max(kv_length - 1).unsqueeze(-1).expand_as(k))
 
-        if self.is_pool_source and kv_length > self.pool_size:
+        builds_pool = self.is_pool_source and kv_length > self.pool_size
+        if builds_pool:
             # Mean compression
             groups = nn.functional.pad(k.float(), (0, 0, 0, (-kv_length) % group_size))
             summaries = nvfp4_fake_quantize(groups.unflatten(1, (-1, group_size)).mean(dim=2))
+            blocks = torch.arange(summaries.shape[1], device=k.device)
+        k = nvfp4_fake_quantize(k).float()
 
-            # Score groups of tokens
-            scores = torch.matmul(q, summaries.transpose(-1, -2).unsqueeze(1))
+        # Score and select a chunk of queries at a time
+        chunk_size = self.index_chunk_size or seq_length
+        indices, pools = [], []
+        for start in range(0, seq_length, chunk_size):
+            chunk = slice(start, min(start + chunk_size, seq_length))
+            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_length + chunk.stop]
+            chunk_lengths = lengths[:, chunk]
+
+            if builds_pool:
+                # Score groups of tokens
+                scores = torch.matmul(q[:, chunk], summaries.transpose(-1, -2).unsqueeze(1))
+                scores = scores.relu().sum(dim=-2) * self.head_weight
+
+                # Incomplete groups compete with a zero score
+                scores = scores.masked_fill(blocks >= chunk_lengths // group_size, 0)
+
+                pool_indices = select_compression_indices(
+                    scores,
+                    chunk_mask,
+                    self.pool_size // group_size,
+                    group_size=group_size,
+                    return_groups=True,
+                    **kwargs,
+                )
+                pools.append(build_selection_mask(pool_indices, summaries.shape[1]))
+
+            # Score individual keys
+            scores = torch.matmul(q[:, chunk], k.transpose(-1, -2).unsqueeze(1))
             scores = scores.relu().sum(dim=-2) * self.head_weight
 
-            # Incomplete groups compete with a zero score
-            blocks = torch.arange(summaries.shape[1], device=k.device)
-            scores = scores.masked_fill(blocks >= lengths // group_size, 0)
+            # Restrict selection to the pool, except for short contexts
+            chunk_pool = pools[-1] if builds_pool else None if index_pool is None else index_pool[:, chunk]
+            if chunk_pool is not None:
+                pool = chunk_pool.repeat_interleave(group_size, dim=-1)[..., :kv_length]
+                scores = scores.masked_fill(~pool & (chunk_lengths > budget), float("-inf"))
 
-            pool_indices = select_compression_indices(
-                scores,
-                attention_mask,
-                self.pool_size // group_size,
-                group_size=group_size,
-                return_groups=True,
-                **kwargs,
-            )
-            index_pool = build_selection_mask(pool_indices, summaries.shape[1])
+            # Always select sink and local tokens
+            mandatory = (positions < self.num_sink_tokens) | (positions >= chunk_lengths - self.num_local_tokens)
+            scores = scores.masked_fill(mandatory, float("inf"))
 
-        # Score individual keys
-        k = nvfp4_fake_quantize(k).float()
-        scores = torch.matmul(q, k.transpose(-1, -2).unsqueeze(1))
-        scores = scores.relu().sum(dim=-2) * self.head_weight
+            indices.append(select_compression_indices(scores, chunk_mask, budget, **kwargs))
 
-        # Restrict selection to the pool, except for short contexts
-        if index_pool is not None:
-            pool = index_pool.repeat_interleave(group_size, dim=-1)[..., :kv_length]
-            scores = scores.masked_fill(~pool & (lengths > budget), float("-inf"))
-
-        # Always select sink and local tokens
-        mandatory = (positions < self.num_sink_tokens) | (positions >= lengths - self.num_local_tokens)
-        scores = scores.masked_fill(mandatory, float("inf"))
-
-        indices = select_compression_indices(scores, attention_mask, budget, **kwargs)
-        return indices, index_pool
+        if builds_pool:
+            index_pool = torch.cat(pools, dim=1)
+        return torch.cat(indices, dim=1), index_pool
 
 
 class Kolibri1_1Attention(nn.Module):

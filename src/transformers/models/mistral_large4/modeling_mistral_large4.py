@@ -145,10 +145,6 @@ class MistralLarge4TextSoftmaxScaling(nn.Module):
         return query_states * scale.unsqueeze(-1)
 
 
-# Indexer scores per chunk of queries
-INDEXER_SCORES_PER_CHUNK = 2**26
-
-
 def prepare_indexer_keys(
     keys: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -308,6 +304,7 @@ class MistralLarge4TextIndexer(nn.Module):
         self.head_dim: int = config.index_head_dim
         self.qk_rope_head_dim: int = config.qk_rope_head_dim
         self.index_topk: int = config.index_topk
+        self.index_chunk_size: int | None = config.index_chunk_size
         self.wq_b = nn.Linear(config.hidden_size, self.n_heads * self.head_dim, bias=False)
         self.wk = nn.Linear(self.hidden_size, self.head_dim, bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
@@ -378,7 +375,7 @@ class MistralLarge4TextIndexer(nn.Module):
         weights = weights * self.n_heads**-0.5
 
         # Score and select a chunk of queries at a time
-        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        chunk_size = self.index_chunk_size or seq_len
         indices = []
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))

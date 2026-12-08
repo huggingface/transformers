@@ -257,6 +257,9 @@ class Dots3NoteTextConfig(DeepseekV32Config):
         Per-layer `"dense"` or `"sparse"` MLP types, derived from the released MoE schedule when omitted.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of key positions selected by dynamic sparse attention.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Per-head width of the dynamic sparse attention indexer.
     index_n_heads (`int`, *optional*, defaults to 64):

@@ -45,8 +45,11 @@ if is_torch_available():
         AutoTokenizer,
         DeepseekV4ForCausalLM,
         DeepseekV4Model,
+        DynamicCache,
         FineGrainedFP8Config,
+        StaticCache,
     )
+    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Indexer
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 
@@ -281,6 +284,46 @@ class DeepseekV4ModelTest(CausalLMModelTest, unittest.TestCase):
                     text_config.hidden_size,
                 ),
             )
+
+    def test_chunked_indexer_matches_unchunked(self):
+        torch.manual_seed(0)
+        model = DeepseekV4Model(self.model_tester.get_config()).to(torch_device).eval()
+        # One query per chunk
+        chunked_config = DeepseekV4ModelTester(self, index_chunk_size=1).get_config()
+        chunked_model = DeepseekV4Model(chunked_config).to(torch_device).eval()
+        chunked_model.load_state_dict(model.state_dict())
+        indices = []
+        for module in [*model.modules(), *chunked_model.modules()]:
+            if isinstance(module, DeepseekV4Indexer):
+                module.register_forward_hook(lambda module, args, output: indices.append(output))
+
+        config = model.config
+        input_ids = ids_tensor([2, 24], config.vocab_size)
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[1, :5] = 0
+
+        def run_indexer(model):
+            indices.clear()
+            with torch.no_grad():
+                model(input_ids, attention_mask=attention_mask, use_cache=False)
+
+                # Prefill, chunked prefill and decode
+                cache = DynamicCache(config=config)
+                model(input_ids[:, :13], attention_mask=attention_mask[:, :13], cache=cache)
+                model(input_ids[:, 13:23], attention_mask=attention_mask[:, :23], cache=cache)
+                model(input_ids[:, 23:], attention_mask=attention_mask, cache=cache)
+
+                cache = StaticCache(config=config, max_cache_len=32)
+                model(input_ids[:, :23], cache=cache)
+                model(input_ids[:, 23:], cache=cache)
+            return list(indices)
+
+        expected = run_indexer(model)
+        actual = run_indexer(chunked_model)
+
+        self.assertEqual(len(actual), len(expected))
+        for actual_indices, expected_indices in zip(actual, expected):
+            torch.testing.assert_close(actual_indices, expected_indices, rtol=0, atol=0)
 
     @unittest.skip("Reverse loading mapping is broken for V4's two-pass weight renaming.")
     def test_reverse_loading_mapping(self):

@@ -88,6 +88,9 @@ class DeepseekV4Config(PreTrainedConfig):
     index_topk (`int`):
         Number of compressed entries per query the Lightning Indexer
         keeps via top-k (paper §2.3.1, eq. 17).
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     num_nextn_predict_layers (`int`):
         MTP layer count in the upstream checkpoint
         (not instantiated here).
@@ -155,6 +158,7 @@ class DeepseekV4Config(PreTrainedConfig):
     index_n_heads: int = 64
     index_head_dim: int = 128
     index_topk: int = 512
+    index_chunk_size: int | None = None
     num_nextn_predict_layers: int = 1
 
     output_router_logits: bool = False

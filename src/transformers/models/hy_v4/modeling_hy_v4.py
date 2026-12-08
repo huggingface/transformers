@@ -120,10 +120,6 @@ class HYV4RotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
-# Indexer scores per chunk of queries
-INDEXER_SCORES_PER_CHUNK = 2**26
-
-
 def prepare_indexer_keys(
     keys: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -287,6 +283,7 @@ class HYV4Indexer(nn.Module):
         self.head_dim: int = config.index_head_dim
         self.qk_rope_head_dim: int = config.qk_rope_head_dim
         self.index_topk: int = config.index_topk
+        self.index_chunk_size: int | None = config.index_chunk_size
         self.q_lora_rank: int = config.q_lora_rank
 
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
@@ -360,7 +357,7 @@ class HYV4Indexer(nn.Module):
         )
 
         # Score and select a chunk of queries at a time
-        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        chunk_size = self.index_chunk_size or seq_len
         indices = []
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))

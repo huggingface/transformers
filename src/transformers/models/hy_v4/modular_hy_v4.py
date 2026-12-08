@@ -38,12 +38,7 @@ from ..deepseek_v4.modeling_deepseek_v4 import (
     DeepseekV4HyperHead,
     DeepseekV4UnweightedRMSNorm,
 )
-from ..deepseek_v32.modeling_deepseek_v32 import (
-    INDEXER_SCORES_PER_CHUNK,
-    DeepseekV32Indexer,
-    prepare_indexer_keys,
-    select_indexer_tokens,
-)
+from ..deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer, prepare_indexer_keys, select_indexer_tokens
 from ..glm4_moe_lite.modeling_glm4_moe_lite import (
     Glm4MoeLiteForCausalLM,
     Glm4MoeLiteMLP,
@@ -72,6 +67,9 @@ class HYV4Config(PreTrainedConfig):
         sparse MoE layers.
     index_topk (`int`, *optional*, defaults to 2048):
         Maximum number of key positions selected by each DSA query.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Hidden dimension of each DSA indexer head.
     index_n_heads (`int`, *optional*, defaults to 16):
@@ -156,6 +154,7 @@ class HYV4Config(PreTrainedConfig):
     mlp_layer_types: list[str] | None = None
     layer_types: list[str] | None = None
     index_topk: int = 2048
+    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 16
     indexer_types: list[str] | None = None
@@ -255,7 +254,7 @@ class HYV4Indexer(DeepseekV32Indexer):
         )
 
         # Score and select a chunk of queries at a time
-        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        chunk_size = self.index_chunk_size or seq_len
         indices = []
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))

@@ -74,6 +74,9 @@ class HYV4VLTextConfig(PreTrainedConfig):
         Per-layer MLP type, either `"dense"` or `"sparse"`. Defaults to one dense layer followed by sparse layers.
     index_topk (`int`, *optional*, defaults to 2048):
         Maximum number of key positions selected by each DSA query.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Hidden dimension of each DSA indexer head.
     index_n_heads (`int`, *optional*, defaults to 32):
@@ -158,6 +161,7 @@ class HYV4VLTextConfig(PreTrainedConfig):
     mlp_layer_types: list[str] | None = None
     layer_types: list[str] | None = None
     index_topk: int = 2048
+    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 32
     indexer_types: list[str] | None = None

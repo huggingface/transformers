@@ -14,7 +14,6 @@
 """Testing suite for the PyTorch DeepSeekV3.2 model."""
 
 import unittest
-from unittest.mock import patch
 
 import pytest
 
@@ -35,7 +34,6 @@ if is_torch_available():
         DynamicCache,
         StaticCache,
     )
-    from transformers.models.deepseek_v32 import modeling_deepseek_v32
     from transformers.models.deepseek_v32.modeling_deepseek_v32 import DeepseekV32Indexer
 
 
@@ -162,13 +160,17 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
 
     def test_chunked_indexer_matches_unchunked(self):
         torch.manual_seed(0)
-        config = self.model_tester.get_config()
-        model = DeepseekV32Model(config).to(torch_device).eval()
+        model = DeepseekV32Model(self.model_tester.get_config()).to(torch_device).eval()
+        # One query per chunk
+        chunked_config = DeepseekV32ModelTester(self, index_chunk_size=1).get_config()
+        chunked_model = DeepseekV32Model(chunked_config).to(torch_device).eval()
+        chunked_model.load_state_dict(model.state_dict())
         indices = []
-        for module in model.modules():
+        for module in [*model.modules(), *chunked_model.modules()]:
             if isinstance(module, DeepseekV32Indexer):
                 module.register_forward_hook(lambda module, args, output: indices.append(output))
 
+        config = model.config
         input_ids = ids_tensor([2, 24], config.vocab_size)
         attention_mask = torch.ones_like(input_ids)
         attention_mask[1, :5] = 0
@@ -181,7 +183,7 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
             if key != "labels"
         }
 
-        def run_indexer():
+        def run_indexer(model):
             indices.clear()
             with torch.no_grad():
                 model(input_ids, attention_mask=attention_mask, use_cache=False)
@@ -198,10 +200,8 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
                 model(input_ids[:, 23:], cache=cache)
             return list(indices)
 
-        expected = run_indexer()
-        # One query per chunk
-        with patch.object(modeling_deepseek_v32, "INDEXER_SCORES_PER_CHUNK", 1):
-            actual = run_indexer()
+        expected = run_indexer(model)
+        actual = run_indexer(chunked_model)
 
         self.assertEqual(len(actual), len(expected))
         for actual_indices, expected_indices in zip(actual, expected):

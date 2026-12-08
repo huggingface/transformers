@@ -41,6 +41,9 @@ class Kolibri1_1Config(PreTrainedConfig):
         indexed-attention layers must set it explicitly. The entries of sliding-attention layers must be their own index.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of keys each query of a sparse layer selects from its pool, besides the sink and local tokens.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_pool_size (`int`, *optional*, defaults to 16384):
         Number of keys in an indexer's pool. Queries that see no more keys than this select from all of them.
     index_compression (`int`, *optional*, defaults to 16):
@@ -122,6 +125,7 @@ class Kolibri1_1Config(PreTrainedConfig):
     index_layers: list[int] | None = None
     kv_source_layers: list[int] | None = None
     index_topk: int = 2048
+    index_chunk_size: int | None = None
     index_pool_size: int = 16384
     index_compression: int = 16
     index_num_heads: int = 12

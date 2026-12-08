@@ -67,7 +67,7 @@ from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ...video_utils import VideoMetadata, group_videos_by_shape, reorder_videos
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3MoE, DeepseekV3TopkRouter
 from ..deepseek_v4.modeling_deepseek_v4 import DeepseekV4HyperConnection
-from ..deepseek_v32.modeling_deepseek_v32 import INDEXER_SCORES_PER_CHUNK, select_topk_indices
+from ..deepseek_v32.modeling_deepseek_v32 import select_topk_indices
 from ..exaone4_5.modeling_exaone4_5 import Exaone4_5_Model
 from ..glm46v.modeling_glm46v import Glm46VForConditionalGeneration
 from ..glm46v.processing_glm46v import Glm46VProcessor
@@ -105,6 +105,9 @@ class Glm5NextTextConfig(GlmMoeDsaConfig):
         Per-layer feed-forward schedule. Values are `"dense"` or `"sparse"`.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of sparse-attention positions selected by the DSA indexer.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         DSA indexer projection head dimension.
     index_n_heads (`int`, *optional*, defaults to 32):
@@ -1000,7 +1003,7 @@ class Glm5NextTextIndexer(GlmMoeDsaIndexer):
         weights = weights * self.n_heads**-0.5
 
         # Score and select a chunk of queries at a time
-        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        chunk_size = self.index_chunk_size or seq_len
         indices = []
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))

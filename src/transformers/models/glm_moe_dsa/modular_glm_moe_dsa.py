@@ -33,7 +33,6 @@ from ..deepseek_v3.modeling_deepseek_v3 import (
 )
 from ..deepseek_v32.configuration_deepseek_v32 import DeepseekV32Config
 from ..deepseek_v32.modeling_deepseek_v32 import (
-    INDEXER_SCORES_PER_CHUNK,
     DeepseekV32DecoderLayer,
     DeepseekV32ForCausalLM,
     DeepseekV32Indexer,
@@ -58,6 +57,9 @@ class GlmMoeDsaConfig(DeepseekV32Config):
         MLP type pattern for each layer (`"dense"` or `"sparse"`). Defaults to 3 dense + rest sparse.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of top tokens selected by the indexer for sparse attention.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Head dimension for the indexer projections (DSA).
     index_n_heads (`int`, *optional*, defaults to 32):
@@ -103,6 +105,7 @@ class GlmMoeDsaConfig(DeepseekV32Config):
     max_position_embeddings: int = 202752
     rms_norm_eps: float = 1e-5
     index_topk: int = 2048
+    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 32
     # `"full"` runs the indexer, `"shared"` reuses the previous full layer's index mask.
@@ -192,7 +195,7 @@ class GlmMoeDsaIndexer(DeepseekV32Indexer):
         weights = weights * self.n_heads**-0.5
 
         # Score and select a chunk of queries at a time
-        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        chunk_size = self.index_chunk_size or seq_len
         indices = []
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))

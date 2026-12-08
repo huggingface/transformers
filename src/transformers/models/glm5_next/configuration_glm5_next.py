@@ -34,6 +34,9 @@ class Glm5NextTextConfig(PreTrainedConfig):
         Per-layer feed-forward schedule. Values are `"dense"` or `"sparse"`.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of sparse-attention positions selected by the DSA indexer.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         DSA indexer projection head dimension.
     index_n_heads (`int`, *optional*, defaults to 32):
@@ -128,6 +131,7 @@ class Glm5NextTextConfig(PreTrainedConfig):
     attention_bias: bool = False
     attention_dropout: float | int = 0.0
     index_topk: int = 2048
+    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 32
     head_dim: int = 0

@@ -16,16 +16,18 @@
 import unittest
 
 from transformers import AutoTokenizer, is_torch_available
-from transformers.testing_utils import require_torch, require_torch_accelerator_memory, slow
+from transformers.testing_utils import require_torch, require_torch_accelerator_memory, slow, torch_device
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():
     import torch
 
-    from transformers import Kolibri1_1ForCausalLM, Kolibri1_1Model
+    from transformers import DynamicCache, Kolibri1_1ForCausalLM, Kolibri1_1Model, StaticCache
+    from transformers.models.kolibri1_1.modeling_kolibri1_1 import Kolibri1_1Indexer
 
 
 class Kolibri1_1ModelTester(CausalLMModelTester):
@@ -76,6 +78,48 @@ class Kolibri1_1ModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip(reason="Too complicated to support for now, revisit later")
     def test_sdpa_padding_matches_padding_free_with_position_ids_and_fa_kwargs(self):
         pass
+
+    def test_chunked_indexer_matches_unchunked(self):
+        torch.manual_seed(0)
+        model = Kolibri1_1Model(self.model_tester.get_config()).to(torch_device).eval()
+        # One query per chunk
+        chunked_config = Kolibri1_1ModelTester(self, index_chunk_size=1).get_config()
+        chunked_model = Kolibri1_1Model(chunked_config).to(torch_device).eval()
+        chunked_model.load_state_dict(model.state_dict())
+        indices = []
+        for module in [*model.modules(), *chunked_model.modules()]:
+            if isinstance(module, Kolibri1_1Indexer):
+                module.register_forward_hook(
+                    lambda module, args, output: indices.extend(tensor for tensor in output if tensor is not None)
+                )
+
+        config = model.config
+        input_ids = ids_tensor([2, 24], config.vocab_size)
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[1, :5] = 0
+
+        def run_indexer(model):
+            indices.clear()
+            with torch.no_grad():
+                model(input_ids, attention_mask=attention_mask, use_cache=False)
+
+                # Prefill, chunked prefill and decode
+                cache = DynamicCache(config=config)
+                model(input_ids[:, :13], attention_mask=attention_mask[:, :13], cache=cache)
+                model(input_ids[:, 13:23], attention_mask=attention_mask[:, :23], cache=cache)
+                model(input_ids[:, 23:], attention_mask=attention_mask, cache=cache)
+
+                cache = StaticCache(config=config, max_cache_len=32)
+                model(input_ids[:, :23], cache=cache)
+                model(input_ids[:, 23:], cache=cache)
+            return list(indices)
+
+        expected = run_indexer(model)
+        actual = run_indexer(chunked_model)
+
+        self.assertEqual(len(actual), len(expected))
+        for actual_indices, expected_indices in zip(actual, expected):
+            torch.testing.assert_close(actual_indices, expected_indices, rtol=0, atol=0)
 
 
 @slow

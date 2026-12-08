@@ -36,6 +36,9 @@ class MistralLarge4TextConfig(PreTrainedConfig):
         MLP type pattern for each layer (`"dense"` or `"sparse"`). Defaults to 1 dense + rest sparse.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of top tokens selected by the indexer for sparse attention.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Head dimension for the indexer projections (DSA).
     index_n_heads (`int`, *optional*, defaults to 32):
@@ -123,6 +126,7 @@ class MistralLarge4TextConfig(PreTrainedConfig):
     attention_bias: bool = False
     attention_dropout: float | int = 0.0
     index_topk: int = 2048
+    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 32
     head_dim: int = 64

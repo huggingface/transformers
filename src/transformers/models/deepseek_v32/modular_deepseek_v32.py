@@ -64,6 +64,9 @@ class DeepseekV32Config(Glm4MoeLiteConfig):
         MLP type pattern for each layer (`"dense"` or `"sparse"`). Defaults to 3 dense + rest sparse.
     index_topk (`int`, *optional*, defaults to 2048):
         Number of top tokens selected by the indexer for sparse attention.
+    index_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     index_head_dim (`int`, *optional*, defaults to 128):
         Head dimension for the indexer projections (DSA).
     index_n_heads (`int`, *optional*, defaults to 64):
@@ -132,6 +135,7 @@ class DeepseekV32Config(Glm4MoeLiteConfig):
     attention_bias: bool = False
     attention_dropout: float | int = 0.0
     index_topk: int = 2048
+    index_chunk_size: int | None = None
     index_head_dim: int = 128
     index_n_heads: int = 64
     mlp_bias: bool = False
@@ -161,10 +165,6 @@ class DeepseekV32Config(Glm4MoeLiteConfig):
     @property
     def index_group_size(self) -> int:
         return 1
-
-
-# Indexer scores per chunk of queries
-INDEXER_SCORES_PER_CHUNK = 2**26
 
 
 class DeepseekV32RMSNorm(LlamaRMSNorm):
@@ -299,6 +299,7 @@ class DeepseekV32Indexer(nn.Module):
         self.head_dim: int = config.index_head_dim
         self.qk_rope_head_dim: int = config.qk_rope_head_dim
         self.index_topk: int = config.index_topk
+        self.index_chunk_size: int | None = config.index_chunk_size
         self.q_lora_rank: int = config.q_lora_rank
 
         self.wq_b = nn.Linear(self.q_lora_rank, self.n_heads * self.head_dim, bias=False)
@@ -365,7 +366,7 @@ class DeepseekV32Indexer(nn.Module):
         weights = weights * self.n_heads**-0.5
 
         # Score and select a chunk of queries at a time
-        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.n_heads * k.shape[1]))
+        chunk_size = self.index_chunk_size or seq_len
         indices = []
         for start in range(0, seq_len, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_len))

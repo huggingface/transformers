@@ -35,7 +35,6 @@ from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..deepseek_v32.modeling_deepseek_v32 import INDEXER_SCORES_PER_CHUNK
 from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_compression_indices
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..qwen3_5.modeling_qwen3_5 import (
@@ -121,6 +120,9 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
         Dimension of every QSA indexer query and key head.
     indexer_budget (`int`, *optional*):
         Maximum number of tokens selected from complete compressed blocks for each query.
+    indexer_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     indexer_compress_ratio (`int`, *optional*):
         Number of consecutive token keys averaged into one QSA index block.
     output_gate_type (`str`, *optional*):
@@ -167,6 +169,7 @@ class Qwen4ExpTextConfig(Qwen3_5MoeTextConfig):
     indexer_kv_heads: int | None = None
     indexer_head_dim: int | None = None
     indexer_budget: int | None = None
+    indexer_chunk_size: int | None = None
     indexer_compress_ratio: int | None = None
     num_experts_per_tok: int = 10
     num_experts: int = 512
@@ -391,6 +394,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
         self.index_kv_heads = config.indexer_kv_heads
         self.index_head_dim = config.indexer_head_dim
         self.token_budget = config.indexer_budget
+        self.index_chunk_size = config.indexer_chunk_size
         self.compress_ratio = config.indexer_compress_ratio
         self.index_qk_proj = nn.Linear(
             config.hidden_size,
@@ -445,7 +449,7 @@ class Qwen4ExpTextQSAIndexer(nn.Module):
             )
 
         # Score and select a chunk of queries at a time
-        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.index_n_heads * k.shape[1]))
+        chunk_size = self.index_chunk_size or seq_length
         indices = []
         for start in range(0, seq_length, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_length))

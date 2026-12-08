@@ -394,6 +394,7 @@ class DeepseekV4Indexer(nn.Module):
         self.num_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
         self.index_topk = config.index_topk
+        self.index_chunk_size = config.index_chunk_size
         self.kv_proj = nn.Linear(config.hidden_size, 2 * self.head_dim, bias=False)
         self.gate_proj = nn.Linear(config.hidden_size, 2 * self.head_dim, bias=False)
         self.position_bias = nn.Parameter(torch.empty(self.compress_rate, 2 * self.head_dim, dtype=torch.float32))
@@ -443,10 +444,19 @@ class DeepseekV4Indexer(nn.Module):
         q = self.q_b_proj(q_residual).view(batch, seq_length, self.num_heads, self.head_dim)
         q = apply_rotary_pos_emb(q, cos, sin, unsqueeze_dim=2)
 
-        scores = self.scorer(q, kv, hidden_states)
-        return select_compression_indices(
-            scores, attention_mask, self.index_topk, group_size=self.compress_rate, **kwargs
-        )
+        # Score and select a chunk of queries at a time
+        chunk_size = self.index_chunk_size or seq_length
+        indices = []
+        for start in range(0, seq_length, chunk_size):
+            chunk = slice(start, min(start + chunk_size, seq_length))
+            scores = self.scorer(q[:, chunk], kv, hidden_states[:, chunk])
+            chunk_mask = attention_mask[..., : attention_mask.shape[-1] - seq_length + chunk.stop]
+            indices.append(
+                select_compression_indices(
+                    scores, chunk_mask, self.index_topk, group_size=self.compress_rate, **kwargs
+                )
+            )
+        return torch.cat(indices, dim=1)
 
 
 class DeepseekV4Compressor(nn.Module):

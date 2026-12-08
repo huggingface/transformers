@@ -70,6 +70,9 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
         Dimension of every QSA indexer query and key head.
     indexer_budget (`int`, *optional*):
         Maximum number of tokens selected from complete compressed blocks for each query.
+    indexer_chunk_size (`int`, *optional*):
+        Number of queries the indexer scores and selects at a time, so its memory grows linearly with the
+        sequence. Defaults to all the queries at once.
     indexer_compress_ratio (`int`, *optional*):
         Number of consecutive token keys averaged into one QSA index block.
     output_gate_type (`str`, *optional*):
@@ -154,6 +157,7 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
     indexer_kv_heads: int | None = None
     indexer_head_dim: int | None = None
     indexer_budget: int | None = None
+    indexer_chunk_size: int | None = None
     indexer_compress_ratio: int | None = None
     norm_topk_prob: bool = True
     output_gate_type: str | None = None

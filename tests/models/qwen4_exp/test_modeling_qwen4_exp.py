@@ -17,7 +17,6 @@ import copy
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
 
 from huggingface_hub.errors import StrictDataclassClassValidationError
 
@@ -47,7 +46,6 @@ if is_torch_available():
     )
     from transformers.distributed.fsdp import ALL_FSDP_STYLES
     from transformers.integrations import FP8Embedding
-    from transformers.models.qwen4_exp import modeling_qwen4_exp
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextQSAIndexer
     from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
 
@@ -343,15 +341,21 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
     def test_chunked_indexer_matches_unchunked(self):
         torch.manual_seed(0)
         # Packed linear attention needs flash-linear-attention
-        config = Qwen4ExpTextModelTester(
-            self, layer_types=["indexed_attention", "indexed_attention"], ple_layer_ids=[]
-        ).get_config()
+        layer_types = ["indexed_attention", "indexed_attention"]
+        config = Qwen4ExpTextModelTester(self, layer_types=layer_types, ple_layer_ids=[]).get_config()
         model = Qwen4ExpTextModel(config).to(torch_device).eval()
+        # One query per chunk
+        chunked_config = Qwen4ExpTextModelTester(
+            self, layer_types=layer_types, ple_layer_ids=[], indexer_chunk_size=1
+        ).get_config()
+        chunked_model = Qwen4ExpTextModel(chunked_config).to(torch_device).eval()
+        chunked_model.load_state_dict(model.state_dict())
         indices = []
-        for module in model.modules():
+        for module in [*model.modules(), *chunked_model.modules()]:
             if isinstance(module, Qwen4ExpTextQSAIndexer):
                 module.register_forward_hook(lambda module, args, output: indices.append(output))
 
+        config = model.config
         input_ids = ids_tensor([2, 24], config.vocab_size)
         attention_mask = torch.ones_like(input_ids)
         attention_mask[1, :5] = 0
@@ -364,7 +368,7 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
             if key != "labels"
         }
 
-        def run_indexer():
+        def run_indexer(model):
             indices.clear()
             with torch.no_grad():
                 model(input_ids, attention_mask=attention_mask, use_cache=False)
@@ -381,10 +385,8 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
                 model(input_ids[:, 23:], cache=cache)
             return list(indices)
 
-        expected = run_indexer()
-        # One query per chunk
-        with patch.object(modeling_qwen4_exp, "INDEXER_SCORES_PER_CHUNK", 1):
-            actual = run_indexer()
+        expected = run_indexer(model)
+        actual = run_indexer(chunked_model)
 
         self.assertEqual(len(actual), len(expected))
         for actual_indices, expected_indices in zip(actual, expected):

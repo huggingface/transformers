@@ -80,10 +80,6 @@ class Qwen4TextMLP(nn.Module):
         return down_proj
 
 
-# Indexer scores per chunk of queries
-INDEXER_SCORES_PER_CHUNK = 2**26
-
-
 def select_topk_indices(scores: torch.Tensor, budget: int, deterministic: bool = False) -> torch.Tensor:
     """Select the highest-scoring entries, returning -1 for masked selections."""
     k = min(budget, scores.shape[-1])
@@ -284,6 +280,7 @@ class Qwen4TextQSAIndexer(nn.Module):
         self.index_kv_heads = config.indexer_kv_heads
         self.index_head_dim = config.indexer_head_dim
         self.token_budget = config.indexer_budget
+        self.index_chunk_size = config.indexer_chunk_size
         self.compress_ratio = config.indexer_compress_ratio
         self.index_qk_proj = nn.Linear(
             config.hidden_size,
@@ -338,7 +335,7 @@ class Qwen4TextQSAIndexer(nn.Module):
             )
 
         # Score and select a chunk of queries at a time
-        chunk_size = max(1, INDEXER_SCORES_PER_CHUNK // (batch_size * self.index_n_heads * k.shape[1]))
+        chunk_size = self.index_chunk_size or seq_length
         indices = []
         for start in range(0, seq_length, chunk_size):
             chunk = slice(start, min(start + chunk_size, seq_length))
