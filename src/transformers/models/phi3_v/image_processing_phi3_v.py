@@ -61,11 +61,30 @@ class Phi3VImageProcessor(TorchvisionBackend):
         return super().preprocess(images, **kwargs)
 
     def _validate_preprocess_kwargs(self, **kwargs):
-        if kwargs["size"].height != kwargs["size"].width:
+        size = kwargs["size"]
+        if not size.height or size.height != size.width:
             raise ValueError(
-                f"Phi-3-vision crops are square, but got size {kwargs['size'].height}x{kwargs['size'].width}."
+                f"Phi-3-vision crops are square, so `size` needs equal `height` and `width`, but got {dict(size)}."
             )
         super()._validate_preprocess_kwargs(**kwargs)
+
+    def resize(
+        self,
+        images: "torch.Tensor",
+        size: SizeDict,
+        resample: "PILImageResampling | tvF.InterpolationMode | int | None",
+        num_crops: int,
+        **kwargs,
+    ) -> "torch.Tensor":
+        """Resize to the largest size with the same aspect ratio that fits `num_crops` crops of `size`."""
+        height, width = self.get_resized_size(*images.shape[-2:], num_crops, size.height)
+        return super().resize(images, SizeDict(height=height, width=width), resample, **kwargs)
+
+    def pad(self, images: "torch.Tensor", crop_size: int, fill_value: float = 255) -> "torch.Tensor":
+        """Pad height and width to multiples of `crop_size`, centered, with white as in the original processor."""
+        pad_height, pad_width = -images.shape[-2] % crop_size, -images.shape[-1] % crop_size
+        padding = [pad_width // 2, pad_height // 2, pad_width - pad_width // 2, pad_height - pad_height // 2]
+        return tvF.pad(images, padding, fill=fill_value)
 
     def get_resized_size(self, height: int, width: int, num_crops: int, crop_size: int) -> tuple[int, int]:
         """Largest size with the same aspect ratio whose long side is a multiple of `crop_size` that fits `num_crops`."""
@@ -98,19 +117,21 @@ class Phi3VImageProcessor(TorchvisionBackend):
         processed_images_grouped = {}
         image_sizes_grouped = {}
         for shape, stacked_images in grouped_images.items():
-            height, width = self.get_resized_size(*stacked_images.shape[-2:], num_crops, crop_size)
-            # Bilinear as in the original processor; `resample` is used for the global image
-            stacked_images = tvF.resize(stacked_images, [height, width], interpolation=tvF.InterpolationMode.BILINEAR)
-            # Pad the short side with white to a multiple of the crop size, centered
-            rows, cols = math.ceil(height / crop_size), math.ceil(width / crop_size)
-            pad_height, pad_width = rows * crop_size - height, cols * crop_size - width
-            padding = [pad_width // 2, pad_height // 2, pad_width - pad_width // 2, pad_height - pad_height // 2]
-            stacked_images = tvF.pad(stacked_images, padding, fill=255)
+            # Bilinear as in the original processor. The global image below uses `resample` and the parent's plain
+            # resize to `size`, not this crop-fitting override
+            stacked_images = self.resize(
+                stacked_images, size, resample=PILImageResampling.BILINEAR, num_crops=num_crops
+            )
+            # White in the images' current range: already rescaled images are padded with the rescaled white
+            stacked_images = self.pad(
+                stacked_images, crop_size, fill_value=255 if do_rescale else 255 * rescale_factor
+            )
+            rows, cols = stacked_images.shape[-2] // crop_size, stacked_images.shape[-1] // crop_size
             stacked_images = self.rescale_and_normalize(
                 stacked_images, do_rescale, rescale_factor, do_normalize, image_mean, image_std
             )
 
-            global_images = self.resize(stacked_images, size, resample=resample, antialias=False)
+            global_images = super().resize(stacked_images, size, resample=resample, antialias=False)
             crops = stacked_images.unflatten(-1, (cols, crop_size)).unflatten(-3, (rows, crop_size))
             crops = crops.permute(0, 2, 4, 1, 3, 5).flatten(1, 2)
             processed_images_grouped[shape] = torch.cat([global_images[:, None], crops], dim=1)
