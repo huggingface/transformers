@@ -1639,7 +1639,7 @@ class Dots3NoteModel(Dots3NotePreTrainedModel):
         n_tokens = special_mask.sum()
         special_mask = special_mask.unsqueeze(-1).expand_as(inputs_embeds).to(inputs_embeds.device)
         torch_compilable_check(
-            inputs_embeds[special_mask].numel() == features.numel(),
+            n_tokens * inputs_embeds.shape[-1] == features.numel(),
             f"Multimodal features and placeholder tokens do not match, tokens: {n_tokens}, features: {features.shape[0]}",
         )
         return special_mask
