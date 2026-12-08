@@ -49,7 +49,7 @@ if is_torch_available():
     )
     from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
