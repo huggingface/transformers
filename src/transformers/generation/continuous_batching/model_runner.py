@@ -442,8 +442,9 @@ class ModelRunner:
 
                 # Measure the memory allocated before the batch is prepared, as it can create large temporary tensors
                 allocated_before, _ = _read_memory(device)
-                if use_padding:
-                    self.maybe_pad_inputs(batch, force_padding=use_padding)
+                # The batch takes the padded code path at its exact sizes: rounding them, as maybe_pad_inputs does,
+                # would make the forward run at other sizes than the ones the caller measures a slope between
+                batch.is_padded = use_padding
                 self.inputs_and_outputs.prepare_batch_tensors(batch, self.logit_processor)
                 batch_data = self.inputs_and_outputs.get_model_kwargs()
                 # Fake requests can be longer than the model's context, which would make the forward crash
