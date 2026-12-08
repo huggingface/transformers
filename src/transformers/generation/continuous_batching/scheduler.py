@@ -61,9 +61,7 @@ class Scheduler(ABC):
         self.waiting_requests_order.append(state.request_id)
 
     @abstractmethod
-    def schedule_batch(
-        self, token_budget: int, cache_budget: int
-    ) -> ScheduledBatch | None:
+    def schedule_batch(self, token_budget: int, cache_budget: int) -> ScheduledBatch | None:
         """Schedules requests for the next batch based on available token and cache budgets. This method selects which
         requests should be processed in the current batch, considering the budgets and the scheduler's prioritization
         rules. The token_budget is the maximum number of tokens that can be processed in a batch, and the cache_budget
@@ -214,7 +212,7 @@ class Scheduler(ABC):
 
         self.starved_requests = []
 
-        # Reset internal state  safety margin
+        # Check safety margin
         in_safety_margin = self._try_to_meet_safety_margin()
 
         for state in candidates:
@@ -280,7 +278,7 @@ class Scheduler(ABC):
             requests=scheduled_requests,
             use_block_table=use_block_table,
             num_q_tokens=initial_token_budget - token_budget,
-            max_kv_read=initial_cache_budget - cache_budget
+            max_kv_read=initial_cache_budget - cache_budget,
         )
         return scheduled_batch, one_allocation_failed
 
@@ -319,9 +317,7 @@ class FIFOScheduler(Scheduler):
             safety_margin = 0.15
         super().__init__(cache, safety_margin, max_requests_per_batch)
 
-    def schedule_batch(
-        self, token_budget: int, cache_budget: int
-    ) -> ScheduledBatch | None:
+    def schedule_batch(self, token_budget: int, cache_budget: int) -> ScheduledBatch | None:
         priority_states: list[RequestState] = []
         second_priority_states: list[RequestState] = []
 
@@ -348,7 +344,7 @@ class FIFOScheduler(Scheduler):
         self._cleanup_waiting_queue(request_ids_to_remove_from_waiting)
 
         # If no requests were scheduled and the cache is full, we signal it by returning None
-        if not scheduled_batch.requests and one_allocation_failed:
+        if scheduled_batch.is_empty and one_allocation_failed:
             return None
         return scheduled_batch
 
@@ -366,9 +362,7 @@ class PrefillFirstScheduler(Scheduler):
             safety_margin = 0.0
         super().__init__(cache, safety_margin, max_requests_per_batch)
 
-    def schedule_batch(
-        self, token_budget: int, cache_budget: int
-    ) -> ScheduledBatch | None:
+    def schedule_batch(self, token_budget: int, cache_budget: int) -> ScheduledBatch | None:
         priority_states: list[RequestState] = []
         second_priority_states: list[RequestState] = []
 
@@ -396,7 +390,7 @@ class PrefillFirstScheduler(Scheduler):
         self._cleanup_waiting_queue(request_ids_to_remove_from_waiting)
 
         # If no requests were scheduled and the cache is full, we signal it by returning None
-        if not scheduled_batch.requests and one_allocation_failed:
+        if scheduled_batch.is_empty and one_allocation_failed:
             return None
 
         return scheduled_batch

@@ -353,6 +353,14 @@ class ScheduledBatch:
         self.is_decode = len(requests) == num_q_tokens  # TODO: this is false if we allows for 0 token requests
         self.is_padded = False
 
+    def __len__(self) -> int:
+        return len(self.requests)
+
+    @property
+    def is_empty(self) -> bool:
+        """Whether the batch is empty."""
+        return len(self.requests) == 0
+
     @classmethod
     def fake_batch(
         cls, cache: "PagedAttentionCache", num_requests: int, status: RequestStatus, num_q_tokens: int, max_kv_read: int, use_block_table: bool
@@ -371,14 +379,16 @@ class ScheduledBatch:
             # Stop if allocation fails for any request. Since position_offset acts as the past length, this allocates
             # enough cache for the whole fake request (past + query).
             if not cache.can_store_request_tokens(state, num_q_tokens):
-                return future_states
+                break
             future_states.append(
                 FutureRequestState(state, has_new_token=True, complete_blocks=0, query_length=num_q_tokens)
             )
-        return cls(future_states, use_block_table=use_block_table, num_q_tokens=num_q_tokens, max_kv_read=max_kv_read)
-
-    def __len__(self) -> int:
-        return len(self.requests)
+        return cls(
+            requests=future_states,
+            use_block_table=use_block_table,
+            num_q_tokens=num_requests * num_q_tokens,
+            max_kv_read=num_requests * max_kv_read,
+        )
 
 
 # Deprecated functions
