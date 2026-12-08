@@ -220,6 +220,13 @@ def _create_safetensors_file(path: str, header: bytes) -> int:
 
 
 class _SafetensorsWriter:
+    """Write tensors to their assigned offsets in safetensors files on a background thread.
+
+    For asynchronous device-to-CPU copies, the writer alternates between two pinned buffers
+    so it can write one chunk while the next is being copied. Call `close()` to wait for
+    pending writes and close the files.
+    """
+
     def __init__(
         self,
         fds: dict[str, int],
