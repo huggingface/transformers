@@ -1240,3 +1240,96 @@ diff = '''
 -    # inherits ["Qwen3_5MoeDecoderLayer"] -> converted to "Qwen4ExpDecoderLayer", which does not exist
 +    _no_split_modules = ["Qwen4ExpTextDecoderLayer"]
 '''
+
+
+[rules.TRF069]
+description = "`_get_num_multimodal_tokens` must read its `**kwargs` through `self._merge_kwargs`."
+default_enabled = true
+# qwen3_omni_moe moves a flat `n_window` into `audio_kwargs`, where its `__call__` reads it, before handing every
+# kwarg to the parent counter.
+allowlist_models = ["qwen3_omni_moe"]
+
+[rules.TRF069.explanation]
+what_it_does = "In processing_*.py and modular_*.py, flags every use of a `_get_num_multimodal_tokens` method's `**kwargs` other than unpacking it into `self._merge_kwargs(...)` or `super()._get_num_multimodal_tokens(...)`: reading it with `kwargs.get(...)` or `kwargs[...]`, handing it to a helper such as `get_number_of_image_patches`, or reassigning it. A counter that never uses its `**kwargs` is not flagged."
+why_bad = "The counter takes the processor kwargs a caller would pass to the processor call, flat (`size=...`) or nested (`images_kwargs={\"size\": ...}`), and must return the token count that call would produce. The processor call sorts both forms into per-modality dicts with `_merge_kwargs`, so a counter that reads the raw kwargs ignores nested kwargs and the processor's own defaults, and returns a count the call does not produce. vLLM sizes its multimodal token budget and rejects prompts above `max_model_len` with this count, so a wrong count wastes memory or rejects valid prompts. `_merge_kwargs` only holds the kwargs that were passed and the processor defaults, in the format they were passed: to read an image or video processor kwarg such as `size` or `merge_size` yourself, pass the merged dict through the sub-processor's `_merge_and_standardize_kwargs` to fill in its attributes and standardize them. Sub-processor helpers such as `get_number_of_image_patches` already do this, so the merged dict can be passed to them as is."
+diff = '''
+ def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
+-    merge_size = kwargs.get("merge_size") or self.image_processor.merge_size
++    images_kwargs = self.image_processor._merge_and_standardize_kwargs(
++        **self._merge_kwargs(**kwargs)["images_kwargs"]
++    )
++    merge_size = images_kwargs["merge_size"]
+     num_image_patches = [
+-        self.image_processor.get_number_of_image_patches(height, width, kwargs)
++        self.image_processor.get_number_of_image_patches(height, width, images_kwargs)
+         for height, width in image_sizes
+     ]
+'''
+
+
+[rules.TRF070]
+description = "forward() must not use data-dependent output-shape ops like .nonzero(), .masked_select(), .unique() or .unique_consecutive()."
+default_enabled = false
+allowlist_models = []
+
+[rules.TRF070.explanation]
+what_it_does = "In modeling_*.py and modular_*.py, flags `.nonzero()`, `.masked_select()`, `.unique()` and `.unique_consecutive()` calls inside any `forward`."
+why_bad = "These ops produce a tensor whose shape depends on tensor values (an unbacked symint). By default dynamo graph-breaks on them; setting `torch._dynamo.config.capture_dynamic_output_shape_ops = True` traces them instead, but the unbacked symint can still force specialization, guards or recompiles downstream, so they are not free. Off by default on both counts: the capture flag makes the break conditional, and the MoE expert-mask `.nonzero()` pattern is still idiomatic and widespread, so this is opt-in for export-critical models."
+diff = '''
+-        # dynamic-length selection -> unbacked symint, even inside a fixed-size loop
+-        tokens = hidden_states.masked_select(mask.unsqueeze(-1)).view(-1, dim)
+-        pooled = tokens.mean(0)
++        # dense, fixed-shape equivalent: no data-dependent output shape
++        pooled = (hidden_states * mask.unsqueeze(-1)).sum(dim=(0, 1)) / mask.sum().clamp(min=1)
+'''
+
+
+[rules.TRF071]
+description = "Multimodal models must return MultimodalBaseModelOutputWithPast / MultimodalCausalLMOutputWithPast and use image_outputs, not image_hidden_states."
+default_enabled = true
+# skip seq2seq models (no standard yet and labs don't release them anymore) and old models
+allowlist_models = ["florence2", "git", "udop", "shieldgemma2", "phi4_multimodal", "pi0", "pi05", "bridgetower", "csm"]
+
+[rules.TRF071.explanation]
+what_it_does = """
+In modeling_*.py and modular_*.py, finds forwards that fuse a non-text modality into a text decoder (they take `input_ids`/`inputs_embeds`, a vision input such as `pixel_values`, and a cache, and no `decoder_input_ids`). The base-model forward must return `MultimodalBaseModelOutputWithPast`; the LM-head forward (the one taking `labels` or `logits_to_keep`) must return `MultimodalCausalLMOutputWithPast`. The MoE variants are accepted. Also flags per-model output classes that declare an `image_hidden_states`/`video_hidden_states`/`audio_hidden_states` field: return the shared classes and expose `image_outputs`/`video_outputs`/`audio_outputs` instead.
+"""
+why_bad = """
+A per-model output class gives `image_hidden_states` a new meaning in every model (pooled features, raw hidden states, a list per image), so downstream code cannot rely on it. The shared classes carry the full encoder output in `image_outputs`/`video_outputs`/`audio_outputs`, and `image_hidden_states` survives on them only as a deprecated, warning property for backward compatibility. New models should not depend on it.
+"""
+diff = '''
+-@dataclass
+-class AcmeModelOutputWithPast(BaseModelOutputWithPast):
+-    image_hidden_states: torch.FloatTensor | None = None
+-
+ class AcmeModel(AcmePreTrainedModel):
+     def forward(self, input_ids=None, pixel_values=None, past_key_values=None, mm_encoder_outputs=None, **kwargs):
+         ...
+-        return AcmeModelOutputWithPast(
++        return MultimodalBaseModelOutputWithPast(
+             last_hidden_state=outputs.last_hidden_state,
+-            image_hidden_states=image_features,
++            image_outputs=mm_encoder_outputs.get("image"),
+         )
+'''
+
+
+[rules.TRF072]
+description = "base_model_prefix must name the attribute that holds the base model."
+default_enabled = true
+allowlist_models = []
+cutoff_date = "2026-12-07"
+
+[rules.TRF072.explanation]
+what_it_does = "In modeling_*.py and modular_*.py, for a head class (`<Model>For...`) that builds exactly one local base-model class (`self.x = <Model>Model(...)`), checks that its resolved `base_model_prefix` names that attribute `x`. `base_model_prefix` is resolved through the class's base chain, so a head overriding it is checked against its own value. Heads that build no local base model, or more than one, are out of scope."
+why_bad = "`PreTrainedModel.base_model` is `getattr(self, base_model_prefix, self)`, and loading a base checkpoint from a head checkpoint strips/adds `base_model_prefix` from every weight key. A prefix that names no real child silently makes `base_model` return `self` and makes weight loading match nothing. Grandfathered by `cutoff_date` because renaming the prefix on an existing model breaks its checkpoints; enforced only for new models."
+diff = '''
+ class AcmeForCausalLM(AcmePreTrainedModel):
+-    base_model_prefix = "transformer"
++    base_model_prefix = "model"
+
+     def __init__(self, config):
+         super().__init__(config)
+         self.model = AcmeModel(config)
+'''
+

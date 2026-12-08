@@ -119,9 +119,9 @@ _deps = [
     "rhoknp>=1.1.0,<1.3.1",
     "rjieba",
     "ruff==0.14.10",
-    # When bumping `transformers-mlinter`, sync repo-local rule overrides from
-    # `utils/rules.toml` back into the released package.
-    "transformers-mlinter==0.1.6",
+    # DRAFT PROBE: point at mlinter `main` (not a release) to surface what the next
+    # release would catch. `utils/rules.toml` is mlinter main's rules.toml verbatim.
+    "transformers-mlinter @ git+https://github.com/huggingface/transformers-mlinter@main",
     "ty==0.0.20",
     "sacremoses",
     "safetensors>=0.8.0",
