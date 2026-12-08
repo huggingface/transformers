@@ -2041,6 +2041,9 @@ class GemmaQuantizationConfig(QuantizationConfigMixin):
             If True, `nn.Embedding` modules are also replaced with quantized
             counterparts. Off by default since most checkpoints leave them as
             regular fp embeddings.
+        quantize_experts (`bool`, *optional*, defaults to `False`):
+            If True, `Gemma4TextExperts` MoE modules are also replaced with
+            `QuantizedGemma4TextExperts` storing packed 3D integer weights.
         module_quant_configs (`dict[str, dict]`, *optional*):
             Ordered mapping from module-name regex (matched with `re.search`) to
             per-module quantization options. The only key understood today is
@@ -2053,6 +2056,7 @@ class GemmaQuantizationConfig(QuantizationConfigMixin):
         self,
         num_bits: int = 4,
         quantize_embeddings: bool = False,
+        quantize_experts: bool = False,
         module_quant_configs: dict[str, dict] | None = None,
         modules_to_not_convert: list[str] | None = None,
         **kwargs,
@@ -2060,6 +2064,7 @@ class GemmaQuantizationConfig(QuantizationConfigMixin):
         self.quant_method = QuantizationMethod.GEMMA
         self.num_bits = num_bits
         self.quantize_embeddings = quantize_embeddings
+        self.quantize_experts = quantize_experts
         self.module_quant_configs = module_quant_configs
         self.modules_to_not_convert = modules_to_not_convert
 

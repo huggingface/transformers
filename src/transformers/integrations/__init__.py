@@ -54,6 +54,7 @@ _import_structure = {
     "fsdp": ["is_fsdp_enabled", "is_fsdp_managed_module"],
     "gemma_quant": [
         "QuantizedEmbedding",
+        "QuantizedGemma4TextExperts",
         "QuantizedLinear",
         "apply_srq",
         "replace_with_quant_layers",
@@ -210,6 +211,7 @@ if TYPE_CHECKING:
     from .fsdp import is_fsdp_enabled, is_fsdp_managed_module
     from .gemma_quant import (
         QuantizedEmbedding,
+        QuantizedGemma4TextExperts,
         QuantizedLinear,
         apply_srq,
         replace_with_quant_layers,
