@@ -852,7 +852,7 @@ class BambaMixer(nn.Module):
         else:
             self.dt_bias_zeros = None
 
-        if not initialize_mixer_weights or self.dt_bias.device.type == "meta":
+        if not initialize_mixer_weights:
             return
         A = torch.arange(1, self.num_heads + 1, device=self.A_log.device, dtype=torch.float32)
         init.copy_(self.A_log, torch.log(A))
