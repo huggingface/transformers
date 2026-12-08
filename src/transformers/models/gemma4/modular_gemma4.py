@@ -1334,14 +1334,13 @@ class Gemma4TextModel(Gemma3TextModel):
         # from `inputs_embeds` only as other models (otherwise it would need the value from both embeddings)
         if input_ids is None:
             with torch.no_grad():
-                input_ids = (
-                    (
-                        inputs_embeds[:, :, None, :]
-                        == self.embed_tokens.weight[None, None, :, :] * self.config.hidden_size**0.5
-                    )
-                    .all(dim=3)
-                    .nonzero()[:, 2]
-                )
+                flat_embeds = inputs_embeds.reshape(-1, inputs_embeds.shape[-1])
+                weight = self.embed_tokens.weight
+                scale = self.embed_tokens.embed_scale.to(weight.dtype)
+                token_idx, vocab_idx = (flat_embeds[:, None, 0] == weight[None, :, 0] * scale).nonzero(as_tuple=True)
+                keep = flat_embeds[token_idx, -1] == weight[vocab_idx, -1] * scale
+                token_idx, vocab_idx = token_idx[keep], vocab_idx[keep]
+                input_ids = vocab_idx[(flat_embeds[token_idx] == weight[vocab_idx] * scale).all(dim=-1)]
                 try:
                     input_ids = input_ids.view(inputs_embeds.shape[:2])
                 except RuntimeError:

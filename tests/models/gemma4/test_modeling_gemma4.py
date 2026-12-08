@@ -778,6 +778,39 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
             _ = model(inputs_embeds=inputs_embeds)
             self.assertEqual(counter["call_count"], 1)
 
+    def test_get_per_layer_inputs_reverse_embedding_edge_cases(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = Gemma4ForConditionalGeneration(config).to(torch_device).eval()
+        text_model = model.model.language_model
+        with torch.no_grad():
+            # Force collisions on first and last columns to exercise prefiltering + full-row verification
+            text_model.embed_tokens.weight[10, 0] = text_model.embed_tokens.weight[5, 0]
+            text_model.embed_tokens.weight[11, 0] = text_model.embed_tokens.weight[5, 0]
+            text_model.embed_tokens.weight[11, -1] = text_model.embed_tokens.weight[5, -1]
+
+        input_ids = torch.tensor([[5, 6, 7, 11], [10, 5, 8, 9]], device=torch_device)
+        inputs_embeds = text_model.embed_tokens(input_ids).transpose(0, 1).contiguous().transpose(0, 1)
+        expected = text_model.get_per_layer_inputs(input_ids=input_ids, inputs_embeds=None)
+        actual = text_model.get_per_layer_inputs(input_ids=None, inputs_embeds=inputs_embeds)
+        torch.testing.assert_close(actual, expected)
+
+        # Also verify bfloat16 (where sqrt(hidden_size) is rounded in embed_scale.to(weight.dtype))
+        text_model_bf16 = Gemma4TextModel(config.text_config).to(device=torch_device, dtype=torch.bfloat16).eval()
+        embeds_bf16 = text_model_bf16.embed_tokens(input_ids)
+        expected_bf16 = text_model_bf16.get_per_layer_inputs(input_ids=input_ids, inputs_embeds=None)
+        actual_bf16 = text_model_bf16.get_per_layer_inputs(input_ids=None, inputs_embeds=embeds_bf16)
+        torch.testing.assert_close(actual_bf16, expected_bf16)
+
+        bad_embeds = inputs_embeds.clone()
+        bad_embeds[0, 1, 2] += 1.0
+        with self.assertRaises(RuntimeError):
+            text_model.get_per_layer_inputs(input_ids=None, inputs_embeds=bad_embeds)
+
+        with torch.no_grad():
+            text_model.embed_tokens.weight[12].copy_(text_model.embed_tokens.weight[5])
+        with self.assertRaises(RuntimeError):
+            text_model.get_per_layer_inputs(input_ids=None, inputs_embeds=inputs_embeds)
+
     @parameterized.expand([True, False, None])
     def test_get_image_features_output(self, return_dict: bool | None):
         "Override to infer last hidden states' `batch_size` from image position ids"
