@@ -34,7 +34,7 @@ from ...configuration_utils import PreTrainedConfig
 from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_masks_for_generate
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPast,
@@ -449,7 +449,7 @@ class Molmo3MLP(nn.Module):
         return down_proj
 
 
-class Molmo3DecoderLayer(GradientCheckpointingLayer):
+class Molmo3DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Molmo3Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -497,7 +497,7 @@ class Molmo3DecoderLayer(GradientCheckpointingLayer):
 class Molmo3PreTrainedModel(PreTrainedModel):
     config: Molmo3Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Molmo3DecoderLayer", "Molmo3VisionEncoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -612,7 +612,7 @@ class Molmo3VisionMLP(nn.Module):
         return hidden_states
 
 
-class Molmo3VisionEncoderLayer(GradientCheckpointingLayer):
+class Molmo3VisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Molmo3VisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size
@@ -663,7 +663,7 @@ class Molmo3VisionModel(Molmo3PreTrainedModel):
         self.patch_embedding = nn.Linear(
             config.patch_size * config.patch_size * config.num_channels, config.hidden_size
         )
-        # trf-ignore: TRF034 (false positive: Siglip2EncoderLayer subclasses GradientCheckpointingLayer)
+        # trf-ignore: TRF034 (false positive: Siglip2EncoderLayer subclasses ActivationCheckpointingLayer)
         self.layers = nn.ModuleList([Molmo3VisionEncoderLayer(config) for _ in range(config.num_hidden_layers)])
         self.post_init()
 
@@ -805,7 +805,7 @@ class Molmo3TextModel(Molmo3PreTrainedModel):
         super().__init__(config)
         self.vocab_size = config.vocab_size
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        # trf-ignore: TRF034 (false positive: LlamaDecoderLayer subclasses GradientCheckpointingLayer)
+        # trf-ignore: TRF034 (false positive: LlamaDecoderLayer subclasses ActivationCheckpointingLayer)
         self.layers = nn.ModuleList(
             [Molmo3DecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )

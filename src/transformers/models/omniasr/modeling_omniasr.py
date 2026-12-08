@@ -29,7 +29,7 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
@@ -200,7 +200,7 @@ class OmniASRFeedForward(nn.Module):
         return hidden_states
 
 
-class OmniASREncoderLayer(GradientCheckpointingLayer):
+class OmniASREncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config):
         super().__init__()
         self.attention = OmniASRAttention(
@@ -237,7 +237,7 @@ class OmniASREncoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class OmniASRLayerNormConvLayer(GradientCheckpointingLayer):
+class OmniASRLayerNormConvLayer(ActivationCheckpointingLayer):
     def __init__(self, config, layer_id):
         super().__init__()
         self.in_conv_dim = config.conv_dim[layer_id - 1] if layer_id > 0 else 1
@@ -290,7 +290,7 @@ class OmniASRPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_values"
     input_modalities = "audio"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _supports_flat_attention_mask = True
     _supports_sdpa = True
     _supports_flex_attn = True

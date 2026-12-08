@@ -43,7 +43,7 @@ from ...masking_utils import (
     create_sliding_window_causal_mask,
     find_first_full_attention_index,
 )
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -904,7 +904,7 @@ class Inkling2BlockAttentionResidual(nn.Module):
         return attn_output.transpose(1, 2).unbind(-2)
 
 
-class Inkling2SlidingDecoderLayer(GradientCheckpointingLayer):
+class Inkling2SlidingDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "sliding_attention"
 
     def __init__(self, config: Inkling2TextConfig, layer_idx: int):
@@ -961,7 +961,7 @@ class Inkling2SlidingDecoderLayer(GradientCheckpointingLayer):
         return (residual + hidden_states).to(dtype)
 
 
-class Inkling2FullDecoderLayer(GradientCheckpointingLayer):
+class Inkling2FullDecoderLayer(ActivationCheckpointingLayer):
     attention_type = "full_attention"
 
     def __init__(self, config: Inkling2TextConfig, layer_idx: int):
@@ -1222,7 +1222,7 @@ class Inkling2VisionMLP(nn.Module):
         return hidden_states
 
 
-class Inkling2VisionEncoderLayer(GradientCheckpointingLayer):
+class Inkling2VisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Inkling2VisionConfig):
         super().__init__()
         self.config = config
@@ -1314,7 +1314,7 @@ class Inkling2VisionMerger(nn.Module):
 class Inkling2PreTrainedModel(PreTrainedModel):
     config: Inkling2Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["Inkling2SlidingDecoderLayer", "Inkling2FullDecoderLayer", "Inkling2VisionEncoderLayer"]
     # Disabled because of the per-token attention sinks
     _supports_flash_attn = False

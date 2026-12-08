@@ -30,7 +30,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache
 from ...generation import ClassifierFreeGuidanceLogitsProcessor, GenerationMixin, GenerationMode, LogitsProcessorList
 from ...generation.utils import GenerateDecoderOnlyOutput
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import (
     BaseModelOutput,
     BaseModelOutputWithPooling,
@@ -56,7 +56,7 @@ class JanusPreTrainedModel(PreTrainedModel):
     config: JanusConfig
     base_model_prefix = "model"
     input_modalities = ("image", "text")
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["JanusVisionEncoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -319,7 +319,7 @@ class JanusVisionMLP(nn.Module):
         return hidden_states
 
 
-class JanusVisionEncoderLayer(GradientCheckpointingLayer):
+class JanusVisionEncoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: JanusVisionConfig):
         super().__init__()
         self.embed_dim = config.hidden_size

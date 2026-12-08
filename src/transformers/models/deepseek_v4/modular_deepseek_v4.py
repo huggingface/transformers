@@ -22,7 +22,7 @@ from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...masking_utils import build_selection_mask, create_compression_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -800,7 +800,7 @@ class DeepseekV4SparseMoeBlock(nn.Module):
         return hidden_states
 
 
-class DeepseekV4DecoderLayer(GradientCheckpointingLayer):
+class DeepseekV4DecoderLayer(ActivationCheckpointingLayer):
     """Decoder layer with manifold-constrained hyperconnections around attention and MoE."""
 
     def __init__(self, config: DeepseekV4Config, layer_idx: int):

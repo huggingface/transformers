@@ -31,9 +31,9 @@ from ...generation import GenerationMixin
 from ...integrations import use_experts_implementation, use_kernel_forward_from_hub
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask
 from ...modeling_layers import (
+    ActivationCheckpointingLayer,
     GenericForSequenceClassification,
     GenericForTokenClassification,
-    GradientCheckpointingLayer,
 )
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update, yarn_apply_mscale
@@ -734,7 +734,7 @@ class AXK2Attention(nn.Module):
         return attn_output, attn_weights
 
 
-class AXK2DecoderLayer(GradientCheckpointingLayer):
+class AXK2DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: AXK2Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -785,7 +785,7 @@ class AXK2DecoderLayer(GradientCheckpointingLayer):
 class AXK2PreTrainedModel(PreTrainedModel):
     config: AXK2Config
     base_model_prefix = "model"
-    supports_gradient_checkpointing = True
+    supports_activation_checkpointing = True
     _no_split_modules = ["AXK2DecoderLayer"]
     _supports_flash_attn = False  # flash-mla kernels need a bit more work in the way we enable them!
     _supports_sdpa = True

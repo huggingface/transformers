@@ -26,7 +26,7 @@ from ...masking_utils import (
     create_compression_mask,
     create_sliding_window_causal_mask,
 )
-from ...modeling_layers import GradientCheckpointingLayer
+from ...modeling_layers import ActivationCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
@@ -460,7 +460,7 @@ class Kolibri1_1SparseMoeBlock(Kolibri1SparseMoeBlock):
     pass
 
 
-class Kolibri1_1DecoderLayer(GradientCheckpointingLayer):
+class Kolibri1_1DecoderLayer(ActivationCheckpointingLayer):
     def __init__(self, config: Kolibri1_1Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
