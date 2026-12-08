@@ -3919,7 +3919,16 @@ class PreTrainedModel(
             self._kernels_mode = (
                 self.kernels_mode or (Mode.INFERENCE if not self.training else Mode.TRAINING) if mode is None else mode
             )
-            kernelize(self, device_map=device_map)
+            try:
+                kernelize(self, device_map=device_map)
+            except ValueError as e:
+                if not is_offline_mode():
+                    raise e
+                logger.warning_once(
+                    f"Failed to load the hub kernels in offline mode, falling back to the reference PyTorch "
+                    f"implementation: {e}"
+                )
+                self.reset_kernels()
         else:
             # Reset kernelization
             self.use_kernels = False
