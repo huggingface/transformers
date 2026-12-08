@@ -192,18 +192,45 @@ class QuantizationPlanTest(unittest.TestCase):
     @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
     def test_only_a_dequantizing_layer_folds_its_scales(self):
         with tempfile.TemporaryDirectory() as tmp:
-            config = LlamaConfig(vocab_size=64, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4)
+            config = LlamaConfig(
+                vocab_size=64,
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+            )
             tiny = LlamaForCausalLM(config)
-            tiny.save_pretrained(tmp)
+            tiny.save_pretrained(f"{tmp}/bf16")
+
+            # First load: layer 0 down_proj untouched (None), everything else fp8
             model = LlamaForCausalLM.from_pretrained(
-                tmp,
+                f"{tmp}/bf16",
                 quantization_config={
-                    "layers.0.mlp.down_proj": FineGrainedFP8Config(dequantize=True),
+                    "layers.0.mlp.down_proj": None,
                     "*": FineGrainedFP8Config(),
                 },
             )
-        assert model
-        self.assertIsInstance(model.hf_quantizer, MixQuantizationQuantizer)
+            self.assertIsInstance(model.hf_quantizer, MixQuantizationQuantizer)
+            # Layer 0 down_proj is plain Linear, no scale_inv
+            layer0 = model.model.layers[0].mlp.down_proj
+            self.assertIsInstance(layer0, torch.nn.Linear)
+            self.assertFalse(any("scale_inv" in n for n, _ in layer0.named_parameters()))
+
+            # Save: layer 0 is bf16, rest is fp8
+            model.save_pretrained(f"{tmp}/mixed")
+
+            # Second load: dequantize layer 1 instead
+            model2 = LlamaForCausalLM.from_pretrained(
+                f"{tmp}/mixed",
+                quantization_config={
+                    "layers.1.mlp.down_proj": FineGrainedFP8Config(dequantize=True),
+                    "*": FineGrainedFP8Config(),
+                },
+            )
+            # Layer 1 down_proj is Linear after dequantizing, layer 0 is FP8Linear
+            layer1 = model2.model.layers[1].mlp.down_proj
+            self.assertIsInstance(layer1, nn.Linear)
 
     def test_mixed_plan_config_has_a_quant_method(self):
         # vLLM/SGLang, `trainer_utils` and `save_pretrained`'s "not serializable" error all read
