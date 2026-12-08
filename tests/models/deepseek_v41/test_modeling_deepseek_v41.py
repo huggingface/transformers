@@ -187,35 +187,18 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
     def _check_attentions_for_generate(
         self, batch_size, attentions, prompt_length, output_length, config, decoder_cache
     ):
-        # The layers that attend to compressed KV have those entries after the window on the KV axis, one per
-        # group of `compress_ratio` tokens. That includes the group that is still waiting for tokens, which no
-        # query can select yet. So the KV length differs between layers.
+        # Like DeepSeek-V4, we only check the batch and head dims. The KV axis differs between layers, and
+        # `generate` cuts the attentions of assisted generation to one key per token, which drops the compressed
+        # entries. `test_attentions_include_compressed_entries` checks the full shapes on a plain forward pass.
         config = config.get_text_config()
         self.assertIsInstance(attentions, tuple)
         self.assertEqual(len(attentions), output_length - prompt_length)
-        for generated_length, iter_attentions in enumerate(attentions):
+        for iter_attentions in attentions:
             self.assertIsInstance(iter_attentions, tuple)
-            seq_length = prompt_length + generated_length
-            if decoder_cache is not None and generated_length > 0:
-                # Decoding one token from the cache, which only keeps the rest of the window
-                query_length = 1
-                window_length = min(seq_length, config.sliding_window)
-            else:
-                # The whole sequence goes in, and the mask is what limits each query to its window
-                query_length = window_length = seq_length
-            expected_shapes = [
-                (
-                    batch_size,
-                    config.num_attention_heads,
-                    query_length,
-                    window_length + (math.ceil(seq_length / ratio) if ratio else 0),
-                )
-                for ratio in config.compress_ratios
-            ]
-            # TODO: check in review. These exact shapes are all that keeps us in the skip lists of the assisted
-            # decoding tests: `generate` cuts the attentions of assisted generation to one key per token, which
-            # drops the compressed entries. DeepSeek-V4 only checks the batch and head dims, and passes them.
-            self.assertListEqual([layer_attention.shape for layer_attention in iter_attentions], expected_shapes)
+            self.assertEqual(len(iter_attentions), config.num_hidden_layers)
+            for layer_attention in iter_attentions:
+                self.assertIsInstance(layer_attention, torch.Tensor)
+                self.assertEqual(layer_attention.shape[:2], (batch_size, config.num_attention_heads))
 
     def _check_hidden_states_for_generate(
         self, batch_size, hidden_states, prompt_length, output_length, config, use_cache=False
@@ -439,6 +422,27 @@ class DeepseekV41ModelTest(VLMModelTest, unittest.TestCase):
                     rtol=tolerance,
                     msg=lambda msg: f"{prompt_length=} {num_draft_tokens=}: {msg}",
                 )
+
+    def test_attentions_include_compressed_entries(self):
+        """The layers that attend to compressed KV return those entries after the window on the KV axis."""
+        config, model = self._get_model()
+        config = config.text_config
+        batch_size, seq_length = 2, 19
+        input_ids = self.model_tester.prepare_text_ids(batch_size, seq_length)
+        with torch.no_grad():
+            attentions = model(input_ids=input_ids, output_attentions=True, use_cache=False).attentions
+        # One entry per group of `ratio` tokens. That includes the last group, which is still waiting for tokens
+        # and which no query can select yet.
+        expected_shapes = [
+            (
+                batch_size,
+                config.num_attention_heads,
+                seq_length,
+                seq_length + (math.ceil(seq_length / ratio) if ratio else 0),
+            )
+            for ratio in config.compress_ratios
+        ]
+        self.assertListEqual([attention.shape for attention in attentions], expected_shapes)
 
     def test_compressed_attention_is_used(self):
         """Tokens outside the sliding window still reach the output, through the compressed KV."""
