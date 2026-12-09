@@ -1261,6 +1261,13 @@ class Inkling2LoopPreTrainedModel(PreTrainedModel):
         "attentions": [Inkling2LoopSlidingAttention, Inkling2LoopFullAttention],
         "router_logits": OutputRecorder(Inkling2LoopTopKRouter, index=0),
     }
+    # Not quantized to avoid downcasting the inputs of the message gates
+    _keep_in_fp32_modules = [
+        "q_message_gate.down_proj",
+        "k_message_gate.down_proj",
+        "v_message_gate.down_proj",
+        "mlp_message_gate.down_proj",
+    ]
 
     def _init_weights(self, module):
         super()._init_weights(module)
