@@ -40,9 +40,12 @@ def packed_causal_conv1d_forward(
         raise ValueError("`cu_seq_lens_q` is required for packed-sequence convolution.")
     conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx, kwargs=kwargs) if cache is not None else None
 
-    # If some prompts have more than one token, use the varlen path
+    # If some prompts have more than one token, use the varlen path. On CUDA, it runs compiled on its own: the varlen
+    # steps of linear attention models are usually not compiled (their chunked kernels read the sequence lengths on the
+    # host), and eager, this conv is a dozen full-size kernels (2.8 ms vs 0.9 ms a layer for 8,192 tokens on an H100)
     if kwargs.get("max_length_q", 0) != 1:
-        out = conv1d_and_update_varlen(
+        varlen_conv = compiled_conv1d_and_update_varlen if hidden_states.is_cuda else conv1d_and_update_varlen
+        out = varlen_conv(
             hidden_states[0],
             conv1d.weight.squeeze(1),
             conv1d.bias,
@@ -184,6 +187,9 @@ def conv1d_and_update_varlen(
         conv_state.index_copy_(0, write_index, new_states.to(conv_state.dtype))
 
     return output.t().to(dtype)
+
+
+compiled_conv1d_and_update_varlen = torch.compile(conv1d_and_update_varlen, dynamic=True)
 
 
 # TODO: add `kernels` mapping
