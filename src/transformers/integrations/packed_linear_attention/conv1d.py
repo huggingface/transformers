@@ -233,6 +233,12 @@ def conv1d_and_update_decode(
         if not all(not_nones):
             raise ValueError(f"A read or write index was passed, so these should all be True: {not_nones = }")
 
+    # [scratch] On CUDA, the states are read and written in place by one kernel
+    if use_indices and hidden_states.is_cuda:
+        from ._triton_decode import conv1d_decode_inplace
+
+        return conv1d_decode_inplace(hidden_states, weight, bias, conv_state, read_index, write_index, activation)
+
     # If there are no conv states, start from blank ones. The states are channels-first, as the conv expects them:
     # [num_sequences, conv_dim, state_len]
     if conv_state is None:
