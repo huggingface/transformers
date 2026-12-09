@@ -1000,6 +1000,21 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.model.eval()
             self.assertTrue(any(m == Mode.INFERENCE for m in last_modes))
 
+    def test_offline_kernelize_falls_back_to_torch(self):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]),
+        ):
+            self.model.use_kernels = True
+
+            self.assertFalse(self.model.use_kernels)
+
+    def test_local_files_only_kernelize_falls_back_to_torch(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]):
+            self.model.set_use_kernels(True, local_files_only=True)
+
+            self.assertFalse(self.model.use_kernels)
+
 
 @require_kernels
 class TestKernelMappingDeviceFiltering(TestCasePlus):

@@ -315,11 +315,19 @@ def _grouped_mm_fallback_backward(ctx, grad_output):
 
 
 if is_torch_available():
+    # occurs only on sm < 89, pytorch's grouped_mm fallback performs a gpu-cpu copy
+    # which crashes during cuda graph capture
+    # refs: https://github.com/pytorch/pytorch/issues/169970 and
+    # https://github.com/pytorch/pytorch/blob/4ed92da2b06e56c792f27e5b31f389beffe0b7e1/aten/src/ATen/native/GroupedMMUtils.h#L188-L193
+    _grouped_mm_fallback_kwargs = (
+        {"tags": (torch.Tag.cudagraph_unsafe,)} if hasattr(torch.Tag, "cudagraph_unsafe") else {}
+    )
     torch.library.custom_op(
         "transformers::grouped_mm_fallback",
         _grouped_mm_fallback,
         mutates_args=(),
         schema="(Tensor input, Tensor weight, Tensor offs) -> Tensor",
+        **_grouped_mm_fallback_kwargs,
     )
     torch.library.register_fake("transformers::grouped_mm_fallback", _grouped_mm_fallback_fake)
     torch.library.register_autograd(
@@ -333,6 +341,7 @@ if is_torch_available():
         _grouped_mm_fallback_bwd,
         mutates_args=(),
         schema="(Tensor input, Tensor weight, Tensor offs, Tensor grad_output) -> (Tensor, Tensor)",
+        **_grouped_mm_fallback_kwargs,
     )
     torch.library.register_fake(
         "transformers::grouped_mm_fallback_backward",

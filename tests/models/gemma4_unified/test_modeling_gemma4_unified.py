@@ -29,6 +29,7 @@ from transformers import (
 from transformers.testing_utils import (
     Expectations,
     cleanup,
+    require_flash_attn,
     require_torch,
     require_torch_accelerator,
     require_torch_multi_gpu,
@@ -467,6 +468,21 @@ class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin,
     @unittest.skip("We use vision based masks that use `block_sequence_ids` which force mask materialization")
     def test_sdpa_can_dispatch_on_flash(self):
         pass
+
+    @require_flash_attn
+    @require_torch_accelerator
+    @pytest.mark.flash_attn_test
+    def test_flash_attention_on_language_model_without_images(self):
+        # Without images there is no bidirectional mask to drop, so Flash Attention can run the language model
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        input_ids = inputs_dict["input_ids"].to(torch_device)
+        input_ids[input_ids == config.image_token_id] = self.model_tester.pad_token_id
+        model = Gemma4UnifiedForConditionalGeneration(config).to(torch_device, dtype=torch.bfloat16).eval()
+        with torch.no_grad():
+            expected = model(input_ids=input_ids).logits
+            model.get_decoder().set_attn_implementation("flash_attention_2")
+            output = model(input_ids=input_ids).logits
+        torch.testing.assert_close(output, expected, atol=4e-2, rtol=4e-2)
 
 
 @slow
