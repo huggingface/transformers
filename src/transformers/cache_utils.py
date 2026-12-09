@@ -1939,7 +1939,7 @@ class Cache:
             raise ValueError(f"Cannot update compressed states for non-compressed layer {layer_idx}.")
         return layer.update_compressed_states(states, attention_mask, query_length, group_size, name, tail, groups)
 
-    def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> torch.Tensor | None:
+    def get_conv_state(self, layer_idx: int, state_idx: int = 0, **kwargs) -> torch.Tensor | None:
         """Returns the conv state `state_idx` for the layer `layer_idx`, or None if the layer is not initialized.
         Raises if the layer is not a linear attention layer."""
         layer = self.layers[layer_idx]

@@ -581,26 +581,30 @@ class PagedAttentionCache:
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
         return kwargs["read_index"][allocator.index], kwargs["write_index"][allocator.index]
 
-    def get_conv_state(self, layer_idx: int, state_idx: int = 0, as_view: bool = False, **kwargs) -> torch.Tensor:
-        """Returns the conv state for the given layer and state index."""
+    def get_conv_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
+        """Returns the conv state for the given layer and state index and updates the kwargs with the right read and
+        write indices."""
+        # Retrieve the conv state from the allocator
         allocator = self.layer_to_allocator[layer_idx]
         if not isinstance(allocator, LinearAttentionCacheAllocator):
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
-        conv_state = allocator.get_conv_state(layer_idx, state_idx).transpose(1, 2)
-        # If the states are needed as a gathered tensor rather than a view, gather them with the read_index
-        if not as_view:
-            conv_state = conv_state[kwargs["read_index"][allocator.index]]
-        return conv_state
+        conv_state = allocator.get_conv_state(layer_idx, state_idx)
+        # Select the right read and write indices for this allocator
+        kwargs["read_index"] = kwargs["read_index"][allocator.index]
+        kwargs["write_index"] = kwargs["write_index"][allocator.index]
+        # Return the conv state in the shape expected by the conv1d kernel
+        return conv_state.transpose(1, 2)
 
-    def get_recurrent_state(self, layer_idx: int, state_idx: int, as_view: bool = False, **kwargs) -> torch.Tensor:
+    def get_recurrent_state(self, layer_idx: int, state_idx: int, kwargs: dict[str, Any]) -> torch.Tensor:
         """Returns the recurrent state for the given layer and state index."""
+        # Retrieve the recurrent state from the allocator
         allocator = self.layer_to_allocator[layer_idx]
         if not isinstance(allocator, LinearAttentionCacheAllocator):
             raise ValueError(f"The allocator for {layer_idx = } is of type {type(allocator).__name__}.")
         recurrent_state = allocator.get_recurrent_state(layer_idx, state_idx)
-        # If the states are needed as a gathered tensor rather than a view, gather them with the read_index
-        if not as_view:
-            recurrent_state = recurrent_state[kwargs["read_index"][allocator.index]]
+        # Select the right read and write indices for this allocator
+        kwargs["read_index"] = kwargs["read_index"][allocator.index]
+        kwargs["write_index"] = kwargs["write_index"][allocator.index]
         return recurrent_state
 
     def update_recurrent_state(

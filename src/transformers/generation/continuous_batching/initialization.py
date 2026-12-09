@@ -92,7 +92,6 @@ def resolve_continuous_batching_config(
             "host, which cannot be captured."
         )
         cb_config.use_cuda_graph = (False, cb_config.use_cuda_graph[1])
-        return
 
     # Decide if asynchronous batching should be used. Should happen after CUDA graphs are decided.
     decide_use_async_batching(cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed)

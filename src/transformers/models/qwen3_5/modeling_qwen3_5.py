@@ -31,10 +31,10 @@ from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
-from ...integrations.linear_attention_packed import (
-    supports_varlen,
-    varlen_causal_conv1d_forward,
-    varlen_gated_delta_rule_forward,
+from ...integrations.packed_linear_attention import (
+    packed_causal_conv1d_forward,
+    packed_gated_delta_rule_forward,
+    supports_packed_eval,
 )
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
@@ -273,7 +273,7 @@ def causal_conv1d_fn(
 
 
 @use_kernel_forward_from_hub("causal_conv1d_forward")
-@supports_varlen(varlen_causal_conv1d_forward)
+@supports_packed_eval(packed_causal_conv1d_forward)
 def causal_conv1d_forward(
     conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,
@@ -545,7 +545,7 @@ def torch_recurrent_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
-@supports_varlen(varlen_gated_delta_rule_forward)
+@supports_packed_eval(packed_gated_delta_rule_forward)
 def gated_delta_rule_forward(
     query: torch.Tensor,
     key: torch.Tensor,

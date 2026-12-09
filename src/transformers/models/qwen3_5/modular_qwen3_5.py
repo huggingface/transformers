@@ -21,7 +21,7 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
-from ...integrations.linear_attention_packed import supports_varlen, varlen_gated_delta_rule_forward
+from ...integrations.packed_linear_attention import packed_gated_delta_rule_forward, supports_packed_eval
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_layers import (
     GenericForSequenceClassification,
@@ -203,7 +203,7 @@ class Qwen3_5TextRotaryEmbedding(Qwen3VLTextRotaryEmbedding):
         return inv_freq, attention_factor
 
 
-@supports_varlen(varlen_gated_delta_rule_forward)
+@supports_packed_eval(packed_gated_delta_rule_forward)
 def gated_delta_rule_forward(
     query: torch.Tensor,
     key: torch.Tensor,
