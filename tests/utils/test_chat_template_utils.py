@@ -1186,3 +1186,83 @@ class TemplateSandboxTest(unittest.TestCase):
         )
         self.assertEqual(rendered[0], "Hi|Hello")
         self.assertEqual(chat, original_chat)
+
+
+def get_current_temperature(location: str):
+    """
+    Get the current temperature at a location.
+
+    Args:
+        location: The location to get the temperature for
+    """
+    return 22.0
+
+
+WIND_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_current_wind_speed",
+        "description": "Get the current wind speed at a location.",
+        "parameters": {"type": "object", "properties": {"location": {"type": "string"}}, "required": ["location"]},
+    },
+}
+
+TOOLS_TEMPLATE = (
+    "{% if tools is none %}no tools{% else %}tools:{% for tool in tools %} {{ tool.function.name }}{% endfor %}{% endif %}"
+    "{% for message in messages %}|{{ message.role }}: {% if message.role == 'assistant' %}"
+    "{% generation %}{{ message.content }}{% endgeneration %}{% else %}{{ message.content }}{% endif %}{% endfor %}"
+)
+
+
+@require_jinja
+class ToolsPerConversationTest(unittest.TestCase):
+    conversations = [
+        [{"role": "user", "content": "How hot is it in Paris?"}, {"role": "assistant", "content": "22 degrees."}],
+        [{"role": "user", "content": "How windy is it in Paris?"}, {"role": "assistant", "content": "6 km/h."}],
+        [{"role": "user", "content": "Hi!"}, {"role": "assistant", "content": "Hello!"}],
+    ]
+
+    def render(self, conversations, tools, **kwargs):
+        rendered, _ = render_jinja_template(conversations, tools=tools, chat_template=TOOLS_TEMPLATE, **kwargs)
+        return rendered
+
+    def test_tools_per_conversation(self):
+        tools = [[get_current_temperature], [WIND_TOOL, get_current_temperature], None]
+        rendered = self.render(self.conversations, tools)
+        self.assertEqual(rendered[0].split("|")[0], "tools: get_current_temperature")
+        self.assertEqual(rendered[1].split("|")[0], "tools: get_current_wind_speed get_current_temperature")
+        self.assertEqual(rendered[2].split("|")[0], "no tools")
+        # Each conversation renders as it does on its own with its tools
+        for chat, chat_rendered, chat_tools in zip(self.conversations, rendered, tools):
+            self.assertEqual(chat_rendered, self.render([chat], chat_tools)[0])
+        # A tuple of lists of tools works too, and an empty list is not the same as `None`
+        rendered = self.render(self.conversations[:2], ([WIND_TOOL], []))
+        self.assertEqual([chat.split("|")[0] for chat in rendered], ["tools: get_current_wind_speed", "tools:"])
+
+    def test_shared_tools(self):
+        for tools, first_line in (
+            ([get_current_temperature, WIND_TOOL], "tools: get_current_temperature get_current_wind_speed"),
+            ([], "tools:"),
+            (None, "no tools"),
+        ):
+            with self.subTest(tools=tools):
+                rendered = self.render(self.conversations, tools)
+                self.assertEqual([chat.split("|")[0] for chat in rendered], [first_line] * 3)
+
+    def test_tools_per_conversation_wrong_count(self):
+        with self.assertRaisesRegex(ValueError, "2 lists of tools for 3 conversations"):
+            self.render(self.conversations, [[WIND_TOOL], None])
+
+    def test_invalid_tool(self):
+        # A list of tools mixed with a tool is neither per conversation nor shared
+        with self.assertRaisesRegex(ValueError, "Tools should either be a JSON schema"):
+            self.render(self.conversations, [WIND_TOOL, [WIND_TOOL], None])
+
+    def test_tools_per_conversation_assistant_spans(self):
+        # Tools of different lengths shift the assistant content by a different offset in each conversation
+        tools = [[get_current_temperature], [WIND_TOOL, get_current_temperature], None]
+        rendered, generation_indices = render_jinja_template(
+            self.conversations, tools=tools, chat_template=TOOLS_TEMPLATE, return_assistant_tokens_mask=True
+        )
+        for chat, chat_rendered, spans in zip(self.conversations, rendered, generation_indices):
+            self.assertEqual([chat_rendered[start:end] for start, end in spans], [chat[1]["content"]])

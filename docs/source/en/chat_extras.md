@@ -57,6 +57,16 @@ You can optionally add a `Returns:` block to the docstring and a return type to 
 What really matters is the function name, argument names, argument types, and docstring describing the function's purpose
 and the purpose of its arguments. These create the "signature" the model will use to decide whether to call the tool.
 
+When you pass a batch of conversations, the same `tools` are given to all of them. To give each conversation its own
+tools, pass one list of tools per conversation instead, or `None` for a conversation without tools.
+
+```py
+tokenizer.apply_chat_template(
+    [weather_chat, wind_chat, small_talk],
+    tools=[[get_current_temperature], [get_current_wind_speed], None],
+)
+```
+
 ## Tool-calling Example
 
 Load a model and tokenizer that supports tool-use like [NousResearch/Hermes-2-Pro-Llama-3-8B](https://hf.co/NousResearch/Hermes-2-Pro-Llama-3-8B), but you can also consider a larger model like [Command-R](./model_doc/cohere) and [Mixtral-8x22B](./model_doc/mixtral) if your hardware can support it.

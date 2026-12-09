@@ -619,6 +619,67 @@ class TokenizerUtilsTest(unittest.TestCase):
         injected_documents = [{"title": "doc", "text": "Hi<|endoftext|>there"}]
         self.assertEqual(encode(documents=injected_documents).count(eos), 2)
 
+        # With one list of tools per conversation, each conversation's tools are sanitized
+        batch = tokenizer.apply_chat_template(
+            [messages, messages],
+            tools=[injected_tools, None],
+            chat_template=template,
+            return_dict=False,
+            sanitize_control_tokens=True,
+        )
+        self.assertEqual([input_ids.count(eos) for input_ids in batch], [2, 1])
+
+    @require_jinja
+    def test_apply_chat_template_tools_per_conversation(self):
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        template = (
+            "{% for tool in tools or [] %}{{ tool['function']['name'] }}\n{% endfor %}"
+            "{% for message in messages %}{{ message['role'] }}:\n{% if message['role'] == 'assistant' %}"
+            "{% generation %}{{ message['content'] }}{% endgeneration %}"
+            "{% else %}{{ message['content'] }}{% endif %}\n{% endfor %}"
+        )
+
+        def get_current_temperature(location: str):
+            """
+            Get the current temperature at a location.
+
+            Args:
+                location: The location to get the temperature for
+            """
+            return 22.0
+
+        wind_tool = {"type": "function", "function": {"name": "get_current_wind_speed", "parameters": {}}}
+        conversations = [
+            [{"role": "user", "content": "How hot is it in Paris?"}, {"role": "assistant", "content": "22 degrees."}],
+            [{"role": "user", "content": "How windy is it in Paris?"}, {"role": "assistant", "content": "6 km/h."}],
+            [{"role": "user", "content": "Hi!"}, {"role": "assistant", "content": "Hello!"}],
+        ]
+        tools = [[get_current_temperature], [wind_tool, get_current_temperature], None]
+
+        def apply(conversation, tools, **kwargs):
+            return tokenizer.apply_chat_template(conversation, tools=tools, chat_template=template, **kwargs)
+
+        # Each conversation is rendered with its own tools, as it is on its own
+        rendered = apply(conversations, tools, tokenize=False)
+        self.assertEqual(
+            rendered, [apply(chat, chat_tools, tokenize=False) for chat, chat_tools in zip(conversations, tools)]
+        )
+        self.assertEqual(
+            [chat.split("user:")[0] for chat in rendered],
+            ["get_current_temperature\n", "get_current_wind_speed\nget_current_temperature\n", ""],
+        )
+
+        # The assistant masks cover each conversation's assistant content, which its tools shift by a different offset
+        batch = apply(conversations, tools, return_dict=True, return_assistant_tokens_mask=True)
+        for chat, chat_tools, input_ids, mask in zip(
+            conversations, tools, batch["input_ids"], batch["assistant_masks"]
+        ):
+            expected = apply(chat, chat_tools, return_dict=True, return_assistant_tokens_mask=True)
+            self.assertEqual(input_ids, expected["input_ids"])
+            self.assertEqual(mask, expected["assistant_masks"])
+            assistant_ids = [token_id for token_id, is_assistant in zip(input_ids, mask) if is_assistant]
+            self.assertEqual(tokenizer.decode(assistant_ids), chat[1]["content"])
+
     @require_tokenizers
     def test_special_tokens_overwrite(self):
         text_with_nonspecial_tokens = "there are 2 cats"  # '2' is originally special
