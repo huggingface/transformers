@@ -118,7 +118,7 @@ def use_latents_for_attention(
         _attention_supports_latents(
             attn_implementation, module.qk_rope_head_dim, module.kv_lora_rank, module.num_heads
         )
-        and not torch.is_grad_enabled()  # no autograd: the FA3 backward ignores `qv` and the FA4 one asserts
+        and not torch.is_grad_enabled()  # no autograd: FA3 ignores it, FA4 crashes, dtensor "to_local" w/ grad is slow
         and isinstance(module.kv_b_proj, torch.nn.Linear)  # projection layer must be a linear layer
         and _weight_is_valid(module.kv_b_proj.weight)  # plain half-precision weight, not quantized nor offloaded
         and _latents_can_save_flops(
