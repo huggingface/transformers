@@ -35,9 +35,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin, floats_tensor, random_attention_mask
+from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 

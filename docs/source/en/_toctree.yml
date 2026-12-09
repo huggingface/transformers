@@ -785,6 +785,8 @@
         title: LFM2Moe
       - local: model_doc/lfm3
         title: LFM3
+      - local: model_doc/bailing_moe
+        title: Ling 2
       - local: model_doc/bailing_hybrid
         title: Ling 3
       - local: model_doc/llama
@@ -1391,6 +1393,8 @@
         title: DeepseekVL
       - local: model_doc/deepseek_vl_hybrid
         title: DeepseekVLHybrid
+      - local: model_doc/deepseek_vl_v2
+        title: DeepseekVLV2
       - local: model_doc/deplot
         title: DePlot
       - local: model_doc/diffusion_gemma

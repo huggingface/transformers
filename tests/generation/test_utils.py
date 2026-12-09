@@ -2363,7 +2363,7 @@ class GenerationTesterMixin(ExportGenerateTesterMixin):
 
             # Skip models that do not list the requested flash implementation
             valid_fa_implementations = model_class._compatible_flash_implementations
-            if valid_fa_implementations is not None and attn_implementation not in valid_fa_implementations:
+            if is_fa and valid_fa_implementations is not None and attn_implementation not in valid_fa_implementations:
                 self.skipTest(f"{model_class.__name__} only supports {valid_fa_implementations}")
 
             # can't infer if new attn mask API is supported by assume that only model with attention backend support it
@@ -3529,7 +3529,7 @@ class UtilsFunctionsTest(unittest.TestCase):
 global_rng = random.Random()
 
 
-# Copied from tests.test_modeling_common.ids_tensor
+# Copied from tests._helpers.ids_tensor
 def ids_tensor(shape, vocab_size, rng=None, name=None):
     #  Creates a random int32 tensor of the shape within the vocab size
     if rng is None:
@@ -3546,7 +3546,7 @@ def ids_tensor(shape, vocab_size, rng=None, name=None):
     return torch.tensor(data=values, dtype=torch.long, device=torch_device).view(shape).contiguous()
 
 
-# Copied from tests.test_modeling_common.floats_tensor
+# Copied from tests._helpers.floats_tensor
 def floats_tensor(shape, scale=1.0, rng=None, name=None):
     """Creates a random float32 tensor"""
     if rng is None:
