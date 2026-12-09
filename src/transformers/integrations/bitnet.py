@@ -1,4 +1,4 @@
-from ..core_model_loading import ConversionOps
+from ..core_model_loading import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 from ..utils import is_torch_available, logging
 
@@ -282,7 +282,7 @@ class AutoBitLinear(nn.Linear):
         return output
 
 
-class BitNetDeserialize(ConversionOps):
+class BitNetDeserialize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 

@@ -499,6 +499,10 @@ class HfQuantizer(ABC):
 
         if not isinstance(transform, WeightConverter):
             return transform
+        if self.pre_quantized and self.serialized_names:
+            leaf = param_name.rpartition(".")[2]
+            if leaf not in self.serialized_names and f".{leaf}" not in self.serialized_names:
+                return transform
         if not reverse and not self.pre_quantized:
             if not any(
                 self.param_needs_quantization(model, param_name.replace(transform.target_patterns[0], target, 1))

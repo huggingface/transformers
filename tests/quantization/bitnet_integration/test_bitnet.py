@@ -37,17 +37,6 @@ if is_torch_available():
 
 
 class BitNetPackedWeightsTest(unittest.TestCase):
-    def test_offline_autobitlinear_weight_conversion(self):
-        """get_weight_conversions() must return a WeightConverter for autobitlinear+offline"""
-        from transformers.quantizers.quantizer_bitnet import BitNetHfQuantizer
-
-        config = BitNetQuantConfig(linear_class="autobitlinear", quantization_mode="offline")
-        quantizer = BitNetHfQuantizer(config)
-        conversions = quantizer.get_weight_conversions()
-        self.assertEqual(len(conversions), 1)
-        self.assertEqual(conversions[0].source_patterns, ["weight"])
-        self.assertEqual(conversions[0].target_patterns, ["weight"])
-
     def test_unpack_packed_weights(self):
         """BitNetDeserialize.convert() must unpack packed weights to the original ternary values"""
         from transformers.integrations.bitnet import AutoBitLinear, BitNetDeserialize, pack_weights

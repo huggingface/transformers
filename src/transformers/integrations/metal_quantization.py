@@ -31,7 +31,7 @@ The kernel call is ``affine_qmm_t(x, weight, scales, qbiases, group_size, bits)`
 which computes ``y = x @ dequant(weight).T``, identical to ``nn.Linear``.
 """
 
-from ..core_model_loading import ConversionOps, _IdentityOp
+from ..core_model_loading import ConversionOps, QuantizationOp, _IdentityOp
 from ..utils import is_torch_available, logging
 
 
@@ -185,7 +185,7 @@ def _affine_dequantize_tensor(
     return w_deq.reshape(N, K)
 
 
-class MetalQuantize(ConversionOps):
+class MetalQuantize(QuantizationOp):
     """
     Quantize a full-precision weight tensor into (weight, scales, qbiases).
 
@@ -217,7 +217,7 @@ class MetalQuantize(ConversionOps):
         }
 
 
-class MetalDequantize(ConversionOps):
+class MetalDequantize(QuantizationOp):
     """
     Dequantize (weight, scales, qbiases) back to a full-precision tensor.
 

@@ -17,7 +17,7 @@ import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ..core_model_loading import ConversionOps, _IdentityOp
+from ..core_model_loading import ConversionOps, QuantizationOp, _IdentityOp
 from ..utils import is_torch_available
 from ..utils.import_utils import (
     KERNELS_MAX_VERSION,
@@ -190,10 +190,11 @@ class NVFP4Linear(nn.Module):
         return f"in_features={self.in_features}, out_features={self.out_features}, nvfp4"
 
 
-class NVFP4Quantize(ConversionOps):
+class NVFP4Quantize(QuantizationOp):
     """Pack a floating-point checkpoint weight into the buffers used by `NVFP4Linear`."""
 
     def __init__(self, device: torch.device):
+        super().__init__()
         self.device = device
 
     def convert(self, input_dict, **kwargs):
@@ -223,7 +224,7 @@ def swizzled_sf_shape(out_features: int, in_features: int) -> tuple[int, int]:
     return -(-out_features // 128) * 128, -(-in_features // (SF_VEC_SIZE * 4))
 
 
-class NVFP4Deserialize(ConversionOps):
+class NVFP4Deserialize(QuantizationOp):
     """
     ModelOpt's FP8 block scales `*_scale` as bytes, plus their swizzled `*_sf` for the kernel
     TODO: check why we need to rename weight_scale_2 to input scale?
@@ -231,7 +232,7 @@ class NVFP4Deserialize(ConversionOps):
     """
 
     def __init__(self, hf_quantizer):
-        self.hf_quantizer = hf_quantizer
+        super().__init__(hf_quantizer)
 
     def convert(self, input_dict, full_layer_name=None, **kwargs) -> dict[str, torch.Tensor]:
         output = {}
@@ -251,21 +252,30 @@ class NVFP4Deserialize(ConversionOps):
         return output
 
 
-class NVFP4Dequantize(ConversionOps):
+class NVFP4Dequantize(QuantizationOp):
     """
     Dense weights, `fp4 * weight_scale * weight_scale_2` (two e2m1 values per byte, low nibble first)
     """
 
     def __init__(self, hf_quantizer):
-        self.hf_quantizer = hf_quantizer
+        super().__init__(hf_quantizer)
 
-    def convert(self, input_dict, model=None, full_layer_name=None, **kwargs) -> dict[str, list[torch.Tensor]]:
-        output = {}
-        # In the dtype of the dense param it loads into, a weight without scales too (e.g. a norm saved in float32)
+    def convert(self, input_dict, model=None, full_layer_name=None, **kwargs):
         dtype = model.get_parameter_or_buffer(full_layer_name).dtype
+        if 0 in input_dict:
+            weight = input_dict[0]
+            weight = weight[0] if isinstance(weight, list) else weight
+            scales = input_dict.get(1)
+            scales_2 = input_dict.get(2)
+            if scales is not None and scales_2 is not None:
+                scales = scales[0] if isinstance(scales, list) else scales
+                scales_2 = scales_2[0] if isinstance(scales_2, list) else scales_2
+                weight = dequantize_nvfp4(weight, scales, scales_2)
+            return {0: weight.to(dtype)}
+        output = {}
         for key, weights in input_dict.items():
             if not key.endswith("weight"):
-                continue  # the scales, read along with their weight
+                continue
             weights = weights if isinstance(weights, list) else [weights]
             scales, scales_2 = input_dict.get(f"{key}_scale"), input_dict.get(f"{key}_scale_2")
             if scales is not None and scales_2 is not None:

@@ -15,7 +15,7 @@
 from functools import lru_cache
 
 from ..activations import ACT2FN
-from ..core_model_loading import ConversionOps
+from ..core_model_loading import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
 from ..utils import (
     is_accelerate_available,
@@ -41,7 +41,7 @@ if is_fbgemm_gpu_available() and not _is_torch_xpu_available:
 logger = logging.get_logger(__name__)
 
 
-class FbgemmFp8Quantize(ConversionOps):
+class FbgemmFp8Quantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 

@@ -18,7 +18,7 @@ from typing import Any
 
 from transformers.utils import is_torch_available, logging
 
-from ..core_model_loading import ConversionOps
+from ..core_model_loading import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 
 
@@ -28,7 +28,7 @@ if is_torch_available():
     import torch
 
 
-class SinqQuantize(ConversionOps):
+class SinqQuantize(QuantizationOp):
     """
     Param-level ConversionOp for SINQ (from FP weights).
 
@@ -63,7 +63,7 @@ class SinqQuantize(ConversionOps):
         return {}
 
 
-class SinqDeserialize(ConversionOps):
+class SinqDeserialize(QuantizationOp):
     """
     ConversionOp for loading *pre-quantized* SINQ checkpoints.
 

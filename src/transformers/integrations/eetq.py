@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from ..core_model_loading import ConversionOps
+from ..core_model_loading import QuantizationOp
 from ..utils import is_torch_available, logging
 
 
@@ -23,7 +23,7 @@ if is_torch_available():
 logger = logging.get_logger(__name__)
 
 
-class EetqQuantize(ConversionOps):
+class EetqQuantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 

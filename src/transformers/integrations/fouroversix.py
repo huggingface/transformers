@@ -9,10 +9,10 @@ if is_fouroversix_available():
 
 from transformers.utils.quantization_config import FourOverSixConfig
 
-from ..core_model_loading import ConversionOps
+from ..core_model_loading import QuantizationOp
 
 
-class FourOverSixQuantize(ConversionOps):
+class FourOverSixQuantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 

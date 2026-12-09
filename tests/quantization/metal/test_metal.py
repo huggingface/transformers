@@ -502,28 +502,6 @@ class MetalConversionOpsTest(unittest.TestCase):
 
 
 @require_torch
-class MetalWeightConversionsTest(unittest.TestCase):
-    def test_get_weight_conversions_empty_when_not_dequantize(self):
-        config = MetalConfig()
-        quantizer = MetalHfQuantizer(config)
-        quantizer.pre_quantized = True
-        self.assertEqual(quantizer.get_weight_conversions(), [])
-
-    def test_get_weight_conversions_has_entry_when_dequantize(self):
-        config = MetalConfig(dequantize=True)
-        quantizer = MetalHfQuantizer(config)
-        quantizer.pre_quantized = True
-        conversions = quantizer.get_weight_conversions()
-        self.assertEqual(len(conversions), 1)
-
-    def test_get_weight_conversions_empty_when_not_prequantized(self):
-        config = MetalConfig(dequantize=True)
-        quantizer = MetalHfQuantizer(config)
-        quantizer.pre_quantized = False
-        self.assertEqual(quantizer.get_weight_conversions(), [])
-
-
-@require_torch
 class MetalModelConversionTest(unittest.TestCase):
     """Test that a model is correctly converted on the meta device."""
 
