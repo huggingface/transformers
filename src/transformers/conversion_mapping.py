@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -163,6 +162,13 @@ _MODEL_TO_CONVERSION_PATTERN = {
 
 
 def _build_checkpoint_conversion_mapping():
+    # These add `language_model` to the text weights only. A `ForConditionalGeneration` root has already renamed the
+    # other towers under `model.`, so they must not be prefixed again (e.g. `model.visual` -> `model.language_model.visual`).
+    qwen2_vl_language_model = PrefixChange(prefix_to_add="language_model", scope="model.", exclude=("visual",))
+    qwen2_5_omni_language_model = PrefixChange(
+        prefix_to_add="language_model", scope="model.", exclude=("visual", "audio_tower")
+    )
+
     mapping = {
         # Dory checkpoints store each decoder layer as an attention block followed by an mlp block
         "dory": [
@@ -1214,7 +1220,7 @@ def _build_checkpoint_conversion_mapping():
             ),
         ],
         "Qwen2VLModel": [
-            PrefixChange(prefix_to_add="language_model", model_prefix="model"),
+            qwen2_vl_language_model,
         ],
         "Qwen2VLForConditionalGeneration": [
             WeightRenaming(source_patterns=r"^visual", target_patterns="model.visual"),
@@ -1224,7 +1230,7 @@ def _build_checkpoint_conversion_mapping():
         ],
         "Qwen2_5OmniThinkerModel": [
             PrefixChange(prefix_to_remove="thinker"),
-            PrefixChange(prefix_to_add="language_model", model_prefix="model"),
+            qwen2_5_omni_language_model,
         ],
         "Qwen2_5OmniThinkerForConditionalGeneration": [
             PrefixChange(prefix_to_remove="thinker"),
@@ -1325,6 +1331,10 @@ def _build_checkpoint_conversion_mapping():
                 operations=[MergeModulelist(dim=0)],
             ),
         ],
+        # The base model already stores `vision_model.`/`language_model.` at the root: the model_type mapping below
+        # rewrites a head checkpoint into `model.*` and must not run on the base model, where it would move base keys
+        # into a path that does not exist and hide them from the scoped child mappings on reload.
+        "Step3p7Model": [],
         "step3p7": [
             # ---- Pass 1: top-level prefix renames ----
             WeightRenaming(source_patterns=r"^vision_model\.", target_patterns="model.vision_model."),
@@ -1397,8 +1407,8 @@ def _build_checkpoint_conversion_mapping():
                 ],
             ),
         ],
-        "colqwen2": [PrefixChange(prefix_to_remove="model", model_prefix="vlm")],
-        "shieldgemma2": [PrefixChange(prefix_to_add="model", model_prefix="model")],
+        "colqwen2": [PrefixChange(prefix_to_remove="model", scope="vlm.")],
+        "shieldgemma2": [PrefixChange(prefix_to_add="model", scope="model.")],
         "timm_wrapper": [PrefixChange(prefix_to_add="timm_model")],
         "pi0": [
             PrefixChange(prefix_to_remove="model"),
@@ -1431,8 +1441,12 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq"),
         ],
         "evolla": [WeightRenaming("rotary_embeddings.inv_freq", "rotary_emb.inv_freq")],
-        "dinov3_convnext": [WeightRenaming(r"(?<!model\.)stages", r"model.stages")],
-        "dinov3_vit": [WeightRenaming(r"(?<!model\.)layer.", r"model.layer.")],
+        # Only the wrapper classes put the encoder under `model`: the encoder itself already has `layer.*`/`stages.*`
+        # keys, so this must not be a `model_type` mapping that would also apply to it as a root or nested model.
+        "DINOv3ConvNextModel": [WeightRenaming(r"^stages\.", r"model.stages.")],
+        "DINOv3ConvNextBackbone": [WeightRenaming(r"^stages\.", r"model.stages.")],
+        "DINOv3ViTModel": [WeightRenaming(r"^layer\.", r"model.layer.")],
+        "DINOv3ViTBackbone": [WeightRenaming(r"^layer\.", r"model.layer.")],
         "yolos": [
             WeightRenaming(r"encoder.mid_position_embeddings", r"encoder.interpolation.mid_position_embeddings")
         ],
@@ -1479,8 +1493,8 @@ def _build_checkpoint_conversion_mapping():
                 operations=[Split(dim=0)],
             ),
         ],
-        "qwen3_5_text": [PrefixChange(prefix_to_remove="language_model", model_prefix="model")],
-        "apertus1p5_text": [PrefixChange(prefix_to_remove="language_model", model_prefix="model")],
+        "qwen3_5_text": [PrefixChange(prefix_to_remove="language_model", scope="model.")],
+        "apertus1p5_text": [PrefixChange(prefix_to_remove="language_model", scope="model.")],
         "sam3_tracker": [
             WeightRenaming(
                 source_patterns=r"detector_model.vision_encoder.backbone.", target_patterns="vision_encoder.backbone."
@@ -1900,7 +1914,7 @@ def _build_checkpoint_conversion_mapping():
         "hyperclovax_vision_v2": [
             WeightRenaming(r"^model.language_model.lm_head", r"lm_head"),
             WeightRenaming(r"^model.vision_projector", r"model.projector"),
-            PrefixChange(prefix_to_remove="model", model_prefix="model.language_model"),
+            PrefixChange(prefix_to_remove="model", scope="model.language_model."),
         ],
         "nomic_bert": [
             WeightRenaming(r"encoder.layers", r"layers"),
@@ -2902,6 +2916,19 @@ def _build_checkpoint_conversion_mapping():
         ),
     ] + mapping["inkling2_text"]
 
+    # A `PreTrainedModel` that is its own root's base model (`XModel` under `XForY`) is never scoped: its transforms
+    # are the root's, unscoped. So they are baked into the `XForY` entry here rather than emitted a second time there.
+    mapping["vit"] = mapping["ViTModel"].copy()
+    mapping["DetrForObjectDetection"] = mapping["DetrModel"].copy()
+    # `LlavaModel`'s `^language_model.model` applies to the keys the `llava` entry has just prefixed: unscoped, the
+    # anchors must carry that prefix (and the bare form, for a `BaseModel` checkpoint loaded into a `ForXXX` one).
+    llava_model_renames = [
+        WeightRenaming(r"^language_model\.model", "language_model"),
+    ]
+    mapping["llava"] = mapping["llava"] + llava_model_renames
+    mapping["llava_next"] = mapping["llava_next"] + llava_model_renames
+    mapping["mllama"] = mapping["mllama"] + llava_model_renames
+
     for model_type, base_pattern in _MODEL_TO_CONVERSION_PATTERN.items():
         if model_type in mapping:
             continue
@@ -2931,10 +2958,9 @@ def register_checkpoint_conversion_mapping(
     """
     Register a conversion mapping for a model type string or a class name.
 
-    Class names take priority over `model_type` strings during lookup (see
-    `extract_weight_conversions_for_model`), making it possible to define
-    task-head-specific or class-specific conversions that differ from the shared
-    `model_type` baseline.
+    Class names take priority over `model_type` strings during lookup (see `get_model_conversion_mapping`), making
+    it possible to define task-head-specific or class-specific conversions that differ from the shared `model_type`
+    baseline.
     """
     global _checkpoint_conversion_mapping_cache
     if _checkpoint_conversion_mapping_cache is None:
@@ -2948,47 +2974,13 @@ def register_checkpoint_conversion_mapping(
     USER_REGISTERED_MAPPINGS.add(model_type_or_class_name)
 
 
-def extract_weight_conversions_for_model(
-    model: PreTrainedModel,
-) -> list[WeightTransform] | None:
-    """
-    Return the registered conversion list for `model`, or `None` if none exists.
-
-    Looks up by class name first (enables task-head-specific overrides), then
-    falls back to `model.config.model_type`.  Transforms are returned
-    unmodified; the caller sets `scope_prefix` on each transform for sub-module isolation.
-    """
-    class_name = type(model).__name__
-    model_type = model.config.model_type
-
-    # Class name takes priority — allows ForXxx-specific overrides
-    conversions = get_checkpoint_conversion_mapping(class_name)
-    if conversions is None and model_type:
-        conversions = get_checkpoint_conversion_mapping(model_type)
-    return conversions
-
-
 def get_model_conversion_mapping(
     model: PreTrainedModel,
     key_mapping: dict[str, str] | None = None,
     add_legacy: bool = True,
     mapping: list[WeightTransform] | None = None,
 ) -> list[WeightTransform]:
-    """
-    Collect the ordered list of weight transforms for `model` (used during
-    loading and, when reversed, during saving).
-
-    Each `PreTrainedModel` sub-module is looked up by class name then
-    `model_type`.  Root transforms are applied globally; sub-module transforms
-    have their `scope_prefix` set so they only match keys under that prefix.  After any
-    sub-module is processed, both its class name and `model_type` are marked
-    seen to prevent `XForY` / `XModel` pairs from applying the same mapping
-    twice via different lookup paths.
-
-    Args:
-        mapping: If provided, returned as-is — the model's own mapping is skipped. GGUF
-            checkpoints use this to supply their architecture-specific converters.
-    """
+    """Collect the ordered weight transforms for `model`, scoping each sub-module's mapping to its own path."""
     from .modeling_utils import PreTrainedModel
 
     # note: this function is used in PEFT, so changing the API requires coordination
@@ -3001,13 +2993,7 @@ def get_model_conversion_mapping(
     if key_mapping is not None:
         weight_conversions = [WeightRenaming(source_patterns=k, target_patterns=v) for k, v in key_mapping.items()]
 
-    # Maps each identifier (class name or model_type) to the module paths that have
-    # already claimed it.  A later module is skipped only when one of those paths is
-    # an ancestor of the current module path — siblings are never ancestors of each
-    # other, so two sibling sub-models with the same model_type both get their own
-    # scoped transforms.  A child is an ancestor of everything nested under it, which
-    # prevents a parent's transforms from being duplicated with a scoped copy for the child.
-    seen_identifiers: defaultdict[str, list[str]] = defaultdict(list)
+    root_model_type = None
 
     for module_name, submodule in model.named_modules():
         # Skip if it's not a submodel
@@ -3019,54 +3005,33 @@ def get_model_conversion_mapping(
 
         # Skip it if it's custom code and it was NOT registered by the user directly: it may have the same `model_type`/ClassName
         # as a native model inside the library, but it uses custom modeling so it should not share the conversions
-        if (
-            submodule.is_custom_code()
-            and class_name not in USER_REGISTERED_MAPPINGS
-            and model_type not in USER_REGISTERED_MAPPINGS
-        ):
+        if submodule.is_custom_code() and {class_name, model_type}.isdisjoint(USER_REGISTERED_MAPPINGS):
             continue
 
-        # Skip if an ancestor already claimed this class (its unscoped transforms already cover this subtree).
-        if any(seen == "" or module_name.startswith(seen + ".") for seen in seen_identifiers[class_name]):
-            continue
-
-        # Class name takes priority — a class-specific mapping bypasses the model_type
-        # deduplication check (e.g. LlavaModel nested inside LlavaForConditionalGeneration
-        # must still get its own scoped mapping even after "llava" is marked seen).
+        # Class name takes priority — a class-specific mapping replaces the model_type one, e.g. `LlavaModel`
+        # nested under `LlavaForConditionalGeneration` gets only its own, not "llava"'s as well.
         conversions = get_checkpoint_conversion_mapping(class_name)
         found_via_class = conversions is not None
-
-        if not found_via_class:
-            # Same ancestor check as above, but via model_type for modules without a class-specific mapping.
-            if model_type and any(
-                seen == "" or module_name.startswith(seen + ".") for seen in seen_identifiers[model_type]
-            ):
-                continue
-            if model_type is not None:
-                conversions = get_checkpoint_conversion_mapping(model_type)
+        if conversions is None and model_type is not None:
+            conversions = get_checkpoint_conversion_mapping(model_type)
 
         if conversions is None:
             continue
 
-        is_root_model = module_name == ""
-        if not is_root_model:
-            # Scope each transform so it only matches keys under this sub-module's prefix - but we still allow to
-            # arbitrary add/remove base_model_prefix to load ForXXX model from BaseModel and the opposite
-            # Note that we need 2 removeprefix calls here, as only one level of nesting would not have the ending dot to module_name
-            scope_prefix = module_name.removeprefix(model.base_model_prefix)
-            scope_prefix = scope_prefix.removeprefix(".")
-            for transform in conversions:
-                transform.scope_prefix = scope_prefix
-                transform.base_model_prefix = model.base_model_prefix
-        weight_conversions.extend(conversions)
+        # A model_type mapping belongs to the root that used it. A nested model that only resolves through the same
+        # model_type would re-run the same renames on keys the root already produced (e.g. `LagunaModel` under `model`).
+        if module_name != "" and not found_via_class and model_type == root_model_type:
+            continue
 
-        seen_identifiers[class_name].append(module_name)
-        # Only record model_type when the hit was via model_type. When the hit was via
-        # class name, other sub-modules sharing the same model_type but without a
-        # class-specific mapping (e.g. DetrModel under DetrForSegmentation) must still
-        # be reachable so their base transforms are picked up and scoped.
-        if not found_via_class and model_type:
-            seen_identifiers[model_type].append(module_name)
+        # A sub-model's mapping is relative to itself, the root's is absolute: scope the former, not the latter
+        if module_name != "":
+            for transform in conversions:
+                transform.scope = f"{module_name}."
+
+        else:
+            root_model_type = None if found_via_class else model_type
+
+        weight_conversions.extend(conversions)
 
     # WeightConverter matching stops at the first matching source pattern, so
     # conflicting converters must fail fast instead of being appended.
