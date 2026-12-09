@@ -45,6 +45,11 @@ def packed_causal_conv1d_forward(
     # host), and eager, this conv is a dozen full-size kernels (2.8 ms vs 0.9 ms a layer for 8,192 tokens on an H100)
     if kwargs.get("max_length_q", 0) != 1:
         varlen_conv = compiled_conv1d_and_update_varlen if hidden_states.is_cuda else conv1d_and_update_varlen
+        # [scratch] On CUDA with a paged cache, two Triton kernels convolve and update the states in place
+        if hidden_states.is_cuda and conv_state is not None and kwargs.get("read_index") is not None:
+            from ._triton_conv_varlen import conv1d_varlen_inplace
+
+            varlen_conv = conv1d_varlen_inplace
         out = varlen_conv(
             hidden_states[0],
             conv1d.weight.squeeze(1),
