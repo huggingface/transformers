@@ -4644,7 +4644,11 @@ class PreTrainedModel(
             elif checkpoint_files is not None:
                 merged_state_dict = {}
                 for ckpt_file in checkpoint_files:
-                    merged_state_dict.update(load_state_dict(ckpt_file, disable_mmap=load_config.disable_mmap))
+                    merged_state_dict.update(
+                        load_state_dict(
+                            ckpt_file, weights_only=load_config.weights_only, disable_mmap=load_config.disable_mmap
+                        )
+                    )
             else:
                 raise ValueError("Neither a state dict nor checkpoint files were found.")
 

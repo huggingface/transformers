@@ -601,6 +601,19 @@ class ModelUtilsTest(TestCasePlus):
 
         self.assertTrue(check_models_equal(model, model_loaded))
 
+    def test_model_from_pretrained_legacy_checkpoint_with_weights_only_false(self):
+        model = BaseModel(PreTrainedConfig())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.config.save_pretrained(tmp_dir)
+            torch.save(
+                model.state_dict(),
+                Path(tmp_dir) / "pytorch_model.bin",
+                _use_new_zipfile_serialization=False,
+            )
+            loaded = BaseModel.from_pretrained(tmp_dir, weights_only=False)
+
+        torch.testing.assert_close(loaded.state_dict(), model.state_dict())
+
     def test_model_manually_shared_disjointed_tensors_optimum(self):
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert")
         model = BertModel(config)
