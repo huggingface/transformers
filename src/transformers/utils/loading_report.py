@@ -16,7 +16,9 @@ import re
 import shutil
 import sys
 from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any
 
 from ..distributed.pipeline_parallel import PipelineStage
@@ -316,3 +318,50 @@ def log_state_dict_report(
         raise RuntimeError(
             "You set `ignore_mismatched_sizes` to `False`, thus raising an error. For details look at the above report!"
         )
+
+
+def summarize_collected(collected: dict[Any, dict[str, list[Any]]]) -> str:
+    """Compact shape/count summary of `component -> pattern -> tensors` (no tensor references retained)."""
+    parts = []
+    for component, pattern_tensors in collected.items():
+        entries = []
+        for pattern, tensors in pattern_tensors.items():
+            if hasattr(tensors, "shape"):
+                shape_info = f"{tuple(tensors.shape)}"
+            elif tensors and hasattr(tensors[0], "shape"):
+                shape_info = f"{len(tensors)}x{tuple(tensors[0].shape)}"
+            else:
+                shape_info = f"len={len(tensors)}"
+            entries.append(f"{pattern}[{shape_info}]")
+        parts.append(f"c{component}({', '.join(entries)})")
+    return " | ".join(parts)
+
+
+def trace_loading(func: Callable) -> Callable:
+    """Record lightweight loading/conversion traces on `self._trace` (no tensor refs; streamed at DEBUG)."""
+    func_name = getattr(func, "__name__", "")
+    trace_logger = logging.getLogger("transformers.core_model_loading")
+
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        if func_name == "add_tensor":
+            result = func(self, *args, **kwargs)
+            pattern, component = args[0], args[1]
+            idx = len(self.collected_tensors[component][pattern]) - 1
+            msg = f"add_tensor pattern={pattern!r} component={component!r} idx={idx}"
+            self._trace.append(msg)
+            if trace_logger.isEnabledFor(logging.DEBUG):
+                trace_logger.debug(f"[{self.__class__.__name__}] {msg}")
+            return result
+        if func_name == "_run_op":
+            op, collected = args[0], args[1]
+            before = summarize_collected(collected)
+            result = func(self, *args, **kwargs)
+            msg = f"{op!r}: {before} -> {summarize_collected(result)}"
+            self._trace.append(msg)
+            if trace_logger.isEnabledFor(logging.DEBUG):
+                trace_logger.debug(f"[{self.__class__.__name__}] {msg}")
+            return result
+        return func(self, *args, **kwargs)
+
+    return wrapper

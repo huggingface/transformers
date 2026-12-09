@@ -448,12 +448,13 @@ if matched_tp_pattern := tp_plan_alt.search(renamed_key):
 
 ## Quantization integration
 
-Quantization hooks into the loading pipeline in two ways, depending on whether the checkpoint is already quantized:
+Every quantized model loads through an [`HfQuantizer`] (or [`MixQuantizationQuantizer`], built by `AutoHfQuantizer.from_plan`, which maps module glob patterns to per-layer quantizers; checkpoint-native schemes like ModelOpt's `quantized_layers` are translated into a plan by `read_quantization_schema`). It hooks into both loading (`convert_and_load_state_dict_in_model`) and saving (`revert_weight_conversion`) at three points:
 
-- **Pre-quantized checkpoints**: The quantizer provides [`WeightConverter`] instances (via `get_weight_conversions()`) that deserialize quantized tensors. Checkpoint dtypes are preserved to avoid unwanted casts.
-- **On-the-fly quantization**: The quantizer provides a quantization operation that is applied after conversion ops, quantizing weights as they are loaded.
+- **Component peel (`rename_layer`)**: applies the layer's `checkpoint_renames` (e.g. FP8's `.scale` → `.weight_scale_inv`) and peels `serialized_names` into `(canonical_key, component_idx)` before any [`WeightRenaming`] or [`WeightConverter`] runs (e.g. `weight` → `0`, `weight_scale_inv` → `1`, `activation_scale` → `2`).
+- **3-level collection (`collected_tensors[component][pattern]`)**: a single model [`WeightConverter`] collects every component in parallel under its own dict entry, so structural ops (`MergeModulelist`, `Concatenate`, `Chunk`, `SplitModulelist`) run identically on weights and scales without cloning or mutating converter patterns.
+- **Ops (`weight_converter`) & emit (`resolve_key`)**: attaches the format's `QuantizationOp` (`dequantize` prepended before structural ops; `deserialize` / on-the-fly `quantize` appended after them; optional `serialize` on save). At emit time, `hf_quantizer.resolve_key(target_name, component)` maps each non-zero component back to its serialized name (e.g. `experts.gate_up_proj` + `1` → `experts.gate_up_proj_scale_inv`).
 
-The quantizer can also rewrite the entire conversion list at the end of [`get_model_conversion_mapping`] via `update_weight_conversions(...)` — for example, the FP8 dequantizer prepends a `Fp8Dequantize` op to every existing converter so per-block scales are applied *before* any expert-merge / concat ops flatten the per-expert structure.
+Checkpoint dtypes of pre-quantized tensors are preserved to avoid unwanted casts. See [Add a quantized format](./quantization/add_format) for how a format declares these.
 
 ## Fast and efficient model loading
 

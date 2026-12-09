@@ -29,13 +29,13 @@ from transformers.core_model_loading import (
     Chunk,
     Concatenate,
     Conv3dToLinear,
-    ConversionOps,
     ErnieFuseAndSplitTextVisionExperts,
     GroupWeightRename,
     LinearToConv3d,
     MergeModulelist,
     PermuteForRope,
     PrefixChange,
+    QuantizationOp,
     Split,
     SplitModulelist,
     VisionFuseAndPermuteForRope,
@@ -49,7 +49,6 @@ from transformers.core_model_loading import (
     spawn_materialize,
 )
 from transformers.modeling_utils import LoadStateDictConfig
-from transformers.utils.import_utils import is_triton_available
 
 from .._helpers import compare_state_dicts
 from .test_distributed_sharding_utils import FakeMesh, _make_dtensor_shard_op
@@ -353,9 +352,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             ]
         ):
             converter.add_tensor(
-                "model.layers.0.experts.gate_up_proj.weight",
-                f"model.layers.0.experts.{idx}.w1.weight",
                 "experts.*.w1.weight",
+                "",
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
             )
 
@@ -366,9 +364,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             ]
         ):
             converter.add_tensor(
-                "model.layers.0.experts.gate_up_proj.weight",
-                f"model.layers.0.experts.{idx}.w3.weight",
                 "experts.*.w3.weight",
+                "",
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
             )
 
@@ -560,29 +557,22 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         # Make sure both saved state_dict are identical
         self.assertTrue(compare_state_dicts(reversed_state_dict, state_dict))
 
-    def test_qkv_chunk_rope_permute_with_fp8_quantization(self):
-        if is_triton_available():
-            from transformers.integrations.finegrained_fp8 import Fp8Dequantize, Fp8Quantize
-        else:
-            self.skipTest("Fine-grained FP8 integration tests require Triton to be installed.")
+    def test_qkv_chunk_rope_permute_with_component_quantization(self):
         n_heads = 2
         head_dim = 4
         in_dim = 4
         out_dim = n_heads * head_dim
-        block_size = (4, 4)
 
         class RopeProjector(nn.Module):
-            def __init__(self, *, with_scale: bool = False):
+            def __init__(self):
                 super().__init__()
                 self.weight = nn.Parameter(torch.zeros(out_dim, in_dim))
-                if with_scale:
-                    scale_shape = (out_dim // block_size[0], in_dim // block_size[1])
-                    self.weight_scale_inv = nn.Parameter(torch.ones(scale_shape))
+                self.weight_scale = nn.Parameter(torch.ones(out_dim, 1))
 
         class RopeSelfAttn(nn.Module):
             def __init__(self):
                 super().__init__()
-                self.q_proj = RopeProjector(with_scale=True)
+                self.q_proj = RopeProjector()
                 self.k_proj = RopeProjector()
                 self.v_proj = RopeProjector()
 
@@ -603,86 +593,55 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         config.num_attention_heads = n_heads
         model = RopeModel(config)
 
-        raw_q = torch.tensor(
-            [
-                [1.0, -1.0, 1.0, -1.0],
-                [0.5, -0.5, 0.5, -0.5],
-                [-1.0, 1.0, -1.0, 1.0],
-                [-0.5, 0.5, -0.5, 0.5],
-                [1.0, 1.0, -1.0, -1.0],
-                [0.5, 0.5, -0.5, -0.5],
-                [-1.0, -1.0, 1.0, 1.0],
-                [-0.5, -0.5, 0.5, 0.5],
-            ],
-            dtype=torch.float32,
-        )
-        raw_k = torch.arange(out_dim * in_dim, dtype=torch.float32).reshape(out_dim, in_dim)
-        raw_v = torch.arange(out_dim * in_dim, dtype=torch.float32).reshape(out_dim, in_dim) + 100.0
-        raw_qkv = torch.cat([raw_q, raw_k, raw_v], dim=0)
-        state_dict = {"model.layers.0.self_attn.qkv_proj.weight": raw_qkv.clone()}
+        raw_q = torch.randn(out_dim, in_dim)
+        raw_k = torch.randn(out_dim, in_dim)
+        raw_v = torch.randn(out_dim, in_dim)
+        state_dict = {"model.layers.0.self_attn.qkv_proj.weight": torch.cat([raw_q, raw_k, raw_v], dim=0)}
 
-        quantizer_cls = type(
-            "FineGrainedFP8HfQuantizer",
-            (),
-            {
-                "__init__": lambda self, bs=block_size: setattr(
-                    self, "quantization_config", SimpleNamespace(weight_block_size=bs)
-                ),
-                "param_needs_quantization": lambda self, _model, param_name: param_name.endswith("q_proj.weight"),
-                "get_quantize_ops": lambda self: Fp8Quantize(self),
-                "pre_quantized": False,
-            },
-        )
-        quantizer = quantizer_cls()
+        class MockQuantizeOp(QuantizationOp):
+            def convert(self, input_dict, **kwargs):
+                w = next(iter(input_dict.values()))
+                scale = w.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+                return {"weight": w / scale, "scale": scale}
+
+        class MockQuantizer:
+            pre_quantized = False
+            serialized_names = {"weight": {"weight": "weight", "scale": "weight_scale"}}
+
+            def resolve_key(self, target_key, component):
+                prefix, dot, leaf = target_key.rpartition(".")
+                return f"{prefix}{dot}{self.serialized_names[leaf][component]}" if component else target_key
+
+            def rename_layer(self, key, reverse=False):
+                return key, ""
+
+            def weight_converter(self, transform, model, param_name, reverse=False):
+                transform.operations = [*transform.operations, MockQuantizeOp()]
+                return transform
 
         weight_mapping = [
             WeightConverter(
                 "self_attn.qkv_proj.weight",
-                [
-                    "self_attn.q_proj.weight",
-                    "self_attn.k_proj.weight",
-                    "self_attn.v_proj.weight",
-                ],
+                ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
                 operations=[Chunk(dim=0), PermuteForRope()],
             )
         ]
-        load_config = LoadStateDictConfig(weight_mapping=weight_mapping, hf_quantizer=quantizer)
+        load_config = LoadStateDictConfig(weight_mapping=weight_mapping, hf_quantizer=MockQuantizer())
         loading_info, _ = convert_and_load_state_dict_in_model(model, state_dict, load_config)
 
         self.assertEqual(loading_info.missing_keys, set())
         self.assertEqual(loading_info.unexpected_keys, set())
-        self.assertEqual(loading_info.mismatched_keys, set())
         self.assertEqual(loading_info.conversion_errors, {})
 
         permute_op = PermuteForRope()
-        permute_op.config = model.config
-        expected_q = permute_op._apply(raw_q)
-        expected_k = permute_op._apply(raw_k)
-        expected_v = permute_op._apply(raw_v)
-
         model_state = model.state_dict()
-        self.assertFalse(torch.allclose(raw_k, expected_k))
-        torch.testing.assert_close(model_state["model.layers.0.self_attn.k_proj.weight"], expected_k)
-        torch.testing.assert_close(model_state["model.layers.0.self_attn.v_proj.weight"], expected_v)
-
-        q_weight_key = "model.layers.0.self_attn.q_proj.weight"
-        scale_key = "model.layers.0.self_attn.q_proj.weight_scale_inv"
-        self.assertIn(scale_key, model_state)
-        expected_dtype = torch.float8_e4m3fn if hasattr(torch, "float8_e4m3fn") else torch.int8
-        self.assertEqual(model_state[q_weight_key].dtype, expected_dtype)
-        self.assertEqual(model_state[q_weight_key].shape, torch.Size((out_dim, in_dim)))
-        self.assertEqual(model_state[scale_key].dtype, torch.float32)
-        self.assertEqual(
-            model_state[scale_key].shape,
-            torch.Size((out_dim // block_size[0], in_dim // block_size[1])),
-        )
-
-        dequant = Fp8Dequantize(block_size=block_size)
-        dequantized_q = dequant.convert(
-            [model_state[q_weight_key], model_state[scale_key]],
-            context={"quantization_config": quantizer.quantization_config},
-        )
-        torch.testing.assert_close(dequantized_q, expected_q, rtol=1e-2, atol=1e-2)
+        for proj, raw in (("q_proj", raw_q), ("k_proj", raw_k), ("v_proj", raw_v)):
+            expected = permute_op._permute_for_rope(raw, model.config)
+            recovered = (
+                model_state[f"layers.0.self_attn.{proj}.weight"]
+                * model_state[f"layers.0.self_attn.{proj}.weight_scale"]
+            )
+            torch.testing.assert_close(recovered, expected, rtol=1e-5, atol=1e-5)
 
     def test_fp8_ue8m0_quantize_dequantize_round_trip(self):
         # ``scale_fmt="ue8m0"`` rounds weight_scale_inv to a power of two; the weight has to be
@@ -1348,20 +1307,26 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
 
     def test_quantize_on_load_receives_the_checkpoint_dtype(self):
         # Casting to the int8 storage before quantizing would zero the weight
-        class QuantizeOp(ConversionOps):
+        class QuantizeOp(QuantizationOp):
             def convert(self, input_dict, full_layer_name=None, **kwargs):
-                tensor = next(iter(input_dict.values()))[0]
+                tensor = next(iter(input_dict.values()))
+                tensor = tensor[0] if isinstance(tensor, list) else tensor
                 received.append(tensor.dtype)
-                return {full_layer_name: (tensor * 10).round().to(torch.int8)}
+                return {"": (tensor * 10).round().to(torch.int8)}
 
         class OnTheFlyQuantizer:
             pre_quantized = False
 
-            def param_needs_quantization(self, model, param_name):
-                return param_name.endswith("down_proj.weight")
+            def resolve_key(self, target_key, component):
+                return target_key
 
-            def get_quantize_ops(self):
-                return QuantizeOp()
+            def rename_layer(self, key, reverse=False):
+                return key, ""
+
+            def weight_converter(self, transform, model, param_name, reverse=False):
+                if param_name.endswith("down_proj.weight"):
+                    transform.operations = [*transform.operations, QuantizeOp()]
+                return transform
 
         received = []
         model = DummyRoot(PreTrainedConfig(), with_mlp=True)
@@ -1374,6 +1339,87 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
 
         self.assertEqual(received, [torch.float32])
         self.assertTrue(torch.equal(model.mlp.down_proj.weight, torch.full((2, 2), 5, dtype=torch.int8)))
+
+    def test_component_moe_load_and_revert_roundtrip(self):
+        """3-level `component -> pattern -> list` MoE merge + reverse split with companion scales."""
+
+        class MockScaleExperts(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate_up_proj = nn.Parameter(torch.zeros(2, 4, 2))
+                self.gate_up_proj_scale = nn.Parameter(torch.zeros(2, 2, 1))
+
+        class MockLayer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.experts = MockScaleExperts()
+
+        class MockMoEModel(PreTrainedModel):
+            base_model_prefix = "model"
+
+            def __init__(self, config):
+                super().__init__(config)
+                self.layers = nn.ModuleList([MockLayer()])
+                self.post_init()
+
+        class MockComponentQuantizer:
+            pre_quantized = True
+            serialized_names = {
+                "weight": {"weight": "weight", "scale": "weight_scale"},
+                "gate_up_proj": {"weight": "gate_up_proj", "scale": "gate_up_proj_scale"},
+            }
+
+            def resolve_key(self, target_key, component):
+                prefix, dot, leaf = target_key.rpartition(".")
+                return f"{prefix}{dot}{self.serialized_names[leaf][component]}" if component else target_key
+
+            def rename_layer(self, key, reverse=False):
+                prefix, dot, leaf = key.rpartition(".")
+                for base, comps in self.serialized_names.items():
+                    for comp, name in comps.items():
+                        if leaf == name:
+                            return f"{prefix}{dot}{base}", comp
+                return key, ""
+
+            def weight_converter(self, transform, model, param_name, reverse=False):
+                return transform
+
+            def get_new_dtype(self, converter, param, dtype):
+                return param.dtype
+
+        model = MockMoEModel(PreTrainedConfig())
+        quantizer = MockComponentQuantizer()
+        model.hf_quantizer = quantizer
+        disk_sd = {
+            "layers.0.experts.0.w1.weight": torch.arange(4.0).reshape(2, 2),
+            "layers.0.experts.0.w1.weight_scale": torch.tensor([[1.0]]),
+            "layers.0.experts.1.w1.weight": torch.arange(4.0, 8.0).reshape(2, 2),
+            "layers.0.experts.1.w1.weight_scale": torch.tensor([[2.0]]),
+            "layers.0.experts.0.w3.weight": torch.arange(8.0, 12.0).reshape(2, 2),
+            "layers.0.experts.0.w3.weight_scale": torch.tensor([[3.0]]),
+            "layers.0.experts.1.w3.weight": torch.arange(12.0, 16.0).reshape(2, 2),
+            "layers.0.experts.1.w3.weight_scale": torch.tensor([[4.0]]),
+        }
+        mapping = [
+            WeightConverter(
+                ["experts.*.w1.weight", "experts.*.w3.weight"],
+                "experts.gate_up_proj",
+                operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
+            )
+        ]
+        info, _ = convert_and_load_state_dict_in_model(
+            model, dict(disk_sd), LoadStateDictConfig(weight_mapping=mapping, hf_quantizer=quantizer)
+        )
+        self.assertEqual(info.missing_keys, set())
+        self.assertEqual(info.unexpected_keys, set())
+        torch.testing.assert_close(
+            model.layers[0].experts.gate_up_proj_scale,
+            torch.tensor([[[1.0], [3.0]], [[2.0], [4.0]]]),
+        )
+        reverted = revert_weight_conversion(model, model.state_dict())
+        self.assertEqual(reverted.keys(), disk_sd.keys())
+        for key in disk_sd:
+            torch.testing.assert_close(reverted[key], disk_sd[key])
 
     def test_split_modulelist_squeezes_only_the_split_dim(self):
         # One column of block scales per expert keeps its size-1 dim

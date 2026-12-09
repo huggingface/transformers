@@ -34,7 +34,7 @@ from .distributed.sharding_utils import DtensorShardOperation, _dtensor_from_loc
 from .distributed.utils import is_dtensor
 from .integrations.accelerate import get_device, offload_weight
 from .utils import is_env_variable_true
-from .utils.loading_report import LoadStateDictInfo
+from .utils.loading_report import LoadStateDictInfo, trace_loading
 from .utils.logging import get_logger, tqdm
 
 
@@ -102,6 +102,57 @@ class ConversionOps(ABC):
         raise NotImplementedError
 
 
+class QuantizationOp(ConversionOps):
+    """Base class for quantization ops acting across components (`{component: {pattern: tensors}}`).
+
+    `apply(...)` zips matching components per `(pattern, index)` and calls `convert(...)` on
+    `{component: tensor}`, always writing back to `{component: {pattern: [tensor]}}`.
+    Final parameter names are produced at emit time by re-applying `hf_quantizer.resolve_key`.
+    """
+
+    def __init__(self, hf_quantizer: Any = None):
+        self.hf_quantizer: Any = hf_quantizer
+
+    def convert(self, input_dict: dict[Any, Any], full_layer_name: str = "", **kwargs) -> dict[Any, torch.Tensor]:
+        return {component: (value[0] if isinstance(value, list) else value) for component, value in input_dict.items()}
+
+    def apply(
+        self,
+        collected: dict[Any, dict[str, Any]],
+        prefix: str,
+        suffix: str,
+        layer_name: str,
+        **common_kwargs,
+    ) -> dict[Any, dict[str, list[torch.Tensor]]]:
+        """Run `self.convert` across components for each `(pattern, index)` in `collected`."""
+        patterns = list(dict.fromkeys(pattern for mapping in collected.values() for pattern in mapping))
+        output: dict[Any, dict[str, list[torch.Tensor]]] = defaultdict(lambda: defaultdict(list))
+
+        for pattern in patterns:
+            per_component = {}
+            for component, mapping in collected.items():
+                if pattern in mapping:
+                    value = mapping[pattern]
+                    per_component[component] = value if isinstance(value, list) else [value]
+            num_items = max((len(tensors) for tensors in per_component.values()), default=0)
+
+            for index in range(num_items):
+                component_slice = {
+                    component: tensors[index] for component, tensors in per_component.items() if index < len(tensors)
+                }
+                full_layer_name = f"{prefix}{pattern.replace('*', str(index))}{suffix}"
+                converted = self.convert(
+                    input_dict=component_slice,
+                    full_layer_name=full_layer_name,
+                    target_layer_name=layer_name,
+                    **common_kwargs,
+                )
+                for output_component, value in converted.items():
+                    tensor = value[0] if isinstance(value, list) else value
+                    output[output_component][pattern].append(tensor)
+        return output
+
+
 class _IdentityOp(ConversionOps):
     """Pass-through reverse op for dequantize operations.
 
@@ -111,6 +162,10 @@ class _IdentityOp(ConversionOps):
 
     def convert(self, input_dict: dict[str, Any], **kwargs) -> dict[str, Any]:
         return input_dict
+
+    @property
+    def reverse_op(self) -> ConversionOps:
+        return _IdentityOp()
 
 
 class Chunk(ConversionOps):
@@ -202,9 +257,7 @@ class Concatenate(ConversionOps):
     ) -> dict[str, torch.Tensor]:
         target_pattern = self.get_target_pattern(target_patterns)
         all_tensors = []
-        # Very important to keep the relative order of the source patterns here, so we iterate over them not the
-        # input directly as it's unordered! Skip patterns that prior ops in the chain (e.g. `Fp8Dequantize`)
-        # have already consumed and dropped from `input_dict`.
+
         for source_pattern in source_patterns:
             if source_pattern not in input_dict:
                 continue
@@ -274,33 +327,16 @@ class MergeModulelist(ConversionOps):
         target_patterns: list[str],
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        input_size = len(input_dict)
+        single_mapping = len(source_patterns) == 1 and len(target_patterns) == 1
         merged: dict[str, torch.Tensor] = {}
         for source_pattern in list(input_dict.keys()):
-            # Immediately free the input dict, so that we do not keep many copies simultaneously - otherwise we have to
-            # wait for this function to return to be able to clean-up, and if the size of the input_dict is larger than 1
-            # (such as the MoEs' gate_proj/up_proj merging), we are wasting quite some memory
             tensors = input_dict.pop(source_pattern)
-            target_pattern = self.get_target_pattern(input_size, source_pattern, target_patterns)
-            # CompressedTensorsDequantize pre-allocates a stacked tensor to avoid holding N individual
-            # decompressed tensors simultaneously.  Pass it through to skip the redundant copy
-            # that torch.stack would otherwise make.
+            target_pattern = target_patterns[0] if single_mapping else source_pattern
             if isinstance(tensors, torch.Tensor):
                 merged[target_pattern] = tensors
             else:
                 merged[target_pattern] = torch.stack(tensors, dim=self.dim)
         return merged
-
-    def get_target_pattern(self, input_size: int, source_pattern: str, target_patterns: list[str]) -> str:
-        # Here it's a single operation, so we use the target
-        if input_size == 1:
-            if len(target_patterns) == 1:
-                return target_patterns[0]
-            else:
-                raise ValueError("Undefined Operation encountered!")
-        #  Here it's the first operation in a chain, so we use the source as they were replaced before in the chain
-        else:
-            return source_pattern
 
     @property
     def reverse_op(self) -> ConversionOps:
@@ -317,29 +353,17 @@ class SplitModulelist(ConversionOps):
     def convert(
         self, input_dict: dict[str, torch.Tensor], source_patterns: list[str], target_patterns: list[str], **kwargs
     ) -> dict[str, torch.Tensor]:
+        single_mapping = len(source_patterns) == 1 and len(target_patterns) == 1
         all_tensors = {}
         for source_pattern, tensors in input_dict.items():
             tensor = tensors[0] if isinstance(tensors, list) else tensors
-            # We split in the number of tensors present in the given dim
             sizes = tensor.size(self.dim)
-            targets = self.get_target_patterns(input_dict, source_pattern, target_patterns, sizes)
+            pattern = target_patterns[0] if single_mapping else source_pattern
+            targets = [pattern.replace("*", f"{i}") for i in range(sizes)]
             chunks = torch.chunk(tensor, sizes, dim=self.dim)
             # Squeeze only the split dim, so a tensor keeps its own size-1 dims
             all_tensors.update({target: chunk.squeeze(self.dim) for target, chunk in zip(targets, chunks)})
         return all_tensors
-
-    def get_target_patterns(
-        self, input_dict: dict, source_pattern: str, target_patterns: list[str], sizes: int
-    ) -> list[str]:
-        # Here it's a single operation, so we use the target
-        if len(input_dict) == 1:
-            if len(target_patterns) == 1:
-                return [target_patterns[0].replace("*", f"{i}") for i in range(sizes)]
-            else:
-                raise ValueError("Undefined Operation encountered!")
-        # Here it's the last operation in a chain, so we use the source as they were replaced before in the chain
-        else:
-            return [source_pattern.replace("*", f"{i}") for i in range(sizes)]
 
     @property
     def reverse_op(self) -> ConversionOps:
@@ -773,10 +797,6 @@ class Inkling2LoopDequantizeExperts(ConversionOps):
     r"""
     Temporary op that dequantizes the NVFP4 and MXFP8 expert weights of the original Inkling2Loop checkpoints to the
     dtype of the model param, until these formats can be loaded quantized.
-
-    - NVFP4 (`amax` present): two E2M1 codes per byte (even element in the low nibble), one float8 scale per 16 values
-      and a per-expert factor `amax / outer_scale_denominator`.
-    - MXFP8: float8 values with one power-of-two scale `2 ** (scale - 127)` per 32 values.
     """
 
     E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
@@ -789,7 +809,6 @@ class Inkling2LoopDequantizeExperts(ConversionOps):
             return {target_patterns[0]: next(iter(tensors.values()))}
         weight, scale, amax, denominator = (tensors.get(pattern) for pattern in source_patterns)
 
-        # Without a quantizer, the loader casts all sources to the param dtype, but don't rely on it
         try:
             dtype = model.get_parameter(full_layer_name).dtype
         except (AttributeError, TypeError):
@@ -934,15 +953,13 @@ class WeightTransform:
         "source_patterns",
         "target_patterns",
         "compiled_sources",
-        "distributed_operation",
-        "quantization_operation",
         "collected_tensors",
-        "layer_targets",
         "_original_source_patterns",
         "_original_target_patterns",
         "_was_used",
         "scope_prefix",
         "base_model_prefix",
+        "_trace",
     )
 
     def __init__(self, source_patterns: str | list[str], target_patterns: str | list[str]):
@@ -952,11 +969,9 @@ class WeightTransform:
         self._original_source_patterns = self.source_patterns.copy()
         self._original_target_patterns = self.target_patterns.copy()
 
-        # Init fields that will be used during conversion
-        self.distributed_operation: Any = None
-        self.quantization_operation: ConversionOps | None = None
-        self.collected_tensors: dict[str, list[Future]] = defaultdict(list)
-        self.layer_targets: dict[str, set[str]] = defaultdict(set)
+        # 3-level container: component -> pattern -> list[Future | Tensor]
+        self.collected_tensors: dict[Any, dict[str, list[Future]]] = defaultdict(lambda: defaultdict(list))
+        self._trace: list[str] = []
 
         # Flag to notice if the Transform was used
         self._was_used = False
@@ -1010,9 +1025,13 @@ class WeightTransform:
         for i, source_pattern in sorted(enumerate(self.source_patterns), key=lambda item: -len(item[1])):
             group_name = f"g{i}"
             pattern = source_pattern.replace("*.", r".*\.")
-            # A pattern ends on a name boundary: `weight` matches `q_proj.weight`, not `q_proj.weight_scale_inv`.
-            # One ending with `_` is the start of a name, e.g. `hc_` for `hc_fn`
-            if re.search(r"[a-zA-Z0-9]$", pattern):
+            # `gate` matches `*.gate`, not `*.gate_*`
+            # `gate` in a WeightConverter matches `*.gate`, not `*.gate_*` nor `*.gate.weight`
+            # `gate_up_proj.weight` matches `gate_up_proj.weight` but also `gate_up_proj.weight_scale_inv`
+            # `gate_` matches `gate_*`
+            if isinstance(self, WeightConverter) and re.fullmatch(r"\w+", pattern):
+                pattern = rf"(?<![^.]){pattern}$"
+            elif re.search(r"[a-zA-Z0-9]$", pattern):
                 pattern += r"(?!\w)"
             branches.append(f"(?P<{group_name}>{pattern})")
         self.compiled_sources = re.compile("|".join(branches))
@@ -1031,9 +1050,12 @@ class WeightTransform:
                 value = [value]
         object.__setattr__(self, name, value)
 
-    def add_tensor(self, target_key: str, source_key: str, source_pattern: str, future: Future):
-        self.collected_tensors[source_pattern].append(future)
-        self.layer_targets[target_key].add(source_key)
+    def next_tensor_idx(self, pattern: str, component: str = "") -> int:
+        return len(self.collected_tensors[component][pattern])
+
+    @trace_loading
+    def add_tensor(self, pattern: str, component: str, future: Future):
+        self.collected_tensors[component][pattern].append(future)
 
     def _scoped_match(self, source_key: str) -> tuple[str | None, str, re.Match[str]] | None:
         """
@@ -1101,16 +1123,9 @@ class WeightTransform:
 
     def reverse_transform(self) -> WeightTransform:
         """Reverse the current `WeightTransform` instance, to be able to save with the opposite weight transformations."""
-        # TODO: check this and relax when quantizer have `reverse_op`
-        if self.quantization_operation is not None:
-            raise ValueError("Cannot reverse the transform with TP or quantization")
-
         kwargs = {}
-        # Add the reverse ops if applicable (it needs to be provided at __init__)
         if hasattr(self, "operations"):
-            # All reverse ops, in reverse order
             kwargs["operations"] = [op.reverse_op for op in self.operations[::-1]]
-
         return self.copy(self._original_target_patterns, self._original_source_patterns, **kwargs)
 
     def copy(self, source_patterns, target_patterns, **kwargs) -> WeightTransform:
@@ -1119,33 +1134,35 @@ class WeightTransform:
         copy.scope_prefix, copy.base_model_prefix = self.scope_prefix, self.base_model_prefix
         return copy
 
-    def materialize_tensors(self) -> dict[str, list[torch.Tensor]]:
+    def materialize_tensors(self) -> dict[Any, dict[str, list[torch.Tensor]]]:
         """
-        Materialize all the tensors that were saved in `self.collected_tensors`. This function removes them from the
-        internal attribute to avoid keeping them in memory during the different `self.convert` operations, and return
-        a new dictionary (otherwise we use more memory than needed during loading).
+        Materialize all tensors collected in `self.collected_tensors` (`component -> pattern -> list[Future | Callable | Tensor]`).
+        Entries are popped from `self.collected_tensors` as they are materialized so references are freed early during
+        conversion rather than held for the entire `convert` pass.
 
-        We basically have 3 cases here:
-        - async loading (default): the tensors are Future instances that we need to wait for
-        - sync loading: the tensors are Callable, we need to call the Callable to actually load them from disk
-        - saving: the tensors are already torch.Tensor instances (the existing model weights)
+        Three input cases are handled:
+        - async loading (default): entries are `Future` objects resolved via `.result()` (dropping `None` shards
+          skipped by EP/TP `DtensorShardOperation`)
+        - sync loading: entries are deferred callables invoked via `loader()` (dropping `None` shards)
+        - saving (`revert_weight_conversion`): entries are already `torch.Tensor` instances from `model.state_dict()`
         """
-        collected_tensors = {}
-        for key in list(self.collected_tensors.keys()):
-            # Remove from internal attribute
-            tensors = self.collected_tensors.pop(key)
-            # Async loading
-            if isinstance(tensors[0], Future):
-                tensors = [future.result() for future in tensors if future.result() is not None]
-            # Sync loading
-            elif callable(tensors[0]):
-                tensors = [func() for func in tensors]
-                # Some may be None for some distributed setups
-                tensors = [tensor for tensor in tensors if tensor is not None]
-            # Add them to the new dictionary
-            collected_tensors[key] = tensors
-
-        return collected_tensors
+        collected: dict[Any, dict[str, list[torch.Tensor]]] = {}
+        for component in list(self.collected_tensors.keys()):
+            pattern_tensors = self.collected_tensors.pop(component)
+            materialized_patterns: dict[str, list[torch.Tensor]] = {}
+            for pattern in list(pattern_tensors.keys()):
+                tensors = pattern_tensors.pop(pattern)
+                if not tensors:
+                    continue
+                if isinstance(tensors[0], Future):
+                    tensors = [res for future in tensors if (res := future.result()) is not None]
+                elif callable(tensors[0]):
+                    tensors = [res for loader in tensors if (res := loader()) is not None]
+                if tensors:
+                    materialized_patterns[pattern] = tensors
+            if materialized_patterns:
+                collected[component] = materialized_patterns
+        return collected
 
     def was_used(self) -> bool:
         """
@@ -1169,33 +1186,12 @@ class WeightRenaming(WeightTransform):
         layer_name: str,
         model=None,
         config=None,
-        hf_quantizer=None,
         loading_info: LoadStateDictInfo | None = None,
+        rename_component: Callable[[str, str], str] | None = None,
     ):
-        # Collect the tensors here - we use a new dictionary to avoid keeping them in memory in the internal
-        # attribute during the whole process
-        collected_tensors = self.materialize_tensors()
-
-        # Perform renaming op (for a simple WeightRenaming, `self.source_patterns` and `self.target_patterns` can
-        # only be of length 1, and are actually the full key names - we also have only 1 single related tensor)
-        target_key = self.target_patterns[0]
-        collected_tensors = {target_key: collected_tensors[self.source_patterns[0]]}
-
-        if hf_quantizer is not None and self.quantization_operation is not None:
-            with log_conversion_errors(
-                layer_name, loading_info, (len(collected_tensors), layer_name), self.quantization_operation
-            ):
-                collected_tensors = self.quantization_operation.convert(
-                    collected_tensors,
-                    source_patterns=self.source_patterns,
-                    target_patterns=self.target_patterns,
-                    full_layer_name=target_key,
-                    model=model,
-                    config=config,
-                    missing_keys=loading_info.missing_keys if loading_info else None,
-                )
-
-        return collected_tensors
+        collected = self.materialize_tensors()
+        pattern_tensors = next(iter(collected.values()))
+        return {self.target_patterns[0]: pattern_tensors[self.source_patterns[0]][0]}
 
 
 class GroupWeightRename(WeightRenaming):
@@ -1329,10 +1325,6 @@ class PrefixChange(WeightRenaming):
 
     def reverse_transform(self) -> WeightTransform:
         """Reverse the current `WeightTransform` instance, to be able to save with the opposite weight transformations."""
-        # TODO: check this and relax when quantizer have `reverse_op`
-        if self.quantization_operation is not None:
-            raise ValueError("Cannot reverse the transform with TP or quantization")
-
         # Only one of the 2 can ever be used, so 1 is always None
         result = PrefixChange(
             prefix_to_add=self.prefix_to_remove, prefix_to_remove=self.prefix_to_add, model_prefix=self.model_prefix
@@ -1390,67 +1382,97 @@ class WeightConverter(WeightTransform):
                 raise ValueError(
                     f"source keys={self.source_patterns}, target_patterns={self.target_patterns} but you can only have one to many, one to one or many to one."
                 )
-        if not self.operations:
-            raise ValueError("WeightConverter requires at least one operation.")
+        # if not self.operations:
+        #     raise ValueError("WeightConverter requires at least one operation.")
 
     def copy(self, source_patterns, target_patterns, **kwargs) -> WeightConverter:
         # a quantizer copies a converter for its scales, which must convert on cpu too
         kwargs.setdefault("force_cpu", self.force_cpu)
         return super().copy(source_patterns, target_patterns, **kwargs)
 
+    @trace_loading
+    def _run_op(
+        self,
+        op: ConversionOps,
+        collected: dict[Any, dict[str, Any]],
+        prefix: str,
+        suffix: str,
+        layer_name: str,
+        model=None,
+        config=None,
+        loading_info: LoadStateDictInfo | None = None,
+    ) -> dict[Any, dict[str, Any]]:
+        """Apply one op to `collected` (`component -> pattern -> tensors`).
+
+        - `QuantizationOp`: acts across components for each `(pattern, index)` via `op.apply(...)`.
+        - All other ops: run unchanged on each component's `{pattern: tensors}` dict.
+        """
+        common = {
+            "source_patterns": self.source_patterns,
+            "target_patterns": self.target_patterns,
+            "model": model,
+            "config": config,
+            "missing_keys": loading_info.missing_keys if loading_info else None,
+        }
+        if isinstance(op, QuantizationOp):
+            return op.apply(collected, prefix=prefix, suffix=suffix, layer_name=layer_name, **common)
+
+        updated: dict[Any, dict[str, Any]] = {}
+        for component, pattern_tensors in collected.items():
+            updated[component] = op.convert(input_dict=pattern_tensors, full_layer_name=layer_name, **common)
+        return updated
+
     def convert(
         self,
         layer_name: str,
         model=None,
         config=None,
-        hf_quantizer=None,
         loading_info: LoadStateDictInfo | None = None,
+        rename_component: Callable[[str, str], str] | None = None,
     ):
-        # Collect the tensors here - we use a new dictionary to avoid keeping them in memory in the internal
-        # attribute during the whole process
-        collected_tensors = self.materialize_tensors()
+        """
+        Materialize `self.collected_tensors`, run every op in `self.operations`, and emit `{full_param_name: tensor}`.
+
+        - `(prefix, suffix)` are extracted once from `layer_name` against `self.target_patterns[0]`.
+        - Structural ops run independently on each component's `{pattern: tensors}` dict.
+        - `QuantizationOp` subclasses act across components per `(pattern, index)` via `op.apply(...)`.
+        - Final emit reattaches `(prefix, suffix)` and calls `rename_component(output_name, component)` for any
+          non-empty component (e.g. `hf_quantizer.resolve_key` turning `gate_up_proj` + `"scale"` into
+          `gate_up_proj_scale_inv`).
+        """
+        collected = self.materialize_tensors()
+
+        full_name = layer_name.replace("*.", "0.")
+        first_target = self.target_patterns[0].replace("*.", "0.")
+        if first_target in full_name:
+            prefix, _, suffix = full_name.partition(first_target)
+        else:
+            prefix, suffix = "", ""
 
         for op in self.operations:
-            with log_conversion_errors(layer_name, loading_info, (len(collected_tensors), layer_name), op):
-                collected_tensors = op.convert(
-                    collected_tensors,
-                    source_patterns=self.source_patterns,
-                    target_patterns=self.target_patterns,
-                    # Additional kwargs, usually not used
-                    full_layer_name=layer_name,
-                    model=model,
-                    config=config,
-                    missing_keys=loading_info.missing_keys if loading_info else None,
+            with log_conversion_errors(layer_name, loading_info, (len(collected), layer_name), op, trace=self._trace):
+                collected = self._run_op(
+                    op, collected, prefix, suffix, layer_name, model=model, config=config, loading_info=loading_info
                 )
 
-        # Tensors are returned from ops with the target patterns, we need to expand them to full name.
-        # This means we need to grab the prefix and suffix to add to every target key
-        full_name = layer_name
-        if "*." in layer_name:
-            full_name = layer_name.replace("*.", "0.")
-
-        try:
-            prefix, _, suffix = next(full_name.partition(k) for k in collected_tensors.keys() if k in full_name)
-            # Rename the tensors
-            collected_tensors = {prefix + k + suffix: v for k, v in collected_tensors.items()}
-        # some quantizers need to already rename in `convert` as they cannot only rely on prefix and suffix
-        except StopIteration:
-            pass
-
-        if hf_quantizer is not None and self.quantization_operation is not None:
-            with log_conversion_errors(
-                layer_name, loading_info, (len(collected_tensors), layer_name), self.quantization_operation
-            ):
-                collected_tensors = self.quantization_operation.convert(
-                    collected_tensors,
-                    source_patterns=self.source_patterns,
-                    target_patterns=self.target_patterns,
-                    full_layer_name=layer_name,
-                    config=config,
-                    model=model,
-                    missing_keys=loading_info.missing_keys if loading_info else None,
-                )
-        return collected_tensors
+        output: dict[str, torch.Tensor] = {}
+        for component, pattern_tensors in collected.items():
+            for pattern, value in pattern_tensors.items():
+                tensor = value[0] if isinstance(value, list) else value
+                if not self.operations and pattern in self.source_patterns and len(self.target_patterns) == 1:
+                    pattern = self.target_patterns[0]
+                if prefix and pattern.startswith(prefix):
+                    output_name = pattern
+                else:
+                    output_name = f"{prefix}{pattern}{suffix}"
+                if component:
+                    if rename_component is None:
+                        raise ValueError(
+                            f"Cannot resolve non-empty component {component!r} for {output_name!r} without `rename_component`."
+                        )
+                    output_name = rename_component(output_name, component)
+                output[output_name] = tensor
+        return output
 
 
 # For I/O bound operations (i.e. here reading files), it is better to have fewer threads, e.g. 4 is a good default.
@@ -1522,14 +1544,18 @@ def log_conversion_errors(
     loading_info: LoadStateDictInfo | None,
     extras: Any = None,
     op: list[ConversionOps] | ConversionOps | None = None,
+    trace: list[str] | None = None,
 ):
     """Catch all exceptions during `convert` calls, and log the errors for later. Re-raise a `SkipParameters` exception
     that will be caught later to skip the parameters that raised the original Exception."""
     try:
         yield
     except Exception as e:
+        trace_block = "\nTrace:\n  " + "\n  ".join(trace) if trace else ""
         # During reverse mapping, we do not log and skip errors
         if loading_info is None:
+            if trace_block:
+                logger.error(f"Reverse conversion failed for {first_target_key}:{trace_block}")
             raise e
 
         def _format_op_name(curr_op: list[ConversionOps] | ConversionOps | None) -> str | None:
@@ -1549,17 +1575,17 @@ def log_conversion_errors(
             length, target_keys = extras
             descriptor = f"{op_name} " if op_name else ""
             loading_info.conversion_errors[first_target_key] = (
-                f"{tb_str}{e}\nError: {descriptor}on tensors destined for {target_keys}. Ckpt contains: {length}"
+                f"{tb_str}{e}\nError: {descriptor}on tensors destined for {target_keys}. Ckpt contains: {length}{trace_block}"
             )
         elif isinstance(extras, str):
             suffix = f" via {op_name}" if op_name else ""
             loading_info.conversion_errors[first_target_key] = (
-                f"{tb_str}{e}\nError{suffix} when processing parameter {extras}"
+                f"{tb_str}{e}\nError{suffix} when processing parameter {extras}{trace_block}"
             )
         elif extras is None and op_name:
-            loading_info.conversion_errors[first_target_key] = f"{op_name}: {e}"
+            loading_info.conversion_errors[first_target_key] = f"{op_name}: {e}{trace_block}"
         else:
-            loading_info.conversion_errors[first_target_key] = f"{extras} |Error: {e}"
+            loading_info.conversion_errors[first_target_key] = f"{extras} |Error: {e}{trace_block}"
 
         # Raise a specific Exception that we can catch easily
         raise SkipParameters()
@@ -1627,8 +1653,8 @@ def offload_and_maybe_resave_param(
     `disk_offload_index` for this given param."""
     # We need to remove from missing keys
     loading_info.missing_keys.discard(target_name)
-    # If not already offloaded, or if we applied any special Operation except Renaming, we need to re-save
-    if target_name not in disk_offload_index or isinstance(applied_ops, WeightConverter):
+    # If not already offloaded, or if a converter actually has operations to apply, we need to re-save
+    if target_name not in disk_offload_index or (isinstance(applied_ops, WeightConverter) and applied_ops.operations):
         disk_offload_index = offload_weight(param, target_name, disk_offload_folder, disk_offload_index)
     return disk_offload_index
 
@@ -1753,90 +1779,127 @@ def convert_and_load_state_dict_in_model(
     disk_offload_index: dict | None = None,
 ):
     r"""
-    We build a mapping from the keys obtained by renaming each of the checkpoint keys according to the weight_mapping rules.
-    Then we load the tensors into the model, applying any conversion operations as needed.
+    Convert and load a checkpoint `state_dict` into `model` according to `load_config.weight_mapping` and
+    `load_config.hf_quantizer`.
 
-    The `param_name_to_load` will look like this:
-    {
-        "model.layers.0.attention.q.weight": # Notice here there is only the first key of the target keys
-            WeightConverter(
-                source_patterns=["qkv"],
-                target_patterns=["q", "k","v"],
-                operations=[Chunk(dim=0, chunks=3)]),
-                collected_tensors={
-                    "qkv": [Future]},
-                layer_targets={
-                    "model.layers.0.attention.q.weight": {"model.layers.0.attention.qkv.weight"},
-                    "model.layers.0.attention.k.weight": {"model.layers.0.attention.qkv.weight"},
-                    "model.layers.0.attention.v.weight": {"model.layers.0.attention.qkv.weight"},
-                }
-            ),
-        ...
-    }
+    ### Pre-computed lookup tables
 
-    We make sure that the keys are the full keys. The only "nit" here is that 1 key can map to multiple target keys (e.g. qkv -> q, k, v).
-    In that case the weight converter will take care of doing the appropriate renaming.
+    Before iterating over `state_dict` (sorted by `dot_natural_key` so `experts.2` precedes `experts.11`), we build:
+    - `pattern_to_converter`: maps each converter's `source_patterns` entry to its template `WeightConverter`:
+      ```python
+      pattern_to_converter = {
+          ".experts.*.w1.weight": WeightConverter([".experts.*.w1.weight", ".experts.*.w3.weight"], ".experts.gate_up_proj", ...),
+          ".experts.*.w3.weight": WeightConverter([".experts.*.w1.weight", ".experts.*.w3.weight"], ".experts.gate_up_proj", ...),
+          "qkv_proj":             WeightConverter(["qkv_proj"], ["q_proj", "k_proj", "v_proj"], [Chunk(dim=0)]),
+      }
+      ```
+    - `dtype_policy_alt` / `dtype_policy_by_group_name` (when `dtype_plan` is set): built via `build_glob_alternation`:
+      ```python
+      # dtype_plan = {"*.router.*": torch.float32, "*.norm*": torch.float32}
+      dtype_policy_alt           = re.compile(r"(?P<g0>.*\.router\..*)|(?P<g1>.*\.norm.*)")
+      dtype_policy_by_group_name = {"g0": "*.router.*", "g1": "*.norm*"}
+      ```
+    - `param_name_to_load`: maps the canonical target key (`renamed_key`, always the first target pattern for 1-to-many
+      converters, with full layer prefix/suffix) to a per-layer `WeightConverter` instance holding its 3-level
+      `collected_tensors` (`component -> pattern -> list[Future | Tensor]`):
+      ```python
+      param_name_to_load = {
+          # 1-to-many (qkv -> q, k, v): indexed under the first target key (`q_proj`)
+          "model.layers.0.self_attn.q_proj.weight": WeightConverter(
+              source_patterns=["qkv_proj"],
+              target_patterns=["q_proj", "k_proj", "v_proj"],
+              operations=[Chunk(dim=0)],
+              collected_tensors={
+                  0: {"qkv_proj": [Future]},
+              },
+          ),
+          # Many-to-one quantized MoE (Mixtral FP8, keep quantized): one converter collects both weights (0) and scales (1)
+          "model.layers.0.mlp.experts.gate_up_proj": WeightConverter(
+              source_patterns=[".experts.*.w1.weight", ".experts.*.w3.weight"],
+              target_patterns=[".experts.gate_up_proj"],
+              operations=[MergeModulelist(dim=0), Concatenate(dim=1), Fp8Deserialize(hf_quantizer)],
+              collected_tensors={
+                  0: {
+                      ".experts.*.w1.weight": [Future_e0, ..., Future_e7],
+                      ".experts.*.w3.weight": [Future_e0, ..., Future_e7],
+                  },
+                  1: {
+                      ".experts.*.w1.weight": [Future_s0, ..., Future_s7],
+                      ".experts.*.w3.weight": [Future_s0, ..., Future_s7],
+                  },
+              },
+          ),
+      }
+      ```
 
-    For example for:
-    ```python
-    WeightConverter(
-        source_patterns=["mlp.experts.*.gate_proj.weight","mlp.experts.*.up_proj.weight"],
-        target_patterns="mlp.experts.gate_up_proj",
-        operations=[MergeModulelist(dim=0), Concatenate(dim=1)],
-    )
-    ```
-    we would have the following collected tensors:
-    ```python
-    collected_tensors = {
-        "mlp.experts.*.gate_proj.weight": [Future, Future, Future, Future, Future, Future, Future, Future],
-        "mlp.experts.*.up_proj.weight": [Future, Future, Future, Future, Future, Future, Future, Future],
-    }
-    ```
-    The first op, `MergeModulelist`, would stack the 8 tensors of each source but will not "rename" them into the fused target name.
-    The second op, `Concatenate`, would then rename the fused tensor into the final target name.
+    ### Per-key ingestion (Steps 1–3)
 
-    If we want to split `qkv` we would have:
-    ```python
-    collected_tensors = {
-        "attention.qkv.weight": [Future], # here its the full SOURCE keys.
-    }
-    ```
-    The `Chunk` operation would then split the single tensor into 3 and rename them accordingly and update the collected tensors to:
-    ```python
-    realized_values = {
-        "attention.q.weight": [Tensor],
-        "attention.k.weight": [Tensor],
-        "attention.v.weight": [Tensor],
-    }
-    ```
+    For each `(original_key, tensor)` in `state_dict`:
 
-    Now that this is done, we can quantize / dequantize accordingly the collected_tensors.
+    1. **Quantizer rename (`hf_quantizer.rename_layer`)**:
+       Peels serialized companion suffixes via the quantizer's pre-compiled `serialized_names` alternation (and
+       `checkpoint_renames` such as `.scale -> .weight_scale_inv`), returning `(key, component)`:
+       ```python
+       # "model.layers.0.block_sparse_moe.experts.2.w1.weight"           -> ("...experts.2.w1.weight", 0)
+       # "model.layers.0.block_sparse_moe.experts.2.w1.weight_scale_inv" -> ("...experts.2.w1.weight", 1)
+       # "model.layers.0.self_attn.q_proj.activation_scale"              -> ("...q_proj.weight", 2)
+       ```
+       Without a quantizer (or for unquantized keys like `.bias`), `component = 0` and `key = original_key`.
 
-    For some quantization methods, we need to gather different tensors:
+    2. **Model renamings + converter match (`rename_source_key`)**:
+       Applies all `WeightRenaming` transforms in order, then matches at most one `WeightConverter`, returning
+       `(renamed_key, source_pattern)` (and adjusting `base_model_prefix` against `meta_model_state_dict`).
+       For `component != 0`, `meta_key = hf_quantizer.resolve_key(renamed_key, component)` looks up the companion
+       parameter in `meta_model_state_dict` (e.g. `experts.gate_up_proj_scale_inv` for `dequantize=False`), falling
+       back to `renamed_key` when the model is dense (`dequantize=True`).
 
-    ```python
-    # for "medmekk/llama-3.2-1b-float8-torchao"
-    WeightConverter(
-        source_patterns=[":qdata", ":scale"],
-        target_patterns="",
-        operations=[TorchaoDeserialize()],
-    )
-    ```
-    This will collect all tensors that have the same prefix, but end with `:qdata` or `:scale`. This will give us:
-    ```python
-    all_weight_mapping = {
-        "model.layers.13.self_attn.o_proj.weight": WeightConverter(
-            source_patterns=[":qdata", ":scale"],
-            target_patterns="",
-            operations=[TorchaoDeserialize()],
-            collected_tensors={
-                ":qdata": [Future],
-                ":scale": [Future],
-            },
-        ...
-    }
-    ```
+    3. **3-level collection + materialization (`param_name_to_load[renamed_key].add_tensor`)**:
+       - On first hit for `renamed_key`, clones the matched converter (or creates an empty pass-through
+         `WeightConverter(renamed_key, renamed_key, [])`) and lets `hf_quantizer.weight_converter(...)` attach its
+         `QuantizationOp` (`dequantize` prepended; `deserialize` / on-the-fly `quantize` appended).
+       - Resolves `_dtype` (`dtype_plan` -> `empty_param.dtype` unless on-the-fly quantizing -> `get_new_dtype`),
+         `param_device`, and optional `DtensorShardOperation(empty_param)` using `tensor_idx = mapping.next_tensor_idx(pattern_key, component)`.
+       - Submits async/lazy materialization via `spawn_materialize(...)` and appends the `Future`/callable into
+         `mapping.collected_tensors[component][pattern_key]`.
 
+    ### Execution & emission (`mapping.convert(...)`)
+
+    Each converter materializes its `collected_tensors` (dropping `None` shards skipped by EP/TP) and runs
+    `mapping.operations` sequentially:
+
+    - **Structural ops** (`MergeModulelist`, `Concatenate`, `Chunk`, `Split`, `Transpose`, `PermuteForRope`, `Ernie*`)
+      run independently on each component's `{pattern: tensors}` dict:
+      ```python
+      # Mixtral FP8 example:
+      # Start:              {0: {".experts.*.w1.weight": [8x(o,i)], ".experts.*.w3.weight": [8x(o,i)]},
+      #                      1: {".experts.*.w1.weight": [8x(o/B,i/B)], ".experts.*.w3.weight": [8x(o/B,i/B)]}}
+      # After Merge(dim=0): {0: {".experts.*.w1.weight": (8,o,i), ".experts.*.w3.weight": (8,o,i)},
+      #                      1: {".experts.*.w1.weight": (8,o/B,i/B), ".experts.*.w3.weight": (8,o/B,i/B)}}
+      # After Cat(dim=1):   {0: {".experts.gate_up_proj": (8,2o,i)},
+      #                      1: {".experts.gate_up_proj": (8,2o/B,i/B)}}
+      ```
+      Similarly for 1-to-many `Chunk(dim=0)`:
+      ```python
+      # Start:              {0: {"qkv_proj": [Tensor]}}
+      # After Chunk(dim=0): {0: {"q_proj": Tensor_q, "k_proj": Tensor_k, "v_proj": Tensor_v}}
+      ```
+    - **`QuantizationOp` subclasses** act across components per `(pattern, index)` via `op.apply(...)`, always writing
+      back to `{component: {pattern: [tensor]}}`:
+      - `Fp8Dequantize` (prepended): `{0: q, 1: s} -> {0: dense}` (drops component `1` before structural ops).
+      - `Fp8Quantize` (appended): `{0: dense} -> {0: q, 1: inv_scales}` (adds component `1` after structural ops).
+      - `Fp8Deserialize` (appended): `{0: q, 1: s} -> {0: q_cast, 1: s_cast}` (preserves components `0` and `1`).
+    - **Final emit**: restores `(prefix, suffix)` from `first_param_name` and, for any `component != 0`, re-applies
+      `rename_component=hf_quantizer.resolve_key`:
+      ```python
+      realized_value = {
+          "model.layers.0.mlp.experts.gate_up_proj":           Tensor_q,
+          "model.layers.0.mlp.experts.gate_up_proj_scale_inv": Tensor_s,
+      }
+      ```
+
+    `revert_weight_conversion` mirrors this exact pipeline in reverse: reversed structural ops (`Chunk`,
+    `SplitModulelist`), `hf_quantizer.rename_layer(..., reverse=True)` on ingest, and `hf_quantizer.resolve_key` on
+    emit.
     """
     base_model_prefix = model.base_model_prefix
     device_map = load_config.device_map or {"": "cpu"}
@@ -1859,9 +1922,14 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
+    if hasattr(hf_quantizer, "update_weight_conversions"):
+        weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
+    elif hasattr(hf_quantizer, "map_module_to_quantizer"):
+        hf_quantizer.map_module_to_quantizer(model, weight_mapping)
+
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.
-    # When doing on-the-fly quantization, we also use sync loading to avoid worker threads loading full-precision
+    # When doing on-t-fly quantization, we also use sync loading to avoid worker threads loading full-precision
     # tensors to GPU faster than the main thread can quantize them, which would cause a large memory spike.
     has_on_the_fly_quantization = hf_quantizer is not None and not hf_quantizer.pre_quantized
     if (
@@ -1875,7 +1943,7 @@ def convert_and_load_state_dict_in_model(
 
     renamings = [entry for entry in weight_mapping if isinstance(entry, WeightRenaming)]
     converters = [entry for entry in weight_mapping if isinstance(entry, WeightConverter)]
-    param_name_to_load: dict[str, WeightRenaming | WeightConverter] = {}
+    param_name_to_load: dict[str, WeightConverter] = {}
 
     if dtype_plan != {}:
         dtype_policy_alt, dtype_policy_by_group_name, _ = build_glob_alternation(list(dtype_plan.keys()))
@@ -1883,81 +1951,82 @@ def convert_and_load_state_dict_in_model(
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
+    has_component_quantizer = hf_quantizer is not None and hasattr(hf_quantizer, "rename_layer")
     for original_key, tensor in state_dict:
-        # 1. Rename the key according to all renaming and weight conversion patterns.
+        # 1. Model renamings first so `hf_quantizer.rename_layer` always sees canonical model module names
+        key = apply_renamings(original_key, renamings)
+        was_renamed = key != original_key
+        # 2. Quantizer rename -> canonical key + unique component name from `serialized_names`
+        component = ""
+        if has_component_quantizer:
+            key, component = hf_quantizer.rename_layer(key)
+        # Re-run renamings only if step 1 didn't match and peeling a companion suffix revealed a `.weight`-anchored rename
+        pending_renamings = renamings if (not was_renamed and component) else []
+        # 3. Match at most one WeightConverter + adjust `base_model_prefix`
         renamed_key, source_pattern = rename_source_key(
-            original_key, renamings, converters, base_model_prefix, meta_model_state_dict
+            key, pending_renamings, converters, base_model_prefix, meta_model_state_dict
         )
-        if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
-            # Key should probably not have been renamed but we might need the `prefix` to be added.
+
+        # Resolve concrete serialized param before checking fallback (handles formats like MXFP4 whose model params
+        # are `gate_up_proj_blocks`/`gate_up_proj_scales` rather than `gate_up_proj`).
+        meta_key = renamed_key
+        if component and has_component_quantizer:
+            try:
+                resolved = hf_quantizer.resolve_key(renamed_key, component)
+            except KeyError:
+                resolved = None
+            if resolved is not None and resolved in meta_model_state_dict:
+                meta_key = resolved
+
+        if (
+            renamed_key not in meta_model_state_dict
+            and meta_key not in meta_model_state_dict
+            and original_key in meta_model_state_dict
+        ):
             renamed_key, source_pattern = rename_source_key(
                 original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
             )
+            component = ""
+            meta_key = renamed_key
 
-        # 2. finally, collect the tensor into the proper converter
-        if renamed_key in meta_model_state_dict:
-            empty_param = meta_model_state_dict.get(renamed_key)
-            # If we enter here, we have a WeightConverter operation to perform
-            if source_pattern is not None:
-                new_converter = deepcopy(pattern_to_converter[source_pattern])
-                # each target key gets its own converter instance
-                mapping = param_name_to_load.setdefault(renamed_key, new_converter)
-            # Otherwise, only potential renaming
-            else:
-                mapping = param_name_to_load.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))
-                source_pattern = original_key
+        # 4. Collect into 3-level converter (`component -> pattern -> list`)
+        if meta_key in meta_model_state_dict:
+            empty_param = meta_model_state_dict.get(meta_key)
+            if renamed_key not in param_name_to_load:
+                if source_pattern is not None:
+                    conv = deepcopy(pattern_to_converter[source_pattern])
+                else:
+                    conv = WeightConverter(renamed_key, renamed_key, [])
+                if has_component_quantizer:
+                    conv = hf_quantizer.weight_converter(conv, model, renamed_key)
+                param_name_to_load[renamed_key] = conv
+            mapping = param_name_to_load[renamed_key]
+            pattern_key = source_pattern if source_pattern is not None else renamed_key
 
-            # 3. Handle dtype casting
-            needs_quantization = (
-                hf_quantizer
-                and not hf_quantizer.pre_quantized
-                and hf_quantizer.param_needs_quantization(model, renamed_key)
+            # Handle dtype casting
+            needs_quantization = has_on_the_fly_quantization and (
+                any(isinstance(op, QuantizationOp) for op in mapping.operations)
+                if has_component_quantizer
+                else hf_quantizer.param_needs_quantization(model, renamed_key)
             )
-            if needs_quantization:
-                mapping.quantization_operation = hf_quantizer.get_quantize_ops()
-
             _dtype = dtype
-            if dtype_plan != {} and dtype_policy_alt.search(renamed_key):
-                matched_dtype_pattern = dtype_policy_alt.search(renamed_key)
-                if matched_dtype_pattern is not None:
-                    _dtype = dtype_plan[dtype_policy_by_group_name[matched_dtype_pattern.lastgroup]]
+            if dtype_plan and (matched := dtype_policy_alt.search(meta_key)):
+                _dtype = dtype_plan[dtype_policy_by_group_name[matched.lastgroup]]
             elif empty_param is not None and empty_param.dtype != _dtype and not needs_quantization:
-                # Skip params quantized on load. Casting them first would zero int8 storage or round fp8 twice.
                 _dtype = empty_param.dtype
-            if hf_quantizer and hf_quantizer.pre_quantized:
+            if hf_quantizer is not None and hf_quantizer.pre_quantized:
                 _dtype = hf_quantizer.get_new_dtype(mapping, tensor, _dtype)
 
-            # A converter collects its checkpoint tensors into lists (e.g. one tensor per expert); the position in
-            # the list lets the sharding op tell which slice of the param each one is
-            tensor_idx = (
-                len(mapping.collected_tensors.get(source_pattern, []))
-                if isinstance(mapping, WeightConverter)
-                else None
-            )
-
-            # 4. Handle DTensor sharding or device_map placement
-            param_device = get_device(device_map, renamed_key, valid_torch_device=True)
-            sharding_op = None
-            if is_dtensor(empty_param):
-                sharding_op = DtensorShardOperation(empty_param)
-
-            # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded
-            # on-device, so defer to "cpu"; accelerate moves them back afterwards. Only for `device_map`,
-            # not `tp_plan`, since tp shards locally first and the conversion spike is small.
-            # TODO: move comment to the force_cpu doc, the flow is broken.
-            if sharding_op is None and isinstance(mapping, WeightConverter) and mapping.force_cpu:
+            tensor_idx = mapping.next_tensor_idx(pattern_key, component)
+            param_device = get_device(device_map, meta_key, valid_torch_device=True)
+            sharding_op = DtensorShardOperation(empty_param) if is_dtensor(empty_param) else None
+            if sharding_op is None and mapping.force_cpu:
                 param_device = "cpu"
 
             future_or_tensor = spawn_materialize(
-                thread_pool,
-                tensor,
-                param_device,
-                _dtype,
-                sharding_op=sharding_op,
-                tensor_idx=tensor_idx,
+                thread_pool, tensor, param_device, _dtype, sharding_op=sharding_op, tensor_idx=tensor_idx
             )
-
-            mapping.add_tensor(renamed_key, original_key, source_pattern, future_or_tensor)
+            mapping.add_tensor(pattern_key, component, future_or_tensor)
         elif source_pattern is not None:  # add all target keys as unexpected
             mapping = pattern_to_converter[source_pattern]
             for k in mapping.target_patterns:
@@ -1969,6 +2038,8 @@ def convert_and_load_state_dict_in_model(
         else:
             _add_unmatched_checkpoint_key(renamed_key, model, loading_info)
 
+    rename_component = hf_quantizer.resolve_key if has_component_quantizer else None
+
     try:
         for first_param_name, mapping in tqdm(param_name_to_load.items(), desc="Loading weights"):
             try:
@@ -1976,110 +2047,126 @@ def convert_and_load_state_dict_in_model(
                     first_param_name,
                     model=model,
                     config=model.config,
-                    hf_quantizer=hf_quantizer,
                     loading_info=loading_info,
+                    rename_component=rename_component,
                 )
+                # Legacy on-the-fly quantizers (pre-`QuantizationOp` migration in PR 2)
+                if (
+                    has_on_the_fly_quantization
+                    and not has_component_quantizer
+                    and hf_quantizer.param_needs_quantization(model, first_param_name)
+                ):
+                    legacy_op = hf_quantizer.get_quantize_ops()
+                    with log_conversion_errors(
+                        first_param_name, loading_info, (len(realized_value), first_param_name), legacy_op
+                    ):
+                        realized_value = legacy_op.convert(
+                            realized_value,
+                            source_patterns=mapping.source_patterns,
+                            target_patterns=mapping.target_patterns,
+                            full_layer_name=first_param_name,
+                            model=model,
+                            config=model.config,
+                            missing_keys=loading_info.missing_keys,
+                        )
                 for target_name, param in realized_value.items():
                     param = param[0] if isinstance(param, list) else param
                     param_device = get_device(device_map, target_name)
-                    # Exception for params that are so huge that they need conversions on cpu no matter what - we put them back on
-                    # the correct device now (if the device_map managed to make them fit on any device, as usually they will stay on
-                    # cpu and this is a no-op)
                     if getattr(mapping, "force_cpu", False) and param_device != "disk":
                         param = param.to(param_device)
-                    # Offloading support
                     if param_device == "disk" and (target_name not in model_buffers or offload_buffers):
                         disk_offload_index = offload_and_maybe_resave_param(
                             target_name, param, loading_info, disk_offload_folder, disk_offload_index, mapping
                         )
                     else:
-                        set_param_for_module(
-                            model,
-                            target_name,
-                            param,
-                            loading_info,
-                            hf_quantizer,
-                        )
+                        set_param_for_module(model, target_name, param, loading_info, hf_quantizer)
 
-                # Cleanup all the tensors that were gathered before next iteration
                 del realized_value
 
             except SkipParameters:
                 continue
 
-    # Close the pool, independently of whether the code was interrupted or finished successfully
     finally:
         if thread_pool is not None:
-            # `cancel_futures=True` in case the program was interrupted, to avoid wasting time on exit
             thread_pool.shutdown(wait=False, cancel_futures=True)
 
-    # Keep the current weight conversion mapping for later saving (in case it was coming directly from the user), but
-    # only if it was used, i.e. it matched any weight from the checkpoints
     model_specific_conversions = [conversion for conversion in weight_mapping if conversion.was_used()]
     model._weight_conversions = model_specific_conversions
 
     return loading_info, disk_offload_index
 
 
-def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch.Tensor]):
+def revert_weight_conversion(
+    model: PreTrainedModel,
+    state_dict: dict[str, torch.Tensor],
+    hf_quantizer: HfQuantizer | None = None,
+):
     """
-    Revert the conversion mapping that was used to load the model with `from_pretrained`, or the default one
-    if the model was created in another way and is part of the default mappings.
+    Revert the conversion mapping used to load `model` with `from_pretrained` (stored on `model._weight_conversions`),
+    or fall back to the default `get_model_conversion_mapping(model, add_legacy=False)` if instantiated from scratch.
+
+    Mirrors `convert_and_load_state_dict_in_model` in reverse:
+    1. Peels quantized companion keys via `hf_quantizer.rename_layer(original_key, reverse=True)` -> `(key, component)`.
+    2. Matches reversed converters (`Chunk`, `SplitModulelist`, ...) first and collects into 3-level
+       `collected_tensors[component][pattern]`, letting `hf_quantizer.weight_converter(..., reverse=True)` attach any
+       optional `serialize` op (or on-the-fly `quantize` op when saving a dense model with an explicit `hf_quantizer`).
+    3. Runs `reversed_converter.convert(..., rename_component=hf_quantizer.resolve_key)` so every component (`0` weight,
+       `1` scale_inv, ...) is split in lockstep and emitted under its serialized disk name, then applies reversed
+       `WeightRenaming`s (e.g. `.mlp.` -> `.block_sparse_moe.`).
     """
+    if hf_quantizer is None:
+        hf_quantizer = getattr(model, "hf_quantizer", None)
+
     weight_conversions = getattr(model, "_weight_conversions", None)
-    # In this case, the model was not created with `from_pretrained` -> let's check if it's in the hardcoded
-    # mappings, and recreate the mapping from there if it is
     if weight_conversions is None:
         from .conversion_mapping import get_model_conversion_mapping
 
-        # Do not resave with the legacy renaming, if present
         weight_conversions = get_model_conversion_mapping(model, add_legacy=False)
-        # If the model had no `_weight_conversions` attached, drop any PrefixChange transform - this is because the
-        # model was almost surely instantiated from scratch (at least not from `from_pretrained`), and PrefixChange with
-        # `prefix_to_remove` would otherwise add a unwanted prefix (as we dont have any information about whether the prefix
-        # was there or not during load)
         weight_conversions = [x for x in weight_conversions if not isinstance(x, PrefixChange)]
         weight_conversions = weight_conversions if len(weight_conversions) > 0 else None
 
-    # We did not find any operations to perform -> quick escape
-    if weight_conversions is None:
+    has_component_quantizer = hf_quantizer is not None and hasattr(hf_quantizer, "rename_layer")
+    if weight_conversions is None and not has_component_quantizer:
         return state_dict
 
-    # Important: we need to revert the order here, so that potential conversions from submodels are performed first
-    weight_conversions = weight_conversions[::-1]
-    # Reverse all Transforms
+    weight_conversions = (weight_conversions or [])[::-1]
     reverse_weight_conversions = [conversion.reverse_transform() for conversion in weight_conversions]
     renamings = [entry for entry in reverse_weight_conversions if isinstance(entry, WeightRenaming)]
     converters = [entry for entry in reverse_weight_conversions if isinstance(entry, WeightConverter)]
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
-    conversion_mapping: dict[str, WeightTransform] = {}
+    conversion_mapping: dict[str, WeightRenaming | WeightConverter] = {}
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
-        # In reverse order, we must first apply the converters, then the renamings on the results from the conversion. For many-to-one and
-        # many-to-many conversions, this means that the renamings must be applied after calling `convert`, because otherwise the Converter
-        # cannot infer the future names based on only its internal patterns, as the renamings may act on some parts of the internal
-        # `self.source/target_patterns` (for one-to-many and one-to-one, the final name would be enough to infer it technically)
-        renamed_key, source_pattern = apply_converters(original_key, converters)
+        key, component = original_key, ""
+        if has_component_quantizer and getattr(model, "hf_quantizer", None) is not None:
+            key, component = hf_quantizer.rename_layer(original_key, reverse=True)
+        renamed_key, source_pattern = apply_converters(key, converters)
         if source_pattern is not None:
-            new_converter = deepcopy(pattern_to_converter[source_pattern])
-            # each target key gets its own converter instance
-            mapping = conversion_mapping.setdefault(renamed_key, new_converter)
-        # If not matching a Converter, we can directly apply the renamings to the key
+            if renamed_key not in conversion_mapping:
+                conv = deepcopy(pattern_to_converter[source_pattern])
+                if has_component_quantizer:
+                    conv = hf_quantizer.weight_converter(conv, model, original_key, reverse=True)
+                conversion_mapping[renamed_key] = conv
+            conversion_mapping[renamed_key].add_tensor(source_pattern, component, tensor)
+        elif has_component_quantizer:
+            if key not in conversion_mapping:
+                conv = hf_quantizer.weight_converter(WeightConverter(key, key, []), model, key, reverse=True)
+                conversion_mapping[key] = conv
+            conversion_mapping[key].add_tensor(key, component, tensor)
         else:
             renamed_key = apply_renamings(original_key, renamings)
             mapping = conversion_mapping.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))
-            source_pattern = original_key
+            mapping.add_tensor(original_key, "", tensor)
 
-        mapping.add_tensor(renamed_key, original_key, source_pattern, tensor)
-
+    rename_component = hf_quantizer.resolve_key if has_component_quantizer else None
     new_state_dict = {}
     for first_param_name, reversed_converter in conversion_mapping.items():
-        # Apply the reverse converter
-        realized_value = reversed_converter.convert(first_param_name, model=model, config=model.config)
+        realized_value = reversed_converter.convert(
+            first_param_name, model=model, config=model.config, rename_component=rename_component
+        )
         for target_name, param in realized_value.items():
             param = param[0] if isinstance(param, list) else param
-            # If it was a Converter, we need to apply the Renamings now, once the conversion is done for all keys
             if isinstance(reversed_converter, WeightConverter):
                 target_name = apply_renamings(target_name, renamings)
             new_state_dict[target_name] = param
