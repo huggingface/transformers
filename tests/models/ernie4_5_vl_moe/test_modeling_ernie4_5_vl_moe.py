@@ -35,7 +35,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -120,13 +120,6 @@ class Ernie4_5_VLMoeModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Ernie4_5_VLMoeVisionText2TextModelTester
     model_split_percents = [0.7, 0.9]  # model too big to split at 0.5
     test_all_params_have_gradient = False  # e score correction bias + moe
-
-    @unittest.skip(
-        reason="Its TP and EP plans don't reach the text and vision experts yet; they come with their own PR, "
-        "together with the loading fix that splits the checkpoint's expert stack."
-    )
-    def test_moe_parallel_plans_shard_experts(self):
-        pass
 
     def _video_features_prepare_config_and_inputs(self):
         """

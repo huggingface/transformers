@@ -103,8 +103,8 @@ from transformers.utils.import_utils import (
     is_torch_npu_available,
 )
 
+from .._helpers import compare_state_dicts
 from ..test_memory_cleanup_mixin import MemoryCleanupMixin
-from ..test_modeling_common import compare_state_dicts
 
 
 sys.path.append(str(Path(__file__).parent.parent.parent / "utils"))
@@ -191,6 +191,20 @@ if is_torch_available():
 
         def forward(self, x):
             return self.linear_2(self.linear(x))
+
+    class BaseModelWithFrozenModule(PreTrainedModel):
+        base_model_prefix = "base"
+        config_class = PreTrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.linear = nn.Linear(5, 5)
+            self.frozen = nn.Linear(5, 5)
+            self.frozen.requires_grad_(False)
+            self.post_init()
+
+        def forward(self, x):
+            return self.linear(x) + self.frozen(x)
 
     class BaseModelWithTiedWeights(PreTrainedModel):
         config_class = PreTrainedConfig
@@ -601,6 +615,19 @@ class ModelUtilsTest(TestCasePlus):
 
         self.assertTrue(check_models_equal(model, model_loaded))
 
+    def test_model_from_pretrained_legacy_checkpoint_with_weights_only_false(self):
+        model = BaseModel(PreTrainedConfig())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.config.save_pretrained(tmp_dir)
+            torch.save(
+                model.state_dict(),
+                Path(tmp_dir) / "pytorch_model.bin",
+                _use_new_zipfile_serialization=False,
+            )
+            loaded = BaseModel.from_pretrained(tmp_dir, weights_only=False)
+
+        torch.testing.assert_close(loaded.state_dict(), model.state_dict())
+
     def test_model_manually_shared_disjointed_tensors_optimum(self):
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert")
         model = BertModel(config)
@@ -970,6 +997,33 @@ class ModelUtilsTest(TestCasePlus):
                 new_model = BertModel.from_pretrained(tmp_dir)
                 for p1, p2 in zip(model.parameters(), new_model.parameters()):
                     torch.testing.assert_close(p1, p2)
+
+    def test_checkpoint_sharding_rejects_path_traversal(self):
+        config = BertConfig(
+            vocab_size=16,
+            hidden_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            intermediate_size=8,
+            max_position_embeddings=8,
+        )
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            repo = os.path.join(tmp_dir, "repo")
+            outside_dir = os.path.join(tmp_dir, "outside")
+            BertModel(config).save_pretrained(repo, max_shard_size="1kB")
+            BertModel(config).save_pretrained(outside_dir, max_shard_size="1kB")
+
+            index_file = os.path.join(repo, SAFE_WEIGHTS_INDEX_NAME)
+            with open(index_file, encoding="utf-8") as f:
+                index = json.load(f)
+
+            # Both of these point at real shards, so without a check the repo would load the outside model's weights
+            for bad_dir in [os.path.join("..", "outside"), outside_dir]:
+                bad_weight_map = {key: os.path.join(bad_dir, shard) for key, shard in index["weight_map"].items()}
+                with open(index_file, "w", encoding="utf-8") as f:
+                    json.dump({**index, "weight_map": bad_weight_map}, f)
+                with self.assertRaises(ValueError):
+                    BertModel.from_pretrained(repo)
 
     def test_transformers_weights_config_field_rejects_path_traversal(self):
         config = BertConfig(
@@ -2405,6 +2459,20 @@ class ModelUtilsTest(TestCasePlus):
         for k, v in model.state_dict().items():
             self.assertTrue(v.device.type == "cpu", f"{k} is not on cpu!")
 
+    def test_frozen_module_stays_frozen_after_loading(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            BaseModelWithFrozenModule(PreTrainedConfig()).save_pretrained(tmp_dir)
+            model = BaseModelWithFrozenModule.from_pretrained(tmp_dir)
+        self.assertFalse(model.frozen.weight.requires_grad)
+        self.assertTrue(model.linear.weight.requires_grad)
+
+    def test_missing_frozen_module_stays_frozen_after_loading(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            BaseModel(PreTrainedConfig()).save_pretrained(tmp_dir)
+            model = BaseModelWithFrozenModule.from_pretrained(tmp_dir)
+        self.assertFalse(model.frozen.weight.requires_grad)
+        self.assertTrue(model.linear.weight.requires_grad)
+
     def test_device_map_works_with_unexpected_keys(self):
         """Test that if a parameter is specified in `_keys_to_ignore_on_load_unexpected` and is actually
         present in the checkpoint, it will correctly be removed from the weights we load, especially those
@@ -2653,6 +2721,44 @@ class ModelUtilsTest(TestCasePlus):
             unset = model(input_ids, output_hidden_states=True)
         torch.testing.assert_close(unset.hidden_states[-1], unset.last_hidden_state)
 
+    def test_composite_model_does_not_duplicate_submodel_output_capturing_hooks(self):
+        """Test that `install_all_output_capturing_hooks` skips child `PreTrainedModel`s that already have
+        `_output_capturing_hooks_installed = True`, so calling a parent composite model with `output_hidden_states=True`
+        does not register duplicate forward hooks on an already-hooked submodel."""
+        from transformers import GitConfig, GitModel
+
+        config = GitConfig(
+            vision_config={
+                "num_channels": 3,
+                "image_size": 16,
+                "patch_size": 8,
+                "hidden_size": 32,
+                "intermediate_size": 37,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+            },
+            vocab_size=99,
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            intermediate_size=37,
+            max_position_embeddings=64,
+        )
+        model = GitModel(config).to(torch_device).eval()
+        pixel_values = torch.randn(2, 3, 16, 16, device=torch_device)
+        input_ids = torch.randint(0, 99, (2, 7), device=torch_device)
+
+        with torch.no_grad():
+            before = model.image_encoder(pixel_values, output_hidden_states=True)
+            parent_outputs = model(input_ids=input_ids, pixel_values=pixel_values, output_hidden_states=True)
+            after = model.image_encoder(pixel_values, output_hidden_states=True)
+
+        self.assertEqual(len(before.hidden_states), config.vision_config.num_hidden_layers + 1)
+        self.assertEqual(len(after.hidden_states), len(before.hidden_states))
+        self.assertEqual(len(parent_outputs.hidden_states), config.num_hidden_layers + 1)
+        for before_hidden_state, after_hidden_state in zip(before.hidden_states, after.hidden_states):
+            self.assertTrue((before_hidden_state == after_hidden_state).all())
+
     def test_linear_attention_models_can_use_accelerate_hooks(self):
         """
         Test that linear attention models (here only tested on lfm2 as it has small checkpoints) can use device_map and
@@ -2707,7 +2813,7 @@ class ModelUtilsTest(TestCasePlus):
 
         The signature check is driven directly, so this needs neither the kernel nor the hardware to be available.
         """
-        from kernels.layer.layer import _validate_layer
+        from kernels._internals.layer.layer import _validate_layer
 
         from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
@@ -3243,6 +3349,38 @@ class TestAttentionImplementation(unittest.TestCase):
 
         self.assertIn("BaseModel does not support Flash Attention yet", str(cm.exception))
 
+    @require_kernels
+    @require_torch_gpu
+    def test_set_flash_kernel_on_sub_config(self):
+        # A Hub kernel set on a sub-config only must be loaded, as when it is passed to `from_pretrained`
+        from transformers import Gemma3Config, Gemma3ForConditionalGeneration
+
+        config = Gemma3Config(
+            text_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 16,
+                "vocab_size": 300,
+            },
+            vision_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "image_size": 28,
+                "patch_size": 14,
+            },
+            mm_tokens_per_image=1,
+        )
+        model = Gemma3ForConditionalGeneration(config)
+        kernel = FLASH_ATTN_KERNEL_FALLBACK["flash_attention_2"]
+        model.set_attn_implementation({"text_config": kernel})
+
+        self.assertEqual(model.config.text_config._attn_implementation, kernel)
+
     def test_registered_experts_implementation_is_valid(self):
         from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
 
@@ -3618,6 +3756,25 @@ class TestAttentionImplementation(unittest.TestCase):
             model.set_attn_implementation("sdpa")
             expected_logits = model(input_ids).logits
         torch.testing.assert_close(logits, expected_logits, atol=2e-2, rtol=2e-2)
+
+    def test_flash_upad_input_keeps_all_queries_for_cross_attention(self):
+        # Encoder-decoder cross-attention with fewer queries than (right-padded) keys: the key mask says nothing
+        # about the queries, so all of them must be kept. Only tensor bookkeeping, so it runs on CPU
+        from transformers.modeling_flash_attention_utils import _pad_input, _unpad_input, _upad_input
+
+        query, key, value = torch.randn(2, 3, 2, 4), torch.randn(2, 6, 2, 4), torch.randn(2, 6, 2, 4)
+        mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]])
+
+        query_unpad, _, _, indices_q, (cu_seqlens_q, cu_seqlens_k), _ = _upad_input(
+            query, key, value, mask, 3, _unpad_input, is_causal=False
+        )
+        self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 6])
+        self.assertEqual(cu_seqlens_k.tolist(), [0, 6, 10])
+        torch.testing.assert_close(_pad_input(query_unpad, indices_q, 2, 3), query)
+
+        # Causal (decoding with a cache) is unchanged: the queries are the last positions of the keys
+        _, _, _, _, (cu_seqlens_q, _), _ = _upad_input(query, key, value, mask, 3, _unpad_input, is_causal=True)
+        self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 4])
 
 
 @require_torch

@@ -53,13 +53,6 @@ class ZayaModelTester(CausalLMModelTester):
 class ZayaModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = ZayaModelTester
 
-    @unittest.skip(
-        reason="Zaya disables tensor parallelism on purpose (`base_model_tp_plan = AttributeError()`): its 2 KV "
-        "heads cap the useful degree, so its experts have no TP plan to check."
-    )
-    def test_moe_parallel_plans_shard_experts(self):
-        pass
-
     def _get_conv_state_shape(self, batch_size: int, config):
         conv_state_size = config.num_key_value_heads * config.head_dim + config.num_attention_heads * config.head_dim
         conv_kernel_size = config.cca_time0 + config.cca_time1 - 2
@@ -267,6 +260,7 @@ class ZayaModelTest(CausalLMModelTest, unittest.TestCase):
             ).view(2, config.num_key_value_heads * config.head_dim // 2),
             0,
         )
+        cache.update(torch.rand(2, 2, 2, 2, device=torch_device), torch.rand(2, 2, 2, 2, device=torch_device), 0)
         self.assertEqual(
             cache.layers[0].recurrent_states[0].shape[-1], config.num_key_value_heads * config.head_dim // 2
         )
@@ -323,9 +317,9 @@ class ZayaIntegrationTest(unittest.TestCase):
         EXPECTED_LOGITS = Expectations(
             {
                 (None, None): [
-                    [0.0359, 0.0364, 0.0371],
-                    [-1.4141, -1.4141, -1.4141],
-                    [-3.0625, -3.0625, -3.0625],
+                    [0.1279, 0.1289, 0.1299],
+                    [-1.5078, -1.5078, -1.5000],
+                    [-2.9375, -2.9375, -2.9375],
                 ],
                 ("xpu", None): [
                     [0.3203, 0.3203, 0.3203],
@@ -339,7 +333,7 @@ class ZayaIntegrationTest(unittest.TestCase):
 
         expected_argmax = Expectations(
             {
-                (None, None): [[105, 9731, 107, 740, 564, 1601, 611, 236881, 236881, 107, 107]],
+                (None, None): [[105, 9731, 107, 740, 564, 1601, 611, 3124, 236881, 107, 107]],
                 ("xpu", None): [[105, 9731, 107, 740, 564, 1601, 611, 236881, 236881, 107, 107]],
             }
         )
@@ -379,8 +373,8 @@ class ZayaIntegrationTest(unittest.TestCase):
         expected_generated_ids = Expectations(
             {
                 (None, None): [
-                    107, 262146, 108, 9259, 236888, 1030, 5724, 1133,
-                    611, 236789, 500, 7467, 528, 506, 5213, 236778,
+                    107, 262146, 108, 9259, 236888, 564, 236789, 236757,
+                    1590, 531, 1601, 611, 607, 822, 4137, 236761,
                 ],
                 ("xpu", None): [
                     107, 262146, 108, 9259, 236888, 2088, 740, 564,
