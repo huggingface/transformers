@@ -40,7 +40,6 @@ if is_torch_distributed_available():
         all_gather_into_tensor,
         all_reduce,
         all_to_all_single,
-        get_backend,
         get_process_group_ranks,
     )
     from torch.distributed._functional_collectives import all_to_all_single_autograd
@@ -396,31 +395,23 @@ class AutoEP(EPImplementation):
 
     - `MegaMoeEP` for DeepGEMM Mega MoE experts (`experts_implementation="deepgemm_megamoe"`), which only run
       through it.
-    - `AllReduceEP` at inference (no gradients through the inputs) when the EP group shares one batch.
-    - `DeepEP` otherwise (in training, and wherever the ranks hold different batches), where DeepEP runs (see
-      `is_deepep_loadable`).
-    - `AllToAllEP` in the same cases where DeepEP does not run.
-
-    The all-reduce, and DeepEP under capture, never read split sizes back to the host, so decode captures in a CUDA
-    graph.
+    - `AllReduceEP` at inference (no gradients through the inputs) when the EP group shares one batch. It never reads
+      split sizes back to the host, so decode captures in a CUDA graph.
+    - `AllToAllEP` otherwise: in training, and wherever the ranks hold different batches.
     """
 
     def __init__(self, experts: nn.Module, ep_mesh: DeviceMesh, tp_mesh: DeviceMesh):
         super().__init__(experts, ep_mesh, tp_mesh)
-        self.megamoe = MegaMoeEP(experts, ep_mesh, tp_mesh) if _uses_megamoe(experts) else None
         self.all_to_all = AllToAllEP(experts, ep_mesh, tp_mesh)
-        self.deepep = DeepEP(experts, ep_mesh, tp_mesh) if _deepep_runs(ep_mesh) else None
-        # Only built where it can run: an EP group whose ranks hold different batches has no all-reduce path.
         self.all_reduce = AllReduceEP(experts, ep_mesh, tp_mesh) if self.shares_batch else None
+        self.megamoe = MegaMoeEP(experts, ep_mesh, tp_mesh) if _uses_megamoe(experts) else None
 
     def __call__(self, hidden_states, top_k_index, top_k_weights):
         if self.megamoe is not None:
             return self.megamoe(hidden_states, top_k_index, top_k_weights)
         if self.all_reduce is not None and not (torch.is_grad_enabled() and hidden_states.requires_grad):
             return self.all_reduce(hidden_states, top_k_index, top_k_weights)
-        if self.deepep is None:
-            return self.all_to_all(hidden_states, top_k_index, top_k_weights)
-        return self.deepep(hidden_states, top_k_index, top_k_weights)
+        return self.all_to_all(hidden_states, top_k_index, top_k_weights)
 
 
 def _power_of_two_at_least(n):
@@ -429,21 +420,6 @@ def _power_of_two_at_least(n):
     while capacity < n:
         capacity *= 2
     return capacity
-
-
-def _deepep_runs(ep_mesh) -> bool:
-    """Whether `AutoEP` dispatches with DeepEP: an NCCL EP group and DeepEP loadable."""
-    if get_backend(ep_mesh.get_group()) != "nccl":
-        return False
-    from ..integrations.deepep import is_deepep_loadable
-
-    if is_deepep_loadable():
-        return True
-    try:
-        is_deepep_loadable(raise_error=True)
-    except ImportError as error:
-        logger.info_once(f'`ep_implementation="auto"` dispatches tokens with all-to-all, not DeepEP: {error}')
-    return False
 
 
 class MegaMoeEP(EPImplementation):

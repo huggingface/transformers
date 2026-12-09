@@ -160,25 +160,9 @@ class TestExpertParallelLayer(TestCasePlus):
                 with self.assertRaisesRegex(ImportError, reason):
                     deepep.is_deepep_loadable(raise_error=True)
 
-    def test_auto_dispatches_with_deepep_where_it_runs(self):
-        """`"auto"` dispatches tokens with DeepEP on an NCCL EP group where DeepEP loads, and with all-to-all
-        otherwise; `"deepep"` raises the missing requirement."""
+    def test_deepep_raises_the_missing_requirement(self):
+        """`"deepep"` raises the requirement its environment misses when it is built."""
         experts, mesh = _DummyExperts(torch.ones(2)), SimpleNamespace(get_group=lambda: None, size=lambda: 2)
-        for backend, loadable, expected in (
-            ("nccl", True, DeepEP),
-            ("nccl", False, None),
-            ("gloo", True, None),
-        ):
-            with (
-                self.subTest(backend=backend, loadable=loadable),
-                patch.object(expert_parallel, "get_backend", return_value=backend),
-                patch.object(deepep, "is_deepep_loadable", side_effect=lambda raise_error=False: loadable),
-                patch.object(deepep, "lazy_load_kernel", return_value=SimpleNamespace(EPBuffer=object)),
-                patch.object(expert_parallel, "get_process_group_ranks", return_value=[0, 1]),
-            ):
-                auto = AutoEP(experts, mesh, mesh)
-                self.assertIsInstance(auto.all_to_all, AllToAllEP)
-                self.assertIs(type(auto.deepep) if expected else auto.deepep, expected)
         with (
             _deepep_environment(nccl_version=(2, 30, 7)),
             patch.object(expert_parallel, "get_process_group_ranks", return_value=[0, 1]),
@@ -194,7 +178,7 @@ class TestExpertParallelLayer(TestCasePlus):
 
     def test_deepep_matches_one_process(self):
         """`"deepep"` gives the single-process output and input gradients, routing weights included, on a batch the
-        EP group shares and on batches of each rank's own, and `"auto"` trains with it."""
+        EP group shares and on batches of each rank's own."""
         self._skip_unless_deepep_runs()
         run_distributed(world_size=2, backend="nccl")(_deepep_matches_one_process)()
 
@@ -367,24 +351,15 @@ def _deepep_matches_one_process(rank):
     mesh = init_device_mesh("cuda", (2,))
     # size-1 TP groups, for ranks holding their own batches
     single = init_device_mesh("cuda", (2, 1), mesh_dim_names=("ep", "tp"))["tp"]
-    dispatched = []
-    deepep_dispatch = DeepEP._dispatch_tokens
-    # the EP group shares one batch (each TP rank sends half of it), or each rank holds its own (rows 2 * rank, +1);
-    # in training, "auto" dispatches with DeepEP
-    for shared, ep_implementation in ((True, "deepep"), (False, "deepep"), (True, "auto"), (False, "auto")):
+    # the EP group shares one batch (each TP rank sends half of it), or each rank holds its own (rows 2 * rank, +1)
+    for shared in (True, False):
         tp_mesh, rows = (mesh, slice(None)) if shared else (single, slice(2 * rank, 2 * rank + 2))
-        dispatched.clear()
-        with patch.object(DeepEP, "_dispatch_tokens", lambda *args: dispatched.append(True) or deepep_dispatch(*args)):
-            module = EpDispatchExpertsParallel().install_forward(
-                _DummyExperts(scales[2 * rank : 2 * rank + 2]),
-                mesh,
-                tp_mesh=tp_mesh,
-                ep_implementation=ep_implementation,
-            )
-            h, w = hidden_states[rows].clone().requires_grad_(), top_k_weights[rows].clone().requires_grad_()
-            output = module(h, top_k_index[rows], w)
-            output.backward(grad_output[rows])
-        assert dispatched, (shared, ep_implementation)
+        module = EpDispatchExpertsParallel().install_forward(
+            _DummyExperts(scales[2 * rank : 2 * rank + 2]), mesh, tp_mesh=tp_mesh, ep_implementation="deepep"
+        )
+        h, w = hidden_states[rows].clone().requires_grad_(), top_k_weights[rows].clone().requires_grad_()
+        output = module(h, top_k_index[rows], w)
+        output.backward(grad_output[rows])
         # tokens travel in bfloat16
         torch.testing.assert_close(output, expected[rows].detach(), rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(h.grad, h_ref.grad[rows], rtol=1e-2, atol=1e-2)
