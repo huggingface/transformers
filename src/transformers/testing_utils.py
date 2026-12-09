@@ -1011,6 +1011,19 @@ def require_torch_non_multi_accelerator(test_case):
     return unittest.skipUnless(backend_device_count(torch_device) < 2, "test requires 0 or 1 accelerator")(test_case)
 
 
+def require_torch_non_single_accelerator(test_case):
+    """
+    Decorator marking a test that requires 0 or at least 2 accelerators setup (in PyTorch). Useful for distributed
+    tests with 2 ranks: they run on CPU, or with each rank on its own accelerator.
+    """
+    if not is_torch_available():
+        return unittest.skip(reason="test requires PyTorch")(test_case)
+
+    return unittest.skipIf(backend_device_count(torch_device) == 1, "test requires 0 or at least 2 accelerators")(
+        test_case
+    )
+
+
 def require_torch_up_to_2_gpus(test_case):
     """
     Decorator marking a test that requires 0 or 1 or 2 GPU setup (in PyTorch).
@@ -2047,6 +2060,12 @@ def set_model_for_less_flaky_test(model):
                 for attr in target_attrs:
                     if hasattr(module, attr):
                         setattr(module, attr, 1.0)
+
+
+def is_moe_model(model):
+    """Whether `model` routes tokens to experts: it holds an experts module (`@use_experts_implementation`, which
+    marks it with `has_gate`). Every model's config gets an `_experts_implementation`, so the config can't tell."""
+    return any(hasattr(module, "has_gate") for module in model.modules())
 
 
 class CaptureStd:

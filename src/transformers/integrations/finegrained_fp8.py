@@ -35,7 +35,7 @@ from .deepgemm import (
     is_sm100,
 )
 from .hub_kernels import _MISSING_KERNELS_MESSAGE, lazy_load_kernel
-from .moe import ExpertsInterface, _grouped_mm, use_experts_implementation
+from .moe import ExpertsInterface, _grouped_mm, get_best_experts_implementation, use_experts_implementation
 
 
 logger = logging.get_logger(__name__)
@@ -595,6 +595,10 @@ def fp8_batched_mm_experts_forward(
         expert_ids=expert_ids,
     )  # (S, hidden_dim)
 
+    # Apply optional post expert norm (sentinel rows are masked below, so any in-bounds id does)
+    if self.has_post_expert_norm:
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids.clamp(max=self.num_experts - 1))
+
     # Apply routing weights
     weighted_out = proj_out * sample_weights.to(proj_out.dtype).unsqueeze(-1)  # (S, hidden_dim)
 
@@ -690,6 +694,10 @@ def fp8_grouped_mm_experts_forward(
         tokens_per_expert,
         self.block_size,
     )  # (S, hidden_dim)
+
+    # Apply optional post expert norm (sentinel rows are masked below, so any in-bounds id does)
+    if self.has_post_expert_norm:
+        proj_out = self._apply_post_expert_norm(proj_out, expert_ids_g.clamp(max=self.num_experts - 1))
 
     # Apply routing weights
     weighted_out = proj_out * sample_weights_g.to(proj_out.dtype).unsqueeze(-1)  # (S, hidden_dim)
@@ -877,10 +885,23 @@ class FP8Experts(nn.Module):
         )
 
 
+def fp8_auto_experts_forward(
+    self: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """`batched_mm` or `grouped_mm`, whichever is faster on these tokens (see `get_best_experts_implementation`)."""
+    if get_best_experts_implementation(self, hidden_states, top_k_index) == "batched_mm":
+        return fp8_batched_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+    return fp8_grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+
+
 class FP8ExpertsInterface(ExpertsInterface):
     """Interface for registering custom FP8 experts forward functions."""
 
     _global_mapping = {
+        "auto": fp8_auto_experts_forward,
         "batched_mm": fp8_batched_mm_experts_forward,
         "grouped_mm": fp8_grouped_mm_experts_forward,
         "deepgemm": deepgemm_fp8_fp4_experts_forward,

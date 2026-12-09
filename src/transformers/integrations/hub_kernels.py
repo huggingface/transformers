@@ -17,15 +17,12 @@ import inspect
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
-from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
-from ..monkey_patching import register_patch_mapping
 from ..utils import logging
 from ..utils.generic import suppress_kernels_logging
 from ..utils.import_utils import (
@@ -39,8 +36,6 @@ from ..utils.import_utils import (
     is_torchdynamo_exporting,
     resolve_internal_import,
 )
-from .accelerate import keep_accelerate_hooks
-from .flash_attention import flash_attention_forward
 
 
 if TYPE_CHECKING:
@@ -51,6 +46,12 @@ if TYPE_CHECKING:
 if is_torch_available():
     import torch
     import torch.nn as nn
+
+    from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
+    from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
+    from ..monkey_patching import register_patch_mapping
+    from .accelerate import keep_accelerate_hooks
+    from .flash_attention import flash_attention_forward
 
 
 logger = logging.get_logger(__name__)
@@ -99,14 +100,22 @@ _PACKAGE_SUPPORTED_DEVICES = {
     "mamba_ssm": ("cuda",),
 }
 
+# Kwargs not supported by the original function but the hub kernels only
+_PACKAGE_NOT_SUPPORTED_KWARGS = {
+    # package: ((kwarg, default), ...)
+    "causal_conv1d": (("dilation", 1),),
+}
+
 
 if is_kernels_available():
     from kernels import (
+        CUDAProperties,
         Device,
         KernelizeFallback,
         LayerRepository,
         LocalLayerRepository,
         Mode,
+        ROCMProperties,
         register_kernel_mapping,
         replace_kernel_forward_from_hub,
         use_kernel_forward_from_hub,
@@ -117,7 +126,7 @@ if is_kernels_available():
     from kernels import use_kernelized_func as _kernels_use_kernelized_func
 
     def use_kernelized_func(module_names: list[Callable] | Callable):
-        if isinstance(module_names, Callable):
+        if not isinstance(module_names, Sequence):
             module_names = [module_names]
         return _kernels_use_kernelized_func(*module_names)
 
@@ -153,29 +162,28 @@ if is_kernels_available():
             #        ),
             #    },
             # },
-            # TODO: They are not compatible with the cache rename and no raise on bwd attempts  # noqa: NC002
-            ## GB10/SM121 GDN fast path; dense and MoE share it
-            # "Qwen3_5GatedDeltaNet": {
-            #    Device(
-            #        type="cuda",
-            #        properties=CUDAProperties(min_capability=121, max_capability=121),
-            #    ): LayerRepository(
-            #        repo_id="Atlas-Inference/gdn",
-            #        layer_name="Qwen3_5GatedDeltaNet",
-            #        revision="531ae679ab5c13a3bf49607e1b6e6459300772e9",
-            #        trust_remote_code=True,  # TODO: remove when publisher is trusted
-            #    ),
-            #    # AMD Strix Halo (gfx1151 / capability 11.5)
-            #    Device(
-            #        type="rocm",
-            #        properties=ROCMProperties(min_capability=115, max_capability=115),
-            #    ): LayerRepository(
-            #        repo_id="Atlas-Inference/gdn",
-            #        layer_name="Qwen3_5GatedDeltaNet",
-            #        revision="13462bf5e936315f341204ae06bf09068392d227",
-            #        trust_remote_code=True,  # TODO: remove when publisher is trusted
-            #    ),
-            # },
+            # GB10/SM121 GDN fast path
+            "Qwen3_5GatedDeltaNet": {
+                Device(
+                    type="cuda",
+                    properties=CUDAProperties(min_capability=121, max_capability=121),
+                ): LayerRepository(
+                    repo_id="Atlas-Inference/gdn",
+                    layer_name="Qwen3_5GatedDeltaNet",
+                    revision="7f064fcd95d78738918f1f52894699e6566249c3",
+                    trust_remote_code=True,  # TODO: remove when publisher is trusted
+                ),
+                # AMD Strix Halo (gfx1151 / capability 11.5)
+                Device(
+                    type="rocm",
+                    properties=ROCMProperties(min_capability=115, max_capability=115),
+                ): LayerRepository(
+                    repo_id="Atlas-Inference/gdn",
+                    layer_name="Qwen3_5GatedDeltaNet",
+                    revision="296e5199b15ea4f61458223ab3c38d85c5e68241",
+                    trust_remote_code=True,  # TODO: remove when publisher is trusted
+                ),
+            },
         }
 
         # FLA: linear attn modules
@@ -210,7 +218,7 @@ if is_kernels_available():
         # Mamba: linear attn mamba modules
         add_kernels_community_layers(
             "mamba-ssm",
-            version=6,
+            version=7,
             entries=[
                 (name, name, ("cuda", "rocm", "xpu"), (Mode.TRAINING, Mode.INFERENCE))
                 for name in (
@@ -261,6 +269,22 @@ if is_kernels_available():
             "deformable-detr", layer_name="MultiScaleDeformableAttention", version=2
         )
         _KERNEL_MAPPING["MultiScaleDeformableAttention"] = {"cuda": deformable_attn, "rocm": deformable_attn}
+
+        add_kernels_community_layers(
+            "weathernext2-banded-attention",
+            version=4,
+            entries=[
+                (name, name, ("cuda", "rocm", "xpu"), (Mode.INFERENCE,))
+                for name in (
+                    "WeatherNext2Attention",
+                    "WeatherNext2MeshEncoder",
+                    "WeatherNext2ConditionedMlp",
+                    "WeatherNext2GridToMesh",
+                    "WeatherNext2MeshToGrid",
+                    "WeatherNext2ForecastHead",
+                )
+            ],
+        )
 
         # Update every kernel for compile compatibility
         for devices in _KERNEL_MAPPING.values():
@@ -335,6 +359,7 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "deep-gemm": {"repo_id": "kernels-community/deep-gemm", "version": 2},
     "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "version": 4},
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
+    "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
 }
 
 _KERNEL_MODULE_MAPPING: dict[str, ModuleType | None] = {}
@@ -509,7 +534,7 @@ def kernelize(
     # Offloaded parameters may be on "meta", so we infer accelerate's actual executed device from the device map
     if device_map is not None:
         # Cache for future (re-)kernelizations
-        model._kernels_device = next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu")
+        model._kernels_device = torch.device(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
     used_device = get_device_type(getattr(model, "_kernels_device", None) or model.device)
 
     with keep_accelerate_hooks(model):
@@ -584,6 +609,7 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
         # A boolean to track if the implementation is new, i.e. not the original torch function
         is_new_implementation = implementation is not torch_function
         supported_devices = _PACKAGE_SUPPORTED_DEVICES.get(package) if is_new_implementation else None
+        unsupported_kwargs = _PACKAGE_NOT_SUPPORTED_KWARGS.get(package, ()) if is_new_implementation else ()
 
         @functools.wraps(torch_function)
         def wrapped(*args, **kwargs):
@@ -594,25 +620,28 @@ def use_kernel_func_from_hub_with_fallback(func_name: str, package: str, interna
             # Original packages only run on some devices, so inputs on any other device (e.g. CPU) use the torch path
             device_type = get_input_device_type(args, kwargs) if supported_devices is not None else None
             unsupported_device = device_type is not None and device_type not in supported_devices
+            # Fall back to the torch implementation if the original package does not support the requested arguments
+            unsupported_args = any(kwargs.get(name, default) != default for name, default in unsupported_kwargs)
+            unsupported_new_implementation = unsupported_device or unsupported_args
 
-            if (not is_new_implementation or unsupported_device) and (
+            if (not is_new_implementation or unsupported_new_implementation) and (
                 kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None
             ):
                 distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
                 raise ValueError(
                     f"`{func_name}` can't keep packed sequences apart without `{distribution}`, which is either not "
-                    "installed or doesn't support the device of the inputs."
+                    "installed or doesn't support the device or the arguments of the inputs."
                 )
 
-            if (not is_new_implementation or unsupported_device) and not is_torchdynamo_compiling():
+            if (not is_new_implementation or unsupported_new_implementation) and not is_torchdynamo_compiling():
                 distribution = _PACKAGE_TO_DISTRIBUTION.get(package, package)
                 logger.warning_once(
                     f"`{func_name}` is falling back to its reference PyTorch implementation because "
-                    f"`{distribution}` is either not installed or doesn't support the device of the inputs. This is "
-                    "correct but much slower."
+                    f"`{distribution}` is either not installed or doesn't support the device or the arguments of the "
+                    "inputs. This is correct but much slower."
                 )
 
-            if unsupported_device:
+            if unsupported_new_implementation:
                 return torch_function(*args, **kwargs)
 
             kwargs = {k: v for k, v in kwargs.items() if k in applicable_params}

@@ -310,10 +310,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -321,6 +322,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -1259,6 +1261,13 @@ class Inkling2LoopPreTrainedModel(PreTrainedModel):
         "attentions": [Inkling2LoopSlidingAttention, Inkling2LoopFullAttention],
         "router_logits": OutputRecorder(Inkling2LoopTopKRouter, index=0),
     }
+    # Not quantized to avoid downcasting the inputs of the message gates
+    _keep_in_fp32_modules = [
+        "q_message_gate.down_proj",
+        "k_message_gate.down_proj",
+        "v_message_gate.down_proj",
+        "mlp_message_gate.down_proj",
+    ]
 
     def _init_weights(self, module):
         super()._init_weights(module)

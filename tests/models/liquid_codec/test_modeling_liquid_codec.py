@@ -33,9 +33,10 @@ from transformers import (
 from transformers.audio_utils import load_audio
 from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -123,6 +124,8 @@ class LiquidCodecModelTester:
         inputs_dict = feature_extractor(
             clips, sampling_rate=feature_extractor.sampling_rate, return_tensors="pt", device=torch_device
         )
+        # model dtype: `_half_precision_tests` build the model in bfloat16
+        inputs_dict["input_features"] = inputs_dict["input_features"].to(torch.get_default_dtype())
         return config, dict(inputs_dict)
 
     def prepare_config_and_inputs_for_common(self):
@@ -156,11 +159,29 @@ class LiquidCodecModelTest(ModelTesterMixin, unittest.TestCase):
     _is_composite = True
     test_resize_embeddings = False
 
+    # as LFM3: the `causal_conv1d` kernel handles the conv width (7) in half precision only
+    _half_precision_tests = {
+        "test_cpu_offload",
+        "test_disk_offload_bin",
+        "test_disk_offload_safetensors",
+        "test_kernels_can_run_without_crashing_inference",
+        "test_kernels_can_run_without_crashing_training",
+        "test_model_parallelism",
+    }
+
     def setUp(self):
         self.model_tester = LiquidCodecModelTester(self)
         self.config_tester = ConfigTester(
             self, config_class=LiquidCodecConfig, common_properties=[], has_text_modality=False
         )
+        if self._testMethodName in self._half_precision_tests:
+            self._previous_dtype = torch.get_default_dtype()
+            torch.set_default_dtype(torch.bfloat16)
+
+    def tearDown(self):
+        if self._testMethodName in self._half_precision_tests:
+            torch.set_default_dtype(self._previous_dtype)
+        super().tearDown()
 
     def test_config(self):
         self.config_tester.run_common_tests()
