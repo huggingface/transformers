@@ -344,19 +344,24 @@ class MptModel(MptPreTrainedModel):
             # Always materialize the mask so alibi can be added onto it below.
             allow_is_causal_skip=False,
         )
-        if causal_mask.dtype != torch.bool:
-            causal_mask = causal_mask == 0
+        min_dtype = torch.finfo(hidden_states.dtype).min
 
-        # MPT's alibi is added to the already scaled scores, so it is folded into the additive mask. It is written
-        # relative to each query position, (key - query) * slope, instead of relative to the last key like the original
-        # implementation: softmax is invariant to this per-row shift, and the nearby keys that matter most get small
-        # values that stay precise in half precision. A query always attends to itself and to no later key, so its
-        # position is the last key it attends to.
+        # Only using non-bool mask for alibi
+        if causal_mask.dtype == torch.bool:
+            causal_mask = torch.where(
+                causal_mask, torch.full((), 0.0, device=causal_mask.device, dtype=hidden_states.dtype), min_dtype
+            )
+
+        # We take care to integrate alibi bias in the causal_mask here. Unlike Falcon:
+        # - the bias is relative to each query, (key - query) * slope, instead of key * slope: softmax ignores the
+        #   per-row shift, and the nearest keys keep small biases that stay exact in half precision. A query's position
+        #   is the last key it attends to.
+        # - it is not divided by sqrt(head_dim), as MPT adds it to the already scaled scores.
         key_positions = torch.arange(causal_mask.shape[-1], device=causal_mask.device)
-        query_positions = torch.where(causal_mask, key_positions, 0).amax(dim=-1, keepdim=True)
-        slopes = get_mpt_alibi_slopes(self.num_heads, device=hidden_states.device).view(1, -1, 1, 1)
+        query_positions = torch.where(causal_mask < -1, 0, key_positions).amax(dim=-1, keepdim=True)
+        slopes = get_mpt_alibi_slopes(self.num_heads, device=causal_mask.device).view(1, -1, 1, 1)
         alibi = (key_positions - query_positions) * slopes
-        causal_mask = torch.where(causal_mask, alibi.to(hidden_states.dtype), torch.finfo(hidden_states.dtype).min)
+        causal_mask = torch.masked_fill(alibi.to(hidden_states.dtype), causal_mask < -1, min_dtype)
 
         for block in self.blocks:
             if output_hidden_states:
