@@ -39,36 +39,21 @@ class DbrxModelTester(CausalLMModelTester):
         "is_decoder": True,
         # Set DBRX's unusual params
         "clip_qkv": 8,
-        "attn_config": {
-            "clip_qkv": 8,
-            "model_type": "",
-            "rope_theta": 500000,
-        },
+        "clip_qkv": 8,
+        "rope_parameters": {"rope_theta": 500000, "rope_type": "default"},
+        "moe_jitter_eps": 0.0,
+        "moe_loss_weight": 0.05,
+        "moe_num_experts": 8,
+        "moe_top_k": 4,
+        "ffn_act_fn": {"name": "gelu"},
     }
 
     @classmethod
     def get_small_config_defaults(cls, **kwargs):
         values = super().get_small_config_defaults(**kwargs)
-        # DBRX takes sub-configurations for the FFN and attention layers, so we need to set that correctly here.
-        # `ffn_config.hidden_size` is not set here on purpose: it always mirrors the model's `hidden_size` and
-        # is propagated by `DbrxConfig`.
-        values.setdefault(
-            "ffn_config",
-            {
-                "ffn_hidden_size": 2 * values["hidden_size"],
-                "moe_jitter_eps": 0.0,
-                "moe_loss_weight": 0.05,
-                "moe_num_experts": 8,
-                "moe_top_k": 4,
-                "model_type": "",
-                "ffn_act_fn": {"name": values["hidden_act"]},
-            },
-        )
+        # `ffn_config.hidden_size` is not set here on purpose: it always mirrors the model's `hidden_size`
+        values["ffn_hidden_size"] = 2 * values["hidden_size"]
         return values
-
-    @property
-    def config_args(self):
-        return super().config_args + ["ffn_config", "attn_config"]
 
 
 @require_torch

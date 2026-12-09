@@ -64,13 +64,11 @@ class DbrxAttention(nn.Module):
         self.max_position_embeddings = config.max_seq_len
         self.layer_idx = layer_idx
 
-        attn_config = config.attn_config
-        self.attention_dropout = attn_config.attn_pdrop
-        self.clip_qkv = attn_config.clip_qkv
-        self.num_key_value_heads = attn_config.kv_n_heads
+        self.attention_dropout = config.attn_pdrop
+        self.clip_qkv = config.clip_qkv
+        self.num_key_value_heads = config.kv_n_heads
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.scaling = self.head_dim**-0.5
-        self.rope_theta = attn_config.rope_theta
         self.is_causal = True
 
         self.Wqkv = nn.Linear(
@@ -219,11 +217,11 @@ class DbrxFFN(nn.Module):
 
     def __init__(self, config, **kwargs):
         super().__init__()
-        self.router = DbrxRouter(config.ffn_config)
-        self.experts = DbrxExperts(config.ffn_config)
+        self.router = DbrxRouter(config)
+        self.experts = DbrxExperts(config)
 
-        self.moe_normalize_expert_weights = config.ffn_config.moe_normalize_expert_weights
-        self.top_k = config.ffn_config.moe_top_k
+        self.moe_normalize_expert_weights = config.moe_normalize_expert_weights
+        self.top_k = config.moe_top_k
 
     def route_tokens_to_experts(self, router_logits):
         router_logits = torch.nn.functional.softmax(router_logits, dim=1, dtype=router_logits.dtype)
@@ -439,9 +437,9 @@ class DbrxForCausalLM(DbrxPreTrainedModel, GenerationMixin):
         self.transformer = DbrxModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        self.router_aux_loss_coef = config.ffn_config.moe_loss_weight
-        self.num_experts = config.ffn_config.moe_num_experts
-        self.num_experts_per_tok = config.ffn_config.moe_top_k
+        self.router_aux_loss_coef = config.moe_loss_weight
+        self.num_experts = config.moe_num_experts
+        self.num_experts_per_tok = config.moe_top_k
         self.post_init()
 
     @can_return_tuple
