@@ -205,6 +205,10 @@ class ContinuousBatchingIOs:
         self.config = config
         self.model_dtype = model_dtype
         self.max_requests_per_batch = continuous_batching_config.max_requests_per_batch
+        # The linear attention groups read and write one state per sequence, on the block table path too
+        self.linear_groups = [
+            i for i, ca in enumerate(cache.cache_allocators.values()) if isinstance(ca, LinearAttentionCacheAllocator)
+        ]
         self.return_logprobs = continuous_batching_config.return_logprobs
         # Setup input-related accumulators
         self.num_q_tokens = 0  # number of query tokens in the batch. Can be padded.
@@ -379,10 +383,19 @@ class ContinuousBatchingIOs:
             # Only transfer the block table if the batch uses it
             if self.use_block_table:
                 other.block_table.copy_(self.block_table, non_blocking=non_blocking)
+                # The linear attention groups do not read the block table but their indices, one per sequence
+                for i in self.linear_groups:
+                    for storage, other_storage in (
+                        (self.write_index_storage, other.write_index_storage),
+                        (self.read_index_storage, other.read_index_storage),
+                    ):
+                        other_storage[i, : self.max_requests_per_batch].copy_(
+                            storage[i, : self.max_requests_per_batch], non_blocking=non_blocking
+                        )
             # Otherwise, we transfer the write indices (and read indices if the batch uses any cache reads)
             else:
                 other.write_index_storage.copy_(self.write_index_storage, non_blocking=non_blocking)
-                if self.max_kv_read > 0 or self.cache._has_linear_layers:
+                if self.max_kv_read > 0 or self.linear_groups:
                     other.read_index_storage.copy_(self.read_index_storage, non_blocking=non_blocking)
             # Transfer the attention masks if needed
             if self.attention_mask is not None and other.attention_mask is not None:
@@ -440,6 +453,11 @@ class ContinuousBatchingIOs:
         elif self.use_block_table:
             if not proto_one_upload:
                 self.block_table[:, :b_size].fill_(-1)
+            # The linear attention groups read and write their states at one index per sequence
+            allocators = list(self.cache.cache_allocators.values())
+            for i in self.linear_groups:
+                self.write_index_storage[i, :b_size].fill_(allocators[i].write_trash_index)
+                self.read_index_storage[i, :b_size].fill_(allocators[i].read_trash_index)
         # Otherwise, the read and write indices are the ones used, so we reset them
         else:
             self._reset_read_and_write_indices(q_len, kv_len)
@@ -571,7 +589,7 @@ class ContinuousBatchingIOs:
         cumulative_seqlens_k = {layer_type: [0] for layer_type in self.cumulative_seqlens_k.keys()}
         write_index = [[] for _ in range(num_attn_types)]
         # Linear attention layers always read their states, even when no attention layer reads the cache
-        no_read = self.max_kv_read == 0 and not self.cache._has_linear_layers
+        no_read = self.max_kv_read == 0 and not self.linear_groups
         read_index = None if no_read else [[] for _ in range(num_attn_types)]
         # PROTOTYPE: groups whose read index is expanded on the device only accumulate the block ids of the requests
         allocators = list(self.cache.cache_allocators.values())
@@ -628,6 +646,11 @@ class ContinuousBatchingIOs:
                 pass  # uploaded once for the whole batch after the loop
             elif self.use_block_table:
                 self.cache.fill_block_table(state.request_id, past_length, query_length, block_table[:, i])
+                # The linear attention groups do not read the block table: they get one read and write index each
+                for group in self.linear_groups:
+                    allocator = allocators[group]
+                    read_index[group].extend(allocator.get_read_indices(state.request_id, past_length, query_length))
+                    write_index[group].extend(allocator.get_write_indices(state.request_id, past_length, query_length))
             else:
                 self.cache.extend_read_and_write_indices(
                     state.request_id, past_length, query_length, host_read_index, write_index
@@ -857,6 +880,12 @@ class ContinuousBatchingIOs:
                 for i, group_read_indices in enumerate(read_index):
                     self.read_index_storage[i, : len(group_read_indices)] = to_index_tensor(group_read_indices)
                     self.true_read_sizes[i] = len(group_read_indices)
+        # Otherwise, only the linear attention groups need their indices
+        else:
+            to_index_tensor = partial(torch.tensor, dtype=torch.int64, device=self.device)
+            for i in self.linear_groups:
+                self.write_index_storage[i, : len(write_index[i])] = to_index_tensor(write_index[i])
+                self.read_index_storage[i, : len(read_index[i])] = to_index_tensor(read_index[i])
 
         if self.use_block_table and _PROTO_MLA_BLOCK_TABLE_CHECK and not (_CB_MTP_ASYNC or _CB_MTP_MULTI):  # rows shift on the device
             self._proto_check_block_table_rows(requests_in_batch, use_padding)

@@ -41,7 +41,9 @@ class LinearAttentionCacheAllocator(CacheAllocator):
     """
 
     supports_block_sharing = False
-    supports_block_table = False
+    # [scratch] The block table path is open to hybrid models: their linear attention layers do not read the table, they
+    # read and write one state per sequence at the read and write indices, which the batch fills on that path too
+    supports_block_table = True
     layer_type = "linear_attention"
 
     rows_per_token = 1  # unused: the states are indexed by block, not by token
