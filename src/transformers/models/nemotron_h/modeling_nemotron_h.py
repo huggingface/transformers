@@ -38,7 +38,11 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
-from ...integrations.packed_linear_attention import packed_causal_conv1d_forward, supports_packed_eval
+from ...integrations.packed_linear_attention import (
+    packed_causal_conv1d_forward,
+    packed_ssd_scan_forward,
+    supports_packed_eval,
+)
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
@@ -409,6 +413,7 @@ def mamba2_chunk_scan(
 
 
 @use_kernel_forward_from_hub("mamba2_scan_forward")
+@supports_packed_eval(packed_ssd_scan_forward)
 def mamba2_scan_forward(
     module: nn.Module,
     hidden_states: torch.Tensor,
