@@ -950,24 +950,27 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         initial_state = cache.get_recurrent_state(0, 0, **kwargs)
         self.assertEqual(tuple(initial_state.shape), (2, 2, 4, 4))
         self.assertTrue((initial_state == 0).all())
-        self.assertTrue((cache.get_conv_state(0, 0, **kwargs) == 0).all())
+        # get_conv_state returns the states of all blocks and selects this allocator's indices in the kwargs it gets
+        self.assertTrue((cache.get_conv_state(0, 0, kwargs=dict(kwargs))[read_index] == 0).all())
 
         # Write the states of layer 0 to the blocks, then read them back as the next initial states
         torch.manual_seed(0)
         recurrent_states = torch.randn(2, 2, 4, 4)
         conv_states = torch.randn(2, 6, 2)  # [batch_size, conv_dim, conv_kernel_size - 1], as the conv sees them
         cache.update_recurrent_state(recurrent_states, 0, **kwargs)
-        conv_state = cache.get_conv_state(0, 0, gathered=False)
+        conv_state = cache.get_conv_state(0, 0, kwargs=dict(kwargs))
         conv_state.index_copy_(0, blocks, conv_states.to(conv_state.dtype))
         kwargs["read_index"] = [blocks]
         torch.testing.assert_close(cache.get_recurrent_state(0, 0, **kwargs), recurrent_states)
-        torch.testing.assert_close(cache.get_conv_state(0, 0, **kwargs), conv_states.to(torch.float16))
+        torch.testing.assert_close(
+            cache.get_conv_state(0, 0, kwargs=dict(kwargs))[blocks], conv_states.to(torch.float16)
+        )
 
         # Layer 2 uses the same blocks but other bytes, and the read trash still holds zeros
         self.assertTrue((cache.get_recurrent_state(2, 0, **kwargs) == 0).all())
-        self.assertTrue((cache.get_conv_state(2, 0, **kwargs) == 0).all())
-        self.assertTrue((cache.get_recurrent_state(0, 0, gathered=False)[allocator.read_trash_index] == 0).all())
-        self.assertTrue((cache.get_conv_state(0, 0, gathered=False)[allocator.read_trash_index] == 0).all())
+        self.assertTrue((cache.get_conv_state(2, 0, kwargs=dict(kwargs))[blocks] == 0).all())
+        self.assertTrue((cache.get_recurrent_state(0, 0, as_view=True)[allocator.read_trash_index] == 0).all())
+        self.assertTrue((cache.get_conv_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
 
     def test_linear_attention_misaligned_states_raise(self) -> None:
         """Each state is viewed in its own dtype from its byte offset. A float16 conv state of 3 elements would leave
