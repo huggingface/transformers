@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from ..core_model_loading import QuantizationOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, should_convert_module
 from ..utils import is_torch_available, logging
 

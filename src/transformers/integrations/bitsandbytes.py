@@ -1,6 +1,6 @@
 import inspect
 
-from ..core_model_loading import QuantizationOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, should_convert_module
 from ..utils import (
     get_available_devices,

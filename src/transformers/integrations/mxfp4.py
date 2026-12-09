@@ -24,7 +24,8 @@ if is_torch_available():
     import torch
     from torch import nn
 
-from ..core_model_loading import ConversionOps, QuantizationOp, _IdentityOp
+from ..core_model_loading import ConversionOps, _IdentityOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
 
 

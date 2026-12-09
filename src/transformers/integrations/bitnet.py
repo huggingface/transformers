@@ -1,4 +1,4 @@
-from ..core_model_loading import QuantizationOp
+from ..quantizers.base import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name
 from ..utils import is_torch_available, logging
 
