@@ -34,6 +34,7 @@ from .core_model_loading import (
     PrefixChange,
     Split,
     Transpose,
+    Unflatten,
     WeightConverter,
     WeightRenaming,
     WeightTransform,
@@ -1922,6 +1923,8 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"fc11", r"up_proj"),
             WeightRenaming(r"fc12", r"gate_proj"),
             WeightRenaming(r"fc2", r"down_proj"),
+            WeightRenaming(r"mlp.router.layer", r"mlp.gate"),
+            WeightRenaming(r"mlp.experts.bias", r"mlp.bias"),
             WeightRenaming(r"norm1", r"post_attention_layernorm"),
             WeightRenaming(
                 r"norm2",
@@ -1935,6 +1938,16 @@ def _build_checkpoint_conversion_mapping():
                     "self_attn.v_proj",
                 ],
                 operations=[Chunk(dim=0)],
+            ),
+            WeightConverter(
+                source_patterns="mlp.experts.mlp.w1",
+                target_patterns="mlp.experts.up_proj",
+                operations=[Unflatten("num_experts")],
+            ),
+            WeightConverter(
+                source_patterns="mlp.experts.mlp.w2",
+                target_patterns="mlp.experts.down_proj",
+                operations=[Unflatten("num_experts"), Transpose(1, 2)],
             ),
         ],
         "gte": [

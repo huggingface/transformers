@@ -23,11 +23,12 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
+from ...integrations import use_experts_implementation, use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import create_bidirectional_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
@@ -42,7 +43,7 @@ from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import can_return_tuple, merge_with_config_defaults
-from ...utils.output_capturing import capture_outputs
+from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_nomic_bert import NomicBertConfig
 
 
@@ -204,10 +205,18 @@ class NomicBertAttention(nn.Module):
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_probs_dropout_prob
         self.is_causal = False
-        self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.k_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.v_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=False)
-        self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
+        self.q_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.k_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.v_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.o_proj = nn.Linear(
+            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+        )
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -262,14 +271,105 @@ class NomicBertMLP(nn.Module):
         return down_proj
 
 
+class NomicBertUngatedMLP(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.fc1 = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.mlp_bias)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.mlp_bias)
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self, x):
+        return self.down_proj(self.act_fn(self.fc1(x)))
+
+
+class NomicBertTopKRouter(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.top_k = config.num_experts_per_tok
+        self.num_experts = config.num_experts
+        self.norm_topk_prob = config.norm_topk_prob
+        self.hidden_dim = config.hidden_size
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+
+    def forward(self, hidden_states):
+        hidden_states = hidden_states.reshape(-1, self.hidden_dim)
+        router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
+        router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
+        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
+        if self.norm_topk_prob:
+            router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
+        router_top_value = router_top_value.to(router_logits.dtype)
+        router_scores = router_top_value
+        return router_logits, router_scores, router_indices
+
+
+@use_experts_implementation(has_gate=False)
+class NomicBertExperts(nn.Module):
+    """
+    Collection of expert weights stored as 3D tensors.
+
+    **Architecture Note**: Unlike Mixtral or DeepSeek which use gated MLPs,
+    NomicBert uses a standard MLP architecture with only up_proj and down_proj
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        self.num_experts = config.num_experts
+        self.hidden_dim = config.hidden_size
+        self.intermediate_dim = config.intermediate_size
+        self.up_proj = nn.Parameter(torch.empty(self.num_experts, self.intermediate_dim, self.hidden_dim))
+        self.down_proj = nn.Parameter(torch.empty(self.num_experts, self.hidden_dim, self.intermediate_dim))
+        self.act_fn = ACT2FN[config.hidden_act]
+
+    def forward(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor):
+        final_hidden_states = torch.zeros_like(hidden_states)
+        with torch.no_grad():
+            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1)
+            expert_mask = expert_mask.permute(2, 1, 0)
+            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+        for expert_idx in expert_hit:
+            expert_idx = expert_idx[0]
+            if expert_idx == self.num_experts:
+                continue
+            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            current_state = hidden_states[token_idx]
+            gate = nn.functional.linear(current_state, self.up_proj[expert_idx])
+            current_hidden_states = self.act_fn(gate)
+            current_hidden_states = nn.functional.linear(current_hidden_states, self.down_proj[expert_idx])
+            current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]
+            final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(final_hidden_states.dtype))
+
+        return final_hidden_states
+
+
+class NomicBertSparseMoeBlock(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.gate = NomicBertTopKRouter(config)
+        self.experts = NomicBertExperts(config)
+        self.bias = nn.Parameter(torch.zeros(config.hidden_size))
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        batch_size, sequence_length, hidden_dim = hidden_states.shape
+        hidden_states = hidden_states.view(-1, hidden_dim)
+        _, routing_weights, selected_experts = self.gate(hidden_states)
+        hidden_states = self.experts(hidden_states, selected_experts, routing_weights) + self.bias
+        return hidden_states.reshape(batch_size, sequence_length, hidden_dim)
+
+
 class NomicBertLayer(GradientCheckpointingLayer):
-    def __init__(self, config: NomicBertConfig):
+    def __init__(self, config, layer_idx: int):
         super().__init__()
         self.post_attention_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
-
         self.post_attention_dropout = nn.Dropout(config.hidden_dropout_prob)
         self.post_mlp_dropout = nn.Dropout(config.hidden_dropout_prob)
-        self.mlp = NomicBertMLP(config)
+        if config.mlp_layer_types[layer_idx] == "sparse":
+            self.mlp = NomicBertSparseMoeBlock(config)
+        elif config.use_gated_mlp:
+            self.mlp = NomicBertMLP(config)
+        else:
+            self.mlp = NomicBertUngatedMLP(config)
         self.self_attn = NomicBertAttention(config=config)
         self.post_mlp_layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
 
@@ -325,6 +425,7 @@ class NomicBertPreTrainedModel(PreTrainedModel):
     _can_record_outputs = {
         "hidden_states": NomicBertLayer,
         "attentions": NomicBertAttention,
+        "router_logits": OutputRecorder(NomicBertTopKRouter, index=0),
     }
 
     # Are kept as non-persistent buffers to avoid being saved in the state dict
@@ -339,6 +440,14 @@ class NomicBertPreTrainedModel(PreTrainedModel):
         elif isinstance(module, NomicBertEmbeddings):
             init.copy_(module.position_ids, torch.arange(module.position_ids.shape[-1]).expand((1, -1)))
             init.zeros_(module.token_type_ids)
+        std = self.config.initializer_range
+        if isinstance(module, NomicBertExperts):
+            init.normal_(module.up_proj, mean=0.0, std=std)
+            init.normal_(module.down_proj, mean=0.0, std=std)
+        elif isinstance(module, NomicBertTopKRouter):
+            init.normal_(module.weight, mean=0.0, std=std)
+        elif isinstance(module, NomicBertSparseMoeBlock):
+            init.zeros_(module.bias)
 
 
 class NomicBertPooler(nn.Module):
@@ -373,7 +482,7 @@ class NomicBertModel(NomicBertPreTrainedModel):
 
         self.pooler = NomicBertPooler(config) if add_pooling_layer else None
         self.rotary_emb = NomicBertRotaryEmbedding(config)
-        self.layers = nn.ModuleList([NomicBertLayer(config) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([NomicBertLayer(config, i) for i in range(config.num_hidden_layers)])
 
         # Initialize weights and apply final processing
         self.post_init()
