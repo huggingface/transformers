@@ -1389,13 +1389,13 @@ class LinearAttentionCacheLayerMixin(ABC):
             if self.is_conv_states_initialized[i]:
                 # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
                 if tokens_to_remove == 0:
-                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
+                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :].contiguous()
                 # This both crops the last `tokens_to_remove`, as well as resizes the conv states to `conv_kernel_size` as we never
                 # need more for the next forward
                 else:
                     self.conv_states[i] = self.conv_states[i][
                         ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
-                    ]
+                    ].contiguous()
 
             # Reassign the recurrent states (if they exist, as recurrent state is optional)
             if tokens_to_remove != 0 and self.is_recurrent_states_initialized[i]:
