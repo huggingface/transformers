@@ -117,7 +117,7 @@ class MetalHfQuantizer(HfQuantizer):
 
         return MetalQuantize(self)
 
-    serialized_names = {"weight": ["weight", "scales", "qbiases"]}
+    serialized_names = {"weight": {"weight": "weight", "scales": "scales", "qbiases": "qbiases"}}
 
     def get_load_operations(self):
         from ..integrations.metal_quantization import MetalDequantize

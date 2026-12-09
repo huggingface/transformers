@@ -633,7 +633,7 @@ class FP8DequantizeTest(unittest.TestCase):
         model = torch.nn.Module()
         model.norm = torch.nn.LayerNorm(4, dtype=torch.bfloat16)
         output = Fp8Dequantize(None).convert({"weight": torch.ones(4)}, full_layer_name="norm.weight", model=model)
-        self.assertEqual(output[0].dtype, torch.bfloat16)
+        self.assertEqual(output[""].dtype, torch.bfloat16)
 
 
 class FP8DequantizedSaveTest(unittest.TestCase):

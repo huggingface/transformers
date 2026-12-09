@@ -465,7 +465,7 @@ class MixQuantizationQuantizer(HfQuantizer):
         self.matched.add(pattern)  # a pattern no name ever resolves to names no module, see `postprocess_model`
         return quantizer
 
-    def resolve_key(self, target_key: str, component: int) -> str:
+    def resolve_key(self, target_key: str, component: str) -> str:
         quantizer = self.get_quantizer(target_key)
         return target_key if quantizer is None else quantizer.resolve_key(target_key, component)
 
@@ -476,11 +476,11 @@ class MixQuantizationQuantizer(HfQuantizer):
             return transform
         return quantizer.weight_converter(transform, model, param_name, reverse=reverse)
 
-    def rename_layer(self, key: str, reverse: bool = False) -> tuple[str, int]:
-        """Map a serialized key to `(canonical_key, component_idx)` using its layer's quantizer in the plan."""
+    def rename_layer(self, key: str, reverse: bool = False) -> tuple[str, str]:
+        """Map a serialized key to `(canonical_key, component_key)` using its layer's quantizer in the plan."""
         quantizer = self.get_quantizer(key)
         if not quantizer:
-            return key, 0
+            return key, ""
         return quantizer.rename_layer(key, reverse=reverse)
 
     def param_needs_quantization(self, model, param_name, **kwargs):
@@ -568,7 +568,7 @@ class MixQuantizationQuantizer(HfQuantizer):
         for quantizer in self.all_quantizers:
             quantizer._process_model_after_weight_loading(model, **kwargs)
 
-        for pattern, _ in self.patterns:
+        for pattern in self.quantizers:
             if pattern != "*" and pattern not in self.matched:
                 logger.warning(
                     f"The plan's `{pattern}` names no module of this model: the modules it was meant for keep the "

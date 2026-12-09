@@ -214,11 +214,19 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
 
     # `weight` first: its converter takes `*.down_proj.weight` before the experts' own-name `down_proj` does
     serialized_names = {
-        "weight": ["weight", "weight_scale_inv", "activation_scale"],
-        "gate_up_proj": ["gate_up_proj", "gate_up_proj_scale_inv", "gate_up_proj_activation_scale"],
-        "down_proj": ["down_proj", "down_proj_scale_inv", "down_proj_activation_scale"],
-        "w13_weight": ["w13_weight", "w13_weight_scale"],
-        "w2_weight": ["w2_weight", "w2_weight_scale"],
+        "weight": {"weight": "weight", "scale": "weight_scale_inv", "activation_scale": "activation_scale"},
+        "gate_up_proj": {
+            "weight": "gate_up_proj",
+            "scale": "gate_up_proj_scale_inv",
+            "activation_scale": "gate_up_proj_activation_scale",
+        },
+        "down_proj": {
+            "weight": "down_proj",
+            "scale": "down_proj_scale_inv",
+            "activation_scale": "down_proj_activation_scale",
+        },
+        "w13_weight": {"weight": "w13_weight", "scale": "w13_weight_scale"},
+        "w2_weight": {"weight": "w2_weight", "scale": "w2_weight_scale"},
     }
 
     def get_load_operations(self):
@@ -228,9 +236,7 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
 
     # Exceptions, for checkpoints that don't store our names (not a pattern for new formats): DeepSeek-V4-Flash's
     # per-block `.scale`, Mistral Large 4's `.qscale_weight`, ModelOpt's names (and FP8 embeddings').
-    # An expert's static `input_scale` is named after its weight: the experts' converter takes it along
     checkpoint_renames = {
-        "experts.*.input_scale": "weight_activation_scale",
         "scale": "weight_scale_inv",
         "qscale_weight": "weight_scale_inv",
         "weight_scale": "weight_scale_inv",

@@ -151,7 +151,6 @@ class GgufHfQuantizer(HfQuantizer):
         unconverted = get_unconverted_keys(self.mapping, self.header)
         if unconverted:
             from ..core_model_loading import WeightConverter, _IdentityOp
-            import re
 
             self.mapping = self.mapping + [
                 WeightConverter(
@@ -189,7 +188,7 @@ class GgufHfQuantizer(HfQuantizer):
         model._weight_conversions = None
         return model
 
-    serialized_names = {"weight": ["weight"]}
+    serialized_names = {"weight": {"weight": "weight"}}
 
     def get_load_operations(self):
         """The dequantize op unpacks GGUF blocks and casts to the model's dtype.

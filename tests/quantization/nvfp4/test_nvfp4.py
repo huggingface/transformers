@@ -160,7 +160,7 @@ class NVFP4IntegrationTest(unittest.TestCase):
     def test_quantize_produces_all_buffers(self, mock_load):
         mock_load.side_effect = _fake_kernel
         quantizer = NVFP4HfQuantizer(NVFP4Config())
-        output = NVFP4Quantize(torch.device("cpu")).convert({0: torch.randn(32, 64)})
+        output = NVFP4Quantize(torch.device("cpu")).convert({"": torch.randn(32, 64)})
         resolved = {quantizer.resolve_key("model.proj.weight", comp): t for comp, t in output.items()}
         self.assertEqual(
             set(resolved),
@@ -179,10 +179,10 @@ class NVFP4IntegrationTest(unittest.TestCase):
         weight = torch.randn(128, 64)
         packed, weight_scale, weight_scale_2 = _modelopt_quantize(weight)
         checkpoint = {
-            0: packed,
-            1: weight_scale,
-            2: weight_scale_2,
-            3: torch.tensor(1 / 448),
+            "weight": packed,
+            "scale": weight_scale,
+            "scale_2": weight_scale_2,
+            "input_scale": torch.tensor(1 / 448),
         }
 
         quantizer = NVFP4HfQuantizer(NVFP4Config())
@@ -191,7 +191,7 @@ class NVFP4IntegrationTest(unittest.TestCase):
         self.assertEqual(set(buffers), set(NVFP4Linear(64, 128).state_dict()))
 
         model = SimpleNamespace(get_parameter_or_buffer=lambda name: torch.empty(0))
-        dense = NVFP4Dequantize(quantizer).convert(checkpoint, model=model, full_layer_name="proj.weight")[0]
+        dense = NVFP4Dequantize(quantizer).convert(checkpoint, model=model, full_layer_name="proj.weight")[""]
 
         layer = NVFP4Linear(64, 128)
         for name, buffer in buffers.items():

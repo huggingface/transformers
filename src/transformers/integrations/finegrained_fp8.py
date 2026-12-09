@@ -938,17 +938,17 @@ class Fp8Quantize(QuantizationOp):
 
     def convert(
         self,
-        input_dict: dict[int | str, torch.Tensor],
+        input_dict: dict[str, torch.Tensor],
         full_layer_name: str = "",
         **kwargs,
-    ) -> dict[int, torch.Tensor]:
+    ) -> dict[str, torch.Tensor]:
         tensor = next(iter(input_dict.values()))
         tensor = tensor[0] if isinstance(tensor, list) else tensor
         quantized_dict = self._quantize_one(full_layer_name, tensor)
         if len(quantized_dict) == 1:
-            return {0: next(iter(quantized_dict.values()))}
+            return {"": next(iter(quantized_dict.values()))}
         quantized, inv_scales = quantized_dict.values()
-        return {0: quantized, 1: inv_scales}
+        return {"weight": quantized, "scale": inv_scales}
 
     @property
     def reverse_op(self) -> ConversionOps:
@@ -959,8 +959,8 @@ class Fp8Deserialize(QuantizationOp):
     """Cast/view serialized FP8 tensors into their target module parameters."""
 
     def convert(
-        self, input_dict: dict[int | str, torch.Tensor], model=None, full_layer_name: str = "", **kwargs
-    ) -> dict[int | str, torch.Tensor]:
+        self, input_dict: dict[str, torch.Tensor], model=None, full_layer_name: str = "", **kwargs
+    ) -> dict[str, torch.Tensor]:
         output = {}
         for component, value in input_dict.items():
             value = value[0] if isinstance(value, list) else value
@@ -987,7 +987,7 @@ class Fp8Deserialize(QuantizationOp):
 
 
 class Fp8Dequantize(QuantizationOp):
-    """Dequantize FP8 weights using their per-block ``weight_scale_inv`` (component 0 + 1 -> component 0)."""
+    """Dequantize FP8 weights using their per-block scale (`{"weight", "scale"} -> {"": dense}`)."""
 
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
@@ -1068,20 +1068,20 @@ class Fp8Dequantize(QuantizationOp):
 
     def convert(
         self,
-        input_dict: dict[int | str, torch.Tensor],
+        input_dict: dict[str, torch.Tensor],
         full_layer_name: str | None = None,
         target_layer_name: str | None = None,
         model: torch.nn.Module | None = None,
         **kwargs,
-    ) -> dict[int, torch.Tensor]:
+    ) -> dict[str, torch.Tensor]:
         output_dtype = self._get_target_dtype(model, full_layer_name, target_layer_name)
-        quantized = input_dict.get(0, input_dict.get("weight", next(iter(input_dict.values()))))
+        quantized = input_dict.get("weight", next(iter(input_dict.values())))
         quantized = quantized[0] if isinstance(quantized, list) else quantized
-        scales = input_dict.get(1, input_dict.get("weight_scale_inv"))
+        scales = input_dict.get("scale", input_dict.get("weight_scale_inv"))
         if scales is not None:
             scales = scales[0] if isinstance(scales, list) else scales
-            return {0: self._dequantize_one(quantized, scales, output_dtype=output_dtype)}
-        return {0: quantized if output_dtype is None else quantized.to(output_dtype)}
+            return {"": self._dequantize_one(quantized, scales, output_dtype=output_dtype)}
+        return {"": quantized if output_dtype is None else quantized.to(output_dtype)}
 
     @property
     def reverse_op(self) -> ConversionOps:

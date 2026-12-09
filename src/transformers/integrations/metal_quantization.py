@@ -197,23 +197,18 @@ class MetalQuantize(QuantizationOp):
         self.hf_quantizer = hf_quantizer
 
     def convert(self, input_dict: dict, **kwargs) -> dict:
-        target_key, value = next(iter(input_dict.items()))
+        value = next(iter(input_dict.values()))
         value = value[0] if isinstance(value, list) else value
 
         bits = self.hf_quantizer.quantization_config.bits
         group_size = self.hf_quantizer.quantization_config.group_size
 
         w_packed, scales, biases = _affine_quantize_tensor(value, group_size, bits)
-
-        base = target_key.rsplit(".", 1)[0] if "." in target_key else ""
-        scale_key = f"{base}.scales" if base else "scales"
-        bias_key = f"{base}.qbiases" if base else "qbiases"
-
         orig_dtype = value.dtype
         return {
-            target_key: w_packed,
-            scale_key: scales.to(orig_dtype),
-            bias_key: biases.to(orig_dtype),
+            "weight": w_packed,
+            "scales": scales.to(orig_dtype),
+            "qbiases": biases.to(orig_dtype),
         }
 
 
@@ -232,23 +227,15 @@ class MetalDequantize(QuantizationOp):
         bits = self.hf_quantizer.quantization_config.bits
         group_size = self.hf_quantizer.quantization_config.group_size
 
-        # A model converter collects several weights (e.g. per expert): `*.weight` comes with `*.scales`, `*.qbiases`
-        result = {}
-        for key, weights in input_dict.items():
-            prefix = key.removesuffix("weight")
-            if key.endswith(("scales", "qbiases")):
-                continue
-            if prefix + "scales" not in input_dict:
-                result[key] = weights
-                continue
-            scales, qbiases = input_dict[prefix + "scales"], input_dict[prefix + "qbiases"]
-            result[key] = [
-                _affine_dequantize_tensor(w, s, b, group_size, bits).to(s.dtype)
-                for w, s, b in zip(weights, scales, qbiases)
-            ]
-        if "weight" in result:  # the general converter: one module
-            return {full_layer_name: result["weight"][0]}
-        return result
+        weight = input_dict.get("weight", next(iter(input_dict.values())))
+        weight = weight[0] if isinstance(weight, list) else weight
+        scales = input_dict.get("scales")
+        qbiases = input_dict.get("qbiases")
+        if scales is None or qbiases is None:
+            return {"": weight}
+        scales = scales[0] if isinstance(scales, list) else scales
+        qbiases = qbiases[0] if isinstance(qbiases, list) else qbiases
+        return {"": _affine_dequantize_tensor(weight, scales, qbiases, group_size, bits).to(scales.dtype)}
 
     @property
     def reverse_op(self) -> "ConversionOps":

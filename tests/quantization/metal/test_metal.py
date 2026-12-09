@@ -433,11 +433,12 @@ class MetalConversionOpsTest(unittest.TestCase):
         quantizer = self._make_quantizer()
         op = MetalQuantize(quantizer)
         weight = torch.randn(64, 256)
-        result = op.convert({"model.layer.weight": weight})
-        self.assertIn("model.layer.weight", result)
-        self.assertIn("model.layer.scales", result)
-        self.assertIn("model.layer.qbiases", result)
-        self.assertEqual(result["model.layer.weight"].dtype, torch.uint32)
+        result = op.convert({"": weight})
+        resolved = {quantizer.resolve_key("model.layer.weight", comp): t for comp, t in result.items()}
+        self.assertIn("model.layer.weight", resolved)
+        self.assertIn("model.layer.scales", resolved)
+        self.assertIn("model.layer.qbiases", resolved)
+        self.assertEqual(resolved["model.layer.weight"].dtype, torch.uint32)
 
     def test_metal_quantize_preserves_original_dtype(self):
         from transformers.integrations.metal_quantization import MetalQuantize
@@ -446,9 +447,9 @@ class MetalConversionOpsTest(unittest.TestCase):
         op = MetalQuantize(quantizer)
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
             weight = torch.randn(64, 256, dtype=dtype)
-            result = op.convert({"layer.weight": weight})
-            self.assertEqual(result["layer.scales"].dtype, dtype, f"scales dtype mismatch for input {dtype}")
-            self.assertEqual(result["layer.qbiases"].dtype, dtype, f"qbiases dtype mismatch for input {dtype}")
+            result = op.convert({"": weight})
+            self.assertEqual(result["scales"].dtype, dtype, f"scales dtype mismatch for input {dtype}")
+            self.assertEqual(result["qbiases"].dtype, dtype, f"qbiases dtype mismatch for input {dtype}")
 
     def test_metal_dequantize_returns_target_dtype(self):
         """MetalDequantize should return a tensor in the same dtype as the scales."""
@@ -459,24 +460,15 @@ class MetalConversionOpsTest(unittest.TestCase):
         for dtype in (torch.float16, torch.bfloat16):
             weight = torch.randn(64, 256, dtype=dtype)
             q_op = MetalQuantize(quantizer)
-            q_result = q_op.convert({"layer.weight": weight})
+            q_result = q_op.convert({"": weight})
 
             dq_quantizer = self._make_quantizer()
             dq_quantizer.pre_quantized = True
             dq_quantizer.quantization_config.dequantize = True
             dq_op = MetalDequantize(dq_quantizer)
 
-            dq_result = dq_op.convert(
-                {
-                    "weight": [q_result["layer.weight"]],
-                    "scales": [q_result["layer.scales"]],
-                    "qbiases": [q_result["layer.qbiases"]],
-                },
-                full_layer_name="layer.weight",
-            )
-            self.assertEqual(
-                dq_result["layer.weight"].dtype, dtype, f"dequantized dtype should match scales ({dtype})"
-            )
+            dq_result = dq_op.convert(q_result, full_layer_name="layer.weight")
+            self.assertEqual(dq_result[""].dtype, dtype, f"dequantized dtype should match scales ({dtype})")
 
     def test_quantize_then_dequantize_roundtrip(self):
         from transformers.integrations.metal_quantization import MetalDequantize, MetalQuantize
@@ -484,19 +476,12 @@ class MetalConversionOpsTest(unittest.TestCase):
         quantizer = self._make_quantizer(bits=4, group_size=64)
         q_op = MetalQuantize(quantizer)
         weight = torch.randn(64, 256)
-        q_result = q_op.convert({"layer.weight": weight})
+        q_result = q_op.convert({"": weight})
 
         dq_quantizer = self._make_quantizer(bits=4, group_size=64)
         dq_op = MetalDequantize(dq_quantizer)
-        dq_result = dq_op.convert(
-            {
-                "weight": [q_result["layer.weight"]],
-                "scales": [q_result["layer.scales"]],
-                "qbiases": [q_result["layer.qbiases"]],
-            },
-            full_layer_name="layer.weight",
-        )
-        w_deq = dq_result["layer.weight"].float()
+        dq_result = dq_op.convert(q_result, full_layer_name="layer.weight")
+        w_deq = dq_result[""].float()
         max_err = (weight - w_deq).abs().max().item()
         self.assertLess(max_err, 0.5, "Quantize -> Dequantize round-trip error too large")
 

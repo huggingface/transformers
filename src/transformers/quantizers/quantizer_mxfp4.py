@@ -208,8 +208,8 @@ class Mxfp4HfQuantizer(HfQuantizer):
 
     # `Mxfp4GptOssExperts`, as GPT-OSS saves them
     serialized_names = {
-        "gate_up_proj": ["gate_up_proj_blocks", "gate_up_proj_scales"],
-        "down_proj": ["down_proj_blocks", "down_proj_scales"],
+        "gate_up_proj": {"weight": "gate_up_proj_blocks", "scales": "gate_up_proj_scales"},
+        "down_proj": {"weight": "down_proj_blocks", "scales": "down_proj_scales"},
     }
 
     def get_load_operations(self):

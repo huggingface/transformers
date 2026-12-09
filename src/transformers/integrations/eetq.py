@@ -30,8 +30,8 @@ class EetqQuantize(QuantizationOp):
     def convert(
         self, input_dict: dict[str, list[torch.Tensor]], full_layer_name: str | None = None, **kwargs
     ) -> dict[str, torch.Tensor]:
-        _, value = tuple(input_dict.items())[0]
-        value = value[0]
+        value = next(iter(input_dict.values()))
+        value = value[0] if isinstance(value, list) else value
 
         value_device = value.device
         int8_weight = torch.t(value).contiguous().cpu()
@@ -40,7 +40,7 @@ class EetqQuantize(QuantizationOp):
         int8_weight = int8_weight.to(value_device)
         scales = scales.to(value_device)
 
-        return {full_layer_name: int8_weight, f"{full_layer_name}_scales": scales}
+        return {"weight": int8_weight, "weight_scales": scales}
 
 
 eetq_kernels_hub = None

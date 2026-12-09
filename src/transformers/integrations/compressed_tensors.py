@@ -83,18 +83,6 @@ class CompressedTensorsDequantize(QuantizationOp):
         ct_quantization_config = self.hf_quantizer.compressor.quantization_config
         dtype = kwargs["model"].get_parameter(full_layer_name).dtype
 
-        if 0 in input_dict:
-            names = self.hf_quantizer.serialized_names["weight"]
-            state_dict = {
-                names[comp] if isinstance(comp, int) else comp: (value[0] if isinstance(value, list) else value)
-                for comp, value in input_dict.items()
-            }
-            if "weight_scale" in state_dict:
-                scheme = self.scheme or get_dense_scheme(ct_quantization_config)
-                compressor = BaseCompressor.get_value_from_registry(scheme.format or ct_quantization_config.format)
-                state_dict = compressor.decompress(state_dict, scheme)
-            return {0: state_dict["weight"].to(dtype)}
-
         if "weight" in input_dict or "weight_scale" in input_dict:
             # The quantizer's general converter: the keys are the serialized names of one dense module
             state_dict = {name: value[0] if isinstance(value, list) else value for name, value in input_dict.items()}
@@ -102,7 +90,7 @@ class CompressedTensorsDequantize(QuantizationOp):
                 scheme = self.scheme or get_dense_scheme(ct_quantization_config)
                 compressor = BaseCompressor.get_value_from_registry(scheme.format or ct_quantization_config.format)
                 state_dict = compressor.decompress(state_dict, scheme)
-            return {full_layer_name: state_dict["weight"].to(dtype)}
+            return {"": state_dict["weight"].to(dtype)}
 
         quantization_scheme = self.scheme or get_experts_scheme(ct_quantization_config)
 

@@ -139,14 +139,17 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
 
     # Every name a compressed-tensors format stores for a weight; a checkpoint only has its own format's
     serialized_names = {
-        "weight": [
-            "weight",
-            "weight_scale",
-            "weight_zero_point",
-            "weight_global_scale",
-            "weight_packed",
-            "weight_shape",
-        ]
+        "weight": {
+            name: name
+            for name in (
+                "weight",
+                "weight_scale",
+                "weight_zero_point",
+                "weight_global_scale",
+                "weight_packed",
+                "weight_shape",
+            )
+        }
     }
 
     def get_load_operations(self):

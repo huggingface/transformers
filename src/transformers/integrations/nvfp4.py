@@ -191,7 +191,7 @@ class NVFP4Linear(nn.Module):
 
 
 class NVFP4Quantize(QuantizationOp):
-    """Pack a floating-point checkpoint weight into component indices `{0: weight, 1: scale, 2: scale_2, 3: input_scale, 4: sf}`."""
+    """Pack a floating-point checkpoint weight into component keys `{"weight", "scale", "scale_2", "input_scale", "sf"}`."""
 
     def __init__(self, device: torch.device):
         super().__init__()
@@ -203,11 +203,11 @@ class NVFP4Quantize(QuantizationOp):
         tensor = tensor[0] if isinstance(tensor, list) else tensor
         packed_weight = kernel.pack(tensor.to(torch.bfloat16), device=self.device)
         return {
-            0: packed_weight.qweight,
-            1: packed_weight.sf_rowmajor,
-            2: 1 / packed_weight.global_scale,
-            3: torch.empty(0, device=self.device),
-            4: packed_weight.sf,
+            "weight": packed_weight.qweight,
+            "scale": packed_weight.sf_rowmajor,
+            "scale_2": 1 / packed_weight.global_scale,
+            "input_scale": torch.empty(0, device=self.device),
+            "sf": packed_weight.sf,
         }
 
 
@@ -220,51 +220,51 @@ def swizzled_sf_shape(out_features: int, in_features: int) -> tuple[int, int]:
 
 
 class NVFP4Deserialize(QuantizationOp):
-    """View block scales (1) as uint8 + build swizzled sf (4); reshape scalar scales (2, 3)."""
+    """View block scales (`"scale"`) as uint8 + build swizzled `"sf"`; reshape scalar scales (`"scale_2"`, `"input_scale"`)."""
 
     def __init__(self, hf_quantizer=None):
         super().__init__(hf_quantizer)
 
-    def convert(self, input_dict, full_layer_name=None, **kwargs) -> dict[int, torch.Tensor]:
-        output: dict[int, torch.Tensor] = {}
+    def convert(self, input_dict, full_layer_name=None, **kwargs) -> dict[str, torch.Tensor]:
+        output: dict[str, torch.Tensor] = {}
         for component, value in input_dict.items():
             tensor = value[0] if isinstance(value, list) else value
-            if component == 1:  # block scales
+            if component == "scale":
                 tensor = tensor.view(torch.uint8)
-                output[1] = tensor
+                output["scale"] = tensor
                 sf_shape = swizzled_sf_shape(tensor.shape[-2], tensor.shape[-1] * SF_VEC_SIZE)
-                output[4] = swizzle_sf(tensor).view(torch.int32).view(*tensor.shape[:-2], *sf_shape)
-            elif component in (2, 3):  # `weight_scale_2` / `input_scale`, saved 0-d
+                output["sf"] = swizzle_sf(tensor).view(torch.int32).view(*tensor.shape[:-2], *sf_shape)
+            elif component in ("scale_2", "input_scale"):
                 output[component] = tensor.float().reshape(-1)
             else:
                 output[component] = tensor
-        if 2 in output:  # an `NVFP4Linear`
-            output.setdefault(3, torch.empty(0, device=output[0].device))
+        if "scale_2" in output:
+            output.setdefault("input_scale", torch.empty(0, device=output["weight"].device))
         return output
 
 
 class NVFP4Dequantize(QuantizationOp):
-    """Dense weights, `fp4 * weight_scale * weight_scale_2` (two e2m1 values per byte, low nibble first)."""
+    """Dense weights, `fp4 * scale * scale_2` (two e2m1 values per byte, low nibble first)."""
 
     def __init__(self, hf_quantizer=None):
         super().__init__(hf_quantizer)
 
     def convert(self, input_dict, model=None, full_layer_name=None, **kwargs):
         dtype = model.get_parameter_or_buffer(full_layer_name).dtype
-        weight = input_dict[0]
+        weight = input_dict["weight"]
         weight = weight[0] if isinstance(weight, list) else weight
-        scales = input_dict.get(1)
-        scales_2 = input_dict.get(2)
+        scales = input_dict.get("scale")
+        scales_2 = input_dict.get("scale_2")
         if scales is not None and scales_2 is not None:
             scales = scales[0] if isinstance(scales, list) else scales
             scales_2 = scales_2[0] if isinstance(scales_2, list) else scales_2
-            # Inkling2Loop checkpoints store `amax` (2) + `outer_scale_denominator` (3) -> global factor = amax / denom
-            denominator = input_dict.get(3)
-            if denominator is not None and full_layer_name is not None and "experts" in full_layer_name:
+            # Inkling2Loop checkpoints store `amax` (`scale_2`) + `outer_scale_denominator` (distinct from `input_scale`)
+            denominator = input_dict.get("outer_scale_denominator")
+            if denominator is not None:
                 denominator = denominator[0] if isinstance(denominator, list) else denominator
                 scales_2 = scales_2.float() / denominator.float()
             weight = dequantize_nvfp4(weight, scales, scales_2)
-        return {0: weight.to(dtype)}
+        return {"": weight.to(dtype)}
 
     @property
     def reverse_op(self) -> ConversionOps:

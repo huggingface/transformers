@@ -108,6 +108,8 @@ class EetqHfQuantizer(HfQuantizer):
     def is_trainable(self) -> bool:
         return True
 
+    serialized_names = {"weight": {"weight": "weight", "weight_scales": "weight_scales"}}
+
     def get_quantize_ops(self):
         from ..integrations.eetq import EetqQuantize
 

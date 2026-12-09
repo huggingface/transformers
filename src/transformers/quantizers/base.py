@@ -188,7 +188,7 @@ class HfQuantizer(ABC):
         from ..distributed.parallel_utils import replace_layer_number_by_wildcard
 
         params = {replace_layer_number_by_wildcard(name) for name, _ in model.named_parameters()}
-        names = {name for serialized in self.serialized_names.values() for name in serialized}
+        names = {name for serialized in self.serialized_names.values() for name in serialized.values()}
         # A param named after a planned one shards like it: `gate_up_proj_scale_inv`, `gate_up_proj_blocks`
         for key, style in list(parallel_plan.items()):
             module, _, planned = key.rpartition(".")
@@ -388,9 +388,9 @@ class HfQuantizer(ABC):
             f"{self.quantization_config.quant_method} is not available yet and will be supported soon."
         )
 
-    # Maps a non quantized parameter name to its corresponding quantized names
-    # e.g. `{"weight": ["weight", "weight_scale_inv"]}` means a weight becomes weight + scale inv.
-    serialized_names: dict[str, list[str]] = {}
+    # Maps each canonical parameter leaf to `{component_key: serialized_name}` (required for formats with `QuantizationOp`).
+    # E.g. `{"weight": {"weight": "weight", "scale": "weight_scale_inv"}}`.
+    serialized_names: dict[str, dict[str, str]] = {}
 
     def get_load_operations(self) -> dict[str, type["QuantizationOp"]]:
         """
@@ -421,70 +421,78 @@ class HfQuantizer(ABC):
     # `rename_layer`. E.g. `{"scale": "weight_scale_inv"}` renames `*.scale`
     checkpoint_renames: dict[str, str] = {}
 
-    def resolve_key(self, target_key: str, component: int) -> str:
+    @staticmethod
+    def _compile_suffix_matcher(patterns: list[str]):
+        """Build a pre-compiled suffix alternation regex anchored at `.` (or start of key)."""
+        from ..core_model_loading import build_glob_alternation
+
+        globs = []
+        for pattern in patterns:
+            escaped = pattern.replace(".", r"\.")
+            globs.append(rf"{escaped}$" if pattern.startswith(".") else rf"(?:^|\.){escaped}$")
+        regex, group_to_glob, _ = build_glob_alternation(globs)
+        return regex, list(group_to_glob)
+
+    def resolve_key(self, target_key: str, component: str) -> str:
         """
         Map `(target_key, component)` back to its serialized parameter name via `self.serialized_names`.
 
         Example (FP8):
-            resolve_key("model.layers.0.mlp.experts.gate_up_proj", 0) -> "model.layers.0.mlp.experts.gate_up_proj"
-            resolve_key("model.layers.0.mlp.experts.gate_up_proj", 1) -> "model.layers.0.mlp.experts.gate_up_proj_scale_inv"
-            resolve_key("model.layers.0.mlp.experts.2.w1.weight", 1)  -> "model.layers.0.mlp.experts.2.w1.weight_scale_inv"
+            resolve_key("model.layers.0.mlp.experts.gate_up_proj", "weight") -> "model.layers.0.mlp.experts.gate_up_proj"
+            resolve_key("model.layers.0.mlp.experts.gate_up_proj", "scale")  -> "model.layers.0.mlp.experts.gate_up_proj_scale_inv"
+            resolve_key("model.layers.0.mlp.experts.2.w1.weight", "scale")   -> "model.layers.0.mlp.experts.2.w1.weight_scale_inv"
         """
         if not component:
             return target_key
         prefix, dot, leaf = target_key.rpartition(".")
-        names = self.serialized_names.get(leaf)
-        if names and component < len(names):
-            return f"{prefix}{dot}{names[component]}"
-        return target_key
+        components = self.serialized_names.get(leaf) or self.serialized_names.get(f".{leaf}")
+        if components is None or component not in components:
+            raise KeyError(
+                f"{self.__class__.__name__}.serialized_names has no component {component!r} for leaf {leaf!r} "
+                f"(target_key={target_key!r})."
+            )
+        serialized = components[component]
+        return f"{prefix}{serialized}" if serialized.startswith(".") else f"{prefix}{dot}{serialized}"
 
     @cached_property
     def _checkpoint_renamer(self):
         if not self.checkpoint_renames:
             return None
-        from ..core_model_loading import build_glob_alternation
-
         items = sorted(self.checkpoint_renames.items(), key=lambda kv: -len(kv[0]))
-        globs = []
-        for pattern, _ in items:
-            escaped = pattern.replace(".", r"\.")
-            globs.append(rf"(?:^|\.){escaped}$")
-        regex, group_to_glob, _ = build_glob_alternation(globs)
-        by_group = {group: (pattern.rsplit(".", 1)[-1], repl) for group, (pattern, repl) in zip(group_to_glob, items)}
+        regex, groups = self._compile_suffix_matcher([pattern for pattern, _ in items])
+        by_group = {group: (pattern.rsplit(".", 1)[-1], repl) for group, (pattern, repl) in zip(groups, items)}
         return regex, by_group
 
     @cached_property
     def _serialized_matcher(self):
         if not self.serialized_names:
             return None
-        from ..core_model_loading import build_glob_alternation
-
         entries = sorted(
-            ((name, base, idx) for base, names in self.serialized_names.items() for idx, name in enumerate(names)),
+            (
+                (name, base, component)
+                for base, components in self.serialized_names.items()
+                for component, name in components.items()
+            ),
             key=lambda item: -len(item[0]),
         )
-        globs = []
-        for name, _, _ in entries:
-            escaped = name.replace(".", r"\.")
-            globs.append(rf"{escaped}$" if name.startswith(".") else rf"(?:^|\.){escaped}$")
-        regex, group_to_glob, _ = build_glob_alternation(globs)
-        return regex, dict(zip(group_to_glob, entries))
+        regex, groups = self._compile_suffix_matcher([name for name, _, _ in entries])
+        return regex, dict(zip(groups, entries))
 
-    def rename_layer(self, key: str, reverse: bool = False) -> tuple[str, int]:
+    def rename_layer(self, key: str, reverse: bool = False) -> tuple[str, str]:
         """
         Peel a serialized companion suffix off `key` using the pre-compiled `build_glob_alternation` matchers,
-        returning `(canonical_key, component_idx)`.
+        returning `(canonical_key, component_key)`.
 
         On load (`reverse=False`), `self.checkpoint_renames` runs first (e.g. `.scale` -> `.weight_scale_inv`),
-        then `self.serialized_names` maps the leaf to its canonical base and component index:
-            "model.layers.0.mlp.experts.2.w1.weight_scale_inv" -> ("model.layers.0.mlp.experts.2.w1.weight", 1)
-            "model.layers.0.mlp.experts.gate_up_proj_scale_inv" -> ("model.layers.0.mlp.experts.gate_up_proj", 1)
-            "model.layers.0.self_attn.q_proj.bias"             -> ("model.layers.0.self_attn.q_proj.bias", 0)
+        then `self.serialized_names` maps the leaf to its canonical base and component key:
+            "model.layers.0.mlp.experts.2.w1.weight_scale_inv" -> ("model.layers.0.mlp.experts.2.w1.weight", "scale")
+            "model.layers.0.mlp.experts.gate_up_proj_scale_inv" -> ("model.layers.0.mlp.experts.gate_up_proj", "scale")
+            "model.layers.0.self_attn.q_proj.bias"             -> ("model.layers.0.self_attn.q_proj.bias", "")
         """
         if not self.serialized_names or (not reverse and not self.pre_quantized):
-            return key, 0
+            return key, ""
         if reverse and getattr(self.quantization_config, "dequantize", False):
-            return key, 0
+            return key, ""
 
         if not reverse and self._checkpoint_renamer is not None:
             regex, by_group = self._checkpoint_renamer
@@ -495,9 +503,9 @@ class HfQuantizer(ABC):
         if self._serialized_matcher is not None:
             regex, by_group = self._serialized_matcher
             if (match := regex.search(key)) is not None and match.lastgroup is not None:
-                name, base, idx = by_group[match.lastgroup]
-                return key[: -len(name)] + base, idx
-        return key, 0
+                name, base, component = by_group[match.lastgroup]
+                return key[: -len(name)] + base, component
+        return key, ""
 
     def weight_converter(
         self,

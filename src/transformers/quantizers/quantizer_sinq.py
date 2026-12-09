@@ -168,7 +168,7 @@ class SinqHfQuantizer(HfQuantizer):
         return SinqQuantize(self)
 
     # A checkpoint produced by `SINQLinear.state_dict`, rebuilt into a `SINQLinear`
-    serialized_names = {".weight": [".W_q", ".meta", ".bias"]}
+    serialized_names = {".weight": {".W_q": ".W_q", ".meta": ".meta", ".bias": ".bias"}}
 
     def get_load_operations(self):
         from ..integrations.sinq import SinqDeserialize

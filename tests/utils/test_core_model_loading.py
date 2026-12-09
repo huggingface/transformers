@@ -353,7 +353,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         ):
             converter.add_tensor(
                 "experts.*.w1.weight",
-                0,
+                "",
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
             )
 
@@ -365,7 +365,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         ):
             converter.add_tensor(
                 "experts.*.w3.weight",
-                0,
+                "",
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
             )
 
@@ -618,7 +618,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
 
         class MiniFP8Quantizer:
             pre_quantized = False
-            serialized_names = {"weight": ["weight", "weight_scale_inv"]}
+            serialized_names = {"weight": {"weight": "weight", "scale": "weight_scale_inv"}}
 
             def __init__(self):
                 self.quantization_config = SimpleNamespace(weight_block_size=block_size, scale_fmt="float")
@@ -631,7 +631,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
                 return f"{prefix}{dot}{self.serialized_names[leaf][component]}" if component else target_key
 
             def rename_layer(self, key, reverse=False):
-                return key, 0
+                return key, ""
 
             def weight_converter(self, transform, model, param_name, reverse=False):
                 transform.operations = [*transform.operations, Fp8Quantize(self.quantization_config)]
@@ -1350,7 +1350,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
                 tensor = next(iter(input_dict.values()))
                 tensor = tensor[0] if isinstance(tensor, list) else tensor
                 received.append(tensor.dtype)
-                return {0: (tensor * 10).round().to(torch.int8)}
+                return {"": (tensor * 10).round().to(torch.int8)}
 
         class OnTheFlyQuantizer:
             pre_quantized = False
@@ -1359,7 +1359,7 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
                 return target_key
 
             def rename_layer(self, key, reverse=False):
-                return key, 0
+                return key, ""
 
             def weight_converter(self, transform, model, param_name, reverse=False):
                 if param_name.endswith("down_proj.weight"):

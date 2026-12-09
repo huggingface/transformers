@@ -152,10 +152,6 @@ class QuantizationOp(ConversionOps):
                     output[output_component][pattern].append(tensor)
         return output
 
-    @property
-    def reverse_op(self) -> ConversionOps:
-        return QuantizationOp(self.hf_quantizer)
-
 
 class _IdentityOp(ConversionOps):
     """Pass-through reverse op for dequantize operations.
@@ -1008,11 +1004,11 @@ class WeightTransform:
                 value = [value]
         object.__setattr__(self, name, value)
 
-    def next_tensor_idx(self, pattern: str, component: int = 0) -> int:
+    def next_tensor_idx(self, pattern: str, component: str = "") -> int:
         return len(self.collected_tensors[component][pattern])
 
     @trace_loading
-    def add_tensor(self, pattern: str, component: int, future: Future):
+    def add_tensor(self, pattern: str, component: str, future: Future):
         self.collected_tensors[component][pattern].append(future)
 
     def _scoped_match(self, source_key: str) -> tuple[str | None, str, re.Match[str]] | None:
@@ -1145,7 +1141,7 @@ class WeightRenaming(WeightTransform):
         model=None,
         config=None,
         loading_info: LoadStateDictInfo | None = None,
-        rename_component: Callable[[str, int], str] | None = None,
+        rename_component: Callable[[str, str], str] | None = None,
     ):
         collected = self.materialize_tensors()
         pattern_tensors = next(iter(collected.values()))
@@ -1386,7 +1382,7 @@ class WeightConverter(WeightTransform):
         model=None,
         config=None,
         loading_info: LoadStateDictInfo | None = None,
-        rename_component: Callable[[str, int], str] | None = None,
+        rename_component: Callable[[str, str], str] | None = None,
     ):
         """
         Materialize `self.collected_tensors`, run every op in `self.operations`, and emit `{full_param_name: tensor}`.
@@ -1395,7 +1391,8 @@ class WeightConverter(WeightTransform):
         - Structural ops run independently on each component's `{pattern: tensors}` dict.
         - `QuantizationOp` subclasses act across components per `(pattern, index)` via `op.apply(...)`.
         - Final emit reattaches `(prefix, suffix)` and calls `rename_component(output_name, component)` for any
-          non-zero component (e.g. `hf_quantizer.resolve_key` turning `gate_up_proj` + `1` into `gate_up_proj_scale_inv`).
+          non-empty component (e.g. `hf_quantizer.resolve_key` turning `gate_up_proj` + `"scale"` into
+          `gate_up_proj_scale_inv`).
         """
         collected = self.materialize_tensors()
 
@@ -1422,7 +1419,11 @@ class WeightConverter(WeightTransform):
                     output_name = pattern
                 else:
                     output_name = f"{prefix}{pattern}{suffix}"
-                if component and rename_component is not None:
+                if component:
+                    if rename_component is None:
+                        raise ValueError(
+                            f"Cannot resolve non-empty component {component!r} for {output_name!r} without `rename_component`."
+                        )
                     output_name = rename_component(output_name, component)
                 output[output_name] = tensor
         return output
@@ -1894,7 +1895,7 @@ def convert_and_load_state_dict_in_model(
 
     renamings = [entry for entry in weight_mapping if isinstance(entry, WeightRenaming)]
     converters = [entry for entry in weight_mapping if isinstance(entry, WeightConverter)]
-    param_name_to_load: dict[str, WeightRenaming | WeightConverter] = {}
+    param_name_to_load: dict[str, WeightConverter] = {}
 
     if dtype_plan != {}:
         dtype_policy_alt, dtype_policy_by_group_name, _ = build_glob_alternation(list(dtype_plan.keys()))
@@ -1906,29 +1907,40 @@ def convert_and_load_state_dict_in_model(
         # 1. Model renamings first so `hf_quantizer.rename_layer` always sees canonical model module names
         key = apply_renamings(original_key, renamings)
         was_renamed = key != original_key
-        # 2. Quantizer rename -> canonical key + component index from `serialized_names`
-        component = 0
+        # 2. Quantizer rename -> canonical key + unique component name from `serialized_names`
+        component = ""
         if hf_quantizer is not None:
             key, component = hf_quantizer.rename_layer(key)
         # Re-run renamings only if step 1 didn't match and peeling a companion suffix revealed a `.weight`-anchored rename
-        pending_renamings = renamings if (not was_renamed and component != 0) else []
+        pending_renamings = renamings if (not was_renamed and component) else []
         # 3. Match at most one WeightConverter + adjust `base_model_prefix`
         renamed_key, source_pattern = rename_source_key(
             key, pending_renamings, converters, base_model_prefix, meta_model_state_dict
         )
-        if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
+
+        # Resolve concrete serialized param before checking fallback (handles formats like MXFP4 whose model params
+        # are `gate_up_proj_blocks`/`gate_up_proj_scales` rather than `gate_up_proj`).
+        meta_key = renamed_key
+        if component and hf_quantizer is not None:
+            try:
+                resolved = hf_quantizer.resolve_key(renamed_key, component)
+            except KeyError:
+                resolved = None
+            if resolved is not None and resolved in meta_model_state_dict:
+                meta_key = resolved
+
+        if (
+            renamed_key not in meta_model_state_dict
+            and meta_key not in meta_model_state_dict
+            and original_key in meta_model_state_dict
+        ):
             renamed_key, source_pattern = rename_source_key(
                 original_key, [], [], base_model_prefix=base_model_prefix, meta_state_dict=meta_model_state_dict
             )
-            component = 0
+            component = ""
+            meta_key = renamed_key
 
-        meta_key = renamed_key
-        if component and hf_quantizer is not None:
-            resolved = hf_quantizer.resolve_key(renamed_key, component)
-            if resolved in meta_model_state_dict:
-                meta_key = resolved
-
-        # 3. Collect into 3-level converter ([0: { 'pattern': { 'list' } }, ...]
+        # 4. Collect into 3-level converter (`component -> pattern -> list`)
         if meta_key in meta_model_state_dict:
             empty_param = meta_model_state_dict.get(meta_key)
             if renamed_key not in param_name_to_load:
@@ -1957,7 +1969,7 @@ def convert_and_load_state_dict_in_model(
             tensor_idx = mapping.next_tensor_idx(pattern_key, component)
             param_device = get_device(device_map, meta_key, valid_torch_device=True)
             sharding_op = DtensorShardOperation(empty_param) if is_dtensor(empty_param) else None
-            if sharding_op is None and isinstance(mapping, WeightConverter) and mapping.force_cpu:
+            if sharding_op is None and mapping.force_cpu:
                 param_device = "cpu"
 
             future_or_tensor = spawn_materialize(
@@ -2055,7 +2067,7 @@ def revert_weight_conversion(
     conversion_mapping: dict[str, WeightRenaming | WeightConverter] = {}
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
-        key, component = original_key, 0
+        key, component = original_key, ""
         if hf_quantizer is not None and getattr(model, "hf_quantizer", None) is not None:
             key, component = hf_quantizer.rename_layer(original_key, reverse=True)
         renamed_key, source_pattern = apply_converters(key, converters)
@@ -2067,15 +2079,14 @@ def revert_weight_conversion(
                 conversion_mapping[renamed_key] = conv
             conversion_mapping[renamed_key].add_tensor(source_pattern, component, tensor)
         elif hf_quantizer is not None:
-            conv = hf_quantizer.weight_converter(
-                WeightConverter(original_key, original_key, []), model, original_key, reverse=True
-            )
-            conversion_mapping[original_key] = conv
-            conv.add_tensor(original_key, 0, tensor)
+            if key not in conversion_mapping:
+                conv = hf_quantizer.weight_converter(WeightConverter(key, key, []), model, key, reverse=True)
+                conversion_mapping[key] = conv
+            conversion_mapping[key].add_tensor(key, component, tensor)
         else:
             renamed_key = apply_renamings(original_key, renamings)
             mapping = conversion_mapping.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))
-            mapping.add_tensor(original_key, 0, tensor)
+            mapping.add_tensor(original_key, "", tensor)
 
     rename_component = hf_quantizer.resolve_key if hf_quantizer is not None else None
     new_state_dict = {}
