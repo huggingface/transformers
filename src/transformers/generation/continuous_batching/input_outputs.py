@@ -1094,10 +1094,14 @@ class ContinuousBatchingIOs:
         varlen and decode batches can never be mixed up."""
         if self.use_block_table and self.cache.proto_mla_block_table:
             return (self.num_q_tokens, self._proto_len_k_bucket)
-        # Keys for batches using the block table, which reads no KV. With varlen block tables, the number of sequences
-        # is padded on its own (see `_get_num_sequences`), so it joins the key
+        # Keys for batches using the block table, which reads no KV. Varlen batches through the block table pad the
+        # number of sequences on its own (see `_get_num_sequences`), so it joins the key when it differs from the number
+        # of query tokens
         if self.use_block_table:
-            return (self.num_q_tokens, self.max_length_q, self._get_num_sequences(use_padding=True))
+            num_sequences = self._get_num_sequences(use_padding=True)
+            if num_sequences == self.num_q_tokens:
+                return (self.num_q_tokens, self.max_length_q)
+            return (self.num_q_tokens, self.max_length_q, num_sequences)
         # Keys for batches without the block table
         if self.mtp_mode:
             key = (self.num_q_tokens, self.max_length_q, self.max_kv_read, *self.max_length_k.values())
