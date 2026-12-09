@@ -71,7 +71,7 @@ class LxmertModelTester:
         is_training=True,
         task_matched=True,
         task_mask_lm=True,
-        task_obj_predict=True,
+        task_obj_predict=False,
         task_qa=True,
         visual_obj_loss=True,
         visual_attr_loss=True,
@@ -489,7 +489,7 @@ class LxmertModelTester:
             result_pretrain_more.question_answering_score.shape, (self.batch_size, num_large_labels)
         )
 
-    def prepare_config_and_inputs_for_common(self, return_obj_labels=False):
+    def prepare_config_and_inputs_for_common(self):
         config_and_inputs = self.prepare_config_and_inputs()
         (
             config,
@@ -512,12 +512,6 @@ class LxmertModelTester:
             "token_type_ids": token_type_ids,
             "attention_mask": input_mask,
         }
-
-        if return_obj_labels:
-            inputs_dict["obj_labels"] = obj_labels
-        else:
-            config.task_obj_predict = False
-
         return config, inputs_dict
 
 

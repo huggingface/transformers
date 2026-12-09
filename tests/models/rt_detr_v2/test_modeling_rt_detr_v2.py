@@ -124,7 +124,6 @@ class RTDetrV2ModelTester(ModelTesterConfigMixin):
 
     def prepare_config_and_inputs(self):
         pixel_values = floats_tensor([self.batch_size, self.num_channels, self.image_size, self.image_size])
-
         pixel_mask = torch.ones([self.batch_size, self.image_size, self.image_size], device=torch_device)
 
         labels = None
@@ -140,7 +139,6 @@ class RTDetrV2ModelTester(ModelTesterConfigMixin):
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -187,6 +185,7 @@ class RTDetrV2ModelTester(ModelTesterConfigMixin):
             image_size=self.image_size,
             disable_custom_kernels=self.disable_custom_kernels,
             with_box_refine=self.with_box_refine,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):

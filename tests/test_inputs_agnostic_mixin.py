@@ -2151,7 +2151,10 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         self.assertEqual(cos.shape[-1], inv_freq.shape[-1] * 4)  # the freq are `//4` of head dim
 
     def test_model_rope_with_partial_rotation(self):
-        config = self.model_tester.get_config()
+        # FIXME raushan and refactor all rope tests: rope tests should either
+        # 1) not need dummy inputs if forward via RopeModule only and check the returned cos/sin
+        # 2) use dummy inputs for tests that do full model forward
+        config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
         text_config = config.get_text_config(decoder=True)
         base_model_class = None
         for model_class in self.all_model_classes:
@@ -2167,9 +2170,6 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
         if not hasattr(text_config, "rope_parameters"):
             self.skipTest("This model does not have RoPE")
 
-        if base_model_class.main_input_name != "input_ids":
-            self.skipTest("This model requires non-text inputs")
-
         if not hasattr(text_config, "vocab_size"):
             self.skipTest("This model has no vocab size defined and the test doesn't yet support non-text modalities.")
 
@@ -2183,7 +2183,11 @@ class ModelRotaryEmbeddingTesterMixin(ModelTesterHost):
             self.skipTest("This model requires more than single main input, skip for now as it's not supported")
 
         input_ids = ids_tensor([1, 10], text_config.vocab_size)
-        model_kwargs = {"input_ids": input_ids}
+        model_kwargs = {}
+        if base_model_class.main_input_name != "input_ids":
+            model_kwargs[base_model_class.main_input_name] = input_dict[base_model_class.main_input_name][:1]
+        else:
+            model_kwargs = {"input_ids": input_ids}
 
         if config.is_encoder_decoder:
             model_kwargs["decoder_input_ids"] = input_ids.clone()

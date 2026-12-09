@@ -96,6 +96,8 @@ class BambaModelTester(ModelTesterConfigMixin):
         for key, value in self.get_small_config_defaults(**kwargs).items():
             setattr(self, key, value)
 
+        self._update_layer_configs()
+
     def prepare_config_and_inputs(self):
         input_ids = ids_tensor([self.batch_size, self.seq_length], self.vocab_size)
 
@@ -107,7 +109,6 @@ class BambaModelTester(ModelTesterConfigMixin):
         if self.use_labels:
             token_labels = ids_tensor([self.batch_size, self.seq_length], self.num_labels)
 
-        self._update_layer_configs()
         config = self.get_config()
 
         return config, input_ids, input_mask, token_labels

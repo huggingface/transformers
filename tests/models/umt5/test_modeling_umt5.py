@@ -121,7 +121,6 @@ class UMT5ModelTester(ModelTesterConfigMixin):
         decoder_input_ids = decoder_input_ids.clamp(self.pad_token_id + 1)
 
         config = self.get_config()
-        config.encoder_attention_heads = config.num_attention_heads
         input_dict = self.prepare_inputs_dict(config, input_ids, decoder_input_ids)
         return config, input_dict
 
