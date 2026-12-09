@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import torch
 
 from ..modeling_flash_attention_utils import _flash_attention_forward, flash_attn_supports_top_left_mask
@@ -23,6 +25,17 @@ def get_target_dtype(query: torch.Tensor, module: torch.nn.Module) -> torch.dtyp
         else:
             return next(layer for layer in module.modules() if isinstance(layer, torch.nn.Linear)).weight.dtype
     return None
+
+
+@lru_cache
+def _flash_need_head_padding(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
+    """Returns True if the flash version needs to pad the value head dim to the query head dim."""
+    # FA4 is the only one that supports different head dims
+    if not is_flash_attention_requested(attn_implementation, version=4):
+        return head_dim > v_head_dim
+    # On B200 some specific head_dims still need padding
+    major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+    return major == 9 and head_dim in (256, 512)
 
 
 def flash_attention_forward(
@@ -67,9 +80,10 @@ def flash_attention_forward(
         qv, value_weight = None, None
 
     # FA2 and FA3 (outside a few shapes) require the query and value to share a head dim, so pad `value` up to the query
-    # head dim. FA4 takes these shapes as they are.
+    # head dim. FA4 supports different head dims for some specific shapes, hence the small (cached) helper
     head_dim, v_head_dim = query.shape[-1], value.shape[-1]
-    pad_value = qv is None and head_dim > v_head_dim and not is_flash_attention_requested(module.config, version=4)
+    attn_implementation = module.config._attn_implementation  # type: ignore <- the config is cached on the module
+    pad_value = qv is None and _flash_need_head_padding(attn_implementation, head_dim, v_head_dim)
     if pad_value:
         value = torch.nn.functional.pad(value, [0, head_dim - v_head_dim])
 
