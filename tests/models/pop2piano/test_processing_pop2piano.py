@@ -82,6 +82,13 @@ class Pop2PianoProcessorTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmpdirname, ignore_errors=True)
 
+    def test_from_pretrained(self):
+        processor = Pop2PianoProcessor.from_pretrained(self.tmpdirname)
+
+        self.assertIsInstance(processor, Pop2PianoProcessor)
+        self.assertIsInstance(processor.tokenizer, Pop2PianoTokenizer)
+        self.assertIsInstance(processor.feature_extractor, Pop2PianoFeatureExtractor)
+
     def test_save_load_pretrained_additional_features(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             processor = Pop2PianoProcessor(
