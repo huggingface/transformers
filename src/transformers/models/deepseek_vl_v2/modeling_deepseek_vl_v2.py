@@ -332,8 +332,5 @@ class DeepseekVLV2ForConditionalGeneration(DeepseekVLV2PreTrainedModel, Generati
             image_outputs=outputs.image_outputs,
         )
 
-    def pack_image_features(self):
-        raise AttributeError("Not needed for DeepseekVLV2")
-
 
 __all__ = ["DeepseekVLV2PreTrainedModel", "DeepseekVLV2Model", "DeepseekVLV2ForConditionalGeneration"]
