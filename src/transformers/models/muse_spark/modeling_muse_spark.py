@@ -92,16 +92,15 @@ class MuseSparkRMSNorm(nn.Module):
         if self.with_scale:
             self.weight = nn.Parameter(torch.ones(hidden_size), requires_grad=True)
 
-    def _norm(self, hidden_states: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
         mean_squared = hidden_states.pow(2).mean(-1, keepdim=True) + self.variance_epsilon
         # Use torch.pow() (over torch.sqrt() or torch.rsqrt()) to address compiler differences between Torch and JAX
-        return hidden_states * torch.pow(mean_squared, -0.5)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        normed_output = self._norm(hidden_states.float())
+        hidden_states = hidden_states * torch.pow(mean_squared, -0.5)
         if self.with_scale:
-            normed_output = normed_output * self.weight.float()
-        return normed_output.type_as(hidden_states)
+            hidden_states = hidden_states * self.weight.float()
+        return hidden_states.to(input_dtype)
 
 
 class MuseSparkTextCenteredRMSNorm(nn.Module):
@@ -110,15 +109,15 @@ class MuseSparkTextCenteredRMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
-        output = self._norm(x.float())
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
         # (x * w).to(bfloat16) instead of x.to(bfloat16) * w
         # See https://github.com/huggingface/transformers/pull/29402
-        output = output * (1.0 + self.weight).float()
-        return output.type_as(x)
+        hidden_states = hidden_states * (1.0 + self.weight).float()
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
@@ -130,14 +129,14 @@ class MuseSparkTextInputScaledRMSNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(hidden_size))
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-
-    def forward(self, x):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
         # Different order from MuseSparkTextCenteredRMSNorm: first scale, then normalize.
-        output = x.float() * (1.0 + self.weight).float()
-        output = self._norm(output.type_as(x).float())  # round with fp32->bf16->f32 before norm
-        return output.type_as(x)
+        hidden_states = hidden_states.to(torch.float32) * (1.0 + self.weight).float()
+        hidden_states = hidden_states.to(input_dtype).to(torch.float32)  # round with fp32->bf16->f32 before norm
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"

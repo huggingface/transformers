@@ -41,16 +41,17 @@ from ...utils.output_capturing import capture_outputs
 from .configuration_nanochat import NanoChatConfig
 
 
-class NanoChatRMSNorm(torch.nn.Module):
+class NanoChatUnweightedRMSNorm(torch.nn.Module):
     def __init__(self, eps: float = 1e-6):
         super().__init__()
         self.variance_epsilon = eps
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.variance_epsilon)
-
-    def forward(self, x):
-        return self._norm(x.float()).type_as(x)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
     def extra_repr(self):
         return f"eps={self.variance_epsilon}"
@@ -197,8 +198,8 @@ class NanoChatAttention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
 
-        self.q_norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
-        self.k_norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.q_norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.k_norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -270,8 +271,8 @@ class NanoChatDecoderLayer(GradientCheckpointingLayer):
 
         self.mlp = NanoChatMLP(config)
 
-        self.input_layernorm = NanoChatRMSNorm(eps=config.rms_norm_eps)
-        self.post_attention_layernorm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.input_layernorm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.post_attention_layernorm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -345,7 +346,7 @@ class NanoChatModel(NanoChatPreTrainedModel):
             [NanoChatDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
 
-        self.norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
         self.rotary_emb = NanoChatRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
 

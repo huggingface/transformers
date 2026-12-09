@@ -48,15 +48,19 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..llama4.modeling_llama4 import Llama4TextWeightlessRMSNorm
+from ..llama4.modeling_llama4 import Llama4TextUnweightedRMSNorm
 from .configuration_dory import DoryConfig
 
 
-class DoryL2Norm(Llama4TextWeightlessRMSNorm):
+class DoryL2Norm(Llama4TextUnweightedRMSNorm):
     """Projects onto the unit sphere: nGPT keeps every hidden state at norm 1, not RMS 1."""
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) + self.variance_epsilon)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        squared_norm = hidden_states.pow(2).sum(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(squared_norm + self.variance_epsilon)
+        return hidden_states.to(input_dtype)
 
 
 class DoryRotaryEmbedding(Gemma3RotaryEmbedding):

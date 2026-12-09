@@ -33,14 +33,14 @@ from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
+from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
+from ..gemma.modeling_gemma import GemmaRMSNorm
 from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_compression_indices
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..qwen3_5.modeling_qwen3_5 import (
     Qwen3_5Attention,
     Qwen3_5GatedDeltaNet,
-    Qwen3_5RMSNorm,
     Qwen3_5TextRotaryEmbedding,
     apply_mask_to_padding_states,
     eager_attention_forward,
@@ -304,19 +304,21 @@ class Qwen4ExpTextRotaryEmbedding(Qwen3_5TextRotaryEmbedding):
     pass
 
 
-@no_inherit_decorator
-class Qwen4ExpTextRMSNorm(Qwen3_5RMSNorm):
+class Qwen4ExpTextRMSNorm(GemmaRMSNorm):
     def __init__(self, hidden_size: int, group_size: int | None = None, eps: float = 1e-6):
         super().__init__(hidden_size, eps=eps)
         self.group_size = group_size
         if group_size is not None and hidden_size % group_size != 0:
             raise ValueError(f"hidden_size ({hidden_size}) must be divisible by group_size ({group_size}).")
 
-    def _norm(self, x: torch.Tensor) -> torch.Tensor:
-        if self.group_size is not None:
-            x = x.reshape(*x.shape[:-1], -1, self.group_size)
-        out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return out.flatten(-2) if self.group_size is not None else out
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        group_size = self.group_size if self.group_size is not None else hidden_states.shape[-1]
+        hidden_states = hidden_states.to(torch.float32).unflatten(-1, (-1, group_size))
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
+        hidden_states = hidden_states.flatten(-2) * (1.0 + self.weight.float())
+        return hidden_states.to(input_dtype)
 
 
 class Qwen4ExpTextRMSNormGated(Qwen3NextRMSNormGated):

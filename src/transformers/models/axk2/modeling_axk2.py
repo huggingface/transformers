@@ -82,7 +82,7 @@ class AXK2GateMLP(nn.Module):
         return hidden_states
 
 
-class AXK2GatedRMSNorm(nn.Module):
+class AXK2RMSNormGated(nn.Module):
     """RMSNorm followed by a low-rank input-dependent sigmoid gate (Megatron `GatedNormWrapper`):
 
     y = RMSNorm(x)
@@ -741,9 +741,9 @@ class AXK2DecoderLayer(GradientCheckpointingLayer):
         self.self_attn = AXK2Attention(config, layer_idx)
 
         self.mlp = AXK2MoE(config) if config.mlp_layer_types[layer_idx] == "sparse" else AXK2MLP(config)
-        self.input_layernorm = AXK2GatedRMSNorm(config)
+        self.input_layernorm = AXK2RMSNormGated(config)
         self.post_attention_layernorm = (
-            AXK2GatedRMSNorm(config)
+            AXK2RMSNormGated(config)
             if config.mlp_layer_types[layer_idx] == "sparse"
             else AXK2RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         )
