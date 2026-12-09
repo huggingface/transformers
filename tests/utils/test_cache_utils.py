@@ -1533,6 +1533,10 @@ class CacheHardIntegrationTest(unittest.TestCase):
         inputs = tokenizer(["The quick brown fox jumps over the lazy dog"], return_tensors="pt").to(torch_device)
         generation_kwargs = {"max_new_tokens": 3, "do_sample": False, "cache_implementation": "static"}
         batch_size, seq_len = inputs.input_ids.shape
+        prefill_chunk_size = max(seq_len // 2, 1)
+        generation_config = GenerationConfig(
+            prefill_chunk_size=prefill_chunk_size, num_return_sequences=batch_size, num_beams=0, **generation_kwargs
+        )
 
         @contextmanager
         def monitor_early_init():
@@ -1557,7 +1561,6 @@ class CacheHardIntegrationTest(unittest.TestCase):
         self.assertEqual(call_count[0], 0)
 
         # With chunked prefill, `generate` must initialize the static cache itself, before the prefill runs.
-        prefill_chunk_size = max(inputs.input_ids.shape[-1] // 2, 1)
         with monitor_early_init() as (call_count, call_kwargs):
             model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
         self.assertEqual(call_count[0], 1)
@@ -1568,12 +1571,6 @@ class CacheHardIntegrationTest(unittest.TestCase):
         model._tp_size = num_kv_heads  # divides evenly -> 1 head per rank
         with monitor_early_init() as (call_count, call_kwargs):
             # We cannot actually call `generate` with TP here without crashing, so just call up to the cache's preparation
-            generation_config = GenerationConfig(
-                prefill_chunk_size=prefill_chunk_size,
-                num_return_sequences=batch_size,
-                num_beams=0,
-                **generation_kwargs,
-            )
             _ = model._prepare_cache_for_generation(generation_config, {}, None, batch_size, seq_len + 3)
         self.assertEqual(call_count[0], 1)
         self.assertEqual(call_kwargs["num_heads"], 1)
@@ -1584,15 +1581,7 @@ class CacheHardIntegrationTest(unittest.TestCase):
             model._tp_plan = plan
             with monitor_early_init() as (call_count, call_kwargs):
                 # We cannot actually call `generate` with TP here without crashing, so just call up to the cache's preparation
-                generation_config = GenerationConfig(
-                    prefill_chunk_size=prefill_chunk_size,
-                    num_return_sequences=batch_size,
-                    num_beams=0,
-                    **generation_kwargs,
-                )
-                _ = model._prepare_cache_for_generation(
-                    generation_config, {}, None, inputs.input_ids.shape[0], inputs.input_ids.shape[-1] + 3
-                )
+                _ = model._prepare_cache_for_generation(generation_config, {}, None, batch_size, seq_len + 3)
             self.assertEqual(call_count[0], 1)
             self.assertEqual(call_kwargs["num_heads"], num_kv_heads)
         model._tp_plan = tp_plan
