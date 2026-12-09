@@ -305,7 +305,7 @@ class QuantizationPlanTest(unittest.TestCase):
         self.assertIsNot(nvfp4, fp8)
         with torch.device("meta"):
             model = DeepseekV4ForCausalLM(DeepseekV4Config(**TINY_DEEPSEEK))
-        hf_quantizer.update_weight_conversions(get_model_conversion_mapping(model), model)
+        hf_quantizer.map_module_to_quantizer(model, get_model_conversion_mapping(model))
         self.assertIn("layers.0.mlp.experts", hf_quantizer.quantizers)
         examples = [
             ("model.layers.0.mlp.experts.gate_up_proj", nvfp4),

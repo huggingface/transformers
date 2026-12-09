@@ -234,9 +234,3 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
         "weight_scale": "weight_scale_inv",
         "input_scale": "activation_scale",
     }
-
-    def get_checkpoint_renames(self, model):
-        # Inkling2 has params ending with `.scale` which should not be renamed (e.g. `q_norm.scale`)
-        if model.config.model_type.startswith("inkling2"):
-            return {theirs: ours for theirs, ours in self.checkpoint_renames.items() if theirs != "scale"}
-        return self.checkpoint_renames

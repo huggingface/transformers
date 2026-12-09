@@ -1907,8 +1907,8 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
-    if hasattr(hf_quantizer, "update_weight_conversions"):
-        weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
+    if hasattr(hf_quantizer, "map_module_to_quantizer"):
+        hf_quantizer.map_module_to_quantizer(model, weight_mapping)
 
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
     # we cannot use it either to control the memory as we are under memory constraints, so we need to be sequential.

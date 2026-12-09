@@ -421,10 +421,6 @@ class HfQuantizer(ABC):
     # `rename_layer`. E.g. `{"scale": "weight_scale_inv"}` renames `*.scale`
     checkpoint_renames: dict[str, str] = {}
 
-    def get_checkpoint_renames(self, model) -> dict[str, str]:
-        "This format's `checkpoint_renames`, unless the model needs some of them left alone"
-        return self.checkpoint_renames
-
     def resolve_key(self, target_key: str, component: int) -> str:
         """Map `(target_key, component_index)` back to its serialized name via `self.serialized_names`."""
         if not component:

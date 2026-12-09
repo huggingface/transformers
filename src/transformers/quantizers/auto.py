@@ -496,14 +496,6 @@ class MixQuantizationQuantizer(HfQuantizer):
         Then, when the weight loader has the following keys:
             get_quantizer("model.layers.0.mlp.experts.gate_up_proj")  # matches `p0` -> nvfp4
             get_quantizer("model.layers.0.self_attn.q_proj")          # matches `p1` -> fp8
-
-        We also create renamers here (maybe we should not hein) per layer (vs the ones that are global).
-        and, for FP8 since we do renames with: `checkpoint_renames = {"scale": "weight_scale_inv", "input_scale": "activation_scale"}`:
-
-            self.renamers[fp8] = ((?P<p0>.*\.scale)|(?P<p1>.*\.input_scale), ["weight_scale_inv", "activation_scale"])
-            rename_layer("layers.0.self_attn.q_proj.scale")  # `p0` -> "layers.0.self_attn.q_proj.weight_scale_inv"
-
-        We need them to scope to the layer's quantizer renaming!
         """
         from ..core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
@@ -560,13 +552,6 @@ class MixQuantizationQuantizer(HfQuantizer):
         pattern, quantizer = self.patterns[int(match.lastgroup[1:])]
         self.matched.add(pattern)  # a pattern no name ever resolves to names no module, see `postprocess_model`
         return quantizer
-
-    # TODO: remove once every method works through weight_converter
-    def update_weight_conversions(self, weight_conversions, model):
-        """Rename a plan written in the checkpoint's module names, and add each format's own converters, for the params
-        that no model converter matches (a serialized companion is one of them, e.g. `…q_proj.weight_scale_inv`)."""
-        self.map_module_to_quantizer(model, weight_conversions)
-        return weight_conversions
 
     def resolve_key(self, target_key: str, component: int) -> str:
         quantizer = self.get_quantizer(target_key)
