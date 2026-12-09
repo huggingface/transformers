@@ -136,7 +136,7 @@ If the indices come from the model instead of an argument, pass a function that 
 ```
 
 > [!NOTE]
-> If the caller requests hidden states with `output_hidden_states`, that request takes precedence, so `output_hidden_states=True` still returns every hidden state.
+> `output_hidden_states=True`, passed by the caller or set in the config, still captures every hidden state. Indices the caller selects are captured along with the ones the method uses, so the returned tuple can hold hidden states the caller didn't select.
 
 ## Patch layer classes
 
