@@ -46,6 +46,7 @@ from ...tokenization_utils_base import PreTokenizedInput, TextInput
 from ...utils import TensorType, TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ..auto import AutoConfig, AutoModel
 from ..deepseek_ocr2.modeling_deepseek_ocr2 import DeepseekOcr2ForConditionalGeneration, DeepseekOcr2Model
+from ..llava.modeling_llava import LlavaPreTrainedModel
 
 
 logger = logging.get_logger(__name__)
@@ -139,23 +140,17 @@ class DeepseekVLV2MultiModalProjector(nn.Module):
             grid = F.pad(grid, (0, 0, 0, pad, 0, pad))
         grid = grid.permute(0, 3, 1, 2)
         merged = F.unfold(grid, kernel_size=self.downsample_ratio, stride=self.downsample_ratio)
-        merged = merged.permute(0, 2, 1)
+        merged = merged.transpose(1, 2)
         return self.linear_2(self.act(self.linear_1(merged)))
 
 
 @auto_docstring
-class DeepseekVLV2PreTrainedModel(PreTrainedModel):
-    config: DeepseekVLV2Config
-    base_model_prefix = "model"
-    input_modalities = ("image", "text")
-    supports_gradient_checkpointing = True
-    _supports_flash_attn = True
-    _supports_sdpa = True
+class DeepseekVLV2PreTrainedModel(LlavaPreTrainedModel):
+    # The tile grid of each image sets its token count, so `get_image_features` reads it on the host.
     _can_compile_fullgraph = False
-    _supports_attention_backend = True
 
     def _init_weights(self, module):
-        super()._init_weights(module)
+        PreTrainedModel._init_weights(self, module)
         if isinstance(module, DeepseekVLV2Model):
             embed_std = 1 / math.sqrt(self.config.text_config.hidden_size)
             init.normal_(module.image_newline, mean=0.0, std=embed_std)
@@ -215,7 +210,7 @@ class DeepseekVLV2Model(DeepseekOcr2Model):
 
             # Stitch the row-major tiles of this image into one canvas of tokens.
             local_tiles = local_tiles.reshape(height_tiles, width_tiles, tokens_per_side, tokens_per_side, hidden_size)
-            local_tiles = local_tiles.permute(0, 2, 1, 3, 4)  # (height_tiles, tokens_per_side, width_tiles, ...)
+            local_tiles = local_tiles.transpose(1, 2)  # (height_tiles, tokens_per_side, width_tiles, ...)
             local_tiles = local_tiles.reshape(
                 height_tiles * tokens_per_side, width_tiles * tokens_per_side, hidden_size
             )
@@ -503,8 +498,8 @@ class DeepseekVLV2Processor(ProcessorMixin):
         downsample_ratio (`int`, *optional*, defaults to 2):
             Side of the square of vision patches the projector merges into one image token.
         """
-        self.image_token = getattr(tokenizer, "image_token", "<image>")
-        self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        self.image_token = tokenizer.image_token
+        self.image_token_id = tokenizer.image_token_id
         self.patch_size = patch_size
         self.downsample_ratio = downsample_ratio
         super().__init__(image_processor, tokenizer, chat_template=chat_template)

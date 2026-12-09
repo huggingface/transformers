@@ -36,8 +36,8 @@ class DeepseekVLV2Processor(ProcessorMixin):
         downsample_ratio (`int`, *optional*, defaults to 2):
             Side of the square of vision patches the projector merges into one image token.
         """
-        self.image_token = getattr(tokenizer, "image_token", "<image>")
-        self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        self.image_token = tokenizer.image_token
+        self.image_token_id = tokenizer.image_token_id
         self.patch_size = patch_size
         self.downsample_ratio = downsample_ratio
         super().__init__(image_processor, tokenizer, chat_template=chat_template)

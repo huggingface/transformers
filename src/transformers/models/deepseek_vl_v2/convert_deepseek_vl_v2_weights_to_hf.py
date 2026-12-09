@@ -189,9 +189,10 @@ def convert(input_dir: str, output_dir: str, push_to_hub: str | None = None):
         raise ValueError("input_dir and output_dir must differ")
     # deepseek-vl2-small ships the 102400-token DeepSeek-V2 vocabulary, tiny and deepseek-vl2 a 129280-token one,
     # so the image token id differs per checkpoint.
-    tokenizer = AutoTokenizer.from_pretrained(input_dir)
+    # Naming `<image>` as the image token keeps it findable as `tokenizer.image_token` after a save.
+    tokenizer = AutoTokenizer.from_pretrained(input_dir, model_specific_special_tokens={"image_token": "<image>"})
     with open(os.path.join(input_dir, "config.json"), encoding="utf-8") as f:
-        config = convert_config(json.load(f), image_token_id=tokenizer.convert_tokens_to_ids("<image>"))
+        config = convert_config(json.load(f), image_token_id=tokenizer.image_token_id)
 
     with torch.device("meta"):
         model = DeepseekVLV2ForConditionalGeneration(config)

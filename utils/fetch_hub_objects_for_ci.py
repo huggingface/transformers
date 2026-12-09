@@ -156,6 +156,7 @@ URLS_FOR_TESTING_DATA = [
     "https://huggingface.co/datasets/hf-internal-testing/fixtures_videos/resolve/main/Cooking_cake.mp4",
     "https://huggingface.co/datasets/hf-internal-testing/fixtures_videos/resolve/main/archery.mp4",
     "https://huggingface.co/datasets/hf-internal-testing/fixtures_videos/resolve/main/concert.mp4",
+    "https://raw.githubusercontent.com/deepseek-ai/DeepSeek-VL2/main/images/monday.jpg",
 ]
 
 

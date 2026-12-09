@@ -16,9 +16,11 @@
 import unittest
 
 from transformers import AutoProcessor, DeepseekVLV2Config, is_torch_available, is_vision_available
-from transformers.testing_utils import Expectations, cleanup, require_torch, slow, torch_device
+from transformers.testing_utils import Expectations, require_torch, slow, torch_device
 
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import floats_tensor
+from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -103,13 +105,16 @@ class DeepseekVLV2ModelTest(VLMModelTest, unittest.TestCase):
 
 @slow
 @require_torch
-class DeepseekVLV2IntegrationTest(unittest.TestCase):
+class DeepseekVLV2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     model_id = "deepseek-community/deepseek-vl2-tiny"
     # DeepSeek's own demo image from github.com/deepseek-ai/DeepSeek-VL2 (images/monday.jpg).
-    image_url = "https://raw.githubusercontent.com/deepseek-ai/DeepSeek-VL2/main/images/monday.jpg"
-    cats_url = "http://images.cocodataset.org/val2017/000000039769.jpg"
+    image_url = url_to_local_path("https://raw.githubusercontent.com/deepseek-ai/DeepSeek-VL2/main/images/monday.jpg")
+    cats_url = url_to_local_path(
+        "https://huggingface.co/datasets/hf-internal-testing/fixtures-coco/resolve/main/val2017/000000039769.jpg"
+    )
 
     def setUp(self):
+        super().setUp()
         self.processor = AutoProcessor.from_pretrained(self.model_id)
         self.model = DeepseekVLV2ForConditionalGeneration.from_pretrained(
             self.model_id, dtype=torch.bfloat16, device_map=torch_device
@@ -121,9 +126,6 @@ class DeepseekVLV2IntegrationTest(unittest.TestCase):
             }
         ]
         self.prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
-
-    def tearDown(self):
-        cleanup(torch_device, gc_collect=True)
 
     def generate(self, prompts, images, **processor_kwargs):
         inputs = self.processor(

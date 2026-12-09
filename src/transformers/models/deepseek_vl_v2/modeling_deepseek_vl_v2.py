@@ -63,7 +63,7 @@ class DeepseekVLV2MultiModalProjector(nn.Module):
             grid = F.pad(grid, (0, 0, 0, pad, 0, pad))
         grid = grid.permute(0, 3, 1, 2)
         merged = F.unfold(grid, kernel_size=self.downsample_ratio, stride=self.downsample_ratio)
-        merged = merged.permute(0, 2, 1)
+        merged = merged.transpose(1, 2)
         return self.linear_2(self.act(self.linear_1(merged)))
 
 
@@ -73,9 +73,12 @@ class DeepseekVLV2PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     input_modalities = ("image", "text")
     supports_gradient_checkpointing = True
+
     _supports_flash_attn = True
     _supports_sdpa = True
+    # The tile grid of each image sets its token count, so `get_image_features` reads it on the host.
     _can_compile_fullgraph = False
+    _supports_flex_attn = True
     _supports_attention_backend = True
 
     def _init_weights(self, module):
@@ -144,7 +147,7 @@ class DeepseekVLV2Model(DeepseekVLV2PreTrainedModel):
 
             # Stitch the row-major tiles of this image into one canvas of tokens.
             local_tiles = local_tiles.reshape(height_tiles, width_tiles, tokens_per_side, tokens_per_side, hidden_size)
-            local_tiles = local_tiles.permute(0, 2, 1, 3, 4)  # (height_tiles, tokens_per_side, width_tiles, ...)
+            local_tiles = local_tiles.transpose(1, 2)  # (height_tiles, tokens_per_side, width_tiles, ...)
             local_tiles = local_tiles.reshape(
                 height_tiles * tokens_per_side, width_tiles * tokens_per_side, hidden_size
             )
