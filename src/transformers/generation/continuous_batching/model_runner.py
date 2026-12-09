@@ -1150,17 +1150,19 @@ class ModelRunner:
         return pre_lm_head_peak, lm_head_peak, allocated_at_lm_head
 
     @classmethod
-    def _infer_probe_num_blocks(cls, cb_config: ContinuousBatchingConfig) -> int:
-        """Infers the number of cache blocks the probe needs to run `_measure_batch_activations`. Since the probe
-        forwards run one by one and free their blocks, the probe cache only needs to fit the largest forward."""
+    def _infer_probe_num_blocks(cls, cb_config: ContinuousBatchingConfig) -> tuple[int, int]:
+        """Infers the number of cache blocks the probe needs to run `_measure_batch_activations`, and the most requests
+        it holds at once. Since the probe forwards run one by one and free their blocks, the probe cache only needs to
+        fit the largest forward."""
         max_batch_tokens, page_size = cb_config.max_batch_tokens, cb_config.page_size
         probed_rows = min(cb_config.max_requests_per_batch, cls._probe_max_rows)
         read_tokens = max(max_batch_tokens, cls._probe_read_tokens)
-        return max(
+        num_blocks = max(
             ceil(max_batch_tokens / page_size),  # one request with all the batch tokens
             probed_rows,  # requests of 2 or 4 tokens, each holding one block -> one token would be a decode batch
             ceil((read_tokens + max(cls._probe_query_tokens)) / page_size),  # few query tokens reading a long context
         )
+        return num_blocks, probed_rows
 
     def _measure_batch_activations(self, model: nn.Module) -> tuple[float, ...]:
         """Measures the activations of the worst-case batch with eager steps on fake requests. Returns the peak before

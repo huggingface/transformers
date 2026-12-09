@@ -140,6 +140,7 @@ class PagedAttentionCache:
         device: torch.device,
         cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         dtype: torch.dtype = torch.float16,
+        max_cached_requests: int | None = None,
     ) -> None:
         """Initialize a paged attention cache for efficient memory usage. Also turns on prefix sharing if the model has
         only full attention layers.
@@ -153,6 +154,8 @@ class PagedAttentionCache:
             cached_tensor_meta: Shape, dtype and device of the tensors each layer passes to `update`, as recorded by
                 `hook_cached_tensor_meta`. Formatted as layer_idx -> [(shape, dtype, device), ...]
             dtype: Data type of the cache
+            max_cached_requests: The most requests the cache holds at once, if known. A cache sized from `num_blocks`
+                then gives linear attention allocators, which hold one block per request, no more blocks than that
         """
         self.max_batch_tokens = continuous_batching_config.max_batch_tokens
         self.config = config
@@ -208,8 +211,11 @@ class PagedAttentionCache:
                 )
             num_sectors = 0
             for ca in self.cache_allocators.values():
+                ca_blocks = num_blocks
+                if max_cached_requests is not None and isinstance(ca, LinearAttentionCacheAllocator):
+                    ca_blocks = min(num_blocks, max_cached_requests)
                 sectors_per_block = ca.bytes_per_block / self.bytes_per_sector
-                num_sectors += ceil(num_blocks * sectors_per_block)
+                num_sectors += ceil(ca_blocks * sectors_per_block)
         # Check that the number of sectors is positive
         if num_sectors <= 0:
             raise ValueError(f"The cache needs a positive number of sectors, got {num_sectors = }.")

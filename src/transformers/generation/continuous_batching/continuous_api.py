@@ -1652,6 +1652,7 @@ class ContinuousBatchingManager:
         self,
         cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         continuous_batching_config: ContinuousBatchingConfig,
+        max_cached_requests: int | None = None,
     ) -> ContinuousBatchProcessor:
         """Builds a batch processor with its cache and scheduler."""
         paged_attention_cache = PagedAttentionCache(
@@ -1660,6 +1661,7 @@ class ContinuousBatchingManager:
             device=self.model.device,
             cached_tensor_meta=cached_tensor_meta,
             dtype=self.model.dtype,
+            max_cached_requests=max_cached_requests,
         )
 
         # Disable the block table if the model has sliding window attention (TODO)
@@ -1715,9 +1717,9 @@ class ContinuousBatchingManager:
         # Prepare the probe's config and build it
         probe_config = deepcopy(self.continuous_batching_config)
         probe_config.cpu_offload_space = 0.0  # a CPU swap pool would fault the measurements
-        probe_config.num_blocks = ModelRunner._infer_probe_num_blocks(probe_config)
+        probe_config.num_blocks, probe_requests = ModelRunner._infer_probe_num_blocks(probe_config)
         try:
-            probe = self._build_cache_and_batch_processor(cached_tensor_meta, probe_config)
+            probe = self._build_cache_and_batch_processor(cached_tensor_meta, probe_config, probe_requests)
 
             # The probe gives details about cache geometry
             bytes_per_cache_token = probe.inputs_and_outputs._bytes_per_cache_token()
