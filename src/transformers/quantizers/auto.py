@@ -684,7 +684,7 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
     if user_plan is not None:
         user_plan = dict(user_plan)
         if saved_plan is None:
-            if pre_quantized:
+            if pre_quantized and quantization_params_from_config is not None:
                 # The user's plan narrows the saved config: matched patterns stay pre-quantized,
                 # unmatched gets the saved config with dequantize=True (their weight_scale_inv
                 # keys are consumed during dequantization, not reported as missing).
