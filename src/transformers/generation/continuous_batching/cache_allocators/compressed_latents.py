@@ -53,22 +53,26 @@ class MLACacheAllocator(FullAttentionCacheAllocator):
         self,
         index: int,
         config: PreTrainedConfig,
-        num_key_value_heads: int,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         cache_dtype: torch.dtype,
         page_size: int,
         layer_indices: list[int],
         allow_block_sharing: bool,
     ) -> None:
-        """Initializes the cache allocator for a group of MLA layers. The arguments are the ones of the parent class,
-        `num_key_value_heads` is unused since the latents are cached before they are expanded to heads."""
-        self.kv_lora_rank = config.kv_lora_rank
+        """Initializes the cache allocator for a group of MLA layers."""
+        # Retrieve the kv_lora_rank and qk_rope_head_dim from the cache tensor metadata
+        mla_layers = (cached_tensor_meta[layer_idx] for layer_idx in layer_indices)
+        kv_and_qk = {(kv_pass_shape[-1], k_rot_shape[-1]) for (kv_pass_shape, _, _), (k_rot_shape, _, _) in mla_layers}
+        if len(kv_and_qk) != 1:
+            raise ValueError(f"kv_lora_rank and qk_rope_head_dim differ between layers: found {kv_and_qk}")
+        self.kv_lora_rank, self.qk_rope_head_dim = kv_and_qk.pop()
         # [scratch] DeepSeek-V2 / V3's absorbed attention (`integrations/_proto_mla_absorbed.py`) reads and writes the
         # latents through the block table: every step goes through it, with graph keys free of the context lengths
         if type(self) is MLACacheAllocator and getattr(config, "model_type", None) in ("deepseek_v2", "deepseek_v3"):
             self.supports_block_table = os.environ.get("PROTO_MLA_ABSORB", "1") == "1"
         elif mla_block_table_enabled(config):
             self.supports_block_table = True
-        self.latents_numel = config.kv_lora_rank + config.qk_rope_head_dim
+        self.latents_numel = self.kv_lora_rank + self.qk_rope_head_dim
         self.row_numel = self.latents_numel + self.index_head_dim
         self.cache_dtype = cache_dtype
         self._before_cache_tensor_init(
@@ -144,7 +148,7 @@ class IndexedMLACacheAllocator(MLACacheAllocator):
         self,
         index: int,
         config: PreTrainedConfig,
-        num_key_value_heads: int,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         cache_dtype: torch.dtype,
         page_size: int,
         layer_indices: list[int],
@@ -152,8 +156,11 @@ class IndexedMLACacheAllocator(MLACacheAllocator):
     ) -> None:
         """Initializes the cache allocator for a group of indexed MLA layers, with the parent class arguments."""
         self.index_head_dim = config.index_head_dim
+        # gap2-mtp prototype: the MTP module's slot (see `group_layers_by_attn_type`) is not hooked, it caches the same
+        # latents as the main layers
+        cached_tensor_meta = {i: cached_tensor_meta.get(i, cached_tensor_meta[layer_indices[0]]) for i in layer_indices}
         super().__init__(
-            index, config, num_key_value_heads, cache_dtype, page_size, layer_indices, allow_block_sharing
+            index, config, cached_tensor_meta, cache_dtype, page_size, layer_indices, allow_block_sharing
         )
         self._last_indices: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 

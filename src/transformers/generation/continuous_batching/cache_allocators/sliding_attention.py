@@ -40,7 +40,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         self,
         index: int,
         config: PreTrainedConfig,
-        num_key_value_heads: int,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         cache_dtype: torch.dtype,
         page_size: int,
         layer_indices: list[int],
@@ -49,8 +49,8 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         """Initializes the cache allocator for a group of sliding attention layers.
 
         Args:
-            - config: the configuration of the model, used to determine the number of bytes per token
-            - num_key_value_heads: the number of key value heads, accounting for TP if enabled
+            - config: the configuration of the model, used to retrieve the sliding window
+            - cached_tensor_meta: metadata of the cached tensors, as layer_idx -> [(shape, dtype, device), ...]
             - cache_dtype: the dtype of the cache, also used to determine the number of bytes per token
             - page_size: the number of tokens per page
             - layer_indices: the indices of the layers which cache is handled by this allocator
@@ -64,7 +64,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         super().__init__(
             index=index,
             config=config,
-            num_key_value_heads=num_key_value_heads,
+            cached_tensor_meta=cached_tensor_meta,
             cache_dtype=cache_dtype,
             page_size=page_size,
             layer_indices=layer_indices,

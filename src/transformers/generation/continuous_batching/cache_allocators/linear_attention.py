@@ -52,7 +52,7 @@ class LinearAttentionCacheAllocator(CacheAllocator):
         self,
         index: int,
         config: PreTrainedConfig,
-        num_key_value_heads: int,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         cache_dtype: torch.dtype,
         page_size: int,
         layer_indices: list[int],
@@ -64,7 +64,7 @@ class LinearAttentionCacheAllocator(CacheAllocator):
 
         Args:
             - config: unused, the states are declared by the layers
-            - num_key_value_heads: unused, the linear attention heads are not split across tensor parallel ranks
+            - cached_tensor_meta: unused, the states are declared by the layers
             - cache_dtype: unused, each state declares its dtype
             - page_size: unused, a page holds one set of states rather than tokens
             - layer_indices: the indices of the layers which cache is handled by this allocator

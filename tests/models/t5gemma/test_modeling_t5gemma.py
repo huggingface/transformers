@@ -29,9 +29,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -1416,11 +1417,7 @@ class T5GemmaEncoderOnlyModelTester:
 
         config = self.get_config()
 
-        return (
-            config,
-            input_ids,
-            attention_mask,
-        )
+        return config, input_ids, attention_mask
 
     def create_and_check_model(
         self,

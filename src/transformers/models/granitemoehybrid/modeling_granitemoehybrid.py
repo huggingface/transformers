@@ -563,6 +563,12 @@ def mamba2_scan_forward(
     batch_size, seq_len, _ = hidden_states.shape
     recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0) if cache is not None else None
     A = -torch.exp(module.A_log.float())
+    dt_bias = module.dt_bias
+    dt_softplus = not module.uses_dt_softplus
+    if not dt_softplus:
+        # The recurrent update kernel has no dt_limit argument.
+        dt = F.softplus(dt.float() + dt_bias.float()).clamp(*module.time_step_limit)
+        dt_bias = module.dt_softplus_bias  # Some kernel versions require a bias tensor.
 
     # Recurrent form
     if recurrent_state is not None and seq_len == 1:
@@ -572,12 +578,12 @@ def mamba2_scan_forward(
         B = B.view(batch_size, module.n_groups, module.ssm_state_size)
         C = C.view(batch_size, module.n_groups, module.ssm_state_size)
         D = module.D[:, None].expand(-1, module.head_dim)
-        dt_bias = module.dt_bias[:, None].expand(-1, module.head_dim)
+        dt_bias = dt_bias[:, None].expand(-1, module.head_dim)
         # We need to clone here because the kernel below updates it in-place, and we want out-of-place for the Cache in case
         # we record the history
         next_state = recurrent_state.clone()
         scan_output = mamba2_selective_state_update(
-            next_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=True, **kwargs
+            next_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=dt_softplus, **kwargs
         )
         cache.update_recurrent_state(next_state, module.layer_idx)
         return scan_output.view(batch_size, 1, -1)
@@ -609,8 +615,8 @@ def mamba2_scan_forward(
         D=module.D,
         z=None,
         return_final_states=cache is not None,
-        dt_bias=module.dt_bias,
-        dt_softplus=True,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
         initial_states=recurrent_state,
         dt_limit=module.time_step_limit,
         **kwargs,
@@ -640,8 +646,8 @@ def mamba2_scan_forward(
             sequential_C[:, i].view(batch_size, module.n_groups, module.ssm_state_size),
             module.D[:, None].expand(-1, module.head_dim),
             z=None,
-            dt_bias=module.dt_bias[:, None].expand(-1, module.head_dim),
-            dt_softplus=True,
+            dt_bias=dt_bias[:, None].expand(-1, module.head_dim),
+            dt_softplus=dt_softplus,
             **kwargs,
         )
         # Combine them
@@ -748,6 +754,12 @@ class GraniteMoeHybridMambaLayer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
+        self.uses_dt_softplus = self.time_step_limit is not None and (
+            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
+        )
+        self.dt_softplus_bias = (
+            nn.Buffer(torch.zeros_like(self.dt_bias), persistent=False) if self.uses_dt_softplus else None
+        )
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -1271,6 +1283,8 @@ class GraniteMoeHybridPreTrainedModel(PreTrainedModel):
         elif isinstance(module, GraniteMoeHybridTopKRouter):
             init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
         if isinstance(module, GraniteMoeHybridMambaLayer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             init.ones_(module.dt_bias)
             init.copy_(module.A_log, torch.log(torch.arange(1, module.num_heads + 1)))
             init.ones_(module.D)
@@ -1334,6 +1348,7 @@ class GraniteMoeHybridModel(GraniteMoeHybridPreTrainedModel):
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
                 "cache": cache,
+                "position_ids": position_ids,
             }
             # Create the masks
             causal_mask_mapping = {
@@ -1467,7 +1482,6 @@ class GraniteMoeHybridForCausalLM(GraniteMoeHybridPreTrainedModel, GenerationMix
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs,
     ) -> tuple | MoeCausalLMOutputWithPast:
@@ -1488,9 +1502,6 @@ class GraniteMoeHybridForCausalLM(GraniteMoeHybridPreTrainedModel, GenerationMix
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -1498,7 +1509,6 @@ class GraniteMoeHybridForCausalLM(GraniteMoeHybridPreTrainedModel, GenerationMix
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -1519,7 +1529,7 @@ class GraniteMoeHybridForCausalLM(GraniteMoeHybridPreTrainedModel, GenerationMix
             )
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

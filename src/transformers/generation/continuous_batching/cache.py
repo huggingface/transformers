@@ -13,11 +13,10 @@
 # limitations under the License.
 import inspect
 import os
+import threading
 import warnings
-import os
 from math import ceil, lcm
-from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -38,21 +37,15 @@ from .cache_allocators import (
     SlidingAttentionCacheAllocator,
     StateSpec,
 )
-from .cache_allocators.compressed_latents import mla_block_table_enabled
 from .cache_allocators.cache_allocator import compute_block_hash
-from .distributed import DistributedHelper
+from .cache_allocators.compressed_latents import mla_block_table_enabled
 from .requests import RequestState, RequestStatus
-from .utils import (
-    find_head_dim,
-    find_num_key_value_heads,
-    get_device_and_memory_breakdown,
-    logger,
-    proto_no_mask,
-)
+from .utils import logger, synchronize_device
 
 
-# WP train (prototype): `release_memory` keeps on the host only the byte ranges of the blocks in use
-_RELEASE_LIVE_ONLY = os.environ.get("CB_RELEASE_LIVE_ONLY", "0") == "1"
+if TYPE_CHECKING:
+    from transformers.modeling_utils import PreTrainedModel
+
 
 # Maps each attention type to the allocator class handling its cache
 ATTN_TYPE_TO_ALLOCATOR = {
@@ -91,22 +84,6 @@ def group_layers_by_attn_type(config: PreTrainedConfig) -> dict[str, list[int]]:
     if os.environ.get("GLM_MTP", "0") == "1" and getattr(config, "num_nextn_predict_layers", 0) > 0:
         layer_counts[INDEXED_ATTENTION] = layer_counts[INDEXED_ATTENTION] + [config.num_hidden_layers]
     return layer_counts
-
-# PROTOTYPES of the engine work package (bench only), see PagedAttentionMemoryHandler. Unset, both follow the model:
-# on for the attention that reads MLA latents in place (below), off otherwise
-_PROTO_NO_READBACK_BUDGET = os.environ.get("CB_PROTO_NO_READBACK_BUDGET")
-_PROTO_VARLEN_PEAK_GB = os.environ.get("CB_PROTO_VARLEN_PEAK_GB")
-
-
-def _reads_latents_in_place(config) -> bool:
-    """[scratch] DeepSeek-V2 / V3's absorbed attention (PROTO_MLA_ABSORB) and GLM-5's sparse path attend on the cached
-    latents in place: no cache token is ever expanded to per-head keys and values. Budgeting that expansion for every
-    cache token held DeepSeek-V3.1 (B300 TP4) to 16.75 GiB of cache with 61 GiB left free: long prompts went in waves
-    of ~30 sequences (TTFT p50 16.2 s); budgeted as read in place, 49.3 GiB holds all 64 (8.5 s), 440 -> 587 tok/s."""
-    model_type = getattr(config, "model_type", None)
-    if model_type in ("deepseek_v2", "deepseek_v3"):
-        return os.environ.get("PROTO_MLA_ABSORB", "1") == "1"
-    return model_type == "glm_moe_dsa"
 
 
 class PagedAttentionCache:
@@ -161,45 +138,34 @@ class PagedAttentionCache:
         self,
         config: PreTrainedConfig,
         continuous_batching_config: ContinuousBatchingConfig,
-        device: torch.device | str,
-        distributed_helper: DistributedHelper,
+        device: torch.device,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
         dtype: torch.dtype = torch.float16,
-        model_supports_logits_to_keep: bool = False,
-        do_sample: bool = False,
         cache_states: dict[int, list[StateSpec]] | None = None,
     ) -> None:
-        """Initialize a paged attention cache for efficient memory usage. Also turns in prefix sharing if the model has
+        """Initialize a paged attention cache for efficient memory usage. Also turns on prefix sharing if the model has
         only full attention layers.
 
         Args:
             config: Model configuration
-            continuous_batching_config: Continuous batching configuration containing cache parameters
+            continuous_batching_config: Continuous batching configuration containing cache parameters. The parameter
+            `max_batch_tokens` needs to be resolved, and so does `num_blocks` if `num_sectors` is not set, or the
+            initialization will fail.
             device: Device for the cache tensors
-            distributed_helper: TP-aware helper. Used to dispatch attention heads and ensure coherent cache size
-            dtype: Data type of the activation and the cache (for now, these are the same)
-            model_supports_logits_to_keep: When True, memory sizing charges the LM head peak per request instead of
-                per batch token, since the model slices hidden states before the LM head
-            do_sample: Whether next tokens are sampled, which holds more fp32 copies of the logits at once than argmax
+            cached_tensor_meta: Shape, dtype and device of the tensors each layer passes to `update`, as recorded by
+                `hook_cached_tensor_meta`. Formatted as layer_idx -> [(shape, dtype, device), ...]
+            dtype: Data type of the cache
             cache_states: The shape and dtype of the per-request states of each linear attention layer,
                 by layer index, as the layers declare them through `cache_states`
         """
+        self.max_batch_tokens = continuous_batching_config.max_batch_tokens
         self.config = config
         self.dtype = dtype
         self.device = device
         self.max_blocks_per_request = continuous_batching_config.max_blocks_per_request or 0  # if not resolved, off
 
-        # If the KV heads are TP'ed, each KV head is dispatched to a different GPU, so the effective number of KV heads
-        # per GPU is simply divided by the TP size. We need to solve this before we can construct the cache allocators.
-        num_key_value_heads = find_num_key_value_heads(config)
-        kv_tp_size = 1
-        if distributed_helper.tp_size > 1 and distributed_helper.are_kv_heads_tp_ed():
-            if num_key_value_heads % distributed_helper.tp_size != 0:
-                raise ValueError(
-                    f"Number of key value heads {num_key_value_heads} must be divisible by tensor parallel size "
-                    f"{distributed_helper.tp_size}."
-                )
-            kv_tp_size = distributed_helper.tp_size
-            num_key_value_heads //= kv_tp_size
+        if self.max_batch_tokens is None:
+            raise ValueError(f"The continuous batching config must have a resolved {self.max_batch_tokens = }.")
 
         # Construct the necessary cache allocator for each attention type
         self.cache_allocators: dict[str, CacheAllocator] = {}
@@ -209,9 +175,9 @@ class PagedAttentionCache:
         layer_groups = group_layers_by_attn_type(config)
         linear_layers = layer_groups.pop(LINEAR_ATTENTION, None)
         for attn_type, layer_indices in layer_groups.items():
-            # Create the allocator and register it by name and layers indices
+            # Create the allocator and register it by name and layer indices
             allocator = self._create_allocator(
-                continuous_batching_config, attn_type, len(self.cache_allocators), layer_indices, num_key_value_heads
+                continuous_batching_config, attn_type, len(self.cache_allocators), layer_indices, cached_tensor_meta
             )
             self.cache_allocators[attn_type] = allocator
             self.layer_to_allocator = self.layer_to_allocator | dict.fromkeys(layer_indices, allocator)
@@ -219,7 +185,7 @@ class PagedAttentionCache:
             states = self._get_cache_states(linear_layers, cache_states or {})
             block_alignment = lcm(*(ca.bytes_per_block for ca in self.cache_allocators.values()), 128)
             linear_kwargs = {
-                "num_key_value_heads": num_key_value_heads,
+                "cached_tensor_meta": cached_tensor_meta,
                 "config": config,
                 "cache_dtype": self.dtype,
                 "page_size": continuous_batching_config.page_size,
@@ -233,34 +199,29 @@ class PagedAttentionCache:
         # cache allocator block sizes AND a default alignment of 128 bytes
         self.bytes_per_sector = lcm(*(ca.bytes_per_block for ca in self.cache_allocators.values()), 128)
 
-        # We plan for the "worst" sector, ie. the one with the most tokens and so the biggest index tensor
+        # We plan for the "worst" sector, i.e. the one with the most tokens and so the biggest index tensor
         self.tokens_per_sector = max(
             (self.bytes_per_sector // ca.bytes_per_block) * ca.tokens_per_page for ca in self.cache_allocators.values()
         )
-        # Bytes of one cache block (page_size tokens of KV for every layer of the model), used to convert the num_blocks
-        # config attribute to and from bytes
-        bytes_per_block = sum(ca.bytes_per_block for ca in self.cache_allocators.values())
 
-        max_batch_tokens, num_sectors = PagedAttentionMemoryHandler(
-            config=config,
-            cb_config=continuous_batching_config,
-            dtype=self.dtype,
-            bytes_per_sector=self.bytes_per_sector,
-            tokens_per_sector=self.tokens_per_sector,
-            bytes_per_block=bytes_per_block,
-            attn_types=list(self.cache_allocators.keys()),
-            model_supports_logits_to_keep=model_supports_logits_to_keep,
-            kv_tp_size=kv_tp_size,
-            do_sample=do_sample,
-        ).infer_max_batch_tokens_and_num_sectors()
+        # If num_sectors isn't set, it's computed from num_blocks so that all allocators can hold num_blocks blocks at
+        # the same time
+        num_sectors = continuous_batching_config.num_sectors
+        if num_sectors is None:
+            num_blocks = continuous_batching_config.num_blocks
+            if num_blocks is None or num_blocks <= 0:
+                raise ValueError(
+                    f"Without `num_sectors`, the cache needs a positive number of blocks, got {num_blocks = }"
+                )
+            num_sectors = 0
+            for ca in self.cache_allocators.values():
+                sectors_per_block = ca.bytes_per_block / self.bytes_per_sector
+                num_sectors += ceil(num_blocks * sectors_per_block)
+        # Check that the number of sectors is positive
+        if num_sectors <= 0:
+            raise ValueError(f"The cache needs a positive number of sectors, got {num_sectors = }.")
+        self.num_sectors = num_sectors
 
-        # For TP, align max_batch_tokens and num_blocks to the minimal value across the TP group
-        if distributed_helper.tp_size > 1:
-            sync = torch.tensor([max_batch_tokens, num_sectors], device=self.device, dtype=torch.int64)
-            distributed_helper.tp_all_reduce_min(sync)
-            max_batch_tokens, num_sectors = int(sync[0].item()), int(sync[1].item())
-        # Add the inferred attributes to the class
-        self.max_batch_tokens, self.num_sectors = max_batch_tokens, num_sectors
         mb_per_sector = self.bytes_per_sector // 1024**2
         logger.info(f"Paged cache initialized: {self.max_batch_tokens = }, {self.num_sectors = }, {mb_per_sector = }")
 
@@ -268,18 +229,7 @@ class PagedAttentionCache:
         # The cache holds two trash sectors followed by the data sectors. The trash sectors are never allocated.
         non_trash_bytes = self.num_sectors * self.bytes_per_sector
         trash_bytes = 2 * self.bytes_per_sector
-        self._vmm = None
-        self._pause_detail: dict = {}  # [scratch, gap4 pause] timings of the last release / restore
-        if os.environ.get("CB_CACHE_VMM", "0") == "1":
-            # [scratch, gap4 pause] a fixed virtual address range, mapped chunk by chunk (see `_proto_vmm.py`)
-            from ._proto_vmm import VmmBuffer
-
-            chunk_bytes = int(float(os.environ.get("CB_CACHE_VMM_CHUNK_MIB", 64)) * 2**20)
-            self._vmm = VmmBuffer(non_trash_bytes + trash_bytes, torch.device(self.device), chunk_bytes)
-            self.cache_tensor = self._vmm.make_tensor().zero_()
-        else:
-            self.cache_tensor = torch.zeros(non_trash_bytes + trash_bytes, dtype=torch.uint8, device=self.device)
-        self._host_copy: torch.Tensor | None = None  # where the cache waits while it is released, see release_memory
+        self.cache_tensor = torch.zeros(non_trash_bytes + trash_bytes, dtype=torch.uint8, device=self.device)
         # Cache pool, which keeps track of the free sectors and their allocation
         self.pool = CachePool(self.num_sectors, len(self.cache_allocators))
         # Distribute the cache across all allocators
@@ -291,11 +241,14 @@ class PagedAttentionCache:
         allocators_can_share = all(ca.use_block_sharing for ca in self.cache_allocators.values())
         self.use_prefix_sharing = allocators_can_share and self.allow_block_sharing
 
-        # Helper attribute: the cache capacity expressed in whole-model blocks
-        self.num_blocks = non_trash_bytes // bytes_per_block
+        # Cache release, see `release_memory`: the host copy is allocated at the first release and kept afterwards
+        self._host_copy: torch.Tensor | None = None  # where the cache waits while it is released, see release_memory
+        self._released_address: int | None = None  # the cache's address before it was released, None if not released
+        self._release_lock = threading.Lock()  # needed to prevent two threads copying the cache at the same time
+
         # Helper attributes for the scheduler
         self.read_cache_limit = self._infer_read_cache_limit()
-        self.max_decode_fast_path_length = self._infer_max_decode_fast_path_length()
+        self.max_block_table_length = self._infer_max_block_table_length()
         self.use_varlen_block_table = self._infer_use_varlen_block_table()
         # [scratch] Every layer attends on compressed latents (MLA): the decode-only steps of the varlen path keep
         # max_length_q = 1, so the absorbed attention can split their keys over the SMs
@@ -329,9 +282,11 @@ class PagedAttentionCache:
                 if not isinstance(ca, LinearAttentionCacheAllocator)
             )
             self.max_blocks_per_request = max(self.max_blocks_per_request, min_blocks)
-            self.max_decode_fast_path_length = self._infer_max_decode_fast_path_length()
+            self.max_block_table_length = self._infer_max_block_table_length()
         # Helper attribute for the input/output classes
         self.max_tokens_read = max(ca.tokens_per_page * ca.num_blocks for ca in self.cache_allocators.values())
+        # Helper attribute for the model runner and for admitting requests (computed while the cache is empty)
+        self.max_single_request_tokens = self._infer_max_single_request_tokens()
 
     def _create_allocator(
         self,
@@ -339,7 +294,7 @@ class PagedAttentionCache:
         attn_type: str,
         index: int,
         layer_indices: list[int],
-        num_key_value_heads: int,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
     ) -> CacheAllocator:
         """Creates the cache allocator for a given set of layers with the same attention type."""
         # Catch a special case: MLA layers are created with the same attention type as full attention layers
@@ -351,8 +306,8 @@ class PagedAttentionCache:
         allocator = allocator_class(
             index=index,
             layer_indices=layer_indices,
-            num_key_value_heads=num_key_value_heads,
             config=self.config,
+            cached_tensor_meta=cached_tensor_meta,
             cache_dtype=self.dtype,
             page_size=continuous_batching_config.page_size,
             allow_block_sharing=continuous_batching_config.allow_block_sharing,
@@ -382,6 +337,53 @@ class PagedAttentionCache:
         self.cache_allocators[attn_type] = allocator
         self.layer_to_allocator = self.layer_to_allocator | dict.fromkeys(layer_indices, allocator)
 
+    def _max_num_sectors(
+        self,
+        available_bytes: int,
+        probe_static_bytes: int | None,
+        bytes_per_cache_token: int,
+        pre_lm_head_peak: float,
+        read_cost: float,
+        lm_head_peak: float,
+    ) -> int:
+        """Returns the largest number of sectors a cache with the same allocators can have, for continuous batching to
+        fit in `available_bytes`. This cache is the probe that measured the memory of a batch:
+            - probe_static_bytes: the bytes allocated to build the probe (this cache and the IO tensors), None if unknown
+            - bytes_per_cache_token: the bytes of the IO tensors that have one column per cache token
+            - pre_lm_head_peak: the peak before the LM head of a batch reading no cache
+            - read_cost: the growth of that peak per cache token read
+            - lm_head_peak: the peak of the LM head onwards (LM head, logits processing and sampling)
+        """
+        # Each sector costs its own bytes, plus the columns of the IO tensors sized after the cache
+        sector_cost = self.bytes_per_sector + self.tokens_per_sector * bytes_per_cache_token
+
+        # If probe measurements are available, adjust them for the cost of the probe's cache
+        static_bytes = (probe_static_bytes - self.num_sectors * sector_cost) if probe_static_bytes is not None else 0
+        # At least allocate two sectors worth of static bytes for the trash sectors
+        static_bytes = max(2 * self.bytes_per_sector, static_bytes)
+
+        budget = available_bytes - static_bytes
+        # In the worst case, a step reads the whole cache, which adds to the peak before the LM head but not to the LM
+        # head peak, which does not depend on the cache.
+        sectors_for_pre_lm_head = (budget - pre_lm_head_peak) / (sector_cost + self.tokens_per_sector * read_cost)
+        sectors_for_lm_head = (budget - lm_head_peak) / sector_cost
+        num_sectors = int(min(sectors_for_pre_lm_head, sectors_for_lm_head))
+
+        mb = 1024**2
+        logger.info(
+            f"Cache sizing: {available_bytes // mb} MB available, {static_bytes // mb} MB of static tensors, peak "
+            f"before the LM head of {int(pre_lm_head_peak) // mb} MB + {read_cost:.0f} B per cache token read, LM head "
+            f"peak of {int(lm_head_peak) // mb} MB. Cache of {num_sectors} sectors of {self.bytes_per_sector // mb} MB."
+        )
+        if num_sectors <= 0:
+            batch_bytes = int(static_bytes + max(pre_lm_head_peak, lm_head_peak))
+            raise MemoryError(
+                f"Not enough memory for the cache: {available_bytes // mb} MB are available but a batch of "
+                f"{self.max_batch_tokens} tokens already needs {batch_bytes // mb} MB. Lower `max_batch_tokens` or "
+                "`max_requests_per_batch`, or raise `max_memory_percent`."
+            )
+        return num_sectors
+
     def _infer_read_cache_limit(self) -> int | None:
         """The maximum number of tokens that can be read from the cache for a single request."""
         # There is only a limit if there are only sliding window attention layers: then the limit is the sliding window
@@ -390,9 +392,9 @@ class PagedAttentionCache:
             return self.cache_allocators[SLIDING_ATTENTION].sliding_window  # type: ignore
         return None
 
-    def _infer_max_decode_fast_path_length(self) -> int:
-        """Infers the maximum length of a request for it to be eligible for the decode fast path. If any of the
-        attention type doesn't support block tables, the fast path is not available."""
+    def _infer_max_block_table_length(self) -> int:
+        """Infers the maximum length of a request for it to use the block table. If any of the
+        attention type doesn't support block tables, the block table is not available."""
         if not all(ca.supports_block_table for ca in self.cache_allocators.values()):
             return 0
         acc = float("inf")
@@ -406,7 +408,27 @@ class PagedAttentionCache:
         """Every step (prefill, mixed, decode) goes through the block table when the paged kernels take varlen queries:
         FA3's `flash_attn_with_kvcache` does (`cu_seqlens_q`), and FA2's and FA4's `flash_attn_varlen_func` do with a
         block table, once the new K/V are in the pages."""
-        return self.max_decode_fast_path_length > 0 and is_flash_attention_requested(self.config, version=[2, 3, 4])
+        return self.max_block_table_length > 0 and is_flash_attention_requested(self.config, version=[2, 3, 4])
+
+    def _infer_max_single_request_tokens(self) -> int:
+        """Returns the largest total length a single request can have on an empty cache, i.e. the largest length for
+        which all allocators can be served enough sectors at the same time."""
+        dummy_state = RequestState(request_id="", initial_tokens=[])
+        # Solve using dichotomy
+        low, high = 0, self.max_tokens_read
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.can_store_request_tokens(dummy_state, mid, dry_run=True):
+                low = mid
+            else:
+                high = mid - 1
+        return low
+
+    def can_hold_request(self, num_tokens: int) -> bool:
+        """Whether a request of `num_tokens` tokens in total fits in the cache when it is the only request."""
+        # The read_cache_limit applies for instance when all layers are sliding, so the nb of cached tokens is capped
+        num_tokens = min(num_tokens, self.read_cache_limit) if self.read_cache_limit is not None else num_tokens
+        return num_tokens <= self.max_single_request_tokens
 
     def can_store_request_tokens(self, state: RequestState, request_len: int, dry_run: bool = False) -> bool:
         """Checks if the new tokens for a request can be stored in the cache. If they can, actual cache allocation is
@@ -677,150 +699,6 @@ class PagedAttentionCache:
         indexer_key_states = self.layer_to_allocator[layer_idx].update_indexer(states[0], layer_idx)
         return indexer_key_states.unsqueeze(0)
 
-    def _live_byte_ranges(self) -> list[tuple[int, int]]:
-        """Byte ranges of the cache tensor that hold blocks in use, adjacent ranges merged. Left out: the two trash
-        sectors (the read trash is zeros, the write trash is never read), free sectors and the free blocks of allocated
-        sectors. Block `b` of an allocator spans bytes `[b, b + 1) * bytes_per_block` of the tensor, sector `s` spans
-        `[s, s + 1) * bytes_per_sector`."""
-        free = [(0, 2 * self.bytes_per_sector)]
-        free += [(s * self.bytes_per_sector, (s + 1) * self.bytes_per_sector) for s in self.pool.free_sectors]
-        for allocator in self.cache_allocators.values():
-            size = allocator.bytes_per_block
-            for leaves in self.pool._free_blocks[allocator.index].trees.values():
-                free += [(leaf * size, (leaf + 1) * size) for leaf in leaves]
-        keep, start = [], 0
-        for free_start, free_end in sorted(free):
-            if free_start > start:
-                keep.append((start, free_start))
-            start = max(start, free_end)
-        if start < self.cache_tensor.numel():
-            keep.append((start, self.cache_tensor.numel()))
-        return keep
-
-    def release_memory(self, nbytes: int | None = None) -> int:
-        """Copies the cache tensor to host memory and frees its GPU memory, returning the number of bytes released.
-        The tensor and every view of it stay valid objects and the requests keep their blocks, but nothing may read or
-        write the cache until `restore_memory` copies it back."""
-        if self._vmm is not None:
-            # [scratch, gap4 pause] the chunks holding blocks in use stay mapped where they are, the others go back to
-            # the device. Prefix-only blocks are dropped first, as with CB_RELEASE_LIVE_ONLY
-            t0 = perf_counter()
-            self.evict_cached_blocks()
-            chunk = self._vmm.chunk
-            keep = set()
-            live = 0
-            for begin, end in self._live_byte_ranges():
-                keep.update(range(begin // chunk, (end - 1) // chunk + 1))
-                live += end - begin
-            t1 = perf_counter()
-            torch.accelerator.synchronize()  # nothing in flight may touch a chunk once it is unmapped
-            t2 = perf_counter()
-            self._released_address = self.cache_tensor.data_ptr()
-            free_chunks = [i for i in range(self._vmm.num_chunks) if i not in keep]
-            if nbytes is not None:
-                # [scratch, gap4 pause] only what the caller asks for, from the start of the cache (the pool hands out
-                # sectors from the end): unmapping and mapping cost ~1.5 ms per GiB, whatever the chunk size
-                free_chunks = free_chunks[: -(-nbytes // chunk)]
-            freed = self._vmm.unmap_chunks(free_chunks)
-            self._pause_detail = {"live_gib": round(live / 2**30, 3), "kept_chunks": len(keep), "chunks": self._vmm.num_chunks,
-                                  "ranges_s": round(t1 - t0, 4), "sync_s": round(t2 - t1, 4), "unmap_s": round(perf_counter() - t2, 4)}
-            return freed
-        if _RELEASE_LIVE_ONLY:
-            # WP train: only the blocks in use go to the host, so host memory follows the requests in flight instead
-            # of the cache size (the whole cache, pinned, is 139 GiB per rank on GLM-5.3 at TP8). Prefix-only blocks
-            # are dropped first: after a weight update they are stale anyway.
-            self.evict_cached_blocks()
-            ranges = self._live_byte_ranges()
-            nbytes = sum(end - begin for begin, end in ranges)
-            if self._host_copy is None or self._host_copy.numel() < nbytes:
-                # pinning is slow (2-6 GB/s): grow with headroom so a slowly growing set of requests re-pins rarely
-                self._host_copy = None
-                self._host_copy = torch.empty(int(nbytes * 1.25) + 1, dtype=torch.uint8, pin_memory=True)
-            offset = 0
-            for begin, end in ranges:
-                self._host_copy[offset : offset + end - begin].copy_(self.cache_tensor[begin:end], non_blocking=True)
-                offset += end - begin
-            self._live_ranges, self._host_live_bytes = ranges, nbytes
-            torch.accelerator.synchronize()
-            self._pause_detail = {"live_gib": round(nbytes / 2**30, 3)}
-            self._released_address = self.cache_tensor.data_ptr()
-            self.cache_tensor.untyped_storage().resize_(0)
-            return self.cache_tensor.numel()
-        if self._host_copy is None:
-            self._host_copy = torch.empty(self.cache_tensor.numel(), dtype=torch.uint8, pin_memory=True)
-        self._host_copy.copy_(self.cache_tensor, non_blocking=True)
-        # The copy reads the memory about to be freed
-        torch.accelerator.synchronize()
-        self._released_address = self.cache_tensor.data_ptr()
-        self.cache_tensor.untyped_storage().resize_(0)
-        return self._host_copy.numel()
-
-    def restore_memory(self) -> bool:
-        """Reallocates the memory freed by `release_memory` and copies the cache back into it. Returns whether the cache
-        came back at the same address, which captured CUDA graphs rely on."""
-        # Whatever used the memory in between can leave it reserved by the caching allocator in pieces, none of them
-        # large enough for the cache: hand them back to the device first
-        t0 = perf_counter()
-        # [scratch, gap4 pause] CB_RESTORE_KEEP_CACHED=1: no empty_cache here. The cache's old segment is still reserved
-        # by the caching allocator, so once the caller freed what it allocated the cache gets it back (same address, no
-        # cudaFree / cudaMalloc, ~6 ms/GiB at TP8 as the ranks' driver calls serialize); if something the caller kept
-        # sits in it, the allocator takes new memory, and frees its unused cached segments first if it runs out
-        keep_cached = os.environ.get("CB_RESTORE_KEEP_CACHED", "0") == "1"
-        if not keep_cached and hasattr(device_module := torch.get_device_module(), "empty_cache"):
-            device_module.empty_cache()
-        t1 = perf_counter()
-        if self._vmm is not None:
-            # [scratch, gap4 pause] new physical memory at the same addresses, zeroed as the cache was created (the
-            # read trash must be zeros, and no bytes of the caller's use of the memory may sit in the cache). With
-            # CB_RESTORE_KEEP_CACHED=1 the caller's cached segments are only handed back if the device runs short
-            chunks = self._vmm.unmapped_chunks()
-            try:
-                self._vmm.map_chunks(chunks)
-            except RuntimeError:
-                if not keep_cached:
-                    raise
-                torch.get_device_module().empty_cache()
-                self._vmm.map_chunks(self._vmm.unmapped_chunks())
-            t2 = perf_counter()
-            runs = []  # [first, last + 1) runs of consecutive chunks, one memset each
-            for i in chunks:
-                if runs and runs[-1][1] == i:
-                    runs[-1][1] = i + 1
-                else:
-                    runs.append([i, i + 1])
-            chunk, numel = self._vmm.chunk, self.cache_tensor.numel()
-            for first, end in runs:
-                self.cache_tensor[first * chunk : min(end * chunk, numel)].zero_()
-            torch.accelerator.synchronize()
-            self._pause_detail.update({"empty_cache_s": round(t1 - t0, 4), "map_s": round(t2 - t1, 4),
-                                       "zero_s": round(perf_counter() - t2, 4), "mapped_chunks": len(chunks)})
-            return True
-        self.cache_tensor.untyped_storage().resize_(self.cache_tensor.numel())
-        if _RELEASE_LIVE_ONLY:
-            # what was not kept comes back as zeros, as the cache was created: the read trash must be zeros, and no
-            # bytes left by the caller's use of the memory (NaN patterns included) sit in rows a kernel may mask out
-            t2 = perf_counter()
-            self.cache_tensor.zero_()
-            offset = 0
-            for begin, end in self._live_ranges:
-                self.cache_tensor[begin:end].copy_(self._host_copy[offset : offset + end - begin], non_blocking=True)
-                offset += end - begin
-            torch.accelerator.synchronize()
-            self._pause_detail.update({"empty_cache_s": round(t1 - t0, 4), "alloc_s": round(t2 - t1, 4),
-                                       "zero_copy_s": round(perf_counter() - t2, 4)})
-            return self.cache_tensor.data_ptr() == self._released_address
-        self.cache_tensor.copy_(self._host_copy, non_blocking=True)
-        # The generation loop reads the cache on its own stream
-        torch.accelerator.synchronize()
-        return self.cache_tensor.data_ptr() == self._released_address
-
-    def invalidate_prefix_cache(self) -> None:
-        """WP train: the weights changed. Blocks kept only for prefix sharing go back to the pool, and the hash chains
-        of new requests start from a new root, so they never match a block computed with the old weights (requests in
-        flight keep their blocks and keep sharing among themselves)."""
-        self.evict_cached_blocks()
-        for allocator in self.cache_allocators.values():
-            allocator.ledger.epoch += 1
     @torch.compiler.disable  # does not play well with the views of the cache tensor
     def read_cache_states(self, layer_idx: int, kwargs: dict[str, Any]) -> tuple[torch.Tensor, ...]:
         """Reads the states of the batch's sequences for a linear attention layer, in batch order and in the order the
@@ -854,6 +732,48 @@ class PagedAttentionCache:
         if not write and "cache_seqlens" in kwargs:
             index = torch.where(kwargs["cache_seqlens"] == 0, trash_index, index)
         return index
+
+    def release_memory(self) -> int:
+        """Copies the cache tensor to host memory and frees its GPU memory, returning how much was released. The tensor
+        and every view of it stay valid objects and the requests keep their blocks, but nothing may read or write the
+        cache until `restore_memory` copies it back. Does nothing and returns 0 if the cache is already released."""
+        # Several threads holding the same pause may ask at once, so the release is in a lock
+        with self._release_lock:
+            if self._released_address is not None:
+                return 0
+            if self._host_copy is None:
+                self._host_copy = torch.empty(self.cache_tensor.numel(), dtype=torch.uint8, pin_memory=True)
+            self._host_copy.copy_(self.cache_tensor, non_blocking=True)
+            # The copy reads the memory about to be freed
+            synchronize_device(self.device)
+            self._released_address = self.cache_tensor.data_ptr()
+            self.cache_tensor.untyped_storage().resize_(0)
+            return self._host_copy.numel()
+
+    def restore_memory(self) -> bool:
+        """Reallocates the memory freed by `release_memory` and copies the cache back into it. Returns whether the cache
+        came back at the same address, which captured CUDA graphs rely on. Does nothing and returns True if the cache is
+        not released."""
+        if self._released_address is None:
+            return True
+        # Whatever used the memory in between can leave it reserved by the caching allocator in pieces, none of them
+        # large enough for the cache: hand them back to the device first
+        if hasattr(device_module := torch.get_device_module(), "empty_cache"):
+            device_module.empty_cache()
+        # A tensor allocated during the pause and still alive can hold the memory the cache needs
+        try:
+            self.cache_tensor.untyped_storage().resize_(self.cache_tensor.numel())
+        except torch.OutOfMemoryError as error:
+            raise RuntimeError(
+                "Could not allocate the KV cache again after `pause(release_memory=True)`. Free the tensors allocated "
+                "during the pause before it ends."
+            ) from error
+        self.cache_tensor.copy_(self._host_copy, non_blocking=True)
+        # The copy runs on the current stream, while the forward may read the cache on the compute stream
+        synchronize_device(self.device)
+        same_address = self.cache_tensor.data_ptr() == self._released_address
+        self._released_address = None
+        return same_address
 
     def reset(self) -> None:
         """Frees the cache of all requests and returns all sectors to the global pool."""
@@ -956,231 +876,64 @@ class PagedAttentionCache:
         return self._block_table_key
 
 
-# TODO: can we get rid of this class?
-class PagedAttentionMemoryHandler:
-    """Determines the max batch tokens (M) and number of cache sectors (S) for the paged attention cache, given the
-    available GPU memory.
+class HookedDummyCache:
+    def __init__(self) -> None:
+        self.hooked = {}
 
-    M is fixed upfront: it comes from the config, or defaults to 8192. Every input tensor (IO buffers and activation
-    peaks) scales linearly with M, so the memory they occupy is then known, and the rest of the available memory is
-    turned into cache sectors. Each sector costs its cache bytes plus the linear per-cache-token tensors it entails
-    (cache reads and read indices). The attention masks, which depend on both M and S, are planned for last: once S
-    is decided, we remove as many sectors as needed to pay for them.
-    """
+    def update(
+        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, kwargs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self.hooked[layer_idx] = [
+            (key_states.shape, key_states.dtype, key_states.device),
+            (value_states.shape, value_states.dtype, value_states.device),
+        ]
+        return key_states, value_states
 
-    _default_max_batch_tokens = 8192
+    def update_compressed_states(
+        self, states: torch.Tensor, layer_idx: int, attention_mask: torch.Tensor | None, query_length: int
+    ) -> torch.Tensor:
+        """The indexer keys of indexed attention layers: the cache allocator sizes them from the config."""
+        return states
 
-    def __init__(
-        self,
-        config: PreTrainedConfig,
-        cb_config: ContinuousBatchingConfig,
-        dtype: torch.dtype,
-        bytes_per_sector: int,
-        tokens_per_sector: int,
-        bytes_per_block: int,
-        attn_types: list[str],
-        model_supports_logits_to_keep: bool = False,
-        kv_tp_size: int = 1,
-        do_sample: bool = False,
-    ) -> None:
-        """Initialize the memory handler with the model configuration, the continuous batching configuration, the data
-        type of the activation and the cache, the sector geometry computed by the PagedAttentionCache, and the tensor
-        parallel size the attention heads are sharded over (1 when they are not)."""
-        self.config = config
-        self.cb_config = cb_config
-        self.cache_dtype = dtype
-        self.activation_dtype = dtype
-        self.model_supports_logits_to_keep = model_supports_logits_to_keep
-        self.do_sample = do_sample
+    # ___________________________________________ Update for linear layers ___________________________________________ #
+    # The linear attention allocator sizes its states from the `cache_states` the layers declare: these methods only
+    # let the layers run their prefill path
+    def get_conv_state(self, layer_idx: int, state_idx: int = 0) -> None:
+        return None
 
-        self.bytes_per_sector = bytes_per_sector
-        self.tokens_per_sector = tokens_per_sector
-        self.bytes_per_block = bytes_per_block
-        self.trash_bytes = 2 * bytes_per_sector  # the two trash sectors at the start of the cache tensor
-        self.num_groups = len(attn_types)
+    def get_recurrent_state(self, layer_idx: int, state_idx: int = 0) -> None:
+        return None
 
-        # Under tensor parallelism each rank holds 1 / tp_size of the heads, in the cache and in the activations.
-        # TODO: Add `q_tp_size` for Q heads only. Current code is ok because if KV heads use TP, so do Q heads.
-        self.num_attention_heads = self.config.num_attention_heads // kv_tp_size
-        self.num_key_value_heads = find_num_key_value_heads(self.config) // kv_tp_size
-        # Flash reads GQA heads natively, but eager/sdpa repeat KV heads to num_attention_heads while V is in VRAM
-        if is_flash_attention_requested(self.config):
-            self.num_attention_masks = 0
-            self.kv_heads_at_peak = 2 * self.num_key_value_heads
-        elif proto_no_mask(self.config):  # PROTOTYPE: no mask allocated for MLA models
-            self.num_attention_masks = 0
-            self.kv_heads_at_peak = 2 * self.num_attention_heads + self.num_key_value_heads
-        else:
-            # TODO: when we generalize to allow for block-attn, we can use `num_attention_masks=len(set(attn_types))`
-            self.num_attention_masks = 2 if SLIDING_ATTENTION in attn_types else 1
-            self.kv_heads_at_peak = 2 * self.num_attention_heads + self.num_key_value_heads  # repeated KV + V
+    def update_conv_state(
+        self, conv_states: torch.Tensor, layer_idx: int, state_idx: int = 0, *, conv_kernel_size: int
+    ) -> torch.Tensor:
+        return conv_states
 
-        if cb_config.max_blocks_per_request is None:
-            self.max_blocks_per_request = cb_config.fallback_max_blocks_per_request
-        else:
-            self.max_blocks_per_request = cb_config.max_blocks_per_request
+    def update_recurrent_state(
+        self, recurrent_states: torch.Tensor, layer_idx: int, state_idx: int = 0
+    ) -> torch.Tensor:
+        return recurrent_states
 
-        # This is the number of output rows for the output_ids tensor
-        self.num_output_rows = 2 if cb_config.return_logprobs else 1
-        # This account for the set of 2 IOs if async batching is used
-        self.io_multiplier = 2 if cb_config.use_async_batching else 1
-        self.available_memory = self.get_available_memory()
+    def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
+        return 0
 
-    @property
-    def kv_numel_at_peak(self) -> int:
-        """The number of elements one token takes in the key and value states at the attention peak."""
-        config = self.config
-        if getattr(config, "kv_lora_rank", None) is None:
-            return self.kv_heads_at_peak * find_head_dim(config)
-        # PROTOTYPE (CB_PROTO_NO_READBACK_BUDGET=1): the prototype attention reads the latents in place, so the only
-        # per-token read-back left is the indexer key of the packed context on varlen batches, one layer at a time
-        no_readback = _PROTO_NO_READBACK_BUDGET == "1" if _PROTO_NO_READBACK_BUDGET else _reads_latents_in_place(config)
-        if no_readback:
-            return getattr(config, "index_head_dim", 0)
-        # MLA layers read two latents back from the cache and expand them to heads: the projected keys and values,
-        # the keys completed with their rotated part and, for flash, the values padded to the key head dimension
-        qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
-        expanded_dim = config.qk_nope_head_dim + config.v_head_dim + qk_head_dim
-        if is_flash_attention_requested(config) and config.v_head_dim != qk_head_dim:
-            expanded_dim += qk_head_dim
-        # Indexed MLA layers also read back the indexer key of each token
-        index_head_dim = getattr(config, "index_head_dim", 0)
-        return (
-            config.kv_lora_rank + config.qk_rope_head_dim + index_head_dim + self.num_attention_heads * expanded_dim
+    def get_query_offset(self, layer_idx: int = 0) -> int:
+        return 0
+
+    def get_mask_sizes(self, query_length: int, layer_idx: int) -> tuple[int, int]:
+        return query_length, 0
+
+
+def hook_cached_tensor_meta(
+    model: "PreTrainedModel", num_tokens: int
+) -> dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]]:
+    """Runs a forward pass on a hooked model to get the meta-data of the model's cached tensors."""
+    cache = HookedDummyCache()
+    with torch.no_grad():
+        model(
+            input_ids=torch.zeros((1, num_tokens), dtype=torch.long, device=model.device),
+            position_ids=torch.arange(num_tokens, device=model.device).unsqueeze(0),
+            attention_mask=None,
+            cache=cache,
         )
-
-    @property
-    def bytes_per_batch_token(self) -> int:
-        """The memory cost of one batch token: its share of the IO tensors plus the largest activation peak, which is
-        either the LM head peak (hidden states turned into fp32 logits), the attention peak (hidden states, query
-        projection and new key / value states) or, for MoE models, the experts peak (top-k copies of the hidden
-        states)."""
-        i = torch.int32.itemsize
-        a = self.activation_dtype.itemsize
-        head_dim = find_head_dim(self.config)
-
-        # Only one activation peak is live at a time, so we reserve for the largest
-        if self.model_supports_logits_to_keep:  # turns the memory cost constant thanks to slicing
-            lm_head_peak = 0
-        else:
-            lm_head_peak = self.config.hidden_size * a + self.config.vocab_size * torch.float32.itemsize
-        attention_peak = a * (
-            self.config.hidden_size  # hidden states, shape [M, hidden_size]
-            + self.num_attention_heads * head_dim  # query projection, shape [M, num_heads * head_dim]
-            + 2 * self.num_key_value_heads * head_dim  # new K and V states
-            + self.kv_numel_at_peak  # their copy in the K and V read back from the cache # TODO: optimize
-        )
-        # The grouped_mm experts hold four [M * top_k, hidden_size] tensors at their peak: the gathered inputs, the
-        # down projection output, its weighted copy and that copy put back in token order
-        num_experts_per_tok = getattr(self.config, "num_experts_per_tok", None)
-        experts_peak = 4 * num_experts_per_tok * self.config.hidden_size * a if num_experts_per_tok else 0
-        io_bytes = self.io_multiplier * (
-            8 * i  # bulk_input: [8, M] int32, packed as 8 rows
-            + self.num_output_rows * i  # output_ids: [num_output_rows, M] int32
-            + self.num_groups * self.max_blocks_per_request * i  # block_table (zero when fast-decode is off)
-            + self.num_groups * 8  # write_index: [num_groups, M] int64
-            + self.num_groups * 8  # read_index: [num_groups, N + M] (M part, int64)
-        )
-        return max(lm_head_peak, attention_peak, experts_peak) + io_bytes
-
-    @property
-    def bytes_per_cache_token(self) -> int:
-        """The memory cost of one readable cache token beside the cache itself: the old key and value states read from
-        the cache at the attention peak, plus its share of the read indices."""
-        kv_read_bytes = self.kv_numel_at_peak * self.activation_dtype.itemsize
-        read_index_bytes = self.io_multiplier * self.num_groups * 8  # read_index: [num_groups, N + M] (N part, int64)
-        return kv_read_bytes + read_index_bytes
-
-    @property
-    def bytes_per_cache_sector(self) -> int:
-        """The total memory cost of one cache sector: the sector itself plus the per-cache-token tensors it entails."""
-        return self.bytes_per_sector + self.tokens_per_sector * self.bytes_per_cache_token
-
-    @property
-    def fixed_overhead_bytes(self) -> int:
-        """Reservations that scale with neither batch tokens nor cache size: the trash sectors and, when the model
-        slices hidden states with logits_to_keep, the LM head and sampling peak of the per-request logit rows."""
-        overhead = self.trash_bytes
-        # PROTOTYPE (CB_PROTO_VARLEN_PEAK_GB=<float>): explicit reservation for the transient peak of the largest varlen
-        # (prefill) forward and its graph pool, which the read-back term used to cover by accident
-        # (8 GB by default where the read-back is not budgeted: the peak of an 8,192-token DeepSeek-V3.1 / GLM-5.3 prompt)
-        varlen_peak_gb = float(_PROTO_VARLEN_PEAK_GB) if _PROTO_VARLEN_PEAK_GB else 8.0 * _reads_latents_in_place(self.config)
-        overhead += int(varlen_peak_gb * 1024**3)
-        if self.model_supports_logits_to_keep:
-            a = self.activation_dtype.itemsize
-            f = torch.float32.itemsize
-            # 1024 mirrors FALLBACK_DEFAULTS["max_requests_per_batch"] in initialization.py (import would be circular)
-            max_logit_rows = self.cb_config.max_requests_per_batch or 1024
-            # Per logit row, the peak is either the cast to fp32 (the logits are live in both dtypes) or the fp32 copies
-            # the sampler holds at once: the logits, their softmax when sampling or returning logprobs, and the noise
-            # torch.multinomial draws when sampling
-            num_fp32_copies = 3 if self.do_sample else 2 if self.cb_config.return_logprobs else 1
-            overhead += max_logit_rows * self.config.vocab_size * max(a + f, num_fp32_copies * f)
-        return overhead
-
-    def attention_mask_bytes(self, max_batch_tokens: int, num_sectors: int) -> int:
-        """The memory cost of the attention masks, of shape [1, 1, M, N + M], for given M and number of sectors."""
-        num_readable_tokens = num_sectors * self.tokens_per_sector
-        mask_numel = max_batch_tokens * (num_readable_tokens + max_batch_tokens)
-        return self.io_multiplier * self.num_attention_masks * self.activation_dtype.itemsize * mask_numel
-
-    def get_available_memory(self) -> int:
-        """Calculate available GPU memory for cache allocation in bytes, accounting for the maximum memory percent limit
-        fixed by the continuous batching config."""
-        _, total, reserved, allocated = get_device_and_memory_breakdown()
-        available_memory = total - max(allocated, reserved)
-        available_memory = int(available_memory * self.cb_config.max_memory_percent)  # type: ignore
-        logger.info(f"Memory available for cache allocation: {available_memory // 1024**2} MB")
-        return available_memory
-
-    def num_sectors_from_config(self) -> int | None:
-        """Converts the `num_blocks` config attribute into a number of sectors. `num_blocks` is a capacity target:
-        the number of whole-model blocks of `page_size` tokens the cache should be able to hold."""
-        if self.cb_config.num_blocks is None:
-            return None
-        target_bytes = self.cb_config.num_blocks * self.bytes_per_block
-        return max(1, ceil(target_bytes / self.bytes_per_sector))
-
-    def infer_max_batch_tokens_and_num_sectors(self) -> tuple[int, int]:
-        """Infers max_batch_tokens and num_sectors based on the available memory. Max batch tokens comes from the
-        config or a default of 8192. Unless the number of sectors is also fixed by the config, the memory left once
-        the M-proportional tensors are paid for becomes cache sectors, minus the sectors removed to pay for the
-        attention masks."""
-        max_batch_tokens = self.cb_config.max_batch_tokens
-        if max_batch_tokens is None:
-            max_batch_tokens = self._default_max_batch_tokens
-
-        num_sectors = self.num_sectors_from_config()
-        if num_sectors is None:
-            # Memory left for the cache once the M-proportional tensors and the fixed overhead are paid for
-            cache_memory = self.available_memory - self.fixed_overhead_bytes
-            cache_memory -= max_batch_tokens * self.bytes_per_batch_token
-            num_sectors = cache_memory // self.bytes_per_cache_sector
-            # Plan for the attention masks by removing sectors: each removed sector frees its own cost and also
-            # shrinks the masks, so the removal denominator includes both and the sizing stays one-shot.
-            mask_bytes = self.attention_mask_bytes(max_batch_tokens, num_sectors)
-            mask_bytes_per_sector = self.attention_mask_bytes(max_batch_tokens, num_sectors + 1) - mask_bytes
-            num_sectors -= ceil(mask_bytes / (self.bytes_per_cache_sector + mask_bytes_per_sector))
-
-        return self._check_footprint(max_batch_tokens, num_sectors)
-
-    def _check_footprint(self, max_batch_tokens: int, num_sectors: int) -> tuple[int, int]:
-        """Checks if the footprint of the cache is within the available memory."""
-        memory_footprint = self.compute_memory_footprint(max_batch_tokens, num_sectors)
-        if memory_footprint > self.available_memory:
-            raise MemoryError(
-                f"Memory footprint {memory_footprint} is more than available memory {self.available_memory}"
-            )
-        if max_batch_tokens <= 0 or num_sectors <= 0:
-            raise ValueError(f"Invalid values: {max_batch_tokens = }, {num_sectors = }")
-        return max_batch_tokens, num_sectors
-
-    def compute_memory_footprint(self, max_batch_tokens: int, num_sectors: int) -> int:
-        """Computes the memory footprint of the cache and every tensor that scales with it, as the exact inverse of
-        the sizing performed in infer_max_batch_tokens_and_num_sectors."""
-        return (
-            self.fixed_overhead_bytes
-            + max_batch_tokens * self.bytes_per_batch_token
-            + num_sectors * self.bytes_per_cache_sector
-            + self.attention_mask_bytes(max_batch_tokens, num_sectors)
-        )
+    return cache.hooked

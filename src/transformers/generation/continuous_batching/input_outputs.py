@@ -204,7 +204,6 @@ class ContinuousBatchingIOs:
         self.config = config
         self.model_dtype = model_dtype
         self.max_requests_per_batch = continuous_batching_config.max_requests_per_batch
-        self.use_cuda_graph_varlen = continuous_batching_config.cuda_graph_booleans[0]
         self.return_logprobs = continuous_batching_config.return_logprobs
         # Setup input-related accumulators
         self.num_q_tokens = 0  # number of query tokens in the batch. Can be padded.
@@ -212,7 +211,7 @@ class ContinuousBatchingIOs:
         self.num_request_in_batch = 0
         self.true_read_sizes = [0 for _ in cache.cache_allocators]
         self.true_write_sizes = [0 for _ in cache.cache_allocators]
-        self.use_block_table = False  # True if all requests in batch have query_length == 1
+        self.use_block_table = False  # True if the batch reads and writes the cache through the block table
         # Setup other accumulators
         self.requests_in_batch: list[FutureRequestState] = []
         self.req_id_to_new_token_position: dict[str, int] = {}  # only used for async API
@@ -343,6 +342,14 @@ class ContinuousBatchingIOs:
         if _PROTO_DEVICE_INDEX != "0" or _PROTO_DEVICE_MASK != "0":
             self._proto_arange = torch.arange(self.read_index_storage.size(-1), dtype=torch.int64, device=self.device)
 
+    def _bytes_per_cache_token(self) -> int:
+        """The bytes taken by the static tensors that grow with the number of tokens the cache can hold: the read
+        indices and the attention masks, which have one column per cache token."""
+        num_bytes = self.read_index_storage.size(0) * self.read_index_storage.element_size()
+        if self.attention_mask is not None:
+            num_bytes += sum(mask.size(-2) * mask.element_size() for mask in self.attention_mask.values())
+        return num_bytes
+
     def _transfer_inputs(
         self, other: "ContinuousBatchingIOs", stream: torch.cuda.Stream, non_blocking: bool = False
     ) -> None:
@@ -368,7 +375,7 @@ class ContinuousBatchingIOs:
                 other.mtp_has_draft.copy_(self.mtp_has_draft, non_blocking=non_blocking)
                 other.mtp_prev_draft.copy_(self.mtp_prev_draft, non_blocking=non_blocking)
             other._bulk_input_tensor.copy_(self._bulk_input_tensor, non_blocking=non_blocking)  # fast bulk transfer
-            # Only transfer block_table for decode-only batches (when it's actually used)
+            # Only transfer the block table if the batch uses it
             if self.use_block_table:
                 other.block_table.copy_(self.block_table, non_blocking=non_blocking)
             # Otherwise, we transfer the write indices (and read indices if the batch uses any cache reads)
@@ -517,7 +524,7 @@ class ContinuousBatchingIOs:
         self,
         requests_in_batch: list[FutureRequestState],
         logits_processors: ContinuousBatchingLogitsProcessorList,
-        use_decode_fast_path: bool,
+        use_block_table: bool,
         num_q_tokens: int,
         max_kv_read: int,
         use_padding: bool,
@@ -538,10 +545,10 @@ class ContinuousBatchingIOs:
             raise ValueError("No requests in batch")
 
         # Determine if the block table is used before we start to prepare the batch, to avoid useless preparation
-        self.use_block_table = use_decode_fast_path and self.block_table.numel() > 0
+        self.use_block_table = use_block_table and self.block_table.numel() > 0
         # Memoize the length of Q and KV
         self.num_q_tokens = num_q_tokens
-        self.max_kv_read = 0 if self.use_block_table else max_kv_read  # No need to track KV read for decode-fast-path
+        self.max_kv_read = 0 if self.use_block_table else max_kv_read  # The block table reads no KV
         self.num_request_in_batch = len(requests_in_batch)
         # Reset the static storage that is going to be used for the next batch
         self._reset_static_tensors()
@@ -728,7 +735,7 @@ class ContinuousBatchingIOs:
                 longest = max(self.max_length_k.values()) + 2 * _CB_MTP_K
             # [scratch] the warm-up captures the graph of every bucket with short fake requests (`run_one_warmup`)
             longest = max(longest, self._proto_len_k_floor)
-            self._proto_len_k_bucket = pad_to_pow2(longest, self.cache.max_decode_fast_path_length, 1024)
+            self._proto_len_k_bucket = pad_to_pow2(longest, self.cache.max_block_table_length, 1024)
 
         # If needed, build the attention mask with the un-padded sequence lengths
         proto_device_mask = _PROTO_DEVICE_MASK != "0" and getattr(self.config, "sliding_window", None) is None
@@ -1011,17 +1018,14 @@ class ContinuousBatchingIOs:
                 "prev_draft": self.mtp_prev_draft[:num_sequences],
             }
 
-        # If there is padding, make sure the padding sequences have length 0 (ie. cumulative lengths plateau)
+        # If there is padding, the max lengths are padded too, because they are part of the graph key
         use_varlen_block_table = self.use_block_table and self.cache.use_varlen_block_table
-        if use_padding:  # TODO: add per-path padding
-            # Keep max_length_q > 1 so FA skips the seqlen_q==1 GQA reshape on padded q, except for the decode-only
-            # steps of the varlen block table path, where max_length_q = 1 picks FA's decode kernel (and of latent
-            # attention, see `PagedAttentionCache.latent_attention`)
-            if not ((use_varlen_block_table or self.cache.latent_attention) and self.max_length_q == 1):
+        if use_padding:
+            # For varlen batches, we pad max_length_q to q_size = sum(query_lengths) >= max_length_q
+            if self.max_length_q > 1:
                 self.max_length_q = q_size
-            # Additionally, if there are CUDA graphs, we need to pad max_length_k so graph capture will work regardless
-            # of the future Q / KV lengths of the next batches
-            if not self.use_block_table and self.use_cuda_graph_varlen:
+            # If the block table is not used, max_length_k is padded to a power of 2, to lower the number of graphs
+            if not self.use_block_table:
                 # WP prefill (bench only), off by default: batches that hold a prefill (some request brings more than
                 # one token) get a finer key-length bucket, so short prompts do not attend through 1024-wide lists
                 min_length_k = _PROTO_PREFILL_MIN_LEN_K if is_prefill_batch and _PROTO_PREFILL_MIN_LEN_K else 1024
@@ -1086,16 +1090,19 @@ class ContinuousBatchingIOs:
         return self.carry_over_ids, self.output_ids, self.output_ids
 
     def _get_graph_key(self) -> tuple[int, ...]:
-        # Keys for decode fast path
+        """Returns the key for the CUDA graph used for the current batch. Since the key includes `max_length_q`, the
+        varlen and decode batches can never be mixed up."""
         if self.use_block_table and self.cache.proto_mla_block_table:
             return (self.num_q_tokens, self._proto_len_k_bucket)
-        # Keys for the block table path: with varlen block tables, decode-only steps (max_length_q = 1) get their own
+        # Keys for batches using the block table, which reads no KV. With varlen block tables, the number of sequences
+        # is padded on its own (see `_get_num_sequences`), so it joins the key
         if self.use_block_table:
             return (self.num_q_tokens, self.max_length_q, self._get_num_sequences(use_padding=True))
-        # Keys for varlen path
+        # Keys for batches without the block table
         if self.mtp_mode:
-            return (self.num_q_tokens, self.max_kv_read, *self.max_length_k.values(), self._get_num_sequences(True))
-        return (self.num_q_tokens, self.max_kv_read, *self.max_length_k.values(), self.max_length_q == 1)
+            key = (self.num_q_tokens, self.max_length_q, self.max_kv_read, *self.max_length_k.values())
+            return (*key, self._get_num_sequences(True))
+        return (self.num_q_tokens, self.max_length_q, self.max_kv_read, *self.max_length_k.values())
 
     def get_graph(self, prefix: str = "") -> torch.cuda.CUDAGraph | None:
         key = self._get_graph_key()
@@ -1254,6 +1261,11 @@ class ContinuousBatchingAsyncIOs:
         # The device IOs are reset on the current stream, which the H2D stream does not wait for
         synchronize_device(device)
 
+    def _bytes_per_cache_token(self) -> int:
+        """The bytes taken on the device by the static tensors that grow with the number of tokens the cache can hold,
+        summed over both IO pairs. The host-side tensors live in pinned CPU memory and are not counted."""
+        return sum(io_pair.device_io._bytes_per_cache_token() for io_pair in self.io_pairs)
+
     # These methods are simple wrapper dispatching to the current IO pair
     def get_cumulative_seqlens(self) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         return self.io_pairs[self.current_pair].host_io.get_cumulative_seqlens()
@@ -1263,14 +1275,14 @@ class ContinuousBatchingAsyncIOs:
         self,
         requests_in_batch: list[FutureRequestState],
         logits_processors: ContinuousBatchingLogitsProcessorList,
-        use_decode_fast_path: bool,
+        use_block_table: bool,
         num_q_tokens: int,
         max_kv_read: int,
         use_padding: bool,
     ) -> None:
         io_pair = self.io_pairs[self.current_pair]
         io_pair.host_io.prepare_batch_tensors(
-            requests_in_batch, logits_processors, use_decode_fast_path, num_q_tokens, max_kv_read, use_padding
+            requests_in_batch, logits_processors, use_block_table, num_q_tokens, max_kv_read, use_padding
         )
         carry_over_ids = self.infer_carry_over_ids()
         if _CB_MTP_ASYNC and not io_pair.host_io.use_block_table:
