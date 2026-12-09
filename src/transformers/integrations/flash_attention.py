@@ -31,11 +31,11 @@ def get_target_dtype(query: torch.Tensor, module: torch.nn.Module) -> torch.dtyp
 def _flash_need_head_padding(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
     """Returns True if the flash version needs to pad the value head dim to the query head dim."""
     # FA4 is the only one that supports different head dims
-    if not is_flash_attention_requested(attn_implementation, version=4):
+    if not is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
         return head_dim > v_head_dim
     # On B200 some specific head_dims still need padding
     major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
-    return major == 9 and head_dim in (256, 512)
+    return major in (10, 11) and head_dim > v_head_dim and head_dim in (256, 512)
 
 
 def flash_attention_forward(
