@@ -230,7 +230,11 @@ class MvpHeadTests(unittest.TestCase):
         )
 
         batch_size = input_ids.shape[0]
-        config = MvpConfig(
+        config = self.get_config()
+        return config, input_ids, batch_size
+
+    def get_config(self):
+        return MvpConfig(
             vocab_size=self.vocab_size,
             d_model=24,
             encoder_layers=2,
@@ -244,7 +248,6 @@ class MvpHeadTests(unittest.TestCase):
             pad_token_id=1,
             bos_token_id=0,
         )
-        return config, input_ids, batch_size
 
     def test_sequence_classification_forward(self):
         config, input_ids, batch_size = self._get_config_and_data()
@@ -585,7 +588,16 @@ class MvpStandaloneDecoderModelTester(ModelTesterConfigMixin):
         if self.use_labels:
             lm_labels = ids_tensor([self.batch_size, self.decoder_seq_length], self.vocab_size)
 
-        config = MvpConfig(
+        config = self.get_config()
+        return (
+            config,
+            input_ids,
+            attention_mask,
+            lm_labels,
+        )
+
+    def get_config(self):
+        return MvpConfig(
             vocab_size=self.vocab_size,
             d_model=self.d_model,
             encoder_layers=self.decoder_layers,
@@ -600,13 +612,6 @@ class MvpStandaloneDecoderModelTester(ModelTesterConfigMixin):
             decoder_start_token_id=self.decoder_start_token_id,
             max_position_embeddings=self.max_position_embeddings,
             is_encoder_decoder=self.is_encoder_decoder,
-        )
-
-        return (
-            config,
-            input_ids,
-            attention_mask,
-            lm_labels,
         )
 
     def prepare_config_and_inputs_for_decoder(self):
