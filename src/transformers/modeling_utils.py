@@ -3386,8 +3386,7 @@ class PreTrainedModel(
                 When `False`, the weights are gathered file by file and every rank writes some of the files.
                 It is only intended to save and resume training, set it to `False` if you want full `save_pretrained`
                 features. With `push_to_hub=True`, the checkpoint is also consolidated in a `consolidated/` subdirectory,
-                in files of at most `max_shard_size` in the original format written by all ranks, and rank 0 uploads
-                that directory.
+                in files of at most `max_shard_size` in the original format, and uploaded. Both are done by rank 0.
                 Requires `torch>=2.7`.
             kwargs (`dict[str, Any]`, *optional*):
                 Additional key word arguments passed along to the [`~utils.PushToHubMixin.push_to_hub`] method.
