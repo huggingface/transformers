@@ -66,8 +66,10 @@ def build_mpt_alibi_tensor(
 
     key_positions = torch.arange(attention_mask.shape[-1], device=attention_mask.device)
     query_positions = torch.where(attention_mask < -1, 0, key_positions).amax(dim=-1, keepdim=True)
-    alibi = (key_positions - query_positions) * slopes.view(1, num_heads, 1, 1)
-    return alibi.to(dtype)
+    distance = (key_positions - query_positions).float()
+    # Multiply in float32 and round once into `dtype`, without a float32 tensor of the full (batch, heads, query, key) size
+    alibi = torch.empty((distance.shape[0], num_heads, *distance.shape[2:]), dtype=dtype, device=attention_mask.device)
+    return torch.mul(distance, slopes.view(1, num_heads, 1, 1), out=alibi)
 
 
 # Copied from transformers.models.siglip.modeling_siglip.eager_attention_forward
@@ -358,7 +360,7 @@ class MptModel(MptPreTrainedModel):
         # We take care to integrate alibi bias in the causal_mask here. Unlike Falcon, it is not divided by
         # sqrt(head_dim), as MPT adds it to the already scaled scores.
         alibi = self.build_mpt_alibi_tensor(causal_mask, self.num_heads, dtype=hidden_states.dtype)
-        causal_mask = torch.masked_fill(alibi, causal_mask < -1, min_dtype)
+        causal_mask = alibi.masked_fill_(causal_mask < -1, min_dtype)
 
         for block in self.blocks:
             if output_hidden_states:
