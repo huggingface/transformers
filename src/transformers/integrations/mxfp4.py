@@ -24,7 +24,7 @@ if is_torch_available():
     import torch
     from torch import nn
 
-from ..core_model_loading import ConversionOps, _IdentityOp
+from ..core_model_loading import ConversionOps, QuantizationOp, _IdentityOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
 
 
@@ -50,9 +50,9 @@ FP4_VALUES = [
 ]
 
 
-class Mxfp4Quantize(ConversionOps):
+class Mxfp4Quantize(QuantizationOp):
     def __init__(self, hf_quantizer):
-        self.hf_quantizer = hf_quantizer
+        super().__init__(hf_quantizer)
 
     def convert(
         self,
@@ -98,9 +98,9 @@ class Mxfp4Quantize(ConversionOps):
                 return {}
 
 
-class Mxfp4Dequantize(ConversionOps):
+class Mxfp4Dequantize(QuantizationOp):
     def __init__(self, hf_quantizer):
-        self.hf_quantizer = hf_quantizer
+        super().__init__(hf_quantizer)
 
     def convert(
         self,
@@ -110,33 +110,25 @@ class Mxfp4Dequantize(ConversionOps):
         missing_keys: list[str] | None = None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        param_data = {}
         proj = "gate_up_proj" if "gate_up_proj" in full_layer_name else "down_proj"
-        if f"{proj}_blocks" in input_dict.keys():
-            if isinstance(input_dict[f"{proj}_blocks"], list):
-                param_data[f"{proj}_blocks"] = input_dict[f"{proj}_blocks"][0]
-            else:
-                param_data[f"{proj}_blocks"] = input_dict[f"{proj}_blocks"]
-        if f"{proj}_scales" in input_dict.keys():
-            if isinstance(input_dict[f"{proj}_scales"], list):
-                param_data[f"{proj}_scales"] = input_dict[f"{proj}_scales"][0]
-            else:
-                param_data[f"{proj}_scales"] = input_dict[f"{proj}_scales"]
+        blocks = input_dict.get("weight", input_dict.get(f"{proj}_blocks"))
+        scales = input_dict.get("scales", input_dict.get(f"{proj}_scales"))
+        blocks = blocks[0] if isinstance(blocks, list) else blocks
+        scales = scales[0] if isinstance(scales, list) else scales
 
-        # Here we are dequantizing the weights, to the dtype of the parameter they load into
         module, tensor_name = get_module_from_name(model, full_layer_name)
         dtype = getattr(module, tensor_name).dtype
-        dequantized = dequantize_convertops(param_data[f"{proj}_blocks"], param_data[f"{proj}_scales"], dtype)
-        return {full_layer_name: dequantized}
+        dequantized = dequantize_convertops(blocks, scales, dtype)
+        return {"": dequantized} if "weight" in input_dict else {full_layer_name: dequantized}
 
     @property
     def reverse_op(self) -> "ConversionOps":
         return _IdentityOp()
 
 
-class Mxfp4Deserialize(ConversionOps):
+class Mxfp4Deserialize(QuantizationOp):
     def __init__(self, hf_quantizer):
-        self.hf_quantizer = hf_quantizer
+        super().__init__(hf_quantizer)
 
     def convert(
         self,
@@ -146,28 +138,20 @@ class Mxfp4Deserialize(ConversionOps):
         missing_keys: list[str] | None = None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        param_data = {}
         proj = "gate_up_proj" if "gate_up_proj" in full_layer_name else "down_proj"
-
-        if f"{proj}_blocks" in input_dict.keys():
-            if isinstance(input_dict[f"{proj}_blocks"], list):
-                param_data[f"{proj}_blocks"] = input_dict[f"{proj}_blocks"][0]
-            else:
-                param_data[f"{proj}_blocks"] = input_dict[f"{proj}_blocks"]
-        if f"{proj}_scales" in input_dict.keys():
-            if isinstance(input_dict[f"{proj}_scales"], list):
-                param_data[f"{proj}_scales"] = input_dict[f"{proj}_scales"][0]
-            else:
-                param_data[f"{proj}_scales"] = input_dict[f"{proj}_scales"]
+        blocks = input_dict.get("weight", input_dict.get(f"{proj}_blocks"))
+        scales = input_dict.get("scales", input_dict.get(f"{proj}_scales"))
+        blocks = blocks[0] if isinstance(blocks, list) else blocks
+        scales = scales[0] if isinstance(scales, list) else scales
 
         # Eagerly set tensors on the module and perform swizzle
         module, _ = get_module_from_name(model, full_layer_name)
         swizzle_mxfp4_convertops(
-            param_data[f"{proj}_blocks"],
-            param_data[f"{proj}_scales"],
+            blocks,
+            scales,
             module,
             proj,
-            param_data[f"{proj}_blocks"].device,
+            blocks.device,
             triton_kernels_hub,
         )
         missing_keys.discard(f"{full_layer_name}")
@@ -182,9 +166,9 @@ class Mxfp4Deserialize(ConversionOps):
         return Mxfp4ReverseDeserialize(self.hf_quantizer)
 
 
-class Mxfp4ReverseDeserialize(ConversionOps):
+class Mxfp4ReverseDeserialize(QuantizationOp):
     def __init__(self, hf_quantizer):
-        self.hf_quantizer = hf_quantizer
+        super().__init__(hf_quantizer)
 
     def convert(
         self,
