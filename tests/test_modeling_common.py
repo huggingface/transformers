@@ -4533,15 +4533,11 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
         if not hasattr(config, "kv_lora_rank") or not self.all_generative_model_classes:
             self.skipTest("Not a generative text model with KV latents")
 
-        # Use the latent dims of the real model (instance, to resolve derived defaults), skip if the kernels don't take them
+        # Use the latent dims of the real model (instance, to resolve derived defaults)
         from transformers.integrations.latent_attention import _attention_supports_latents
 
         real = type(config)()
         dims = {k: getattr(real, k) for k in ("kv_lora_rank", "qk_rope_head_dim", "qk_nope_head_dim", "v_head_dim")}
-        if not _attention_supports_latents(
-            attn_implementation, real.qk_rope_head_dim, real.kv_lora_rank, real.num_attention_heads
-        ):
-            self.skipTest(f"{attn_implementation} cannot attend to KV latents with the dims of this model")
         config, _ = type(self.model_tester)(self, **dims).prepare_config_and_inputs_for_common()
 
         # Aux function to run the model with or without attention from latents
@@ -4553,11 +4549,22 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
 
         for model_class in self.all_generative_model_classes:
             with self.subTest(model_class.__name__):
+                if not model_class._supports_flash_attn:
+                    self.skipTest(f"{model_class.__name__} does not support flash attention")
                 model = model_class._from_config(config, attn_implementation=attn_implementation, dtype=torch.bfloat16)
                 model = model.to(torch_device).eval()
                 # Some layers with KV latents always expand them, like DSA layers
                 if not any(getattr(module, "is_mla", False) for module in model.modules()):
                     self.skipTest("No layer attends to its KV latents")
+                # Skip if the kernels don't take the latent dims of the real model. The check uses the implementation
+                # of the loaded model, which is a Hub kernel when the flash attention package is not installed
+                if not _attention_supports_latents(
+                    model.config._attn_implementation,
+                    real.qk_rope_head_dim,
+                    real.kv_lora_rank,
+                    real.num_attention_heads,
+                ):
+                    self.skipTest(f"{attn_implementation} cannot attend to KV latents with the dims of this model")
 
                 # Run the model with and without attention from latents
                 input_ids = ids_tensor([2, 8], config.vocab_size)

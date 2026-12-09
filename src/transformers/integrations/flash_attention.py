@@ -41,7 +41,7 @@ def _flash_need_head_padding(attn_implementation: str, head_dim: int, v_head_dim
     # FA3 on Hopper accepts a smaller value head dim for some shapes, e.g. DeepSeek's (192, 128)
     if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
         if major == 9:
-            return 128 < head_dim <= 192 and 96 < v_head_dim <= 128
+            return not ((128 < head_dim <= 192 and 96 < v_head_dim <= 128) or head_dim <= 64)
 
     # FA4 supports most different head dims, but on Blackwell a query head dim of 256 or 512 still needs padding
     if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
