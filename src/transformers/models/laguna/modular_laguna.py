@@ -217,7 +217,6 @@ class LagunaMLP(Qwen2MoeMLP):
     pass
 
 
-@no_inherit_decorator
 class LagunaTopKRouter(Qwen3_5MoeTopKRouter):
     def __init__(self, config):
         super().__init__()

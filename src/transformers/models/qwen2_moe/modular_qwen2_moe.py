@@ -25,7 +25,6 @@ from torch import nn
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...integrations import use_kernel_forward_from_hub
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import (
     GenericForQuestionAnswering,
@@ -88,7 +87,6 @@ class Qwen2MoeExperts(MixtralExperts):
         self.intermediate_dim = config.moe_intermediate_size
 
 
-@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen2MoeTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()

@@ -308,7 +308,6 @@ class Qwen2MoeExperts(nn.Module):
         return final_hidden_states
 
 
-@use_kernel_forward_from_hub("SoftmaxTopKRouter")
 class Qwen2MoeTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()

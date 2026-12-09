@@ -29,7 +29,6 @@ from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPas
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
-from ...utils.generic import no_inherit_decorator
 from ..flint.modeling_flint import FlintSparseMoeBlock
 from ..glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
 from ..helium.modeling_helium import HeliumRMSNorm
@@ -218,7 +217,6 @@ class LaraMiniExperts(Qwen3NextExperts):
     pass
 
 
-@no_inherit_decorator
 class LaraMiniTopKRouter(Qwen3NextTopKRouter):
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)

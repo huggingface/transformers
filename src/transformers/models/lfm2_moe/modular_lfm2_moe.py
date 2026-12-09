@@ -24,7 +24,6 @@ from ...modeling_utils import PreTrainedModel
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, logging
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import no_inherit_decorator
 from ...utils.output_capturing import OutputRecorder
 from ..deepseek_v2.modeling_deepseek_v2 import DeepseekV2ForCausalLM
 from ..lfm2.modeling_lfm2 import (
@@ -67,7 +66,6 @@ class Lfm2MoeExperts(Qwen2MoeExperts):
         self.act_fn = F.silu
 
 
-@no_inherit_decorator
 class Lfm2MoeTopKRouter(Qwen2MoeTopKRouter):
     def __init__(self, config):
         super().__init__(config)
