@@ -36,15 +36,15 @@ The residual stream is kept in `float32`. Embeddings, normalization layers, resi
 
 The weights are released under the [Amazon Ergo Open Weight License](https://huggingface.co/Amazon-FMR/Ergo/blob/main/LICENSE.md).
 
-The example below demonstrates how to generate text with the [`AutoModelForCausalLM`] class.
+The example below demonstrates how to generate text with the [`AutoModelForCausalLM`] class. It uses the [`Amazon-FMR/Ergo-bf16`](https://huggingface.co/Amazon-FMR/Ergo-bf16) checkpoint. The MXFP4 ([`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo)) and MXFP8 ([`Amazon-FMR/Ergo-mxfp8`](https://huggingface.co/Amazon-FMR/Ergo-mxfp8)) checkpoints can't be loaded with `from_pretrained` yet.
 
 ```python
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
-tokenizer = AutoTokenizer.from_pretrained("Amazon-FMR/Ergo")
-model = AutoModelForCausalLM.from_pretrained("Amazon-FMR/Ergo", dtype=torch.bfloat16, device_map="auto")
+tokenizer = AutoTokenizer.from_pretrained("Amazon-FMR/Ergo-bf16")
+model = AutoModelForCausalLM.from_pretrained("Amazon-FMR/Ergo-bf16", dtype=torch.bfloat16, device_map="auto")
 
 inputs = tokenizer("The capital of France is", return_tensors="pt").to(model.device)
 output = model.generate(**inputs, max_new_tokens=32)
