@@ -340,10 +340,10 @@ class ScheduledBatch:
         self, requests: list[FutureRequestState], use_block_table: bool, num_q_tokens: int, max_kv_read: int
     ) -> None:
         """Initialize a successfully scheduled batch. Args:
-            - requests: the list of scheduled requests in their "FutureRequestState" form
-            - use_block_table: a boolean indicating if the batch uses the block table
-            - num_q_tokens: the total number of query tokens
-            - max_kv_read: the maximum number of kv tokens read. Zeroed if use_block_table is True
+        - requests: the list of scheduled requests in their "FutureRequestState" form
+        - use_block_table: a boolean indicating if the batch uses the block table
+        - num_q_tokens: the total number of query tokens
+        - max_kv_read: the maximum number of kv tokens read. Zeroed if use_block_table is True
         """
         self.requests = requests
         self.use_block_table = use_block_table
@@ -363,32 +363,56 @@ class ScheduledBatch:
 
     @classmethod
     def fake_batch(
-        cls, cache: "PagedAttentionCache", num_requests: int, status: RequestStatus, num_q_tokens: int, max_kv_read: int, use_block_table: bool
+        cls,
+        cache: "PagedAttentionCache",
+        num_requests: int,
+        status: RequestStatus,
+        num_q_tokens: int,
+        past_length: int,
+        use_block_table: bool,
+        allow_partial: bool = False,
     ) -> "ScheduledBatch":
-        """Returns a fake ScheduledBatch with the required characteristics."""
+        """Returns a fake ScheduledBatch of `num_requests` requests, each with `num_q_tokens` query tokens and
+        `past_length` tokens already in cache, with their cache blocks allocated.
+
+        If the cache cannot hold all the requests, a RuntimeError is raised, unless `allow_partial` is True. In that
+        case, the batch contains only the requests that fit, but its `num_q_tokens` and `max_kv_read` still describe
+        the full batch that was asked for. Such a partial batch must be padded before use: the missing requests
+        become padding."""
         # Setup
         request_ids = [f"__warmup_{status.name}_{i}__" for i in range(num_requests)]
-        total_tokens = num_q_tokens + max_kv_read
+        total_tokens = num_q_tokens + past_length
         # Main loop
         future_states = []
         for req_id in request_ids:
             state = RequestState(request_id=req_id, initial_tokens=[0] * total_tokens, max_new_tokens=1)
             state._status = status  # bypass the property setter to avoid the lifecycle side effects
             state.tokens_to_process = [0] * num_q_tokens
-            state.position_offset = max_kv_read
+            state.position_offset = past_length
             # Stop if allocation fails for any request. Since position_offset acts as the past length, this allocates
             # enough cache for the whole fake request (past + query).
             if not cache.can_store_request_tokens(state, num_q_tokens):
-                break
+                if allow_partial:
+                    break
+                # Free the blocks of the requests allocated so far, since no batch is returned to free them later
+                for future_state in future_states:
+                    cache.free_blocks(future_state.state.request_id)
+                raise RuntimeError(
+                    f"The cache cannot hold a fake batch of {num_requests} requests of {total_tokens} tokens: only "
+                    f"{len(future_states)} fit."
+                )
             future_states.append(
                 FutureRequestState(state, has_new_token=True, complete_blocks=0, query_length=num_q_tokens)
             )
-        return cls(
+        batch = cls(
             requests=future_states,
             use_block_table=use_block_table,
             num_q_tokens=num_requests * num_q_tokens,
-            max_kv_read=num_requests * max_kv_read,
+            max_kv_read=num_requests * past_length,
         )
+        # The batch kind is the one of the full batch, even if some requests could not be allocated
+        batch.is_decode = num_q_tokens == 1
+        return batch
 
 
 # Deprecated functions
@@ -402,5 +426,5 @@ def create_warmup_future_states(num: int, status, num_q_tokens: int, max_kv_read
         stacklevel=2,
     )
 
-    fake_batch = ScheduledBatch.fake_batch(cache, num, status, num_q_tokens, max_kv_read, False)
+    fake_batch = ScheduledBatch.fake_batch(cache, num, status, num_q_tokens, max_kv_read, False, allow_partial=True)
     return fake_batch.requests

@@ -320,12 +320,19 @@ class ModelRunner:
 
     @contextmanager
     def _fake_batch(
-        self, num_requests: int, status: RequestStatus, num_q_tokens: int, past_length: int, use_block_table: bool
+        self,
+        num_requests: int,
+        status: RequestStatus,
+        num_q_tokens: int,
+        past_length: int,
+        use_block_table: bool,
+        allow_partial: bool = False,
     ) -> Iterator[ScheduledBatch]:
-        """Makes up fake requests with their cache blocks allocated, as many as the cache can hold, and frees their
-        blocks on exit."""
+        """Makes up a batch of fake requests with their cache blocks allocated, and frees their blocks on exit. If the
+        cache cannot hold all the requests, a RuntimeError is raised, unless `allow_partial` is True: then the batch
+        only has the requests that fit."""
         fake_batch = ScheduledBatch.fake_batch(
-            self.cache, num_requests, status, num_q_tokens, past_length, use_block_table
+            self.cache, num_requests, status, num_q_tokens, past_length, use_block_table, allow_partial
         )
         try:
             yield fake_batch
@@ -356,7 +363,8 @@ class ModelRunner:
         use_block_table = not is_varlen_batch and self.cache.max_block_table_length > 0
         # Each fake request has at most one page in cache, which limits the compute cost of prefill warmup
         past_length = min(max_kv_read, self.cb_config.page_size)
-        with self._fake_batch(num_requests, status, num_q_tokens, past_length, use_block_table) as batch:
+        # The batch is always padded, so it can hold fewer fake requests than asked for: real batches do too
+        with self._fake_batch(num_requests, status, num_q_tokens, past_length, use_block_table, True) as batch:
             if batch.is_empty:
                 logger.warning(
                     f"Failed to warm up: no blocks allocated for {num_requests = }, {num_q_tokens = }, {past_length = }."
@@ -430,13 +438,8 @@ class ModelRunner:
             )
 
         try:
+            # The measure needs the exact batch, so this raises if the cache cannot hold all the fake requests
             with self._fake_batch(num_requests, RequestStatus.PREFILLING, num_q_tokens, past_length, False) as batch:
-                if len(batch) < num_requests:
-                    raise RuntimeError(
-                        f"The cache cannot hold {num_requests} requests of {num_q_tokens + past_length} tokens to "
-                        "measure the memory of a batch."
-                    )
-
                 # Wait for the previous step to be done with the inputs before overwriting them
                 synchronize_device(device)
 
