@@ -662,8 +662,6 @@ class LightGlueForKeypointMatching(LightGluePreTrainedModel):
         _matching_scores = torch.zeros(
             (batch_size // 2, 2, num_keypoints), device=indices.device, dtype=matching_scores.dtype
         )
-        if indices.shape[1] == 0:
-            return _matches, _matching_scores
 
         # Fill the matches and matching scores for each image pair, skipping -1 padding entries
         for i in range(batch_size // 2):
