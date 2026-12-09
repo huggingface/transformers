@@ -105,9 +105,8 @@ class OpenVINOModelRunner(ModelRunner):
                 torch.set_num_threads(torch_threads)
                 defaults["INFERENCE_NUM_THREADS"] = max(1, _physical_cores() - torch_threads)
                 defaults["ENABLE_CPU_PINNING"] = True
-        # The precision the export recorded (`runtime_options` in the model's rt_info): OpenVINO doesn't apply it on
-        # its own, and the CPU plugin otherwise runs an fp32 model in bf16 where the CPU has it (AMX). Only the options
-        # the device takes: optimum-intel records GPU ones (`ACTIVATIONS_SCALE_FACTOR`), which the CPU plugin refuses.
+        # OpenVINO doesn't apply the recorded `runtime_options` (the inference precision, else bf16 on AMX CPUs) itself;
+        # keep the ones the device supports, optimum-intel also records GPU-only ones
         core = openvino.Core()
         recorded = {}
         if program.has_rt_info("runtime_options"):

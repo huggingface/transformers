@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-import operator
 import os
 import tempfile
 from collections.abc import Iterable
@@ -230,12 +229,10 @@ class NNCFOnnxQuantizer(_NNCFQuantizer):
 
 
 def _slice_tensor_splits(model: torch.fx.GraphModule) -> None:
-    """Each part read out of a `tensor_split` (Mamba's chunked scan's) becomes the `slice` it is: NNCF finds no shape
-    for an output of `tensor_split`, which isn't one of its split ops, and fails to build its graph."""
+    """Rewrite each part of a `tensor_split` (Mamba's chunked scan) as a `slice`: NNCF only knows `split_with_sizes`
+    as a split, finds no shape for the other's outputs and fails to build its graph."""
     for node in list(model.graph.nodes):
         if node.target is not torch.ops.aten.tensor_split.indices:
-            continue
-        if any(user.target is not operator.getitem for user in node.users):
             continue
         source, indices = node.args[:2]
         dim = node.args[2] if len(node.args) > 2 else node.kwargs.get("dim", 0)

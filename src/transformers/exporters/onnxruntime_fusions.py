@@ -847,9 +847,8 @@ def _fuse_group_query_attention(
     without repeating them. Its mask stays the attention's own bias, so every row's `seqlens_k` is the whole length:
     exact whatever the padding. `prefill` sets whether a prefill, starting the cache, is fused too; `head_norms`
     whether per-head query and key norms are folded in too (CUDA only); `rotary` whether the rotary embedding is
-    (WebGPU's reads its positions off `seqlens_k`, not `position_ids`). `GroupQueryAttention` masks the future on top
-    of the bias: in a model attending bidirectionally within blocks (PaliGemma's prefix), only attentions of one query
-    token, which have no future, are fused."""
+    (WebGPU's reads its positions off `seqlens_k`, not `position_ids`). `GroupQueryAttention` is always causal, so a
+    bidirectional model (PaliGemma's prefix) only gets its single-token attentions fused."""
     graph = model.graph
     causal = _is_causal(model)
     # A cache update several attentions read (layers sharing another layer's cache, Gemma 4's): its own layer's,
