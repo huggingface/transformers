@@ -121,6 +121,8 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
     "pi05": "pi0",
+    "kolibri1": "bienenelfe1",
+    "kolibri1_1": "bienenelfe1_1",
     # class-based mappings
     "AriaModel": "LlavaModel",
     "PaliGemmaModel": "LlavaModel",
