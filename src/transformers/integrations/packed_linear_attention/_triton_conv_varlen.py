@@ -38,7 +38,7 @@ def _conv1d_varlen_kernel(
     # The sequence of a token is the last s with cu_seqlens[s] <= token, in [0, num_seqs - 1]
     lo = tl.zeros([BT], dtype=tl.int32)
     hi = tl.full([BT], num_seqs - 1, dtype=tl.int32)
-    for _ in range(LOG_SEQS):
+    for _ in tl.static_range(LOG_SEQS):
         mid = (lo + hi + 1) // 2
         go_up = tl.load(CuSeqlens + mid) <= o_t
         lo = tl.where(go_up, mid, lo)
@@ -123,7 +123,9 @@ def conv1d_varlen_inplace(
         num_tokens, num_seqs, conv_dim, hidden_states.stride(1), hidden_states.stride(0), weight.stride(0),
         conv_state.stride(0), conv_state.stride(1), conv_state.stride(2), out.stride(1), out.stride(0),
         KW=weight.shape[-1], HAS_BIAS=bias is not None, SILU=activation is not None, BT=block_t, BC=block_c,
-        LOG_SEQS=max(1, (num_seqs - 1).bit_length()),
+        # A fixed search depth up to 1,024 sequences (extra steps are no-ops): a depth per batch size compiled a kernel
+        # (~0.45 s) for each new one, inside the step of a request
+        LOG_SEQS=max(10, (num_seqs - 1).bit_length()),
     )  # fmt: skip
     # Launched after the conv, which reads the old states
     _conv1d_varlen_states_kernel[(num_seqs, triton.cdiv(conv_dim, block_c))](
