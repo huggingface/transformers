@@ -21,6 +21,7 @@ from huggingface_hub import hf_hub_download
 
 from transformers import AutoConfig, AutoTokenizer, DecisionConfig, is_torch_available, pipeline
 from transformers.pipelines.decision import DecisionPipeline
+from transformers.testing_utils import torch_device
 
 
 if is_torch_available():
