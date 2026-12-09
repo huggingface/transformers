@@ -86,7 +86,7 @@ processed_outputs = processor.post_process_keypoint_matching(outputs, image_size
     outputs = model(**inputs, keypoints=keypoints)
     ```
 
-- Pass `keypoints_mask` of shape `(batch_size, 2, num_keypoints)` when the images have different numbers of keypoints, for example the `mask` returned by SuperPoint. Masked keypoints are never matched, and `outputs.mask` marks them. Mask all the keypoints of the second image to only predict where the keypoints of the first image land in the second image.
+- Pass `keypoints_mask` of shape `(batch_size, 2, num_keypoints)` when the images have different numbers of keypoints, for example the `mask` returned by SuperPoint. Masked keypoints are never matched. With the default `sparse_matching=False`, mask all the keypoints of the second image to only predict where the keypoints of the first image land in the second image.
 
     ```py
     keypoints_mask = torch.ones(1, 2, 1024, dtype=torch.bool)

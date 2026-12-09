@@ -49,12 +49,7 @@ if is_vision_available():
 
 
 class FlexGlueImageProcessorKwargs(ImagesKwargs, total=False):
-    r"""
-    do_grayscale (`bool`, *optional*, defaults to `self.do_grayscale`):
-        Whether to convert the image to grayscale. Can be overridden by `do_grayscale` in the `preprocess` method.
-    """
-
-    do_grayscale: bool
+    pass
 
 
 def _is_valid_image(image):

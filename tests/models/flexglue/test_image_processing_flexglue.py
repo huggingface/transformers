@@ -64,7 +64,7 @@ class FlexGlueImageProcessingTest(SuperGlueImageProcessingTest, unittest.TestCas
             self.assertTrue(hasattr(image_processing, "do_normalize"))
             self.assertTrue(hasattr(image_processing, "image_mean"))
             self.assertTrue(hasattr(image_processing, "image_std"))
-            self.assertFalse(getattr(image_processing, "do_grayscale", None))
+            self.assertFalse(hasattr(image_processing, "do_grayscale"))
 
     @unittest.skip(reason="FlexGlue takes RGB images, it does not convert them to grayscale")
     def test_input_image_properly_converted_to_grayscale(self):

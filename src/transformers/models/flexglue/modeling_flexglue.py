@@ -446,11 +446,15 @@ def cell_centers(height: int, width: int, scale: tuple[float, float], device=Non
 
 
 def sample_features(features: torch.Tensor, points: torch.Tensor) -> torch.Tensor:
-    """Bilinearly sample `(batch_size, channels, height, width)` features at normalized `(batch_size, N, 2)` points."""
+    """
+    Bilinearly sample `(batch_size, channels, height, width)` features at normalized `(batch_size, N, 2)` points. The
+    sampling runs in fp32: bf16 coordinates are off by up to a pixel, and on CPU `grid_sample` returns wrong values,
+    even NaNs, for bf16 features that are not contiguous.
+    """
     output = nn.functional.grid_sample(
-        features, points[:, None], mode="bilinear", padding_mode="border", align_corners=False
+        features.float(), points[:, None].float(), mode="bilinear", padding_mode="border", align_corners=False
     )
-    return output[:, :, 0].transpose(1, 2)
+    return output[:, :, 0].transpose(1, 2).to(features.dtype)
 
 
 def sorted_entmax15_threshold(sorted_logits: torch.Tensor) -> torch.Tensor:
@@ -468,8 +472,11 @@ def entmax15_window_readout(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Expected position `(batch_size, N, 2)` and probability mass `(batch_size, N)` of the 1.5-entmax distribution of the
-    logits, read in a window around their maximum.
+    logits, read in a window around their maximum. Computed in fp32, as the cumulative sums of the threshold are not
+    accurate enough in half precision.
     """
+    dtype = logits.dtype
+    logits, grid = logits.float(), grid.float()
     if logits.shape[-1] > top_k:  # maximum and threshold from the same sorted top-k
         top_values, top_indices = logits.topk(top_k, dim=-1)
         max_value, max_index = top_values[..., :1], top_indices[..., :1]
@@ -486,7 +493,7 @@ def entmax15_window_readout(
     probability = (scaled_logits.gather(-1, neighbor_index) - tau).clamp_min(0).square()
     position = (probability[..., None] * grid[neighbor_index]).sum(-2) / probability.sum(-1, keepdim=True)
     # border cells that were clamped count once
-    return position, (probability * inside).sum(-1)
+    return position.to(dtype), (probability * inside).sum(-1).to(dtype)
 
 
 class FlexGlueMatchHead(nn.Module):
@@ -555,7 +562,6 @@ class FlexGluePreTrainedModel(PreTrainedModel):
         "attentions": [FlexGlueSelfAttention, FlexGlueCrossAttention],
     }
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
         super()._init_weights(module)
         if isinstance(module, FlexGlueMatchHead):
@@ -873,7 +879,6 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
                 "keypoints": torch.stack([points0, points1], 1),
                 "scores": scores,
                 "valid": scores > config.filter_threshold,
-                "mask": keypoints_mask.flatten(1),
             }
 
         # mutual nearest neighbors on the distances of the correspondences in both images, in pixels of the input
@@ -930,8 +935,9 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
             correspondences.
         keypoints_mask (`torch.Tensor` of shape `(batch_size, 2, num_keypoints)`, *optional*):
             Mask of the valid `keypoints`, for example the `mask` returned by SuperPoint for images with different
-            numbers of keypoints. Masked keypoints are never matched. Masking all the keypoints of the second image
-            predicts the correspondences of the keypoints of the first image only. Defaults to all keypoints valid.
+            numbers of keypoints. Masked keypoints are never matched. With the default `sparse_matching=False`,
+            masking all the keypoints of the second image predicts the correspondences of the keypoints of the first
+            image only. Defaults to all keypoints valid.
 
         Examples:
 
@@ -966,7 +972,8 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
 
         height, width = pixel_values.shape[-2:]
         model_outputs = self.flexglue(pixel_values, **kwargs)
-        features = model_outputs.last_hidden_state.float()
+        # the match heads run in fp32 when loaded in half precision, as in the original
+        features = model_outputs.last_hidden_state.to(self.heads[-1].search_projection.weight.dtype)
         covisibility_score = self._covisibility_score(features)
         covisible = covisibility_score >= self.config.min_covisibility
         target_features = self._swap_images(features)
@@ -994,7 +1001,6 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
             indices = torch.arange(scores.shape[-1], device=scores.device)
             matches = torch.where(valid, indices, -1)[:, None].expand(-1, 2, -1)
             scores, valid = torch.where(valid, scores, 0)[:, None].expand(-1, 2, -1), valid[:, None].expand(-1, 2, -1)
-            mask = mask[:, None].expand(-1, 2, -1) if mask is not None else None
         mask = torch.ones_like(valid, dtype=torch.int) if mask is None else mask.int()
 
         return FlexGlueKeypointMatchingOutput(

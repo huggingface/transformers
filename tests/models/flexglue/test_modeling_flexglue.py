@@ -35,7 +35,7 @@ from ...test_modeling_common import ModelTesterMixin
 if is_torch_available():
     import torch
 
-    from transformers import FlexGlueForKeypointMatching, FlexGlueModel
+    from transformers import FlexGlueForKeypointMatching, FlexGlueImageProcessor, FlexGlueModel
 
 if is_vision_available():
     from transformers import AutoImageProcessor
@@ -147,17 +147,33 @@ class FlexGlueModelTester(ModelTesterConfigMixin):
         model = FlexGlueForKeypointMatching(config=config)
         model.to(torch_device)
         model.eval()
-        # the last keypoints of the first image are padding, the second image has no keypoints
+        # the last keypoints of the first image are padding
         keypoints_mask = torch.ones(keypoints.shape[:-1], dtype=torch.bool, device=torch_device)
         keypoints_mask[:, 0, -3:] = False
+        with torch.no_grad():
+            result = model(pixel_values, keypoints=keypoints, keypoints_mask=keypoints_mask)
+        # the masked keypoints are unmatched, so the default mode needs no mask
+        masked = torch.cat([keypoints_mask[:, 0], keypoints_mask[:, 1]], -1)[:, None].expand(-1, 2, -1)
+        self.parent.assertTrue((result.mask == 1).all())
+        self.parent.assertTrue((result.matches[~masked] == -1).all())
+        self.parent.assertTrue((result.matching_scores[~masked] == 0).all())
+
+        # post-processing pairs each point with its own correspondence
+        image_processor = FlexGlueImageProcessor()
+        target_sizes = [[(self.image_height, self.image_width)] * 2] * self.batch_size
+        processed = image_processor.post_process_keypoint_matching(result, target_sizes, threshold=0.0)
+        size = torch.tensor([self.image_width, self.image_height], device=torch_device)
+        for batch_index, processed_pair in enumerate(processed):
+            valid = result.matches[batch_index, 0] > -1
+            expected = (result.keypoints[batch_index, :, valid] * size).to(torch.int32)
+            self.parent.assertTrue(torch.equal(processed_pair["keypoints0"], expected[0]))
+            self.parent.assertTrue(torch.equal(processed_pair["keypoints1"], expected[1]))
+
+        # keypoints in the first image only: their predicted correspondences in the second image
         keypoints_mask[:, 1] = False
         with torch.no_grad():
             result = model(pixel_values, keypoints=keypoints, keypoints_mask=keypoints_mask)
-        expected_mask = torch.cat([keypoints_mask[:, 0], keypoints_mask[:, 1]], -1)[:, None].expand(-1, 2, -1)
-        self.parent.assertTrue(torch.equal(result.mask, expected_mask.int()))
-        self.parent.assertTrue((result.matches[~expected_mask] == -1).all())
-        self.parent.assertTrue((result.matching_scores[~expected_mask] == 0).all())
-        # the unmasked keypoints of the first image are matched with their predicted correspondences
+        self.parent.assertTrue((result.matches[:, :, self.num_keypoints - 3 :] == -1).all())
         self.parent.assertTrue((result.matches[:, :, : self.num_keypoints - 3] > -1).all())
 
         model.config.sparse_matching = True
@@ -209,6 +225,14 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
     def test_model_with_keypoints(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model_with_keypoints(*config_and_inputs)
+
+    def test_model_cast_to_bfloat16(self):
+        # casting after loading puts the match heads in bf16 too, the features must follow their dtype
+        config, pixel_values, keypoints = self.model_tester.prepare_config_and_inputs()
+        model = FlexGlueForKeypointMatching(config).to(torch_device).eval().to(torch.bfloat16)
+        with torch.no_grad():
+            result = model(pixel_values.to(torch.bfloat16), keypoints=keypoints)
+        self.assertFalse(result.matching_scores.isnan().any())
 
     def test_model_with_keypoints_mask(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
