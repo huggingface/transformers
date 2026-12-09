@@ -857,7 +857,9 @@ class WeightTransform:
         "target_patterns",
         "compiled_sources",
         "distributed_operation",
+        "quantization_operation",
         "collected_tensors",
+        "layer_targets",
         "_original_source_patterns",
         "_original_target_patterns",
         "_was_used",
@@ -874,8 +876,11 @@ class WeightTransform:
         self._original_target_patterns = self.target_patterns.copy()
 
         # 3-level container: component -> pattern -> list[Future | Tensor]
+        # `distributed_operation`, `quantization_operation`, `layer_targets` kept for PEFT BC
         self.distributed_operation: Any = None
+        self.quantization_operation: Any = None
         self.collected_tensors: dict[Any, dict[str, list[Future]]] = defaultdict(lambda: defaultdict(list))
+        self.layer_targets: dict[str, set[str]] = defaultdict(set)
         self._trace: list[str] = []
 
         # Flag to notice if the Transform was used
@@ -955,7 +960,13 @@ class WeightTransform:
         return len(self.collected_tensors[component][pattern])
 
     @trace_loading
-    def add_tensor(self, pattern: str, component: str, future: Future):
+    def add_tensor(self, pattern: str, component: str, future: Any, _legacy_future: Any = None):
+        # Accept legacy 4-arg PEFT call `add_tensor(target_key, source_key, source_pattern, tensor)`
+        if _legacy_future is not None:
+            target_key, source_key, source_pattern, tensor = pattern, component, future, _legacy_future
+            self.collected_tensors[""][source_pattern].append(tensor)
+            self.layer_targets[target_key].add(source_key)
+            return
         self.collected_tensors[component][pattern].append(future)
 
     def _scoped_match(self, source_key: str) -> tuple[str | None, str, re.Match[str]] | None:
