@@ -13,13 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2026-10-30 and contributed to Hugging Face Transformers on 2026-11-15.*
-
-<div style="float: right;">
-    <div class="flex flex-wrap space-x-1">
-        <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-DE3412?style=flat&logo=pytorch&logoColor=white" >
-    </div>
-</div>
+*This model was published in HF papers on 2026-10-30 and contributed to Hugging Face Transformers on 2026-12-09.*
 
 # FlexGlue
 
@@ -82,7 +76,7 @@ processed_outputs = processor.post_process_keypoint_matching(outputs, image_size
     outputs.dense_confidence  # (batch_size, 2, 64, 64), 0 where a check fails
     ```
 
-- FlexGlue matches any keypoints, for example those of [SuperPoint](./superpoint). Pass them as relative coordinates in [0, 1] with the center of the top-left pixel at `(0.5 / width, 0.5 / height)`. By default, each keypoint is paired with its predicted correspondence in the other image, for both images. With `sparse_matching=True`, the keypoints are matched to each other with mutual nearest neighbors, as LightGlue does.
+- FlexGlue matches any keypoints, for example those of [SuperPoint](./superpoint). Pass them as relative coordinates in [0, 1] with the center of the top-left pixel at `(0.5 / width, 0.5 / height)`. SuperPoint keypoints in Transformers put the center of the top-left pixel at 0, so add `0.5 / torch.tensor([width, height])` to them first, where `width` and `height` are the size of the images given to SuperPoint. By default, each keypoint is paired with its predicted correspondence in the other image, for both images. With `sparse_matching=True`, the keypoints are matched to each other with mutual nearest neighbors, as LightGlue does.
 
     ```py
     keypoints = torch.rand(1, 2, 1024, 2)  # (batch_size, 2, num_keypoints, 2)
@@ -90,6 +84,14 @@ processed_outputs = processor.post_process_keypoint_matching(outputs, image_size
 
     model.config.sparse_matching = True
     outputs = model(**inputs, keypoints=keypoints)
+    ```
+
+- Pass `keypoints_mask` of shape `(batch_size, 2, num_keypoints)` when the images have different numbers of keypoints, for example the `mask` returned by SuperPoint. Masked keypoints are never matched, and `outputs.mask` marks them. Mask all the keypoints of the second image to only predict where the keypoints of the first image land in the second image.
+
+    ```py
+    keypoints_mask = torch.ones(1, 2, 1024, dtype=torch.bool)
+    keypoints_mask[:, 1] = False  # keypoints in the first image only
+    outputs = model(**inputs, keypoints=keypoints, keypoints_mask=keypoints_mask)
     ```
 
 - `covisibility_score` is the probability that the two images show the same place. With `min_covisibility > 0` in the config, all the matches of a pair below this score are rejected.
@@ -112,13 +114,6 @@ processed_outputs = processor.post_process_keypoint_matching(outputs, image_size
 ## FlexGlueImageProcessor
 
 [[autodoc]] FlexGlueImageProcessor
-    - preprocess
-    - post_process_keypoint_matching
-    - visualize_keypoint_matching
-
-## FlexGlueImageProcessorPil
-
-[[autodoc]] FlexGlueImageProcessorPil
     - preprocess
     - post_process_keypoint_matching
     - visualize_keypoint_matching

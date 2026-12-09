@@ -17,10 +17,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 from typing import TYPE_CHECKING
 
 import torch
-from PIL import Image, ImageDraw
 
 from ...image_processing_backends import TorchvisionBackend
 from ...image_processing_utils import BatchFeature
@@ -38,15 +38,23 @@ from ...image_utils import (
     to_numpy_array,
 )
 from ...processing_utils import ImagesKwargs, Unpack
-from ...utils import TensorType, auto_docstring
+from ...utils import TensorType, auto_docstring, is_vision_available
 
 
 if TYPE_CHECKING:
     from .modeling_flexglue import FlexGlueKeypointMatchingOutput
 
+if is_vision_available():
+    from PIL import Image, ImageDraw
+
 
 class FlexGlueImageProcessorKwargs(ImagesKwargs, total=False):
-    pass
+    r"""
+    do_grayscale (`bool`, *optional*, defaults to `self.do_grayscale`):
+        Whether to convert the image to grayscale. Can be overridden by `do_grayscale` in the `preprocess` method.
+    """
+
+    do_grayscale: bool
 
 
 def _is_valid_image(image):
@@ -93,6 +101,7 @@ class FlexGlueImageProcessor(TorchvisionBackend):
     do_rescale = True
     rescale_factor = 1 / 255
     do_normalize = True
+    do_convert_rgb = True
     image_mean = IMAGENET_DEFAULT_MEAN
     image_std = IMAGENET_DEFAULT_STD
 
@@ -131,7 +140,8 @@ class FlexGlueImageProcessor(TorchvisionBackend):
         processed_images_grouped = {}
         for shape, stacked_images in grouped_images.items():
             if do_resize:
-                stacked_images = self.resize(stacked_images, size=size, resample=resample)
+                # the original resizes with a bilinear interpolation without antialiasing
+                stacked_images = self.resize(stacked_images, size=size, resample=resample, antialias=False)
             processed_images_grouped[shape] = stacked_images
         resized_images = reorder_images(processed_images_grouped, grouped_images_index)
 

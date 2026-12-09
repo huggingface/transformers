@@ -26,7 +26,6 @@ from ...utils.import_utils import define_import_structure
 if TYPE_CHECKING:
     from .configuration_flexglue import *
     from .image_processing_flexglue import *
-    from .image_processing_pil_flexglue import *
     from .modeling_flexglue import *
 else:
     import sys

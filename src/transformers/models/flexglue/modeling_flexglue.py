@@ -363,20 +363,20 @@ class FlexGlueCrossAttention(nn.Module):
 
 
 class FlexGlueMLP(nn.Module):
-    """Update of the tokens from their concatenation with the attention messages."""
-
     def __init__(self, config: FlexGlueConfig):
         super().__init__()
-        self.fc1 = nn.Linear(config.intermediate_size, config.intermediate_size)
-        self.layer_norm = nn.LayerNorm(config.intermediate_size, eps=config.layer_norm_eps)
+        self.config = config
         self.activation_fn = ACT2FN[config.hidden_act]
+        self.fc1 = nn.Linear(config.intermediate_size, config.intermediate_size)
         self.fc2 = nn.Linear(config.intermediate_size, config.hidden_size)
+        self.layer_norm = nn.LayerNorm(config.intermediate_size, elementwise_affine=True)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.fc1(hidden_states)
         hidden_states = self.layer_norm(hidden_states)
         hidden_states = self.activation_fn(hidden_states)
-        return self.fc2(hidden_states)
+        hidden_states = self.fc2(hidden_states)
+        return hidden_states
 
 
 class FlexGlueTransformerLayer(GradientCheckpointingLayer):
@@ -575,7 +575,7 @@ class FlexGlueEncoder(FlexGluePreTrainedModel):
         self.post_init()
 
     @merge_with_config_defaults
-    @capture_outputs
+    @capture_outputs(tie_last_hidden_states=False)
     @auto_docstring
     def forward(self, features: torch.Tensor, **kwargs: Unpack[TransformersKwargs]) -> BaseModelOutput:
         r"""
@@ -753,6 +753,9 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
     Matching and Visual Disambiguation. arXiv 2026. https://huggingface.co/papers/2610.32976
     """
 
+    # the match heads run in fp32 even when the transformer runs in half precision, as in the original
+    _keep_in_fp32_modules_strict = ["heads"]
+
     def __init__(self, config: FlexGlueConfig):
         super().__init__(config)
         self.flexglue = FlexGlueModel(config)
@@ -835,20 +838,21 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
     def _match_keypoints(
         self,
         keypoints: torch.Tensor,
+        keypoints_mask: torch.Tensor,
         query_features: torch.Tensor,
         target_features: torch.Tensor,
         covisible: torch.Tensor,
         height: int,
         width: int,
     ) -> dict[str, torch.Tensor]:
-        """Matches of the keypoints of both images, in normalized coordinates."""
+        """Matches of the keypoints of both images, in normalized coordinates. Masked keypoints are never matched."""
         config = self.config
         batch_size, _, num_keypoints, _ = keypoints.shape
         points = keypoints.reshape(batch_size * 2, num_keypoints, 2).to(query_features.dtype) * 2 - 1
         correspondences, confidence = self.heads[-1](points, query_features, target_features)
 
         size = points.new_tensor([width, height])
-        valid = covisible.repeat_interleave(2)[:, None]
+        valid = covisible.repeat_interleave(2)[:, None] & keypoints_mask.reshape(batch_size * 2, num_keypoints)
         valid = valid & inside_border((points + 1) / 2 * size, width, height, config.remove_border_px)
         valid &= inside_border((correspondences + 1) / 2 * size, width, height, config.remove_border_px)
         cycle = not config.sparse_matching and config.max_distance_px
@@ -869,13 +873,17 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
                 "keypoints": torch.stack([points0, points1], 1),
                 "scores": scores,
                 "valid": scores > config.filter_threshold,
+                "mask": keypoints_mask.flatten(1),
             }
 
         # mutual nearest neighbors on the distances of the correspondences in both images, in pixels of the input
         points_px, correspondences_px = (points + 1) / 2 * size, (correspondences + 1) / 2 * size
         query = torch.cat([correspondences_px[:, 0], points_px[:, 0]], -1)
         target = torch.cat([points_px[:, 1], correspondences_px[:, 1]], -1)
-        matches0, matches1 = mutual_nearest_neighbors(squared_distances(query, target))
+        distances = squared_distances(query, target)
+        # masked keypoints are nobody's nearest neighbor
+        unmatchable = ~keypoints_mask[:, 0, :, None] | ~keypoints_mask[:, 1, None, :]
+        matches0, matches1 = mutual_nearest_neighbors(distances.masked_fill(unmatchable, float("inf")))
         matches, scores, valids = [], [], []
         for i, (matches_i, own, other) in enumerate(((matches0, query, target), (matches1, target, query))):
             index = matches_i.clamp(0)
@@ -897,6 +905,7 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
             "scores": torch.stack(scores, 1),
             "valid": torch.stack(valids, 1),
             "matches": torch.stack(matches, 1),
+            "mask": keypoints_mask,
         }
 
     @staticmethod
@@ -910,6 +919,7 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
         self,
         pixel_values: torch.Tensor,
         keypoints: torch.Tensor | None = None,
+        keypoints_mask: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> FlexGlueKeypointMatchingOutput:
@@ -918,6 +928,10 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
             Relative (x, y) coordinates in [0, 1] of keypoints to match in both images of each pair, with the center of
             the top-left pixel at `(0.5 / width, 0.5 / height)`. Without keypoints, matches are sampled from dense
             correspondences.
+        keypoints_mask (`torch.Tensor` of shape `(batch_size, 2, num_keypoints)`, *optional*):
+            Mask of the valid `keypoints`, for example the `mask` returned by SuperPoint for images with different
+            numbers of keypoints. Masked keypoints are never matched. Masking all the keypoints of the second image
+            predicts the correspondences of the keypoints of the first image only. Defaults to all keypoints valid.
 
         Examples:
 
@@ -952,31 +966,42 @@ class FlexGlueForKeypointMatching(FlexGluePreTrainedModel):
 
         height, width = pixel_values.shape[-2:]
         model_outputs = self.flexglue(pixel_values, **kwargs)
-        features = model_outputs.last_hidden_state
+        features = model_outputs.last_hidden_state.float()
         covisibility_score = self._covisibility_score(features)
         covisible = covisibility_score >= self.config.min_covisibility
         target_features = self._swap_images(features)
 
         if keypoints is None:
+            if keypoints_mask is not None:
+                raise ValueError("keypoints_mask can only be given with keypoints.")
             predictions = self._match_dense(features, target_features, covisible, height, width)
         else:
             if keypoints.ndim != 4 or keypoints.shape[1] != 2 or keypoints.shape[-1] != 2:
                 raise ValueError("keypoints must be a 4D tensor of shape (batch_size, 2, num_keypoints, 2)")
-            predictions = self._match_keypoints(keypoints, features, target_features, covisible, height, width)
+            if keypoints_mask is None:
+                keypoints_mask = torch.ones(keypoints.shape[:-1], dtype=torch.bool, device=keypoints.device)
+            elif keypoints_mask.shape != keypoints.shape[:-1]:
+                raise ValueError("keypoints_mask must be a tensor of shape (batch_size, 2, num_keypoints)")
+            predictions = self._match_keypoints(
+                keypoints, keypoints_mask.bool(), features, target_features, covisible, height, width
+            )
 
         scores, valid = predictions["scores"], predictions["valid"]
+        mask = predictions.get("mask")
         if "matches" in predictions:
             matches = predictions["matches"]
         else:  # the k-th point of the first image matches the k-th point of the second image
             indices = torch.arange(scores.shape[-1], device=scores.device)
             matches = torch.where(valid, indices, -1)[:, None].expand(-1, 2, -1)
             scores, valid = torch.where(valid, scores, 0)[:, None].expand(-1, 2, -1), valid[:, None].expand(-1, 2, -1)
+            mask = mask[:, None].expand(-1, 2, -1) if mask is not None else None
+        mask = torch.ones_like(valid, dtype=torch.int) if mask is None else mask.int()
 
         return FlexGlueKeypointMatchingOutput(
             matches=matches,
             matching_scores=scores,
             keypoints=(predictions["keypoints"] + 1) / 2,
-            mask=torch.ones_like(valid, dtype=torch.int),
+            mask=mask,
             covisibility_score=covisibility_score,
             dense_correspondences=predictions.get("dense_correspondences"),
             dense_confidence=predictions.get("dense_confidence"),

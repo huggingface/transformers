@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import inspect
 import unittest
 from functools import cached_property
+
+from datasets import load_dataset
 
 from transformers import FlexGlueConfig
 from transformers.testing_utils import (
@@ -25,8 +26,10 @@ from transformers.testing_utils import (
 )
 from transformers.utils import is_torch_available, is_vision_available
 
+from ..._helpers import floats_tensor
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -36,45 +39,33 @@ if is_torch_available():
 
 if is_vision_available():
     from transformers import AutoImageProcessor
-    from transformers.image_utils import load_image
 
 
-class FlexGlueModelTester:
-    def __init__(
-        self,
-        parent,
-        batch_size=2,
-        image_height=64,  # needs to be a multiple of the backbone stride (32)
-        image_width=96,
-        num_keypoints=12,
-        backbone_depths=[1, 1, 1, 1],
-        backbone_hidden_sizes=[8, 16, 16, 32],
-        neck_hidden_size=32,
-        feature_dim=16,
-        hidden_size=32,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        search_dim=8,
-        offset_hidden_size=16,
-        offset_num_bins=4,
-        max_num_samples=40,
-    ):
+class FlexGlueModelTester(ModelTesterConfigMixin):
+    defaults = {}
+    small_config_overrides = {
+        "batch_size": 2,
+        "image_height": 64,  # needs to be a multiple of the backbone stride (32)
+        "image_width": 96,
+        "num_keypoints": 12,
+        "backbone_depths": [1, 1, 1, 1],
+        "backbone_hidden_sizes": [8, 16, 16, 32],
+        "neck_hidden_size": 32,
+        "feature_dim": 16,
+        "hidden_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "search_dim": 8,
+        "offset_hidden_size": 16,
+        "offset_num_bins": 4,
+        "max_num_samples": 40,
+        "is_training": False,
+    }
+
+    def __init__(self, parent, **kwargs):
         self.parent = parent
-        self.batch_size = batch_size
-        self.image_height = image_height
-        self.image_width = image_width
-        self.num_keypoints = num_keypoints
-        self.backbone_depths = backbone_depths
-        self.backbone_hidden_sizes = backbone_hidden_sizes
-        self.neck_hidden_size = neck_hidden_size
-        self.feature_dim = feature_dim
-        self.hidden_size = hidden_size
-        self.num_hidden_layers = num_hidden_layers
-        self.num_attention_heads = num_attention_heads
-        self.search_dim = search_dim
-        self.offset_hidden_size = offset_hidden_size
-        self.offset_num_bins = offset_num_bins
-        self.max_num_samples = max_num_samples
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
 
     def prepare_config_and_inputs(self):
         pixel_values = floats_tensor([self.batch_size, 2, 3, self.image_height, self.image_width])
@@ -152,6 +143,29 @@ class FlexGlueModelTester:
                 if match > -1:
                     self.parent.assertEqual(matches1[batch_index, match].item(), index)
 
+    def create_and_check_model_with_keypoints_mask(self, config, pixel_values, keypoints):
+        model = FlexGlueForKeypointMatching(config=config)
+        model.to(torch_device)
+        model.eval()
+        # the last keypoints of the first image are padding, the second image has no keypoints
+        keypoints_mask = torch.ones(keypoints.shape[:-1], dtype=torch.bool, device=torch_device)
+        keypoints_mask[:, 0, -3:] = False
+        keypoints_mask[:, 1] = False
+        with torch.no_grad():
+            result = model(pixel_values, keypoints=keypoints, keypoints_mask=keypoints_mask)
+        expected_mask = torch.cat([keypoints_mask[:, 0], keypoints_mask[:, 1]], -1)[:, None].expand(-1, 2, -1)
+        self.parent.assertTrue(torch.equal(result.mask, expected_mask.int()))
+        self.parent.assertTrue((result.matches[~expected_mask] == -1).all())
+        self.parent.assertTrue((result.matching_scores[~expected_mask] == 0).all())
+        # the unmasked keypoints of the first image are matched with their predicted correspondences
+        self.parent.assertTrue((result.matches[:, :, : self.num_keypoints - 3] > -1).all())
+
+        model.config.sparse_matching = True
+        with torch.no_grad():
+            result = model(pixel_values, keypoints=keypoints, keypoints_mask=keypoints_mask)
+        self.parent.assertTrue(torch.equal(result.mask, keypoints_mask.int()))
+        self.parent.assertTrue((result.matches == -1).all())
+
     def prepare_config_and_inputs_for_common(self):
         config, pixel_values, keypoints = self.prepare_config_and_inputs()
         inputs_dict = {"pixel_values": pixel_values, "keypoints": keypoints}
@@ -160,7 +174,8 @@ class FlexGlueModelTester:
 
 @require_torch
 class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
-    all_model_classes = (FlexGlueForKeypointMatching, FlexGlueModel) if is_torch_available() else ()
+    model_tester_class = FlexGlueModelTester
+    all_model_classes = (FlexGlueModel, FlexGlueForKeypointMatching) if is_torch_available() else ()
 
     test_resize_embeddings = False
     has_attentions = True
@@ -183,36 +198,8 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
         self.config_tester.check_config_can_be_init_without_params()
         self.config_tester.check_config_arguments_init()
 
-    @unittest.skip(reason="FlexGlue does not use inputs_embeds")
-    def test_inputs_embeds(self):
-        pass
-
     @unittest.skip(reason="FlexGlue does not support input and output embeddings")
     def test_model_get_set_embeddings(self):
-        pass
-
-    @unittest.skip(reason="FlexGlue does not use feedforward chunking")
-    def test_feed_forward_chunking(self):
-        pass
-
-    @unittest.skip(reason="FlexGlue does not support standalone training")
-    def test_training(self):
-        pass
-
-    @unittest.skip(reason="FlexGlue does not support standalone training")
-    def test_training_gradient_checkpointing(self):
-        pass
-
-    @unittest.skip(reason="FlexGlue does not support standalone training")
-    def test_training_gradient_checkpointing_use_reentrant_false(self):
-        pass
-
-    @unittest.skip(reason="FlexGlue does not support standalone training")
-    def test_training_gradient_checkpointing_use_reentrant_true(self):
-        pass
-
-    @unittest.skip(reason="FlexGlue does not output any loss term in the forward pass")
-    def test_retain_grad_hidden_states_attentions(self):
         pass
 
     def test_model(self):
@@ -223,13 +210,9 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model_with_keypoints(*config_and_inputs)
 
-    def test_forward_signature(self):
-        config, _ = self.model_tester.prepare_config_and_inputs_for_common()
-        for model_class in self.all_model_classes:
-            model = model_class(config)
-            signature = inspect.signature(model.forward)
-            arg_names = [*signature.parameters.keys()]
-            self.assertListEqual(arg_names[:1], ["pixel_values"])
+    def test_model_with_keypoints_mask(self):
+        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        self.model_tester.create_and_check_model_with_keypoints_mask(*config_and_inputs)
 
     def test_hidden_states_output(self):
         def check_hidden_states_output(inputs_dict, config, model_class):
@@ -242,9 +225,11 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
             # the input tokens and the output of each layer
             self.assertEqual(len(hidden_states), self.model_tester.num_hidden_layers + 1)
             num_cells = (self.model_tester.image_height // 8) * (self.model_tester.image_width // 8)
-            self.assertListEqual(
-                list(hidden_states[0].shape), [self.model_tester.batch_size * 2, num_cells, config.hidden_size]
-            )
+            # all of them as tokens, the last one included
+            for hidden_state in hidden_states:
+                self.assertListEqual(
+                    list(hidden_state.shape), [self.model_tester.batch_size * 2, num_cells, config.hidden_size]
+                )
 
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         for model_class in self.all_model_classes:
@@ -302,9 +287,11 @@ class FlexGlueModelTest(ModelTesterMixin, unittest.TestCase):
 
 
 def prepare_imgs():
-    image0 = load_image("https://raw.githubusercontent.com/cvg/FlexGlue/main/assets/berlin1.jpg")
-    image1 = load_image("https://raw.githubusercontent.com/cvg/FlexGlue/main/assets/berlin2.jpg")
-    return [image0, image1]
+    dataset = load_dataset("hf-internal-testing/image-matching-test-dataset", split="train")
+    image0 = dataset[0]["image"]
+    image1 = dataset[1]["image"]
+    image2 = dataset[2]["image"]
+    return [[image0, image1], [image2, image1]]
 
 
 @require_torch
@@ -325,38 +312,52 @@ class FlexGlueModelIntegrationTest(unittest.TestCase):
         with torch.no_grad():
             outputs = self.default_model(**inputs)
 
-        self.assertEqual(outputs.matches.shape, (1, 2, 5000))
-        self.assertEqual(outputs.dense_correspondences.shape, (1, 2, 64, 64, 2))
+        self.assertEqual(outputs.matches.shape, (2, 2, 5000))
+        self.assertEqual(outputs.dense_correspondences.shape, (2, 2, 64, 64, 2))
 
-        expected_covisibility = Expectations({("cpu", None): 0.9921}).get_expectation()
+        expected_covisibility = Expectations({(None, None): [0.9993, 0.1188]}).get_expectation()
         expected_dense_correspondences = Expectations(
-            {("cpu", None): [[0.3875, 0.5948], [0.4552, 0.5872], [0.5284, 0.5817]]}
+            {
+                (None, None): [
+                    [[0.2863, 0.4913], [0.3008, 0.4919], [0.3150, 0.4922]],
+                    [[0.4076, 0.3770], [0.4197, 0.3762], [0.4320, 0.3753]],
+                ]
+            }
         ).get_expectation()
-        expected_dense_confidence = Expectations({("cpu", None): [0.6826, 0.4212, 0.1600]}).get_expectation()
-        expected_number_of_valid_cells = Expectations({("cpu", None): 1881}).get_expectation()
+        expected_dense_confidence = Expectations(
+            {(None, None): [[0.9952, 0.9894, 0.9707], [0.9822, 0.9752, 0.9902]]}
+        ).get_expectation()
+        expected_number_of_valid_cells = Expectations({(None, None): [1607, 1692]}).get_expectation()
 
-        torch.testing.assert_close(outputs.covisibility_score[0].item(), expected_covisibility, rtol=1e-3, atol=1e-3)
         torch.testing.assert_close(
-            outputs.dense_correspondences[0, 0, 32, 47:50],
+            outputs.covisibility_score,
+            torch.tensor(expected_covisibility, device=torch_device),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        torch.testing.assert_close(
+            outputs.dense_correspondences[:, 0, 32, 30:33],
             torch.tensor(expected_dense_correspondences, device=torch_device),
             rtol=1e-3,
             atol=1e-3,
         )
         torch.testing.assert_close(
-            outputs.dense_confidence[0, 0, 32, 47:50],
+            outputs.dense_confidence[:, 0, 32, 30:33],
             torch.tensor(expected_dense_confidence, device=torch_device),
             rtol=1e-3,
             atol=1e-3,
         )
-        number_of_valid_cells = (outputs.dense_confidence[0] > 0).sum().item()
-        self.assertTrue(abs(number_of_valid_cells - expected_number_of_valid_cells) < 20)
+        number_of_valid_cells = (outputs.dense_confidence > 0).flatten(1).sum(-1).tolist()
+        for number, expected_number in zip(number_of_valid_cells, expected_number_of_valid_cells):
+            self.assertTrue(abs(number - expected_number) < 20)
 
     @slow
     def test_inference_keypoints(self):
         inputs = self.default_image_processor(images=prepare_imgs(), return_tensors="pt").to(torch_device)
         # a grid of keypoints in the first image, their predicted correspondences shifted by 1 pixel in the second
         y, x = torch.meshgrid(torch.linspace(0.1, 0.9, 10), torch.linspace(0.1, 0.9, 10), indexing="ij")
-        keypoints0 = torch.stack([x, y], -1).reshape(1, -1, 2).to(torch_device)
+        keypoints0 = torch.stack([x, y], -1).reshape(1, -1, 2).expand(2, -1, -1).to(torch_device)
+        torch.manual_seed(0)
         with torch.no_grad():
             dense = self.default_model(**inputs).dense_correspondences
         grid = dense[:, 0].permute(0, 3, 1, 2) * 2 - 1
@@ -367,16 +368,39 @@ class FlexGlueModelIntegrationTest(unittest.TestCase):
         with torch.no_grad():
             outputs = self.default_model(**inputs, keypoints=keypoints)
 
-        self.assertEqual(outputs.matches.shape, (1, 2, 200))
-        expected_number_of_matches = Expectations({("cpu", None): 50}).get_expectation()
+        self.assertEqual(outputs.matches.shape, (2, 2, 200))
+        expected_number_of_matches = Expectations({(None, None): [69, 79]}).get_expectation()
         expected_matching_scores = Expectations(
-            {("cpu", None): [0.8587, 0.8015, 0.7063, 0.8438, 0.7524]}
+            {
+                (None, None): [
+                    [0.8100, 0.4616, 0.9309, 0.6564, 0.9874],
+                    [0.9053, 0.1147, 0.7475, 0.7761, 0.3128],
+                ]
+            }
         ).get_expectation()
-        number_of_matches = (outputs.matches[0, 0] > -1).sum().item()
-        self.assertTrue(abs(number_of_matches - expected_number_of_matches) < 4)
+        number_of_matches = (outputs.matches[:, 0] > -1).sum(-1).tolist()
+        for number, expected_number in zip(number_of_matches, expected_number_of_matches):
+            self.assertTrue(abs(number - expected_number) < 4)
         torch.testing.assert_close(
-            outputs.matching_scores[0, 0, [36, 48, 57, 58, 101]],
-            torch.tensor(expected_matching_scores, device=torch_device),
+            outputs.matching_scores[0, 0, [23, 24, 25, 26, 33]],
+            torch.tensor(expected_matching_scores[0], device=torch_device),
             rtol=1e-3,
             atol=1e-3,
         )
+        torch.testing.assert_close(
+            outputs.matching_scores[1, 0, [13, 15, 24, 25, 31]],
+            torch.tensor(expected_matching_scores[1], device=torch_device),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+
+        # keypoints in the first image only: their predicted correspondences in the second image
+        keypoints_mask = torch.ones(keypoints.shape[:-1], dtype=torch.bool, device=torch_device)
+        keypoints_mask[:, 1] = False
+        with torch.no_grad():
+            outputs = self.default_model(**inputs, keypoints=keypoints, keypoints_mask=keypoints_mask)
+        expected_number_of_matches = Expectations({(None, None): [30, 39]}).get_expectation()
+        number_of_matches = (outputs.matches[:, 0] > -1).sum(-1).tolist()
+        for number, expected_number in zip(number_of_matches, expected_number_of_matches):
+            self.assertTrue(abs(number - expected_number) < 4)
+        self.assertTrue((outputs.matches[:, :, 100:] == -1).all())

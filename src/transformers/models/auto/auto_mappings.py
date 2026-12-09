@@ -1485,7 +1485,7 @@ IMAGE_PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("eomt", {"pil": "EomtImageProcessorPil", "torchvision": "EomtImageProcessor"}),
         ("ernie4_5_vl_moe", {"pil": "Ernie4_5_VLMoeImageProcessorPil", "torchvision": "Ernie4_5_VLMoeImageProcessor"}),
         ("flava", {"pil": "FlavaImageProcessorPil", "torchvision": "FlavaImageProcessor"}),
-        ("flexglue", {"pil": "FlexGlueImageProcessorPil", "torchvision": "FlexGlueImageProcessor"}),
+        ("flexglue", {"torchvision": "FlexGlueImageProcessor"}),
         ("fuyu", {"pil": "FuyuImageProcessorPil", "torchvision": "FuyuImageProcessor"}),
         ("gemma3", {"pil": "Gemma3ImageProcessorPil", "torchvision": "Gemma3ImageProcessor"}),
         ("gemma4", {"pil": "Gemma4ImageProcessorPil", "torchvision": "Gemma4ImageProcessor"}),
