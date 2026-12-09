@@ -376,7 +376,7 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
         k = k.squeeze(2)
 
         # Get the raw tokens
-        k = prepare_indexer_keys(k, attention_mask)
+        k = prepare_indexer_keys(k, attention_mask, **kwargs)
 
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
@@ -390,7 +390,7 @@ class MistralLarge4TextIndexer(DeepseekV32Indexer):
         scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
 
         # Convert selection back to its token indices
-        return select_indexer_tokens(scores, attention_mask, self.index_topk)
+        return select_indexer_tokens(scores, attention_mask, self.index_topk, **kwargs)
 
 
 class MistralLarge4TextAttention(GlmMoeDsaAttention):

@@ -2010,6 +2010,41 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.conv\.batch_norm", r".conv.norm"),
             WeightRenaming(r"log_softmax\.mlp\.layer0", r"proj_out"),
         ],
+        "cohere_asr_v2": [
+            WeightRenaming(r"encoder\.pre_encode\.conv\.", r"encoder.subsampler.layers."),
+            WeightRenaming(r"encoder\.pre_encode\.out\.", r"encoder.subsampler.linear."),
+            WeightRenaming(r"encoder\.final_norm\.", r"encoder.out_norm."),
+            WeightRenaming(r"encoder\.(.+)\.self_attn\.linear_q", r"encoder.\1.self_attn.q_proj"),
+            WeightRenaming(r"encoder\.(.+)\.self_attn\.linear_k", r"encoder.\1.self_attn.k_proj"),
+            WeightRenaming(r"encoder\.(.+)\.self_attn\.linear_v", r"encoder.\1.self_attn.v_proj"),
+            WeightRenaming(r"encoder\.(.+)\.self_attn\.linear_out", r"encoder.\1.self_attn.o_proj"),
+            WeightRenaming(r"\.conv\.batch_norm", r".conv.norm"),
+            WeightRenaming(r"transf_decoder\._decoder\.embedding\.token_embedding", r"decoder.embed_tokens"),
+            WeightRenaming(r"transf_decoder\._decoder\.encoder_bridge", r"multi_modal_projector.linear"),
+            WeightRenaming(r"transf_decoder\._decoder\.final_norm", r"decoder.norm"),
+            WeightRenaming(r"transf_decoder\._decoder\.layers", r"decoder.layers"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.self_norm", r"decoder.layers.\1.input_layernorm"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.self_attention", r"decoder.layers.\1.self_attn"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.cross_norm", r"decoder.layers.\1.post_attention_layernorm"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.cross_attention", r"decoder.layers.\1.encoder_attn"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.ffn_norm", r"decoder.layers.\1.final_layernorm"),
+            WeightRenaming(r"decoder\.layers\.(\d+)\.ffn\.", r"decoder.layers.\1.mlp."),
+            WeightRenaming(r"aux_ctc\.heads\.(\d+)\.net\.1\.", r"alignment_head.word_timestamp_head.\1."),
+            WeightRenaming(r"aux_ctc\.boundary_head\.enc_proj\.", r"alignment_head.projector.encoder_projection."),
+            WeightRenaming(r"aux_ctc\.boundary_head\.sub", r"alignment_head.projector.subframe_embeddings"),
+            WeightRenaming(r"aux_ctc\.boundary_head\.mel_proj\.", r"alignment_head.projector.mel_projection."),
+            WeightRenaming(
+                r"aux_ctc\.boundary_head\.blocks\.(\d+)\.norm\.", r"alignment_head.word_boundary_head.blocks.\1.norm."
+            ),
+            WeightRenaming(
+                r"aux_ctc\.boundary_head\.blocks\.(\d+)\.conv\.", r"alignment_head.word_boundary_head.blocks.\1.conv."
+            ),
+            WeightRenaming(
+                r"aux_ctc\.boundary_head\.blocks\.(\d+)\.pw\.",
+                r"alignment_head.word_boundary_head.blocks.\1.pointwise_conv.",
+            ),
+            WeightRenaming(r"aux_ctc\.boundary_head\.out\.", r"alignment_head.word_boundary_head.classifier."),
+        ],
         "qianfan_ocr": [
             WeightRenaming(r"^vision_model\.", r"model\.vision_tower\."),
             WeightRenaming(r"encoder\.layers\.", r"layers\."),
@@ -2494,8 +2529,8 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
     ]
 
-    mapping["sarvam_moe"] = mapping["qwen2_moe"].copy()
-    mapping["sarvam_moe"] += [
+    mapping["bailing_moe"] = mapping["qwen2_moe"].copy()
+    mapping["bailing_moe"] += [
         WeightRenaming(r"^model\.word_embeddings\.", "model.embed_tokens."),
         WeightRenaming(r"\.attention\.", ".self_attn."),
         # GQA, so the fused rows `[q|k|v]` are split by each target's size
@@ -2509,8 +2544,9 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.self_attn\.key_layernorm\.", ".self_attn.k_norm."),
         WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
     ]
-    # Param2Moe checkpoints use the same original names as SarvamMoE
-    mapping["param2moe"] = mapping["sarvam_moe"].copy()
+    # SarvamMoE and Param2Moe checkpoints use the same original names as Ling 2 (BailingMoeV2)
+    mapping["sarvam_moe"] = mapping["bailing_moe"].copy()
+    mapping["param2moe"] = mapping["bailing_moe"].copy()
 
     mapping["ernie4_5_moe"] = mapping["qwen2_moe"].copy()
     mapping["ernie4_5_moe"] += [
@@ -2596,6 +2632,12 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(source_patterns=".mtp_block.hnorm.", target_patterns=".hnorm."),
         WeightRenaming(source_patterns=".mtp_block.eh_proj.", target_patterns=".eh_proj."),
         WeightRenaming(source_patterns=".mtp_block.post_norm.", target_patterns=".post_norm."),
+        # Hyper-connection MTP layers (`MtpLayerHC`, e.g. Qwen4)
+        WeightRenaming(source_patterns=".mtp_block.e_proj.", target_patterns=".e_proj."),
+        WeightRenaming(source_patterns=".mtp_block.h_proj.", target_patterns=".h_proj."),
+        WeightRenaming(
+            source_patterns=".mtp_block.hyper_connection_mixer.", target_patterns=".hyper_connection_mixer."
+        ),
         # Inkling checkpoint layout: per-depth extras sit at `layers.{k}.` while the decoder block
         # is nested under `layers.{k}.transformer_block.`; the main-model conversions (applied after)
         # rename the block internals
@@ -2612,7 +2654,7 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(source_patterns=r"^mtp_linear_proj\.(\d+)\.", target_patterns=r"layers.\1.eh_proj."),
         # Mellum checkpoint layout: single MTP layer with `fc`, `pre_fc_norm_*` and `norm` stored one level up.
         WeightRenaming(
-            source_patterns=r"^layers\.(\d+)\.(?!(?:mtp_block|enorm|hnorm|eh_proj|post_norm)\.)",
+            source_patterns=r"^layers\.(\d+)\.(?!(?:mtp_block|enorm|hnorm|eh_proj|e_proj|h_proj|hyper_connection_mixer|post_norm)\.)",
             target_patterns=r"layers.\1.mtp_block.",
         ),
         WeightRenaming(source_patterns=r"^fc\.", target_patterns="layers.0.eh_proj."),

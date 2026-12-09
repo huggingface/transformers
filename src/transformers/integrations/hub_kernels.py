@@ -17,15 +17,12 @@ import inspect
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
-from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
-from ..monkey_patching import register_patch_mapping
 from ..utils import logging
 from ..utils.generic import suppress_kernels_logging
 from ..utils.import_utils import (
@@ -39,8 +36,6 @@ from ..utils.import_utils import (
     is_torchdynamo_exporting,
     resolve_internal_import,
 )
-from .accelerate import keep_accelerate_hooks
-from .flash_attention import flash_attention_forward
 
 
 if TYPE_CHECKING:
@@ -51,6 +46,12 @@ if TYPE_CHECKING:
 if is_torch_available():
     import torch
     import torch.nn as nn
+
+    from ..conversion_mapping import get_checkpoint_conversion_mapping, register_checkpoint_conversion_mapping
+    from ..modeling_flash_attention_utils import FLASH_ATTN_KERNEL_VERSIONS
+    from ..monkey_patching import register_patch_mapping
+    from .accelerate import keep_accelerate_hooks
+    from .flash_attention import flash_attention_forward
 
 
 logger = logging.get_logger(__name__)
@@ -125,7 +126,7 @@ if is_kernels_available():
     from kernels import use_kernelized_func as _kernels_use_kernelized_func
 
     def use_kernelized_func(module_names: list[Callable] | Callable):
-        if isinstance(module_names, Callable):
+        if not isinstance(module_names, Sequence):
             module_names = [module_names]
         return _kernels_use_kernelized_func(*module_names)
 
@@ -358,6 +359,7 @@ _HUB_KERNEL_MAPPING: dict[str, dict[str, str]] = {
     "deep-gemm": {"repo_id": "kernels-community/deep-gemm", "version": 2},
     "sonic-moe": {"repo_id": "kernels-community/sonic-moe", "version": 4},
     "nvfp4": {"repo_id": "kernels-community/nvfp4-gemm", "version": 1},
+    "megablocks": {"repo_id": "kernels-community/megablocks", "version": 1},
 }
 
 _KERNEL_MODULE_MAPPING: dict[str, ModuleType | None] = {}
@@ -532,7 +534,7 @@ def kernelize(
     # Offloaded parameters may be on "meta", so we infer accelerate's actual executed device from the device map
     if device_map is not None:
         # Cache for future (re-)kernelizations
-        model._kernels_device = next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu")
+        model._kernels_device = torch.device(next(iter(set(device_map.values()) - {"cpu", "disk"}), "cpu"))
     used_device = get_device_type(getattr(model, "_kernels_device", None) or model.device)
 
     with keep_accelerate_hooks(model):

@@ -169,15 +169,7 @@ A red case is **blocked** when it is green on the PR's base and red on the PR, s
 For a blocked case, decide whether the new output is a regression or an intended change.
 
 - **Regression**: fix it in your PR. Reproduce it locally with `make run-mic MODEL=<model>`.
-- **Intended change** (a bug fix, a new default, a different but correct kernel): update the baselines for your PR. Push your final changes and let the contracts job finish, because the new values come from the PR's latest contracts run. Then someone with write access to the repository comments on the PR, with the models to update on the first line:
-
-  ```text
-  record-mic: gptj codegen
-  ```
-
-  or runs `make record-mic MODEL="gptj codegen"` from a checkout of the branch (add `PR=<number>` when the branch has no PR). Models can be named by model type (`gptj`), contract or target. A bot replies on the PR with the values to review, and the PR's next contracts run uses them.
-
-The new values apply to your PR only until it merges. From the merge commit on, every run uses them: later PRs, `main`, and reruns of later commits. A run of an older commit keeps the old values, so your change doesn't turn it red. Nothing needs updating after the merge. `make run-mic` is the exception: it checks against the fleet pinned in `tests/contracts.lock` and doesn't apply recorded values, so the re-recorded cases stay red locally until that pin is updated.
+- **Intended change** (a bug fix, a new default, a different but correct kernel): record new baselines for your PR from its own contracts run. See [Record new baselines](./testing#record-new-baselines) for how to request the recording and how the values propagate after merge.
 
 When recording isn't possible, a maintainer who reviewed the change as intended can add the `mic-intended-change` label instead. Blocked cases then only warn, and the baselines have to be updated separately or `main` turns red after the merge.
 

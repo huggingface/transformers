@@ -103,8 +103,8 @@ from transformers.utils.import_utils import (
     is_torch_npu_available,
 )
 
+from .._helpers import compare_state_dicts
 from ..test_memory_cleanup_mixin import MemoryCleanupMixin
-from ..test_modeling_common import compare_state_dicts
 
 
 sys.path.append(str(Path(__file__).parent.parent.parent / "utils"))
@@ -614,6 +614,19 @@ class ModelUtilsTest(TestCasePlus):
             model_loaded = BertModel.from_pretrained(tmp_dir, subfolder=subfolder)
 
         self.assertTrue(check_models_equal(model, model_loaded))
+
+    def test_model_from_pretrained_legacy_checkpoint_with_weights_only_false(self):
+        model = BaseModel(PreTrainedConfig())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.config.save_pretrained(tmp_dir)
+            torch.save(
+                model.state_dict(),
+                Path(tmp_dir) / "pytorch_model.bin",
+                _use_new_zipfile_serialization=False,
+            )
+            loaded = BaseModel.from_pretrained(tmp_dir, weights_only=False)
+
+        torch.testing.assert_close(loaded.state_dict(), model.state_dict())
 
     def test_model_manually_shared_disjointed_tensors_optimum(self):
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert")
