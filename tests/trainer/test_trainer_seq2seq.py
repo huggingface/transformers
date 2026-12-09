@@ -226,3 +226,33 @@ class Seq2seqTrainerTester(TestCasePlus):
                 compute_metrics=lambda x: {"samples": x[0].shape[0]},
             )
         self.assertIn("Fix these issues to train your model", str(exc.exception))
+
+    @require_torch
+    def test_predict_with_generate_keeps_model_generation_config(self):
+        # `prediction_step` fills in the generation defaults to know how far to pad the outputs. It must not write them
+        # into `model.generation_config`: once `max_length=20` is set there, every batch after the first generates one
+        # token less, and the defaults end up in the saved `generation_config.json`.
+        model = AutoModelForSeq2SeqLM.from_pretrained("hf-internal-testing/tiny-random-t5")
+        tokenizer = T5Tokenizer.from_pretrained("hf-internal-testing/tiny-random-t5")
+        data_collator = DataCollatorForSeq2Seq(tokenizer, model=model, return_tensors="pt", padding="longest")
+        self.assertIsNone(model.generation_config.max_length)
+
+        text = (
+            "summarize: The tower is 324 metres tall, about the same height as an 81-storey building, and the "
+            "tallest structure in Paris. Its base is square, measuring 125 metres on each side."
+        )
+        features = tokenizer(text)
+        features["labels"] = tokenizer(text_target="The Eiffel Tower is tall.")["input_ids"]
+        dataset = [dict(features)] * 4
+
+        training_args = Seq2SeqTrainingArguments(
+            self.get_auto_remove_tmp_dir(), per_device_eval_batch_size=2, predict_with_generate=True, report_to="none"
+        )
+        trainer = Seq2SeqTrainer(
+            model=model, args=training_args, processing_class=tokenizer, data_collator=data_collator
+        )
+        predictions = trainer.predict(dataset).predictions
+
+        self.assertIsNone(model.generation_config.max_length)
+        # The same input in the first and second batch gives the same prediction
+        self.assertTrue((predictions == predictions[0]).all())

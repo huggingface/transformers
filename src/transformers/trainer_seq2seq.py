@@ -337,7 +337,9 @@ class Seq2SeqTrainer(Trainer):
         # Retrieves GenerationConfig from model.generation_config
         # Update with defaults because earlier the generation config used to be init
         # with default values. Now we init it with `None` and keep defaults for BC
-        gen_config = self.model.generation_config
+        # Work on a copy: writing the defaults back into the model would change the length of every later
+        # `generate()` call (and end up in the saved `generation_config.json`).
+        gen_config = deepcopy(self.model.generation_config)
         default_gen_config = gen_config._get_default_generation_params()
         gen_config.update(**default_gen_config, defaults_only=True)
         # in case the batch is shorter than max length, the output should be padded
