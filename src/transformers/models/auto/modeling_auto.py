@@ -364,6 +364,7 @@ MODEL_MAPPING_NAMES = OrderedDict(
         ("mamba2", "Mamba2Model"),
         ("marian", "MarianModel"),
         ("markuplm", "MarkupLMModel"),
+        ("masa", "MasaModel"),
         ("mask2former", "Mask2FormerModel"),
         ("maskformer", "MaskFormerModel"),
         ("maskformer-swin", "MaskFormerSwinModel"),
