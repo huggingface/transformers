@@ -2,7 +2,7 @@ from .cache_allocator import CacheAllocator
 from .cache_pool import CachePool
 from .compressed_latents import IndexedMLACacheAllocator, MLACacheAllocator
 from .full_attention import FullAttentionCacheAllocator
-from .linear_attention import LinearAttentionCacheAllocator, StateSpec
+from .linear_attention import LinearAttentionCacheAllocator
 from .sliding_attention import SlidingAttentionCacheAllocator
 
 
@@ -17,9 +17,8 @@ __all__ = [
     "FullAttentionCacheAllocator",
     "IndexedMLACacheAllocator",
     "MLACacheAllocator",
-    "LinearAttentionCacheAllocator",
-    "StateSpec",
     "SlidingAttentionCacheAllocator",
+    "LinearAttentionCacheAllocator",
     "CacheAllocator",
     "CachePool",
 ]

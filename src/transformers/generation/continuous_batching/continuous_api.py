@@ -1654,19 +1654,12 @@ class ContinuousBatchingManager:
         continuous_batching_config: ContinuousBatchingConfig,
     ) -> ContinuousBatchProcessor:
         """Builds a batch processor with its cache and scheduler."""
-        # The linear attention layers declare the per-request states the cache holds for them
-        cache_states = {
-            module.layer_idx: module.cache_states()
-            for module in self.model.modules()
-            if hasattr(module, "cache_states")
-        }
         paged_attention_cache = PagedAttentionCache(
             config=self.model.config.get_text_config(),
             continuous_batching_config=continuous_batching_config,
             device=self.model.device,
             cached_tensor_meta=cached_tensor_meta,
             dtype=self.model.dtype,
-            cache_states=cache_states,
         )
 
         # Disable the block table if the model has sliding window attention (TODO)

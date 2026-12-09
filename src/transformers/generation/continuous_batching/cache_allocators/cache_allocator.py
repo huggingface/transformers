@@ -147,8 +147,6 @@ class CacheAllocator(ABC):
     supports_block_table: bool
     rows_per_token: int
     layer_type: str
-    # Whether the read and write indices hold one entry per sequence of the batch rather than one per token
-    indexes_by_sequence: bool = False
     # These attributes are only known once the cache tensor is registered
     blocks_per_sector: int
     num_pages: int
@@ -195,8 +193,8 @@ class CacheAllocator(ABC):
         """Initializes the cache allocator after the cache tensor is registered. It consitutes the second part of the
         initialization. Afterwards, the cache allocator is ready to be used."""
         # Cache dimensions attributes
-        self.num_pages = exact_div(non_trash_bytes, self.bytes_per_page)
-        self.num_blocks = exact_div(self.num_pages, self.pages_per_block)
+        self.num_blocks = exact_div(non_trash_bytes, self.bytes_per_block)
+        self.num_pages = self.num_blocks * self.pages_per_block
         self.blocks_per_sector = exact_div(bytes_per_sector, self.bytes_per_block)
         # Cache is a static tensor with shape [num_pages * tokens_per_page, ...]
         self.cache_tensor = cache_tensor

@@ -1,0 +1,133 @@
+# Copyright 2026 The HuggingFace Inc. team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Packed-sequence version of the selective scan of Mamba2 layers (state space duality, SSD)."""
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from ...cache_utils import Cache
+from ...generation.continuous_batching import PagedAttentionCache
+from ...utils import is_flash_linear_attention_available
+
+
+def packed_ssd_scan_forward(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    dt: torch.Tensor,
+    cache: Cache | PagedAttentionCache | None,
+    **kwargs,
+) -> torch.Tensor:
+    """Packed-sequence version of `mamba2_scan_forward`, with the same signature. The sequences are packed as a batch
+    of one: `hidden_states` of shape [1, num_tokens, num_heads * head_dim], `B` and `C` of shape
+    [1, num_tokens, n_groups * ssm_state_size] and `dt` of shape [1, num_tokens, num_heads]. For caching, this function
+    accepts either no cache, or a PagedAttentionCache with cache indices.
+
+    The scan runs on `flash-linear-attention` kernels. Per head, the Mamba2 recurrence is
+        S <- exp(dt * A) * S + dt * x B^T,    y = S C + D * x
+    with a state S of shape [head_dim, ssm_state_size]. This is a simple GLA (a decay per head) with keys B, queries C
+    and values dt * x, which runs packed sequences from their own initial states. In decode batches, it is a Gated
+    DeltaNet 2 step with no erase gate, which updates the states in place in the paged cache."""
+    # 0.5.1 is the first version with the Gated DeltaNet 2 recurrent kernel used for decode batches
+    if not is_flash_linear_attention_available(min_version="0.5.1"):
+        raise ImportError(
+            "The Mamba2 scan needs `flash-linear-attention>=0.5.1` for packed sequences: "
+            "`pip install -U flash-linear-attention`"
+        )
+    num_tokens = hidden_states.shape[1]
+    num_heads, head_dim = module.num_heads, module.head_dim
+    n_groups, state_size = module.n_groups, module.ssm_state_size
+    x = hidden_states[0].view(num_tokens, num_heads, head_dim)
+    B = B[0].view(num_tokens, n_groups, state_size)
+    C = C[0].view(num_tokens, n_groups, state_size)
+
+    # Discretize: the time step is softplus-ed and clamped, and the decay is exp(dt * A) with A < 0
+    dt = F.softplus(dt[0].float() + module.dt_bias.float()).clamp(*module.time_step_limit)  # [num_tokens, num_heads]
+    log_decay = dt * -torch.exp(module.A_log.float())
+
+    # The recurrent states of all blocks, of shape [num_blocks, num_heads, head_dim, ssm_state_size], and this
+    # allocator's read and write indices set in the kwargs
+    recurrent_state = None
+    if cache is not None:
+        recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0, kwargs=kwargs)
+
+    if isinstance(cache, PagedAttentionCache) and kwargs.get("max_length_q") == 1:
+        y = paged_ssd_decode(x, B, C, dt, log_decay, recurrent_state, kwargs["read_index"], kwargs["write_index"])
+    else:
+        from fla.ops.simple_gla import chunk_simple_gla
+
+        # The kernel has no grouped keys and queries, so B and C are repeated over the heads of their group
+        query = C.repeat_interleave(num_heads // n_groups, dim=1, output_size=num_heads)
+        key = B.repeat_interleave(num_heads // n_groups, dim=1, output_size=num_heads)
+        value = x * dt[..., None].to(x.dtype)
+        initial_state = recurrent_state[kwargs["read_index"]] if cache is not None else None
+        y, final_state = chunk_simple_gla(
+            query[None],
+            key[None],
+            value[None],
+            g=log_decay[None],
+            scale=1.0,
+            initial_state=initial_state,
+            output_final_state=cache is not None,
+            state_v_first=True,  # [head_dim, ssm_state_size], as Mamba2 keeps its states
+            cu_seqlens=kwargs["cu_seq_lens_q"],
+        )
+        y = y[0]
+        if cache is not None:
+            recurrent_state.index_copy_(0, kwargs["write_index"].long(), final_state.to(recurrent_state.dtype))
+
+    # D skip connection
+    y = (y.float() + x.float() * module.D.float()[:, None]).to(x.dtype)
+    return y.reshape(1, num_tokens, num_heads * head_dim)
+
+
+def paged_ssd_decode(
+    x: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    dt: torch.Tensor,
+    log_decay: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    read_index: torch.Tensor,
+    write_index: torch.Tensor,
+) -> torch.Tensor:
+    """Mamba2 step for decode batches, where each sequence has a single token, without the D skip connection. Each
+    state is read and written in place in the paged cache by the recurrent kernel of Gated DeltaNet 2, with keys B,
+    queries C, values x, the decay `log_decay` and the write gate `dt` broadcast over the key or value dimension, and no
+    erase gate."""
+    from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
+
+    num_sequences, num_heads, head_dim = x.shape
+    state_size = B.shape[-1]
+    # Sequence i reads its state at state_idx[i, num_accepted_tokens - 1] and writes it at state_idx[i, t] after its
+    # t-th token. With a single token per sequence, rows (write index, read index) and `num_accepted_tokens = 2`
+    # make each sequence read its state at state_idx[i, 1] (its read index) and write at state_idx[i, 0] (write index)
+    state_indices = torch.stack([write_index, read_index], dim=1)
+    y, _ = fused_recurrent_gdn2_fwd(
+        q=C[:, None].contiguous(),
+        k=B[:, None].contiguous(),
+        v=x[:, None].contiguous(),
+        g=log_decay[:, None, :, None].expand(-1, -1, -1, state_size).contiguous(),
+        b=log_decay.new_zeros(num_sequences, 1, num_heads, state_size),
+        w=dt[:, None, :, None].expand(-1, -1, -1, head_dim).contiguous(),
+        initial_state=recurrent_state,
+        inplace_final_state=True,
+        state_v_first=True,  # [head_dim, ssm_state_size], as Mamba2 keeps its states
+        scale=1.0,
+        ssm_state_indices=state_indices,
+        num_accepted_tokens=torch.full_like(write_index, 2),
+    )
+    return y[:, 0]

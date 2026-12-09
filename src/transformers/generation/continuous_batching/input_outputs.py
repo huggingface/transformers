@@ -29,6 +29,7 @@ from .cache_allocators import (
     LINEAR_ATTENTION,
     SLIDING_ATTENTION,
     FullAttentionCacheAllocator,
+    LinearAttentionCacheAllocator,
 )
 from .cache_allocators.compressed_latents import (
     _PROTO_MLA_BLOCK_TABLE,
@@ -239,8 +240,8 @@ class ContinuousBatchingIOs:
         # Pin memory on CPU only when an accelerator is available, to speed up H2D transfers
         pin_memory = self.device.type == "cpu" and len(get_available_devices()) > 1
 
-        # Small inputs are allocated as slices in a larger tensor aligned to 128 bytes (32 * 4b). This reduces the
-        # reduces fragmentation, so it lowers the number of D2H transfers and speeds up transfers.
+        # Small inputs are allocated as slices in a larger tensor aligned to 128 bytes (32 * 4b). This reduces
+        # fragmentation, so it lowers the number of H2D transfers and speeds up transfers.
         bulk_lines = self.static_inputs + logit_processor.tensors_required
         bulk_columns = aligned_divide(max_batch_tokens + 1, 1, 32)
         self._bulk_input_tensor = torch.empty(
@@ -302,8 +303,8 @@ class ContinuousBatchingIOs:
         self.max_length_q = 0
         self.max_length_k: dict[str, int] = dict.fromkeys(self.cumulative_seqlens_k.keys(), 0)
 
-        # If the attention mask is needed, it is allocated separately
-        if attn_mask_is_needed(self.config):
+        # If the attention mask is needed, it is allocated separately. Models without attention layers need none.
+        if attn_mask_is_needed(self.config) and self.cumulative_seqlens_k:
             self.attention_mask = {}
             for layer_type in self.cumulative_seqlens_k.keys():
                 self.attention_mask[layer_type] = torch.empty(
@@ -381,7 +382,7 @@ class ContinuousBatchingIOs:
             # Otherwise, we transfer the write indices (and read indices if the batch uses any cache reads)
             else:
                 other.write_index_storage.copy_(self.write_index_storage, non_blocking=non_blocking)
-                if self.max_kv_read > 0:
+                if self.max_kv_read > 0 or self.cache._has_linear_layers:
                     other.read_index_storage.copy_(self.read_index_storage, non_blocking=non_blocking)
             # Transfer the attention masks if needed
             if self.attention_mask is not None and other.attention_mask is not None:
@@ -569,7 +570,9 @@ class ContinuousBatchingIOs:
         logits_indices = []
         cumulative_seqlens_k = {layer_type: [0] for layer_type in self.cumulative_seqlens_k.keys()}
         write_index = [[] for _ in range(num_attn_types)]
-        read_index = None if self.max_kv_read == 0 else [[] for _ in range(num_attn_types)]
+        # Linear attention layers always read their states, even when no attention layer reads the cache
+        no_read = self.max_kv_read == 0 and not self.cache._has_linear_layers
+        read_index = None if no_read else [[] for _ in range(num_attn_types)]
         # PROTOTYPE: groups whose read index is expanded on the device only accumulate the block ids of the requests
         allocators = list(self.cache.cache_allocators.values())
         proto_device_index = (
@@ -1045,9 +1048,9 @@ class ContinuousBatchingIOs:
 
         # For the attributes that are lists of tensors, we construct list of tensor references
         for i, allocator in enumerate(self.cache.cache_allocators.values()):
-            # An allocator indexing by sequence reads and writes one entry per sequence, padding ones included: the
-            # reset filled the entries no request wrote with the trash indices
-            if allocator.indexes_by_sequence:
+            # Linear attention layers read and write one state per sequence, padding ones included: the reset filled the
+            # entries no request wrote with the trash indices
+            if isinstance(allocator, LinearAttentionCacheAllocator):
                 write_index_size = read_index_size = num_sequences
             else:
                 write_index_size = q_size if use_padding else self.true_write_sizes[i]

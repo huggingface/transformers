@@ -52,8 +52,8 @@ from transformers.generation.continuous_batching.cache_allocators import (
     CacheAllocator,
     CachePool,
     FullAttentionCacheAllocator,
-    MLACacheAllocator,
     LinearAttentionCacheAllocator,
+    MLACacheAllocator,
     SlidingAttentionCacheAllocator,
 )
 from transformers.generation.continuous_batching.continuous_api import (
@@ -76,7 +76,7 @@ from transformers.generation.continuous_batching.utils import (
     get_accelerator_graph_name,
     get_device_and_memory_breakdown,
 )
-from transformers.integrations.linear_attention_paged import causal_conv1d_varlen
+from transformers.integrations.packed_linear_attention.conv1d import conv1d_and_update_varlen
 from transformers.testing_utils import (
     Expectations,
     require_deterministic_for_xpu,
@@ -305,22 +305,25 @@ def _make_allocator(
 
 
 def _make_linear_allocator(
-    layer_indices: list[int] | None = None, index: int = 0, block_alignment: int = 1
+    layer_indices: list[int],
+    conv_dim: int = 6,
+    conv_kernel_size: int = 3,
+    recurrent_shape: tuple[int, ...] = (2, 4, 4),
+    conv_dtype: torch.dtype = torch.float16,
+    recurrent_dtype: torch.dtype = torch.float32,
 ) -> LinearAttentionCacheAllocator:
-    """Builds a linear attention allocator holding, per layer, a conv state of shape [32, 2] in float16 and a
-    recurrent state of shape [4, 4, 4] in float32, as a gated delta net with 2 key heads and 4 value heads of
-    dimension 4 and a convolution of width 3 would declare."""
-    states = [((32, 2), torch.float16), ((4, 4, 4), torch.float32)]
+    """Builds a linear attention allocator from the metadata of the states its layers cache, for a batch of one: the
+    conv state as the regular cache stores it, [1, conv_dim, conv_kernel_size], then the recurrent state."""
+    conv_meta = (torch.Size([1, conv_dim, conv_kernel_size]), conv_dtype, torch.device("cpu"))
+    recurrent_meta = (torch.Size([1, *recurrent_shape]), recurrent_dtype, torch.device("cpu"))
     return LinearAttentionCacheAllocator(
-        index=index,
+        index=0,
         config=None,  # type: ignore
-        cached_tensor_meta={},
-        cache_dtype=torch.float16,
-        page_size=4,
-        layer_indices=layer_indices if layer_indices is not None else [0],
+        cached_tensor_meta=dict.fromkeys(layer_indices, [conv_meta, recurrent_meta]),
+        cache_dtype=conv_dtype,
+        page_size=256,
+        layer_indices=layer_indices,
         allow_block_sharing=False,
-        states=states,
-        block_alignment=block_alignment,
     )
 
 
@@ -484,150 +487,6 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                 f"Expected mask:\n{str_expected_mask}\n"
                 f"Actual mask:\n{str_mask}"
             )
-
-    def test_linear_attention_blocks_and_indices(self) -> None:
-        """A request of a linear attention allocator owns one block, allocated with its first tokens and kept for its
-        whole life. It reads its states from the zeroed trash block while it has no past and from its block after,
-        and always writes them to its block. Each index list holds one entry per request, not one per token."""
-        allocator = _make_linear_allocator(layer_indices=[0, 2])
-        pool = _setup_cache_pool([allocator], num_sectors=2)
-        pool.allocate_sector(allocator.index)
-
-        self.assertEqual(allocator.needs_new_blocks("req", 0, 5), 1)
-        allocator.allocate_cache_to_request("req", 0, 5)
-        block = allocator.block_table["req"]
-        self.assertEqual(len(block), 1)
-        self.assertEqual(allocator.needs_new_blocks("req", 5, 1), 0)
-        self.assertEqual(allocator.needs_new_blocks("req", 5, 100), 0)
-
-        self.assertEqual(allocator.get_read_indices("req", 0, 5), [allocator.read_trash_index])
-        self.assertEqual(allocator.get_read_indices("req", 5, 1), block)
-        self.assertEqual(allocator.get_write_indices("req", 0, 5), block)
-        self.assertEqual(allocator.get_write_indices("req", 5, 1), block)
-        # The trash blocks are in the reserved sectors, which the pool never hands out
-        self.assertNotEqual(allocator.read_trash_index, allocator.write_trash_index)
-        self.assertNotIn(block[0], (allocator.read_trash_index, allocator.write_trash_index))
-
-        # The block goes back to the pool when the request is freed
-        free_blocks = pool.count_free_blocks(allocator.index)
-        allocator.free_blocks("req")
-        self.assertEqual(pool.count_free_blocks(allocator.index), free_blocks + 1)
-
-    def test_cache_states_are_declared_by_the_layers(self) -> None:
-        """The paged cache sizes the states from what the linear attention layers declare: a layer that declares none
-        is refused with a readable error, and all layers of the group have to declare the same states."""
-        states = [((32, 2), torch.float16), ((4, 4, 4), torch.float32)]
-        self.assertEqual(PagedAttentionCache._get_cache_states([0, 2], {0: states, 2: states}), states)
-        with self.assertRaisesRegex(ValueError, "Layer 2 is a linear attention layer that declares no states"):
-            PagedAttentionCache._get_cache_states([0, 2], {0: states})
-        other_states = [((32, 2), torch.float16)]
-        with self.assertRaisesRegex(ValueError, "declare different states"):
-            PagedAttentionCache._get_cache_states([0, 2], {0: states, 2: other_states})
-
-    def test_linear_attention_block_alignment(self) -> None:
-        """The block is sized to a multiple of the alignment, which the paged cache sets to the other allocators'
-        block sizes so the sectors stay small, with pages of equal size."""
-        allocator = _make_linear_allocator(layer_indices=[0, 1, 2], block_alignment=1000)
-        self.assertEqual(allocator.bytes_per_block % 1000, 0)
-        self.assertEqual(allocator.bytes_per_block, 3 * allocator.bytes_per_page)
-        # Each state starts on a 128-byte boundary, after the previous one
-        self.assertEqual(allocator.state_offsets[0], 0)
-        self.assertEqual(allocator.state_offsets[1] % 128, 0)
-        self.assertGreaterEqual(allocator.state_offsets[1], 32 * 2 * torch.float16.itemsize)
-
-    def test_cache_states_round_trip(self) -> None:
-        """The paged cache reads and writes the states of the batch's sequences through the allocator's views, from
-        the index storages on the varlen path and from the block table on the decode fast path, and sends padding
-        sequences to the trash blocks. Forks copy blocks, states included."""
-        allocator = _make_linear_allocator(layer_indices=[0, 2])
-        # A sector holds one block here, so three requests (a, b and a fork) need three sectors
-        pool = _setup_cache_pool([allocator], num_sectors=3)
-        cache = PagedAttentionCache.__new__(PagedAttentionCache)
-        cache.pool = pool
-        cache.cache_allocators = {"linear_attention": allocator}
-        cache.layer_to_allocator = {0: allocator, 2: allocator}
-        for _ in range(2):
-            pool.allocate_sector(allocator.index)
-        for request_id in ("a", "b"):
-            allocator.allocate_cache_to_request(request_id, 0, 1)
-        blocks = [allocator.block_table["a"][0], allocator.block_table["b"][0]]
-
-        torch.manual_seed(0)
-        conv_states = torch.randn(2, 32, 2)
-        recurrent_states = torch.randn(2, 4, 4, 4)
-
-        # Varlen path: the requests have no past, so they read zeros and write their block
-        kwargs = {"read_index": [torch.tensor([0, 0])], "write_index": [torch.tensor(blocks)], "block_table": None}
-        read_conv, read_recurrent = cache.read_cache_states(0, kwargs)
-        self.assertEqual(read_conv.shape, conv_states.shape)
-        self.assertEqual(read_recurrent.shape, recurrent_states.shape)
-        self.assertTrue((read_conv == 0).all() and (read_recurrent == 0).all())
-        cache.write_cache_states(0, (conv_states, recurrent_states), kwargs)
-
-        # Then they read what they wrote, in the cache dtypes, and the other layer is untouched
-        kwargs["read_index"] = [torch.tensor(blocks)]
-        read_conv, read_recurrent = cache.read_cache_states(0, kwargs)
-        torch.testing.assert_close(read_conv, conv_states.to(torch.float16))
-        torch.testing.assert_close(read_recurrent, recurrent_states)
-        read_conv, read_recurrent = cache.read_cache_states(2, kwargs)
-        self.assertTrue((read_conv == 0).all() and (read_recurrent == 0).all())
-
-        # Decode fast path: the block table gives the blocks, and its padding rows (-1) go to the trash blocks
-        block_table = torch.tensor([[[blocks[1], -1], [-1, -1], [blocks[0], -1]]], dtype=torch.int32)
-        kwargs = {"block_table": block_table}
-        read_conv, read_recurrent = cache.read_cache_states(0, kwargs)
-        torch.testing.assert_close(read_conv[[0, 2]], conv_states[[1, 0]].to(torch.float16))
-        torch.testing.assert_close(read_recurrent[[0, 2]], recurrent_states[[1, 0]])
-        self.assertTrue((read_conv[1] == 0).all() and (read_recurrent[1] == 0).all())
-        cache.write_cache_states(0, (read_conv + 1, read_recurrent + 1), kwargs)
-        read_conv, read_recurrent = cache.read_cache_states(0, kwargs)
-        torch.testing.assert_close(read_conv[[0, 2]], conv_states[[1, 0]].to(torch.float16) + 1)
-        torch.testing.assert_close(read_recurrent[[0, 2]], recurrent_states[[1, 0]] + 1)
-        # The padding row wrote to the write trash, so the read trash still reads zeros
-        self.assertTrue((read_conv[1] == 0).all() and (read_recurrent[1] == 0).all())
-
-        # A fork copies the block, states included
-        pool.allocate_sector(allocator.index)
-        allocator.allocate_cache_to_request("c", 0, 1)
-        fork = allocator.block_table["c"][0]
-        allocator.copy_blocks([blocks[0]], [fork])
-        kwargs = {"read_index": [torch.tensor([fork])], "write_index": [torch.tensor([fork])], "block_table": None}
-        read_conv, read_recurrent = cache.read_cache_states(0, kwargs)
-        torch.testing.assert_close(read_conv[0], conv_states[0].to(torch.float16) + 1)
-        torch.testing.assert_close(read_recurrent[0], recurrent_states[0] + 1)
-
-    @parameterized.expand(
-        [
-            # (sequence lengths, convolution width)
-            ([3, 1, 5], 2),
-            ([3, 1, 5], 4),
-            ([1, 1, 1], 4),  # all decode tokens
-            ([0, 4, 2, 0], 3),  # empty padding sequences
-            ([6], 7),  # a sequence shorter than the window
-        ]
-    )
-    def test_causal_conv1d_varlen(self, lengths: list[int], width: int) -> None:
-        """Each packed sequence is convolved from its own conv state and leaves its next state behind, as if it had
-        been convolved alone after that state."""
-        torch.manual_seed(0)
-        dim, state_len = 6, width - 1
-        weight, bias = torch.randn(dim, width), torch.randn(dim)
-        conv_states = torch.randn(len(lengths), dim, state_len)
-        inputs = torch.randn(1, dim, sum(lengths))
-        cu_seqlens = torch.tensor([0] + list(itertools.accumulate(lengths)), dtype=torch.int32)
-
-        output, next_states = causal_conv1d_varlen(inputs, conv_states, cu_seqlens, weight, bias, "silu")
-
-        self.assertEqual(output.shape, inputs.shape)
-        self.assertEqual(next_states.shape, conv_states.shape)
-        for i, (start, end) in enumerate(zip(cu_seqlens[:-1].tolist(), cu_seqlens[1:].tolist())):
-            # Reference: the sequence is convolved after its state, without padding. An empty sequence has no output
-            # and keeps its state.
-            state_and_inputs = torch.cat([conv_states[i], inputs[0, :, start:end]], dim=-1).unsqueeze(0)
-            if end > start:
-                expected = torch.nn.functional.conv1d(state_and_inputs, weight.unsqueeze(1), bias, groups=dim)
-                torch.testing.assert_close(output[:, :, start:end], torch.nn.functional.silu(expected))
-            torch.testing.assert_close(next_states[i], state_and_inputs[0, :, -state_len:])
 
     def test_continuous_batching_can_store_request_tokens(self) -> None:
         """Tests the allocation check on a hybrid full + sliding cache: the sliding allocator caps its need at the
@@ -1026,6 +885,143 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
                 if idx != allocator.write_trash_index:
                     slot_to_token[idx] = past_length + offset
             past_length += query_length
+
+    def test_linear_attention_blocks_and_indices(self) -> None:
+        """A request owns one block of states for its whole life. It reads from the zeroed read trash while it has no
+        past, then from its block, and it always writes to its block."""
+        allocator = _make_linear_allocator(layer_indices=[0, 2])
+        pool = _setup_cache_pool([allocator], num_sectors=2)
+        pool.allocate_sector(allocator.index)
+
+        self.assertEqual(allocator.needs_new_blocks("req", 0, 5), 1)
+        allocator.allocate_cache_to_request("req", 0, 5)
+        block = allocator.block_table["req"]
+        self.assertEqual(len(block), 1)
+        self.assertEqual(allocator.needs_new_blocks("req", 5, 100), 0)
+
+        self.assertEqual(allocator.get_read_indices("req", 0, 5), [allocator.read_trash_index])
+        self.assertEqual(allocator.get_read_indices("req", 5, 1), block)
+        self.assertEqual(allocator.get_write_indices("req", 0, 5), block)
+        self.assertEqual(allocator.get_write_indices("req", 5, 1), block)
+        self.assertNotIn(block[0], (allocator.read_trash_index, allocator.write_trash_index))
+
+        # The block goes back to the pool when the request is freed
+        free_blocks = pool.count_free_blocks(allocator.index)
+        allocator.free_blocks("req")
+        self.assertEqual(pool.count_free_blocks(allocator.index), free_blocks + 1)
+
+    def test_linear_attention_block_padding(self) -> None:
+        """The linear attention block is padded so the sector, the LCM of all block sizes, stays small. With the
+        geometry of Qwen3.5-0.8B, the sector goes from 2,385 MiB to 57 MiB for 1.97% of padding."""
+        allocator = _make_linear_allocator(
+            layer_indices=list(range(18)),
+            conv_dim=6144,
+            conv_kernel_size=4,
+            recurrent_shape=(16, 128, 128),
+            conv_dtype=torch.bfloat16,
+        )
+        full_attention_block = 3 * 2**20  # 6 layers of 256 tokens with 2 KV heads of dimension 256, in bfloat16
+        unpadded_block = allocator.bytes_per_block
+        self.assertEqual(math.lcm(full_attention_block, unpadded_block, 128), 2385 * 2**20)
+        allocator.pad_block(full_attention_block)
+        self.assertEqual(allocator.bytes_per_block, 19 * 2**20)
+        self.assertEqual(math.lcm(full_attention_block, allocator.bytes_per_block, 128), 57 * 2**20)
+        self.assertLessEqual(allocator.bytes_per_block, 1.02 * unpadded_block)
+
+        # A tiny block is still padded to a multiple of 128 bytes, even past the padding budget
+        allocator = _make_linear_allocator(layer_indices=[0])
+        allocator.pad_block(1000)
+        self.assertEqual(allocator.bytes_per_block, 256)
+
+    def test_linear_attention_states_round_trip(self) -> None:
+        """The states of each layer are views into the padded blocks. A request with no past reads zeros through the
+        read trash, the states written to its block are read back, and neither layers nor blocks overlap."""
+        allocator = _make_linear_allocator(layer_indices=[0, 2])
+        allocator.pad_block(1000)  # pads the 304-byte block to 384 bytes, so the views have to skip the padding
+        pool = _setup_cache_pool([allocator], num_sectors=2)
+        for _ in range(2):
+            pool.allocate_sector(allocator.index)
+        cache = PagedAttentionCache.__new__(PagedAttentionCache)
+        cache.layer_to_allocator = {0: allocator, 2: allocator}
+        for request_id in ("a", "b"):
+            allocator.allocate_cache_to_request(request_id, 0, 1)
+        blocks = torch.tensor([allocator.block_table["a"][0], allocator.block_table["b"][0]])
+
+        # New requests read the read trash: they have no previous state, and their initial recurrent states are zeros
+        kwargs = {"read_index": [torch.full((2,), allocator.read_trash_index)], "write_index": [blocks]}
+        read_index, write_index = cache.get_linear_state_indices(0, 0, **kwargs)
+        self.assertTrue((read_index == allocator.read_trash_index).all())
+        self.assertEqual(write_index.tolist(), blocks.tolist())
+        initial_state = cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[read_index]
+        self.assertEqual(tuple(initial_state.shape), (2, 2, 4, 4))
+        self.assertTrue((initial_state == 0).all())
+        # get_conv_state returns the states of all blocks and selects this allocator's indices in the kwargs it gets
+        self.assertTrue((cache.get_conv_state(0, 0, kwargs=dict(kwargs))[read_index] == 0).all())
+
+        # Write the states of layer 0 to the blocks, then read them back as the next initial states
+        torch.manual_seed(0)
+        recurrent_states = torch.randn(2, 2, 4, 4)
+        conv_states = torch.randn(2, 6, 2)  # [batch_size, conv_dim, conv_kernel_size - 1], as the conv sees them
+        cache.update_recurrent_state(recurrent_states, 0, **kwargs)
+        conv_state = cache.get_conv_state(0, 0, kwargs=dict(kwargs))
+        conv_state.index_copy_(0, blocks, conv_states.to(conv_state.dtype))
+        kwargs["read_index"] = [blocks]
+        torch.testing.assert_close(cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[blocks], recurrent_states)
+        torch.testing.assert_close(
+            cache.get_conv_state(0, 0, kwargs=dict(kwargs))[blocks], conv_states.to(torch.float16)
+        )
+
+        # Layer 2 uses the same blocks but other bytes, and the read trash still holds zeros
+        self.assertTrue((cache.get_recurrent_state(2, 0, kwargs=dict(kwargs))[blocks] == 0).all())
+        self.assertTrue((cache.get_conv_state(2, 0, kwargs=dict(kwargs))[blocks] == 0).all())
+        self.assertTrue((cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
+        self.assertTrue((cache.get_conv_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
+
+    def test_linear_attention_misaligned_states_raise(self) -> None:
+        """Each state is viewed in its own dtype from its byte offset. A float16 conv state of 3 elements would leave
+        the float32 recurrent state on a misaligned offset, so it is refused."""
+        with self.assertRaisesRegex(ValueError, "Misaligned linear attention states"):
+            _make_linear_allocator(layer_indices=[0], conv_dim=3, conv_kernel_size=2)
+
+    @parameterized.expand(
+        [
+            # (sequence lengths, whether each sequence has a cached state, conv kernel size)
+            ([3, 1, 5], [True, False, True], 2),
+            ([3, 1, 5], [True, True, False], 4),
+            ([1, 1, 1], [True, True, True], 4),  # decode tokens only
+            ([2, 6], [False, True], 7),  # sequences shorter than the kernel
+        ]
+    )
+    def test_conv1d_and_update_varlen(
+        self, lengths: list[int], has_previous: list[bool], conv_kernel_size: int
+    ) -> None:
+        """Each packed sequence is convolved after the state at its read index (the zero-filled read trash if it has
+        none), as if it was convolved alone. The last inputs it sees become its new cached state, at its write index,
+        and the other cached states, including the read trash, are kept."""
+        torch.manual_seed(0)
+        conv_dim, state_len, cache_size = 5, conv_kernel_size - 1, 6
+        weight, bias = torch.randn(conv_dim, conv_kernel_size), torch.randn(conv_dim)
+        # The cache is channels-last, and handed out as [cache_size, conv_dim, state_len] like the paged cache does
+        conv_state = torch.randn(cache_size, state_len, conv_dim).transpose(1, 2)
+        conv_state[0] = 0  # the read trash
+        old_conv_state = conv_state.clone()
+        write_index = torch.tensor([4, 1, 3][: len(lengths)])
+        read_index = torch.where(torch.tensor(has_previous), write_index, 0)
+        hidden_states = torch.randn(conv_dim, sum(lengths))
+        cu_seq_lens_q = torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
+
+        out = conv1d_and_update_varlen(
+            hidden_states, weight, bias, conv_state, cu_seq_lens_q, read_index, write_index, "silu"
+        )
+
+        bounds = cu_seq_lens_q.tolist()
+        for i, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+            window = torch.cat([old_conv_state[read_index[i]], hidden_states[:, start:end]], dim=-1)
+            expected = torch.nn.functional.conv1d(window[None], weight[:, None], bias, groups=conv_dim)[0]
+            torch.testing.assert_close(out[:, start:end], torch.nn.functional.silu(expected))
+            torch.testing.assert_close(conv_state[write_index[i]], window[:, -state_len:])
+        untouched = [j for j in range(cache_size) if j not in write_index.tolist()]
+        torch.testing.assert_close(conv_state[untouched], old_conv_state[untouched])
 
     def test_generate_batch_under_inference_mode(self) -> None:
         """The background generation thread runs in the caller's `torch.inference_mode()`."""
@@ -1720,7 +1716,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
     @parameterized.expand([("sdpa", False), ("flash_attention_2", False), ("flash_attention_2", True)])
     @require_flash_linear_attention
     @slow
-    def test_continuous_batching_linear_attention_parity(self, attn_implementation: str, use_cuda_graph: bool) -> None:
+    def test_continuous_batching_linear_attention_parity_per_attention(
+        self, attn_implementation: str, use_cuda_graph: bool
+    ) -> None:
         """A hybrid model with linear attention layers carries their conv and recurrent states in the paged cache."""
         continuous_batching_config = ContinuousBatchingConfig(use_cuda_graph=use_cuda_graph, default_compile_level=0)
         # The tiny model is stored in float32, which flash attention does not take
@@ -1928,6 +1926,21 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
                 reference,
                 f"CB output diverges from generate() for prompt {i} (length {len(prompts[i])}, {sliding_window = })",
             )
+
+    @parameterized.expand([(False, False), (False, True), (True, True)])
+    @require_flash_linear_attention
+    @slow
+    def test_continuous_batching_linear_attention_parity(self, use_cuda_graph: bool, use_async_batching: bool) -> None:
+        """A hybrid model with linear attention layers keeps its conv and recurrent states in the paged cache. With
+        CUDA graphs requested, the varlen graphs are turned off for its linear attention layers."""
+        continuous_batching_config = ContinuousBatchingConfig(
+            use_cuda_graph=use_cuda_graph, use_async_batching=use_async_batching
+        )
+        self._test_continuous_batching_parity(
+            model_id="hf-tiny-v2/tiny-random-Qwen3_5ForCausalLM",
+            continuous_batching_config=continuous_batching_config,
+            attn_implementation="sdpa",
+        )
 
     @parameterized.expand([(True, False), (False, True)])
     @require_flash_attn_3

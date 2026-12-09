@@ -31,7 +31,6 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...generation.continuous_batching.cache import PagedAttentionCache
 from ...integrations import (
     use_experts_implementation,
     use_kernel_forward_from_hub,
@@ -39,7 +38,11 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
-from ...integrations.linear_attention_paged import causal_conv1d_varlen
+from ...integrations.packed_linear_attention import (
+    packed_causal_conv1d_forward,
+    packed_gated_delta_rule_forward,
+    supports_packed_eval,
+)
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import (
@@ -256,6 +259,7 @@ def causal_conv1d_fn(
 
 
 @use_kernel_forward_from_hub("causal_conv1d_forward")
+@supports_packed_eval(packed_causal_conv1d_forward)
 def causal_conv1d_forward(
     conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,
@@ -527,6 +531,115 @@ def torch_recurrent_gated_delta_rule(
     return core_attn_out, last_recurrent_state
 
 
+@supports_packed_eval(packed_gated_delta_rule_forward)
+def gated_delta_rule_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    state_idx: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """Computes the gated delta rule of a linear attention layer, reading and updating its recurrent state in `cache`.
+    Args:
+        query: Query tensor of shape [batch_size, sequence_length, num_k_heads, k_head_dim]
+        key: Key tensor of shape [batch_size, sequence_length, num_k_heads, k_head_dim]
+        value: Value tensor of shape [batch_size, sequence_length, num_v_heads, v_head_dim]. num_v_heads can be equal
+            to num_k_heads, same for v_head_dim and k_head_dim.
+        g: Decay (in log space) tensor of shape [batch_size, sequence_length, num_v_heads]: the recurrent state is
+            multiplied by exp(g) at each step, so entries must be <= 0.
+        beta: Beta tensor of shape [batch_size, sequence_length, num_v_heads]
+        cache: The cache holding the recurrent state, updated in place, or None.
+        layer_idx: The index of the layer in `cache`.
+        state_idx: Which of the layer's recurrent states to use.
+        kwargs: Passed to the delta rule kernels.
+    Returns:
+        The output tensor of shape [batch_size, sequence_length, num_v_heads, v_head_dim]
+    """
+    seq_len = query.shape[1]
+    # Retrieve the recurrent state if there is a cache. It may be None if the layer is not initialized.
+    recurrent_state = cache.get_recurrent_state(layer_idx, state_idx=state_idx) if cache is not None else None
+
+    if recurrent_state is not None and seq_len == 1:
+        core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=recurrent_state,
+            output_final_state=cache is not None,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+            **kwargs,
+        )
+    else:
+        num_intermediate_recurrent_states = cache.get_recurrent_states_to_keep(layer_idx) if cache is not None else 0
+        # Cannot be more than the number of tokens
+        num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
+        # Since we want the last num_intermediate_recurrent_states, we need to artifically remove them from the chunks, and split the inputs
+        effective_sequence_length = seq_len - num_intermediate_recurrent_states
+        chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
+        chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
+        chunked_value, sequential_value = torch.tensor_split(value, [effective_sequence_length], dim=1)
+        chunked_beta, sequential_beta = torch.tensor_split(beta, [effective_sequence_length], dim=1)
+        chunked_g, sequential_g = torch.tensor_split(g, [effective_sequence_length], dim=1)
+
+        all_outputs = []
+        # First, perform the fast chunked computation
+        chunked_attn_out, chunked_last_recurrent_state = torch_chunk_gated_delta_rule(
+            chunked_query,
+            chunked_key,
+            chunked_value,
+            g=chunked_g,
+            beta=chunked_beta,
+            initial_state=recurrent_state,
+            output_final_state=cache is not None,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
+            **kwargs,
+        )
+        all_outputs.append(chunked_attn_out)
+        # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
+        intermediate_recurrent_states = []
+        # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
+        if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
+            intermediate_recurrent_states.append(chunked_last_recurrent_state)
+        last_recurrent_state = chunked_last_recurrent_state
+        for i in range(num_intermediate_recurrent_states):
+            local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
+                sequential_query[:, i : i + 1, ...],
+                sequential_key[:, i : i + 1, ...],
+                sequential_value[:, i : i + 1, ...],
+                g=sequential_g[:, i : i + 1, ...],
+                beta=sequential_beta[:, i : i + 1, ...],
+                initial_state=last_recurrent_state,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+                **kwargs,
+            )
+            # Combine them
+            all_outputs.append(local_attn_out)
+            intermediate_recurrent_states.append(last_recurrent_state)
+
+        # Cat all outputs
+        core_attn_out = torch.cat(all_outputs, dim=1)
+
+        # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
+        last_recurrent_state = (
+            intermediate_recurrent_states if len(intermediate_recurrent_states) > 0 else chunked_last_recurrent_state
+        )
+
+    # Update cache
+    if cache is not None:
+        cache.update_recurrent_state(last_recurrent_state, layer_idx, state_idx=state_idx)
+
+    return core_attn_out
+
+
 @use_kernelized_func(
     [
         torch_recurrent_gated_delta_rule,
@@ -582,14 +695,6 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
 
-    def cache_states(self) -> list[tuple[tuple[int, ...], torch.dtype]]:
-        """The shape and dtype of the states continuous batching keeps per request for this layer: the last inputs of
-        the causal convolution, then the recurrent state."""
-        return [
-            ((self.conv_dim, self.conv_kernel_size - 1), self.conv1d.weight.dtype),
-            ((self.num_v_heads, self.head_k_dim, self.head_v_dim), torch.float32),
-        ]
-
     @force_accelerate_hooks("conv1d")
     @deprecate_kwarg("cache_params", "5.40.0", new_name="cache")
     def forward(
@@ -603,17 +708,6 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
 
         # Set up dimensions for reshapes later
         batch_size, seq_len, _ = hidden_states.shape
-        # Under continuous batching, the cache is the paged one. Its batch is one row of packed sequences, and each
-        # sequence continues from the states its request left in that cache.
-        paged_cache = cache if isinstance(cache, PagedAttentionCache) else None
-        # Retrieve conv and recurrent states if there is a cache. They may be None if the layer is not initialized.
-        if paged_cache is not None:
-            conv_state, recurrent_state = paged_cache.read_cache_states(self.layer_idx, kwargs)
-        # Retrieve the recurrent state if there is a cache. It may be None if the layer is not initialized.
-        elif cache is not None:
-            recurrent_state = cache.get_recurrent_state(self.layer_idx, state_idx=0)
-        else:
-            recurrent_state = None
 
         mixed_qkv = self.in_proj_qkv(hidden_states)
         mixed_qkv = mixed_qkv.transpose(1, 2)
@@ -624,25 +718,14 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        if paged_cache is not None:
-            # Every packed sequence is convolved from its own conv state, which the convolution also advances
-            mixed_qkv, conv_state = causal_conv1d_varlen(
-                mixed_qkv,
-                conv_state,
-                kwargs["cu_seq_lens_q"],
-                self.conv1d.weight.squeeze(1),
-                self.conv1d.bias,
-                self.activation,
-            )
-        else:
-            mixed_qkv = causal_conv1d_forward(
-                self.conv1d,
-                mixed_qkv,
-                cache,
-                self.layer_idx,
-                activation=self.activation,
-                **kwargs,
-            )
+        mixed_qkv = causal_conv1d_forward(
+            self.conv1d,
+            mixed_qkv,
+            cache,
+            self.layer_idx,
+            activation=self.activation,
+            **kwargs,
+        )
 
         mixed_qkv = mixed_qkv.transpose(1, 2)
         query, key, value = torch.split(
@@ -663,100 +746,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         # If the model is loaded in fp16, without the .float() here, A might be -inf
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
-        if paged_cache is not None:
-            # The batch is all single decode tokens when its longest sequence has one token
-            delta_rule = (
-                torch_recurrent_gated_delta_rule if kwargs["max_length_q"] == 1 else torch_chunk_gated_delta_rule
-            )
-            core_attn_out, last_recurrent_state = delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state,
-                output_final_state=True,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs["cu_seq_lens_q"],
-            )
-            paged_cache.write_cache_states(self.layer_idx, (conv_state, last_recurrent_state), kwargs)
-        elif recurrent_state is not None and seq_len == 1:
-            core_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
-                query,
-                key,
-                value,
-                g=g,
-                beta=beta,
-                initial_state=recurrent_state,
-                output_final_state=cache is not None,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
-                **kwargs,
-            )
-        else:
-            num_intermediate_recurrent_states = (
-                cache.get_recurrent_states_to_keep(self.layer_idx) if cache is not None else 0
-            )
-            # Cannot be more than the number of tokens
-            num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
-            # Since we want the last num_intermediate_recurrent_states, we need to artifically remove them from the chunks, and split the inputs
-            effective_sequence_length = seq_len - num_intermediate_recurrent_states
-            chunked_query, sequential_query = torch.tensor_split(query, [effective_sequence_length], dim=1)
-            chunked_key, sequential_key = torch.tensor_split(key, [effective_sequence_length], dim=1)
-            chunked_value, sequential_value = torch.tensor_split(value, [effective_sequence_length], dim=1)
-            chunked_beta, sequential_beta = torch.tensor_split(beta, [effective_sequence_length], dim=1)
-            chunked_g, sequential_g = torch.tensor_split(g, [effective_sequence_length], dim=1)
-
-            all_outputs = []
-            # First, perform the fast chunked computation
-            chunked_attn_out, chunked_last_recurrent_state = torch_chunk_gated_delta_rule(
-                chunked_query,
-                chunked_key,
-                chunked_value,
-                g=chunked_g,
-                beta=chunked_beta,
-                initial_state=recurrent_state,
-                output_final_state=cache is not None,
-                use_qk_l2norm_in_kernel=True,
-                cu_seqlens=kwargs.pop("cu_seq_lens_q", None),
-                **kwargs,
-            )
-            all_outputs.append(chunked_attn_out)
-            # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
-            intermediate_recurrent_states = []
-            # Keep the state at the chunked/recurrent boundary to allow rolling back all sequential tokens
-            if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
-                intermediate_recurrent_states.append(chunked_last_recurrent_state)
-            last_recurrent_state = chunked_last_recurrent_state
-            for i in range(num_intermediate_recurrent_states):
-                local_attn_out, last_recurrent_state = torch_recurrent_gated_delta_rule(
-                    sequential_query[:, i : i + 1, ...],
-                    sequential_key[:, i : i + 1, ...],
-                    sequential_value[:, i : i + 1, ...],
-                    g=sequential_g[:, i : i + 1, ...],
-                    beta=sequential_beta[:, i : i + 1, ...],
-                    initial_state=last_recurrent_state,
-                    output_final_state=True,
-                    use_qk_l2norm_in_kernel=True,
-                    **kwargs,
-                )
-                # Combine them
-                all_outputs.append(local_attn_out)
-                intermediate_recurrent_states.append(last_recurrent_state)
-
-            # Cat all outputs
-            core_attn_out = torch.cat(all_outputs, dim=1)
-
-            # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
-            last_recurrent_state = (
-                intermediate_recurrent_states
-                if len(intermediate_recurrent_states) > 0
-                else chunked_last_recurrent_state
-            )
-
-        # Update cache. The paged cache already holds the new states, written above
-        if cache is not None and paged_cache is None:
-            cache.update_recurrent_state(last_recurrent_state, self.layer_idx)
+        core_attn_out = gated_delta_rule_forward(query, key, value, g, beta, cache, self.layer_idx, **kwargs)
 
         # reshape input data into 2D tensor
         core_attn_out = core_attn_out.reshape(-1, self.head_v_dim)

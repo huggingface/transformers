@@ -92,9 +92,13 @@ def resolve_continuous_batching_config(
     decide_use_cuda_graphs(
         cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed, cuda_graph_requested=cuda_graph_requested
     )
-    # The chunked kernel of the linear attention layers reads the sequence lengths on the host, which a graph cannot
-    # capture: only the decode path, which runs the recurrent kernel, can use graphs on a model with such layers
-    if LINEAR_ATTENTION in group_layers_by_attn_type(config):
+    # Some layer types cannot be captured in varlen CUDA graphs: turn those graphs off and warn the user
+    layer_types = group_layers_by_attn_type(config)
+    if LINEAR_ATTENTION in layer_types:
+        logger.warning(
+            "Turning off varlen CUDA graphs for CB because linear attention kernels read the sequence lengths on the "
+            "host, which cannot be captured."
+        )
         cb_config.use_cuda_graph = (False, cb_config.cuda_graph_booleans[1])
     # [scratch] GLM-5.x: varlen graph keys hold the context lengths (a capture every few steps), and their pools did not
     # fit next to GLM-5.3 on four B300: unless asked for, only the block table decode steps replay graphs
