@@ -346,7 +346,10 @@ def trace_loading(func: Callable) -> Callable:
     def wrapper(self, *args, **kwargs):
         if func_name == "add_tensor":
             result = func(self, *args, **kwargs)
-            pattern, component = args[0], args[1]
+            if len(args) == 4:
+                pattern, component = args[2], ""
+            else:
+                pattern, component = args[0], args[1]
             idx = len(self.collected_tensors[component][pattern]) - 1
             msg = f"add_tensor pattern={pattern!r} component={component!r} idx={idx}"
             self._trace.append(msg)
