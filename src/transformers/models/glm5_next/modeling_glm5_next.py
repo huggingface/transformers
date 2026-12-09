@@ -39,7 +39,7 @@ from ...integrations import (
 )
 from ...integrations.accelerate import force_accelerate_hooks
 from ...integrations.latent_attention import conditional_kv_expansion
-from ...integrations.linear_attention_packed import packed_causal_conv1d_forward, supports_packed_eval
+from ...integrations.packed_linear_attention import packed_causal_conv1d_forward, supports_packed_eval
 from ...masking_utils import build_attention_mask_from_topk, create_compression_mask, create_recurrent_attention_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
