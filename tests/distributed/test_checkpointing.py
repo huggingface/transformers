@@ -488,38 +488,6 @@ class DistributedUtilsTest(unittest.TestCase):
             torch.testing.assert_close(load_file(output_dir / filename)[fused_name], expected)
             self.assertEqual(sum(fused_name in load_file(path) for path in output_dir.glob("*.safetensors")), 1)
 
-    @parameterized.expand([("separate_directory", False), ("in_place", True)])
-    @require_torch_greater_or_equal("2.9")
-    def test_reconsolidate_with_different_shard_size(self, _, in_place):
-        model = LlamaForCausalLM(self.config)
-        with tempfile.TemporaryDirectory() as directory:
-            checkpoint_dir = Path(directory) / "checkpoint"
-            output_dir = checkpoint_dir if in_place else Path(directory) / "consolidated"
-            _save_model_checkpoint_distributed(model, checkpoint_dir)
-            dcp_shards = set(checkpoint_dir.glob("shard-*.safetensors"))
-            self.assertTrue(dcp_shards)
-
-            def model_files():
-                return sorted(path.name for path in output_dir.glob("model*"))
-
-            consolidate_distributed_checkpoint(checkpoint_dir, output_dir, model=model)
-            self.assertEqual(model_files(), [SAFE_WEIGHTS_NAME])
-            (output_dir / "README.md").write_text("Keep this file.", encoding="utf-8")
-
-            consolidate_distributed_checkpoint(checkpoint_dir, output_dir, max_shard_size="1KB", model=model)
-            index = json.loads((output_dir / SAFE_WEIGHTS_INDEX_NAME).read_text(encoding="utf-8"))
-            shard_names = sorted(set(index["weight_map"].values()))
-            self.assertEqual(model_files(), sorted([SAFE_WEIGHTS_INDEX_NAME, *shard_names]))
-            restored = {}
-            for filename in shard_names:
-                restored.update(load_file(output_dir / filename))
-            torch.testing.assert_close(restored, model.state_dict())
-
-            consolidate_distributed_checkpoint(checkpoint_dir, output_dir, model=model)
-            self.assertEqual(model_files(), [SAFE_WEIGHTS_NAME])
-            self.assertEqual((output_dir / "README.md").read_text(encoding="utf-8"), "Keep this file.")
-            self.assertEqual(set(checkpoint_dir.glob("shard-*.safetensors")), dcp_shards)
-
     @require_torch_greater_or_equal("2.9")
     def test_save_and_push_to_hub(self):
         with tempfile.TemporaryDirectory() as directory:
