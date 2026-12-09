@@ -793,52 +793,6 @@ class ErnieSplitAndDecoupleTextVisionExperts(ConversionOps):
         return ErnieFuseAndSplitTextVisionExperts(stack_dim=self.stack_dim, concat_dim=self.concat_dim)
 
 
-class Inkling2LoopDequantizeExperts(ConversionOps):
-    r"""
-    Temporary op that dequantizes the NVFP4 and MXFP8 expert weights of the original Inkling2Loop checkpoints to the
-    dtype of the model param, until these formats can be loaded quantized.
-    """
-
-    E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
-    EXPERTS_PER_CHUNK = 8
-
-    @torch.no_grad()
-    def convert(self, input_dict, source_patterns, target_patterns, model=None, full_layer_name=None, **kwargs):
-        tensors = {key: value[0] if isinstance(value, list) else value for key, value in input_dict.items()}
-        if len(tensors) == 1:
-            return {target_patterns[0]: next(iter(tensors.values()))}
-        weight, scale, amax, denominator = (tensors.get(pattern) for pattern in source_patterns)
-
-        try:
-            dtype = model.get_parameter(full_layer_name).dtype
-        except (AttributeError, TypeError):
-            dtype = torch.bfloat16
-        num_experts, rows = weight.shape[:2]
-        columns = weight.shape[2] * 2 if amax is not None else weight.shape[2]
-        output = torch.empty(num_experts, rows, columns, dtype=dtype, device=weight.device)
-        if amax is not None:
-            e2m1_values = torch.tensor(self.E2M1_VALUES, device=weight.device)
-            byte = torch.arange(256, device=weight.device)
-            byte_to_values = torch.stack((e2m1_values[byte & 0xF], e2m1_values[byte >> 4]), dim=-1)
-            expert_factor = amax.float() / denominator.float()
-        for start in range(0, num_experts, self.EXPERTS_PER_CHUNK):
-            experts = slice(start, start + self.EXPERTS_PER_CHUNK)
-            block_scale = scale[experts].float()
-            if amax is None:
-                values = weight[experts].float().view(*block_scale.shape, 32)
-                values = values * torch.exp2(block_scale - 127)[..., None]
-            else:
-                codes = weight[experts].to(torch.uint8).long()
-                values = byte_to_values[codes].view(*block_scale.shape, 16) * block_scale[..., None]
-                values = values * expert_factor[experts, None, None, None]
-            output[experts] = values.reshape(-1, rows, columns).to(dtype)
-        return {target_patterns[0]: output}
-
-    @property
-    def reverse_op(self) -> ConversionOps:
-        return self
-
-
 class Inkling2LoopMergeMessageQueries(ConversionOps):
     r"""
     Merges the message queries of the original Inkling2Loop checkpoints into one `(num_loop_layers, 4, hidden_size)`
@@ -1922,9 +1876,7 @@ def convert_and_load_state_dict_in_model(
         skipped_pp_keys=set(),
     )
 
-    if hasattr(hf_quantizer, "update_weight_conversions"):
-        weight_mapping = hf_quantizer.update_weight_conversions(weight_mapping, model) or weight_mapping
-    elif hasattr(hf_quantizer, "map_module_to_quantizer"):
+    if hasattr(hf_quantizer, "map_module_to_quantizer"):
         hf_quantizer.map_module_to_quantizer(model, weight_mapping)
 
     # We use threading by default, if not explicitly deactivated via env variable. If we have to offload,
@@ -1951,14 +1903,13 @@ def convert_and_load_state_dict_in_model(
     pattern_to_converter = {k: converter for converter in converters for k in converter.source_patterns}
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
-    has_component_quantizer = hf_quantizer is not None and hasattr(hf_quantizer, "rename_layer")
     for original_key, tensor in state_dict:
         # 1. Model renamings first so `hf_quantizer.rename_layer` always sees canonical model module names
         key = apply_renamings(original_key, renamings)
         was_renamed = key != original_key
         # 2. Quantizer rename -> canonical key + unique component name from `serialized_names`
         component = ""
-        if has_component_quantizer:
+        if hf_quantizer is not None:
             key, component = hf_quantizer.rename_layer(key)
         # Re-run renamings only if step 1 didn't match and peeling a companion suffix revealed a `.weight`-anchored rename
         pending_renamings = renamings if (not was_renamed and component) else []
@@ -1970,7 +1921,7 @@ def convert_and_load_state_dict_in_model(
         # Resolve concrete serialized param before checking fallback (handles formats like MXFP4 whose model params
         # are `gate_up_proj_blocks`/`gate_up_proj_scales` rather than `gate_up_proj`).
         meta_key = renamed_key
-        if component and has_component_quantizer:
+        if component and hf_quantizer is not None:
             try:
                 resolved = hf_quantizer.resolve_key(renamed_key, component)
             except KeyError:
@@ -1997,17 +1948,15 @@ def convert_and_load_state_dict_in_model(
                     conv = deepcopy(pattern_to_converter[source_pattern])
                 else:
                     conv = WeightConverter(renamed_key, renamed_key, [])
-                if has_component_quantizer:
+                if hf_quantizer is not None:
                     conv = hf_quantizer.weight_converter(conv, model, renamed_key)
                 param_name_to_load[renamed_key] = conv
             mapping = param_name_to_load[renamed_key]
             pattern_key = source_pattern if source_pattern is not None else renamed_key
 
             # Handle dtype casting
-            needs_quantization = has_on_the_fly_quantization and (
-                any(isinstance(op, QuantizationOp) for op in mapping.operations)
-                if has_component_quantizer
-                else hf_quantizer.param_needs_quantization(model, renamed_key)
+            needs_quantization = has_on_the_fly_quantization and any(
+                isinstance(op, QuantizationOp) for op in mapping.operations
             )
             _dtype = dtype
             if dtype_plan and (matched := dtype_policy_alt.search(meta_key)):
@@ -2038,7 +1987,7 @@ def convert_and_load_state_dict_in_model(
         else:
             _add_unmatched_checkpoint_key(renamed_key, model, loading_info)
 
-    rename_component = hf_quantizer.resolve_key if has_component_quantizer else None
+    rename_component = hf_quantizer.resolve_key if hf_quantizer is not None else None
 
     try:
         for first_param_name, mapping in tqdm(param_name_to_load.items(), desc="Loading weights"):
@@ -2050,25 +1999,6 @@ def convert_and_load_state_dict_in_model(
                     loading_info=loading_info,
                     rename_component=rename_component,
                 )
-                # Legacy on-the-fly quantizers (pre-`QuantizationOp` migration in PR 2)
-                if (
-                    has_on_the_fly_quantization
-                    and not has_component_quantizer
-                    and hf_quantizer.param_needs_quantization(model, first_param_name)
-                ):
-                    legacy_op = hf_quantizer.get_quantize_ops()
-                    with log_conversion_errors(
-                        first_param_name, loading_info, (len(realized_value), first_param_name), legacy_op
-                    ):
-                        realized_value = legacy_op.convert(
-                            realized_value,
-                            source_patterns=mapping.source_patterns,
-                            target_patterns=mapping.target_patterns,
-                            full_layer_name=first_param_name,
-                            model=model,
-                            config=model.config,
-                            missing_keys=loading_info.missing_keys,
-                        )
                 for target_name, param in realized_value.items():
                     param = param[0] if isinstance(param, list) else param
                     param_device = get_device(device_map, target_name)
@@ -2125,8 +2055,7 @@ def revert_weight_conversion(
         weight_conversions = [x for x in weight_conversions if not isinstance(x, PrefixChange)]
         weight_conversions = weight_conversions if len(weight_conversions) > 0 else None
 
-    has_component_quantizer = hf_quantizer is not None and hasattr(hf_quantizer, "rename_layer")
-    if weight_conversions is None and not has_component_quantizer:
+    if weight_conversions is None and hf_quantizer is None:
         return state_dict
 
     weight_conversions = (weight_conversions or [])[::-1]
@@ -2139,17 +2068,17 @@ def revert_weight_conversion(
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
         key, component = original_key, ""
-        if has_component_quantizer and getattr(model, "hf_quantizer", None) is not None:
+        if hf_quantizer is not None and getattr(model, "hf_quantizer", None) is not None:
             key, component = hf_quantizer.rename_layer(original_key, reverse=True)
         renamed_key, source_pattern = apply_converters(key, converters)
         if source_pattern is not None:
             if renamed_key not in conversion_mapping:
                 conv = deepcopy(pattern_to_converter[source_pattern])
-                if has_component_quantizer:
+                if hf_quantizer is not None:
                     conv = hf_quantizer.weight_converter(conv, model, original_key, reverse=True)
                 conversion_mapping[renamed_key] = conv
             conversion_mapping[renamed_key].add_tensor(source_pattern, component, tensor)
-        elif has_component_quantizer:
+        elif hf_quantizer is not None:
             if key not in conversion_mapping:
                 conv = hf_quantizer.weight_converter(WeightConverter(key, key, []), model, key, reverse=True)
                 conversion_mapping[key] = conv
@@ -2159,7 +2088,7 @@ def revert_weight_conversion(
             mapping = conversion_mapping.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))
             mapping.add_tensor(original_key, "", tensor)
 
-    rename_component = hf_quantizer.resolve_key if has_component_quantizer else None
+    rename_component = hf_quantizer.resolve_key if hf_quantizer is not None else None
     new_state_dict = {}
     for first_param_name, reversed_converter in conversion_mapping.items():
         realized_value = reversed_converter.convert(

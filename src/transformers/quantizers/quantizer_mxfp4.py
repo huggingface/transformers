@@ -187,6 +187,13 @@ class Mxfp4HfQuantizer(HfQuantizer):
             model, modules_to_not_convert=self.modules_to_not_convert, quantization_config=self.quantization_config
         )
 
+    def quantized_module(self, name, module):
+        from ..integrations.mxfp4 import Mxfp4GptOssExperts
+
+        if isinstance(module, Mxfp4GptOssExperts):
+            return module  # swapped with its MLP by `replace_with_mxfp4_linear`
+        return None
+
     def get_state_dict_and_metadata(self, model):
         from ..integrations.mxfp4 import Mxfp4GptOssExperts, Mxfp4ReverseDeserialize
 
@@ -213,9 +220,10 @@ class Mxfp4HfQuantizer(HfQuantizer):
 
         return Mxfp4Quantize(self)
 
+    # `Mxfp4GptOssExperts`, as GPT-OSS saves them
     serialized_names = {
-        "gate_up_proj": ["gate_up_proj_blocks", "gate_up_proj_scales"],
-        "down_proj": ["down_proj_blocks", "down_proj_scales"],
+        "gate_up_proj": {"weight": "gate_up_proj_blocks", "scales": "gate_up_proj_scales"},
+        "down_proj": {"weight": "down_proj_blocks", "scales": "down_proj_scales"},
     }
 
     def get_load_operations(self):

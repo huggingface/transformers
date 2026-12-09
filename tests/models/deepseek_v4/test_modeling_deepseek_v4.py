@@ -352,8 +352,8 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
     Loads the real 43-layer FP8 weights, dequantizes on the fly via
     :class:`FineGrainedFP8Config`, and greedy-generates a continuation of a fixed
     prompt. The forward path that this test covers is everything past the typical
-    tiny-config tests can reach: the per-layer FP8 dequant in
-    ``update_weight_conversions``, the ``compress_ratios → layer_types`` config
+    tiny-config tests can reach: the per-layer FP8 dequant via
+    ``weight_converter``, the ``compress_ratios → layer_types`` config
     translation (sliding / CSA / HCA), the ``coff=2`` overlap-window pooling on CSA
     layers and the indexer's inner pool, the per-head Q rescale in
     :class:`DeepseekV4Attention`, the YaRN-blended ``compress_rope_theta`` in the
@@ -572,17 +572,14 @@ def main() -> int:
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     inputs = tokenizer(PROMPT, return_tensors="pt", add_special_tokens=ADD_SPECIAL_TOKENS).to(model.device)
 
-    # FP8 only: Triton multi-expert kernels generate wrong tokens after DeepGEMM has run on
-    # the same module (root cause unknown — per-row kernel outputs measure bit-perfect, yet
-    # end-to-end generation degrades; not reproducible with DeepGEMM disabled). Force the
-    # Triton fallback in `fp8_linear` for batched_mm / grouped_mm so attention/MLP linears
-    # stay Triton-only too. FP4 is unaffected and keeps DeepGEMM for performance.
-    is_fp8 = getattr(model.config, "expert_dtype", "fp8") != "fp4"
-
+    # Triton multi-expert kernels generate wrong tokens after DeepGEMM has run on the same
+    # module (root cause unknown — per-row kernel outputs measure bit-perfect, yet end-to-end
+    # generation degrades; not reproducible with DeepGEMM disabled). Force the Triton fallback
+    # in `fp8_linear` for batched_mm / grouped_mm so attention/MLP linears stay Triton-only.
     failed = []
     for dispatch in RUNTIME_DISPATCHES:
         model.set_experts_implementation(dispatch)
-        if is_fp8 and dispatch in ("batched_mm", "grouped_mm"):
+        if dispatch in ("batched_mm", "grouped_mm"):
             os.environ["TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR"] = "1"
         else:
             os.environ.pop("TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR", None)
@@ -651,8 +648,6 @@ def main() -> int:
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
     inputs = tokenizer(PROMPT, return_tensors="pt", add_special_tokens=ADD_SPECIAL_TOKENS).to(model.device)
     expected_logits_shape = inputs.input_ids.shape
-
-    is_fp8 = getattr(model.config, "expert_dtype", "fp8") != "fp4"
 
     failed = []
     for dispatch in RUNTIME_DISPATCHES:

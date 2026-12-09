@@ -15,7 +15,7 @@
 from functools import lru_cache
 
 from ..activations import ACT2FN
-from ..core_model_loading import ConversionOps
+from ..core_model_loading import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, on_device, should_convert_module
 from ..utils import (
     is_accelerate_available,
@@ -41,7 +41,7 @@ if is_fbgemm_gpu_available() and not _is_torch_xpu_available:
 logger = logging.get_logger(__name__)
 
 
-class FbgemmFp8Quantize(ConversionOps):
+class FbgemmFp8Quantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 
@@ -49,14 +49,15 @@ class FbgemmFp8Quantize(ConversionOps):
         self,
         input_dict: dict[str, torch.Tensor | list[torch.Tensor]],
         model: torch.nn.Module | None = None,
+        full_layer_name: str | None = None,
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        target_key, value = tuple(input_dict.items())[0]
-        value = value[0]
+        value = next(iter(input_dict.values()))
+        value = value[0] if isinstance(value, list) else value
 
         from ..integrations import FbgemmFp8Llama4TextExperts
 
-        module, tensor_name = get_module_from_name(model, target_key)
+        module, tensor_name = get_module_from_name(model, full_layer_name)
 
         if isinstance(module, FbgemmFp8Llama4TextExperts):
             if tensor_name == "gate_up_proj":
@@ -98,7 +99,7 @@ class FbgemmFp8Quantize(ConversionOps):
                 new_value, weight_scale = quantize_fp8_per_row(value)
             weight_scale = torch.nn.Parameter(weight_scale.view(weight_scale.shape[0], 1))
 
-        return {target_key: torch.nn.Parameter(new_value), f"{target_key}_scale": weight_scale}
+        return {"weight": torch.nn.Parameter(new_value), "scale": weight_scale}
 
 
 class FbgemmFp8Linear(torch.nn.Linear):

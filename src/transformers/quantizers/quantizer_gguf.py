@@ -25,7 +25,6 @@ if is_torch_available():
     from ..integrations.gguf.kernels import get_gguf_kernel
     from ..integrations.gguf.reader import GgufHeader, load_gguf_state_dict, read_gguf_metadata
     from ..integrations.gguf.utils import (
-        add_gguf_load_ops,
         get_gguf_conversion_mapping,
         get_gguf_plan,
         is_gguf_arch_supported,
@@ -146,6 +145,20 @@ class GgufHfQuantizer(HfQuantizer):
         if not self.supported:
             return
         self.mapping = get_gguf_conversion_mapping(self.header.architecture, model.config)
+        # Keys no converter claims get a bare one — the load op is attached by weight_converter later
+        from ..integrations.gguf.utils import get_unconverted_keys
+
+        unconverted = get_unconverted_keys(self.mapping, self.header)
+        if unconverted:
+            from ..core_model_loading import WeightConverter, _IdentityOp
+
+            self.mapping = self.mapping + [
+                WeightConverter(
+                    source_patterns=[r"({k})" for k in unconverted],
+                    target_patterns=r"\1",
+                    operations=[_IdentityOp()],  # placeholder — weight_converter adds the real load op
+                )
+            ]
         self.quantized, packable, self.input_permutations = get_gguf_plan(self.header, self.mapping)
         if self.quantization_config.dequantize:
             return
@@ -175,15 +188,18 @@ class GgufHfQuantizer(HfQuantizer):
         model._weight_conversions = None
         return model
 
-    def update_weight_conversions(self, weight_conversions, model):
-        """Swap in this file's conversions, dropping the model's own.
+    serialized_names = {"weight": {"weight": "weight"}}
 
-        The model's describe a safetensors checkpoint, and match nothing in a GGUF.
+    def get_load_operations(self):
+        """The dequantize op unpacks GGUF blocks and casts to the model's dtype.
+
+        ``"dequantize"`` runs before the model's converters (unpack blocks first, then merge experts).
+        ``"deserialize"`` runs after them, for packed mode: blocks stay packed, non-block tensors are cast.
+        Both point to the same op class — it passes through uint8 (blocks) and casts the rest.
         """
-        if not self.supported:
-            return weight_conversions
-        needs_unpacking = {name: t for name, t in self.quantized.items() if name not in self.packed_modules}
-        return add_gguf_load_ops(self.mapping, needs_unpacking, self.header, self.dtype)
+        from ..integrations.gguf.gguf_conversion_mapping import GgufDequantize
+
+        return {"dequantize": GgufDequantize, "deserialize": GgufDequantize}
 
     def param_needs_quantization(self, model, param_name: str, **kwargs) -> bool:
         return False

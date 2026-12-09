@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from ..core_model_loading import ConversionOps
+from ..core_model_loading import QuantizationOp
 from ..quantizers.quantizers_utils import get_module_from_name, should_convert_module
 from ..utils import is_torch_available, logging
 
@@ -24,7 +24,7 @@ if is_torch_available():
 logger = logging.get_logger(__name__)
 
 
-class QuantoQuantize(ConversionOps):
+class QuantoQuantize(QuantizationOp):
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
 

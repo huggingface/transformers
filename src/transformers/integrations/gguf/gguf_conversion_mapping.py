@@ -390,32 +390,6 @@ class TiledToGroupedInputs(PermuteInputFeatures):
         super().__init__(permutation)
 
 
-class Cast(ConversionOps):
-    """Cast to the model's dtype, last in the chain so that the transforms before it keep their precision. Blocks
-    pass through untouched.
-
-    Example: `[0.02] f32 -> [0.02] bf16`
-    """
-
-    def __init__(self, dtype: "torch.dtype"):
-        self.dtype = dtype
-
-    @torch.no_grad
-    def convert(
-        self,
-        input_dict: dict[str, torch.Tensor],
-        source_patterns: list[str],
-        target_patterns: list[str],
-        full_layer_name: str | None = None,
-        **kwargs,
-    ) -> dict[str, torch.Tensor]:
-        tensor = _single_tensor(input_dict)
-        name = full_layer_name if full_layer_name is not None else target_patterns[0]
-        if tensor.dtype in (torch.uint8, self.dtype):
-            return {name: tensor}
-        return {name: tensor.to(self.dtype)}
-
-
 class ConcatenateRows(Concatenate):
     """`Concatenate` on a row axis, which packed blocks survive. A block never spans two rows; joining on the last
     axis would cut through them.
@@ -427,8 +401,10 @@ class ConcatenateRows(Concatenate):
 
 
 class Dequantize(ConversionOps):
-    """Unpack GGUF blocks into values. First in its chain, since later transforms need dense values, and the ggml
-    type is looked up per parameter.
+    """Unpack GGUF blocks into values and cast to the model's dtype.
+
+    A param with a ggml_type has its blocks unpacked to `dtype`. One without keeps its existing
+    dtype or casts to `dtype`, so one op replaces both ``Dequantize`` + ``Cast``.
 
     Example: `[[210, 17, ...]] u8 -> [[0.31, -1.20, ...]] f32`
     """
@@ -448,7 +424,12 @@ class Dequantize(ConversionOps):
     ) -> dict[str, torch.Tensor]:
         ggml_type = self.ggml_types.get(full_layer_name)
         if ggml_type is None:
-            return input_dict
+            # Not a block tensor: just cast to dtype like the old `Cast` op did
+            tensor = _single_tensor(input_dict)
+            name = full_layer_name if full_layer_name is not None else target_patterns[0]
+            if tensor.dtype in (torch.uint8, self.dtype):
+                return {name: tensor}
+            return {name: tensor.to(self.dtype)}
         block_elements, block_bytes = GGML_BLOCK[ggml_type]
         values = {}
         for key, tensors in input_dict.items():
@@ -462,6 +443,17 @@ class Dequantize(ConversionOps):
         if len(values) == 1:
             return {full_layer_name: next(iter(values.values()))}
         return values
+
+
+class GgufDequantize(Dequantize):
+    """Load op that unpacks GGUF blocks and casts to dtype. Takes ``hf_quantizer`` to match the
+    ``get_load_operations`` convention."""
+
+    def __init__(self, hf_quantizer):
+        needs_unpacking = {
+            name: t for name, t in hf_quantizer.quantized.items() if name not in hf_quantizer.packed_modules
+        }
+        super().__init__(needs_unpacking, hf_quantizer.dtype)
 
 
 def _single_tensor(input_dict: dict[str, torch.Tensor]) -> torch.Tensor:
