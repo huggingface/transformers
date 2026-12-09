@@ -21,6 +21,7 @@ from torch import nn
 
 from ...configuration_utils import PreTrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig
+from ...utils.generic import is_flash_attention_requested
 from .cache import PagedAttentionCache
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
@@ -509,7 +510,13 @@ class ModelRunner:
         # Here, we want to measure the growth of memory cost per cache token read. To avoid measuring something that
         # only depends on the number of input tokens, we use only a few query tokens, and measure the slope between two
         # amount of tokens read. With the slope, we can extrapolate the growth to any number of tokens read.
-        query_lengths = sorted({min(q, max_batch_tokens) for q in self._probe_query_tokens})
+        # Flash attention never materializes the scores of the queries against the keys, so its read cost does not grow
+        # with the number of query tokens and one query length measures it: the slope would only extrapolate the noise
+        # of the measured peaks.
+        probe_query_tokens = self._probe_query_tokens
+        if is_flash_attention_requested(self.cache.config):
+            probe_query_tokens = probe_query_tokens[:1]
+        query_lengths = sorted({min(q, max_batch_tokens) for q in probe_query_tokens})
         read_costs = []
         for num_q_tokens in query_lengths:
             half_read_peak, _, _ = self._measure_peak_memory(
