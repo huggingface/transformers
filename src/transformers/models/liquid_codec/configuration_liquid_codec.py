@@ -41,14 +41,16 @@ class LiquidCodecEncoderConfig(PreTrainedConfig):
         Whether the attention layers scale each head's output by a sigmoid gate computed from the layer input.
     n_fft (`int`, *optional*, defaults to 1280):
         FFT size; the input spectrogram has `3 * (n_fft // 2 + 1)` channels.
-    frame_stack (`int`, *optional*, defaults to 6):
-        Spectrogram frames per codec frame.
-    embedder_hidden_size (`int`, *optional*, defaults to 256):
-        Embedder channels.
-    embedder_hidden_act (`str`, *optional*, defaults to `"silu"`):
-        Embedder activation.
+    subsampling_factor (`int`, *optional*, defaults to 6):
+        Spectrogram frames per codec frame: stride of the convolutional subsampler.
+    subsampling_conv_channels (`int`, *optional*, defaults to 256):
+        Channels of the convolutional subsampler before the backbone.
     quantization_dim (`int`, *optional*, defaults to 256):
-        Width of the latent given to the quantizer.
+        Width of the bottleneck between the backbone and the quantizer projection.
+    num_codebooks (`int`, *optional*, defaults to 12):
+        Number of FSQ codebooks the output latent is split into.
+    codebook_dim (`int`, *optional*, defaults to 4):
+        FSQ dimensions per codebook: the output latent has `num_codebooks * codebook_dim` channels.
     """
 
     model_type = "liquid_codec_encoder"
@@ -77,10 +79,11 @@ class LiquidCodecEncoderConfig(PreTrainedConfig):
     attention_dropout: float = 0.0
     base_config_key = "encoder_config"
     n_fft: int = 1280
-    frame_stack: int = 6
-    embedder_hidden_size: int = 256
-    embedder_hidden_act: str = "silu"
+    subsampling_factor: int = 6
+    subsampling_conv_channels: int = 256
     quantization_dim: int = 256
+    num_codebooks: int = 12
+    codebook_dim: int = 4
 
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
@@ -123,10 +126,14 @@ class LiquidCodecDecoderConfig(PreTrainedConfig):
         Synthesis FFT size.
     hop_length (`int`, *optional*, defaults to 320):
         Synthesis hop length.
-    frame_stack (`int`, *optional*, defaults to 6):
-        STFT frames per codec frame.
+    upsampling_factor (`int`, *optional*, defaults to 6):
+        STFT frames per codec frame: each codec frame is repeated this many times before the backbone.
     quantization_dim (`int`, *optional*, defaults to 256):
-        Width of the latent from the quantizer.
+        Width of the bottleneck between the quantizer projection and the backbone.
+    num_codebooks (`int`, *optional*, defaults to 12):
+        Number of FSQ codebooks the input latent is made of.
+    codebook_dim (`int`, *optional*, defaults to 4):
+        FSQ dimensions per codebook: the input latent has `num_codebooks * codebook_dim` channels.
     """
 
     model_type = "liquid_codec_decoder"
@@ -156,8 +163,10 @@ class LiquidCodecDecoderConfig(PreTrainedConfig):
     base_config_key = "decoder_config"
     n_fft: int = 1280
     hop_length: int = 320
-    frame_stack: int = 6
+    upsampling_factor: int = 6
     quantization_dim: int = 256
+    num_codebooks: int = 12
+    codebook_dim: int = 4
 
     def __post_init__(self, **kwargs):
         if self.rope_parameters is None:
@@ -194,17 +203,13 @@ class LiquidCodecConfig(PreTrainedConfig):
         Encoder config. `None`: no encoder (`from_pretrained(..., encoder_config=None)` loads the decoder only).
     decoder_config (`dict` or [`LiquidCodecDecoderConfig`], *optional*):
         Decoder config. `None`: no decoder (`from_pretrained(..., decoder_config=None)` loads the encoder only).
-    quantization_dim (`int`, *optional*, defaults to 256):
-        Width of the quantizer's latent.
     quantization_levels (`list[int]`, *optional*, defaults to `[8, 7, 6, 6]`):
         Levels per FSQ dimension; their product is the codebook size.
-    num_quantizers (`int`, *optional*, defaults to 12):
-        Number of codebooks.
+    num_codebooks (`int`, *optional*, defaults to 12):
+        Number of parallel FSQ codebooks: the latent is split into this many groups, each quantized separately.
     """
 
     model_type = "liquid_codec"
-    # released config keys (LiquidAI/Liquid-Codec)
-    attribute_map = {"fsq_levels": "quantization_levels", "quantizer_dim": "quantization_dim", "n_q": "num_quantizers"}
     sub_configs_defaults = {
         "encoder_config": SubConfigSpec(config_class=LiquidCodecEncoderConfig, optional=True),
         "decoder_config": SubConfigSpec(config_class=LiquidCodecDecoderConfig, optional=True),
@@ -212,18 +217,24 @@ class LiquidCodecConfig(PreTrainedConfig):
 
     encoder_config: dict | PreTrainedConfig | None = field(default_factory=dict)
     decoder_config: dict | PreTrainedConfig | None = field(default_factory=dict)
-    quantization_dim: int = 256
     quantization_levels: list[int] | tuple[int, ...] = (8, 7, 6, 6)
-    num_quantizers: int = 12
+    num_codebooks: int = 12
     sampling_rate: int = 24_000
     initializer_range: float = 0.02
 
     def validate_architecture(self):
+        if self.encoder_config is None and self.decoder_config is None:
+            raise ValueError("The codec needs at least one of `encoder_config` and `decoder_config`.")
+        codebook_dim = len(self.quantization_levels)
         for half in (self.encoder_config, self.decoder_config):
-            if isinstance(half, PreTrainedConfig) and half.quantization_dim != self.quantization_dim:
+            if isinstance(half, PreTrainedConfig) and (half.num_codebooks, half.codebook_dim) != (
+                self.num_codebooks,
+                codebook_dim,
+            ):
                 raise ValueError(
-                    f"The halves must read and write the quantizer's `quantization_dim={self.quantization_dim}` "
-                    f"latent, got {half.quantization_dim} for {type(half).__name__}."
+                    f"The halves must match the quantizer's `num_codebooks={self.num_codebooks}` and "
+                    f"`codebook_dim={codebook_dim}`, got {half.num_codebooks} and {half.codebook_dim} for "
+                    f"{type(half).__name__}."
                 )
 
     @property

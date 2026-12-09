@@ -46,7 +46,7 @@ class LiquidCodecFeatureExtractor(SequenceFeatureExtractor):
             Length of the overlapping windows for the STFT.
         win_length (`int`, *optional*, defaults to 1280):
             The window length for the STFT computation.
-        frame_stack (`int`, *optional*, defaults to 6):
+        subsampling_factor (`int`, *optional*, defaults to 6):
             Spectrogram frames per codec frame; clips are zero-padded to whole codec frames.
         padding_value (`float`, *optional*, defaults to 0.0):
             Padding value used to pad the spectrograms of a batch.
@@ -60,21 +60,21 @@ class LiquidCodecFeatureExtractor(SequenceFeatureExtractor):
         n_fft=1280,
         hop_length=320,
         win_length=1280,
-        frame_stack=6,
+        subsampling_factor=6,
         padding_value=0.0,
         **kwargs,
     ):
         # derived from `n_fft`: a saved config carries it back
         kwargs.pop("feature_size", None)
-        super().__init__(
-            feature_size=3 * (n_fft // 2 + 1), sampling_rate=sampling_rate, padding_value=padding_value, **kwargs
-        )
+        # log-magnitude, cos(phase) and sin(phase) per frequency bin
+        feature_size = 3 * (n_fft // 2 + 1)
+        super().__init__(feature_size=feature_size, sampling_rate=sampling_rate, padding_value=padding_value, **kwargs)
         self.n_fft = n_fft
         self.hop_length = hop_length
         self.win_length = win_length
-        self.frame_stack = frame_stack
+        self.subsampling_factor = subsampling_factor
 
-    def _torch_extract_spectrogram(self, waveform: torch.Tensor, device: str = "cpu") -> torch.Tensor:
+    def _torch_extract_fbank_features(self, waveform: torch.Tensor, device: str = "cpu") -> torch.Tensor:
         window = torch.hann_window(self.win_length, device=device)
         stft = torch.stft(
             waveform.to(device),
@@ -128,7 +128,7 @@ class LiquidCodecFeatureExtractor(SequenceFeatureExtractor):
                 `sampling_rate` at the forward call to prevent silent errors.
             device (`str`, *optional*, defaults to `'cpu'`):
                 Specifies the device for computation of the spectrogram of audio signals in the
-                `_torch_extract_spectrogram` method. (e.g., "cpu", "cuda")
+                `_torch_extract_fbank_features` method. (e.g., "cpu", "cuda")
 
         Returns:
             [`BatchFeature`]: `input_features` of shape `(batch_size, feature_size, num_frames)`, right-padded to
@@ -178,10 +178,11 @@ class LiquidCodecFeatureExtractor(SequenceFeatureExtractor):
                 raise ValueError("When setting `truncation=True`, make sure that `max_length` is defined.")
             audio = [clip[:max_length] for clip in audio]
 
-        # per clip: zero-pad to whole codec frames, then reflect-pad its ends
+        # NOTE: padding is done manually on purpose, not with `self.pad`: each clip is zero-padded to whole codec
+        # frames, then reflect-padded at its ends, before the clips are batched
         total_pad = self.win_length - self.hop_length
         clips = []
-        frame_size = self.hop_length * self.frame_stack
+        frame_size = self.hop_length * self.subsampling_factor
         for clip in audio:
             clip = F.pad(clip, (0, -len(clip) % frame_size))
             clips.append(F.pad(clip[None], (total_pad // 2, total_pad - total_pad // 2), mode="reflect")[0])
@@ -197,7 +198,7 @@ class LiquidCodecFeatureExtractor(SequenceFeatureExtractor):
             padded_length = max_length + (-max_length % frame_size) + total_pad
             waveform = F.pad(waveform, (0, max(0, padded_length - waveform.shape[-1])))
 
-        input_features = self._torch_extract_spectrogram(waveform, device)
+        input_features = self._torch_extract_fbank_features(waveform, device)
         input_features_mask = (
             torch.arange(input_features.shape[-1], device=device)[None, :] < num_frames.to(device)[:, None]
         )

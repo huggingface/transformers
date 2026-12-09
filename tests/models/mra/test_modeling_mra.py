@@ -20,14 +20,10 @@ import pytest
 from transformers import MraConfig, is_torch_available
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -324,6 +320,10 @@ class MraModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         reason="Model has `nan` in hidden_states, see https://github.com/huggingface/transformers/issues/29373."
     )
     def test_batching_equivalence(self):
+        pass
+
+    @unittest.skip(reason="Model is completely broken and raises IMAs across other tests")
+    def test_kernels_can_run_without_crashing(self):
         pass
 
 

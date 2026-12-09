@@ -20,7 +20,7 @@ from parameterized import parameterized
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, torch_device
 
-from ..test_modeling_common import ids_tensor
+from .._helpers import ids_tensor
 
 
 if is_torch_available():

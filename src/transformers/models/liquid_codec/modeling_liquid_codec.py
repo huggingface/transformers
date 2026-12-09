@@ -18,6 +18,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -36,90 +37,33 @@ from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedAudioTokenizerBase, PreTrainedModel
 from ...processing_utils import Unpack
-from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, is_tracing
+from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return_tuple, is_torchdynamo_compiling
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import maybe_autocast
+from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
 from .configuration_liquid_codec import LiquidCodecConfig, LiquidCodecDecoderConfig, LiquidCodecEncoderConfig
-
-
-class LiquidCodecOverlapAddCache:
-    """
-    Overlap-add cache of [`LiquidCodecISTFTHead`] for streaming decode: holds back the last `n_fft - hop_length`
-    samples of a chunk until the next one completes them. [`~LiquidCodecOverlapAddCache.flush`] ends the stream.
-    """
-
-    def __init__(self, n_fft: int, hop_length: int):
-        self.overlap = n_fft - hop_length
-        self.padding = self.overlap // 2
-        self.reset()
-
-    def reset(self):
-        self.audio: torch.Tensor | None = None
-        self.envelope: torch.Tensor | None = None
-        self.mask: torch.Tensor | None = None
-        self.has_mask = False
-        self.num_samples_to_trim = self.padding
-
-    @staticmethod
-    def normalize(audio: torch.Tensor, window_envelope: torch.Tensor, samples_mask: torch.Tensor) -> torch.Tensor:
-        # Clamp as expected by original: https://huggingface.co/HKUSTAudio/xcodec2/blob/main/vq/codec_decoder_vocos.py#L82
-        return audio / window_envelope.clamp(min=1e-11) * samples_mask
-
-    def update(
-        self, audio: torch.Tensor, window_envelope: torch.Tensor, samples_mask: torch.Tensor, has_mask: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Adds the cached tail, caches the new one; returns the final samples with their envelope and mask."""
-        if self.audio is not None:
-            audio = torch.cat([audio[:, : self.overlap] + self.audio, audio[:, self.overlap :]], dim=1)
-            window_envelope = torch.cat(
-                [window_envelope[:, : self.overlap] + self.envelope, window_envelope[:, self.overlap :]], dim=1
-            )
-            samples_mask = torch.cat(
-                [samples_mask[:, : self.overlap] | self.mask, samples_mask[:, self.overlap :]], dim=1
-            )
-
-        self.audio, self.envelope = audio[:, -self.overlap :], window_envelope[:, -self.overlap :]
-        self.mask = samples_mask[:, -self.overlap :]
-        self.has_mask = self.has_mask or has_mask
-        audio, window_envelope = audio[:, : -self.overlap], window_envelope[:, : -self.overlap]
-        samples_mask = samples_mask[:, : -self.overlap]
-
-        # "same" padding: the first `padding` samples of the stream are dropped
-        num_trimmed = min(self.num_samples_to_trim, audio.shape[1])
-        self.num_samples_to_trim -= num_trimmed
-        return audio[:, num_trimmed:], window_envelope[:, num_trimmed:], samples_mask[:, num_trimmed:]
-
-    def flush(self) -> "LiquidCodecDecoderOutput":
-        """Ends the stream: last samples (with their mask if the stream had one), then resets the cache."""
-        if self.audio is None:
-            raise ValueError("Nothing to flush: no chunk was decoded since the cache was created or last flushed.")
-
-        audio = self.audio[:, self.num_samples_to_trim : -self.padding]
-        window_envelope = self.envelope[:, self.num_samples_to_trim : -self.padding]
-        samples_mask = self.mask[:, self.num_samples_to_trim : -self.padding]
-        has_mask = self.has_mask
-
-        self.reset()
-        return LiquidCodecDecoderOutput(
-            audio_values=self.normalize(audio, window_envelope, samples_mask),
-            audio_values_mask=samples_mask if has_mask else None,
-        )
 
 
 @auto_docstring
 @dataclass
 class LiquidCodecEncoderModelOutput(ModelOutput):
     r"""
-    latents (`torch.FloatTensor` of shape `(batch_size, quantization_dim, num_frames)`):
-        Latents given to the quantizer, one per codec frame.
+    latents (`torch.FloatTensor` of shape `(batch_size, num_codebooks * codebook_dim, num_frames)`):
+        Latents given to the FSQ quantizer, one per codec frame.
     latents_mask (`torch.BoolTensor` of shape `(batch_size, num_frames)`, *optional*, returned with an
     `input_features_mask`):
         Valid frames of each clip.
+    hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True`):
+        Hidden states of the encoder at the output of each layer plus its input.
+    attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True`):
+        Attention weights of each attention layer of the encoder.
     """
 
     latents: torch.FloatTensor | None = None
     latents_mask: torch.BoolTensor | None = None
+    hidden_states: tuple[torch.FloatTensor, ...] | None = None
+    attentions: tuple[torch.FloatTensor, ...] | None = None
 
 
 @auto_docstring
@@ -131,10 +75,16 @@ class LiquidCodecEncoderOutput(ModelOutput):
     audio_codes_mask (`torch.BoolTensor` of shape `(batch_size, num_frames)`, *optional*, returned with an
     `input_features_mask`):
         Valid frames of each clip.
+    hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True`):
+        Hidden states of the encoder at the output of each layer plus its input.
+    attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True`):
+        Attention weights of each attention layer of the encoder.
     """
 
     audio_codes: torch.LongTensor | None = None
     audio_codes_mask: torch.BoolTensor | None = None
+    hidden_states: tuple[torch.FloatTensor, ...] | None = None
+    attentions: tuple[torch.FloatTensor, ...] | None = None
 
 
 @auto_docstring
@@ -148,14 +98,20 @@ class LiquidCodecDecoderOutput(ModelOutput):
         Samples decoded from the valid frames of each clip.
     decoder_cache (`Cache`, *optional*, returned when streaming):
         Decoder cache, to pass with the next chunk.
-    overlap_add_cache ([`LiquidCodecOverlapAddCache`], *optional*, returned when streaming):
-        Overlap-add cache, to pass with the next chunk; `flush()` ends the stream.
+    istft_cache ([`LiquidCodecISTFTCache`], *optional*, returned when streaming):
+        ISTFT cache, to pass with the next chunk; `flush()` ends the stream.
+    hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True`):
+        Hidden states of the decoder at the output of each layer plus its input.
+    attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True`):
+        Attention weights of each attention layer of the decoder.
     """
 
     audio_values: torch.FloatTensor | None = None
     audio_values_mask: torch.BoolTensor | None = None
     decoder_cache: Cache | None = None
-    overlap_add_cache: LiquidCodecOverlapAddCache | None = None
+    istft_cache: "LiquidCodecISTFTCache | None" = None
+    hidden_states: tuple[torch.FloatTensor, ...] | None = None
+    attentions: tuple[torch.FloatTensor, ...] | None = None
 
 
 @auto_docstring
@@ -172,30 +128,61 @@ class LiquidCodecOutput(ModelOutput):
     audio_codes_mask (`torch.BoolTensor` of shape `(batch_size, num_frames)`, *optional*, returned with an
     `input_features_mask`):
         Valid frames of each clip.
+    hidden_states (`tuple(torch.FloatTensor)`, *optional*, returned when `output_hidden_states=True`):
+        Hidden states of the encoder at the output of each layer plus its input.
+    attentions (`tuple(torch.FloatTensor)`, *optional*, returned when `output_attentions=True`):
+        Attention weights of each attention layer of the encoder.
     """
 
     audio_values: torch.FloatTensor | None = None
     audio_values_mask: torch.BoolTensor | None = None
     audio_codes: torch.LongTensor | None = None
     audio_codes_mask: torch.BoolTensor | None = None
+    hidden_states: tuple[torch.FloatTensor, ...] | None = None
+    attentions: tuple[torch.FloatTensor, ...] | None = None
 
 
-class LiquidCodecEncoderEmbedder(nn.Module):
+class LiquidCodecEncoderSubsampler(nn.Module):
     def __init__(self, config: LiquidCodecEncoderConfig):
         super().__init__()
         # 3 features per frequency bin: log-magnitude, cos(phase), sin(phase)
-        self.in_proj = nn.Conv1d(3 * (config.n_fft // 2 + 1), config.embedder_hidden_size, kernel_size=1)
+        self.in_proj = nn.Conv1d(3 * (config.n_fft // 2 + 1), config.subsampling_conv_channels, kernel_size=1)
         # causal: left-pad 2, right padding cut
-        self.conv = nn.Conv1d(config.embedder_hidden_size, config.embedder_hidden_size, kernel_size=3, padding=2)
-        self.out_proj = nn.Conv1d(
-            config.embedder_hidden_size, config.hidden_size, kernel_size=config.frame_stack, stride=config.frame_stack
+        self.conv = nn.Conv1d(
+            config.subsampling_conv_channels, config.subsampling_conv_channels, kernel_size=3, padding=2
         )
-        self.act = ACT2FN[config.embedder_hidden_act]
+        self.out_proj = nn.Conv1d(
+            config.subsampling_conv_channels,
+            config.hidden_size,
+            kernel_size=config.subsampling_factor,
+            stride=config.subsampling_factor,
+        )
+        self.act = ACT2FN["silu"]
 
     def forward(self, input_features: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.act(self.in_proj(input_features))
-        hidden_states = self.act(self.conv(hidden_states)[:, :, : hidden_states.shape[-1]])
-        return self.out_proj(hidden_states).transpose(1, 2)
+        hidden_states = self.in_proj(input_features)
+        hidden_states = self.act(hidden_states)
+
+        # causal: drop the right padding
+        num_frames = hidden_states.shape[-1]
+        hidden_states = self.conv(hidden_states)[:, :, :num_frames]
+        hidden_states = self.act(hidden_states)
+
+        hidden_states = self.out_proj(hidden_states)
+        return hidden_states.transpose(1, 2)
+
+
+class LiquidCodecDecoderUpsampler(nn.Module):
+    def __init__(self, config: LiquidCodecDecoderConfig):
+        super().__init__()
+        self.upsampling_factor = config.upsampling_factor
+        self.proj = nn.Linear(config.quantization_dim, config.hidden_size)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.proj(hidden_states)
+        hidden_states = hidden_states.transpose(1, 2)
+        hidden_states = F.interpolate(hidden_states, scale_factor=self.upsampling_factor, mode="nearest-exact")
+        return hidden_states.transpose(1, 2)
 
 
 class LiquidCodecFiniteScalarQuantization(nn.Module):
@@ -280,166 +267,210 @@ class LiquidCodecFiniteScalarQuantization(nn.Module):
 class LiquidCodecQuantizer(nn.Module):
     def __init__(self, config: LiquidCodecConfig):
         super().__init__()
-        self.num_codebooks = config.num_quantizers
+        self.num_codebooks = config.num_codebooks
         self.codebook_dim = len(config.quantization_levels)
 
         self.quantizer = LiquidCodecFiniteScalarQuantization(config)
-        self.project_in = nn.Linear(config.quantization_dim, self.num_codebooks * self.codebook_dim)
-        self.project_out = nn.Linear(self.num_codebooks * self.codebook_dim, config.quantization_dim)
-
-    def _to_weight_device(self, tensor: torch.Tensor) -> torch.Tensor:
-        # not `forward`: no `device_map` hook moves the inputs; an offloaded weight is on `meta` until its hook runs
-        weight = self.project_in.weight
-        device = weight.device if weight.device.type != "meta" else tensor.device
-        return tensor.to(device, weight.dtype) if tensor.is_floating_point() else tensor.to(device)
 
     def encode(self, latents: torch.Tensor) -> torch.Tensor:
-        latents = self.project_in(self._to_weight_device(latents.movedim(1, -1)).contiguous())
+        batch_size, _, num_frames = latents.shape
+        latents = latents.transpose(1, 2).reshape(batch_size, num_frames, self.num_codebooks, self.codebook_dim)
+        _, audio_codes = self.quantizer(latents)
+        return audio_codes.transpose(1, 2).long()
 
-        _, indices = self.quantizer(latents.reshape(*latents.shape[:-1], self.num_codebooks, self.codebook_dim))
-        return indices.long().transpose(1, 2)
+    def decode(self, audio_codes: torch.Tensor) -> torch.Tensor:
+        batch_size, _, num_frames = audio_codes.shape
+        # from the integer levels, not the `codebook` buffer: half precision rounds it
+        latents = self.quantizer._indices_to_codes(audio_codes.transpose(1, 2))
+        latents = latents.reshape(batch_size, num_frames, self.num_codebooks * self.codebook_dim)
+        return latents.transpose(1, 2)
 
-    def decode(self, codes: torch.Tensor) -> torch.Tensor:
-        # from integer levels: half precision rounds the `codebook` buffer
-        codes = self._to_weight_device(codes)
-        latents = self.quantizer._indices_to_codes(codes.transpose(1, 2)).to(self.project_out.weight.dtype)
-        latents = latents.reshape(*latents.shape[:-2], self.num_codebooks * self.codebook_dim)
 
-        return self.project_out(latents).movedim(-1, 1)
+class LiquidCodecISTFTCache:
+    """
+    Streaming cache of [`LiquidCodecISTFTHead`].
+
+    With the default `n_fft = 1280`, `hop_length = 320`, `upsampling_factor = 6`, in samples:
+
+        codec frame = upsampling_factor * hop_length = 1920
+        cache       = n_fft - hop_length             = 960
+        pad         = (n_fft - hop_length) // 2      = 480
+        first emit  = codec frame - pad              = 1440
+
+        codec frames      ├──── codec frame 0 ────┼──── codec frame 1 ────┼──── codec frame 2 ────┤
+        spec frames       0   1   2   3   4   5   6   7   8   9   10  11  12  13  14  15  16  17  18  19
+        chunk 0     ├──────── windows of frames 0-5 ────┤
+        chunk 1                             ├─────── windows of frames 6-11 ────┤
+        chunk 2                                                     ├─────── windows of frames 12-17 ───┤
+
+        update 0    ├─pad─┼─── emit 1440 ───┼ cache 960 ┤
+        update 1                            ├────── emit 1920 ──────┼ cache 960 ┤
+        update 2                                                    ├────── emit 1920 ──────┼ cache 960 ┤
+                                                                                                         ...
+        flush (last cache)                                                                                ├─480─┼─pad─┤
+
+    Per-chunk ISTFT: normalized by the chunk's own envelope (sum of its squared windows). Crossfade over the overlap
+    restores the full one, as non-streaming:
+
+        fade_out = tail_envelope / (tail_envelope + head_envelope)    tail: previous chunk's last 960 samples (cache)
+        fade_in  = head_envelope / (tail_envelope + head_envelope)    head: new chunk's first 960 samples
+        emitted  = overlap_samples * fade_out + head * fade_in
+    """
+
+    def __init__(self, config: LiquidCodecDecoderConfig):
+        self.num_overlap_samples = config.n_fft - config.hop_length
+        self.num_padding_samples = self.num_overlap_samples // 2
+
+        # even: same padding at both ends. At most a chunk (one codec frame): only consecutive chunks overlap
+        num_chunk_samples = config.upsampling_factor * config.hop_length
+        if not 0 < self.num_overlap_samples <= num_chunk_samples or self.num_overlap_samples % 2:
+            raise ValueError(
+                "Streaming needs `n_fft - hop_length` to be even and in `(0, upsampling_factor * hop_length]`, got "
+                f"`n_fft={config.n_fft}`, `hop_length={config.hop_length}` and "
+                f"`upsampling_factor={config.upsampling_factor}`."
+            )
+
+        # window envelope of the frames reaching into the overlap: a chunk's first ones cover its head, its last ones
+        # its tail
+        squared_window = torch.hann_window(config.n_fft).square()
+        num_frames = math.ceil(self.num_overlap_samples / config.hop_length)
+        window_envelope = F.fold(
+            squared_window[None, :, None].expand(1, -1, num_frames),
+            output_size=(1, (num_frames - 1) * config.hop_length + config.n_fft),
+            kernel_size=(1, config.n_fft),
+            stride=(1, config.hop_length),
+        )[0, 0, 0]
+        head_envelope = window_envelope[: self.num_overlap_samples]
+        tail_envelope = window_envelope[-self.num_overlap_samples :]
+        # each from its own envelope: `1 - fade_out` loses its smallest values to float32 rounding
+        self.fade_out = tail_envelope / (tail_envelope + head_envelope)
+        self.fade_in = head_envelope / (tail_envelope + head_envelope)
+
+        # allocated on the first chunk: batch size, device and dtype are those of the stream
+        self.overlap_samples: torch.Tensor | None = None
+        self.is_initialized = False
+
+    def lazy_initialization(self, audio: torch.Tensor):
+        self.overlap_samples = audio.new_zeros(audio.shape[0], self.num_overlap_samples)
+        self.fade_out = self.fade_out.to(audio)
+        self.fade_in = self.fade_in.to(audio)
+
+        if not is_torchdynamo_compiling():
+            torch._dynamo.mark_static_address(self.overlap_samples)
+
+        self.is_initialized = True
+
+    def update(self, audio: torch.Tensor) -> torch.Tensor:
+        """
+        Crossfades the cached samples with the start of a chunk, then caches its last ones. Returns the samples no
+        later chunk overlaps.
+        """
+        if self.is_initialized:
+            start = audio[:, : self.num_overlap_samples] * self.fade_in + self.overlap_samples * self.fade_out
+            audio = torch.cat([start, audio[:, self.num_overlap_samples :]], dim=1)
+        else:
+            self.lazy_initialization(audio)
+            # frames centred on hops: the stream starts `num_padding_samples` in
+            audio = audio[:, self.num_padding_samples :]
+
+        self.overlap_samples.copy_(audio[:, -self.num_overlap_samples :])
+        return audio[:, : -self.num_overlap_samples]
+
+    def flush(self) -> "LiquidCodecDecoderOutput":
+        """Ends the stream: last samples, up to the padding, then resets the cache."""
+        if not self.is_initialized:
+            raise ValueError("Nothing to flush: no chunk was decoded since the cache was created or last flushed.")
+
+        audio = self.overlap_samples[:, : self.num_padding_samples]
+
+        self.reset()
+        return LiquidCodecDecoderOutput(audio_values=audio)
+
+    def reset(self):
+        self.overlap_samples = None
+        self.is_initialized = False
 
 
 class LiquidCodecISTFTHead(nn.Module):
     """
-    Head for converting decoder outputs to waveform via STFT projection and ISTFT.
+    Vocos-style ISTFT head: hidden states -> spectrogram (magnitude + phase) -> istft -> audio
 
-    Uses custom "same" padding ISTFT from Vocos:
-    https://github.com/gemelo-ai/vocos/blob/c859e3b7b534f3776a357983029d34170ddd6fc3/vocos/spectral_ops.py#L47
+    We cannot use `torch.istft` because we need frames centred on hops: T frames <-> T * hop_length samples,
+    so a token (a fixed number of frames, here 3) is a fixed number of samples.
+
+        hops    -2    -1     0     1     2     3     4     5     6     7     8
+        audio                ├────────────── audio ──────────────┤
+
+        torch.stft / torch.istft (center=True): pad n_fft // 2 per end
+        padded   ├─── pad ───┼────────────── audio ──────────────┼─── pad ───┤
+        frames            ├─ 0 ─┼─ 1 ─┼─ 2 ─┼─ 3 ─┼─ 4 ─┼─ 5 ─┼─ 6 ─┤   7 frames, centred on hop boundaries
+        tokens            ├──── token A ────┼──── token B ────┼─ ? ─┤   ✗ frame 6 in no token
+
+        ours: pad (n_fft - hop_length) // 2 per end
+        padded      ├─ pad ──┼────────────── audio ──────────────┼─ pad ──┤
+        frames               ├─ 0 ─┼─ 1 ─┼─ 2 ─┼─ 3 ─┼─ 4 ─┼─ 5 ─┤   6 frames, centred on hops
+        tokens               ├──── token A ────┼──── token B ────┤   ✓ 3 hops per token
     """
 
-    def __init__(self, config: LiquidCodecDecoderConfig):
+    def __init__(self, config: LiquidCodecConfig):
         super().__init__()
-        self.linear = nn.Linear(config.hidden_size, config.n_fft + 2)
         self.n_fft = config.n_fft
         self.hop_length = config.hop_length
-        self.padding = (self.n_fft - self.hop_length) // 2
+
         window = torch.hann_window(config.n_fft, dtype=torch.float32)
-        self.window = nn.Buffer(window)
+        self.window = nn.Buffer(window, persistent=False)
+        self.linear = nn.Linear(config.hidden_size, 2 * (config.n_fft // 2 + 1))
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        frames_mask: torch.Tensor | None = None,
-        overlap_add_cache: LiquidCodecOverlapAddCache | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        stft_pred = self.linear(hidden_states)
-        # Keep the frequency axis last for `torch.polar` compatibility with torch.compile
-        magnitude, phase = stft_pred.chunk(2, dim=-1)
-        # Cast to float32: complex exponential and irfft are not supported for fp16 (ComplexHalf)
-        magnitude = magnitude.float()
-        phase = phase.float()
-        # no clamp, unlike Xcodec2
-        magnitude = torch.exp(magnitude)
-        spectrogram_complex = torch.polar(magnitude, phase)
+        mask: torch.Tensor | None = None,
+        istft_cache: LiquidCodecISTFTCache | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # float32: polar/irfft don't support ComplexHalf. No clamp, unlike Xcodec2
+        magnitude, phase = self.linear(hidden_states).float().chunk(2, dim=-1)
+        spectrogram = torch.polar(magnitude.exp(), phase)
 
-        # Back to audio (ISTFT with manual "same" padding: torch.istft lacks a native same-padding mode,
-        # so we use irfft + fold with explicit pre-computed padding to replicate it)
-        time_frames = torch.fft.irfft(spectrogram_complex, self.n_fft, dim=-1, norm="backward").transpose(1, 2)
-        time_frames = time_frames * self.window[None, :, None]
-        num_frames = spectrogram_complex.shape[1]
+        # per clip: own frames, own window envelope, as alone. Streaming: the cache trims the stream's edges
+        audio = self._istft(spectrogram, padding=istft_cache is None, mask=mask)
+        if istft_cache is not None:
+            audio = istft_cache.update(audio)
 
-        # per clip: own frames, own window envelope, as alone
-        has_mask = frames_mask is not None
-        if frames_mask is None:
-            frames_mask = self.window.new_ones((time_frames.shape[0], num_frames))
-        frames_mask = frames_mask.to(time_frames)
+        if mask is None:
+            return audio, None
+
         # a frame owns the `hop_length` samples at the center of its window
-        samples_mask = F.pad(frames_mask.bool().repeat_interleave(self.hop_length, dim=-1), (self.padding,) * 2)
-        frames_mask = frames_mask[:, None, :]
-        output_size = (num_frames - 1) * self.hop_length + self.n_fft
-        audio = F.fold(
-            time_frames * frames_mask,
-            output_size=(1, output_size),
-            kernel_size=(1, self.n_fft),
-            stride=(1, self.hop_length),
-        )[:, 0, 0]
+        samples_mask = mask.bool().repeat_interleave(self.hop_length, dim=-1)
+        return audio * samples_mask, samples_mask
 
-        # Normalize
-        window_envelope = F.fold(
-            self.window.square()[None, :, None] * frames_mask,
-            output_size=(1, output_size),
-            kernel_size=(1, self.n_fft),
-            stride=(1, self.hop_length),
-        )[:, 0, 0]
-
-        if overlap_add_cache is None:
-            audio = audio[:, self.padding : -self.padding]
-            window_envelope = window_envelope[:, self.padding : -self.padding]
-            samples_mask = samples_mask[:, self.padding : -self.padding]
-        else:
-            audio, window_envelope, samples_mask = overlap_add_cache.update(
-                audio, window_envelope, samples_mask, has_mask=has_mask
-            )
-
-        return LiquidCodecOverlapAddCache.normalize(audio, window_envelope, samples_mask), samples_mask
-
-
-class LiquidCodecRotaryEmbedding(nn.Module):
-    def __init__(self, config: LiquidCodecConfig, device=None):
-        super().__init__()
-        self.max_seq_len_cached = config.max_position_embeddings
-        self.original_max_seq_len = config.max_position_embeddings
-        self.config = config
-        # diff -> only the attention layer types have a RoPE entry, `conv` layers have none
-        self.layer_types = [layer_type for layer_type in config._rope_type_labels if layer_type in config.layer_types]
-        self.rope_type = {}
-        for layer_type in self.layer_types:
-            self.rope_type[layer_type] = config.rope_parameters[layer_type]["rope_type"]
-            rope_init_fn: Callable = self.compute_default_rope_parameters
-            if self.rope_type[layer_type] != "default":
-                rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, device, layer_type=layer_type)
-            setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
-            setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
-            setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
-
-    @staticmethod
-    def compute_default_rope_parameters(
-        config: LiquidCodecConfig, device=None, layer_type: str | None = None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
+    # TODO: @eustlb, we might want to standardize this in audio_utils
+    def _istft(
+        self, spectrogram: torch.Tensor, padding: bool = True, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """
-        Computes the inverse frequencies according to the original RoPE implementation
-        Args:
-            config ([`~transformers.PreTrainedConfig`]):
-                The model configuration.
-            layer_type (`str`):
-                The current layer type if the model has different RoPE parameters per type.
-                Should not be used unless `config.layer_types is not None`
-
-        Returns:
-            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
-            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        Inverse STFT of `spectrogram` (`(batch_size, num_frames, n_fft // 2 + 1)`). With `padding`, frames are
+        centred on hops: `num_frames * hop_length` samples; without, the edges are kept, for a stream chunk. With
+        `mask`, masked frames are left out: each signal as if alone.
         """
-        # For backward compatibility standardize the `rope_parameters_dict` if it uses old format
-        base = config.rope_parameters[layer_type]["rope_theta"]
-        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+        time_frames = torch.fft.irfft(spectrogram, self.n_fft, dim=-1, norm="backward") * self.window
+        window_envelope = self.window.square().expand_as(time_frames)
+        if mask is not None:
+            mask = mask[..., None].to(time_frames.dtype)
+            time_frames = time_frames * mask
+            window_envelope = window_envelope * mask
 
-        attention_factor = 1.0  # Unused in this type of RoPE
-        # Compute the inverse frequencies
-        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        frames = torch.cat([time_frames, window_envelope]).transpose(1, 2)
+        output_size = (spectrogram.shape[1] - 1) * self.hop_length + self.n_fft
+        overlap_added = F.fold(
+            frames, output_size=(1, output_size), kernel_size=(1, self.n_fft), stride=(1, self.hop_length)
+        )[:, 0, 0]
+        # frames centred on hops: trim `(n_fft - hop_length) // 2` samples at each end, `num_frames * hop_length` left
+        num_padding_samples = (self.n_fft - self.hop_length) // 2 if padding else 0
+        overlap_added = overlap_added[:, num_padding_samples : output_size - num_padding_samples]
+        audio, window_envelope = overlap_added.chunk(2)
 
-    @dynamic_rope_update
-    def forward(self, x, position_ids, layer_type):
-        inv_freq = getattr(self, f"{layer_type}_inv_freq")
-        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
-
-        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
-        emb = torch.cat((freqs, freqs), dim=-1)
-        cos = emb.cos() * attention_scaling
-        sin = emb.sin() * attention_scaling
-
-        # diff -> as the original: cos / sin rounded to the model dtype, rotation in float32
-        return cos.to(x.dtype).float(), sin.to(x.dtype).float()
+        # Clamp as in Vocos: https://github.com/gemelo-ai/vocos/blob/c859e3b7b534f3776a357983029d34170ddd6fc3/vocos/spectral_ops.py#L78
+        return audio / window_envelope.clamp(min=1e-11)
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -463,6 +494,65 @@ class LiquidCodecRMSNorm(nn.Module):
         return f"{tuple(self.weight.shape)}, eps={self.variance_epsilon}"
 
 
+class LiquidCodecRotaryEmbedding(nn.Module):
+    def __init__(self, config: LiquidCodecConfig):
+        super().__init__()
+        self.max_seq_len_cached = config.max_position_embeddings
+        self.original_max_seq_len = config.max_position_embeddings
+        self.config = config
+        # diff -> only the attention layer types have a RoPE entry, `conv` layers have none
+        self.layer_types = [layer_type for layer_type in config._rope_type_labels if layer_type in config.layer_types]
+        self.rope_type = {}
+        for layer_type in self.layer_types:
+            self.rope_type[layer_type] = config.rope_parameters[layer_type]["rope_type"]
+            rope_init_fn: Callable = self.compute_default_rope_parameters
+            if self.rope_type[layer_type] != "default":
+                rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(config, layer_type=layer_type)
+            setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
+            setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
+            setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
+
+    @staticmethod
+    def compute_default_rope_parameters(
+        config: LiquidCodecConfig, layer_type: str | None = None, **kwargs
+    ) -> tuple[torch.Tensor, float]:
+        """
+        Computes the inverse frequencies according to the original RoPE implementation
+        Args:
+            config ([`~transformers.PreTrainedConfig`]):
+                The model configuration.
+            layer_type (`str`):
+                The current layer type if the model has different RoPE parameters per type.
+                Should not be used unless `config.layer_types is not None`
+
+        Returns:
+            Tuple of (`torch.Tensor`, `float`), containing the inverse frequencies for the RoPE embeddings and the
+            post-processing scaling factor applied to the computed cos/sin (unused in this type of RoPE).
+        """
+        # For backward compatibility standardize the `rope_parameters_dict` if it uses old format
+        base = config.rope_parameters[layer_type]["rope_theta"]
+        dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+
+        attention_factor = 1.0  # Unused in this type of RoPE
+        # Compute the inverse frequencies
+        inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+        return inv_freq, attention_factor
+
+    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
+    def forward(self, x, position_ids, layer_type):
+        # diff -> returns cos/sin in fp32 without casting to `x.dtype`
+        inv_freq = getattr(self, f"{layer_type}_inv_freq")
+        attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
+
+        freqs = position_ids[..., None].float() * inv_freq.to(device=x.device, dtype=torch.float)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos() * attention_scaling
+        sin = emb.sin() * attention_scaling
+
+        return cos, sin
+
+
 class LiquidCodecMLP(nn.Module):
     def __init__(self, config: LiquidCodecConfig, intermediate_size: int | None = None):
         super().__init__()
@@ -483,7 +573,6 @@ def rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
-@use_kernel_forward_from_hub("rotary_pos_emb")
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     """Applies Rotary Position Embedding to the query and key tensors.
 
@@ -666,10 +755,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -677,13 +767,68 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
     return out.to(hidden_states.dtype)
 
 
-@use_kernelized_func([causal_conv1d_update, causal_conv1d_fn])
+@use_kernel_forward_from_hub("causal_conv1d_forward")
+def causal_conv1d_forward(
+    conv1d: nn.Conv1d,
+    hidden_states: torch.Tensor,
+    cache: Cache | None,
+    layer_idx: int,
+    activation: str | None = None,
+    state_idx: int = 0,
+    **kwargs,
+) -> torch.Tensor:
+    """
+    Causal depthwise convolution of a linear attention layer, reading and updating its conv state in `cache`.
+    Layers list it in `use_kernelized_func`, so that `kernelize` can replace it, e.g. with a runtime that manages
+    the conv state itself.
+
+    Args:
+        conv1d (`nn.Conv1d`):
+            The depthwise convolution, whose weights and kernel size are used.
+        hidden_states (`torch.Tensor` of shape `(batch_size, channels, seq_len)`):
+            The input to the convolution.
+        cache (`Cache`, *optional*):
+            The cache holding the conv state, updated in place.
+        layer_idx (`int`):
+            The index of the layer in `cache`.
+        activation (`str`, *optional*):
+            The activation applied to the output of the convolution.
+        state_idx (`int`, *optional*, defaults to 0):
+            Which of the layer's conv states to use.
+        kwargs:
+            Passed to the convolution kernel.
+
+    Returns:
+        `torch.Tensor` of shape `(batch_size, channels, seq_len)`: The output of the convolution.
+    """
+    seq_len = hidden_states.shape[-1]
+    conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx) if cache is not None else None
+    weight = conv1d.weight.squeeze(1)
+
+    # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
+    if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
+        return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
+
+    if cache is not None:
+        hidden_states = cache.update_conv_state(
+            hidden_states, layer_idx, state_idx=state_idx, conv_kernel_size=conv1d.kernel_size[0]
+        )
+    hidden_states = causal_conv1d_fn(hidden_states, weight, conv1d.bias, activation=activation, **kwargs)
+    # Drop the previous states prepended by the cache
+    if cache is not None:
+        hidden_states = hidden_states[:, :, -seq_len:]
+    return hidden_states
+
+
+@use_kernelized_func([causal_conv1d_update, causal_conv1d_forward, causal_conv1d_fn])
 class LiquidCodecShortConv(nn.Module):
     def __init__(
         self,
@@ -718,34 +863,12 @@ class LiquidCodecShortConv(nn.Module):
         attention_mask: torch.Tensor | None = None,
         **kwargs,
     ):
-        seq_len = hidden_states.shape[1]
-
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
         BCx = self.in_proj(hidden_states).transpose(-1, -2)
         B, C, x = BCx.chunk(3, dim=-2)
         hidden_states = B * x
 
-        if cache is not None:
-            conv_state = cache.get_conv_state(self.layer_idx, state_idx=0)
-        else:
-            conv_state = None
-
-        if conv_state is not None and seq_len == 1 and not cache.is_recording_past(self.layer_idx):
-            # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
-            hidden_states = causal_conv1d_update(
-                hidden_states, conv_state, self.conv.weight.squeeze(1), self.conv.bias
-            )
-        else:
-            if cache is not None:
-                hidden_states = cache.update_conv_state(
-                    hidden_states, self.layer_idx, conv_kernel_size=self.conv_kernel_size
-                )
-
-            hidden_states = causal_conv1d_fn(hidden_states, self.conv.weight.squeeze(1), self.conv.bias, **kwargs)
-
-            # Drop the additional previous states
-            if cache is not None:
-                hidden_states = hidden_states[:, :, -seq_len:]
+        hidden_states = causal_conv1d_forward(self.conv, hidden_states, cache, self.layer_idx, **kwargs)
 
         y = C * hidden_states
         y = y.transpose(-1, -2).contiguous()
@@ -814,10 +937,10 @@ class LiquidCodecDecoderLayer(GradientCheckpointingLayer):
 @auto_docstring
 class LiquidCodecPreTrainedModel(PreTrainedModel):
     config: LiquidCodecConfig
-    base_model_prefix = "codec"
+    base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["LiquidCodecDecoderLayer"]
-    _supports_flash_attn = False
+    _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
 
@@ -829,8 +952,6 @@ class LiquidCodecPreTrainedModel(PreTrainedModel):
     }
     main_input_name = "input_features"
     input_modalities = "audio"
-    # the synthesis window loses precision in half precision
-    _keep_in_fp32_modules_strict = ["head.window"]
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -851,32 +972,17 @@ class LiquidCodecPreTrainedModel(PreTrainedModel):
             init.copy_(module.basis, basis)
             init.copy_(module.codebook, codebook)
 
-    @staticmethod
-    def _validate_right_padded_mask(mask: torch.Tensor, previous_mask: torch.Tensor | None = None):
-        # causal halves: only right padding leaves a clip as alone
-        if is_tracing(mask):
-            return
-        mask = mask.bool()
-        if previous_mask is not None:
-            mask = torch.cat([previous_mask.bool().to(mask.device), mask], dim=1)
-        if (mask[:, 1:] & ~mask[:, :-1]).any():
-            raise ValueError(
-                "The mask must be right-padded: the valid frames of each clip come first, and a clip that ended "
-                "does not resume in a later chunk of a stream."
-            )
-
 
 @auto_docstring(
     custom_intro="""
-    The Liquid Codec encoder.
+    The encoder half of Liquid Codec: embedder, LFM3 layers and output projections, from spectrogram to the continuous
+    latents of the FSQ quantizer.
     """
 )
 class LiquidCodecEncoderModel(LiquidCodecPreTrainedModel):
     """LFM2 model with a sliding-attention layer type; the mask and rotary embedding are built per layer type."""
 
     config: LiquidCodecEncoderConfig
-    base_model_prefix = "encoder"
-    _keys_to_ignore_on_load_unexpected = [r"^decoder\.", r"^quantizer\."]
 
     def __init__(self, config: LiquidCodecEncoderConfig):
         super().__init__(config)
@@ -886,13 +992,14 @@ class LiquidCodecEncoderModel(LiquidCodecPreTrainedModel):
         self.rotary_emb = LiquidCodecRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
         self.embedding_norm = LiquidCodecRMSNorm(config.hidden_size, eps=config.norm_eps)
-        self.embedder = LiquidCodecEncoderEmbedder(config)
+        self.subsampler = LiquidCodecEncoderSubsampler(config)
         self.output_proj = nn.Linear(config.hidden_size, config.quantization_dim)
+        self.quantizer_in_proj = nn.Linear(config.quantization_dim, config.num_codebooks * config.codebook_dim)
 
         # Initialize weights and apply final processing
         self.post_init()
 
-    @can_return_tuple
+    @capture_outputs
     @auto_docstring
     def forward(
         self,
@@ -906,9 +1013,11 @@ class LiquidCodecEncoderModel(LiquidCodecPreTrainedModel):
         input_features_mask (`torch.Tensor` of shape `(batch_size, num_frames)`, *optional*):
             Valid spectrogram frames of each clip (right-padded); returns `latents_mask`.
         """
-        hidden_states = self.embedder(input_features)
+        hidden_states = self.subsampler(input_features)
 
         position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device)[None]
+        # Padding needs no `attention_mask`: every layer is causal and the padding comes after the valid frames, so
+        # a valid frame never attends to a padded one.
         mask_kwargs = {
             "config": self.config,
             "inputs_embeds": hidden_states,
@@ -941,32 +1050,28 @@ class LiquidCodecEncoderModel(LiquidCodecPreTrainedModel):
             )
 
         hidden_states = self.embedding_norm(hidden_states)
-        latents = self.output_proj(hidden_states).transpose(1, 2)
+        hidden_states = self.output_proj(hidden_states)
+        latents = self.quantizer_in_proj(hidden_states)
+        latents = latents.transpose(1, 2)
 
         latents_mask = None
         if input_features_mask is not None:
-            self._validate_right_padded_mask(input_features_mask)
-            num_frames = input_features_mask.sum(-1, keepdim=True) // self.config.frame_stack
+            num_frames = input_features_mask.sum(-1, keepdim=True) // self.config.subsampling_factor
             latents_mask = torch.arange(latents.shape[-1], device=latents.device) < num_frames.to(latents.device)
 
         return LiquidCodecEncoderModelOutput(latents=latents, latents_mask=latents_mask)
 
-    def get_input_embeddings(self):
-        return None
-
 
 @auto_docstring(
     custom_intro="""
-    The Liquid Codec decoder.
+    The decoder half of Liquid Codec: input projection, upsampler, LFM3 layers and ISTFT head, from FSQ values to audio.
     """
 )
 class LiquidCodecDecoderModel(LiquidCodecPreTrainedModel):
     """LFM2 model with a sliding-attention layer type; the mask and rotary embedding are built per layer type."""
 
     config: LiquidCodecDecoderConfig
-    base_model_prefix = "decoder"
     main_input_name = "latents"
-    _keys_to_ignore_on_load_unexpected = [r"^encoder\.", r"^quantizer\."]
 
     def __init__(self, config: LiquidCodecDecoderConfig):
         super().__init__(config)
@@ -976,38 +1081,48 @@ class LiquidCodecDecoderModel(LiquidCodecPreTrainedModel):
         self.rotary_emb = LiquidCodecRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
         self.embedding_norm = LiquidCodecRMSNorm(config.hidden_size, eps=config.norm_eps)
-        self.input_proj = nn.Linear(config.quantization_dim, config.hidden_size)
+        self.quantizer_out_proj = nn.Linear(config.num_codebooks * config.codebook_dim, config.quantization_dim)
+        self.upsampler = LiquidCodecDecoderUpsampler(config)
         self.head = LiquidCodecISTFTHead(config)
 
         # Initialize weights and apply final processing
         self.post_init()
 
-    @can_return_tuple
+    @capture_outputs
     @auto_docstring
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         latents: torch.FloatTensor,
         latents_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
         cache: Cache | None = None,
-        overlap_add_cache: LiquidCodecOverlapAddCache | None = None,
+        istft_cache: LiquidCodecISTFTCache | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> LiquidCodecDecoderOutput:
         r"""
-        latents (`torch.FloatTensor` of shape `(batch_size, quantization_dim, num_frames)`):
-            Quantizer latents, one per codec frame.
+        latents (`torch.FloatTensor` of shape `(batch_size, num_codebooks * codebook_dim, num_frames)`):
+            FSQ values from the quantizer, one per codec frame.
         latents_mask (`torch.Tensor` of shape `(batch_size, num_frames)`, *optional*):
             Valid frames of each clip (right-padded): each clip decoded as alone; returns `audio_values_mask`.
-        overlap_add_cache ([`LiquidCodecOverlapAddCache`], *optional*):
-            Overlap-add cache from the previous chunk.
+        istft_cache ([`LiquidCodecISTFTCache`], *optional*):
+            ISTFT cache from the previous chunk.
         """
-        frame_stack = self.config.frame_stack
-        embeddings = self.input_proj(latents.transpose(1, 2).to(self.input_proj.weight.dtype))
-        embeddings = F.interpolate(embeddings.transpose(1, 2), scale_factor=frame_stack, mode="nearest-exact")
-        hidden_states = embeddings.transpose(1, 2)
+        if istft_cache is not None and latents_mask is not None:
+            raise ValueError(
+                "Streaming decodes one stream per batch row: a frames mask (`audio_codes_mask`) is not supported."
+            )
 
-        past_seen_tokens = cache.get_seq_length() if cache is not None else 0
-        position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device)[None] + past_seen_tokens
+        latents = latents.transpose(1, 2).to(self.quantizer_out_proj.weight.dtype)
+        hidden_states = self.quantizer_out_proj(latents)
+        hidden_states = self.upsampler(hidden_states)
+
+        if position_ids is None:
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device) + past_seen_tokens
+            position_ids = position_ids.unsqueeze(0)
+
+        # Padding needs no `attention_mask`: every layer is causal and the padding comes after the valid frames, so
+        # a valid frame never attends to a padded one.
         mask_kwargs = {
             "config": self.config,
             "inputs_embeds": hidden_states,
@@ -1029,7 +1144,6 @@ class LiquidCodecDecoderModel(LiquidCodecPreTrainedModel):
             for layer_type in self.rotary_emb.layer_types
         }
 
-        # causal: a clip never sees its right padding
         for i, layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             layer_type = self.config.layer_types[i]
             hidden_states = layer(
@@ -1043,29 +1157,17 @@ class LiquidCodecDecoderModel(LiquidCodecPreTrainedModel):
 
         hidden_states = self.embedding_norm(hidden_states)
 
-        # a clip ended in a previous chunk can't resume, mask or not
-        previous_mask = overlap_add_cache.mask if overlap_add_cache is not None else None
-        if latents_mask is not None or previous_mask is not None:
-            mask = latents_mask if latents_mask is not None else latents.new_ones(latents.shape[0], latents.shape[-1])
-            # the cached mask starts with the last frame of the previous chunk
-            self._validate_right_padded_mask(mask, previous_mask[:, :1] if previous_mask is not None else None)
-
-        frames_mask = None
+        mask = None
         if latents_mask is not None:
-            frames_mask = latents_mask.repeat_interleave(frame_stack, dim=-1)
-        audio_values, audio_values_mask = self.head(
-            hidden_states, frames_mask=frames_mask, overlap_add_cache=overlap_add_cache
-        )
+            mask = latents_mask.repeat_interleave(self.config.upsampling_factor, dim=-1)
+        audio_values, audio_values_mask = self.head(hidden_states, mask=mask, istft_cache=istft_cache)
 
         return LiquidCodecDecoderOutput(
             audio_values=audio_values,
-            audio_values_mask=audio_values_mask if latents_mask is not None else None,
+            audio_values_mask=audio_values_mask,
             decoder_cache=cache,
-            overlap_add_cache=overlap_add_cache,
+            istft_cache=istft_cache,
         )
-
-    def get_input_embeddings(self):
-        return None
 
 
 @auto_docstring(custom_intro="The Liquid Codec audio tokenizer.")
@@ -1094,18 +1196,30 @@ class LiquidCodecModel(LiquidCodecPreTrainedModel, PreTrainedAudioTokenizerBase)
             Spectrogram from [`LiquidCodecFeatureExtractor`].
         input_features_mask (`torch.Tensor` of shape `(batch_size, num_frames)`, *optional*):
             Valid spectrogram frames of each clip (right-padded); returns `audio_codes_mask`.
+
+        Encodes the spectrogram into discrete codes of shape `(batch_size, num_codebooks, num_frames)`: the latents of
+        [`LiquidCodecEncoderModel.forward`], quantized.
         """
         if self.encoder is None:
-            raise ValueError("Audio encoding was requested, but the codec was loaded without its encoder.")
+            raise ValueError(
+                "Audio encoding was requested, but the model was initialized without an encoder (`encoder_config=None`)."
+            )
 
-        encoder_outputs = self.encoder(input_features, input_features_mask=input_features_mask, **kwargs)
+        encoder_outputs = self.encoder(
+            input_features, input_features_mask=input_features_mask, return_dict=True, **kwargs
+        )
         audio_codes = self.quantizer.encode(encoder_outputs.latents)
 
         audio_codes_mask = encoder_outputs.latents_mask
         if audio_codes_mask is not None:
             audio_codes_mask = audio_codes_mask.to(audio_codes.device)
 
-        return LiquidCodecEncoderOutput(audio_codes=audio_codes, audio_codes_mask=audio_codes_mask)
+        return LiquidCodecEncoderOutput(
+            audio_codes=audio_codes,
+            audio_codes_mask=audio_codes_mask,
+            hidden_states=encoder_outputs.hidden_states,
+            attentions=encoder_outputs.attentions,
+        )
 
     @can_return_tuple
     @auto_docstring
@@ -1114,32 +1228,35 @@ class LiquidCodecModel(LiquidCodecPreTrainedModel, PreTrainedAudioTokenizerBase)
         audio_codes: torch.LongTensor,
         audio_codes_mask: torch.Tensor | None = None,
         decoder_cache: Cache | None = None,
-        overlap_add_cache: LiquidCodecOverlapAddCache | None = None,
+        istft_cache: LiquidCodecISTFTCache | None = None,
         use_streaming: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> LiquidCodecDecoderOutput:
         r"""
         audio_codes (`torch.LongTensor` of shape `(batch_size, num_codebooks, num_frames)`):
-            Codes to decode; `hop_length * frame_stack` samples per frame.
+            Codes to decode; `hop_length * upsampling_factor` samples per frame.
         audio_codes_mask (`torch.Tensor` of shape `(batch_size, num_frames)`, *optional*):
-            Valid frames of each clip (right-padded): each clip decoded as alone; returns `audio_values_mask`.
-            When streaming: the chunk's frames.
+            Valid frames of each clip (right-padded): each clip decoded as alone; returns `audio_values_mask`. Not
+            supported when streaming, which decodes one stream per batch row.
         decoder_cache (`Cache`, *optional*):
             Decoder cache from the previous chunk.
-        overlap_add_cache ([`LiquidCodecOverlapAddCache`], *optional*):
-            Overlap-add cache from the previous chunk.
+        istft_cache ([`LiquidCodecISTFTCache`], *optional*):
+            ISTFT cache from the previous chunk.
         use_streaming (`bool`, *optional*, defaults to `False`):
             Decode chunk by chunk: caches created on the first chunk, returned with each. Trailing samples stay
-            in `overlap_add_cache` until `overlap_add_cache.flush()`.
+            in `istft_cache` until `istft_cache.flush()`.
+
+        Decodes the codes into audio: the codes are dequantized into the latents of [`LiquidCodecDecoderModel.forward`].
         """
         if self.decoder is None:
-            raise ValueError("Audio decoding was requested, but the codec was loaded without its decoder.")
+            raise ValueError(
+                "Audio decoding was requested, but the model was initialized without a decoder (`decoder_config=None`)."
+            )
 
         if use_streaming and decoder_cache is None:
             decoder_cache = DynamicCache(config=self.config.decoder_config)
-        if use_streaming and overlap_add_cache is None:
-            decoder_config = self.config.decoder_config
-            overlap_add_cache = LiquidCodecOverlapAddCache(decoder_config.n_fft, decoder_config.hop_length)
+        if use_streaming and istft_cache is None:
+            istft_cache = LiquidCodecISTFTCache(config=self.config.decoder_config)
 
         latents = self.quantizer.decode(audio_codes)
 
@@ -1147,7 +1264,8 @@ class LiquidCodecModel(LiquidCodecPreTrainedModel, PreTrainedAudioTokenizerBase)
             latents,
             latents_mask=audio_codes_mask,
             cache=decoder_cache,
-            overlap_add_cache=overlap_add_cache,
+            istft_cache=istft_cache,
+            return_dict=True,
             **kwargs,
         )
 
@@ -1165,14 +1283,16 @@ class LiquidCodecModel(LiquidCodecPreTrainedModel, PreTrainedAudioTokenizerBase)
         input_features_mask (`torch.Tensor` of shape `(batch_size, num_frames)`, *optional*):
             Valid spectrogram frames of each clip (right-padded): each clip decoded as alone.
         """
-        encoded = self.encode(input_features, input_features_mask, **kwargs)
-        decoded = self.decode(encoded.audio_codes, encoded.audio_codes_mask, **kwargs)
+        encoded = self.encode(input_features, input_features_mask, return_dict=True, **kwargs)
+        decoded = self.decode(encoded.audio_codes, encoded.audio_codes_mask, return_dict=True)
 
         return LiquidCodecOutput(
             audio_values=decoded.audio_values,
             audio_values_mask=decoded.audio_values_mask,
             audio_codes=encoded.audio_codes,
             audio_codes_mask=encoded.audio_codes_mask,
+            hidden_states=encoded.hidden_states,
+            attentions=encoded.attentions,
         )
 
 
@@ -1180,6 +1300,6 @@ __all__ = [
     "LiquidCodecDecoderModel",
     "LiquidCodecEncoderModel",
     "LiquidCodecModel",
-    "LiquidCodecOverlapAddCache",
+    "LiquidCodecISTFTCache",
     "LiquidCodecPreTrainedModel",
 ]

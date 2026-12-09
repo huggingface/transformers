@@ -39,14 +39,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -469,11 +466,13 @@ class LlavaNextVideoForConditionalGenerationIntegrationTest(unittest.TestCase):
         # its own expected value separately. See https://github.com/pytorch/pytorch/issues/196886
         EXPECTED_BATCHED = Expectations(
             {
+                ("xpu", 5): "USER: \nWhy is this video funny? ASSISTANT: The humor in this video comes from the unexpected and somewhat comical situation of a young child reading a book while wearing a pair of glasses that are too large for her. The glasses are so large that they cover her eyes, making it",
                 ("cuda", (8, 6)): "USER: \nWhy is this video funny? ASSISTANT: The humor in this video comes from the unexpected and somewhat comical situation of a young child reading a book while wearing a pair of glasses that are too large for them. The glasses are so large that they cover the child's eyes",
             }
         ).get_expectation()  # fmt: skip
         EXPECTED_SINGLE = Expectations(
             {
+                ("xpu", 5): "USER: \nWhy is this video funny? ASSISTANT: The humor in this video comes from the unexpected and somewhat comical situation of a young child reading a book while another child is attempting to read the same book. The child who is reading the book seems to be struggling with the content, possibly due to",
                 ("cuda", (8, 6)): "USER: \nWhy is this video funny? ASSISTANT: The humor in this video comes from the unexpected and somewhat comical situation of a young child reading a book while another child is attempting to read the same book. The child who is reading the book seems to be struggling with the content, possibly due to",
             }
         ).get_expectation()  # fmt: skip
