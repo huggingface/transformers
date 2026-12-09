@@ -13,12 +13,14 @@
 # limitations under the License.
 """Testing suite for the PyTorch Inkling2 model."""
 
+import tempfile
 import unittest
 
 from parameterized import parameterized
 
 from transformers import (
     AutoProcessor,
+    BitsAndBytesConfig,
     DataCollatorWithFlattening,
     Inkling2Config,
     Inkling2TextConfig,
@@ -27,22 +29,24 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    require_bitsandbytes,
     require_causal_conv1d,
     require_deterministic_for_xpu,
     require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
+    require_torch_gpu,
     require_vision,
     slow,
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
     _test_eager_matches_batched_and_grouped_inference,
-    floats_tensor,
 )
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
@@ -194,6 +198,28 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     )
     def test_can_set_attention_dynamically_composite_model(self):
         pass
+
+    @require_bitsandbytes
+    @require_torch_gpu
+    def test_bnb_4bit_patch_embedding(self):
+        # A quantized patch embedding stores its weight as `uint8`: the pixels must reach it as floats, not truncated
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            Inkling2ForConditionalGeneration(config).save_pretrained(tmp_dir)
+            model = Inkling2ForConditionalGeneration.from_pretrained(
+                tmp_dir, quantization_config=BitsAndBytesConfig(load_in_4bit=True), device_map=torch_device
+            )
+
+        input_dtypes = []
+        for name, module in model.named_modules():
+            if name.endswith("embeddings.patch_embedding"):
+                module.register_forward_pre_hook(lambda module, args: input_dtypes.append(args[0].dtype))
+        with torch.no_grad():
+            model(**inputs_dict)
+
+        self.assertTrue(input_dtypes)
+        for input_dtype in input_dtypes:
+            self.assertTrue(input_dtype.is_floating_point)
 
 
 # Differences to the original checkpoint:

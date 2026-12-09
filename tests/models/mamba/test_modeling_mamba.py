@@ -22,10 +22,11 @@ from parameterized import parameterized
 from transformers import AutoTokenizer, MambaConfig, is_torch_available
 from transformers.testing_utils import require_torch, require_torch_greater_or_equal, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 

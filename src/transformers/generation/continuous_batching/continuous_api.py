@@ -1186,8 +1186,9 @@ class ContinuousBatchingManager:
     def _run_generation_loop(self, use_inference_mode: bool) -> None:
         """Main processing loop running in the background thread, in the caller's inference mode."""
         batch_processor = None
+        torch_cm = torch.inference_mode if use_inference_mode else torch.no_grad
 
-        with torch.inference_mode(use_inference_mode):
+        with torch_cm():
             # Everything is inside this try / except / finally block so we can handle critical errors gracefully
             try:
                 # Scope the device for the generation loop (thread-scoped)
