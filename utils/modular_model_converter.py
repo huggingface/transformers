@@ -123,10 +123,9 @@ def preserve_case_replace(text, patterns: dict, default_name: str):
 
         return new_pattern + next_char
 
-    # We do not rename inside URLs: a link to the original repo, paper or blog post must keep pointing to it. Splitting
-    # on a capturing group leaves the URLs at the odd indices
+    # We do not rename inside URLs: a link to the original repo, paper or blog post must keep pointing to it
     pieces = URL_REGEX.split(text)
-    return "".join(piece if i % 2 == 1 else compiled_regex.sub(replace, piece) for i, piece in enumerate(pieces))
+    return "".join(piece if piece.startswith("http") else compiled_regex.sub(replace, piece) for piece in pieces)
 
 
 def get_cased_name(lowercase_name: str) -> str:
@@ -220,10 +219,8 @@ DOCSTRING_NODE = m.SimpleStatementLine(
     ]
 )
 
-# A method that only raises, e.g. `raise AttributeError("Not needed for Gemma")`, which removes the parent's method.
-# We match on the node, not on its code, because the code also includes any blank lines or comments above the method
+# A method that only raises, e.g. `raise AttributeError("Not needed for Gemma")`, which removes the parent's method
 DELETED_METHOD_NODE = m.FunctionDef(
-    decorators=[],
     body=m.IndentedBlock(
         body=[
             m.SimpleStatementLine(
