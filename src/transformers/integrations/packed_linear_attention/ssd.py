@@ -90,11 +90,11 @@ def packed_ssd_scan_forward(
         g = chunk_local_cumsum(
             log_decay[None], chunk_size=chunk_size, scale=RCP_LN2, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
         )
-        key = B.repeat_interleave(num_heads // n_groups, dim=1, output_size=num_heads)
         value = x * dt[..., None].to(x.dtype)
         initial_state = recurrent_state[kwargs["read_index"]] if cache is not None else None
+        # The keys repeated over the heads are freed once the chunk states are computed
         states, final_state = chunk_fwd_h(
-            k=key[None],
+            k=B.repeat_interleave(num_heads // n_groups, dim=1, output_size=num_heads)[None],
             v=value[None],
             g=g,
             h0=initial_state,
@@ -117,6 +117,9 @@ def packed_ssd_scan_forward(
             chunk_size=chunk_size,
             chunk_indices=chunk_indices,
         )[0]
+        # The chunk states go before the final states are cast and written: 2 MiB per sequence on Granite-4.0-H-Small,
+        # which a prefill step with many requests adds to its peak
+        del states
         if cache is not None:
             recurrent_state.index_copy_(0, kwargs["write_index"].long(), final_state.to(recurrent_state.dtype))
 
