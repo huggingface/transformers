@@ -36,7 +36,17 @@ tokens into the language model.
 
 ## Usage
 
-Put one `<|image|>` in the prompt per image, in the order of `images`, where the model cards use `<|image_1|>`, `<|image_2|>`, ...
+> [!NOTE]
+> The model cards number the image placeholders (`<|image_1|>`, `<|image_2|>`, ...). With Transformers, write `<|image|>` for every image instead, in the same order as `images`.
+
+```python
+# Prompt from the model card
+prompt = "<|user|>\n<|image_1|>\n<|image_2|>\nWhat is different between these two images?<|end|>\n<|assistant|>\n"
+# The same prompt for Transformers
+prompt = "<|user|>\n<|image|>\n<|image|>\nWhat is different between these two images?<|end|>\n<|assistant|>\n"
+```
+
+A full example with one image:
 
 ```python
 from transformers import AutoModelForImageTextToText, AutoProcessor
