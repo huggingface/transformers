@@ -14,7 +14,7 @@
 
 import copy
 import unittest
-from unittest.mock import patch
+from contextlib import contextmanager
 
 import pytest
 from packaging import version
@@ -1532,49 +1532,77 @@ class CacheHardIntegrationTest(unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(model_repo)
         inputs = tokenizer(["The quick brown fox jumps over the lazy dog"], return_tensors="pt").to(torch_device)
         generation_kwargs = {"max_new_tokens": 3, "do_sample": False, "cache_implementation": "static"}
+        batch_size, seq_len = inputs.input_ids.shape
+
+        @contextmanager
+        def monitor_early_init():
+            original = Cache.early_initialization
+            COUNTER = [0]
+            CALL_KWARGS = {}
+
+            def _new_early_init(*args, **kwargs):
+                COUNTER[0] += 1
+                CALL_KWARGS.update(kwargs.copy())
+                original(*args, **kwargs)
+
+            try:
+                Cache.early_initialization = _new_early_init
+                yield COUNTER, CALL_KWARGS
+            finally:
+                Cache.early_initialization = original
 
         # Without chunked prefill, the static cache is left to lazily initialize on the (eager) prefill.
-        with patch.object(Cache, "early_initialization", autospec=True) as eager_init:
+        with monitor_early_init() as (call_count, call_kwargs):
             model.generate(**inputs, **generation_kwargs)
-        eager_init.assert_not_called()
+        self.assertEqual(call_count[0], 0)
 
-        # Drop the (now initialized) cache so the chunked-prefill call re-allocates and initializes a fresh one.
-        model._cache = None
         # With chunked prefill, `generate` must initialize the static cache itself, before the prefill runs.
         prefill_chunk_size = max(inputs.input_ids.shape[-1] // 2, 1)
-        with patch.object(Cache, "early_initialization", autospec=True, wraps=Cache.early_initialization) as init:
+        with monitor_early_init() as (call_count, call_kwargs):
             model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        init.assert_called_once()
+        self.assertEqual(call_count[0], 1)
 
-        # Under TP, eager init is still used but the head count is sharded by `_tp_size` (one device per rank).
+        # # Under TP, eager init is still used but the head count is sharded by `_tp_size` (one device per rank).
         tc = model.config.get_text_config(decoder=True)
         num_kv_heads = getattr(tc, "num_key_value_heads", None) or tc.num_attention_heads
-        model._cache = None
         model._tp_size = num_kv_heads  # divides evenly -> 1 head per rank
-        with patch.object(Cache, "early_initialization", autospec=True) as tp_init:
-            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        tp_init.assert_called_once()
-        self.assertEqual(tp_init.call_args.kwargs["num_heads"], 1)
+        with monitor_early_init() as (call_count, call_kwargs):
+            # We cannot actually call `generate` with TP here without crashing, so just call up to the cache's preparation
+            generation_config = GenerationConfig(
+                prefill_chunk_size=prefill_chunk_size,
+                num_return_sequences=batch_size,
+                num_beams=0,
+                **generation_kwargs,
+            )
+            _ = model._prepare_cache_for_generation(generation_config, {}, None, batch_size, seq_len + 3)
+        self.assertEqual(call_count[0], 1)
+        self.assertEqual(call_kwargs["num_heads"], 1)
 
         # A plan that leaves the key projection unsharded keeps every head on each rank.
         tp_plan = model._tp_plan
         for plan in ({}, {"model.layers.*.self_attn.k_proj": "colwise_gather_output"}):
-            model._cache = None
             model._tp_plan = plan
-            with patch.object(Cache, "early_initialization", autospec=True) as tp_init:
-                model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-            tp_init.assert_called_once()
-            self.assertEqual(tp_init.call_args.kwargs["num_heads"], num_kv_heads)
+            with monitor_early_init() as (call_count, call_kwargs):
+                # We cannot actually call `generate` with TP here without crashing, so just call up to the cache's preparation
+                generation_config = GenerationConfig(
+                    prefill_chunk_size=prefill_chunk_size,
+                    num_return_sequences=batch_size,
+                    num_beams=0,
+                    **generation_kwargs,
+                )
+                _ = model._prepare_cache_for_generation(
+                    generation_config, {}, None, inputs.input_ids.shape[0], inputs.input_ids.shape[-1] + 3
+                )
+            self.assertEqual(call_count[0], 1)
+            self.assertEqual(call_kwargs["num_heads"], num_kv_heads)
         model._tp_plan = tp_plan
         model._tp_size = None
 
         # A multi-device `device_map` (single `model.device` can't cover all layers) skips eager init -> lazy.
-        model._cache = None
         model.hf_device_map = {"a": 0, "b": 1}
-        with patch.object(Cache, "early_initialization", autospec=True) as md_init:
-            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
-        md_init.assert_not_called()
-        del model.hf_device_map
+        with monitor_early_init() as (call_count, call_kwargs):
+            model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size, disable_compile=True)
+        self.assertEqual(call_count[0], 0)
 
     @require_torch_multi_accelerator
     @slow
