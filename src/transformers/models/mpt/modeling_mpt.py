@@ -42,23 +42,21 @@ from .configuration_mpt import MptConfig
 logger = logging.get_logger(__name__)
 
 
-def build_mpt_alibi_tensor(num_heads, sequence_length, alibi_bias_max=8, device=None):
+def build_mpt_alibi_tensor(
+    attention_mask: torch.Tensor, num_heads: int, dtype: torch.dtype, alibi_bias_max: int = 8
+) -> torch.Tensor:
     r"""
-    Link to paper: https://huggingface.co/papers/2108.12409 - Alibi tensor is not causal as the original paper mentions, it
-    relies on a translation invariance of softmax for quick implementation. This implementation has been copied from
-    the alibi implementation of MPT source code that led to slightly different results than the Bloom alibi:
+    Link to paper: https://huggingface.co/papers/2108.12409 - The slopes follow the alibi implementation of MPT source
+    code, which leads to slightly different results than the Bloom alibi:
     https://huggingface.co/mosaicml/mpt-7b/blob/main/attention.py#L292
+
+    Unlike Falcon, the bias is relative to each query, (key - query) * slope, instead of key * slope. Softmax ignores
+    this per-row shift, and the nearest keys keep small biases that stay exact in half precision. A query's position
+    is the last key it attends to in the 4D `attention_mask`.
     """
-    alibi = torch.arange(1 - sequence_length, 1, dtype=torch.int32, device=device).view(1, 1, 1, sequence_length)
-    slopes = get_mpt_alibi_slopes(num_heads, alibi_bias_max, device).view(1, num_heads, 1, 1)
-    alibi = alibi * slopes
-    return alibi.squeeze(0)
-
-
-def get_mpt_alibi_slopes(num_heads, alibi_bias_max=8, device=None):
     num_heads_power_of_2 = 2 ** math.ceil(math.log2(num_heads))
 
-    base = torch.arange(1, num_heads_power_of_2 + 1, dtype=torch.int64, device=device).float()
+    base = torch.arange(1, num_heads_power_of_2 + 1, dtype=torch.int64, device=attention_mask.device).float()
     base = base * (alibi_bias_max / num_heads_power_of_2)
 
     slopes = 1.0 / torch.pow(2, base)
@@ -66,7 +64,10 @@ def get_mpt_alibi_slopes(num_heads, alibi_bias_max=8, device=None):
     if num_heads_power_of_2 != num_heads:
         slopes = torch.concat([slopes[1::2], slopes[::2]])[:num_heads]
 
-    return slopes
+    key_positions = torch.arange(attention_mask.shape[-1], device=attention_mask.device)
+    query_positions = torch.where(attention_mask < -1, 0, key_positions).amax(dim=-1, keepdim=True)
+    alibi = (key_positions - query_positions) * slopes.view(1, num_heads, 1, 1)
+    return alibi.to(dtype)
 
 
 # Copied from transformers.models.siglip.modeling_siglip.eager_attention_forward
@@ -269,8 +270,10 @@ class MptModel(MptPreTrainedModel):
     def get_input_embeddings(self):
         return self.wte
 
-    def build_mpt_alibi_tensor(self, num_heads, sequence_length, alibi_bias_max=8, device=None):
-        return build_mpt_alibi_tensor(num_heads, sequence_length, alibi_bias_max, device)
+    def build_mpt_alibi_tensor(
+        self, attention_mask: torch.Tensor, num_heads: int, dtype: torch.dtype, alibi_bias_max: int = 8
+    ) -> torch.Tensor:
+        return build_mpt_alibi_tensor(attention_mask, num_heads, dtype, alibi_bias_max)
 
     def set_input_embeddings(self, new_embeddings: torch.Tensor):
         self.wte = new_embeddings
@@ -352,16 +355,10 @@ class MptModel(MptPreTrainedModel):
                 causal_mask, torch.full((), 0.0, device=causal_mask.device, dtype=hidden_states.dtype), min_dtype
             )
 
-        # We take care to integrate alibi bias in the causal_mask here. Unlike Falcon:
-        # - the bias is relative to each query, (key - query) * slope, instead of key * slope: softmax ignores the
-        #   per-row shift, and the nearest keys keep small biases that stay exact in half precision. A query's position
-        #   is the last key it attends to.
-        # - it is not divided by sqrt(head_dim), as MPT adds it to the already scaled scores.
-        key_positions = torch.arange(causal_mask.shape[-1], device=causal_mask.device)
-        query_positions = torch.where(causal_mask < -1, 0, key_positions).amax(dim=-1, keepdim=True)
-        slopes = get_mpt_alibi_slopes(self.num_heads, device=causal_mask.device).view(1, -1, 1, 1)
-        alibi = (key_positions - query_positions) * slopes
-        causal_mask = torch.masked_fill(alibi.to(hidden_states.dtype), causal_mask < -1, min_dtype)
+        # We take care to integrate alibi bias in the causal_mask here. Unlike Falcon, it is not divided by
+        # sqrt(head_dim), as MPT adds it to the already scaled scores.
+        alibi = self.build_mpt_alibi_tensor(causal_mask, self.num_heads, dtype=hidden_states.dtype)
+        causal_mask = torch.masked_fill(alibi, causal_mask < -1, min_dtype)
 
         for block in self.blocks:
             if output_hidden_states:
