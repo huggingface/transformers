@@ -385,7 +385,7 @@ class TokenClassificationPipeline(ChunkPipeline):
                 previous_length = previous_entity["end"] - previous_entity["start"]
                 # Two chunks found different parts of the same entity: keep the text covered by either of them
                 extends_previous = (
-                    entity["entity_group"] == previous_entity["entity_group"]
+                    entity.get("entity_group") == previous_entity.get("entity_group")
                     and previous_entity["start"] < entity["start"]
                     and previous_entity["end"] < entity["end"]
                 )
