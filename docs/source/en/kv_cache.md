@@ -264,9 +264,9 @@ This cache type doesn't require any setup. It is a simple wrapper around 2 [`Cac
 
 ## Model-specific caches
 
-Some models have a unique way of storing past kv pairs or states that is not compatible with any other cache classes.
+Models with linear-attention or state-space layers, such as [Mamba](./model_doc/mamba), [Jamba](./model_doc/jamba), and [Qwen3-Next](./model_doc/qwen3_next), don't store kv pairs in those layers. They store a convolution state and a recurrent state instead. [`DynamicCache`] and [`StaticCache`] create the matching layer type for each layer from the model config, so these models work with the cache classes above.
 
-Mamba models, such as [Mamba](./model_doc/mamba), require a specific cache because the model doesn't have an attention mechanism or kv states. Thus, they are not compatible with the above [`Cache`] classes.
+A few models, such as [xLSTM](./model_doc/xlstm) and [Reformer](./model_doc/reformer), store past states in a way the [`Cache`] classes don't support. They use their own cache class, such as `xLSTMCache`, instead of [`DynamicCache`] or [`StaticCache`].
 
 ## Iterative generation
 
@@ -315,6 +315,23 @@ Sliding-window and linear-attention layers discard past states as they go, so th
 # Enable this before the forward pass if you need to roll back tokens.
 cache.activate_past_recording()
 ```
+
+Linear-attention layers in models like [Qwen3-Next](./model_doc/qwen3_next), [Qwen3.5](./model_doc/qwen3_5), and [Mamba](./model_doc/mamba) also keep a recurrent state. The state summarizes every token seen so far, so you can't remove a token from it. Rolling back means restoring a saved copy of an earlier state. Pass `recurrent_states_to_keep` to set how many of those copies the model saves during each forward pass.
+
+```py
+# Save enough recurrent states to roll back a forward pass over 4 draft tokens.
+cache.activate_past_recording(recurrent_states_to_keep=4)
+model(prompt_ids, cache=cache)
+model(draft_ids, cache=cache)  # draft_ids has 4 tokens
+# Reject the last 2 draft tokens.
+cache.crop(-2)
+```
+
+Set `recurrent_states_to_keep` to the number of tokens in the forward pass you'll roll back. A linear-attention layer normally processes all the tokens in a forward pass together and only produces the state at the end. To save a state after each of the last `recurrent_states_to_keep` tokens, it has to process those tokens one at a time, which is slower. A larger value also uses more memory.
+
+`crop` can only restore states saved during the most recent forward pass. If that pass had `recurrent_states_to_keep` tokens or fewer, you can roll back any of them. If it had more, you can roll back at most `recurrent_states_to_keep - 1` tokens. Removing more than that either raises an `IndexError` or silently restores the wrong state, so call `crop` right after the forward pass you want to undo.
+
+[`~GenerationMixin.generate`] sets `recurrent_states_to_keep` for you during [assisted decoding](./assisted_decoding), based on how many tokens the candidate generator drafts per step.
 
 `crop(0)` does not clear the cache. It removes no tokens from the cached sequence and is a no-op for full-attention layers. For sliding-window and linear-attention layers, it can discard cached information that the next model call will not use. This reduces memory use without rolling back tokens.
 
