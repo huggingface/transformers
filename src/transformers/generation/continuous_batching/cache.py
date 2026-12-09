@@ -953,4 +953,11 @@ def hook_cached_tensor_meta(
             attention_mask=None,
             cache=cache,
         )
+    # [scratch] Mamba layers keep their SSM state in the model's dtype, as vLLM does: in float32, the 4 MiB state per layer
+    # and request of Granite-4.0-H-Small lets about 50 requests fit next to its weights on an H100
+    for module in model.modules():
+        layer_idx = getattr(module, "layer_idx", None)
+        if hasattr(module, "ssm_state_size") and layer_idx in cache.hooked:
+            shape, _, device = cache.hooked[layer_idx][1]
+            cache.hooked[layer_idx][1] = (shape, model.dtype, device)
     return cache.hooked
