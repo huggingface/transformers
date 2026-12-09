@@ -884,6 +884,7 @@ class Data2VecAudioForCTC(Data2VecAudioPreTrainedModel):
 class Data2VecAudioForSequenceClassification(Data2VecAudioPreTrainedModel):
     def __init__(self, config: Data2VecAudioConfig):
         super().__init__(config)
+        self.loss_type = "ForSequenceClassification"
 
         if hasattr(config, "add_adapter") and config.add_adapter:
             raise ValueError(
@@ -931,6 +932,12 @@ class Data2VecAudioForSequenceClassification(Data2VecAudioPreTrainedModel):
             (`pip install torchcodec`) or the soundfile library (`pip install soundfile`).
             To prepare the array into `input_values`, the [`AutoProcessor`] should be used for padding and conversion
             into a tensor of type `torch.Tensor`. See [`Data2VecAudioProcessor.__call__`] for details.
+        labels (`torch.Tensor`, *optional*):
+            Targets for the sequence classification or regression loss. If `config.problem_type` is unset,
+            `config.num_labels == 1` selects mean squared error with targets of shape `(batch_size,)` or
+            `(batch_size, 1)`. For multiple outputs, integer class indices select cross-entropy, while floating-point
+            targets of shape `(batch_size, config.num_labels)` select binary cross-entropy with logits.
+            Set `config.problem_type` to choose the loss explicitly.
         """
         if self.config.use_weighted_layer_sum:
             kwargs["output_hidden_states"] = True
@@ -962,8 +969,7 @@ class Data2VecAudioForSequenceClassification(Data2VecAudioPreTrainedModel):
 
         loss = None
         if labels is not None:
-            loss_fct = CrossEntropyLoss()
-            loss = loss_fct(logits.view(-1, self.config.num_labels), labels.view(-1))
+            loss = self.loss_function(labels, logits, self.config)
 
         return SequenceClassifierOutput(
             loss=loss,

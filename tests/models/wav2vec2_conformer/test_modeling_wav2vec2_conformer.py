@@ -280,7 +280,10 @@ class Wav2Vec2ConformerModelTester:
             input_values[i, input_lengths[i] :] = 0.0
             attention_mask[i, input_lengths[i] :] = 0
 
-        masked_loss = model(input_values, attention_mask=attention_mask, labels=labels).loss.item()
+        masked_outputs = model(input_values, attention_mask=attention_mask, labels=labels)
+        expected_loss = torch.nn.functional.cross_entropy(masked_outputs.logits, labels.view(-1))
+        torch.testing.assert_close(masked_outputs.loss, expected_loss)
+        masked_loss = masked_outputs.loss.item()
         unmasked_loss = model(input_values, labels=labels).loss.item()
 
         self.parent.assertTrue(isinstance(masked_loss, float))

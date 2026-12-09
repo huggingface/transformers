@@ -3188,10 +3188,13 @@ class WhisperEncoderModelTester(ModelTesterConfigMixin):
 
         input_features = inputs_dict["input_features"]
 
+        labels = ids_tensor((input_features.shape[0],), config.num_labels)
         with torch.no_grad():
-            last_hidden_state = model(input_features).logits
+            outputs = model(input_features, labels=labels)
 
-        self.parent.assertTrue(last_hidden_state.shape, (13, 2))
+        self.parent.assertEqual(outputs.logits.shape, (input_features.shape[0], config.num_labels))
+        expected_loss = torch.nn.functional.cross_entropy(outputs.logits, labels)
+        torch.testing.assert_close(outputs.loss, expected_loss)
 
 
 @require_torch
@@ -3226,6 +3229,50 @@ class WhisperEncoderModelTest(ModelTesterMixin, unittest.TestCase):
     def test_forward_pass(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_model_forward(*config_and_inputs)
+
+    def test_seq_classifier_loss_subclass(self):
+        class CustomAudioClassifier(WhisperForAudioClassification):
+            pass
+
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        config.num_labels = 2
+        inputs = {name: value[:2] for name, value in inputs.items()}
+        labels = torch.tensor([0, 1], device=torch_device)
+        model = CustomAudioClassifier(config).to(torch_device).eval()
+
+        outputs = model(**inputs, labels=labels)
+
+        expected_loss = torch.nn.functional.cross_entropy(outputs.logits, labels)
+        torch.testing.assert_close(outputs.loss, expected_loss)
+
+    def test_seq_classifier_regression_loss(self):
+        for problem_type, labels_shape in [
+            (None, (1,)),
+            (None, (1, 1)),
+            (None, (2,)),
+            (None, (2, 1)),
+            ("regression", (1,)),
+            ("regression", (1, 1)),
+            ("regression", (2,)),
+            ("regression", (2, 1)),
+        ]:
+            with self.subTest(problem_type=problem_type, labels_shape=labels_shape):
+                config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+                config.num_labels = 1
+                config.problem_type = problem_type
+                batch_size = labels_shape[0]
+                inputs = {name: value[:batch_size] for name, value in inputs.items()}
+                labels = torch.linspace(-0.75, 0.25, batch_size, device=torch_device).reshape(labels_shape)
+                model = WhisperForAudioClassification(config).to(torch_device).eval()
+
+                outputs = model(**inputs, labels=labels)
+
+                self.assertEqual(outputs.logits.shape, (batch_size, 1))
+                expected_loss = torch.nn.functional.mse_loss(outputs.logits.reshape(-1), labels.reshape(-1))
+                torch.testing.assert_close(outputs.loss, expected_loss)
+                outputs.loss.backward()
+                self.assertIsNotNone(model.classifier.weight.grad)
+                self.assertTrue(torch.isfinite(model.classifier.weight.grad).all())
 
     def test_forward_pass_weighted_layer_sum(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
