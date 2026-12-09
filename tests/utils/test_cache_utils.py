@@ -1562,7 +1562,7 @@ class CacheHardIntegrationTest(unittest.TestCase):
             model.generate(**inputs, **generation_kwargs, prefill_chunk_size=prefill_chunk_size)
         self.assertEqual(call_count[0], 1)
 
-        # # Under TP, eager init is still used but the head count is sharded by `_tp_size` (one device per rank).
+        # Under TP, eager init is still used but the head count is sharded by `_tp_size` (one device per rank).
         tc = model.config.get_text_config(decoder=True)
         num_kv_heads = getattr(tc, "num_key_value_heads", None) or tc.num_attention_heads
         model._tp_size = num_kv_heads  # divides evenly -> 1 head per rank
