@@ -454,7 +454,7 @@ Every quantized model loads through an [`HfQuantizer`] (or [`MixQuantizationQuan
 - **3-level collection (`collected_tensors[component][pattern]`)**: a single model [`WeightConverter`] collects every component in parallel under its own dict entry, so structural ops (`MergeModulelist`, `Concatenate`, `Chunk`, `SplitModulelist`) run identically on weights and scales without cloning or mutating converter patterns.
 - **Ops (`weight_converter`) & emit (`resolve_key`)**: attaches the format's `QuantizationOp` (`dequantize` prepended before structural ops; `deserialize` / on-the-fly `quantize` appended after them; optional `serialize` on save). At emit time, `hf_quantizer.resolve_key(target_name, component)` maps each non-zero component back to its serialized name (e.g. `experts.gate_up_proj` + `1` → `experts.gate_up_proj_scale_inv`).
 
-Checkpoint dtypes of pre-quantized tensors are preserved to avoid unwanted casts. See [Add a quantized format](./quantization/add_format) for how a format declares these.
+Checkpoint dtypes of pre-quantized tensors are preserved to avoid unwanted casts.
 
 ## Fast and efficient model loading
 
