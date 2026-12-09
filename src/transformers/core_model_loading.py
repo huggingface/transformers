@@ -102,57 +102,6 @@ class ConversionOps(ABC):
         raise NotImplementedError
 
 
-class QuantizationOp(ConversionOps):
-    """Base class for quantization ops acting across components (`{component: {pattern: tensors}}`).
-
-    `apply(...)` zips matching components per `(pattern, index)` and calls `convert(...)` on
-    `{component: tensor}`, always writing back to `{component: {pattern: [tensor]}}`.
-    Final parameter names are produced at emit time by re-applying `hf_quantizer.resolve_key`.
-    """
-
-    def __init__(self, hf_quantizer: Any = None):
-        self.hf_quantizer: Any = hf_quantizer
-
-    def convert(self, input_dict: dict[Any, Any], full_layer_name: str = "", **kwargs) -> dict[Any, torch.Tensor]:
-        return {component: (value[0] if isinstance(value, list) else value) for component, value in input_dict.items()}
-
-    def apply(
-        self,
-        collected: dict[Any, dict[str, Any]],
-        prefix: str,
-        suffix: str,
-        layer_name: str,
-        **common_kwargs,
-    ) -> dict[Any, dict[str, list[torch.Tensor]]]:
-        """Run `self.convert` across components for each `(pattern, index)` in `collected`."""
-        patterns = list(dict.fromkeys(pattern for mapping in collected.values() for pattern in mapping))
-        output: dict[Any, dict[str, list[torch.Tensor]]] = defaultdict(lambda: defaultdict(list))
-
-        for pattern in patterns:
-            per_component = {}
-            for component, mapping in collected.items():
-                if pattern in mapping:
-                    value = mapping[pattern]
-                    per_component[component] = value if isinstance(value, list) else [value]
-            num_items = max((len(tensors) for tensors in per_component.values()), default=0)
-
-            for index in range(num_items):
-                component_slice = {
-                    component: tensors[index] for component, tensors in per_component.items() if index < len(tensors)
-                }
-                full_layer_name = f"{prefix}{pattern.replace('*', str(index))}{suffix}"
-                converted = self.convert(
-                    input_dict=component_slice,
-                    full_layer_name=full_layer_name,
-                    target_layer_name=layer_name,
-                    **common_kwargs,
-                )
-                for output_component, value in converted.items():
-                    tensor = value[0] if isinstance(value, list) else value
-                    output[output_component][pattern].append(tensor)
-        return output
-
-
 class _IdentityOp(ConversionOps):
     """Pass-through reverse op for dequantize operations.
 
@@ -1368,7 +1317,7 @@ class WeightConverter(WeightTransform):
             "config": config,
             "missing_keys": loading_info.missing_keys if loading_info else None,
         }
-        if isinstance(op, QuantizationOp):
+        if hasattr(op, "apply"):
             return op.apply(collected, prefix=prefix, suffix=suffix, layer_name=layer_name, **common)
 
         updated: dict[Any, dict[str, Any]] = {}
@@ -1733,127 +1682,44 @@ def convert_and_load_state_dict_in_model(
     disk_offload_index: dict | None = None,
 ):
     r"""
-    Convert and load a checkpoint `state_dict` into `model` according to `load_config.weight_mapping` and
-    `load_config.hf_quantizer`.
+    Convert and load a checkpoint `state_dict` into `model`.
 
-    ### Pre-computed lookup tables
+    ```text
+    checkpoint key:  "model.layers.0.block_sparse_moe.experts.2.w1.weight_scale_inv"
+          │
+          ▼  1. apply_renamings          (.block_sparse_moe. -> .mlp.)
+    "model.layers.0.mlp.experts.2.w1.weight_scale_inv"
+          │
+          ▼  2. hf_quantizer.rename_layer (serialized_names)
+    key = "model.layers.0.mlp.experts.2.w1.weight",   component = "scale"
+          │
+          ▼  3. rename_source_key        (match at most 1 WeightConverter)
+    renamed_key = "model.layers.0.mlp.experts.gate_up_proj",  pattern = ".experts.*.w1.weight"
+          │
+          ▼  4. spawn_materialize -> param_name_to_load[renamed_key].collected_tensors
+    {
+      "weight": {".experts.*.w1.weight": [w0..w7], ".experts.*.w3.weight": [u0..u7]},
+      "scale":  {".experts.*.w1.weight": [s0..s7], ".experts.*.w3.weight": [r0..r7]},
+    }
+          │
+          ├── structural ops (MergeModulelist, Concatenate, Chunk, ...) run per component
+          │     "weight": {".experts.gate_up_proj": (8, 2o, i)}
+          │     "scale":  {".experts.gate_up_proj": (8, 2o/B, i/B)}
+          │
+          ├── QuantizationOp.apply(...) runs across components per (pattern, idx)
+          │     dequantize:  {"weight", "scale"} -> {"": dense}      (before structural ops)
+          │     quantize:    {"": dense}         -> {"weight", "scale"} (after structural ops)
+          │     deserialize: {"weight", "scale"} -> {"weight", "scale"} (after structural ops)
+          │
+          ▼  5. emit: prefix + pattern + suffix -> hf_quantizer.resolve_key(name, component)
+    {
+      "model.layers.0.mlp.experts.gate_up_proj":           Tensor_q,
+      "model.layers.0.mlp.experts.gate_up_proj_scale_inv": Tensor_s,
+    }
+    ```
 
-    Before iterating over `state_dict` (sorted by `dot_natural_key` so `experts.2` precedes `experts.11`), we build:
-    - `pattern_to_converter`: maps each converter's `source_patterns` entry to its template `WeightConverter`:
-      ```python
-      pattern_to_converter = {
-          ".experts.*.w1.weight": WeightConverter([".experts.*.w1.weight", ".experts.*.w3.weight"], ".experts.gate_up_proj", ...),
-          ".experts.*.w3.weight": WeightConverter([".experts.*.w1.weight", ".experts.*.w3.weight"], ".experts.gate_up_proj", ...),
-          "qkv_proj":             WeightConverter(["qkv_proj"], ["q_proj", "k_proj", "v_proj"], [Chunk(dim=0)]),
-      }
-      ```
-    - `dtype_policy_alt` / `dtype_policy_by_group_name` (when `dtype_plan` is set): built via `build_glob_alternation`:
-      ```python
-      # dtype_plan = {"*.router.*": torch.float32, "*.norm*": torch.float32}
-      dtype_policy_alt           = re.compile(r"(?P<g0>.*\.router\..*)|(?P<g1>.*\.norm.*)")
-      dtype_policy_by_group_name = {"g0": "*.router.*", "g1": "*.norm*"}
-      ```
-    - `param_name_to_load`: maps the canonical target key (`renamed_key`, always the first target pattern for 1-to-many
-      converters, with full layer prefix/suffix) to a per-layer `WeightConverter` instance holding its 3-level
-      `collected_tensors` (`component -> pattern -> list[Future | Tensor]`):
-      ```python
-      param_name_to_load = {
-          # 1-to-many (qkv -> q, k, v): indexed under the first target key (`q_proj`)
-          "model.layers.0.self_attn.q_proj.weight": WeightConverter(
-              source_patterns=["qkv_proj"],
-              target_patterns=["q_proj", "k_proj", "v_proj"],
-              operations=[Chunk(dim=0)],
-              collected_tensors={
-                  0: {"qkv_proj": [Future]},
-              },
-          ),
-          # Many-to-one quantized MoE (Mixtral FP8, keep quantized): one converter collects both weights (0) and scales (1)
-          "model.layers.0.mlp.experts.gate_up_proj": WeightConverter(
-              source_patterns=[".experts.*.w1.weight", ".experts.*.w3.weight"],
-              target_patterns=[".experts.gate_up_proj"],
-              operations=[MergeModulelist(dim=0), Concatenate(dim=1), Fp8Deserialize(hf_quantizer)],
-              collected_tensors={
-                  0: {
-                      ".experts.*.w1.weight": [Future_e0, ..., Future_e7],
-                      ".experts.*.w3.weight": [Future_e0, ..., Future_e7],
-                  },
-                  1: {
-                      ".experts.*.w1.weight": [Future_s0, ..., Future_s7],
-                      ".experts.*.w3.weight": [Future_s0, ..., Future_s7],
-                  },
-              },
-          ),
-      }
-      ```
-
-    ### Per-key ingestion (Steps 1–3)
-
-    For each `(original_key, tensor)` in `state_dict`:
-
-    1. **Quantizer rename (`hf_quantizer.rename_layer`)**:
-       Peels serialized companion suffixes via the quantizer's pre-compiled `serialized_names` alternation (and
-       `checkpoint_renames` such as `.scale -> .weight_scale_inv`), returning `(key, component)`:
-       ```python
-       # "model.layers.0.block_sparse_moe.experts.2.w1.weight"           -> ("...experts.2.w1.weight", 0)
-       # "model.layers.0.block_sparse_moe.experts.2.w1.weight_scale_inv" -> ("...experts.2.w1.weight", 1)
-       # "model.layers.0.self_attn.q_proj.activation_scale"              -> ("...q_proj.weight", 2)
-       ```
-       Without a quantizer (or for unquantized keys like `.bias`), `component = 0` and `key = original_key`.
-
-    2. **Model renamings + converter match (`rename_source_key`)**:
-       Applies all `WeightRenaming` transforms in order, then matches at most one `WeightConverter`, returning
-       `(renamed_key, source_pattern)` (and adjusting `base_model_prefix` against `meta_model_state_dict`).
-       For `component != 0`, `meta_key = hf_quantizer.resolve_key(renamed_key, component)` looks up the companion
-       parameter in `meta_model_state_dict` (e.g. `experts.gate_up_proj_scale_inv` for `dequantize=False`), falling
-       back to `renamed_key` when the model is dense (`dequantize=True`).
-
-    3. **3-level collection + materialization (`param_name_to_load[renamed_key].add_tensor`)**:
-       - On first hit for `renamed_key`, clones the matched converter (or creates an empty pass-through
-         `WeightConverter(renamed_key, renamed_key, [])`) and lets `hf_quantizer.weight_converter(...)` attach its
-         `QuantizationOp` (`dequantize` prepended; `deserialize` / on-the-fly `quantize` appended).
-       - Resolves `_dtype` (`dtype_plan` -> `empty_param.dtype` unless on-the-fly quantizing -> `get_new_dtype`),
-         `param_device`, and optional `DtensorShardOperation(empty_param)` using `tensor_idx = mapping.next_tensor_idx(pattern_key, component)`.
-       - Submits async/lazy materialization via `spawn_materialize(...)` and appends the `Future`/callable into
-         `mapping.collected_tensors[component][pattern_key]`.
-
-    ### Execution & emission (`mapping.convert(...)`)
-
-    Each converter materializes its `collected_tensors` (dropping `None` shards skipped by EP/TP) and runs
-    `mapping.operations` sequentially:
-
-    - **Structural ops** (`MergeModulelist`, `Concatenate`, `Chunk`, `Split`, `Transpose`, `PermuteForRope`, `Ernie*`)
-      run independently on each component's `{pattern: tensors}` dict:
-      ```python
-      # Mixtral FP8 example:
-      # Start:              {0: {".experts.*.w1.weight": [8x(o,i)], ".experts.*.w3.weight": [8x(o,i)]},
-      #                      1: {".experts.*.w1.weight": [8x(o/B,i/B)], ".experts.*.w3.weight": [8x(o/B,i/B)]}}
-      # After Merge(dim=0): {0: {".experts.*.w1.weight": (8,o,i), ".experts.*.w3.weight": (8,o,i)},
-      #                      1: {".experts.*.w1.weight": (8,o/B,i/B), ".experts.*.w3.weight": (8,o/B,i/B)}}
-      # After Cat(dim=1):   {0: {".experts.gate_up_proj": (8,2o,i)},
-      #                      1: {".experts.gate_up_proj": (8,2o/B,i/B)}}
-      ```
-      Similarly for 1-to-many `Chunk(dim=0)`:
-      ```python
-      # Start:              {0: {"qkv_proj": [Tensor]}}
-      # After Chunk(dim=0): {0: {"q_proj": Tensor_q, "k_proj": Tensor_k, "v_proj": Tensor_v}}
-      ```
-    - **`QuantizationOp` subclasses** act across components per `(pattern, index)` via `op.apply(...)`, always writing
-      back to `{component: {pattern: [tensor]}}`:
-      - `Fp8Dequantize` (prepended): `{0: q, 1: s} -> {0: dense}` (drops component `1` before structural ops).
-      - `Fp8Quantize` (appended): `{0: dense} -> {0: q, 1: inv_scales}` (adds component `1` after structural ops).
-      - `Fp8Deserialize` (appended): `{0: q, 1: s} -> {0: q_cast, 1: s_cast}` (preserves components `0` and `1`).
-    - **Final emit**: restores `(prefix, suffix)` from `first_param_name` and, for any `component != 0`, re-applies
-      `rename_component=hf_quantizer.resolve_key`:
-      ```python
-      realized_value = {
-          "model.layers.0.mlp.experts.gate_up_proj":           Tensor_q,
-          "model.layers.0.mlp.experts.gate_up_proj_scale_inv": Tensor_s,
-      }
-      ```
-
-    `revert_weight_conversion` mirrors this exact pipeline in reverse: reversed structural ops (`Chunk`,
-    `SplitModulelist`), `hf_quantizer.rename_layer(..., reverse=True)` on ingest, and `hf_quantizer.resolve_key` on
-    emit.
+    `revert_weight_conversion` runs the exact reverse pipeline (`Chunk` -> `SplitModulelist` -> `resolve_key` ->
+    reversed `WeightRenaming`s).
     """
     base_model_prefix = model.base_model_prefix
     device_map = load_config.device_map or {"": "cpu"}
@@ -1955,9 +1821,7 @@ def convert_and_load_state_dict_in_model(
             pattern_key = source_pattern if source_pattern is not None else renamed_key
 
             # Handle dtype casting
-            needs_quantization = has_on_the_fly_quantization and any(
-                isinstance(op, QuantizationOp) for op in mapping.operations
-            )
+            needs_quantization = has_on_the_fly_quantization and any(hasattr(op, "apply") for op in mapping.operations)
             _dtype = dtype
             if dtype_plan and (matched := dtype_policy_alt.search(meta_key)):
                 _dtype = dtype_plan[dtype_policy_by_group_name[matched.lastgroup]]

@@ -35,7 +35,6 @@ from transformers.core_model_loading import (
     MergeModulelist,
     PermuteForRope,
     PrefixChange,
-    QuantizationOp,
     Split,
     SplitModulelist,
     VisionFuseAndPermuteForRope,
@@ -49,6 +48,7 @@ from transformers.core_model_loading import (
     spawn_materialize,
 )
 from transformers.modeling_utils import LoadStateDictConfig
+from transformers.quantizers.base import QuantizationOp
 
 from .._helpers import compare_state_dicts
 from .test_distributed_sharding_utils import FakeMesh, _make_dtensor_shard_op

@@ -17,7 +17,8 @@ import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ..core_model_loading import ConversionOps, QuantizationOp, _IdentityOp
+from ..core_model_loading import ConversionOps, _IdentityOp
+from ..quantizers.base import QuantizationOp
 from ..utils import is_torch_available
 from ..utils.import_utils import (
     KERNELS_MAX_VERSION,

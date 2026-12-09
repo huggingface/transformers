@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
@@ -23,7 +24,7 @@ from .quantizers_utils import get_module_from_name, should_convert_module
 if TYPE_CHECKING:
     from torch.nn import ModuleList
 
-    from ..core_model_loading import QuantizationOp, WeightTransform
+    from ..core_model_loading import ConversionOps, WeightTransform
     from ..modeling_utils import PreTrainedModel
 
 if is_torch_available():
@@ -31,8 +32,63 @@ if is_torch_available():
 
     if not TYPE_CHECKING:
         from torch.nn import ModuleList
+
+        from ..core_model_loading import ConversionOps
 else:
     ModuleList = str
+    ConversionOps = object
+
+
+class QuantizationOp(ConversionOps):
+    """Base class for quantization ops acting across components (`{component: {pattern: tensors}}`).
+
+    `apply(...)` zips matching components per `(pattern, index)` and calls `convert(...)` on
+    `{component: tensor}`, always writing back to `{component: {pattern: [tensor]}}`.
+    Final parameter names are produced at emit time by re-applying `hf_quantizer.resolve_key`.
+    """
+
+    def __init__(self, hf_quantizer: Any = None):
+        self.hf_quantizer: Any = hf_quantizer
+
+    def convert(self, input_dict: dict[Any, Any], full_layer_name: str = "", **kwargs) -> dict[Any, "torch.Tensor"]:
+        return {component: (value[0] if isinstance(value, list) else value) for component, value in input_dict.items()}
+
+    def apply(
+        self,
+        collected: dict[Any, dict[str, Any]],
+        prefix: str,
+        suffix: str,
+        layer_name: str,
+        **common_kwargs,
+    ) -> dict[Any, dict[str, list["torch.Tensor"]]]:
+        """Run `self.convert` across components for each `(pattern, index)` in `collected`."""
+        patterns = list(dict.fromkeys(pattern for mapping in collected.values() for pattern in mapping))
+        output: dict[Any, dict[str, list[torch.Tensor]]] = defaultdict(lambda: defaultdict(list))
+
+        for pattern in patterns:
+            per_component = {}
+            for component, mapping in collected.items():
+                if pattern in mapping:
+                    value = mapping[pattern]
+                    per_component[component] = value if isinstance(value, list) else [value]
+            num_items = max((len(tensors) for tensors in per_component.values()), default=0)
+
+            for index in range(num_items):
+                component_slice = {
+                    component: tensors[index] for component, tensors in per_component.items() if index < len(tensors)
+                }
+                full_layer_name = f"{prefix}{pattern.replace('*', str(index))}{suffix}"
+                converted = self.convert(
+                    input_dict=component_slice,
+                    full_layer_name=full_layer_name,
+                    target_layer_name=layer_name,
+                    **common_kwargs,
+                )
+                for output_component, value in converted.items():
+                    tensor = value[0] if isinstance(value, list) else value
+                    output[output_component][pattern].append(tensor)
+        return output
+
 
 logger = logging.get_logger(__file__)
 
