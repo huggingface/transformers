@@ -19,6 +19,7 @@ import re
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from huggingface_hub import split_torch_state_dict_into_shards
@@ -477,12 +478,27 @@ def consolidate_distributed_checkpoint(
 
     # Import here because otherwise it emits a warning every time it's imported on some hardware
     import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.filesystem import FileSystem
     from torch.distributed.checkpoint.hf_storage import HuggingFaceStorageReader
 
     from ..modeling_utils import remove_tied_weights_from_state_dict
 
     if output_dir is None:
         output_dir = checkpoint_dir
+    in_place = os.path.realpath(checkpoint_dir) == os.path.realpath(output_dir)
+    weights_stem = re.escape(SAFE_WEIGHTS_NAME.removesuffix(".safetensors"))
+    model_file_pattern = re.compile(rf"{weights_stem}(?:-\d{{5,}}-of-\d{{5,}})?\.safetensors")
+
+    class ConsolidationInputFileSystem(FileSystem):
+        def ls(self, path: str | os.PathLike) -> list[str]:
+            # In-place consolidation leaves the rank-local DCP shards beside the regular model files.
+            return [file for file in super().ls(path) if not model_file_pattern.fullmatch(os.path.basename(file))]
+
+    def checkpoint_reader() -> HuggingFaceStorageReader:
+        reader = HuggingFaceStorageReader(str(checkpoint_dir))
+        if in_place:
+            reader.fs = ConsolidationInputFileSystem()
+        return reader
 
     if model is None:
         logger.warning(
@@ -491,57 +507,83 @@ def consolidate_distributed_checkpoint(
             "from to get the original format."
         )
 
-    reader = HuggingFaceStorageReader(str(checkpoint_dir))
-    # Plan the files on meta tensors with the global shapes, like `save_pretrained` does.
+    # Plan on the tensors in their final save format. All inputs to a reverse conversion must be loaded together.
     meta_state_dict = {
         name: torch.empty(entry.size, dtype=entry.properties.dtype, device="meta")
-        for name, entry in reader.read_metadata().state_dict_metadata.items()
+        for name, entry in checkpoint_reader().read_metadata().state_dict_metadata.items()
     }
     if model is not None:
-        # Drop the tied weights (e.g. `lm_head`), found through the parameters of the model.
         meta_state_dict = remove_tied_weights_from_state_dict(meta_state_dict, model)
+        groups = _revert_weight_conversion_per_transform(model, meta_state_dict)
+    else:
+        groups = [([name], {name: tensor}) for name, tensor in meta_state_dict.items()]
+    inputs_by_output = {name: input_names for input_names, outputs in groups for name in outputs}
+    # Independent meta tensors give each output its own storage for shard sizing.
+    output_tensors = {
+        name: torch.empty(tensor.shape, dtype=tensor.dtype, device="meta")
+        for _, outputs in groups
+        for name, tensor in outputs.items()
+    }
     state_dict_split = split_torch_state_dict_into_shards(
-        meta_state_dict,
+        output_tensors,
         filename_pattern=SAFE_WEIGHTS_NAME.replace(".safetensors", "{suffix}.safetensors"),
         max_shard_size=max_shard_size,
     )
 
-    def write_file(filename: str, names: list[str]) -> None:
-        shard = {name: torch.empty(meta_state_dict[name].shape, dtype=meta_state_dict[name].dtype) for name in names}
-        # Only the tensors in `shard` are read from the checkpoint. One reader per thread, as readers keep state.
-        dcp.load(shard, storage_reader=HuggingFaceStorageReader(str(checkpoint_dir)), no_dist=True)
+    def write_file(path: str, output_names: list[str]) -> None:
+        input_names = dict.fromkeys(name for output in output_names for name in inputs_by_output[output])
+        tensors = {
+            name: torch.empty(meta_state_dict[name].shape, dtype=meta_state_dict[name].dtype, device="cpu")
+            for name in input_names
+        }
+        # Each worker uses its own reader, since readers keep state.
+        dcp.load(tensors, storage_reader=checkpoint_reader(), no_dist=True)
         if model is not None:
-            shard = revert_weight_conversion(model, shard)
-        shard = {name: tensor.contiguous() for name, tensor in shard.items()}
-        safe_save_file(shard, os.path.join(output_dir, filename), metadata={"format": "pt"})
+            tensors = revert_weight_conversion(model, tensors)
+        # A conversion can produce outputs for more than one shard.
+        shard = {name: tensors[name].contiguous() for name in output_names}
+        safe_save_file(shard, path, metadata={"format": "pt"})
 
     rank, world_size = 0, 1
     if _is_torch_distributed_initialized():
         rank, world_size = _get_torch_distributed_rank(), _get_torch_distributed_world_size()
-    files = list(state_dict_split.filename_to_tensors.items())
-    owned_files = files[rank::world_size]
+    files = state_dict_split.filename_to_tensors
+    owned_files = list(files.items())[rank::world_size]
 
     os.makedirs(output_dir, exist_ok=True)
-    if owned_files:
-        with ThreadPoolExecutor(max_workers=num_workers or len(owned_files)) as pool:
-            # `result()` raises the exception of a failed file.
-            for future in [pool.submit(write_file, filename, names) for filename, names in owned_files]:
-                future.result()
+    with TemporaryDirectory(dir=output_dir) as staging_dir:
+        if owned_files:
+            with ThreadPoolExecutor(max_workers=num_workers or len(owned_files)) as pool:
+                futures = [
+                    pool.submit(write_file, os.path.join(staging_dir, filename), names)
+                    for filename, names in owned_files
+                ]
+                # `result()` raises the exception of a failed file.
+                for future in futures:
+                    future.result()
 
-    if rank == 0 and state_dict_split.is_sharded:
-        # The final names are known without the data: revert the conversions on the meta tensors of each file.
-        weight_map = {}
-        for filename, names in files:
-            if model is not None:
-                names = revert_weight_conversion(model, {name: meta_state_dict[name] for name in names})
-            weight_map.update(dict.fromkeys(names, filename))
-        index = {"metadata": state_dict_split.metadata, "weight_map": weight_map}
-        with open(os.path.join(output_dir, SAFE_WEIGHTS_INDEX_NAME), "w", encoding="utf-8") as f:
-            f.write(json.dumps(index, indent=2, sort_keys=True) + "\n")
-
-    # The checkpoint is only complete once every rank is done writing.
-    if world_size > 1:
+        # Keep the existing checkpoint until all ranks have finished writing the new files.
         _distributed_barrier()
+        for filename, _ in owned_files:
+            os.replace(os.path.join(staging_dir, filename), os.path.join(output_dir, filename))
+        _distributed_barrier()
+
+    if rank == 0:
+        index_path = os.path.join(output_dir, SAFE_WEIGHTS_INDEX_NAME)
+        if state_dict_split.is_sharded:
+            index = {"metadata": state_dict_split.metadata, "weight_map": state_dict_split.tensor_to_filename}
+            with open(index_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(index, indent=2, sort_keys=True) + "\n")
+        elif os.path.isfile(index_path):
+            os.remove(index_path)
+
+        # Remove the weights files of a previous save: a stale `model.safetensors` takes precedence over a new
+        # sharded checkpoint when loading.
+        for name in os.listdir(output_dir):
+            if model_file_pattern.fullmatch(name) and name not in files:
+                os.remove(os.path.join(output_dir, name))
+
+    _distributed_barrier()
 
 
 def is_sharded_checkpoint(checkpoint_dir: str | os.PathLike) -> bool:

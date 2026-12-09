@@ -47,6 +47,7 @@ if is_torch_available():
         _interleave_output_files,
         _load_model_checkpoint_distributed,
         _SafetensorsWriter,
+        _save_model_checkpoint_distributed,
         consolidate_distributed_checkpoint,
         load_optimizer_distributed,
         save_optimizer_distributed,
@@ -490,6 +491,62 @@ class DistributedUtilsTest(unittest.TestCase):
                 output_dir, config=self.moe_config, generation_config=reference.generation_config
             )
             torch.testing.assert_close(restored.state_dict(), reference.state_dict())
+
+    @require_torch_greater_or_equal("2.9")
+    def test_consolidate_conversion_across_shards(self):
+        model = LlamaForCausalLM(self.config)
+        model._weight_conversions = [
+            WeightConverter(
+                source_patterns="self_attn.qkv_proj.weight",
+                target_patterns=["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+                operations=[Chunk(dim=0)],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint_dir = Path(directory) / "checkpoint"
+            output_dir = Path(directory) / "consolidated"
+            _save_model_checkpoint_distributed(model, checkpoint_dir)
+            consolidate_distributed_checkpoint(checkpoint_dir, output_dir, max_shard_size="1KB", model=model)
+
+            index = json.loads((output_dir / SAFE_WEIGHTS_INDEX_NAME).read_text(encoding="utf-8"))
+            prefix = "model.layers.0.self_attn"
+            fused_name = f"{prefix}.qkv_proj.weight"
+            filename = index["weight_map"][fused_name]
+            expected = torch.cat([model.state_dict()[f"{prefix}.{name}_proj.weight"] for name in "qkv"])
+            torch.testing.assert_close(load_file(output_dir / filename)[fused_name], expected)
+            self.assertEqual(sum(fused_name in load_file(path) for path in output_dir.glob("*.safetensors")), 1)
+
+    @parameterized.expand([("separate_directory", False), ("in_place", True)])
+    @require_torch_greater_or_equal("2.9")
+    def test_reconsolidate_with_different_shard_size(self, _, in_place):
+        model = LlamaForCausalLM(self.config)
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint_dir = Path(directory) / "checkpoint"
+            output_dir = checkpoint_dir if in_place else Path(directory) / "consolidated"
+            _save_model_checkpoint_distributed(model, checkpoint_dir)
+            dcp_shards = set(checkpoint_dir.glob("shard-*.safetensors"))
+            self.assertTrue(dcp_shards)
+
+            def model_files():
+                return sorted(path.name for path in output_dir.glob("model*"))
+
+            consolidate_distributed_checkpoint(checkpoint_dir, output_dir, model=model)
+            self.assertEqual(model_files(), [SAFE_WEIGHTS_NAME])
+            (output_dir / "README.md").write_text("Keep this file.", encoding="utf-8")
+
+            consolidate_distributed_checkpoint(checkpoint_dir, output_dir, max_shard_size="1KB", model=model)
+            index = json.loads((output_dir / SAFE_WEIGHTS_INDEX_NAME).read_text(encoding="utf-8"))
+            shard_names = sorted(set(index["weight_map"].values()))
+            self.assertEqual(model_files(), sorted([SAFE_WEIGHTS_INDEX_NAME, *shard_names]))
+            restored = {}
+            for filename in shard_names:
+                restored.update(load_file(output_dir / filename))
+            torch.testing.assert_close(restored, model.state_dict())
+
+            consolidate_distributed_checkpoint(checkpoint_dir, output_dir, model=model)
+            self.assertEqual(model_files(), [SAFE_WEIGHTS_NAME])
+            self.assertEqual((output_dir / "README.md").read_text(encoding="utf-8"), "Keep this file.")
+            self.assertEqual(set(checkpoint_dir.glob("shard-*.safetensors")), dcp_shards)
 
     @require_torch_greater_or_equal("2.9")
     def test_save_and_push_to_hub(self):
