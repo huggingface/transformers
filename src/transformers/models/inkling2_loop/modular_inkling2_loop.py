@@ -47,7 +47,7 @@ from ..inkling2.modeling_inkling2 import (
     eager_attention_forward,
     get_relative_distance,
 )
-from ..llama4.modeling_llama4 import Llama4TextWeightlessRMSNorm
+from ..llama4.modeling_llama4 import Llama4TextUnweightedRMSNorm
 
 
 @auto_docstring(checkpoint="thinkingmachines/Inkling-2-Mini")
@@ -165,7 +165,7 @@ class Inkling2LoopConfig(Inkling2Config):
     vision_config: dict | PreTrainedConfig | None = None
 
 
-class Inkling2LoopUnweightedRMSNorm(Llama4TextWeightlessRMSNorm):
+class Inkling2LoopUnweightedRMSNorm(Llama4TextUnweightedRMSNorm):
     pass
 
 

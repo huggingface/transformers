@@ -44,7 +44,7 @@ from ...utils.import_utils import (
 from .configuration_falcon_mamba import FalconMambaConfig
 
 
-class FalconMambaWeightlessRMSNorm(torch.nn.Module):
+class FalconMambaUnweightedRMSNorm(torch.nn.Module):
     def __init__(self, hidden_size, eps: float = 1e-6):
         super().__init__()
         self.variance_epsilon = eps
@@ -534,9 +534,9 @@ class FalconMambaMixer(nn.Module):
 
         self.layer_type = config.layer_types[layer_idx]
         # These include dummy weights that are not used (only for imitating the kernels path)
-        self.dt_layernorm = FalconMambaWeightlessRMSNorm(self.intermediate_size, eps=config.mixer_rms_eps)
-        self.b_layernorm = FalconMambaWeightlessRMSNorm(self.ssm_state_size, eps=config.mixer_rms_eps)
-        self.c_layernorm = FalconMambaWeightlessRMSNorm(self.ssm_state_size, eps=config.mixer_rms_eps)
+        self.dt_layernorm = FalconMambaUnweightedRMSNorm(self.intermediate_size, eps=config.mixer_rms_eps)
+        self.b_layernorm = FalconMambaUnweightedRMSNorm(self.ssm_state_size, eps=config.mixer_rms_eps)
+        self.c_layernorm = FalconMambaUnweightedRMSNorm(self.ssm_state_size, eps=config.mixer_rms_eps)
         self.rms_eps = config.mixer_rms_eps
 
     @torch.no_grad()

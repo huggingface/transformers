@@ -23,7 +23,7 @@ from ...integrations import use_kernelized_func
 from ...utils import auto_docstring, logging
 from ...utils.deprecation import deprecate_kwarg
 from ..llama.modeling_llama import LlamaRMSNorm
-from ..llama4.modeling_llama4 import Llama4TextWeightlessRMSNorm
+from ..llama4.modeling_llama4 import Llama4TextUnweightedRMSNorm
 from ..mamba.configuration_mamba import MambaConfig
 from ..mamba.modeling_mamba import (
     MambaBlock,
@@ -103,7 +103,7 @@ class FalconMambaConfig(MambaConfig):
         return ["linear_attention"] * self.num_hidden_layers
 
 
-class FalconMambaWeightlessRMSNorm(Llama4TextWeightlessRMSNorm):
+class FalconMambaUnweightedRMSNorm(Llama4TextUnweightedRMSNorm):
     def __init__(self, hidden_size, eps: float = 1e-6):
         super().__init__(eps)
         # Dummy weights that are not used (only for imitating the kernels path)
@@ -134,9 +134,9 @@ class FalconMambaMixer(MambaMixer):
     def __init__(self, config: FalconMambaConfig, layer_idx: int, initialize_mixer_weights: bool = True):
         super().__init__(config, layer_idx, initialize_mixer_weights)
         # These include dummy weights that are not used (only for imitating the kernels path)
-        self.dt_layernorm = FalconMambaWeightlessRMSNorm(self.intermediate_size, eps=config.mixer_rms_eps)
-        self.b_layernorm = FalconMambaWeightlessRMSNorm(self.ssm_state_size, eps=config.mixer_rms_eps)
-        self.c_layernorm = FalconMambaWeightlessRMSNorm(self.ssm_state_size, eps=config.mixer_rms_eps)
+        self.dt_layernorm = FalconMambaUnweightedRMSNorm(self.intermediate_size, eps=config.mixer_rms_eps)
+        self.b_layernorm = FalconMambaUnweightedRMSNorm(self.ssm_state_size, eps=config.mixer_rms_eps)
+        self.c_layernorm = FalconMambaUnweightedRMSNorm(self.ssm_state_size, eps=config.mixer_rms_eps)
         self.rms_eps = config.mixer_rms_eps
 
     @torch.no_grad()

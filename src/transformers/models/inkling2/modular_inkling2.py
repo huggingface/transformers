@@ -61,7 +61,7 @@ from ..inkling.modeling_inkling import (
     InklingTextModel,
 )
 from ..llama.modeling_llama import repeat_kv
-from ..llama4.modeling_llama4 import Llama4TextWeightlessRMSNorm
+from ..llama4.modeling_llama4 import Llama4TextUnweightedRMSNorm
 from ..llava.modeling_llava import LlavaMultiModalProjector
 from ..mamba.modeling_mamba import causal_conv1d_fn, causal_conv1d_forward, causal_conv1d_update
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
@@ -262,7 +262,7 @@ class Inkling2RMSNorm(Olmo2RMSNorm):
     pass
 
 
-class Inkling2UnweightedRMSNorm(Llama4TextWeightlessRMSNorm):
+class Inkling2UnweightedRMSNorm(Llama4TextUnweightedRMSNorm):
     pass
 
 

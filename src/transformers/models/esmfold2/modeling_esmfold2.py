@@ -104,7 +104,7 @@ class EsmFold2LayerNorm(nn.LayerNorm):
         )
 
 
-class EsmFold2RMSNorm(torch.nn.Module):
+class EsmFold2UnweightedRMSNorm(torch.nn.Module):
     """Weightless RMSNorm that computes in fp32 and returns its input dtype."""
 
     def __init__(self, eps: float = 1e-6):
@@ -296,8 +296,8 @@ class EsmFold2AtomAttention(nn.Module):
         self.v_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
         self.o_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
         self.gate_proj = nn.Linear(atom_config.hidden_size, atom_config.hidden_size, bias=False)
-        self.q_norm = EsmFold2RMSNorm()
-        self.k_norm = EsmFold2RMSNorm()
+        self.q_norm = EsmFold2UnweightedRMSNorm()
+        self.k_norm = EsmFold2UnweightedRMSNorm()
 
     def forward(
         self,
@@ -350,8 +350,8 @@ class EsmFold2AtomLayer(GradientCheckpointingLayer):
 
         self.self_attn = EsmFold2AtomAttention(config, atom_config)
         self.mlp = EsmFold2SwiGLU(atom_config.hidden_size, atom_config.intermediate_size)
-        self.input_layernorm = EsmFold2RMSNorm()
-        self.post_attention_layernorm = EsmFold2RMSNorm()
+        self.input_layernorm = EsmFold2UnweightedRMSNorm()
+        self.post_attention_layernorm = EsmFold2UnweightedRMSNorm()
 
     def forward(
         self,

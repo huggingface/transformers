@@ -46,7 +46,7 @@ from .configuration_hrm_text import HrmTextConfig
 logger = logging.get_logger(__name__)
 
 
-class HrmTextRMSNorm(torch.nn.Module):
+class HrmTextUnweightedRMSNorm(torch.nn.Module):
     def __init__(self, eps: float = 1e-6):
         super().__init__()
         self.variance_epsilon = eps
@@ -241,8 +241,8 @@ class HrmTextDecoderLayer(GradientCheckpointingLayer):
         self.self_attn = HrmTextAttention(config=config, layer_idx=layer_idx)
 
         self.mlp = HrmTextMLP(config)
-        self.input_layernorm = HrmTextRMSNorm(eps=config.rms_norm_eps)
-        self.post_attention_layernorm = HrmTextRMSNorm(eps=config.rms_norm_eps)
+        self.input_layernorm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.post_attention_layernorm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -285,7 +285,7 @@ class HrmTextStack(nn.Module):
         self.layers = nn.ModuleList(
             [HrmTextDecoderLayer(config, layer_idx) for layer_idx in range(config.num_layers_per_stack)]
         )
-        self.final_norm = HrmTextRMSNorm(eps=config.rms_norm_eps)
+        self.final_norm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
