@@ -2702,9 +2702,6 @@ class ModelUtilsTest(TestCasePlus):
             num_attention_heads=4,
             intermediate_size=37,
             max_position_embeddings=64,
-            bos_token_id=97,
-            eos_token_id=98,
-            pad_token_id=0,
         )
         model = GitModel(config).to(torch_device).eval()
         pixel_values = torch.randn(2, 3, 16, 16, device=torch_device)
@@ -2719,7 +2716,7 @@ class ModelUtilsTest(TestCasePlus):
         self.assertEqual(len(after.hidden_states), len(before.hidden_states))
         self.assertEqual(len(parent_outputs.hidden_states), config.num_hidden_layers + 1)
         for before_hidden_state, after_hidden_state in zip(before.hidden_states, after.hidden_states):
-            torch.testing.assert_close(after_hidden_state, before_hidden_state)
+            self.assertTrue((before_hidden_state == after_hidden_state).all())
 
     def test_linear_attention_models_can_use_accelerate_hooks(self):
         """
