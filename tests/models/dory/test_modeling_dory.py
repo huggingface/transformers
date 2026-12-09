@@ -34,8 +34,9 @@ class DoryModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = DoryModel
 
-    # One loop keeps the common tests' one-cache-slot-per-layer assumption; loops are tested below
-    small_config_overrides = {"n_input_layers": 1, "n_output_layers": 0, "n_recurrent_loops": 1}
+    # hidden states are recorded at every layer call (2 layers + 1 more loop through the recurrent layer) and for the
+    # embeddings
+    small_config_overrides = {"n_input_layers": 1, "n_output_layers": 0, "expected_num_hidden_layers": 4}
 
 
 @require_torch
@@ -43,6 +44,10 @@ class DoryModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = DoryModelTester
     # The nGPT normalized updates start small (`ngpt_alpha_init`), so overfitting takes a few more steps
     training_overfit_steps = 400
+
+    @unittest.skip("Attentions are returned per layer call: the recurrent layers run several times per forward")
+    def test_attention_outputs(self):
+        pass
 
     @unittest.skip("New model: `cache` only, no `past_key_values` BC")
     def test_bc_cache_name_forward(self):

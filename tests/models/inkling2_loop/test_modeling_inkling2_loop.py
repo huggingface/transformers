@@ -13,7 +13,6 @@
 # limitations under the License.
 """Testing suite for the PyTorch Inkling2Loop model."""
 
-import copy
 import unittest
 
 from parameterized import parameterized
@@ -58,26 +57,6 @@ if is_torch_available():
     )
 
 
-def check_loop_cache(test, batch_size, cache, seq_length, config, check_cache):
-    """The cache has the layers of the physical decoder layers, then one per layer of every extra pass through the loop
-    layers, shaped like the cache layer of the same loop layer."""
-    text_config = config.get_text_config(decoder=True)
-    loop_layers = range(text_config.loop_layer_index_start, text_config.loop_layer_index_end)
-    pass_layers = [layer_idx for _ in range(text_config.loop_num_passes - 1) for layer_idx in loop_layers]
-    test.assertEqual(len(cache), text_config.num_hidden_layers + len(pass_layers))
-
-    physical_cache = copy.copy(cache)
-    physical_cache.layers = cache.layers[: text_config.num_hidden_layers]
-    check_cache(batch_size, physical_cache, seq_length, config)
-    for pass_layer, layer_idx in zip(cache.layers[text_config.num_hidden_layers :], pass_layers):
-        test.assertIs(type(pass_layer), type(cache.layers[layer_idx]))
-        test.assertEqual(pass_layer.keys.shape, cache.layers[layer_idx].keys.shape)
-        test.assertEqual(
-            [state.shape for state in pass_layer.conv_states.values()],
-            [state.shape for state in cache.layers[layer_idx].conv_states.values()],
-        )
-
-
 class Inkling2LoopTextModelTester(CausalLMModelTester):
     if is_torch_available():
         config_class = Inkling2LoopTextConfig
@@ -111,8 +90,6 @@ class Inkling2LoopTextModelTester(CausalLMModelTester):
 @require_torch
 class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = Inkling2LoopTextModelTester
-    # `copy.deepcopy` of the cache layers appended for the loop layers in `forward` fails on export's fake tensors
-    test_torch_exportable = False
 
     @unittest.skip("Attentions are returned per layer visit: the loop layers run several times per forward")
     def test_attention_outputs(self):
@@ -121,9 +98,6 @@ class Inkling2LoopTextModelTest(CausalLMModelTest, unittest.TestCase):
     @unittest.skip("Chained renames leave no intermediate key after the reverse mapping")
     def test_reverse_loading_mapping(self):
         pass
-
-    def _check_cache_for_generate(self, batch_size, cache, seq_length, config):
-        check_loop_cache(self, batch_size, cache, seq_length, config, super()._check_cache_for_generate)
 
     def _get_conv_state_shape(self, batch_size: int, config):
         # key and value convolutions, then the attention output and MLP output convolutions
@@ -189,8 +163,6 @@ class Inkling2LoopVisionText2TextModelTester(VLMModelTester):
 @require_torch
 class Inkling2LoopVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Inkling2LoopVisionText2TextModelTester
-    # `copy.deepcopy` of the cache layers appended for the loop layers in `forward` fails on export's fake tensors
-    test_torch_exportable = False
 
     # `last_hidden_state` holds `spatial_merge_size**2` patch states per `pixel_values` row plus a class token per image,
     # but the common test expects one state per `pixel_values` row
@@ -203,9 +175,6 @@ class Inkling2LoopVisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     @unittest.skip("Chained renames leave no intermediate key after the reverse mapping")
     def test_reverse_loading_mapping(self):
         pass
-
-    def _check_cache_for_generate(self, batch_size, cache, seq_length, config):
-        check_loop_cache(self, batch_size, cache, seq_length, config, super()._check_cache_for_generate)
 
     def _image_features_get_expected_num_attentions(self, model_tester=None):
         return self.model_tester.num_hidden_layers
