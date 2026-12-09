@@ -411,8 +411,7 @@ def module_dtype(model: PreTrainedModel | torch.nn.Module) -> torch.dtype | None
 def patch_model_outputs(model):
     """Wrap `model.forward` to return a flat `dict[str, Tensor]` with duplicated outputs,
     and capture the input/output tensor names from the traced forward in the yielded
-    `(inputs_names, outputs_names, traced_outputs)` lists, with what the model returned. Traced ints in it (a sliding
-    cache's length) are no graph outputs, so they are made concrete.
+    `(inputs_names, outputs_names, traced_outputs)` lists, with what the model returned.
     """
 
     inputs_names: list[str] = []
