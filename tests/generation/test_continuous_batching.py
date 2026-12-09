@@ -74,7 +74,7 @@ from transformers.generation.continuous_batching.utils import (
     get_accelerator_graph_name,
     get_device_and_memory_breakdown,
 )
-from transformers.integrations.linear_attention_packed import conv1d_and_update_varlen
+from transformers.integrations.packed_linear_attention.conv1d import conv1d_and_update_varlen
 from transformers.testing_utils import (
     Expectations,
     require_deterministic_for_xpu,
