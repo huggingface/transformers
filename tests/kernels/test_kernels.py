@@ -47,6 +47,7 @@ from transformers.testing_utils import (
     require_kernels,
     require_rocm,
     require_torch_accelerator,
+    require_torch_multi_accelerator,
     slow,
     torch_device,
 )
@@ -308,6 +309,29 @@ class TestHubKernels(MemoryCleanupTestCase):
 
         self.assertTrue(model.use_kernels)
         self.assertIs(first_act_fn.forward.__func__, type(first_act_fn).forward)  # not exchanged
+
+        del model
+
+    @require_torch_multi_accelerator
+    def test_from_pretrained_on_second_accelerator_by_index(self):
+        # https://github.com/huggingface/transformers/issues/51745
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map={"": 1}
+        )
+        self.assertTrue(model.use_kernels)
+        self.assertEqual(model.device, torch.device(torch_device, 1))
+
+        del model
+
+    def test_from_pretrained_with_offloaded_first_module_on_accelerator_by_index(self):
+        # https://github.com/huggingface/transformers/pull/51810
+        device_map = {"model.embed_tokens": "cpu", "model.layers": 0, "model.norm": 0, "lm_head": 0}
+        model = AutoModelForCausalLM.from_pretrained(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", use_kernels=True, device_map=device_map
+        )
+        first_rms_norm = model.model.layers[0].input_layernorm
+
+        self.assertIsNot(first_rms_norm._old_forward.__func__, type(first_rms_norm).forward)  # exchanged
 
         del model
 
@@ -789,6 +813,14 @@ class TestKernelUtilities(TestCasePlus):
 
 @require_kernels
 class TestAttentionKernelRegistration(TestCasePlus):
+    def setUp(self):
+        super().setUp()
+        # Restore the global attention/mask mappings after each test so registered kernels don't leak into other tests
+        for interface in (ALL_ATTENTION_FUNCTIONS, ALL_MASK_ATTENTION_FUNCTIONS):
+            patcher = patch.dict(interface._global_mapping)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_trust_remote_code_for_attention_kernels(self):
         """
         Test that using an untrusted kernel (any repo outside `kernels-community`) as attention requires
@@ -836,15 +868,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             attn_impl = "org/model"
             load_and_register_attn_kernel(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_load_and_register_named_function_kernel(self):
         def my_attention(*args, **kwargs):
@@ -855,15 +878,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             attn_impl = "org/model:my_func"
             load_and_register_attn_kernel(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_lazy_import_flash_attention_retries_failed_kernel_load(self):
         import transformers.modeling_flash_attention_utils as fa_utils
@@ -896,15 +910,6 @@ class TestAttentionKernelRegistration(TestCasePlus):
             # The failed load is not cached: the kernel is loaded and registered on the next call
             fa_utils.lazy_import_flash_attention(attn_impl)
             self.assertIn(attn_impl, ALL_ATTENTION_FUNCTIONS.valid_keys())
-            # Cleanup registration to avoid leaking functions across tests
-            try:
-                ALL_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_ATTENTION_FUNCTIONS`: {e}")
-            try:
-                ALL_MASK_ATTENTION_FUNCTIONS.pop(attn_impl, None)
-            except Exception as e:
-                print(f"Could not clean up `ALL_MASK_ATTENTION_FUNCTIONS`: {e}")
 
     def test_add_to_mapping_local(self):
         repo_path = "/abs/path/kernel"
@@ -994,6 +999,21 @@ class TestUseKernelsLifecycle(MemoryCleanupTestCase):
             self.assertTrue(any(m == Mode.TRAINING for m in last_modes))
             self.model.eval()
             self.assertTrue(any(m == Mode.INFERENCE for m in last_modes))
+
+    def test_offline_kernelize_falls_back_to_torch(self):
+        with (
+            patch("huggingface_hub.constants.HF_HUB_OFFLINE", True),
+            patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]),
+        ):
+            self.model.use_kernels = True
+
+            self.assertFalse(self.model.use_kernels)
+
+    def test_local_files_only_kernelize_falls_back_to_torch(self):
+        with patch.object(hub_kernels_pkg, "_kernels_kernelize", side_effect=[ValueError("offline"), None]):
+            self.model.set_use_kernels(True, local_files_only=True)
+
+            self.assertFalse(self.model.use_kernels)
 
 
 @require_kernels

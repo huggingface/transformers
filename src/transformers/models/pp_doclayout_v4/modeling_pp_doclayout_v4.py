@@ -271,7 +271,7 @@ class PPDocLayoutV4ConvEncoder(nn.Module):
     Convolutional backbone using the modeling_pp_doclayout_v4_resnet.py.
 
     nn.BatchNorm2d layers are replaced by PPDocLayoutV4FrozenBatchNorm2d as defined above.
-    https://github.com/lyuwenyu/RT-DETR/blob/main/PPDocLayoutV4_pytorch/src/nn/backbone/presnet.py#L142
+    https://github.com/lyuwenyu/RT-DETR/blob/main/rtdetr_pytorch/src/nn/backbone/presnet.py#L142
     """
 
     def __init__(self, config):
@@ -1353,15 +1353,15 @@ class PPDocLayoutV4ModelOutput(ModelOutput):
         Quad logits of every encoder proposal.
     denoising_meta_values (`dict`):
         Extra dictionary for the denoising related values.
+    warp_params (`torch.Tensor` of shape `(batch_size, 5)`, *optional*):
+        Page geometry when `config.deform_pred=True`: rectifying roll in degrees in `[-180, 180)`, quadrant
+        confidence, shear in degrees, and perspective parameters kx and ky. Coordinates are canvas-relative.
     logits (`torch.Tensor` of shape `(batch_size, num_queries, config.num_labels)`):
         Classification logits of the last decoder layer.
     relative_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise relative reading order logits, after the optional S2R fusion.
     successor_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise direct successor (ROOR) logits.
-    warp_params (`torch.Tensor` of shape `(batch_size, 5)`, *optional*):
-        Page geometry when `config.deform_pred=True`: rectifying roll in degrees in `[-180, 180)`, quadrant
-        confidence, shear in degrees, and perspective parameters kx and ky. Coordinates are canvas-relative.
     """
 
     last_hidden_state: torch.Tensor | None = None
@@ -1684,15 +1684,15 @@ class PPDocLayoutV4ForObjectDetectionOutput(ModelOutput):
         Quad logits of every encoder proposal.
     denoising_meta_values (`dict`):
         Extra dictionary for the denoising related values.
+    warp_params (`torch.Tensor` of shape `(batch_size, 5)`, *optional*):
+        Page geometry when `config.deform_pred=True`: rectifying roll in degrees in `[-180, 180)`, quadrant
+        confidence, shear in degrees, and perspective parameters kx and ky. Coordinates are canvas-relative.
     relative_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise relative reading order logits, after the optional S2R fusion. A positive `relative_order_logits[i, j]`
         means query `i` is read before query `j`.
     successor_order_logits (`torch.Tensor` of shape `(batch_size, config.num_queries, config.num_queries)`):
         Pairwise direct successor (ROOR) logits. A positive `successor_order_logits[i, j]` means query `j` directly
         follows query `i`.
-    warp_params (`torch.Tensor` of shape `(batch_size, 5)`, *optional*):
-        Page geometry when `config.deform_pred=True`: rectifying roll in degrees in `[-180, 180)`, quadrant
-        confidence, shear in degrees, and perspective parameters kx and ky. Coordinates are canvas-relative.
     """
 
     logits: torch.Tensor | None = None

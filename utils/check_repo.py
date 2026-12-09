@@ -361,6 +361,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "RealmForOpenQA",
         "RealmScorer",
         "RealmReader",
+        # Weather forecasting is not an auto task, so only the base model is mapped.
+        "WeatherNext2ForWeatherForecasting",
         "Wav2Vec2ForCTC",
         "HubertForCTC",
         "SEWForCTC",
@@ -412,13 +414,14 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "Molmo2VisionModel",
         "Molmo2VisionBackbone",
         "Molmo2Adapter",  # Building part of bigger (tested) model
+        "Molmo3VisionModel",  # Building part of bigger (tested) model
+        "Molmo3Adapter",  # Building part of bigger (tested) model
         "MoshiForConditionalGeneration",  # no auto class for speech-to-speech
         "Emu3VQVAE",  # no autoclass for VQ-VAE models
         "Emu3TextModel",  # Building part of bigger (tested) model
         "Apertus1p5VisionTokenizerModel",  # no autoclass for VQ-VAE-style tokenizer models
         "JanusVQVAE",  # no autoclass for VQ-VAE models
         "JanusVisionModel",  # Building part of bigger (tested) model
-        "DeepseekOcr2TextModel",  # Building part of bigger (tested) model
         "DeepseekOcr2VisionModel",  # Building part of bigger (tested) model
         "Step3p7TextModel",  # Building part of bigger (tested) model
         "Step3p7VisionModel",  # Building part of bigger (tested) model
