@@ -4132,7 +4132,10 @@ class PreTrainedModel(
                 Whether or not to offload the buffers with the model parameters.
             quantization_config (`Union[QuantizationConfigMixin,Dict]`, *optional*):
                 A dictionary of configuration parameters or a QuantizationConfigMixin object for quantization (e.g
-                bitsandbytes, gptq).
+                bitsandbytes, gptq). A plan maps glob patterns to configs and quantizes each matching module with its
+                own format (matched like the dtype plan's), the others staying unquantized, e.g. a ModelOpt
+                mixed-precision export: `{"*.mlp.experts.*": Mxfp4Config(dequantize=True), "*":
+                FineGrainedFP8Config()}`. Only formats that swap their own modules can be mixed.
             subfolder (`str`, *optional*, defaults to `""`):
                 In case the relevant files are located inside a subfolder of the model repo on huggingface.co, you can
                 specify the folder name here.

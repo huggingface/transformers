@@ -698,6 +698,69 @@ class FP8Ue8m0LoadingTest(unittest.TestCase):
             torch.testing.assert_close(scale.float(), expected[name], rtol=0, atol=0)
 
 
+def _load_reference(repo_id, filename):
+    """The `model.safetensors` saved in `repo_id`, or its `reference.safetensors` (dense weights, keyed by module)."""
+    from huggingface_hub import hf_hub_download
+    from safetensors.torch import load_file
+
+    state_dict = load_file(hf_hub_download(repo_id, filename))
+    return (
+        {k.removesuffix(".weight"): v for k, v in state_dict.items()}
+        if filename == "reference.safetensors"
+        else state_dict
+    )
+
+
+class FP8ModelOptLoadingTest(unittest.TestCase):
+    # A tiny Llama saved like a ModelOpt FP8 export: q/k_proj per tensor with a static `input_scale` (FP8),
+    # gate/down_proj per 128x128 block, weight-only (FP8_PB_WO, 4-D `weight_scale`), `weight ~= fp8 * weight_scale`.
+    MIXED = "hf-internal-testing/tiny-random-Llama-modelopt-fp8-mixed"
+    # The same, with only `model.embed_tokens` saved per tensor in FP8 (`quant_method: fp8`)
+    EMBEDDING = "hf-internal-testing/tiny-random-Llama-fp8-embedding"
+
+    def test_load_dequantized(self):
+        for repo_id, dequantize in [
+            (self.MIXED, {"dequantize": True}),
+            (self.EMBEDDING, FineGrainedFP8Config(dequantize=True)),
+        ]:
+            dense = _load_reference(repo_id, "reference.safetensors")
+            model, info = AutoModelForCausalLM.from_pretrained(
+                repo_id, quantization_config=dequantize, output_loading_info=True
+            )
+            self.assertFalse(any(info.values()), info)
+            for name, weight in dense.items():  # a plain model, the FP8 embedding table included
+                self.assertIn(type(model.get_submodule(name)), (torch.nn.Linear, torch.nn.Embedding), name)
+                # Within one e4m3 step: 1/8 of the value, 2**-9 of the scale for subnormals
+                error = (model.get_submodule(name).weight - weight).abs()
+                self.assertTrue((error <= weight.abs() / 8 + weight.abs().amax() / 448 * 2**-9).all(), name)
+
+    @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
+    def test_quantized(self):
+        from transformers.integrations import FP8Linear
+
+        dense = _load_reference(self.MIXED, "reference.safetensors")
+        saved = _load_reference(self.MIXED, "model.safetensors")
+        model, info = AutoModelForCausalLM.from_pretrained(self.MIXED, device_map="cpu", output_loading_info=True)
+        self.assertFalse(any(info.values()), info)
+        for name in dense:
+            linear = model.get_submodule(name)
+            self.assertIsInstance(linear, FP8Linear, name)
+            torch.testing.assert_close(linear.weight.view(torch.uint8), saved[f"{name}.weight"].view(torch.uint8))
+            scale = saved[f"{name}.weight_scale"]
+            torch.testing.assert_close(linear.weight_scale_inv, scale.flatten(1) if scale.ndim == 4 else scale)
+        attention = model.model.layers[0].self_attn.q_proj
+        self.assertEqual((attention.activation_scheme, attention.block_size), ("static", None))
+        torch.testing.assert_close(attention.activation_scale, torch.tensor(0.02))
+
+        # Weight-only: the block-dequantized weight, in the activations' dtype
+        mlp = model.model.layers[0].mlp.down_proj
+        self.assertEqual((mlp.activation_scheme, mlp.block_size, mlp.activation_scale), ("none", (128, 128), None))
+        x = torch.randn(2, 3, 384)
+        mlp.bias = torch.nn.Parameter(torch.randn(256))
+        dequantized = mlp.weight.float() * mlp.weight_scale_inv.repeat_interleave(128, 0).repeat_interleave(128, 1)
+        torch.testing.assert_close(mlp(x), x @ dequantized.T + mlp.bias)
+
+
 class FP8ModulesToNotConvertTest(unittest.TestCase):
     @patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None)
     def test_checkpoint_module_names_follow_weight_renamings(self):
