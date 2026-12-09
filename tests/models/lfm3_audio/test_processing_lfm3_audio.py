@@ -71,12 +71,13 @@ class Lfm3AudioProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 "head_dim": 16,
                 "use_cache": False,
                 "quantization_dim": 16,
+                "num_codebooks": 4,
+                "codebook_dim": 2,
             }
             config = LiquidCodecConfig(
-                encoder_config={**backbone, "embedder_hidden_size": 8},
+                encoder_config={**backbone, "subsampling_conv_channels": 8},
                 decoder_config=backbone,
-                quantization_dim=16,
-                num_quantizers=4,
+                num_codebooks=4,
                 quantization_levels=[3, 3],
             )
             torch.manual_seed(0)

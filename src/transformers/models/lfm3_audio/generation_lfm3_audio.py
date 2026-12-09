@@ -558,12 +558,6 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
         if pad_token_id is not None:
             pad_token_id = pad_token_id.to(input_ids.device)
 
-        model_forward = (
-            self.get_compiled_call(generation_config.compile_config)
-            if self._valid_auto_compile_criteria(model_kwargs, generation_config)
-            else self.__call__
-        )
-
         prefill_consumed = False
         outputs = self._prefill(
             input_ids,
@@ -576,88 +570,90 @@ class Lfm3AudioGenerationMixin(GenerationMixin):
         stop_check = StopCheck(streamer)
         # ==================================================
 
-        with self._optimize_model_for_decode():
-            while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
-                if prefill_consumed:
-                    next_sequence_length = 1 if model_kwargs["use_cache"] else None
-                    model_inputs = self.prepare_inputs_for_generation(
-                        input_ids, next_sequence_length=next_sequence_length, **model_kwargs
-                    )
-                    outputs = model_forward(**model_inputs, return_dict=True)
-                prefill_consumed = True
-                model_kwargs = self._update_model_kwargs_for_generation(outputs, model_kwargs)
-                # *************** Lfm3Audio specific ***************
-                model_kwargs["audio_input_ids"] = None
-                # ==================================================
-                if synced_gpus and this_peer_finished:
-                    continue
+        will_compile = self._valid_auto_compile_criteria(model_kwargs, generation_config)
+        model_forward = self._get_model_forward(will_compile, outputs.get("cache"), generation_config.compile_config)
 
-                next_token_logits = outputs.logits[:, -1].to(copy=True, dtype=torch.float32, device=input_ids.device)
-
-                # pre-process distribution
-                next_token_scores = logits_processor(input_ids, next_token_logits)
-
-                # Store scores, attentions and hidden_states when required
-                if return_dict_in_generate:
-                    if output_scores:
-                        scores += (next_token_scores,)
-                    if output_logits:
-                        raw_logits += (next_token_logits,)
-                    if output_attentions:
-                        decoder_attentions += (outputs.attentions,)
-                    if output_hidden_states:
-                        decoder_hidden_states += (outputs.hidden_states,)
-
-                # *************** Lfm3Audio specific ***************
-                active = unfinished_sequences.bool()
-                speaking = active & phases.speaking_rows()
-                next_tokens, step_frames, terminal = self._select_next_tokens(
-                    next_token_scores,
-                    outputs.last_hidden_state[:, -1],
-                    active=active,
-                    speaking=speaking,
-                    do_sample=do_sample,
-                    history=history,
-                    depth_decoder_processors=depth_decoder_processors,
-                    depth_decoder_do_sample=depth_decoder_config.do_sample,
+        while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
+            if prefill_consumed:
+                next_sequence_length = 1 if model_kwargs["use_cache"] else None
+                model_inputs = self.prepare_inputs_for_generation(
+                    input_ids, next_sequence_length=next_sequence_length, **model_kwargs
                 )
+                outputs = model_forward(**model_inputs, return_dict=True)
+            prefill_consumed = True
+            model_kwargs = self._update_model_kwargs_for_generation(outputs, model_kwargs)
+            # *************** Lfm3Audio specific ***************
+            model_kwargs["audio_input_ids"] = None
+            # ==================================================
+            if synced_gpus and this_peer_finished:
+                continue
 
-                if step_frames is not None:
-                    model_kwargs["audio_input_ids"] = step_frames[speaking]
-                    frames.append(step_frames)
-                    if audio_streamer is not None:
-                        audio_streamer.put(step_frames.cpu())
-                    if history is not None:
-                        # end-of-audio frames stay out of the window
-                        shifted = torch.cat((history[:, 1:], step_frames[:, None]), dim=1)
-                        history = torch.where((speaking & ~terminal)[:, None, None], shifted, history)
+            next_token_logits = outputs.logits[:, -1].to(copy=True, dtype=torch.float32, device=input_ids.device)
 
-                # interleaved: `<|text_end|>` starts the speech tail, the turn goes on
-                closes_text = phases.update(next_tokens, active, terminal)
-                # ==================================================
+            # pre-process distribution
+            next_token_scores = logits_processor(input_ids, next_token_logits)
 
-                # finished sentences should have their next token be a padding token
-                if has_eos_stopping_criteria:
-                    next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+            # Store scores, attentions and hidden_states when required
+            if return_dict_in_generate:
+                if output_scores:
+                    scores += (next_token_scores,)
+                if output_logits:
+                    raw_logits += (next_token_logits,)
+                if output_attentions:
+                    decoder_attentions += (outputs.attentions,)
+                if output_hidden_states:
+                    decoder_hidden_states += (outputs.hidden_states,)
 
-                # update generated ids, model inputs, and length for next step
-                input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+            # *************** Lfm3Audio specific ***************
+            active = unfinished_sequences.bool()
+            speaking = active & phases.speaking_rows()
+            next_tokens, step_frames, terminal = self._select_next_tokens(
+                next_token_scores,
+                outputs.last_hidden_state[:, -1],
+                active=active,
+                speaking=speaking,
+                do_sample=do_sample,
+                history=history,
+                depth_decoder_processors=depth_decoder_processors,
+                depth_decoder_do_sample=depth_decoder_config.do_sample,
+            )
 
-                # *************** Lfm3Audio specific ***************
-                is_done = stopping_criteria(input_ids, scores)
-                if closes_text.any():
-                    # length / time criteria still apply
-                    length_criteria = StoppingCriteriaList(
-                        [criteria for criteria in stopping_criteria if not hasattr(criteria, "eos_token_id")]
-                    )
-                    is_done = torch.where(closes_text, length_criteria(input_ids, scores), is_done)
-                unfinished_sequences = unfinished_sequences & ~is_done
-                # ==================================================
-                this_peer_finished = stop_check(unfinished_sequences, next_tokens, input_ids.shape[1])
+            if step_frames is not None:
+                model_kwargs["audio_input_ids"] = step_frames[speaking]
+                frames.append(step_frames)
+                if audio_streamer is not None:
+                    audio_streamer.put(step_frames.cpu())
+                if history is not None:
+                    # end-of-audio frames stay out of the window
+                    shifted = torch.cat((history[:, 1:], step_frames[:, None]), dim=1)
+                    history = torch.where((speaking & ~terminal)[:, None, None], shifted, history)
 
-                # This is needed to properly delete outputs.logits which may be very large for first iteration
-                # Otherwise a reference to outputs is kept which keeps the logits alive in the next iteration
-                del outputs
+            # interleaved: `<|text_end|>` starts the speech tail, the turn goes on
+            closes_text = phases.update(next_tokens, active, terminal)
+            # ==================================================
+
+            # finished sentences should have their next token be a padding token
+            if has_eos_stopping_criteria:
+                next_tokens = next_tokens * unfinished_sequences + pad_token_id * (1 - unfinished_sequences)
+
+            # update generated ids, model inputs, and length for next step
+            input_ids = torch.cat([input_ids, next_tokens[:, None]], dim=-1)
+
+            # *************** Lfm3Audio specific ***************
+            is_done = stopping_criteria(input_ids, scores)
+            if closes_text.any():
+                # length / time criteria still apply
+                length_criteria = StoppingCriteriaList(
+                    [criteria for criteria in stopping_criteria if not hasattr(criteria, "eos_token_id")]
+                )
+                is_done = torch.where(closes_text, length_criteria(input_ids, scores), is_done)
+            unfinished_sequences = unfinished_sequences & ~is_done
+            # ==================================================
+            this_peer_finished = stop_check(unfinished_sequences, next_tokens, input_ids.shape[1])
+
+            # This is needed to properly delete outputs.logits which may be very large for first iteration
+            # Otherwise a reference to outputs is kept which keeps the logits alive in the next iteration
+            del outputs
 
         stop_check.finish()
         if streamer is not None:

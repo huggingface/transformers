@@ -37,9 +37,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor, ids_tensor
 
 
 if is_torch_available():
@@ -125,7 +125,8 @@ class Lfm3AudioModelTester(ALMModelTester):
 
     def create_audio_features(self, batch_size: int | None = None):
         batch_size = batch_size if batch_size is not None else self.batch_size
-        return floats_tensor([batch_size, self.feat_seq_length, self.num_mel_bins])
+        # default dtype: bf16 in the half precision tests
+        return floats_tensor([batch_size, self.feat_seq_length, self.num_mel_bins]).to(torch.get_default_dtype())
 
     def get_audio_embeds_mask(self, audio_mask):
         return audio_mask[:, :: self.subsampling_factor]
@@ -158,8 +159,21 @@ class Lfm3AudioModelTester(ALMModelTester):
 class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
     model_tester_class = Lfm3AudioModelTester
 
+    # the hub `causal_conv1d` kernel takes the conv width (7) in half precision only, as in `Lfm3ModelTest`
+    _half_precision_tests = {
+        "test_cpu_offload",
+        "test_disk_offload_bin",
+        "test_disk_offload_safetensors",
+        "test_kernels_greedy_generate",
+        "test_kernels_can_run_without_crashing_inference",
+        "test_kernels_can_run_without_crashing_training",
+    }
+
     def setUp(self):
         super().setUp()
+        if self._testMethodName in self._half_precision_tests:
+            self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+            torch.set_default_dtype(torch.bfloat16)
         # greedy or sampling only, like Dia
         if any(mode in self._testMethodName for mode in ("beam", "assisted_decoding", "prompt_lookup")):
             self.skipTest("LFM3-Audio generates with greedy search or sampling only")
