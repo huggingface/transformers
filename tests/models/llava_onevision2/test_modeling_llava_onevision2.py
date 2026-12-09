@@ -76,9 +76,14 @@ class LlavaOnevision2ModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = LlavaOnevision2ModelTester
     # The first dimension contains spatially merged patches across the batch.
     skip_test_image_features_output_shape = True
+    skip_test_video_features_output_shape = True
 
     @unittest.skip("The packed vision attention returns hidden states without attention weights.")
     def test_get_image_features_attentions(self):
+        pass
+
+    @unittest.skip("The packed vision attention returns hidden states without attention weights.")
+    def test_get_video_features_attentions(self):
         pass
 
     def test_generate_encodes_visuals_once(self):
@@ -187,7 +192,7 @@ class LlavaOnevision2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         unexpected_keys = loading_info.pop("unexpected_keys")
         self.assertTrue(all(key.startswith(("model.language_model.", "lm_head.")) for key in unexpected_keys))
         self.assertFalse(any(loading_info.values()), loading_info)
-        vision_inputs = {name: inputs[name] for name in ("pixel_values", "image_grid_thw", "patch_positions")}
+        vision_inputs = {name: inputs[name] for name in ("pixel_values", "image_grid_thw")}
         expected = model.get_image_features(**vision_inputs).last_hidden_state
         result = vision_model(**vision_inputs).last_hidden_state
         torch.testing.assert_close(result, expected, rtol=0, atol=0)

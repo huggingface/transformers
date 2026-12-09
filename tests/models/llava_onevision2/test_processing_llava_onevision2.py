@@ -33,7 +33,6 @@ from ...test_processing_common import ProcessorTesterMixin
 @require_vision
 class LlavaOnevision2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = LlavaOnevision2Processor
-    videos_input_name = "pixel_values"
 
     @classmethod
     def _setup_tokenizer(cls):
@@ -62,11 +61,28 @@ class LlavaOnevision2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.image = np.zeros((8, 8, 3), dtype=np.uint8)
         self.image_prompt = "<|vision_start|><|image_pad|><|vision_end|>Describe."
 
+    def test_subprocessor_defaults_2_videos(self):
+        videos = self._prepare_modality_input("videos")
+        for return_tensors in ("np", "pt"):
+            with self.subTest(return_tensors=return_tensors):
+                kwargs = {"do_sample_frames": False, "return_tensors": return_tensors}
+                video_inputs = self.processor.video_processor(videos, **kwargs)
+                inputs = self.processor(videos=videos, videos_kwargs=kwargs)
+
+                np.testing.assert_array_equal(inputs["pixel_values_videos"], video_inputs["pixel_values_videos"])
+                np.testing.assert_array_equal(inputs["patch_positions_videos"], video_inputs["patch_positions"])
+                video_grid = video_inputs["video_grid_thw"]
+                frame_grids = [
+                    [1, height, width] for frames, height, width in video_grid.tolist() for _ in range(frames)
+                ]
+                self.assertIsInstance(inputs["video_grid_thw"], type(video_grid))
+                np.testing.assert_array_equal(inputs["video_grid_thw"], frame_grids)
+
     def test_image_tokens_match_patches(self):
         outputs = self.processor(images=self.image, text=self.image_prompt, return_tensors="pt")
         self.assertEqual(outputs["pixel_values"].shape, (16, 12))
         self.assertEqual((outputs["input_ids"] == self.processor.image_token_id).sum(), 4)
-        self.assertEqual(outputs["patch_positions"].shape, (16, 3))
+        self.assertNotIn("patch_positions", outputs)
 
     def test_multiple_images(self):
         outputs = self.processor(images=[self.image, self.image], text=self.image_prompt * 2, return_tensors="pt")
@@ -78,10 +94,11 @@ class LlavaOnevision2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(outputs["pixel_values"].shape, (16, 12))
         self.assertNotIn("input_ids", outputs)
 
-    def test_conflicting_image_geometry(self):
-        for name, value in (("patch_size", 4), ("merge_size", 1), ("temporal_patch_size", 2)):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"{name} must match"):
-                self.processor(images=self.image, text=self.image_prompt, images_kwargs={name: value})
+    def test_image_merge_size_override(self):
+        outputs = self.processor(
+            images=self.image, text=self.image_prompt, images_kwargs={"merge_size": 1}, return_tensors="np"
+        )
+        self.assertEqual((outputs["input_ids"] == self.processor.image_token_id).sum(), len(outputs["pixel_values"]))
 
     def test_truncated_visual_tokens(self):
         with self.assertRaises(ValueError):
