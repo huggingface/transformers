@@ -65,9 +65,6 @@ class GraniteMoeHybridModelTester(BambaModelTester):
         "layer_types": ["attention", "mamba", "mamba", "mamba"],
     }
 
-    def _update_layer_configs(self):
-        super()._update_layer_configs()
-
     def get_config(self):
         return super().get_config(
             shared_intermediate_size=self.shared_intermediate_size,

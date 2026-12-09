@@ -134,22 +134,20 @@ class LxmertModelTester:
         token_type_ids = None
         if self.use_token_type_ids:
             token_type_ids = ids_tensor([self.batch_size, self.seq_length], self.type_vocab_size)
-        obj_labels = None
-        if self.task_obj_predict:
-            obj_labels = {}
-        if self.visual_attr_loss and self.task_obj_predict:
+        obj_labels = {}
+        if self.visual_attr_loss:
             obj_labels["attr"] = (
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_attr_labels),
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_attr_labels),
             )
-        if self.visual_feat_loss and self.task_obj_predict:
+        if self.visual_feat_loss:
             obj_labels["feat"] = (
                 ids_tensor(
                     [self.batch_size, self.num_visual_features, self.visual_feat_dim], self.num_visual_features
                 ),
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_visual_features),
             )
-        if self.visual_obj_loss and self.task_obj_predict:
+        if self.visual_obj_loss:
             obj_labels["obj"] = (
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_object_labels),
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_object_labels),
@@ -512,6 +510,8 @@ class LxmertModelTester:
             "token_type_ids": token_type_ids,
             "attention_mask": input_mask,
         }
+        # Switch off as it's used only for training tests
+        config.task_obj_predict = False
         return config, inputs_dict
 
 
