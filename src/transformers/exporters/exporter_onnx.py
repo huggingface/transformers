@@ -129,6 +129,8 @@ class OnnxExporter(DynamoExporter):
     export_format = ExportFormat.ONNX
     config_class = OnnxConfig
     program_suffix = ".onnx"
+    # ONNX programs are protobuf, loading them runs no code
+    requires_trust_remote_code = False
 
     required_packages = ["torch", "onnx", "onnxscript"]
     tested_versions = {"torch": "2.12.0", "onnx": "1.21.0", "onnxscript": "0.7.0"}
@@ -401,6 +403,27 @@ def _patch_optimize_ir(original):
     def patch(model, *args, **kwargs):
         kwargs.setdefault("should_fold", lambda node: False if node.op_type == "Resize" else None)
         return original(model, *args, **kwargs)
+
+    return patch
+
+
+@register_patch(
+    "onnx",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseSuccessiveMin.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseSuccessiveMax.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseMaxMinToClip.compute_constants",
+    "onnxscript.rewriter.rules.common._min_max_to_clip.FuseMinMaxToClip.compute_constants",
+)
+def _patch_fuse_min_max_constants(original):
+    """Name the bounds of a fused `Min`/`Max`/`Clip` after the output it replaces, not after its input.
+
+    onnxscript names them `{input}_min`/`{input}_max`, so two fusions on the same input (e.g. two clamps of one
+    index tensor) register their bounds under the same name, and the second `Clip` ends up reading an undefined
+    `{input}_min_1`. Drop once onnxscript names them uniquely.
+    """
+
+    def patch(self, first_node, second_node, input_name=""):
+        return original(self, first_node, second_node, second_node.outputs[0].name)
 
     return patch
 

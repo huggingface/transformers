@@ -53,11 +53,6 @@ class Dots3NoteVisionConfig(PreTrainedConfig):
     default_rope_type = "axial"
     initializer_range: float = 0.02
     rope_parameters: dict | None = None
-    base_model_tp_plan = {
-        "blocks.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "blocks.*.mlp.experts.down_proj": "rowwise",
-        "blocks.*.mlp.experts": "moe_tp_experts",
-    }
     base_model_ep_plan = {
         "blocks.*.mlp.experts.gate_up_proj": "grouped_gemm",
         "blocks.*.mlp.experts.down_proj": "grouped_gemm",
@@ -205,7 +200,6 @@ class Dots3NoteTextConfig(PreTrainedConfig):
     """
 
     model_type = "dots3_note_text"
-    keys_to_ignore_at_inference = ["past_key_values"]
     base_model_tp_plan = {
         "layers.*.self_attn.q_b_proj": "colwise",
         "layers.*.self_attn.k_rope_only_layernorm": "replicated_with_grad_allreduce",
@@ -213,9 +207,6 @@ class Dots3NoteTextConfig(PreTrainedConfig):
         "layers.*.self_attn.kv_b_proj": "colwise",
         "layers.*.self_attn.g_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -340,6 +331,10 @@ class Dots3NoteTextConfig(PreTrainedConfig):
         )
         super().__post_init__(**kwargs)
 
+    @property
+    def index_group_size(self) -> int:
+        return 1
+
     def convert_rope_params_to_dict(self, **kwargs):
         """Convert legacy RoPE settings to separate DSA/SWA entries, using each layer type's rotary head fraction."""
         swa_rope_theta = kwargs.pop("swa_rope_theta", 50_000.0)
@@ -395,7 +390,6 @@ class Dots3NoteConfig(PreTrainedConfig):
         "vision_config": Dots3NoteVisionConfig,
         "audio_config": Dots3NoteAudioConfig,
     }
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     text_config: dict | Dots3NoteTextConfig | None = None
     vision_config: dict | Dots3NoteVisionConfig | None = None

@@ -148,6 +148,7 @@ PRIVATE_MODELS = [
     "VoxtralRealtimeTextModel",
     "VoxtralRealtimeTextForCausalLM",
     "VoxtralRealtimeTextPreTrainedModel",
+    "PI05ActionExpertModel",
 ]
 
 # Update this list for models that are not tested with a comment explaining the reason it should not be.
@@ -205,6 +206,7 @@ IGNORE_NON_TESTED = [
     "Ernie4_5_VL_MoeModel",  # BC alias
     "PeAudioFrameLevelModel",
     "PI0Model",  # special arch, tested through PI0ForConditionalGeneration
+    "PI05Model",  # special arch, tested through PI05ForConditionalGeneration
     "UVDocBridge",  # Building part of a bigger model, tested implicitly through UVDocModel
     "VibeVoiceAcousticTokenizerDecoderModel",
     "VibeVoiceAcousticTokenizerEncoderModel",
@@ -220,6 +222,7 @@ IGNORE_NON_TESTED = [
     "SLANetBackbone",
     "CsmBackboneModel",
     "PeAudioVideoModel",  # FIXME @eustlib, model isn't covered as backbone
+    "OmniASRAudioModel",  # Building part of bigger (tested) model. Tested implicitly through OmniASRForConditionalGeneration.
 ]
 
 # Update this list with test files that don't have a tester with a `all_model_classes` variable and which don't
@@ -358,6 +361,8 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "RealmForOpenQA",
         "RealmScorer",
         "RealmReader",
+        # Weather forecasting is not an auto task, so only the base model is mapped.
+        "WeatherNext2ForWeatherForecasting",
         "Wav2Vec2ForCTC",
         "HubertForCTC",
         "SEWForCTC",
@@ -409,12 +414,14 @@ IGNORE_NON_AUTO_CONFIGURED = (
         "Molmo2VisionModel",
         "Molmo2VisionBackbone",
         "Molmo2Adapter",  # Building part of bigger (tested) model
+        "Molmo3VisionModel",  # Building part of bigger (tested) model
+        "Molmo3Adapter",  # Building part of bigger (tested) model
         "MoshiForConditionalGeneration",  # no auto class for speech-to-speech
         "Emu3VQVAE",  # no autoclass for VQ-VAE models
         "Emu3TextModel",  # Building part of bigger (tested) model
+        "Apertus1p5VisionTokenizerModel",  # no autoclass for VQ-VAE-style tokenizer models
         "JanusVQVAE",  # no autoclass for VQ-VAE models
         "JanusVisionModel",  # Building part of bigger (tested) model
-        "DeepseekOcr2TextModel",  # Building part of bigger (tested) model
         "DeepseekOcr2VisionModel",  # Building part of bigger (tested) model
         "Step3p7TextModel",  # Building part of bigger (tested) model
         "Step3p7VisionModel",  # Building part of bigger (tested) model
@@ -489,6 +496,9 @@ MODEL_TYPE_TO_DOC_MAPPING = OrderedDict(
         ("inkling_audio", "inkling"),
         ("inkling_vision", "inkling"),
         ("inkling_mm_model", "inkling"),
+        ("inkling2_text", "inkling2"),
+        ("inkling2_vision", "inkling2"),
+        ("inkling2_loop_text", "inkling2_loop"),
         ("nemo_speechlm", "nemotron3_5_transcribe"),
     ]
 )

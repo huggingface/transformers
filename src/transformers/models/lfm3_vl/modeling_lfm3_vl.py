@@ -29,15 +29,23 @@ from ...cache_utils import Cache
 from ...generation import GenerationMixin
 from ...integrations import use_kernel_forward_from_hub
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling, CausalLMOutputWithPast
+from ...modeling_outputs import (
+    BaseModelOutputWithPooling,
+    MultimodalBaseModelOutputWithPast,
+    MultimodalCausalLMOutputWithPast,
+)
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
-from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, torch_compilable_check
+from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, logging, torch_compilable_check
+from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import accepts_precomputed_kwargs, is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ...vision_utils import get_max_seqlen, get_vision_attention_seqlens, get_vision_position_ids
 from ..auto import AutoModel
 from .configuration_lfm3_vl import Lfm3VlConfig, Lfm3VlVisionConfig
+
+
+logger = logging.get_logger(__name__)
 
 
 @use_kernel_forward_from_hub("RMSNorm")
@@ -95,7 +103,7 @@ class Lfm3VlVisionRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_axial_rope_parameters(config: Lfm3VlVisionConfig, device=None, **kwargs) -> tuple[torch.Tensor, float]:
+    def compute_axial_rope_parameters(config: Lfm3VlVisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -111,11 +119,10 @@ class Lfm3VlVisionRotaryEmbedding(nn.Module):
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
-    @torch.no_grad()
     def forward(self, x, position_ids):
-        # position_ids: (2, N) — row 0 = h coords, row 1 = w coords
+        # position_ids: (N, 2) — column 0 = h coords, column 1 = w coords
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling
@@ -128,9 +135,8 @@ class Lfm3VlVisionRotaryEmbedding(nn.Module):
         """
         Recompose the frequencies into the final spatial layout used per each grid.
         """
-        freq_h, freq_w = freq[:, 0], freq[:, 1]
-        freq_hw = torch.cat([freq_h, freq_w], dim=-1)
-        return torch.cat([freq_hw, freq_hw], dim=-1)
+        freq = freq.flatten(1)
+        return torch.cat([freq, freq], dim=-1)
 
 
 def rotate_half(x):
@@ -340,13 +346,14 @@ class Lfm3VlVisionLayer(GradientCheckpointingLayer):
         self.operator_norm = Lfm3VlVisionRMSNorm(config.hidden_size, eps=config.norm_eps)
         self.ffn_norm = Lfm3VlVisionRMSNorm(config.hidden_size, eps=config.norm_eps)
 
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         **kwargs,
     ) -> torch.Tensor:
         residual = hidden_states
@@ -356,13 +363,13 @@ class Lfm3VlVisionLayer(GradientCheckpointingLayer):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                cache=cache,
                 **kwargs,
             )
         else:
             hidden_states = self.conv(
                 hidden_states=self.operator_norm(hidden_states),
-                past_key_values=past_key_values,
+                cache=cache,
                 attention_mask=attention_mask,
                 **kwargs,
             )
@@ -378,7 +385,6 @@ class Lfm3VlPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     input_modalities = ("image", "video", "text")
     supports_gradient_checkpointing = True
-    _skip_keys_device_placement = ["past_key_values"]
 
     _supports_flash_attn = True
     _supports_sdpa = True
@@ -412,7 +418,7 @@ class Lfm3VlVisionModel(Lfm3VlPreTrainedModel):
             config.in_channels * config.temporal_patch_size * config.patch_size**2, config.hidden_size, bias=False
         )
 
-        self.rotary_pos_emb = Lfm3VlVisionRotaryEmbedding(config)
+        self.rotary_emb = Lfm3VlVisionRotaryEmbedding(config)
         self.gradient_checkpointing = False
         self.embedding_norm = Lfm3VlVisionRMSNorm(config.hidden_size, eps=config.norm_eps)
         self.layers = nn.ModuleList(
@@ -440,7 +446,7 @@ class Lfm3VlVisionModel(Lfm3VlPreTrainedModel):
 
         hidden_states = self.patch_embed(pixel_values)
         hidden_states = self.embedding_norm(hidden_states)
-        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for layer in self.layers:
             hidden_states = layer(
@@ -477,44 +483,44 @@ class Lfm3VlMultiModalProjector(nn.Module):
         return hidden_states
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for Lfm3Vl outputs, with hidden states and attentions.
-    """
-)
+@auto_docstring
 @dataclass
-class Lfm3VlModelOutputWithPast(BaseModelOutputWithPast):
-    r"""
-    image_pooler_output (`torch.FloatTensor`, *optional*):
-        A `torch.FloatTensor` of size `(num_image_tokens, hidden_size)`.
-        Image features produced by the vision encoder and projected to the language model hidden size.
-    video_pooler_output (`torch.FloatTensor`, *optional*):
-        A `torch.FloatTensor` of size `(num_video_tokens, hidden_size)`.
-        Video features produced by the vision encoder and projected to the language model hidden size.
-    """
+class Lfm3VlModelOutputWithPast(MultimodalBaseModelOutputWithPast):
+    @property
+    def image_pooler_output(self):
+        logger.warning_once(
+            "`image_pooler_output` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+        )
+        return torch.cat(self.image_outputs.pooler_output, dim=0)
 
-    image_pooler_output: torch.FloatTensor | None = None
-    video_pooler_output: torch.FloatTensor | None = None
+    @property
+    def video_pooler_output(self):
+        logger.warning_once(
+            "`video_pooler_output` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+        )
+        return torch.cat(self.video_outputs.pooler_output, dim=0)
 
 
-@auto_docstring(
-    custom_intro="""
-    Base class for Lfm3Vl causal language model (or autoregressive) outputs.
-    """
-)
+@auto_docstring
 @dataclass
-class Lfm3VlCausalLMOutputWithPast(CausalLMOutputWithPast):
-    r"""
-    image_pooler_output (`torch.FloatTensor`, *optional*):
-        A `torch.FloatTensor` of size `(num_image_tokens, hidden_size)`.
-        Image features produced by the vision encoder and projected to the language model hidden size.
-    video_pooler_output (`torch.FloatTensor`, *optional*):
-        A `torch.FloatTensor` of size `(num_video_tokens, hidden_size)`.
-        Video features produced by the vision encoder and projected to the language model hidden size.
-    """
+class Lfm3VlCausalLMOutputWithPast(MultimodalCausalLMOutputWithPast):
+    @property
+    def image_pooler_output(self):
+        logger.warning_once(
+            "`image_pooler_output` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.image_outputs.pooler_output` to obtain pooled features."
+        )
+        return torch.cat(self.image_outputs.pooler_output, dim=0)
 
-    image_pooler_output: torch.FloatTensor | None = None
-    video_pooler_output: torch.FloatTensor | None = None
+    @property
+    def video_pooler_output(self):
+        logger.warning_once(
+            "`video_pooler_output` is deprecated and will return a list of all hidden "
+            "states per layer from v5.30; Use `out.video_outputs.pooler_output` to obtain pooled features."
+        )
+        return torch.cat(self.video_outputs.pooler_output, dim=0)
 
 
 @auto_docstring
@@ -601,12 +607,13 @@ class Lfm3VlModel(Lfm3VlPreTrainedModel):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.FloatTensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
@@ -658,19 +665,16 @@ class Lfm3VlModel(Lfm3VlPreTrainedModel):
         outputs = self.language_model(
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **kwargs,
         )
 
         return Lfm3VlModelOutputWithPast(
-            last_hidden_state=outputs.last_hidden_state,
-            past_key_values=outputs.past_key_values,
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            image_pooler_output=image_features if mm_encoder_outputs.get("image") is not None else None,
-            video_pooler_output=video_features if mm_encoder_outputs.get("video") is not None else None,
+            **outputs,
+            image_outputs=mm_encoder_outputs.get("image"),
+            video_outputs=mm_encoder_outputs.get("video"),
         )
 
 
@@ -722,12 +726,13 @@ class Lfm3VlForConditionalGeneration(Lfm3VlPreTrainedModel, GenerationMixin):
 
     @can_return_tuple
     @auto_docstring
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
-        past_key_values: Cache | None = None,
+        cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.FloatTensor | None = None,
         image_grid_thw: torch.LongTensor | None = None,
@@ -769,7 +774,7 @@ class Lfm3VlForConditionalGeneration(Lfm3VlPreTrainedModel, GenerationMixin):
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            cache=cache,
             inputs_embeds=inputs_embeds,
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
@@ -793,11 +798,11 @@ class Lfm3VlForConditionalGeneration(Lfm3VlPreTrainedModel, GenerationMixin):
         return Lfm3VlCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=outputs.past_key_values,
+            cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
-            image_pooler_output=outputs.image_pooler_output,
-            video_pooler_output=outputs.video_pooler_output,
+            image_outputs=outputs.image_outputs,
+            video_outputs=outputs.video_outputs,
         )
 
 

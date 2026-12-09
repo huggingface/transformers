@@ -77,11 +77,7 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
     """
 
     model_type = "qwen4_exp_text"
-    keys_to_ignore_at_inference = ["past_key_values"]
     base_model_tp_plan = {
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_expert.gate_proj": "colwise",
         "layers.*.mlp.shared_expert.up_proj": "colwise",
         "layers.*.mlp.shared_expert.down_proj": "rowwise",
@@ -255,6 +251,10 @@ class Qwen4ExpTextConfig(PreTrainedConfig):
             if self.eos_token_id is None or isinstance(self.eos_token_id, list) and not self.eos_token_id:
                 raise ValueError("eos_token_id must be set when Qwen4-Exp PLE layers are enabled.")
 
+    @property
+    def index_group_size(self) -> int:
+        return self.indexer_compress_ratio
+
 
 @auto_docstring(checkpoint="Qwen/Qwen4-Exp")
 @strict
@@ -307,7 +307,6 @@ class Qwen4ExpConfig(PreTrainedConfig):
         "vision_config": Qwen4ExpVisionConfig,
         "text_config": Qwen4ExpTextConfig,
     }
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     text_config: dict | PreTrainedConfig | None = None
     vision_config: dict | PreTrainedConfig | None = None

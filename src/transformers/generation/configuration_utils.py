@@ -270,7 +270,8 @@ class GenerationConfig(PushToHubMixin):
         watermarking_config (`BaseWatermarkingConfig` or `dict`, *optional*):
             Arguments used to watermark the model outputs by adding a small bias to randomly selected set of "green"
             tokens. See the docs of [`SynthIDTextWatermarkingConfig`] and [`WatermarkingConfig`] for more
-            details. If passed as `Dict`, it will be converted to a `WatermarkingConfig` internally.
+            details. If passed as `Dict`, it will be converted to a `SynthIDTextWatermarkingConfig` if it contains
+            `ngram_len`, and to a `WatermarkingConfig` otherwise.
 
         > Parameters that define the output variables of generate
 
@@ -435,7 +436,11 @@ class GenerationConfig(PushToHubMixin):
 
         self.watermarking_config = kwargs.pop("watermarking_config", None)
         if isinstance(self.watermarking_config, dict):
-            self.watermarking_config = WatermarkingConfig.from_dict(self.watermarking_config)
+            # A serialized watermarking config doesn't store its class, so `ngram_len` (only in SynthID) tells them apart
+            config_class = (
+                SynthIDTextWatermarkingConfig if "ngram_len" in self.watermarking_config else WatermarkingConfig
+            )
+            self.watermarking_config = config_class.from_dict(self.watermarking_config)
 
         # Parameters that define the output variables of `generate`
         self.num_return_sequences = kwargs.pop("num_return_sequences", None)
@@ -1361,7 +1366,9 @@ class GenerationConfig(PushToHubMixin):
             elif hasattr(self, key):
                 if not defaults_only or getattr(self, key) is None:
                     if key == "watermarking_config" and isinstance(value, dict):
-                        value = WatermarkingConfig.from_dict(value)
+                        # A serialized watermarking config doesn't store its class, so `ngram_len` (only in SynthID) tells them apart
+                        config_class = SynthIDTextWatermarkingConfig if "ngram_len" in value else WatermarkingConfig
+                        value = config_class.from_dict(value)
                     setattr(self, key, value)
                     to_remove.append(key)
 
@@ -1475,7 +1482,8 @@ class WatermarkingConfig(BaseWatermarkingConfig):
                 - "selfhash": "green" tokens selection depends on the current token itself (Algorithm 3 from the paper)
                     The downside of this scheme is that it considers all possible next tokens and can be slower than "lefthash".
         - context_width(`int`):
-            The context length of previous tokens to use in seeding. Higher context length makes watermarking more robust.
+            The number of previous tokens kept when seeding. Only "selfhash" uses all of them; "lefthash" seeds on
+            the last token alone, so `context_width > 1` does not change its green lists.
     """
 
     def __init__(
@@ -1643,7 +1651,7 @@ class CompileConfig:
             Whether to try to use dynamic shape graphs.
         backend (`str` or `Callable`, *optional*, defaults to `"inductor"`):
             Backend to be used.
-        mode (`str`, *optional*, defaults to `"reduce-overhead"`):
+        mode (`str` or `None`, *optional*, defaults to `"reduce-overhead"`):
             Controls balance between performance and overhead.
         options (`dict`, *optional*):
             A dictionary of options to pass to the backend.
@@ -1670,14 +1678,22 @@ class CompileConfig:
     fullgraph: bool = False
     dynamic: bool | None = None
     backend: str | Callable = "inductor"
-    mode: str = "reduce-overhead"
+    mode: str | None = "reduce-overhead"
     options: dict | None = None
     # Used to flag our `generate` call to compile on e.g. CPU. Often not optimal, but useful for testing purposes.
     _compile_all_devices = None
+    # We override some fields by default if the model's Cache does not support them - this allows to skip it
+    _allow_overrides: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this instance to a Python dictionary."""
-        return copy.deepcopy({key: value for key, value in self.__dict__.items() if key != "_compile_all_devices"})
+        return copy.deepcopy(
+            {
+                key: value
+                for key, value in self.__dict__.items()
+                if key not in ("_compile_all_devices", "_allow_overrides")
+            }
+        )
 
 
 # TODO: add the @strict decorator to prevent attributes passed as args rather than kwargs
@@ -1692,18 +1708,26 @@ class ContinuousBatchingConfig:
             The number of tokens stored for each layer inside a (full-attention) page. A block storing the cache of N
             layers has N pages (one per layer), each holding cache for `page_size` tokens for one layer. Default is 256.
         num_blocks (`int`, *optional*):
-            Number of blocks in the KV cache. Auto-inferred from GPU memory when `None`.
+            Size of the KV cache, as the number of blocks every cache allocator can hold at the same time. Each request
+            needs at least one block of every allocator, so this is also the maximum number of concurrent requests.
+            Auto-inferred when `None` (preferable over choosing a value manually).
+        num_sectors (`int`, *optional*):
+            Exact size of the KV cache, in sectors. Meant to be left to `None`: it is filled in when the cache is
+            created, with the inferred size or the one converted from `num_blocks`, so that a re-created cache gets the
+            same size.
         max_batch_tokens (`int`, *optional*):
-            Maximum number of tokens in a batch. Auto-inferred from GPU memory when `None`.
+            Maximum number of tokens in a batch. Defaults to 8192 when `None`.
         max_memory_percent (`float`, *optional*):
-            Maximum percentage of free GPU memory (after the model is loaded) to use for the KV cache. When `None`,
-            resolved at runtime to 0.9 if there is no logit processing and 0.8 if there is, to leave headroom for
-            vocabulary-sized temporary tensors.
+            Maximum percentage of free GPU memory (after the model is loaded) to use for continuous batching: the KV
+            cache, the input / output buffers and the activations. When `None`, resolved at runtime to 0.9, or 0.6 on
+            MPS and CPU where memory is shared with the host. The rest of the free memory is a margin, which is useful
+            because some costs like the memory of CUDA graphs outside of torch are hard to measure.
         max_requests_per_batch (`int`, *optional*):
             Maximum number of requests per batch. Auto-inferred from workload hints when `None`, with fallback of 1024.
         max_blocks_per_request (`int`, *optional*):
-            Maximum blocks per request, used in the `flash_attn_with_kvcache` fast decode path to dimension
-            the block table. Setting this to 0 disables the fast decode path. Default is None (auto-inferred).
+            Maximum blocks per request, used to dimension the block table, through which the attention kernel
+            reads the paged cache in place. For now, only decode batches use it, with `flash_attn_with_kvcache`.
+            Setting this to 0 disables the block table. Default is None (auto-inferred).
         allow_block_sharing (`bool`, *optional*, defaults to `True`):
             Whether to allow block sharing for prefix caching. Block sharing can only be allowed, never forced,
             as some models do not support it. Disable if you have few short prompts but long generation lengths.
@@ -1711,8 +1735,8 @@ class ContinuousBatchingConfig:
             Whether to enable async double-buffering, which removes CPU overhead from the continuous batching
             loop at the cost of doubled VRAM usage. Auto-detected when `None`.
         use_cuda_graph (`bool` or `tuple[bool, bool]`, *optional*):
-            Whether to enable CUDA graphs. This can be a tuple of booleans (one for the varlen path and one for the
-            decode fast path), a boolean which will apply to both paths, or None (automatically inferred). After calling
+            Whether to enable CUDA graphs. This can be a tuple of booleans (one for varlen batches and one for decode
+            batches), a boolean which will apply to both, or None (automatically inferred). After calling
             `decide_use_cuda_graphs`, the attribute will be a tuple of booleans. Default is None (automatically inferred).
         q_padding_interval_size (`int`, *optional*, defaults to 0):
             Query padding granularity in tokens for CUDA graphs. Uses a preset from `continuous_api.py` when
@@ -1721,13 +1745,13 @@ class ContinuousBatchingConfig:
             KV padding granularity in tokens for CUDA graphs. Uses a preset from `continuous_api.py` when
             set to 0.
         varlen_compile_config (`CompileConfig`, *optional*):
-            CompileConfig for varlen (prefill) path. Default is None (uses generation_config fallback)
-            The varlen path handles batches with varying query and KV lengths, often benefiting from dynamic=True.
+            CompileConfig for varlen batches. Default is None (uses generation_config fallback)
+            Varlen batches have varying query and KV lengths, often benefiting from dynamic=True.
         decode_compile_config (`CompileConfig`, *optional*):
-            CompileConfig for decode (fast) path. Default is None (uses generation_config fallback)
-            The decode path handles batches has no dynamic KV length, so static shapes are a better fit.
+            CompileConfig for decode batches. Default is None (uses generation_config fallback)
+            Decode batches that use the block table have no dynamic KV length, so static shapes are a better fit.
         default_compile_level (`int`, *optional*, defaults to 0):
-            If this is >0 and no compile config is provided for varlen or decode path, a default compile config will be
+            If this is >0 and no varlen or decode compile config is provided, a default compile config will be
             provided. The level can go up to 3, and a higher level means more performance but longer warmup time.
         scheduler_type (`str`, *optional*, defaults to `"fifo"`):
             Scheduler type to use.
@@ -1738,7 +1762,8 @@ class ContinuousBatchingConfig:
         seed (`int | None`, *optional*):
             An optional seed for generation. If not specified, the internal seed will be set to a random value.
         auto_switch_to_flash (`bool`, *optional*, defaults to `True`):
-            Whether to automatically switch to flash attention (if available) when the implementation is SDPA or eager.
+            Whether to automatically switch to flash attention (if available) when the implementation is SDPA or eager
+            and the model is in float16 or bfloat16.
             Default is True, because flash is much better for continuous batching.
         cpu_offload_space (`float`, *optional*, defaults to 0.0):
             CPU swap space in GiB for KV cache offloading. A pre-allocated pinned CPU buffer of this size is
@@ -1774,19 +1799,23 @@ class ContinuousBatchingConfig:
     # Number of blocks the cache contains. Usually better to leave it as None and be auto inferred.
     num_blocks: int | None = None
 
-    # The maximum number of tokens in a batch. Once the page size is set, this can be auto inferred using GPU size.
+    # Exact number of sectors in the cache. Filled in when the cache is created, which memoizes its size.
+    num_sectors: int | None = None
+
+    # The maximum number of tokens in a batch. If None, defaults to 8192.
     max_batch_tokens: int | None = None
 
-    # The max percentage of free GPU memory (after the model is loaded) to use for the KV cache. If None, auto resolved
-    # to 0.9 (no logit processing) or 0.8 (logit processing) to leave headroom for temporary tensors.
+    # The max percentage of free GPU memory (after the model is loaded) to use for continuous batching. If None, auto
+    # resolved to 0.9, or 0.6 on MPS and CPU where memory is shared with the host.
     max_memory_percent: float | None = None
 
     # The maximum number of requests in a batch. Helps limiting the memory footprint of the logits, which scale with the
     # vocabulary size.
     max_requests_per_batch: int | None = None
 
-    # This is only used in the flash_attn_with_kvcache fast decode path to dimension the block table. If it is set to 0,
-    # the fast decode path will not be used. Auto-inferred from GPU memory when `None` (default).
+    # Dimensions the block table, through which the attention kernel reads the paged cache in place. For now, only
+    # decode batches use it, with flash_attn_with_kvcache. If it is set to 0, the block table will not be used.
+    # Auto-inferred from GPU memory when `None` (default).
     max_blocks_per_request: int | None = None
 
     # Block sharing can only be allowed, but never forced: some model just do not support it. If you only have a few
@@ -1797,8 +1826,8 @@ class ContinuousBatchingConfig:
     # doubling the VRAM usage. If None, will be automatically detected.
     use_async_batching: bool | None = None
 
-    # Enables cuda graphs. This can be a tuple of booleans (one for the varlen path and one for the decode fast path), a
-    # boolean which will apply to both paths, or None (automatically inferred). After calling `decide_use_cuda_graphs`,
+    # Enables cuda graphs. This can be a tuple of booleans (one for varlen batches and one for decode batches), a
+    # boolean which will apply to both, or None (automatically inferred). After calling `decide_use_cuda_graphs`,
     # the attribute will ALWAYS be a tuple of booleans.
     use_cuda_graph: bool | tuple[bool, bool] | None = None
 
@@ -1808,10 +1837,10 @@ class ContinuousBatchingConfig:
     q_padding_interval_size: int = 0
     kv_padding_interval_size: int = 0
 
-    # Compile configs for the two execution paths. If None, uses the compile_config from generation_config as fallback.
+    # Compile configs for varlen and decode batches. If None, uses the compile_config from generation_config as fallback.
     varlen_compile_config: CompileConfig | None = None
     decode_compile_config: CompileConfig | None = None
-    # Compile level for the executions path, if no compile config is provided for the path. Default is 0 (no compile).
+    # Compile level for a batch kind with no compile config. Default is 0 (no compile).
     # Level 1: `mode=default, dynamic=True`
     # Level 2: `mode=max-autotune-no-cudagraphs, dynamic=True`
     # Level 3: `mode=max-autotune-no-cudagraphs, dynamic=False`
@@ -1909,7 +1938,7 @@ class ContinuousBatchingConfig:
 
     @property
     def cuda_graph_booleans(self) -> tuple[bool, bool]:
-        """The cuda graph booleans for the varlen and decode paths."""
+        """The cuda graph booleans for varlen and decode batches."""
         if self.use_cuda_graph is None:
             return False, False
         if isinstance(self.use_cuda_graph, bool):
@@ -1918,5 +1947,5 @@ class ContinuousBatchingConfig:
 
     @property
     def fallback_max_blocks_per_request(self) -> int:
-        """Fallback if no user-hint is given and decode path is available."""
+        """Fallback if no user-hint is given and the block table is available."""
         return 32

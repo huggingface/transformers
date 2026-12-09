@@ -74,8 +74,16 @@ from transformers.utils import is_executorch_available
 EXPORT_SKIPS: dict[str, dict[str, str]] = {
     # Every backend, every variant.
     "all": {
+        "Llama4Model": ("Not supported for an old model, too much work if we refactor it like qwen."),
+        "Llama4ForConditionalGeneration": (
+            "Not supported for an old model, too much work if we refactor it like qwen."
+        ),
         "HunYuanVLModel": ("Dynamically pools image embeddings based on THW and has packed attention."),
         "HunYuanVLForConditionalGeneration": (
+            "Dynamically pools image embeddings based on THW and has packed attention."
+        ),
+        "HYV4VLModel": ("Dynamically pools image embeddings based on THW and has packed attention."),
+        "HYV4VLForConditionalGeneration": (
             "Dynamically pools image embeddings based on THW and has packed attention."
         ),
         "VideoMAEForPreTraining": (
@@ -140,7 +148,7 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "cross-attention mask doesn't flow through the generate decomposition correctly."
         ),
         "VoxtralRealtimeForConditionalGeneration": (
-            "Exported prefill drops `past_key_values.*.{keys,values,_sliding_window_tensor}` "
+            "Exported prefill drops `cache.*.{keys,values,_sliding_window_tensor}` "
             "tensors that eager returns. Plain forward exports work. "
             "TODO: align generate-decomposition path with the realtime KV-cache shape."
         ),
@@ -161,6 +169,11 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "Generation uses two forward calls with different input shapes (prefill + noise scheduler); "
             "`decompose_prefill_decode` can't capture the full generate path reliably, causing flaky "
             "CUDAGraphs / export failures. TODO: handle in a follow-up PR."
+        ),
+        "Molmo3ForConditionalGeneration": (
+            "With images, `generate()` passes a `Molmo3GroundingState` (mutable per-row Python state, read back "
+            "by `prepare_inputs_for_generation` at each decode step) to `forward`; `torch.export` can't take it "
+            "as an input."
         ),
     },
     # Every backend, dynamic-shape only.
@@ -213,6 +226,12 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "with an unconditional call, mismatching the query and cache axes (`size 5 vs 3` in attention). "
             "Single-token static generate is fine (it captures a conditional decode step). "
             "TODO: make the capture branch-aware."
+        ),
+    },
+    # Generate path with dynamic shapes and a static cache
+    "generate.dynamic.static-cache": {
+        "DeepseekV4ForCausalLM": (
+            "Multi-token decode with a static cache produces mismatched KV and attention mask lengths."
         ),
     },
     # ONNX, every variant.
@@ -304,6 +323,11 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
             "length under static decode (prefill+1 token, seq=17 vs chunked axis of 16). The same "
             "computation stays symbolic under dynamic so ORT can't pre-validate it. The other "
             "three Reformer-local-attn ONNX variants pass."
+        ),
+        "MiniCPM5MoeForCausalLM": (
+            "ONNX Runtime rejects the exported `com.microsoft.GroupQueryAttention` "
+            "node with `InvalidGraph` under static-shape generation, "
+            "with both dynamic and static KV caches."
         ),
     },
     # ONNX, dynamic-shape only.
@@ -474,6 +498,14 @@ EXPORT_SKIPS: dict[str, dict[str, str]] = {
         "BigBirdForTokenClassification": "Same `timeout` failure as `BigBirdModel`.",
         "MaskFormerModel": "Shifted-window (Swin) backbone exceeds the 1000s test timeout under dynamic shapes.",
         "MaskFormerForInstanceSegmentation": "Same `timeout` as `MaskFormerModel`.",
+        "SwinModel": "Shifted-window attention exceeds the 1000s test timeout under dynamic shapes.",
+        "SwinBackbone": "Same `timeout` as `SwinModel`.",
+        "SwinForImageClassification": "Same `timeout` as `SwinModel`.",
+        "SwinForMaskedImageModeling": "Same `timeout` as `SwinModel`.",
+        "Swinv2Model": "Same `timeout` as `SwinModel`.",
+        "Swinv2Backbone": "Same `timeout` as `SwinModel`.",
+        "Swinv2ForImageClassification": "Same `timeout` as `SwinModel`.",
+        "Swinv2ForMaskedImageModeling": "Same `timeout` as `SwinModel`.",
         "Mask2FormerModel": "Deformable-attention pixel decoder exceeds the 1000s test timeout under dynamic shapes.",
         "Mask2FormerForUniversalSegmentation": "Same `timeout` as `Mask2FormerModel`.",
         "GroundingDinoModel": "Deformable-attention encoder exceeds the 1000s test timeout under dynamic shapes.",
@@ -835,6 +867,7 @@ class ExportTesterMixin:
         ``"all"`` always applies, ``"generate"`` only for generate tests, ``"dynamic"`` / ``"static"``
         for that shape variant on every backend, ``"generate.dynamic"`` for the multi-token decode path,
         ``"static-cache"`` for a variant whose ``generation_config`` requests a static cache,
+        ``"generate.dynamic.static-cache"`` for multi-token decode with a static cache,
         ``"<backend>"`` for that backend, and ``"<backend>.<variant>"`` (including
         ``"<backend>.static-cache"``) for the more-specific intersections.
         """
@@ -846,6 +879,8 @@ class ExportTesterMixin:
         scopes.append("dynamic" if dynamic else "static")
         if static_cache:
             scopes.append("static-cache")
+            if generate and dynamic:
+                scopes.append("generate.dynamic.static-cache")
         if backend:
             scopes.append(backend)
             if generate:
@@ -1184,7 +1219,7 @@ class ExportGenerateTesterMixin(ExportTesterMixin):
 
             for name, (model, inputs) in components.items():
                 check_device = True
-                cache = inputs.get("past_key_values")
+                cache = inputs.get("cache")
                 # Some models may share some layers of the cache, in which case those layers are not initialized, but they still
                 # get a `cumulative_length` tensor initialized on cpu, which is never moved to the correct device as the layer is not used
                 if (

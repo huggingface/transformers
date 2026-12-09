@@ -27,7 +27,8 @@ from ...utils import ModelOutput, TransformersKwargs, auto_docstring, can_return
 from ...utils.generic import merge_with_config_defaults, no_inherit_decorator
 from ...utils.output_capturing import capture_outputs
 from ..auto import AutoModel
-from ..qwen3.modeling_qwen3 import Qwen3Attention, Qwen3DecoderLayer, Qwen3RMSNorm, Qwen3RotaryEmbedding
+from ..llama.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding
+from ..qwen3.modeling_qwen3 import Qwen3Attention, Qwen3DecoderLayer, Qwen3MLP
 from .configuration_pe_audio_video import PeAudioVideoConfig, PeAudioVideoEncoderConfig
 
 
@@ -278,13 +279,17 @@ class PeAudioVideoEncoderAttention(Qwen3Attention):
         return attn_output, attn_weights
 
 
+class PeAudioVideoEncoderMLP(Qwen3MLP):
+    pass
+
+
 class PeAudioVideoEncoderLayer(Qwen3DecoderLayer):
     def __init__(self, config, layer_idx):
         super().__init__(config, layer_idx)
         del self.attention_type
 
 
-class PeAudioVideoEncoderRMSNorm(Qwen3RMSNorm): ...
+class PeAudioVideoEncoderRMSNorm(LlamaRMSNorm): ...
 
 
 def stack_freqs(cos: torch.Tensor, sin: torch.Tensor):
@@ -303,7 +308,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     return (q_ * freqs_cis).sum(5).flatten(3), (k_ * freqs_cis).sum(5).flatten(3)
 
 
-class PeAudioVideoEncoderRotaryEmbedding(Qwen3RotaryEmbedding): ...
+class PeAudioVideoEncoderRotaryEmbedding(LlamaRotaryEmbedding): ...
 
 
 @auto_docstring
@@ -312,7 +317,6 @@ class PeAudioVideoPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = True
     _no_split_modules = ["PeAudioVideoEncoderLayer", "TimmWrapperForImageClassification"]
-    _skip_keys_device_placement = ["past_key_values"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_flex_attn = True
@@ -552,7 +556,7 @@ class PeAudioVideoModel(PeAudioVideoPreTrainedModel):
         r"audio_model\.text_model\.(?!rotary_emb)": r"^text_model\.(?!rotary_emb)",
         r"video_model\.text_model\.(?!rotary_emb)": r"^text_model\.(?!rotary_emb)",
         r"audio_video_encoder\.embedder\.audio_encoder\.(?!rotary_emb)": r"audio_model\.audio_encoder\.(?!rotary_emb)",
-        r"audio_video_encoder\.embedder\.video_encoder\.(?!rotary_emb|.*\.rope\.pos_embed)": r"video_model\.video_encoder\.(?!rotary_emb|.*\.rope\.pos_embed)",
+        r"audio_video_encoder\.embedder\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))": r"video_model\.video_encoder\.(?!rotary_emb|.*\.rope\.(?:pos_embed|bands))",
     }
 
     def __init__(self, config: PeAudioVideoConfig):

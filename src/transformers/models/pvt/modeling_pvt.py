@@ -412,9 +412,8 @@ class PvtPreTrainedModel(PreTrainedModel):
     base_model_prefix = "pvt"
     main_input_name = "pixel_values"
     input_modalities = ("image",)
-    _no_split_modules = []
+    _no_split_modules = ["PvtPatchEmbeddings", "PvtLayer"]
 
-    @torch.no_grad()
     def _init_weights(self, module: nn.Module) -> None:
         """Initialize the weights"""
         super()._init_weights(module)

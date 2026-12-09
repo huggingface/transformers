@@ -46,8 +46,11 @@ class GPTNeoConfig(PreTrainedConfig):
     ```"""
 
     model_type = "gpt_neo"
-    keys_to_ignore_at_inference = ["past_key_values"]
-    attribute_map = {"num_attention_heads": "num_heads", "num_hidden_layers": "num_layers"}
+    attribute_map = {
+        "num_attention_heads": "num_heads",
+        "num_hidden_layers": "num_layers",
+        "sliding_window": "window_size",
+    }
 
     vocab_size: int = 50257
     max_position_embeddings: int = 2048
@@ -69,11 +72,20 @@ class GPTNeoConfig(PreTrainedConfig):
     eos_token_id: int | list[int] | None = 50256
     pad_token_id: int | None = None
     tie_word_embeddings: bool = True
+    layer_types: list[str] | None = None
 
     def __post_init__(self, **kwargs):
         if self.attention_types is None:
             self.attention_types = [[["global", "local"], 12]]
         self.attention_layers = self.expand_attention_types_params(self.attention_types)
+        if self.layer_types is None:
+            self.layer_types = [
+                "sliding_attention" if attention_type == "local" else "full_attention"
+                for attention_type in self.attention_layers
+            ]
+        self.resid_dropout = float(self.resid_dropout)
+        self.embed_dropout = float(self.embed_dropout)
+        self.attention_dropout = float(self.attention_dropout)
         super().__post_init__(**kwargs)
 
     def validate_architecture(self):

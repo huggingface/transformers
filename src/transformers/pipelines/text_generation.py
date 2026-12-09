@@ -397,7 +397,7 @@ class TextGenerationPipeline(Pipeline):
 
         if isinstance(output, ModelOutput):
             generated_sequence = output.sequences
-            other_outputs = {k: v for k, v in output.items() if k not in {"sequences", "past_key_values"}}
+            other_outputs = {k: v for k, v in output.items() if k not in {"sequences", "cache"}}
             out_b = generated_sequence.shape[0]
 
             for key, value in other_outputs.items():
@@ -485,13 +485,8 @@ class TextGenerationPipeline(Pipeline):
                                 # New-style templates need to see the prompt as `prefix`, because chat
                                 # templates often pre-write part of the assistant message (e.g. an
                                 # opening <think> tag), which affects parsing.
-                                prompt_prefix = self.tokenizer.decode(
-                                    sequence[:prompt_token_length],
-                                    skip_special_tokens=skip_special_tokens,
-                                    clean_up_tokenization_spaces=clean_up_tokenization_spaces,
-                                )
                                 assistant_message = self.tokenizer.parse_response(
-                                    all_text, prefix=prompt_prefix, tools=tools
+                                    sequence[prompt_token_length:], prefix=sequence[:prompt_token_length], tools=tools
                                 )
                             else:
                                 # If there's no template, then we have to assume it's all content
