@@ -787,11 +787,6 @@ class StaticCompressedLayer(StaticLayer):
         """Retain raw compression candidates until the next crop."""
         self.record_past = True
 
-    @property
-    def is_compileable(self) -> bool:
-        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
-        return not self.record_past
-
     def update_compressed_states(
         self,
         states: torch.Tensor,
@@ -901,6 +896,16 @@ class StaticCompressedLayer(StaticLayer):
             for tensor in stream.values():
                 tensor.copy_(tensor.index_select(0, beam_idx.to(tensor.device)))
 
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
+                    "compile_config with `mode=None`"
+                )
+            compile_config.mode = None
+        return compile_config
+
 
 # Compression and sliding-window methods compose through cooperative super() calls
 class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
@@ -955,6 +960,10 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
         super().reset()
         self.keys_history.clear()
         self.values_history.clear()
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        compile_config = StaticCompressedLayer.restrict_compile_config(self, compile_config, warnings)
+        return StaticSlidingWindowLayer.restrict_compile_config(self, compile_config, warnings)
 
 
 class BaseQuantizedLayer(DynamicLayer):
@@ -1420,7 +1429,6 @@ class LinearAttentionCacheLayerMixin(ABC):
             self.cumulative_length_linear.add_(1)
 
     def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
-        # It can be None, which is valid, so checking is False
         if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
             if warnings:
                 logger.warning(
