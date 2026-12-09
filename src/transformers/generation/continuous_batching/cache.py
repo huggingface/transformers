@@ -154,6 +154,8 @@ class PagedAttentionCache:
         self.cache_allocators: dict[str, CacheAllocator] = {}
         self.layer_to_allocator: dict[int, CacheAllocator] = {}
         for index, (attn_type, layer_indices) in enumerate(group_layers_by_attn_type(config).items()):
+            # Skip the layers that have no cache
+            layer_indices = [layer_idx for layer_idx in layer_indices if layer_idx in cached_tensor_meta]
             # Create the allocator and register it by name and layer indices
             allocator = self._create_allocator(
                 continuous_batching_config, attn_type, index, layer_indices, cached_tensor_meta

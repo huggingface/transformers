@@ -2045,6 +2045,9 @@ class Cache:
         """Returns the sequence length of the cache for the given layer."""
         if layer_idx >= len(self.layers):
             return 0
+        # A `DummyLayer` has no length, so use the first layer that has one
+        if isinstance(self.layers[layer_idx], DummyLayer):
+            layer_idx = self.is_dummy.index(False)
         return self.layers[layer_idx].get_seq_length()
 
     def get_max_length(self, layer_idx: int | None = None) -> int:
