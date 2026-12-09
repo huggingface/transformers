@@ -651,7 +651,8 @@ class ErgoForCausalLM(DeepseekV3ForCausalLM):
             ignore_index = kwargs.get("ignore_index", -100)
             shift_labels = kwargs.get("shift_labels")
             if shift_labels is None:
-                shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+                # The chunked head consumes token targets directly; it never calls ForCausalLMLoss.
+                shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]  # trf-ignore: TRF053
             if shift_labels.shape != hidden_states.shape[:-1]:
                 raise ValueError("Shifted labels must match the hidden-state token dimensions.")
             shift_labels = shift_labels.to(hidden_states.device).contiguous()

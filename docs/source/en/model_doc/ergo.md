@@ -32,7 +32,8 @@ Key architectural features:
 - **Sigmoid routing** with a bias that only affects which experts are selected, and a routed scaling factor.
 - **Gated residual connections**: attention and the MLP are normalized on both their input and their output, and added to the residual stream through a learned gate per hidden dimension.
 
-The residual stream is kept in `float32`. Embeddings, normalization layers, residual gates and language modeling head are also in `float32`.
+The residual stream, embeddings, normalization layers, residual gates and router weights are kept in `float32`.
+The language modeling head computes FP32 logits; its weights are stored in BF16 in `Amazon-FMR/Ergo-bf16`.
 
 The weights are released under the [Amazon Ergo Open Weight License](https://huggingface.co/Amazon-FMR/Ergo/blob/main/LICENSE.md).
 
@@ -86,10 +87,10 @@ message = generator(messages, max_new_tokens=512)[0]["generated_text"][-1]
 
 With PyTorch 2.14 or later, pass `skip_logits=True` when only the causal language modeling loss is needed.
 The output head computes cross-entropy in chunks while preserving Ergo's FP32 projection and gradient computation.
-Labels are shifted as usual, and `-100` labels are ignored.
+Labels are shifted as usual, and `-100` labels are ignored. Use an unquantized model such as
+`Amazon-FMR/Ergo-bf16`, loaded for training.
 
 ```python
-# model is a BF16 Ergo model with its ordinary, unwrapped output head.
 model.train()
 outputs = model(**inputs, labels=inputs["input_ids"], use_cache=False, skip_logits=True)
 outputs.loss.backward()
