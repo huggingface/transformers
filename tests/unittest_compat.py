@@ -1,0 +1,62 @@
+# Copyright 2026 The HuggingFace Team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""
+Temporary bridge for test classes migrated from `unittest.TestCase` to plain pytest classes.
+
+A migrated test class replaces `unittest.TestCase` with `UnittestCompatMixin` in its bases. The shared test code
+(`ModelTesterMixin`, `GenerationTesterMixin`, testers, ...) keeps working unchanged for both migrated and not yet
+migrated classes. Once no test class inherits from `unittest.TestCase` anymore, the shared code can be converted to
+plain pytest (`assert`, `pytest.skip`, `setup_method`, ...) and this module removed.
+"""
+
+import unittest
+
+
+# Only used to provide the `unittest.TestCase` assertion methods (same failure messages, and still patched by
+# `patch_testing_methods_to_collect_info` in `testing_utils.py`). It is never run as a test.
+_test_case = unittest.TestCase()
+
+_DELEGATED_PREFIXES = ("assert", "fail", "skipTest", "subTest")
+
+
+class UnittestCompatMixin:
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Collect the migrated classes even if their names don't match pytest's `python_classes` (default: `Test*`),
+        # e.g. `LlamaModelTest`. pytest collects any class with `__test__ = True`. It is set on the subclasses only,
+        # so that `UnittestCompatMixin` itself is not collected from the test files importing it.
+        if "__test__" not in cls.__dict__:
+            cls.__test__ = True
+        # pytest doesn't collect a (non `unittest.TestCase`) class with an `__init__`. `ModelTesterHost` (a
+        # `typing.Protocol`) gives one to all `ModelTesterMixin` subclasses: a placeholder that ends up calling
+        # `object.__init__` when no other base class defines `__init__`. Use `object.__init__` directly in that case.
+        if cls.__init__.__name__ == "_no_init_or_replace_init":
+            cls.__init__ = object.__init__
+
+    def setup_method(self, method):
+        # `unittest.TestCase` attributes/hooks still used by the shared test code
+        self._testMethodName = method.__name__
+        if hasattr(self, "setUp"):
+            self.setUp()
+
+    def teardown_method(self, method):
+        if hasattr(self, "tearDown"):
+            self.tearDown()
+
+    def __getattr__(self, name):
+        # Only called for attributes not found the usual way: `self.assertEqual`, `self.skipTest`, `self.subTest`, ...
+        # (`unittest.SkipTest` raised by `skipTest` is reported as a skip by pytest)
+        if name.startswith(_DELEGATED_PREFIXES):
+            return getattr(_test_case, name)
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
