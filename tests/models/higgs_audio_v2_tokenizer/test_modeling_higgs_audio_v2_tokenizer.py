@@ -18,9 +18,10 @@ import unittest
 
 import numpy as np
 
+from tests._helpers import _config_zero_init, floats_tensor, ids_tensor
 from tests.model_tester_config import ModelTesterConfigMixin
 from tests.test_configuration_common import ConfigTester
-from tests.test_modeling_common import ModelTesterMixin, _config_zero_init, floats_tensor, ids_tensor
+from tests.test_modeling_common import ModelTesterMixin
 from transformers import DacConfig, HiggsAudioV2TokenizerConfig, HubertConfig
 from transformers.testing_utils import (
     is_torch_available,
@@ -233,16 +234,12 @@ class HiggsAudioV2TokenizerModelTest(ModelTesterMixin, unittest.TestCase):
                 dict_to_tuple_output = (dict_output["audio_codes"], dict_output["audio_values"])
 
                 for tuple_value, dict_value in zip(tuple_output, dict_to_tuple_output):
-                    self.assertTrue(
-                        torch.allclose(
-                            set_nan_tensor_to_zero(tuple_value), set_nan_tensor_to_zero(dict_value), atol=1e-5
-                        ),
-                        msg=(
-                            "Tuple and dict output are not equal. Difference:"
-                            f" {torch.max(torch.abs(tuple_value - dict_value))}. Tuple has `nan`:"
-                            f" {torch.isnan(tuple_value).any()} and `inf`: {torch.isinf(tuple_value)}. Dict has"
-                            f" `nan`: {torch.isnan(dict_value).any()} and `inf`: {torch.isinf(dict_value)}."
-                        ),
+                    torch.testing.assert_close(
+                        set_nan_tensor_to_zero(tuple_value),
+                        set_nan_tensor_to_zero(dict_value),
+                        rtol=1e-5,
+                        atol=1e-5,
+                        msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                     )
 
         for model_class in self.all_model_classes:
