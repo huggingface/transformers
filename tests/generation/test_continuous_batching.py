@@ -1501,6 +1501,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             allow_block_sharing=allow_block_sharing,
             use_cuda_graph=use_cuda_graph,
             default_compile_level=0,
+            # With eager attention in float32, the sizing probe peaks at 16.8 GB at 8192 tokens (306 MB at 1024)
+            max_batch_tokens=1024,
         )
         self._test_continuous_batching_parity(
             model_id=model_id,
@@ -1519,6 +1521,8 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         continuous_batching_config = ContinuousBatchingConfig(
             use_cuda_graph=use_cuda_graph,
             default_compile_level=1,
+            # With eager attention in float32, the sizing probe peaks at 16.8 GB at 8192 tokens (306 MB at 1024)
+            max_batch_tokens=1024,
         )
         # Flash runs in bf16, where compile and padding can flip near-tied greedy picks: upcast the lm_head
         self._test_continuous_batching_parity(
