@@ -106,6 +106,85 @@ class MlxQuantLinear:
         return _MlxQuantLinear(linear, group_size, bits)
 
 
+def load_gguf_int8_model(model_dir, gguf_file, device="mps", dtype=None, group_size: int = GROUP_SIZE, bits: int = BITS):
+    """Stream a GGUF checkpoint straight into an int8 model, never materializing the full fp16 state dict.
+
+    Builds the model on the meta device, then for each GGUF tensor: dequantizes that ONE tensor, applies the
+    arch processor (e.g. llama q/k un-permute), and either quantizes it to affine-int8 (eligible nn.Linear
+    weights) or materializes it as fp16 (embeddings, norms). Peak memory stays ~ one tensor + the growing
+    int8 weights, instead of the ~2x-weights fp16 load spike.
+    """
+    import os
+
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    from accelerate import init_empty_weights
+
+    from ...modeling_gguf_pytorch_utils import (
+        TENSOR_PROCESSORS,
+        TensorProcessor,
+        get_gguf_hf_weights_map,
+    )
+    from ...models.auto import AutoConfig, AutoModelForCausalLM
+
+    if dtype is None:
+        dtype = torch.float16
+    from gguf import GGUFReader, dequantize
+
+    path = os.path.join(model_dir, gguf_file)
+    config = AutoConfig.from_pretrained(model_dir, gguf_file=gguf_file)
+    with init_empty_weights():
+        model = AutoModelForCausalLM.from_config(config)
+    model.eval()
+
+    reader = GGUFReader(path)
+    architecture = config.model_type
+    proc_cfg = {
+        "num_attention_heads": getattr(config, "num_attention_heads", None),
+        "num_key_value_heads": getattr(config, "num_key_value_heads", None)
+        or getattr(config, "num_attention_heads", None),
+    }
+    processor = TENSOR_PROCESSORS.get(architecture, TensorProcessor)(config=proc_cfg)
+    name_map = get_gguf_hf_weights_map(model, processor)
+
+    n_quant = 0
+    n_fp16 = 0
+    for tensor in reader.tensors:
+        weights = dequantize(tensor.data, tensor.tensor_type)  # numpy, fp32
+        result = processor.process(
+            weights=weights, name=tensor.name, tensor_key_mapping=name_map, parsed_parameters=None
+        )
+        weights, gname = result.weights, result.name
+        if gname is None or gname not in name_map:
+            continue
+        hf_name = name_map[gname]  # e.g. model.layers.0.self_attn.q_proj.weight
+        w = torch.from_numpy(np.copy(weights)).to(dtype)
+        del weights
+        mod_name, _, attr = hf_name.rpartition(".")
+        module = model.get_submodule(mod_name)
+
+        if isinstance(module, nn.Linear) and attr == "weight" and module.in_features % group_size == 0:
+            if getattr(module, "bias", None) is not None:
+                # llama-family has no Linear bias; bail loudly rather than silently drop it
+                raise NotImplementedError(f"{hf_name}: quantized Linear with bias is not handled")
+            shim = type("_W", (), {"weight": w.to(device), "bias": None})()
+            parent_name, _, child = mod_name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            setattr(parent, child, MlxQuantLinear(shim, group_size, bits))
+            n_quant += 1
+        else:
+            module._parameters[attr] = nn.Parameter(w.to(device), requires_grad=False)
+            n_fp16 += 1
+        del w
+
+    leftover = [n for n, p in model.named_parameters() if p.is_meta]
+    if leftover:
+        raise RuntimeError(f"{len(leftover)} params never loaded from GGUF, e.g. {leftover[:4]}")
+    logger.info(f"MLX int8 direct load: {n_quant} Linear layers quantized, {n_fp16} tensors kept fp16")
+    return model
+
+
 def convert_to_mlx_int8(model, group_size: int = GROUP_SIZE, bits: int = BITS, skip=()):
     """Swap every eligible `nn.Linear` in `model` in place. Returns (n_converted, skipped_names)."""
     import gc
