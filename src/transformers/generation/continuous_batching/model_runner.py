@@ -41,7 +41,6 @@ from .requests import FutureRequestState, RequestStatus, create_warmup_future_st
 from .utils import (
     MLA_PREFILL_MIN_TOKENS,
     accelerator_graph_capture_context,
-    attn_mask_is_needed,
     create_accelerator_graph,
     get_memory_pools,
     logger,
@@ -1208,13 +1207,8 @@ class ModelRunner:
             )
             full_read_peak, _, _ = self._measure_peak_memory(model, 1, num_q_tokens, read_tokens, use_padding=True)
             read_costs.append(max(0, full_read_peak - half_read_peak) / (read_tokens - read_tokens // 2))
-        # Attention through a mask (eager, sdpa) builds [query, key] scores, so the cost per cache token read grows with
-        # the number of query tokens: it is extrapolated to a batch of `max_batch_tokens` query tokens. Other attention
-        # kernels read the cache at a cost per token that does not depend on the query tokens, and the other transient
-        # peaks of a forward can hide that cost at some query lengths (eg. MoE experts on a few tokens), so the largest
-        # cost measured is kept
-        read_cost = max(read_costs)
-        if attn_mask_is_needed(self.cache.config) and len(read_costs) > 1:
+        read_cost = read_costs[0]
+        if len(read_costs) > 1:
             per_query_token = max(0.0, (read_costs[1] - read_costs[0]) / (query_lengths[1] - query_lengths[0]))
-            read_cost = read_costs[0] + per_query_token * (max_batch_tokens - query_lengths[0])
+            read_cost += per_query_token * (max_batch_tokens - query_lengths[0])
         return pre_lm_head_peak, pre_row_cost, read_cost, lm_head_peak, row_cost
