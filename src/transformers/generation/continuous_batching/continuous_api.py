@@ -32,7 +32,7 @@ from torch import nn
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-from ...configuration_utils import PretrainedConfig
+from ...configuration_utils import PretrainedConfig, get_head_shapes
 from ...generation.configuration_utils import ContinuousBatchingConfig, GenerationConfig
 from ...utils.generic import is_flash_attention_requested
 from ...utils.import_utils import (
@@ -1104,16 +1104,27 @@ class ContinuousBatchingManager:
         # Only the text model generates: in a multimodal model, flash may be unsupported for the whole model (e.g. image
         # tokens attending each other both ways) but supported by its language model
         text_config = model.config.get_text_config()
+        text_model = model if text_config is model.config else model.get_decoder()
         original_attn_impl = text_config._attn_implementation
         target_implem = original_attn_impl
-        supports_flash = model._supports_flash_attn or model.get_decoder()._supports_flash_attn
 
         # Check if flash attention is supported and available
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
         is_paged = target_implem == "paged|eager"
         # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
-        is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
-        if not is_flash and not is_paged and is_half_precision and supports_flash and auto_switch_to_flash:
+        is_half_precision = text_model.dtype in (torch.float16, torch.bfloat16)
+        # Its kernels take head dims up to 256: a model with larger heads (e.g. Gemma 4, whose full-attention layers have
+        # 512) is not switched either
+        head_dim = get_head_shapes(model.config.get_text_config(decoder=True))[1]
+        fits_flash = (max(head_dim) if isinstance(head_dim, list) else head_dim) <= 256
+        if (
+            not is_flash
+            and not is_paged
+            and is_half_precision
+            and fits_flash
+            and text_model._supports_flash_attn
+            and auto_switch_to_flash
+        ):
             # Try to use FA3 (Hopper), then FA4 (B200/B300: its paged KV and sinks are not on SM120 GPUs like the RTX PRO
             # 6000), then FA2, then give up. Both regular package or kernels is fine.
             # MLA models attend with 192-dim values (padded to the key dim), which FA4 does not take
@@ -1153,10 +1164,7 @@ class ContinuousBatchingManager:
 
         # If the target implementation is different from the original, set it and save the original
         if target_implem != original_attn_impl:
-            if text_config is model.config:
-                model.set_attn_implementation(target_implem)
-            else:
-                model.get_decoder().set_attn_implementation(target_implem)
+            text_model.set_attn_implementation(target_implem)
             self._original_attn_impl = original_attn_impl
 
     def warmup(self) -> None:
