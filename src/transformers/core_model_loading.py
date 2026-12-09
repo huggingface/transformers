@@ -1903,14 +1903,18 @@ def convert_and_load_state_dict_in_model(
 
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
-        # 1. Quantizer rename -> canonical key + component index from `serialized_names`
-        key, component = original_key, 0
+        # 1. Model renamings first so `hf_quantizer.rename_layer` always sees canonical model module names
+        key = apply_renamings(original_key, renamings)
+        was_renamed = key != original_key
+        # 2. Quantizer rename -> canonical key + component index from `serialized_names`
+        component = 0
         if hf_quantizer is not None:
-            key, component = hf_quantizer.rename_layer(original_key)
-
-        # 2. Model renamings + at most one WeightConverter
+            key, component = hf_quantizer.rename_layer(key)
+        # Re-run renamings only if step 1 didn't match and peeling a companion suffix revealed a `.weight`-anchored rename
+        pending_renamings = renamings if (not was_renamed and component != 0) else []
+        # 3. Match at most one WeightConverter + adjust `base_model_prefix`
         renamed_key, source_pattern = rename_source_key(
-            key, renamings, converters, base_model_prefix, meta_model_state_dict
+            key, pending_renamings, converters, base_model_prefix, meta_model_state_dict
         )
         if renamed_key not in meta_model_state_dict and original_key in meta_model_state_dict:
             renamed_key, source_pattern = rename_source_key(

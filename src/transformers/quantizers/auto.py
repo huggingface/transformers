@@ -418,33 +418,18 @@ class MixQuantizationQuantizer(HfQuantizer):
         """
         from ..core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
-        checkpoint = {}
-        if transforms is not None:
+        if self.checkpoint_names and transforms is not None:
             converters = [t for t in transforms if isinstance(t, WeightConverter)]
             renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
-            if self.checkpoint_names:
-                checkpoint = {
-                    pattern: quantizer for pattern, quantizer in self.quantizers.items() if "*" not in pattern
-                }
-                renamed = {
-                    rename_source_key(f"{pattern}.weight", renamings, converters)[0].rpartition(".")[0]: quantizer
-                    for pattern, quantizer in self.quantizers.items()
-                }
-                self.set_quantizers(renamed)
-                self.checkpoint_names = False
-            # Also include reversed checkpoint names so a saved plan written in model names (e.g. `layers.0.mlp.experts`)
-            # matches reverted checkpoint keys (`layers.0.block_sparse_moe.experts.*.w1.weight_scale_inv`) in `rename_layer`.
-            reversed_renamings = [r.reverse_transform() for r in renamings[::-1]]
-            for pattern, quantizer in self.quantizers.items():
-                if "*" not in pattern:
-                    reverted = rename_source_key(f"{pattern}.weight", reversed_renamings, [])[0].rpartition(".")[0]
-                    if reverted != pattern:
-                        checkpoint.setdefault(reverted, quantizer)
+            renamed = {
+                rename_source_key(f"{pattern}.weight", renamings, converters)[0].rpartition(".")[0]: quantizer
+                for pattern, quantizer in self.quantizers.items()
+            }
+            self.set_quantizers(renamed)
+            self.checkpoint_names = False
 
-        # Exact names first (the checkpoint's too, for `rename_layer` on its keys), then globs, `"*"` last.
-        patterns = self.quantizers | checkpoint
-        order = sorted(patterns, key=lambda pattern: ("*" in pattern) + (pattern == "*"))
-        self.patterns = [(pattern, patterns[pattern]) for pattern in order]
+        order = sorted(self.quantizers, key=lambda pattern: ("*" in pattern) + (pattern == "*"))
+        self.patterns = [(pattern, self.quantizers[pattern]) for pattern in order]
         self.compile_matcher()
 
     def compile_matcher(self):
