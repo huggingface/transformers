@@ -482,9 +482,9 @@ class ExportedModelTest(unittest.TestCase):
     def _check_runs_non_tensor_outputs(self, exporter, config):
         """Outputs that are no graph outputs come back as the model returned them, also once saved and loaded: the
         `None`s of hidden states asked for by layer index (`output_hidden_states=[2]`), MaskFormer-Swin's spatial
-        sizes."""
+        sizes. A field set after the output is built (Chameleon's `pooler_output`) keeps its tensor."""
         from transformers.exporters import ExportedModel
-        from transformers.modeling_outputs import BaseModelOutput
+        from transformers.modeling_outputs import BaseModelOutputWithPooling
 
         class NonTensorOutputs(torch.nn.Module):
             def __init__(self):
@@ -493,9 +493,11 @@ class ExportedModelTest(unittest.TestCase):
 
             def forward(self, hidden_states):
                 hidden_states = hidden_states * self.scale
-                return BaseModelOutput(
+                outputs = BaseModelOutputWithPooling(
                     last_hidden_state=hidden_states, hidden_states=(None, (4, 5), hidden_states + 1)
                 )
+                outputs.pooler_output = hidden_states.mean(-1)
+                return outputs
 
         model, inputs = NonTensorOutputs().eval(), {"hidden_states": torch.randn(4, 5)}
         with torch.no_grad():
@@ -510,6 +512,7 @@ class ExportedModelTest(unittest.TestCase):
                 self.assertEqual(outputs.hidden_states[:2], (None, (4, 5)))
                 torch.testing.assert_close(outputs.hidden_states[2], expected.hidden_states[2])
                 torch.testing.assert_close(outputs.last_hidden_state, expected.last_hidden_state)
+                torch.testing.assert_close(outputs.pooler_output, expected.pooler_output)
 
     @require_onnxscript
     @require_onnxruntime
