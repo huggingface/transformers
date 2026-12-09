@@ -59,6 +59,23 @@ def _physical_cores() -> int:
     return len(cores)
 
 
+def _compile_config(core: openvino.Core, program: openvino.Model, device: str, torch_threads: int | None) -> dict:
+    """The compile properties for `device`: the `runtime_options` the export recorded that the device supports
+    (OpenVINO doesn't apply them itself, so an fp32 model would run in bf16 on AMX CPUs; optimum-intel also records
+    GPU-only ones), under the CPU's latency defaults, with OpenVINO pinned next to `torch_threads`."""
+    config = {}
+    if program.has_rt_info("runtime_options"):
+        supported = set(core.get_property(device, "SUPPORTED_PROPERTIES"))
+        options = dict(program.get_rt_info("runtime_options").value)
+        config = {name: value for name, value in options.items() if name in supported}
+    if device == "CPU":
+        config["PERFORMANCE_HINT"] = "LATENCY"
+        if torch_threads is not None:
+            config["INFERENCE_NUM_THREADS"] = max(1, _physical_cores() - torch_threads)
+            config["ENABLE_CPU_PINNING"] = True
+    return config
+
+
 def openvino_output_tensor(value, port) -> torch.Tensor:
     """An inference result as a torch tensor. OpenVINO's Python API returns a bf16 output as a float16 array of the
     bf16 bits (NumPy has no bf16), which read as float16 give wrong values: reinterpret those bits as bf16."""
@@ -98,22 +115,11 @@ class OpenVINOModelRunner(ModelRunner):
         slows the OpenVINO call next to it (EmbeddingGemma2 on 56 Xeon cores, torch pooling after each call: 69.5 ms
         with both pools on every core, 50.1 ms with 8 torch threads, OpenVINO alone 49.5 ms)."""
         device = _openvino_device_name(device)
-        defaults = {}
-        if device == "CPU":
-            defaults = {"PERFORMANCE_HINT": "LATENCY"}
-            if torch_threads is not None:
-                torch.set_num_threads(torch_threads)
-                defaults["INFERENCE_NUM_THREADS"] = max(1, _physical_cores() - torch_threads)
-                defaults["ENABLE_CPU_PINNING"] = True
-        # OpenVINO doesn't apply the recorded `runtime_options` (the inference precision, else bf16 on AMX CPUs) itself;
-        # keep the ones the device supports, optimum-intel also records GPU-only ones
+        if device == "CPU" and torch_threads is not None:
+            torch.set_num_threads(torch_threads)
         core = openvino.Core()
-        recorded = {}
-        if program.has_rt_info("runtime_options"):
-            supported = set(core.get_property(device, "SUPPORTED_PROPERTIES"))
-            options = program.get_rt_info("runtime_options").value
-            recorded = {name: value for name, value in dict(options).items() if name in supported}
-        return cls(core.compile_model(program, device, {**recorded, **defaults, **(config or {})}), metadata)
+        config = {**_compile_config(core, program, device, torch_threads), **(config or {})}
+        return cls(core.compile_model(program, device, config), metadata)
 
     def __call__(self, share_inputs: bool = True, share_outputs: bool = False, **kwargs) -> Any:
         feed = openvino_feed(self.compiled_model, kwargs)
