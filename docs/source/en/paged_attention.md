@@ -57,7 +57,7 @@ cu_seq_lens_k: 0,0_1_______________________8
 
 ## With the block table
 
-The `flash_attn_with_kvcache` kernel reads the paged cache in place through a block table. For now, only decode batches, where each request has exactly one query token, use it. This is more efficient than reading the cache without the block table, but it can't handle varlen batches.
+The `flash_attn_with_kvcache` kernel reads the paged cache in place through a block table. Decode batches, where each request has exactly one query token, use it. With FlashAttention 3, varlen batches use it too, as its kernel takes several query tokens per request. This is more efficient than reading the cache without the block table.
 
 ### Cache behavior
 

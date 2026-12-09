@@ -542,9 +542,10 @@ class ContinuousBatchingIOs:
                     for layer_type in self.max_length_k.keys()
                 }
 
-        # When using block table, max_length_q and max_length_k are not used by flash_attn_with_kvcache, so we set them
-        # to constant `1` to avoid dynamo guards on these changing integer values. This applies throughout this method.
-        kwargs["max_length_q"] = 1 if self.use_block_table else self.max_length_q
+        # When using block table, max_length_k is not used by flash_attn_with_kvcache, so we set it to constant `1` to
+        # avoid dynamo guards on this changing integer value. max_length_q is 1 for decode batches, and the padded
+        # number of query tokens for varlen batches, which use the block table with FA3.
+        kwargs["max_length_q"] = self.max_length_q
 
         # For the attributes that are lists of tensors, we construct list of tensor references
         for i in range(len(self.cache.cache_allocators)):

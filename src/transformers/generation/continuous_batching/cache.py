@@ -22,6 +22,7 @@ import torch
 
 from ...configuration_utils import PreTrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig
+from ...utils.generic import is_flash_attention_requested
 from .cache_allocators import (
     FULL_ATTENTION,
     SLIDING_ATTENTION,
@@ -215,6 +216,10 @@ class PagedAttentionCache:
         # Helper attributes for the scheduler
         self.read_cache_limit = self._infer_read_cache_limit()
         self.max_block_table_length = self._infer_max_block_table_length()
+        # With FA3, varlen batches use the block table too: its paged kernel takes several query tokens per request
+        self.use_varlen_block_table = self.max_block_table_length > 0 and is_flash_attention_requested(
+            self.config, version=3
+        )
         # Helper attribute for the input/output classes
         self.max_tokens_read = max(ca.tokens_per_page * ca.num_blocks for ca in self.cache_allocators.values())
         # Helper attribute for the model runner and for admitting requests (computed while the cache is empty)

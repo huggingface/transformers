@@ -210,7 +210,7 @@ By default, `max_batch_tokens` is `8192`, bounded by available GPU memory and ne
 | CUDA graphs | ↑ graph storage | ✓ less dispatch overhead | ✓ |
 | Async batching | ↑ ~2× I/O buffers | ✓ overlaps CPU/GPU | |
 | Compilation | ↑ warmup-time only | ✓ faster forward passes | ✓ |
-| Block table | ↑ block table per request | ✓ faster decode-only steps | ✓ |
+| Block table | ↑ block table per request | ✓ faster decode steps (all steps with FA3) | ✓ |
 | CPU offloading | ↑ pinned CPU memory | ✓ skips some re-prefills | |
 | Prefix caching | ↓ shared KV blocks | ✓ skips redundant prefill | ✓ TTFT |
 | Paged attention | ↓ no fragmentation | ✓ dynamic batch membership | |
@@ -308,7 +308,7 @@ The manager runs two kinds of batches, and each kind has its own graphs.
 
 When active, the manager pads query and KV lengths to fixed intervals so shapes repeat and graphs reuse. Smaller values of `q_padding_interval_size` and `kv_padding_interval_size` reduce wasted compute on padding, but this means there are more unique shapes the graph has to record and store which costs more memory. Decode batches pad their number of requests to a power of 2 instead, up to `max_requests_per_batch`.
 
-The padded sizes form the graph key, and a new key triggers a new graph capture. The key also holds the longest query of a request, which is the padded number of query tokens for varlen batches and 1 for decode batches, so a varlen batch and a decode batch never share a graph. A decode batch that uses the [block table](#block-table) reads no KV through indices, so its key only has the number of query tokens and the longest query.
+The padded sizes form the graph key, and a new key triggers a new graph capture. The key also holds the longest query of a request, which is the padded number of query tokens for varlen batches and 1 for decode batches, so a varlen batch and a decode batch never share a graph. A batch that uses the [block table](#block-table) reads no KV through indices, so its key only has the number of query tokens and the longest query.
 
 ```py
 cb_config = ContinuousBatchingConfig(
@@ -350,7 +350,7 @@ The level supplies a default [`CompileConfig`] to varlen and decode batches. It 
 
 ### Block table
 
-Decode batches (one query token per request) can use the `flash_attn_with_kvcache` kernel instead of the variable-length kernel. This is faster because the kernel reads and writes the paged KV cache in-place through a block table, rather than gathering the KV through indices. A decode batch uses the block table if every request in it fits in the block table. For now, varlen batches never use it. See [Paged attention](./paged_attention) for kernel-level details.
+Decode batches (one query token per request) can use the `flash_attn_with_kvcache` kernel instead of the variable-length kernel. This is faster because the kernel reads and writes the paged KV cache in-place through a block table, rather than gathering the KV through indices. A decode batch uses the block table if every request in it fits in the block table. With FlashAttention 3, whose `flash_attn_with_kvcache` takes several query tokens per request, varlen batches use it on the same condition, and the block table is widened to hold `max_batch_tokens`. See [Paged attention](./paged_attention) for kernel-level details.
 
 The block table is sized by `max_blocks_per_request`, which dimensions the per-request block table. By default this is auto-inferred. If `max_prompt_length` and `max_generated_length` are set on the manager, the block table is sized to fit the maximum sequence length. Otherwise, a fallback default (32 blocks per request) is used.
 

@@ -1726,7 +1726,8 @@ class ContinuousBatchingConfig:
             Maximum number of requests per batch. Auto-inferred from workload hints when `None`, with fallback of 1024.
         max_blocks_per_request (`int`, *optional*):
             Maximum blocks per request, used to dimension the block table, through which the attention kernel
-            reads the paged cache in place. For now, only decode batches use it, with `flash_attn_with_kvcache`.
+            reads the paged cache in place with `flash_attn_with_kvcache`. Decode batches use it, and so do varlen
+            batches with FA3, which widens it to hold `max_batch_tokens`.
             Setting this to 0 disables the block table. Default is None (auto-inferred).
         allow_block_sharing (`bool`, *optional*, defaults to `True`):
             Whether to allow block sharing for prefix caching. Block sharing can only be allowed, never forced,
@@ -1813,8 +1814,9 @@ class ContinuousBatchingConfig:
     # vocabulary size.
     max_requests_per_batch: int | None = None
 
-    # Dimensions the block table, through which the attention kernel reads the paged cache in place. For now, only
-    # decode batches use it, with flash_attn_with_kvcache. If it is set to 0, the block table will not be used.
+    # Dimensions the block table, through which the attention kernel reads the paged cache in place. Decode batches use
+    # it, with flash_attn_with_kvcache, and so do varlen batches with FA3. If it is set to 0, the block table will not
+    # be used.
     # Auto-inferred from GPU memory when `None` (default).
     max_blocks_per_request: int | None = None
 

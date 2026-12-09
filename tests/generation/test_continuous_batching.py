@@ -2296,15 +2296,24 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
             upcast_lm_head=is_fa and use_compile,
         )
 
-    @parameterized.expand([(False, False), (False, True), (True, False), (True, True)])
+    @parameterized.expand(
+        [
+            (use_cuda_graph, use_async, attn_implementation)
+            for use_cuda_graph, use_async in [(False, False), (False, True), (True, False), (True, True)]
+            for attn_implementation in ["flash_attention_2", "flash_attention_3"]
+        ]
+    )
     @slow
-    @require_flash_attn
-    def test_flash_attn_with_kvcache_parity(self, use_cuda_graph: bool, use_async: bool) -> None:
-        """Test that flash attention with kvcache (flash_attn_with_kvcache path) produces same outputs as varlen."""
+    def test_flash_attn_with_kvcache_parity(
+        self, use_cuda_graph: bool, use_async: bool, attn_implementation: str
+    ) -> None:
+        """Test that flash attention with kvcache (flash_attn_with_kvcache path) produces same outputs as varlen. With
+        FA3, varlen batches use it too, with varlen queries."""
+        flexible_flash_skip(self, attn_implementation)
         model_id = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
         # Upcast the lm_head: in bf16, near-tied logits round to the same value and padding (CUDA graphs) flips greedy picks
         tokenizer, model = get_tokenizer_and_model(
-            model_id, "flash_attention_2", torch_device, torch.bfloat16, upcast_lm_head=True
+            model_id, attn_implementation, torch_device, torch.bfloat16, upcast_lm_head=True
         )
         user_messages = _DEFAULT_USER_MESSAGES[:]
         input_ids = get_generation_inputs(user_messages, tokenizer, for_continuous_batching=True)
@@ -2328,11 +2337,11 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         continuous_batching_config.max_blocks_per_request = 16
         # Wrap the kvcache function to check the block table path is actually used
         og_kvcache_fn = fa_utils._flash_with_kvcache_fn
-        called = [False]
+        calls = []
 
         @functools.wraps(og_kvcache_fn)
         def spy_kvcache_fn(*args, **kwargs):
-            called[0] = True
+            calls.append(kwargs)
             return og_kvcache_fn(*args, **kwargs)
 
         fa_utils._flash_with_kvcache_fn = spy_kvcache_fn
@@ -2345,7 +2354,10 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         finally:
             fa_utils._flash_with_kvcache_fn = og_kvcache_fn
 
-        self.assertTrue(called[0], "The block table (flash_attn_with_kvcache) was not used.")
+        self.assertTrue(calls, "The block table (flash_attn_with_kvcache) was not used.")
+        # Only FA3 takes varlen queries, so that the prefills use the block table too
+        uses_varlen_queries = any("cu_seqlens_q" in kwargs for kwargs in calls)
+        self.assertEqual(uses_varlen_queries, attn_implementation == "flash_attention_3")
 
         self.assertEqual(len(outputs_varlen), len(outputs_kvcache))
         for (_, out_varlen), (_, out_kvcache) in zip(outputs_varlen.items(), outputs_kvcache.items()):
