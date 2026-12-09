@@ -26,11 +26,12 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...distributed.utils import is_dtensor
 from ...integrations import use_experts_implementation
+from ...loss.loss_utils import ForCausalLMLoss
 from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
 from ...modeling_layers import GradientCheckpointingLayer
-from ...modeling_outputs import MoeModelOutputWithPast
+from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, RopeParameters, dynamic_rope_update
-from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
+from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, is_torch_greater_or_equal
 from ...utils.generic import maybe_autocast, merge_with_config_defaults
@@ -352,12 +353,22 @@ class ErgoLinearWithFP32Output(nn.Linear):
         super().__init__(in_features, out_features, bias=False, dtype=dtype)
         self.cast_input_to_weight_dtype = cast_input_to_weight_dtype
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states, labels=None, ignore_index=-100):
         # Round the operands to the branch dtype and accumulate into fp32 for router and vocabulary logits.
         if self.cast_input_to_weight_dtype:
             hidden_states = hidden_states.to(self.weight.dtype)
         weight = self.weight.to(hidden_states.dtype)
         with maybe_autocast(hidden_states.device.type, enabled=False):
+            if labels is not None:
+                # Keep both logits and their gradients in FP32, after the usual branch-dtype rounding.
+                return F.linear_cross_entropy(
+                    hidden_states.reshape(-1, hidden_states.shape[-1]).float(),
+                    weight.float(),
+                    labels.reshape(-1),
+                    ignore_index=ignore_index,
+                    reduction="none",
+                    options=nn.LinearCrossEntropyOptions(acc_policy="accurate", acc_dtype=torch.float32),
+                )
             if (
                 hidden_states.is_cuda
                 and hidden_states.dtype in (torch.float16, torch.bfloat16)
@@ -595,8 +606,81 @@ class ErgoForCausalLM(DeepseekV3ForCausalLM):
 
     @can_return_tuple
     @auto_docstring
-    def forward(self, **super_kwargs):
-        return super().forward(**super_kwargs)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache: Cache | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        skip_logits: bool = False,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> MoeCausalLMOutputWithPast:
+        r"""
+        skip_logits (`bool`, *optional*, defaults to `False`):
+            Compute the causal language modeling loss in chunks without returning logits. Requires labels, PyTorch
+            2.14 or later, the default loss and an unwrapped output head. Tensor parallelism is not supported.
+        """
+        if skip_logits:
+            if not is_torch_greater_or_equal("2.14"):
+                raise ImportError("Ergo's skip_logits=True requires PyTorch 2.14 or later.")
+            if labels is None or not isinstance(logits_to_keep, int) or logits_to_keep != 0:
+                raise ValueError("skip_logits=True requires labels and logits_to_keep=0.")
+            if self.loss_function is not ForCausalLMLoss:
+                raise ValueError("skip_logits=True requires the default causal language modeling loss.")
+            if not isinstance(self.lm_head, ErgoLinearWithFP32Output) or (self.tp_size or 1) > 1:
+                raise ValueError("skip_logits=True requires an unwrapped output head without tensor parallelism.")
+
+        outputs: MoeModelOutputWithPast = self.model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kwargs,
+        )
+
+        hidden_states = outputs.last_hidden_state
+        logits = None
+        loss = None
+        if skip_logits:
+            ignore_index = kwargs.get("ignore_index", -100)
+            shift_labels = kwargs.get("shift_labels")
+            if shift_labels is None:
+                shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+            if shift_labels.shape != hidden_states.shape[:-1]:
+                raise ValueError("Shifted labels must match the hidden-state token dimensions.")
+            shift_labels = shift_labels.to(hidden_states.device).contiguous()
+            # Call the module so sharding hooks also run for the loss-only path.
+            loss = self.lm_head(hidden_states, labels=shift_labels, ignore_index=ignore_index).sum()
+            num_items = kwargs.get("num_items_in_batch")
+            if num_items is None:
+                count = (shift_labels != ignore_index).sum()
+                loss = loss / count.clamp_min(1)
+                # Match CE's all-ignored mean: NaN loss, zero gradients.
+                loss = torch.where(count == 0, loss.new_full((), float("nan")), loss)
+            else:
+                if torch.is_tensor(num_items):
+                    num_items = num_items.to(loss.device)
+                loss = loss / num_items
+        else:
+            hidden_states = slice_logits_to_keep(hidden_states, logits_to_keep)
+            logits = self.lm_head(hidden_states)
+            if labels is not None:
+                loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.vocab_size, **kwargs)
+
+        return MoeCausalLMOutputWithPast(
+            loss=loss,
+            logits=logits,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=outputs.router_logits,
+        )
 
 
 __all__ = ["ErgoConfig", "ErgoPreTrainedModel", "ErgoModel", "ErgoForCausalLM"]

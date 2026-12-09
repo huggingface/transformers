@@ -82,6 +82,24 @@ generator = pipeline("text-generation", model=model, tokenizer=tokenizer)
 message = generator(messages, max_new_tokens=512)[0]["generated_text"][-1]
 ```
 
+## Training without materializing logits
+
+With PyTorch 2.14 or later, pass `skip_logits=True` when only the causal language modeling loss is needed.
+The output head computes cross-entropy in chunks while preserving Ergo's FP32 projection and gradient computation.
+Labels are shifted as usual, and `-100` labels are ignored.
+
+```python
+# model is a BF16 Ergo model with its ordinary, unwrapped output head.
+model.train()
+outputs = model(**inputs, labels=inputs["input_ids"], use_cache=False, skip_logits=True)
+outputs.loss.backward()
+assert outputs.logits is None
+```
+
+This option supports the default loss with `logits_to_keep=0`. Tensor parallelism, quantized or adapter-wrapped
+output heads, and higher-order differentiation are not supported. It is opt-in on each forward call;
+ordinary forwards and generation continue returning logits.
+
 ## ErgoConfig
 
 [[autodoc]] ErgoConfig
