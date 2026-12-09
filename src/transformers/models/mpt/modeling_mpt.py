@@ -272,11 +272,6 @@ class MptModel(MptPreTrainedModel):
     def get_input_embeddings(self):
         return self.wte
 
-    def build_mpt_alibi_tensor(
-        self, attention_mask: torch.Tensor, num_heads: int, dtype: torch.dtype, alibi_bias_max: int = 8
-    ) -> torch.Tensor:
-        return build_mpt_alibi_tensor(attention_mask, num_heads, dtype, alibi_bias_max)
-
     def set_input_embeddings(self, new_embeddings: torch.Tensor):
         self.wte = new_embeddings
 
@@ -359,7 +354,7 @@ class MptModel(MptPreTrainedModel):
 
         # We take care to integrate alibi bias in the causal_mask here. Unlike Falcon, it is not divided by
         # sqrt(head_dim), as MPT adds it to the already scaled scores.
-        alibi = self.build_mpt_alibi_tensor(causal_mask, self.num_heads, dtype=hidden_states.dtype)
+        alibi = build_mpt_alibi_tensor(causal_mask, self.num_heads, dtype=hidden_states.dtype)
         causal_mask = alibi.masked_fill_(causal_mask < -1, min_dtype)
 
         for block in self.blocks:
