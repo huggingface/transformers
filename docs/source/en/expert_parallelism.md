@@ -55,7 +55,7 @@ Each MoE model defines two plans in its config: `base_model_tp_plan` for the den
 | `"all_to_all"`, see [token dispatch](#token-dispatch) | Works for any layout, including `ep_size > tp_size`. Only the routed tokens move. | Two all-to-all collectives and one host sync per layer, so it does not capture in a CUDA graph. |
 | `"all_reduce"` | No tokens move and no host sync, so decode captures in a CUDA graph. | Requires `ep_size=tp_size`. Every rank runs its experts over the whole batch, so its cost grows with the batch. |
 | `"deepgemm_megamoe"` | DeepGEMM Mega MoE fuses the dispatch, the experts and the combine in one kernel. Every layer of an EP group shares its symmetric-memory buffers. | Requires `ep_size=tp_size`, and FP8 activations with FP4 experts on SM100+. Inference only. |
-| `"deepep"` | [DeepEP](https://github.com/deepseek-ai/DeepEP)'s dispatch and combine, from [kernels-community/deep-ep](https://huggingface.co/kernels-community/deep-ep). Works for any layout. Under CUDA graph capture or `torch.compile`, it runs on worst-case-sized rows with no host sync, so decode captures in a CUDA graph. | Needs compute capability 9.0 or newer, NCCL 2.32.3 or newer, a CUDA toolkit 13.1 or newer (`nvcc`) at runtime, and a hidden size that is a multiple of 256. Eagerly, it reads the received counts back to the host. |
+| `"deepep"`, see [DeepEP](#deepep) | Works for any layout. Only the routed tokens move, and decode captures in a CUDA graph. | Needs SM90+, a recent NCCL and a CUDA toolkit at runtime. Slower than `"all_reduce"` for small shared batches. |
 | `"auto"`, the default | Runs `"all_reduce"` at inference when the ranks of an expert group share one batch, and `"all_to_all"` otherwise. | Not always the fastest choice: a workload can benefit from a custom implementation, see [Adding an implementation](#adding-an-implementation). |
 
 > [!NOTE]
@@ -184,6 +184,33 @@ These configurations each use eight GPUs:
 
 > [!WARNING]
 > The [`Trainer`] does not account for token dispatch yet: batch and token counting assume the all-reduce layout, where the ranks of a TP group share a batch and `fsdp_size` data-parallel shards exist. Trainer support for dispatch comes in a follow-up.
+
+## DeepEP
+
+The `"deepep"` implementation runs the dispatch and combine of [DeepEP](https://github.com/deepseek-ai/DeepEP), distributed by [kernels-community/deep-ep](https://huggingface.co/kernels-community/deep-ep). It works for the same layouts as `"all_to_all"`. Each rank receives one row per routed (token, local expert) pair, so its experts only run their own routes. Under CUDA graph capture or `torch.compile`, it skips the host sync and sizes the rows for the worst case, so decode captures in a CUDA graph. It also supports training.
+
+The `"deepep"` implementation requires:
+
+- CUDA GPU with compute capability ≥ 9.0 (Hopper or newer), on a single node.
+- NCCL 2.32.3 or later, loaded by PyTorch (e.g. `nvidia-nccl-cu13==2.32.3`).
+- A full CUDA toolkit with `nvcc`, version 13.1 or later, for the kernel's JIT compilation. Transformers locates it the same way as for [DeepGEMM](./experts_interface#deepgemm).
+- A hidden size that is a multiple of 256.
+- The [kernels](https://github.com/huggingface/kernels) package.
+
+```py
+from transformers import AutoModelForCausalLM
+from transformers.distributed import DistributedConfig
+
+distributed_config = DistributedConfig(
+    tp_size=1,
+    fsdp_size=8,
+    ep_size=8,
+    ep_implementation="deepep",
+)
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-30B-A3B", distributed_config=distributed_config)
+```
+
+Loading fails with an error that names the missing requirement. Every layer of an EP group shares one DeepEP buffer, which grows when a batch outgrows it. Warm up eagerly at the largest batch you capture. `transformers.integrations.deepep.destroy_deepep_buffers()` frees the buffers.
 
 ## Combining with FSDP2
 
