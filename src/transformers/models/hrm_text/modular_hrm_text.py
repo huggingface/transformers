@@ -40,7 +40,7 @@ from ..llama.modeling_llama import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..llama4.modeling_llama4 import Llama4TextWeightlessRMSNorm
+from ..llama4.modeling_llama4 import Llama4TextUnweightedRMSNorm
 
 
 logger = logging.get_logger(__name__)
@@ -138,7 +138,7 @@ class HrmTextConfig(LlamaConfig):
         PreTrainedConfig._attn_implementation.__set__(self, value)
 
 
-class HrmTextRMSNorm(Llama4TextWeightlessRMSNorm):
+class HrmTextUnweightedRMSNorm(Llama4TextUnweightedRMSNorm):
     pass
 
 
@@ -218,8 +218,8 @@ class HrmTextAttention(LlamaAttention):
 class HrmTextDecoderLayer(LlamaDecoderLayer):
     def __init__(self, config: HrmTextConfig, layer_idx: int):
         super().__init__()
-        self.input_layernorm = HrmTextRMSNorm(eps=config.rms_norm_eps)
-        self.post_attention_layernorm = HrmTextRMSNorm(eps=config.rms_norm_eps)
+        self.input_layernorm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.post_attention_layernorm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
 
 
 class HrmTextStack(nn.Module):
@@ -230,7 +230,7 @@ class HrmTextStack(nn.Module):
         self.layers = nn.ModuleList(
             [HrmTextDecoderLayer(config, layer_idx) for layer_idx in range(config.num_layers_per_stack)]
         )
-        self.final_norm = HrmTextRMSNorm(eps=config.rms_norm_eps)
+        self.final_norm = HrmTextUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(

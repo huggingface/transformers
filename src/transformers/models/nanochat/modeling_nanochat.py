@@ -41,7 +41,7 @@ from ...utils.output_capturing import capture_outputs
 from .configuration_nanochat import NanoChatConfig
 
 
-class NanoChatRMSNorm(torch.nn.Module):
+class NanoChatUnweightedRMSNorm(torch.nn.Module):
     def __init__(self, eps: float = 1e-6):
         super().__init__()
         self.variance_epsilon = eps
@@ -198,8 +198,8 @@ class NanoChatAttention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
 
-        self.q_norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
-        self.k_norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.q_norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.k_norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -271,8 +271,8 @@ class NanoChatDecoderLayer(GradientCheckpointingLayer):
 
         self.mlp = NanoChatMLP(config)
 
-        self.input_layernorm = NanoChatRMSNorm(eps=config.rms_norm_eps)
-        self.post_attention_layernorm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.input_layernorm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
+        self.post_attention_layernorm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -346,7 +346,7 @@ class NanoChatModel(NanoChatPreTrainedModel):
             [NanoChatDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
 
-        self.norm = NanoChatRMSNorm(eps=config.rms_norm_eps)
+        self.norm = NanoChatUnweightedRMSNorm(eps=config.rms_norm_eps)
         self.rotary_emb = NanoChatRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
 
