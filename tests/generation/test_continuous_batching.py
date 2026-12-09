@@ -314,7 +314,7 @@ def _make_linear_allocator(
     return LinearAttentionCacheAllocator(
         index=index,
         config=None,  # type: ignore
-        num_key_value_heads=1,
+        cached_tensor_meta={},
         cache_dtype=torch.float16,
         page_size=4,
         layer_indices=layer_indices if layer_indices is not None else [0],
