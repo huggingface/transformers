@@ -3838,6 +3838,8 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
         with torch.no_grad():
             outputs = getattr(model, method_name)(**inputs_dict, return_dict=True)
             outputs_all = getattr(model, method_name)(**inputs_dict, output_hidden_states=True, return_dict=True)
+            # Selecting other hidden states must not drop the ones the features use
+            outputs_first = getattr(model, method_name)(**inputs_dict, output_hidden_states=[0], return_dict=True)
 
         def features(output):
             return {
@@ -3847,6 +3849,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
             }
 
         torch.testing.assert_close(features(outputs), features(outputs_all))
+        torch.testing.assert_close(features(outputs_first), features(outputs_all))
 
         # Most models only capture hidden states when requested, so there is nothing to compare
         hidden_states = outputs.hidden_states

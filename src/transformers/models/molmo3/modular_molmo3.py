@@ -25,7 +25,6 @@ from torch.nn import functional as F
 
 from ... import initialization as init
 from ...activations import ACT2FN
-from ...backbone_utils import filter_output_hidden_states
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...image_processing_utils import BatchFeature
@@ -58,6 +57,7 @@ from ...utils import (
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import no_inherit_decorator
 from ...utils.import_utils import requires
+from ...utils.output_capturing import select_hidden_states
 from ...video_utils import VideoInput, VideoMetadata, get_video_size, make_batched_videos
 from ..llama.modeling_llama import LlamaDecoderLayer
 from ..molmo2.configuration_molmo2 import (
@@ -1153,7 +1153,9 @@ class Molmo3Model(Molmo2Model):
         self.post_init()
 
     @can_return_tuple
-    @filter_output_hidden_states
+    @select_hidden_states(
+        lambda self: [layer + 1 if layer >= 0 else layer for layer in self.config.adapter_config.vision_feature_layer]
+    )
     @auto_docstring(
         custom_intro="Obtains pooled image features from the vision tower and the adapter: the `pooler_output` is a "
         "tuple with one `(num_image_tokens, hidden_size)` tensor per image."
