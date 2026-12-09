@@ -39,7 +39,7 @@ from ...modeling_outputs import (
 )
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
 from ...pytorch_utils import apply_chunking_to_forward
-from ...utils import ModelOutput, auto_docstring, logging
+from ...utils import ModelOutput, auto_docstring, logging, torch_compilable_check
 from ...utils.deprecation import deprecate_kwarg
 from .configuration_xlm import XLMConfig
 
@@ -64,7 +64,9 @@ def get_masks(slen, lengths, causal, padding_mask=None):
     if padding_mask is not None:
         mask = padding_mask
     else:
-        torch._assert_async(torch.all(lengths <= slen), "lengths must not exceed sequence length")
+        torch_compilable_check(
+            torch.all(lengths <= slen), "lengths must not exceed sequence length", error_type=RuntimeError
+        )
         mask = alen < lengths[:, None]
 
     # attention mask is the same as mask, or triangular inferior attention (causal)
@@ -766,11 +768,11 @@ class XLMModel(XLMPreTrainedModel):
             Length of each sentence that can be used to avoid performing attention on padding token indices. You can
             also use *attention_mask* for the same result (see above), kept here for compatibility. Indices selected in
             `[0, ..., input_ids.size(-1)]`.
-        next_sequence_length (`int`, *optional*):
-            Number of new tokens to process when continuing generation with a cache.
         cache (`dict[str, torch.Tensor]`, *optional*):
             Instance of `EncoderDecoderCache` that contains precomputed KV states. Can be used to speed up sequential
             decoding.
+        next_sequence_length (`int`, *optional*):
+            Number of new tokens to process when continuing generation with a cache.
         """
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
@@ -796,7 +798,9 @@ class XLMModel(XLMPreTrainedModel):
 
         # check inputs
         assert lengths.size(0) == bs
-        torch._assert_async(torch.all(lengths <= slen), "lengths must not exceed sequence length")
+        torch_compilable_check(
+            torch.all(lengths <= slen), "lengths must not exceed sequence length", error_type=RuntimeError
+        )
 
         # generate masks
         mask, attn_mask = get_masks(slen, lengths, self.causal, padding_mask=attention_mask)
@@ -938,6 +942,7 @@ class XLMWithLMHeadModel(XLMPreTrainedModel, GenerationMixin):
         self, generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
     ):
         if generation_config.cache_implementation in ALL_STATIC_CACHE_IMPLEMENTATIONS:
+            # XLM appends a mask token during generation, which needs one extra cache slot.
             max_cache_length += 1
         return super()._prepare_cache_for_generation(
             generation_config, model_kwargs, generation_mode, batch_size, max_cache_length
