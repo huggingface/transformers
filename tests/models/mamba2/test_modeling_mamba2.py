@@ -25,9 +25,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_memory_cleanup_mixin import MemoryCleanupMixin
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -87,6 +89,7 @@ class Mamba2ModelTester:
         num_choices=4,
         scope=None,
         tie_word_embeddings=False,
+        time_step_limit=(0.0, float("inf")),
     ):
         self.parent = parent
         self.num_heads = num_heads
@@ -114,6 +117,7 @@ class Mamba2ModelTester:
         self.eos_token_id = vocab_size - 1
         self.pad_token_id = vocab_size - 1
         self.tie_word_embeddings = tie_word_embeddings
+        self.time_step_limit = time_step_limit
 
     def prepare_config_and_inputs(
         self, gradient_checkpointing=False, scale_attn_by_inverse_layer_idx=False, reorder_and_upcast_attn=False
@@ -165,6 +169,7 @@ class Mamba2ModelTester:
             pad_token_id=self.pad_token_id,
             gradient_checkpointing=gradient_checkpointing,
             tie_word_embeddings=self.tie_word_embeddings,
+            time_step_limit=self.time_step_limit,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -217,6 +222,10 @@ class Mamba2ModelTester:
         model.to(device)
         model.eval()
 
+        # Enable kernels path
+        if device != "cpu":
+            model.use_kernels = True
+
         input_ids = input_ids[:1].to(device)
         prefill_len = input_ids.shape[1] // 2 + 1
         prompt = input_ids[:, :prefill_len]
@@ -250,8 +259,9 @@ class Mamba2ModelTester:
             model.activation_checkpointing_enable()
 
         token_emb = model.embeddings(input_ids)
-        outputs_fast = model.layers[0].mixer.cuda_kernels_forward(token_emb)
-        outputs_slow = model.layers[0].mixer.torch_forward(token_emb)
+        outputs_slow = model.layers[0].mixer(token_emb)
+        model.use_kernels = True
+        outputs_fast = model.layers[0].mixer(token_emb)
 
         self.parent.assertTrue(torch.allclose(outputs_fast, outputs_slow, atol=1e-3, rtol=1e-3))
 
@@ -318,6 +328,40 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
     def test_mamba2_caching(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
         self.model_tester.create_and_check_mamba2_caching(*config_and_inputs)
+
+    def test_mamba2_caching_with_time_step_limit(self):
+        """Both recurrent update paths must respect the same time-step bounds as the full scan.
+
+        The default caching test uses unbounded time steps, so it cannot detect a missing clamp. This test forces
+        both bounds and covers intermediate-state recording followed by single-token decoding on the same cache.
+        """
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        config.time_step_limit = (0.5, 1.0)
+        input_ids = input_ids[:2].to(torch_device)
+        with torch.no_grad():
+            model = Mamba2Model(config).to(torch_device).eval()
+            mixer = model.layers[0].mixer
+            # Force time steps across both bounds.
+            mixer.in_proj.weight[-config.num_heads :].zero_()
+            mixer.dt_bias.copy_(torch.linspace(-2.0, 2.0, config.num_heads, device=torch_device))
+
+            full = model(input_ids, use_cache=True)
+            cache = model(input_ids[:, :-4], use_cache=True).cache
+            cache.activate_past_recording(recurrent_states_to_keep=2)
+            for start, end in ((-4, -1), (-1, None)):
+                decoded = model(input_ids[:, start:end], cache=cache, use_cache=True)
+
+                torch.testing.assert_close(
+                    decoded.last_hidden_state, full.last_hidden_state[:, start:end], atol=1e-3, rtol=1e-3
+                )
+            torch.testing.assert_close(
+                cache.get_recurrent_state(0), full.cache.get_recurrent_state(0), atol=1e-3, rtol=1e-3
+            )
+
+    def test_init_weights_can_init_buffers(self):
+        # Enable the non-persistent zero-bias buffer so the common test checks its initialization from meta.
+        self.model_tester.time_step_limit = (0.5, 1.0)
+        super().test_init_weights_can_init_buffers()
 
     def test_mamba2_grouped_rmsnorm(self):
         config = self.model_tester.get_config()
@@ -406,14 +450,12 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
                     elif tuple_object is None:
                         return
                     else:
-                        self.assertTrue(
-                            torch.allclose(tuple_object, dict_object, atol=1e-5),
-                            msg=(
-                                "Tuple and dict output are not equal. Difference:"
-                                f" {torch.max(torch.abs(tuple_object - dict_object))}. Tuple has `nan`:"
-                                f" {torch.isnan(tuple_object).any()} and `inf`: {torch.isinf(tuple_object)}. Dict has"
-                                f" `nan`: {torch.isnan(dict_object).any()} and `inf`: {torch.isinf(dict_object)}."
-                            ),
+                        torch.testing.assert_close(
+                            tuple_object,
+                            dict_object,
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                         )
 
                 recursive_check(tuple_output, dict_output)
@@ -462,8 +504,9 @@ class Mamba2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
 
 @require_torch
 @slow
-class Mamba2IntegrationTest(unittest.TestCase):
+class Mamba2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         self.model_id = "mistralai/Mamba-Codestral-7B-v0.1"
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_id, from_slow=True, legacy=False)
         self.prompt = ("[INST]Write a hello world program in C++.",)

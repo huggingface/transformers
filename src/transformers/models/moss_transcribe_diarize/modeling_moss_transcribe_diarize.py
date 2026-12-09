@@ -243,7 +243,6 @@ class MossTranscribeDiarizePreTrainedModel(PreTrainedModel):
     input_modalities = ("audio", "text")
     supports_gradient_checkpointing = True
     _no_split_modules = ["MossTranscribeDiarizeAudioLayer"]
-    _skip_keys_device_placement = ["cache"]
     _supports_flash_attn = True
     _supports_sdpa = True
     _supports_attention_backend = True
@@ -487,7 +486,7 @@ class MossTranscribeDiarizeModel(MossTranscribeDiarizePreTrainedModel):
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
         audio_embeds = None
-        if input_features is not None and input_ids is not None:
+        if input_features is not None:
             audio_embeds = self.get_audio_features(
                 input_features=input_features,
                 input_features_mask=input_features_mask,

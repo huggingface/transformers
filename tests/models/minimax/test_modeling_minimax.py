@@ -41,10 +41,10 @@ class MiniMaxModelTester(CausalLMModelTester):
     if is_torch_available():
         base_model_class = MiniMaxModel
 
-    def __init__(self, parent, layer_types=None, block_size=3):
-        super().__init__(parent)
-        self.layer_types = layer_types
-        self.block_size = block_size
+    small_config_overrides = {
+        "layer_types": None,
+        "block_size": 3,
+    }
 
 
 @require_torch
@@ -239,7 +239,7 @@ class MiniMaxIntegrationTest(unittest.TestCase):
         expectations = Expectations(
             {
                 (None, None): [[1.0312, -0.5156, -0.3262], [-0.1152, 0.4336, 0.2412], [1.2188, -0.5898, -0.0381]],
-                ("cuda", 8): [[1.0312, -0.5156, -0.3184], [-0.1177, 0.4355, 0.2393], [1.2188, -0.5898, -0.0349]],
+                ("cuda", 8): [[1.0312, -0.5117, -0.3184], [-0.1167, 0.4336, 0.2373], [1.2188, -0.5938, -0.0352]],
             }
         )
         expected_slice = torch.tensor(expectations.get_expectation()).to(torch_device)

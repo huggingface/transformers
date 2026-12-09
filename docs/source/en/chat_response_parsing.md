@@ -147,6 +147,28 @@ very different from the raw text. This final parsing will only happen when `regi
 up to you what you want to do with the `dirty` chunks until then - you can display them as-is to show the user the 
 "raw" output, or you can simply wait until you have something clean to display.
 
+## Parsing token ids
+
+Decoded text can't tell a control token from the same characters spelled out with ordinary tokens: a model that
+quotes `<|end|>` in its answer produces the same text as one that ends its turn, and parsing that text cuts the
+message short. Parsing token ids avoids this. With a fast tokenizer, `parse_response` parses token ids directly, and
+`get_response_parser(..., token_ids=True)` returns a streaming parser that you feed generated token ids:
+
+```python
+message = tokenizer.parse_response(outputs, prefix=input_ids[0])
+
+parser = tokenizer.get_response_parser(prefix=input_ids[0], token_ids=True)
+for token_id in generated_token_ids:
+    for event in parser.feed([token_id]):
+        render(event)
+message, final_events = parser.finalize()
+```
+
+Control tokens then only match a response template's delimiters when they were generated as token ids. These are
+the tokens `apply_chat_template(..., sanitize_control_tokens=True)` protects on the input side: the tokenizer's special
+tokens, plus the added tokens listed in `tokenizer.chat_control_tokens`, or, if that isn't set, the added tokens its
+chat template writes. Response templates don't need any change.
+
 This concludes most of what you need to know to use response templates. The rest of this document is focused on
 the internals of the parsing system and how to write response templates. This is mostly relevant for developers
 and model authors. Most people can safely stop here!
@@ -362,6 +384,10 @@ each argument as its own tag rather than as a JSON blob:
 - `value_parser` (dict, optional): nested content parser applied to each captured `value`. A dict
   with `name` (the parser, e.g. `"json"`, `"int"`) and optional `args` (its `content_args`). If
   omitted, values stay as raw strings.
+- `value_parser_by` (dict, optional): picks the value parser for each tag from something else the
+  tag says. A dict with `group` (another named group in `tag_pattern`) and `parsers` (a dict mapping
+  what that group captures to a parser, each in the same `{"name": ..., "args": ...}` format as
+  `value_parser`). A capture with no entry in `parsers` falls back to `value_parser`.
 - `merge_duplicates` (bool, default `false`): when the same key appears multiple times, collect the
   values into a list instead of letting later matches overwrite earlier ones.
 
@@ -390,6 +416,21 @@ input = "<tool_call><function=get_weather><parameter=city>London</parameter><par
 # Returns: {"tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": {"city": "London", "units": "celsius"}}}]}
 ```
 
+Some formats have the model say how each value should be read. Below, a `string` attribute marks a value
+as either a literal string or JSON, and `value_parser_by` follows it, so `"2"` and `2` stay distinct:
+
+```python
+"content_args": {
+    "tag_pattern": r'<parameter name="(?P<key>[^"]+)" string="(?P<string>true|false)">(?P<value>.*?)</parameter>',
+    "value_parser_by": {
+        "group": "string",
+        "parsers": {"true": {"name": "text", "args": {"strip": False}}, "false": {"name": "json"}},
+    },
+}
+input = '<parameter name="label" string="true">2</parameter><parameter name="count" string="false">2</parameter>'
+# Returns: {"label": "2", "count": 2}
+```
+
 #### kv-lines
 
 The `kv-lines` parser handles line-delimited `key: value` pairs (think YAML-ish metadata or `.env`
@@ -412,6 +453,37 @@ input = "<meta>name: alice\nage: 30</meta>"
 ```
 
 Note `age` keeps `"30"` as a string; add a `value_parser` of `{"name": "int"}` to parse it to `30`.
+
+#### python-call-list
+
+The `python-call-list` parser handles tool calls written as a list of function calls with keyword arguments,
+such as `[get_weather(city="Paris", days=2)]`. Several model families use this format, including LFM2 and Llama 4.
+It returns a list of `{"name": ..., "arguments": {...}}` dicts, so it is usually combined with `transform_each`.
+It has no `content_args`.
+
+- Argument values are strings (single or double quoted), numbers, lists, dicts with string keys, and
+  `True`/`False`/`None` or their JSON spellings `true`/`false`/`null`.
+- Function and argument names are ASCII and may contain `-` and `.`, like `get-weather`. Python keywords such as
+  `from` are valid names.
+- The format is strict. Anything else raises a `ValueError`, including positional arguments such as
+  `add_numbers(2, 3.5)`.
+
+The model output is never evaluated as code. The exact grammar is in
+[The python-call-list format](#framework-developers-the-python-call-list-format).
+
+```python
+field = {
+    "tool_calls": {
+        "open": "<|tool_call_start|>",
+        "close": "<|tool_call_end|>",
+        "content": "python-call-list",
+        "transform_each": True,
+        "transform": {"type": "function", "function": {"name": "{name}", "arguments": "{arguments}"}},
+    }
+}
+input = '<|tool_call_start|>[get_weather(city="Paris", days=2)]<|tool_call_end|>'
+# Returns: {"tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris", "days": 2}}}]}
+```
 
 ### Typing tool-call arguments
 
@@ -442,6 +514,9 @@ message = parse_response(model_out, template, prefix="", tools=tools)
 # message["tool_calls"][0]["function"]["arguments"] ==
 # {"hour": 7, "enabled": True, "label": "wake up"}
 ```
+
+A field whose `xml-inline` parser uses `value_parser_by` is not cast, because the model's output has
+already said how to read each value.
 
 
 ### Transform
@@ -588,3 +663,66 @@ follow the simple guidelines below, then response templates should be much less 
 - Other advanced features like backreferences, atomic groups, possessive quantifiers, recursion and so on are generally
   not used in response templates. We'll try to dissuade model authors from using them, so you can hopefully safely 
   ignore them.
+
+## Framework developers: The python-call-list format
+
+The `python-call-list` content parser does not accept Python syntax in general. It accepts the small grammar below,
+so that every implementation can use the same hand-written parser and return the same result for the same input.
+The grammar is deliberately strict: it covers what chat templates render and what models are documented to emit,
+and everything else is an error.
+
+```
+call-list  = ws "[" ws [ call *( sep call ) ] ws "]" ws
+call       = name ws "(" ws [ argument *( sep argument ) ] ws ")"
+argument   = name ws "=" ws value
+sep        = ws "," ws
+
+value      = string / number / list / dict / constant
+list       = "[" ws [ value *( sep value ) ] ws "]"
+dict       = "{" ws [ pair *( sep pair ) ] ws "}"
+pair       = string ws ":" ws value
+constant   = "True" / "False" / "None" / "true" / "false" / "null"
+
+name       = name-start *name-char *( ( "-" / "." ) 1*name-char )
+name-start = ALPHA / "_"
+name-char  = ALPHA / DIGIT / "_"
+number     = [ "-" ] int [ "." 1*DIGIT ] [ ( "e" / "E" ) [ "+" / "-" ] 1*DIGIT ]
+int        = "0" / ( %x31-39 *DIGIT )
+string     = "'" *( char / escape ) "'"  /  DQUOTE *( char / escape ) DQUOTE
+char       = any character except backslash, the closing quote, LF and CR
+escape     = "\" ( "\" / "'" / DQUOTE / "/" / "b" / "f" / "n" / "r" / "t" / "u" 4HEXDIG )
+ws         = *( SP / TAB / LF / CR )
+```
+
+- **Result.** A list of `{"name": ..., "arguments": {...}}` in source order. `[]` gives an empty list.
+- **Names.** ASCII letters, digits and `_`, starting with a letter or `_`. `-` and `.` are allowed between those, so
+  `get-weather` and `github.search` are names but `get-` and `a..b` are not. There are no reserved words: `from`,
+  `class`, `None` and `true` are valid function and argument names. Names and dict keys are plain data, so
+  `__proto__` or `constructor` must end up as ordinary keys.
+- **Constants.** An argument always starts with a name followed by `=`. Constants only exist in value position,
+  where a bare word must be exactly one of the six constants. `True`/`true`, `False`/`false` and `None`/`null` map
+  to the same three values.
+- **Numbers.** This is the JSON number grammar. A number with no fraction and no exponent is an integer, anything
+  else is a float. An integer outside -(2^53 - 1) to 2^53 - 1 is an error in every language, so that no
+  implementation returns a rounded value. A float that overflows to infinity (`1e999`) is an error, and a float that
+  underflows (`1e-999`) is `0.0`.
+- **Strings.** Both quote styles behave the same. The escapes are JSON's escapes plus `\'`. A `\uXXXX` surrogate
+  pair becomes one character, and a lone surrogate, escaped or raw, is an error. Any other backslash sequence is an
+  error, including `\d`, `\x41`, and a `\u` that is not followed by four hex digits. A string cannot contain a raw
+  line break, but other raw characters such as a tab are allowed.
+- **Whitespace.** Only space, tab, LF and CR. Any other whitespace character outside a string is an error.
+- **Commas.** Only between items. A trailing comma is an error.
+- **Duplicates.** A repeated argument name or a repeated dict key is an error.
+- **Nesting.** Lists and dicts nest up to 100 levels deep, not counting the call list itself. A 101st level is an
+  ordinary error, even when it is empty.
+- **Errors.** Anything outside the grammar is an error for the whole region. There are no partial results.
+
+Languages with a single number type cannot tell `1.0` from `1`, so compare numbers by value when testing.
+
+Positional arguments, such as `[add_numbers(2, 3.5)]`, are not supported yet and raise an error. Some models do emit
+them. Supporting them means naming the values from the called tool's parameters, which needs `tools`.
+
+The test cases in
+[`tests/fixtures/chat_parsing/python_call_list.json`](https://github.com/huggingface/transformers/blob/main/tests/fixtures/chat_parsing/python_call_list.json)
+are shared between implementations. Each accepted input must parse to exactly the given output, and each rejected
+input must raise an error.

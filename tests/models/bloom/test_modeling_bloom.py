@@ -19,9 +19,9 @@ import unittest
 from transformers import is_torch_available
 from transformers.testing_utils import require_torch, require_torch_accelerator, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import assert_similar_generate_outputs
-from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():
@@ -191,6 +191,10 @@ class BloomModelTest(CausalLMModelTest, unittest.TestCase):
 
     @unittest.skip("Bloom needs a 2D attention for alibi")
     def test_custom_4d_attention_mask(self):
+        pass
+
+    @unittest.skip(reason="To support alibi, we are forced to create a mask in all cases")
+    def test_sdpa_can_dispatch_on_flash(self):
         pass
 
     def test_generate_static_cache_without_attention_mask(self):
@@ -536,8 +540,9 @@ class BloomIntegrationTest(unittest.TestCase):
         # >=1b1 + allow_fp16_reduced_precision_reduction = False  + torch.bmm  ==> PASS
 
         path_560m = "bigscience/bloom-560m"
+        # fp16 (config dtype) gives inf/nan with padding, bf16 degrades outputs -> use fp32
         model = BloomForCausalLM.from_pretrained(
-            path_560m, use_safetensors=False, use_cache=True, revision="gs555750"
+            path_560m, use_safetensors=False, use_cache=True, revision="gs555750", dtype=torch.float32
         ).to(torch_device)
         model = model.eval()
         tokenizer = AutoTokenizer.from_pretrained(path_560m)
@@ -558,8 +563,9 @@ class BloomIntegrationTest(unittest.TestCase):
     @require_torch_accelerator
     def test_batch_generation(self):
         path_560m = "bigscience/bloom-560m"
+        # fp16 (config dtype) gives inf/nan with padding, bf16 degrades outputs -> use fp32
         model = BloomForCausalLM.from_pretrained(
-            path_560m, use_safetensors=False, use_cache=True, revision="gs555750"
+            path_560m, use_safetensors=False, use_cache=True, revision="gs555750", dtype=torch.float32
         ).to(torch_device)
         model = model.eval()
         tokenizer = AutoTokenizer.from_pretrained(path_560m, padding_side="left")
@@ -580,8 +586,9 @@ class BloomIntegrationTest(unittest.TestCase):
     @require_torch_accelerator
     def test_batch_generation_padding(self):
         path_560m = "bigscience/bloom-560m"
+        # fp16 (config dtype) gives inf/nan with padding, bf16 degrades outputs -> use fp32
         model = BloomForCausalLM.from_pretrained(
-            path_560m, use_safetensors=False, use_cache=True, revision="gs555750"
+            path_560m, use_safetensors=False, use_cache=True, revision="gs555750", dtype=torch.float32
         ).to(torch_device)
         model = model.eval()
         tokenizer = AutoTokenizer.from_pretrained(path_560m, padding_side="left")
@@ -612,8 +619,9 @@ class BloomIntegrationTest(unittest.TestCase):
     def test_batch_generated_text(self):
         path_560m = "bigscience/bloom-560m"
 
+        # fp16 (config dtype) gives inf/nan with padding, bf16 degrades outputs -> use fp32
         model = BloomForCausalLM.from_pretrained(
-            path_560m, use_safetensors=False, use_cache=True, revision="gs555750"
+            path_560m, use_safetensors=False, use_cache=True, revision="gs555750", dtype=torch.float32
         ).to(torch_device)
         model = model.eval()
         tokenizer = AutoTokenizer.from_pretrained(path_560m, padding_side="left")

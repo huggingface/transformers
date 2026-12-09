@@ -1529,6 +1529,9 @@ class PrefixConstrainedLogitsProcessor(LogitsProcessor):
             arguments `inputs_ids` and the batch ID `batch_id`. It has to return a list with the allowed tokens for the
             next generation step conditioned on the previously generated tokens `inputs_ids` and the batch ID
             `batch_id`.
+        num_beams (`int`):
+            Number of expanded rows per original prompt. When constructing this processor directly for
+            multi-return sampling, pass `max(num_beams, num_return_sequences)`.
 
     Examples:
 
@@ -2466,7 +2469,8 @@ class WatermarkLogitsProcessor(LogitsProcessor):
                     The downside of this scheme is that it considers all possible next tokens and can be slower than "lefthash".
             The context length of previous tokens to use in seeding. Higher context length makes watermarking more robust.
         context_width (`int`, *optional*, defaults to 1):
-            The number of previous tokens to use when setting the seed.
+            The number of previous tokens kept when setting the seed. Only "selfhash" uses all of them; "lefthash"
+            seeds on the last token alone, so `context_width > 1` does not change its green lists.
 
     Examples:
 
