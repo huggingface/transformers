@@ -14,11 +14,12 @@
 
 from .conv1d import packed_causal_conv1d_forward
 from .gated_delta_rule import packed_gated_delta_rule_forward
-from .ssd import packed_ssd_scan_forward
+from .ssd import gated_norm_forward, packed_ssd_scan_forward
 from .utils import supports_packed_eval
 
 
 __all__ = [
+    "gated_norm_forward",
     "supports_packed_eval",
     "packed_causal_conv1d_forward",
     "packed_gated_delta_rule_forward",

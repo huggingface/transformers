@@ -37,6 +37,7 @@ from ...integrations import (
 )
 from ...integrations.accelerate import force_accelerate_hooks
 from ...integrations.packed_linear_attention import (
+    gated_norm_forward,
     packed_causal_conv1d_forward,
     packed_ssd_scan_forward,
     supports_packed_eval,
@@ -853,7 +854,7 @@ class GraniteMoeHybridMambaLayer(nn.Module):
         scan_output = mamba2_scan_forward(self, hidden_states, B, C, dt, cache, **kwargs)
 
         # 4. Gated norm and final linear projection
-        scan_output = self.norm(scan_output, gate)
+        scan_output = gated_norm_forward(self.norm, scan_output, gate, **kwargs)
         contextualized_states = self.out_proj(scan_output.to(dtype))
         return contextualized_states
 

@@ -123,9 +123,33 @@ def packed_ssd_scan_forward(
         if cache is not None:
             recurrent_state.index_copy_(0, kwargs["write_index"].long(), final_state.to(recurrent_state.dtype))
 
-    # D skip connection
-    y = (y.float() + x.float() * module.D.float()[:, None]).to(x.dtype)
+    # D skip connection. [scratch] On CUDA, compiled on its own: eager, it is five full-size kernels (1.06 vs 0.33 ms a
+    # layer for an 8,192-token prompt of Granite-4.0-H-Small on an H100), and varlen steps run eager
+    y = (compiled_ssd_d_skip if x.is_cuda else ssd_d_skip)(y, x, module.D)
     return y.reshape(1, num_tokens, num_heads * head_dim)
+
+
+def ssd_d_skip(y: torch.Tensor, x: torch.Tensor, D: torch.Tensor) -> torch.Tensor:
+    """The D skip connection of the Mamba2 scan, `y + D * x` per head, in fp32 and cast to the dtype of `x`."""
+    return (y.float() + x.float() * D.float()[:, None]).to(x.dtype)
+
+
+compiled_ssd_d_skip = torch.compile(ssd_d_skip, dynamic=True)
+
+
+@torch.compile(dynamic=True)
+def compiled_gated_norm(norm: nn.Module, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """A gated RMSNorm module applied as one compiled region."""
+    return norm(hidden_states, gate)
+
+
+def gated_norm_forward(norm: nn.Module, hidden_states: torch.Tensor, gate: torch.Tensor, **kwargs) -> torch.Tensor:
+    """[scratch] The gated RMSNorm after a Mamba2 scan, `norm(hidden_states, gate)`. On packed CUDA inputs in
+    evaluation, it runs compiled: eager, it is eight full-size fp32 kernels (1.82 vs 0.32 ms a layer for an 8,192-token
+    prompt of Granite-4.0-H-Small on an H100), and varlen steps run eager."""
+    if hidden_states.is_cuda and kwargs.get("cu_seq_lens_q") is not None and not torch.is_grad_enabled():
+        return compiled_gated_norm(norm, hidden_states, gate)
+    return norm(hidden_states, gate)
 
 
 def paged_ssd_decode(
