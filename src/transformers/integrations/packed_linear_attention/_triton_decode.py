@@ -14,7 +14,8 @@
 """[scratch] Triton kernels for the decode steps of packed linear attention: one token per sequence, the states read
 and written in place in the paged cache, at each sequence's read and write index. They replace a gather, the update and
 a scatter (conv: 31 -> 13.5 us a layer, gated delta rule: 98 -> 83 us a layer for 128 sequences of Qwen3-Next-80B-A3B on
-a B300, the umbrella's kernels 4eeb886079 and 5d3874748b)."""
+a B300, the umbrella's kernels 4eeb886079 and 5d3874748b), or fla's GDN-2 recurrent kernel and its broadcast gates
+(Mamba2: 17.6 -> 7.7 us for 8 sequences of Granite-4.0-H-Small on an H100, 225 -> 185 us for 128, bf16 states)."""
 
 import torch
 import triton
@@ -152,5 +153,72 @@ def gated_delta_rule_decode_inplace(
         query.stride(0), query.stride(1), key.stride(0), key.stride(1), value.stride(0), value.stride(1),
         g.stride(0), beta.stride(0), recurrent_state.stride(0),
         H=num_k_heads, HV=num_v_heads, K=head_k, V=head_v, BV=block_v, num_warps=2, num_stages=1,
+    )  # fmt: skip
+    return out
+
+
+@triton.jit
+def _ssd_decode_kernel(
+    X, B, C, Dt, LogDecay, State, ReadRows, WriteRows, Out,
+    stride_x_n, stride_x_h, stride_b_n, stride_b_g, stride_c_n, stride_c_g, stride_dt_n, stride_slot,
+    H: tl.constexpr, G: tl.constexpr, P: tl.constexpr, N: tl.constexpr, BP: tl.constexpr,
+):  # fmt: skip
+    """One program per (block of BP rows of the head dim, sequence and head). The state tile [BP, N] of the sequence's
+    head is read at its read row, decayed, added dt * x B^T and written at its write row; the output is the tile times
+    C. The Mamba2 step, as fla's GDN-2 recurrent kernel runs it with no erase gate."""
+    i_p = tl.program_id(0)
+    i_nh = tl.program_id(1)
+    i_n = i_nh // H
+    i_h = i_nh % H
+    i_g = i_h // (H // G)
+    o_p = i_p * BP + tl.arange(0, BP)
+    o_s = tl.arange(0, N)
+
+    read_row = tl.load(ReadRows + i_n).to(tl.int64)
+    write_row = tl.load(WriteRows + i_n).to(tl.int64)
+    tile = i_h * P * N + o_p[:, None] * N + o_s[None, :]
+    h = tl.load(State + read_row * stride_slot + tile).to(tl.float32)
+
+    x = tl.load(X + i_n * stride_x_n + i_h * stride_x_h + o_p).to(tl.float32)
+    b = tl.load(B + i_n * stride_b_n + i_g * stride_b_g + o_s).to(tl.float32)
+    c = tl.load(C + i_n * stride_c_n + i_g * stride_c_g + o_s).to(tl.float32)
+    dt = tl.load(Dt + i_n * stride_dt_n + i_h).to(tl.float32)
+    decay = tl.exp(tl.load(LogDecay + i_n * stride_dt_n + i_h).to(tl.float32))
+
+    h = h * decay + (dt * x)[:, None] * b[None, :]
+    y = tl.sum(h * c[None, :], 1)
+    tl.store(Out + (i_n * H + i_h) * P + o_p, y.to(Out.dtype.element_ty))
+    tl.store(State + write_row * stride_slot + tile, h.to(State.dtype.element_ty))
+
+
+@torch.compiler.disable
+def ssd_decode_inplace(
+    x: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    dt: torch.Tensor,
+    log_decay: torch.Tensor,
+    recurrent_state: torch.Tensor,
+    read_index: torch.Tensor,
+    write_index: torch.Tensor,
+) -> torch.Tensor:
+    """`x` [num_sequences, num_heads, head_dim], `B` and `C` [num_sequences, n_groups, ssm_state_size], `dt` and
+    `log_decay` [num_sequences, num_heads] (same strides), `recurrent_state` [cache_size, num_heads, head_dim,
+    ssm_state_size] updated in place. Returns the output [num_sequences, num_heads, head_dim], without the D skip."""
+    num_sequences, num_heads, head_dim = x.shape
+    n_groups, state_size = B.shape[1:]
+    if recurrent_state.stride()[1:] != (head_dim * state_size, state_size, 1):
+        raise ValueError(
+            f"The recurrent states must be contiguous past their first dim, got {recurrent_state.stride()}"
+        )
+    if any(t.stride(-1) != 1 for t in (x, B, C, dt, log_decay)) or dt.stride() != log_decay.stride():
+        raise ValueError("The inputs of the SSD decode kernel must be contiguous in their last dim")
+    out = torch.empty(num_sequences, num_heads, head_dim, dtype=x.dtype, device=x.device)
+    block_p = 16
+    grid = (triton.cdiv(head_dim, block_p), num_sequences * num_heads)
+    _ssd_decode_kernel[grid](
+        x, B, C, dt, log_decay, recurrent_state, read_index, write_index, out,
+        x.stride(0), x.stride(1), B.stride(0), B.stride(1), C.stride(0), C.stride(1), dt.stride(0),
+        recurrent_state.stride(0), H=num_heads, G=n_groups, P=head_dim, N=state_size, BP=block_p, num_warps=2,
     )  # fmt: skip
     return out

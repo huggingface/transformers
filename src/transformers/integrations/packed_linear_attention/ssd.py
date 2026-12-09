@@ -108,6 +108,12 @@ def paged_ssd_decode(
     state is read and written in place in the paged cache by the recurrent kernel of Gated DeltaNet 2, with keys B,
     queries C, values x, the decay `log_decay` and the write gate `dt` broadcast over the key or value dimension, and no
     erase gate."""
+    # [scratch] On CUDA, one Triton kernel runs the Mamba2 step on the states in place, without the broadcast gates
+    if x.is_cuda:
+        from ._triton_decode import ssd_decode_inplace
+
+        return ssd_decode_inplace(x, B, C, dt, log_decay, recurrent_state, read_index, write_index)
+
     from fla.ops.gdn2.fused_recurrent import fused_recurrent_gdn2_fwd
 
     num_sequences, num_heads, head_dim = x.shape
