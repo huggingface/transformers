@@ -97,24 +97,30 @@ class NVFP4Linear(nn.Module):
 
 ## 3. The load ops
 
-The load ops turn the checkpoint's tensors into the module's. `deserialize` runs on the pre-quantized tensors of one
-param, after the model's own merges. `dequantize` runs before them, on the weight and its scales collected together,
-so `dequantize=True` gets plain weights and needs no kernel (or GPU):
+The load ops subclass `QuantizationOp` and act on component-index dicts `{0: weight, 1: scale, ...}` for one
+`(pattern, index)` at a time, always returning `{component_idx: tensor}`:
+- `dequantize` runs **before** structural merges and collapses `{0: weight, 1: scale, ...} -> {0: dense}`, so
+  `dequantize=True` gets plain weights and needs no kernel (or GPU).
+- `deserialize` runs **after** structural merges to cast/view/swizzle components (e.g. NVFP4 adds swizzled component `4`).
+- `get_quantize_ops` (optional) runs **after** structural merges on a full-precision checkpoint to expand `{0: dense}`
+  into `{0: weight, 1: scale, ...}`.
 
 ```py
 class NVFP4HfQuantizer(HfQuantizer):
-    serialized_names = {"weight": ["weight", "weight_scale", "weight_scale_2", "input_scale"]}
+    serialized_names = {
+        "weight": ["weight", "weight_scale", "weight_scale_2", "input_scale", "weight_sf"],
+    }
 
     def get_load_operations(self):
         return {"deserialize": NVFP4Deserialize, "dequantize": NVFP4Dequantize}
 
     def get_quantize_ops(self):  # optional: quantize a full-precision checkpoint on load
-        return NVFP4Quantize(self)
+        return NVFP4Quantize(self.quantization_device)
 ```
 
-A converter pattern ending in `.weight` also matches the tensors named after it (`weight_scale_inv`, ...), and they
-land in the target named like it. `update_weight_transform` attaches the load op to a param once its first key matches
-a converter: after the converter's ops for deserialize, before them for dequantize.
+`rename_layer` peels each serialized key into `(canonical_key, component_idx)` so model converters collect every
+component under `collected_tensors[component_idx][pattern]`, `weight_converter` attaches the format's `QuantizationOp`,
+and `resolve_key` maps each non-zero component back to its serialized name on emit (for both loading and saving).
 
 Under tensor parallelism, a param named after a planned one shards like it. A format whose scales can't be sharded
 that way overrides `update_parallel_plan`, e.g. NVFP4 replicates its modules.

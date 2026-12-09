@@ -264,8 +264,8 @@ class DeepseekV4IntegrationTest(unittest.TestCase):
     Loads the real 43-layer FP8 weights, dequantizes on the fly via
     :class:`FineGrainedFP8Config`, and greedy-generates a continuation of a fixed
     prompt. The forward path that this test covers is everything past the typical
-    tiny-config tests can reach: the per-layer FP8 dequant in
-    ``update_weight_conversions``, the ``compress_ratios → layer_types`` config
+    tiny-config tests can reach: the per-layer FP8 dequant via
+    ``weight_converter``, the ``compress_ratios → layer_types`` config
     translation (sliding / CSA / HCA), the ``coff=2`` overlap-window pooling on CSA
     layers and the indexer's inner pool, the per-head Q rescale in
     :class:`DeepseekV4Attention`, the YaRN-blended ``compress_rope_theta`` in the

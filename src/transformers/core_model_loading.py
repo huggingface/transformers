@@ -1093,7 +1093,17 @@ class WeightTransform:
         return copy
 
     def materialize_tensors(self) -> dict[Any, dict[str, list[torch.Tensor]]]:
-        """Materialize all tensors in `self.collected_tensors` (`component -> pattern -> list[Tensor]`) and pop them."""
+        """
+        Materialize all tensors collected in `self.collected_tensors` (`component -> pattern -> list[Future | Callable | Tensor]`).
+        Entries are popped from `self.collected_tensors` as they are materialized so references are freed early during
+        conversion rather than held for the entire `convert` pass.
+
+        Three input cases are handled:
+        - async loading (default): entries are `Future` objects resolved via `.result()` (dropping `None` shards
+          skipped by EP/TP `DtensorShardOperation`)
+        - sync loading: entries are deferred callables invoked via `loader()` (dropping `None` shards)
+        - saving (`revert_weight_conversion`): entries are already `torch.Tensor` instances from `model.state_dict()`
+        """
         collected: dict[Any, dict[str, list[torch.Tensor]]] = {}
         for component in list(self.collected_tensors.keys()):
             pattern_tensors = self.collected_tensors.pop(component)
@@ -1378,6 +1388,15 @@ class WeightConverter(WeightTransform):
         loading_info: LoadStateDictInfo | None = None,
         rename_component: Callable[[str, int], str] | None = None,
     ):
+        """
+        Materialize `self.collected_tensors`, run every op in `self.operations`, and emit `{full_param_name: tensor}`.
+
+        - `(prefix, suffix)` are extracted once from `layer_name` against `self.target_patterns[0]`.
+        - Structural ops run independently on each component's `{pattern: tensors}` dict.
+        - `QuantizationOp` subclasses act across components per `(pattern, index)` via `op.apply(...)`.
+        - Final emit reattaches `(prefix, suffix)` and calls `rename_component(output_name, component)` for any
+          non-zero component (e.g. `hf_quantizer.resolve_key` turning `gate_up_proj` + `1` into `gate_up_proj_scale_inv`).
+        """
         collected = self.materialize_tensors()
 
         full_name = layer_name.replace("*.", "0.")
@@ -1993,8 +2012,17 @@ def convert_and_load_state_dict_in_model(
 
 def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch.Tensor]):
     """
-    Revert the conversion mapping that was used to load the model with `from_pretrained`, or the default one
-    if the model was created in another way and is part of the default mappings.
+    Revert the conversion mapping used to load `model` with `from_pretrained` (stored on `model._weight_conversions`),
+    or fall back to the default `get_model_conversion_mapping(model, add_legacy=False)` if instantiated from scratch.
+
+    Mirrors `convert_and_load_state_dict_in_model` in reverse:
+    1. Peels quantized companion keys via `hf_quantizer.rename_layer(original_key, reverse=True)` -> `(key, component)`.
+    2. Matches reversed converters (`Chunk`, `SplitModulelist`, ...) first and collects into 3-level
+       `collected_tensors[component][pattern]`, letting `hf_quantizer.weight_converter(..., reverse=True)` attach any
+       optional `serialize` op.
+    3. Runs `reversed_converter.convert(..., rename_component=hf_quantizer.resolve_key)` so every component (`0` weight,
+       `1` scale_inv, ...) is split in lockstep and emitted under its serialized disk name, then applies reversed
+       `WeightRenaming`s (e.g. `.mlp.` -> `.block_sparse_moe.`).
     """
     weight_conversions = getattr(model, "_weight_conversions", None)
     if weight_conversions is None:

@@ -267,7 +267,7 @@ class QuantizationPlanTest(unittest.TestCase):
 
     def test_modelopt_single_algo_survives_preprocess(self):
         # `preprocess_model` runs before the weights, so without the model's converters: it must not crash, and must
-        # not rename (or wipe) the plan either — the loader renames it, see `update_weight_conversions`
+        # not rename (or wipe) the plan either — the loader renames it, see `map_module_to_quantizer`
         config = LlamaConfig(hidden_size=64, intermediate_size=128, num_hidden_layers=1, vocab_size=128)
         config.quantization_config = {"quant_method": "modelopt", "quant_algo": "FP8"}
         with patch.object(MixQuantizationQuantizer, "validate_environment"):

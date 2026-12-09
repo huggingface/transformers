@@ -422,7 +422,14 @@ class HfQuantizer(ABC):
     checkpoint_renames: dict[str, str] = {}
 
     def resolve_key(self, target_key: str, component: int) -> str:
-        """Map `(target_key, component_index)` back to its serialized name via `self.serialized_names`."""
+        """
+        Map `(target_key, component)` back to its serialized parameter name via `self.serialized_names`.
+
+        Example (FP8):
+            resolve_key("model.layers.0.mlp.experts.gate_up_proj", 0) -> "model.layers.0.mlp.experts.gate_up_proj"
+            resolve_key("model.layers.0.mlp.experts.gate_up_proj", 1) -> "model.layers.0.mlp.experts.gate_up_proj_scale_inv"
+            resolve_key("model.layers.0.mlp.experts.2.w1.weight", 1)  -> "model.layers.0.mlp.experts.2.w1.weight_scale_inv"
+        """
         if not component:
             return target_key
         prefix, dot, leaf = target_key.rpartition(".")
@@ -464,7 +471,16 @@ class HfQuantizer(ABC):
         return regex, dict(zip(group_to_glob, entries))
 
     def rename_layer(self, key: str, reverse: bool = False) -> tuple[str, int]:
-        """Map a serialized key to `(canonical_key, component_idx)` via pre-compiled `build_glob_alternation`."""
+        """
+        Peel a serialized companion suffix off `key` using the pre-compiled `build_glob_alternation` matchers,
+        returning `(canonical_key, component_idx)`.
+
+        On load (`reverse=False`), `self.checkpoint_renames` runs first (e.g. `.scale` -> `.weight_scale_inv`),
+        then `self.serialized_names` maps the leaf to its canonical base and component index:
+            "model.layers.0.mlp.experts.2.w1.weight_scale_inv" -> ("model.layers.0.mlp.experts.2.w1.weight", 1)
+            "model.layers.0.mlp.experts.gate_up_proj_scale_inv" -> ("model.layers.0.mlp.experts.gate_up_proj", 1)
+            "model.layers.0.self_attn.q_proj.bias"             -> ("model.layers.0.self_attn.q_proj.bias", 0)
+        """
         if not self.serialized_names or (not reverse and not self.pre_quantized):
             return key, 0
         if reverse and getattr(self.quantization_config, "dequantize", False):
@@ -490,7 +506,13 @@ class HfQuantizer(ABC):
         param_name: str,
         reverse: bool = False,
     ) -> "WeightTransform":
-        """Attach this format's `QuantizationOp` to `transform.operations` for load or save."""
+        """
+        Attach this format's `QuantizationOp` (from `get_load_operation(reverse=reverse)`) to `transform.operations`
+        without mutating `source_patterns` or `target_patterns`:
+        - load with `dequantize=True`: prepended before structural ops so scales fold into dense weights first;
+        - load with `deserialize` or on-the-fly `quantize`: appended after structural ops;
+        - save (`reverse=True`): appends optional `serialize` op (no op needed when `resolve_key` suffices).
+        """
         from ..core_model_loading import WeightConverter
 
         if not isinstance(transform, WeightConverter):
