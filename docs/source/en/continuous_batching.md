@@ -375,7 +375,7 @@ The block table relies on the `flash_attn_with_kvcache` kernel, which is availab
 
 For any other combination, or when the kernel can't be imported, varlen and decode batches both gather their KV through indices. It logs a warning only when you set `max_blocks_per_request` explicitly.
 
-Full attention supports kernel block tables, but sliding attention does not. If the model has any sliding attention layers, including hybrid models that also use full attention, initialization forces `max_blocks_per_request` to `0`, and a nonzero value you set is overridden. The manager then logs that the block table is not available because some of the model's attention types do not support kernel block tables.
+Full attention supports kernel block tables, but sliding and linear attention do not. If the model has any sliding or linear attention layers, including hybrid models that also use full attention, initialization forces `max_blocks_per_request` to `0`, and a nonzero value you set is overridden. The manager then logs that the block table is not available because some of the model's attention types do not support kernel block tables.
 
 ### CPU offloading
 
