@@ -947,7 +947,7 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         read_index, write_index = cache.get_linear_state_indices(0, 0, **kwargs)
         self.assertTrue((read_index == allocator.read_trash_index).all())
         self.assertEqual(write_index.tolist(), blocks.tolist())
-        initial_state = cache.get_recurrent_state(0, 0, **kwargs)
+        initial_state = cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[read_index]
         self.assertEqual(tuple(initial_state.shape), (2, 2, 4, 4))
         self.assertTrue((initial_state == 0).all())
         # get_conv_state returns the states of all blocks and selects this allocator's indices in the kwargs it gets
@@ -961,15 +961,15 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         conv_state = cache.get_conv_state(0, 0, kwargs=dict(kwargs))
         conv_state.index_copy_(0, blocks, conv_states.to(conv_state.dtype))
         kwargs["read_index"] = [blocks]
-        torch.testing.assert_close(cache.get_recurrent_state(0, 0, **kwargs), recurrent_states)
+        torch.testing.assert_close(cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[blocks], recurrent_states)
         torch.testing.assert_close(
             cache.get_conv_state(0, 0, kwargs=dict(kwargs))[blocks], conv_states.to(torch.float16)
         )
 
         # Layer 2 uses the same blocks but other bytes, and the read trash still holds zeros
-        self.assertTrue((cache.get_recurrent_state(2, 0, **kwargs) == 0).all())
+        self.assertTrue((cache.get_recurrent_state(2, 0, kwargs=dict(kwargs))[blocks] == 0).all())
         self.assertTrue((cache.get_conv_state(2, 0, kwargs=dict(kwargs))[blocks] == 0).all())
-        self.assertTrue((cache.get_recurrent_state(0, 0, as_view=True)[allocator.read_trash_index] == 0).all())
+        self.assertTrue((cache.get_recurrent_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
         self.assertTrue((cache.get_conv_state(0, 0, kwargs=dict(kwargs))[allocator.read_trash_index] == 0).all())
 
     def test_linear_attention_misaligned_states_raise(self) -> None:
