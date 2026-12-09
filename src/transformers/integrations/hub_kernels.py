@@ -244,7 +244,7 @@ if is_kernels_available():
 
         # MoE router
         add_kernels_community_layers(
-            "softmax-topk",
+            "triton-routers",
             version=1,
             entries=[
                 ("SoftmaxTopKRouter", "SoftmaxTopKRouter", ("cuda",), (Mode.TRAINING, Mode.INFERENCE)),
