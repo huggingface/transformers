@@ -38,6 +38,11 @@ from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
 
 
+# Fraction of each accelerator's memory `device_map="auto"` may fill; the rest is headroom for activations.
+GPU_MEMORY_UTILIZATION = 0.70
+GIB_IN_BYTES = 1024**3
+
+
 if is_torch_available():
     import torch
 
@@ -147,7 +152,11 @@ class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         # multi-GPU runners: keep 30% of each GPU free
         n = backend_device_count(torch_device)
         torch_accel = getattr(torch, torch_device)
-        per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+        per_device = int(
+            min(torch_accel.get_device_properties(i).total_memory for i in range(n))
+            * GPU_MEMORY_UTILIZATION
+            / GIB_IN_BYTES
+        )
         max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
         max_memory["cpu"] = f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"
         model = Exaone4ForCausalLM.from_pretrained(
@@ -172,7 +181,11 @@ class Exaone4IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         # input's activations on multi-GPU runners: keep 30% of each GPU free
         n = backend_device_count(torch_device)
         torch_accel = getattr(torch, torch_device)
-        per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+        per_device = int(
+            min(torch_accel.get_device_properties(i).total_memory for i in range(n))
+            * GPU_MEMORY_UTILIZATION
+            / GIB_IN_BYTES
+        )
         max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
         max_memory["cpu"] = f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"
         model = Exaone4ForCausalLM.from_pretrained(
