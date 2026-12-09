@@ -43,7 +43,6 @@ import functools
 import importlib
 import inspect
 import sys
-from collections import OrderedDict
 from collections.abc import Iterable, Mapping, MutableMapping
 from typing import Any
 
@@ -51,7 +50,7 @@ import numpy as np
 from packaging import version
 
 from ..utils import logging
-from ..utils.generic import ModelOutput, get_max_seqlen
+from ..utils.generic import get_max_seqlen
 from ..utils.import_utils import _is_package_available, is_torch_available
 
 
@@ -408,22 +407,6 @@ def module_dtype(model: PreTrainedModel | torch.nn.Module) -> torch.dtype | None
 # ONNX and OpenVINO graphs take and return flat tensors named by leaf path.
 
 
-def _restore_key_order(original, rebuilt):
-    """tree_map_only rebuilds ModelOutputs via their constructor (dataclass field order);
-    put the keys back in the order the forward actually produced them."""
-    if isinstance(original, ModelOutput):
-        for key in original.keys():
-            if key in rebuilt:
-                OrderedDict.move_to_end(rebuilt, key)
-                _restore_key_order(original[key], rebuilt[key])
-    elif isinstance(original, dict):
-        for key in original:
-            _restore_key_order(original[key], rebuilt[key])
-    elif isinstance(original, (list, tuple)):
-        for a, b in zip(original, rebuilt):
-            _restore_key_order(a, b)
-
-
 @contextlib.contextmanager
 def patch_model_outputs(model):
     """Wrap `model.forward` to return a flat `dict[str, Tensor]` with duplicated outputs,
@@ -442,9 +425,7 @@ def patch_model_outputs(model):
         # Before the forward: a lazily initialized cache grows its tensors during it, which aren't graph inputs.
         inputs_names.extend(get_leaf_tensors(kwargs).keys())
         original_outputs = original_forward(*args, **kwargs)
-        traced = torch.utils._pytree.tree_map_only(torch.SymInt, lambda value: value.node.hint, original_outputs)
-        _restore_key_order(original_outputs, traced)
-        traced_outputs.append(traced)
+        traced_outputs.append(original_outputs)
         outputs = get_leaf_tensors(duplicate_leaf_tensors(original_outputs))
         outputs_names.extend(outputs.keys())
         return outputs
