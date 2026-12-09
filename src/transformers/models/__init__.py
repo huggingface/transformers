@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .axk2 import *
     from .aya_vision import *
     from .bailing_hybrid import *
+    from .bailing_moe import *
     from .bamba import *
     from .bark import *
     from .bart import *
@@ -83,6 +84,7 @@ if TYPE_CHECKING:
     from .cohere2_moe import *
     from .cohere2_vision import *
     from .cohere_asr import *
+    from .cohere_asr_v2 import *
     from .cohere_compass import *
     from .colmodernvbert import *
     from .colpali import *
@@ -147,6 +149,7 @@ if TYPE_CHECKING:
     from .encoder_decoder import *
     from .eomt import *
     from .eomt_dinov3 import *
+    from .ergo import *
     from .ernie import *
     from .ernie4_5 import *
     from .ernie4_5_moe import *
@@ -285,6 +288,7 @@ if TYPE_CHECKING:
     from .lightglue import *
     from .lighton_ocr import *
     from .lilt import *
+    from .liquid_codec import *
     from .llama import *
     from .llama4 import *
     from .llava import *
@@ -314,6 +318,7 @@ if TYPE_CHECKING:
     from .mimi import *
     from .mimo_v2_flash import *
     from .minicpm3 import *
+    from .minicpm5_moe import *
     from .minicpm_ocr import *
     from .minicpmv4_6 import *
     from .minicpmv4_7 import *
@@ -340,6 +345,7 @@ if TYPE_CHECKING:
     from .modernbert_decoder import *
     from .modernvbert import *
     from .molmo2 import *
+    from .molmo3 import *
     from .moonshine import *
     from .moonshine_streaming import *
     from .moshi import *
@@ -390,6 +396,7 @@ if TYPE_CHECKING:
     from .paddleocr_vl import *
     from .paligemma import *
     from .parakeet import *
+    from .param2moe import *
     from .patchtsmixer import *
     from .patchtst import *
     from .pe_audio import *
@@ -451,7 +458,9 @@ if TYPE_CHECKING:
     from .qwen3_omni_moe import *
     from .qwen3_vl import *
     from .qwen3_vl_moe import *
+    from .qwen4 import *
     from .qwen4_exp import *
+    from .qwen4_moe import *
     from .radio import *
     from .rag import *
     from .recurrent_gemma import *
@@ -568,6 +577,7 @@ if TYPE_CHECKING:
     from .wav2vec2_with_lm import *
     from .wavlm import *
     from .wavtokenizer import *
+    from .weathernext2 import *
     from .whisper import *
     from .x_clip import *
     from .xcodec import *

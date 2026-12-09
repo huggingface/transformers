@@ -1016,10 +1016,8 @@ class Inkling2VisionRotaryEmbedding(Sam3ViTRotaryEmbedding):
         super().__init__(config)
 
     @staticmethod
-    def compute_axial_rope_parameters(
-        config: Inkling2VisionConfig, device=None, **kwargs
-    ) -> tuple[torch.Tensor, float]:
-        return super().compute_axial_rope_parameters(config, device, **kwargs)
+    def compute_axial_rope_parameters(config: Inkling2VisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
+        return super().compute_axial_rope_parameters(config, **kwargs)
 
     def recomposition_frequencies(self, freq):
         """Concatenates width then height frequencies, each repeated for one interleaved channel pair."""
@@ -1383,7 +1381,7 @@ class Inkling2VisionModel(Inkling2PreTrainedModel):
         patch_index = torch.arange(num_patches) + torch.repeat_interleave(image_ids, patches_per_image)
         patch_index = patch_index.to(device, non_blocking=True)
 
-        pixel_values = pixel_values.to(self.embeddings.patch_embedding.weight.dtype)
+        pixel_values = pixel_values.to(self.dtype)
         hidden_states = self.embeddings(pixel_values, patch_grid_thw, patch_index, **kwargs)
         hidden_states = self.pre_layernorm(hidden_states)
 
