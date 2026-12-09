@@ -168,7 +168,7 @@ Pass these inputs to `model.generate()` and decode the generated tokens as in th
 
 - The image processor accepts dynamic image sizes. Use `images_kwargs` or `videos_kwargs` to set pixel budgets for the corresponding modality.
 - Native loading honors `video_preprocessor_config.json`. The original remote processor constructs its frame processor from image defaults, so use explicit sampling and pixel budgets when comparing implementations.
-- The default image backend uses torchvision; [`LlavaOnevision2ImageProcessorPil`] is available for PIL preprocessing.
+- The default image backend uses torchvision. [`Qwen2VLImageProcessorPil`] is available for PIL preprocessing.
 - Dynamic visual grid boundaries currently prevent full-graph compilation.
 
 
@@ -179,14 +179,6 @@ Pass these inputs to `model.generate()` and decode the generated tokens as in th
 ## LlavaOnevision2VisionConfig
 
 [[autodoc]] LlavaOnevision2VisionConfig
-
-## LlavaOnevision2ImageProcessor
-
-[[autodoc]] LlavaOnevision2ImageProcessor
-
-## LlavaOnevision2ImageProcessorPil
-
-[[autodoc]] LlavaOnevision2ImageProcessorPil
 
 ## LlavaOnevision2VideoProcessor
 

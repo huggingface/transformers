@@ -15,6 +15,8 @@
 import tempfile
 import unittest
 
+from huggingface_hub.errors import StrictDataclassClassValidationError
+
 from transformers import (
     AutoConfig,
     AutoModel,
@@ -157,6 +159,19 @@ class LlavaOnevision2VisionModelTest(unittest.TestCase):
             model = AutoModel.from_pretrained(directory)
         self.assertIsInstance(config, LlavaOnevision2VisionConfig)
         self.assertIsInstance(model, LlavaOnevision2VisionModel)
+
+    def test_partial_rope_parameters_override(self):
+        sections = [6, 5, 5]
+        self.config.rope_parameters["mrope_section"] = sections
+        with tempfile.TemporaryDirectory() as directory:
+            self.config.save_pretrained(directory)
+            for kwargs in ({"rope_theta": 20000.0}, {"rope_parameters": {"rope_theta": 20000.0}}):
+                with self.subTest(kwargs=kwargs):
+                    config = LlavaOnevision2VisionConfig.from_pretrained(directory, **kwargs)
+                    self.assertEqual(config.rope_parameters["rope_theta"], 20000.0)
+                    self.assertEqual(config.rope_parameters["mrope_section"], sections)
+            with self.assertRaisesRegex(StrictDataclassClassValidationError, "mrope_section"):
+                LlavaOnevision2VisionConfig.from_pretrained(directory, rope_parameters={"mrope_section": [2, 2, 2]})
 
 
 @slow

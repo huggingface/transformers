@@ -1485,10 +1485,6 @@ IMAGE_PROCESSOR_MAPPING_NAMES = OrderedDict(
         ("llava", {"pil": "LlavaImageProcessorPil", "torchvision": "LlavaImageProcessor"}),
         ("llava_next", {"pil": "LlavaNextImageProcessorPil", "torchvision": "LlavaNextImageProcessor"}),
         ("llava_onevision", {"pil": "LlavaOnevisionImageProcessorPil", "torchvision": "LlavaOnevisionImageProcessor"}),
-        (
-            "llava_onevision2",
-            {"pil": "LlavaOnevision2ImageProcessorPil", "torchvision": "LlavaOnevision2ImageProcessor"},
-        ),
         ("mask2former", {"pil": "Mask2FormerImageProcessorPil", "torchvision": "Mask2FormerImageProcessor"}),
         ("maskformer", {"pil": "MaskFormerImageProcessorPil", "torchvision": "MaskFormerImageProcessor"}),
         ("minicpm_ocr", {"torchvision": "MiniCPMOcrImageProcessor"}),

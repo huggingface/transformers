@@ -111,6 +111,11 @@ class LlavaOnevision2VideoProcessorTest(VideoProcessingTestMixin, unittest.TestC
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"{name} must match"):
                 self.processor(video, **{name: value})
 
+    def test_patch_dtype_without_rescale_or_normalize(self):
+        video = np.zeros((2, 8, 8, 3), dtype=np.uint8)
+        outputs = self.processor(video, do_rescale=False, do_normalize=False, return_tensors="np")
+        self.assertEqual(outputs.pixel_values_videos.dtype, np.float32)
+
     def test_invalid_sampling_arguments(self):
         metadata = VideoMetadata(total_num_frames=32, fps=8)
         for name in ("num_frames", "fps", "max_frames"):

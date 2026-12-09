@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
+from transformers import AutoImageProcessor, LlavaOnevision2Config
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 
 from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
@@ -29,6 +33,7 @@ class LlavaOnevision2ImageProcessingTester(ImageProcessingTester):
             max_resolution=32,
             size={"shortest_edge": 16, "longest_edge": 1024},
             patch_size=2,
+            temporal_patch_size=1,
             **kwargs,
         )
 
@@ -68,6 +73,22 @@ class LlavaOnevision2ImageProcessorTest(ImageProcessingTestMixin, unittest.TestC
     def test_call_numpy_4_channels(self):
         self.image_processor_tester.num_channels = 4
         self._check_packed_patch_grid(numpify=True)
+
+    def test_legacy_image_processor_config(self):
+        image = np.zeros((28, 28, 3), dtype=np.uint8)
+        for backend, legacy_name in (
+            ("pil", "LlavaOnevision2ImageProcessorPil"),
+            ("torchvision", "LlavaOnevision2ImageProcessor"),
+        ):
+            for config in ({"image_processor_type": legacy_name}, {}):
+                with self.subTest(backend=backend, config=config), tempfile.TemporaryDirectory() as directory:
+                    if not config:
+                        LlavaOnevision2Config().save_pretrained(directory)
+                    (Path(directory) / "preprocessor_config.json").write_text(json.dumps(config), encoding="utf-8")
+                    processor = AutoImageProcessor.from_pretrained(directory, backend=backend)
+                    self.assertIsInstance(processor, self.image_processing_classes[backend])
+                    pixels = processor(image, do_resize=False, return_tensors="pt").pixel_values
+                    self.assertEqual(tuple(pixels.shape), (4, 588))
 
     def test_patch_order_and_backends(self):
         import torch

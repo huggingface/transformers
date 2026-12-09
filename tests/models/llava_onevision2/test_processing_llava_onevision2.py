@@ -18,9 +18,9 @@ import numpy as np
 from tokenizers import Tokenizer, models, pre_tokenizers
 
 from transformers import (
-    LlavaOnevision2ImageProcessorPil,
     LlavaOnevision2Processor,
     LlavaOnevision2VideoProcessor,
+    Qwen2VLImageProcessorPil,
     TokenizersBackend,
 )
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
@@ -49,7 +49,9 @@ class LlavaOnevision2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
 
     @classmethod
     def _setup_image_processor(cls):
-        return LlavaOnevision2ImageProcessorPil(patch_size=2, size={"shortest_edge": 16, "longest_edge": 64})
+        return Qwen2VLImageProcessorPil(
+            patch_size=2, temporal_patch_size=1, size={"shortest_edge": 16, "longest_edge": 64}
+        )
 
     @classmethod
     def _setup_video_processor(cls):
