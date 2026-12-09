@@ -654,7 +654,7 @@ class ContinuousBatchProcessor:
         """Check if there are any active or waiting requests."""
         return self.scheduler.has_pending_requests()
 
-    def handle_batch_error(self, error):
+    def handle_batch_error(self, error):  # TODO: this is dead code, deprecate it and the rest
         """Handle errors during batch processing."""
         failed_future_states = self.inputs_and_outputs.prepare_batch_update()[0]
         for future_state in failed_future_states:

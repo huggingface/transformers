@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import warnings
 from functools import partial
 from itertools import repeat
 from typing import TypedDict
@@ -80,6 +81,24 @@ class PagedAttentionArgs(TypedDict):
     is_causal: bool
 
 
+def _deprecated_batch_attribute(name: str, replacement: str) -> property:
+    """Returns a read-only property for an attribute of the IOs that now lives in their `current_batch`. The
+    replacement is either an attribute of the batch or `len`, for the number of requests."""
+
+    def getter(self: "ContinuousBatchingIOs"):
+        new_name = "len(current_batch)" if replacement == "len" else f"current_batch.{replacement}"
+        warnings.warn(
+            f"`{name}` is deprecated as an attribute of the continuous batching IOs and will be removed in v5.32. "
+            f"Please use `{new_name}` instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        batch = self.current_batch
+        return len(batch) if replacement == "len" else getattr(batch, replacement)
+
+    return property(getter)
+
+
 class ContinuousBatchingIOs:
     """A class to hold inputs and outputs for a continuous batching forward pass, using static tensors as storage. The
     class is meant to be self-contained, so once a set of inputs have been created, the class can be used to update the
@@ -87,6 +106,13 @@ class ContinuousBatchingIOs:
     """
 
     static_inputs: int = 7  # Number of static inputs always present in the bulk tensor
+
+    # Deprecated attributes, which are now attributes of the current batch
+    num_q_tokens = _deprecated_batch_attribute("num_q_tokens", "num_q_tokens")
+    max_kv_read = _deprecated_batch_attribute("max_kv_read", "max_kv_read")
+    use_block_table = _deprecated_batch_attribute("use_block_table", "use_block_table")
+    requests_in_batch = _deprecated_batch_attribute("requests_in_batch", "requests")
+    num_request_in_batch = _deprecated_batch_attribute("num_request_in_batch", "len")
 
     def __init__(
         self,
