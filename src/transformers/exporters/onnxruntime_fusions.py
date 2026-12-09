@@ -1075,17 +1075,19 @@ def _fuse_mixture_of_experts(model: ir.Model) -> None:
     output feeds one (microsoft/onnxruntime#33866)."""
     graph = model.graph
     for index, combine in enumerate(_nodes(model, "ReduceSum")):
-        # The routed rows' outputs, `[tokens, k, hidden]`, weighted and summed per token,
-        # `ReduceSum(Mul(Reshape(rows), Unsqueeze(weights)), axes=[1])`; a float16 model weights or sums them in float32.
+        # The routed rows' outputs summed per token, `ReduceSum(Reshape(weighted), axes=[1])`; a float16 model sums
+        # them in float32.
         if combine.attributes.get_int("keepdims", 1) != 0 or len(combine.inputs) < 2:
             continue
         axes = _constant(combine.inputs[1])
-        weighted = _producer(_uncast(combine.inputs[0]), "Mul")
+        upcast = _producer(combine.inputs[0], "Cast")
+        reshape = _producer(upcast.inputs[0] if upcast is not None else combine.inputs[0], "Reshape")
+        weighted = _producer(reshape.inputs[0], "Mul") if reshape is not None else None
         if axes is None or axes.tolist() != [1] or weighted is None:
             continue
-        for rows, scale in (weighted.inputs, weighted.inputs[::-1]):
-            reshape = _producer(_uncast(rows), "Reshape")
-            down = _batched_matmul(_uncast(reshape.inputs[0])) if reshape is not None else None
+        for projected, scale in (weighted.inputs, weighted.inputs[::-1]):
+            # A float16 model weights the experts' outputs in float32.
+            down = _batched_matmul(_uncast(projected))
             if down is not None:
                 break
         else:
@@ -1101,12 +1103,10 @@ def _fuse_mixture_of_experts(model: ir.Model) -> None:
         repeated = _producer(repeated_rows, "Reshape")
         tile = _producer(repeated.inputs[0], "Tile") if repeated is not None else None
         tokens = _producer(tile.inputs[0], "Unsqueeze") if tile is not None else None
-        # Each routed row's weight, the routing weights viewed as `[tokens, k]` (a no-op `Reshape` folded at decode).
+        # Each routed row's weight, the flattened routing weights.
         unsqueeze = _producer(_uncast(scale), "Unsqueeze")
-        weights = _uncast(unsqueeze.inputs[0]) if unsqueeze is not None else None
-        if (view := _producer(weights, "Reshape")) is not None:
-            weights = view.inputs[0]
-        router = _router(weights) if weights is not None else None
+        flat = _producer(_uncast(unsqueeze.inputs[0]), "Reshape") if unsqueeze is not None else None
+        router = _router(flat.inputs[0]) if flat is not None else None
         if tokens is None or router is None or up_ids is not down_ids:
             continue
         logits, k, normalize, indices = router
@@ -1138,7 +1138,7 @@ def _fuse_mixture_of_experts(model: ir.Model) -> None:
             "com.microsoft",
             **attributes,
         )
-        if combined.dtype != tokens.dtype:
+        if upcast is not None:
             output = _add_node(graph, combine, "Cast", [output], combined.shape, combined.dtype, to=combined.dtype)
         _replace(combined, output)
 
