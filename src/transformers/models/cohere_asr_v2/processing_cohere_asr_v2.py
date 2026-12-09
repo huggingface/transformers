@@ -19,6 +19,7 @@
 # limitations under the License.
 
 import math
+import re
 import unicodedata
 
 import numpy as np
@@ -42,6 +43,10 @@ if is_torchaudio_available():
 
 LANGUAGES = {"ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"}
 _NO_SPACE_LANGS = {"ja", "zh"}
+
+
+# a piece of the tokenizer's byte fallback: one UTF-8 byte of a character outside the vocabulary
+_BYTE_FALLBACK_PIECE = re.compile(r"<0x[0-9A-Fa-f]{2}>")
 
 
 def _place_word_boundaries(
@@ -762,15 +767,24 @@ class CohereAsrV2Processor(ProcessorMixin):
         """
         The words of `text` to time: split at the word-start marker by a `Metaspace` pre-tokenizer on the tokenizer's
         normalized text, or for text without spaces (Chinese and Japanese), where tokens are timed, the tokenizer's
-        pieces.
+        pieces, with byte fallback pieces joined back into their characters.
         """
         if no_space:
-            words = self.tokenizer.tokenize(text)
-        else:
-            splitter = pre_tokenizers.Metaspace(replacement=self.word_start_token, prepend_scheme="never", split=True)
-            normalized = self.tokenizer.backend_tokenizer.normalizer.normalize_str(text)
-            words = [word for word, _ in splitter.pre_tokenize_str(normalized)]
-        return [self.tokenizer.convert_tokens_to_string([word]) for word in words]
+            # a character outside the vocabulary is several byte fallback pieces ("<0xE6>", "<0x8D>", "<0xA8>"), which
+            # only decode together: a run of them gives its characters, each one a word
+            words, byte_pieces = [], []
+            for piece in self.tokenizer.tokenize(text):
+                if _BYTE_FALLBACK_PIECE.fullmatch(piece):
+                    byte_pieces.append(piece)
+                    continue
+                words.extend(self.tokenizer.convert_tokens_to_string(byte_pieces))
+                words.append(self.tokenizer.convert_tokens_to_string([piece]))
+                byte_pieces = []
+            words.extend(self.tokenizer.convert_tokens_to_string(byte_pieces))
+            return words
+        splitter = pre_tokenizers.Metaspace(replacement=self.word_start_token, prepend_scheme="never", split=True)
+        normalized = self.tokenizer.backend_tokenizer.normalizer.normalize_str(text)
+        return [self.tokenizer.convert_tokens_to_string([word]) for word, _ in splitter.pre_tokenize_str(normalized)]
 
     def _map_to_ctc_labels(self, text: str, no_space: bool) -> list[tuple[str, list[int]]]:
         """Each word of `text` with its CTC labels (none for punctuation only)."""
