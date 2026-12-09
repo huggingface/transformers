@@ -47,7 +47,7 @@ def packed_causal_conv1d_forward(
             conv1d.weight.squeeze(1),
             conv1d.bias,
             conv_state,
-            kwargs["cu_seq_lens_q"],
+            cu_seq_lens_q,
             read_index=kwargs.get("read_index"),
             write_index=kwargs.get("write_index"),
             activation=activation,
@@ -89,9 +89,10 @@ def conv1d_and_update_varlen(
             starts from a blank state and its next state is discarded.
         cu_seq_lens_q: Cumulative sequence lengths, shape [batch_size + 1].
         read_index: Index of the cached state each sequence starts from, shape [batch_size]. A sequence with no past
-            reads a zero-filled state. Required with a `conv_state`, must be `None` without one.
-        write_index: Index at which the next state of each sequence is written, shape [batch_size]. Required with a
-            `conv_state`, must be `None` without one.
+            reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the conv
+            states have already been read, so neither this nor write index will be used.
+        write_index: Index at which the next state of each sequence is written, shape [batch_size]. Only used with
+            a `conv_state`.
         activation: Name of the activation applied to the output or `None` for no activation.
 
     Returns:
@@ -144,7 +145,7 @@ def conv1d_and_update_varlen(
         torch.mul(hidden_states, weight[-1], out=output)
     # Add the remaining (token * weight) products one by one, from right to left
     for i in range(1, conv_kernel_size):
-        output[i:].addcmul_(hidden_states[:-i], weight[-(i+1)])
+        output[i:].addcmul_(hidden_states[:-i], weight[-(i + 1)])
 
     # For the tokens with the wrong outputs (i.e. those with less than state_len tokens in their sequence before them),
     # recompute the output. For these tokens, the output depends on the old state, so we form a concatened tensor of
@@ -161,7 +162,7 @@ def conv1d_and_update_varlen(
     else:
         first_tokens_outputs = window[:, state_len:] * weight[-1]
     for i in range(1, conv_kernel_size):
-        first_tokens_outputs.addcmul_(window[:, state_len - i : -i], weight[-1 - i])
+        first_tokens_outputs.addcmul_(window[:, state_len - i : -i], weight[-(i + 1)])
 
     # Sequences shorter than state_len send their wrong outputs to the sink row
     first_output_idx = torch.where(state_positions < seq_lens, first_token_idx, sink_row)
