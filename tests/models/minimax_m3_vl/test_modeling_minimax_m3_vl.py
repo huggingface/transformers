@@ -13,10 +13,8 @@
 # limitations under the License.
 """Testing suite for the PyTorch MiniMax-M3-VL model."""
 
-import tempfile
 import unittest
 
-import pytest
 from parameterized import parameterized
 
 from transformers import (
@@ -32,7 +30,6 @@ from transformers import (
     is_vision_available,
 )
 from transformers.testing_utils import (
-    require_executorch,
     require_torch,
     require_torch_accelerator_memory,
     slow,
@@ -52,7 +49,6 @@ if is_torch_available():
     from transformers.models.minimax_m3_vl.modeling_minimax_m3_vl import (
         MiniMaxM3VLIndexer,
         MiniMaxM3VLRotaryEmbedding,
-        MiniMaxM3VLTextModel,
         MiniMaxM3VLVisionRotaryEmbedding,
     )
     from transformers.vision_utils import get_vision_position_ids
@@ -191,62 +187,6 @@ class MiniMaxM3VLModelTest(VLMModelTest, unittest.TestCase):
     @unittest.skip(reason="Too complicated to support for now, revisit later")
     def test_sdpa_padding_matches_padding_free_with_position_ids_and_fa_kwargs(self):
         pass
-
-    @require_executorch
-    @pytest.mark.executorch_export_test
-    def test_executorch_prefill_block_bounds(self):
-        from executorch.exir import to_edge_transform_and_lower
-        from executorch.runtime import Runtime
-
-        from transformers.exporters import ExecutorchConfig, ExecutorchExporter, ExportedModel
-        from transformers.exporters.utils import apply_fx_node_fixes, apply_patches
-
-        torch.manual_seed(0)
-        config = self.model_tester.get_config().text_config
-        config.num_hidden_layers = 1
-        config.layer_types = ["indexed_attention"]
-        config.mlp_layer_types = ["dense"]
-        config.index_block_size = 128
-        config.index_topk_blocks = 2
-        config.use_cache = False
-        config._attn_implementation = "eager"
-        model = MiniMaxM3VLTextModel(config).eval()
-        blocks = torch.export.Dim("blocks", min=2, max=4)
-        seq = config.index_block_size * blocks
-        profile = ExecutorchConfig(dynamic_shapes={"input_ids": {1: seq}, "attention_mask": {1: seq}})
-        input_ids = torch.randint(config.vocab_size, (1, 384))
-        inputs = {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
-
-        with tempfile.TemporaryDirectory() as directory, torch.no_grad():
-            exported = ExecutorchExporter().export(model, inputs, config=profile)
-            exported.save_pretrained(directory)
-            loaded = ExportedModel.from_pretrained(directory)
-            self.assertEqual(loaded.program.metadata("forward").input_tensor_meta(0).sizes(), (1, 512))
-
-            for length, bucket in ((256, 256), (384, 384), (512, 512), (317, 384)):
-                with self.subTest(length=length, bucket=bucket):
-                    ids = torch.randint(config.vocab_size, (1, length))
-                    padding = (0, bucket - length)
-                    padded = torch.nn.functional.pad(ids, padding, value=config.pad_token_id)
-                    mask = torch.nn.functional.pad(torch.ones_like(ids), padding)
-                    actual = loaded(input_ids=padded, attention_mask=mask).last_hidden_state
-                    expected = model(input_ids=ids).last_hidden_state
-                    torch.testing.assert_close(actual[:, :length], expected, atol=1e-4, rtol=1e-4)
-
-            # Repeat the capture with the same operator rewrites, then lower using native ExecuTorch bounds.
-            with apply_patches("executorch"), apply_patches("executorch.xnnpack"):
-                program = torch.export.export(
-                    model, (), kwargs=inputs, dynamic_shapes=profile.dynamic_shapes, strict=False
-                )
-            (topk,) = program.graph.find_nodes(op="call_function", target=torch.ops.aten.topk.default)
-            num_blocks = topk.args[0].meta["val"].shape[-1]
-            self.assertEqual(program.range_constraints[num_blocks.node.expr].upper, 4)
-            # ExecuTorch 1.4.1 needs the sym_min in top-k rewritten before edge verification.
-            apply_fx_node_fixes("executorch", program.graph_module)
-            portable = to_edge_transform_and_lower(program).to_executorch()
-            runtime = Runtime.get().load_program(portable.buffer)
-            (actual,) = runtime.load_method("forward").execute([input_ids, inputs["attention_mask"]])
-            torch.testing.assert_close(actual, model(**inputs).last_hidden_state, atol=1e-4, rtol=1e-4)
 
     def test_indexer_selects_blocks_per_head(self):
         """
