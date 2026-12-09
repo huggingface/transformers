@@ -239,7 +239,7 @@ def _deepep_dispatch(
     )
 
 
-@_deepep_dispatch.register_fake
+@torch.library.register_fake("transformers::deepep_dispatch")
 def _(hidden_states, top_k_index, top_k_weights, group_name, num_experts, capacity, cpu_sync):
     if cpu_sync:
         raise NotImplementedError("DeepEP's dispatch with a host sync has data-dependent shapes: trace it sync-free.")
@@ -278,7 +278,7 @@ def _deepep_combine(
     return combined, top_k_index.new_empty(0, dtype=torch.float32) if combined_weights is None else combined_weights
 
 
-@_deepep_combine.register_fake
+@torch.library.register_fake("transformers::deepep_combine")
 def _(expert_output, top_k_index, handle_tensors, slot_weights, group_name, num_experts, capacity):
     num_tokens = top_k_index.size(0)
     weights_shape = (0,) if slot_weights is None else (num_tokens, top_k_index.size(-1))
@@ -307,7 +307,7 @@ def _deepep_dispatch_cached(
     return recv_hidden_states
 
 
-@_deepep_dispatch_cached.register_fake
+@torch.library.register_fake("transformers::deepep_dispatch_cached")
 def _(hidden_states, top_k_index, handle_tensors, num_rows, group_name, num_experts, capacity):
     return hidden_states.new_empty(num_rows, hidden_states.size(-1))
 
@@ -354,8 +354,12 @@ def _combine_backward(ctx, grad_combined, _):
     return _mask_padding(grad_expert_output, handle_tensors[1]), None, no_grads, None, None, None, None
 
 
-_deepep_dispatch.register_autograd(_dispatch_backward, setup_context=_dispatch_setup_context)
-_deepep_combine.register_autograd(_combine_backward, setup_context=_combine_setup_context)
+torch.library.register_autograd(
+    "transformers::deepep_dispatch", _dispatch_backward, setup_context=_dispatch_setup_context
+)
+torch.library.register_autograd(
+    "transformers::deepep_combine", _combine_backward, setup_context=_combine_setup_context
+)
 
 
 def deepep_dispatch(hidden_states, top_k_index, top_k_weights, group, num_experts, capacity, cpu_sync):
