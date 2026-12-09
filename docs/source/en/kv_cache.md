@@ -360,7 +360,7 @@ Passing `0` removes no tokens from the sequence. It's a no-op for full-attention
 
 In some situations, you may want to fill a [`Cache`] with kv pairs for a certain prefix prompt and reuse it to generate different sequences.
 
-The example below initializes a [`StaticCache`], and then caches an initial prompt. Now you can generate several sequences from the prefilled prompt.
+The example below caches the token IDs that every prompt shares, then generates a response for each prompt from its own copy of that cache. [`~GenerationMixin.generate`] skips as many prompt tokens as the cache already holds and doesn't check that they match. Tokenize the complete prompts first, because a prefix tokenized on its own can end in different tokens. For example, the Llama 2 tokenizer turns the trailing space in `"You are a helpful assistant. "` into a separate token, but in the full prompt it merges the space into the next word. If prompts arrive later, check that their token IDs start with the cached prefix before you reuse the cache.
 
 ```py
 import copy
@@ -376,17 +376,25 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 prompt_cache = StaticCache(config=model.config, max_cache_len=1024)
 
 INITIAL_PROMPT = "You are a helpful assistant. "
-inputs_initial_prompt = tokenizer(INITIAL_PROMPT, return_tensors="pt").to(model.device.type)
-# This is the common prompt cached, we need to run forward without grad to be able to copy
-with torch.no_grad():
-     prompt_cache = model(**inputs_initial_prompt, cache = prompt_cache).cache
-
 prompts = ["Help me to write a blogpost about travelling.", "What is the capital of France?"]
+prompt_ids = tokenizer([INITIAL_PROMPT + prompt for prompt in prompts]).input_ids
+
+# Leave at least one token in each prompt for generate() to compute its first logits.
+prefix_ids = []
+for tokens in zip(*(ids[:-1] for ids in prompt_ids)):
+    if len(set(tokens)) != 1:
+        break
+    prefix_ids.append(tokens[0])
+
+with torch.no_grad():
+    if prefix_ids:
+        model(input_ids=torch.tensor([prefix_ids], device=model.device), cache=prompt_cache)
+
 responses = []
-for prompt in prompts:
-    new_inputs = tokenizer(INITIAL_PROMPT + prompt, return_tensors="pt").to(model.device.type)
+for ids in prompt_ids:
+    input_ids = torch.tensor([ids], device=model.device)
     cache = copy.deepcopy(prompt_cache)
-    outputs = model.generate(**new_inputs, cache=cache,max_new_tokens=20)
+    outputs = model.generate(input_ids=input_ids, cache=cache, max_new_tokens=20)
     response = tokenizer.batch_decode(outputs)[0]
     responses.append(response)
 
