@@ -383,13 +383,10 @@ class DistributedMixin:
                 if self.should_save_on_this_rank(save_on_this_rank):
                     # Everything in output_dir is uploaded, so drop leftovers from a previous save.
                     shutil.rmtree(output_dir, ignore_errors=True)
-                _distributed_barrier()
-                # Every rank calls it, so that the ranks split the files. The model is passed so that its own weight
-                # conversions are reverted.
-                consolidate_distributed_checkpoint(
-                    save_directory, output_dir, max_shard_size=max_shard_size, model=model_to_save
-                )
-                if self.should_save_on_this_rank(save_on_this_rank):
+                    # The model is passed so that its own weight conversions are reverted.
+                    consolidate_distributed_checkpoint(
+                        save_directory, output_dir, max_shard_size=max_shard_size, model=model_to_save
+                    )
                     if self.is_remote_code():
                         custom_object_save(model_to_save, output_dir, config=model_to_save.config)
                     model_to_save.config.save_pretrained(output_dir)

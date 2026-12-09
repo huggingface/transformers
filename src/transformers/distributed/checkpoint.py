@@ -462,14 +462,13 @@ def consolidate_distributed_checkpoint(
 ) -> None:
     """
     Merge the rank-local safetensors files of a distributed checkpoint into regular safetensors files of at most
-    `max_shard_size` each, like `save_pretrained` writes them. Call it from a single process, or
-    from every rank of an initialized process group: file `i` is then written by rank `i % world_size`.
+    `max_shard_size` each, like `save_pretrained` writes them. Call it from a single process.
 
     `model` is the model the checkpoint was saved from: its weight conversions are reverted and its tied weights
     are dropped. Without it, the tensors are written as they are stored, which might not be the expected format.
 
-    Each process writes its files in parallel with `num_workers` threads, one per file by default. Each thread holds
-    one file in CPU memory, so the memory used per process is about `num_workers * max_shard_size`.
+    The files are written in parallel with `num_workers` threads, one per file by default. Each thread holds one file
+    in CPU memory, so the memory used is about `num_workers * max_shard_size`.
     """
     if not _check_distributed_checkpointing_available() or not is_torch_greater_or_equal("2.9"):
         raise OSError(
@@ -544,46 +543,34 @@ def consolidate_distributed_checkpoint(
         shard = {name: tensors[name].contiguous() for name in output_names}
         safe_save_file(shard, path, metadata={"format": "pt"})
 
-    rank, world_size = 0, 1
-    if _is_torch_distributed_initialized():
-        rank, world_size = _get_torch_distributed_rank(), _get_torch_distributed_world_size()
     files = state_dict_split.filename_to_tensors
-    owned_files = list(files.items())[rank::world_size]
-
     os.makedirs(output_dir, exist_ok=True)
+    # Keep the existing checkpoint until all the new files are written.
     with TemporaryDirectory(dir=output_dir) as staging_dir:
-        if owned_files:
-            with ThreadPoolExecutor(max_workers=num_workers or len(owned_files)) as pool:
-                futures = [
-                    pool.submit(write_file, os.path.join(staging_dir, filename), names)
-                    for filename, names in owned_files
-                ]
-                # `result()` raises the exception of a failed file.
-                for future in futures:
-                    future.result()
-
-        # Keep the existing checkpoint until all ranks have finished writing the new files.
-        _distributed_barrier()
-        for filename, _ in owned_files:
+        with ThreadPoolExecutor(max_workers=num_workers or len(files)) as pool:
+            futures = [
+                pool.submit(write_file, os.path.join(staging_dir, filename), names)
+                for filename, names in files.items()
+            ]
+            # `result()` raises the exception of a failed file.
+            for future in futures:
+                future.result()
+        for filename in files:
             os.replace(os.path.join(staging_dir, filename), os.path.join(output_dir, filename))
-        _distributed_barrier()
 
-    if rank == 0:
-        index_path = os.path.join(output_dir, SAFE_WEIGHTS_INDEX_NAME)
-        if state_dict_split.is_sharded:
-            index = {"metadata": state_dict_split.metadata, "weight_map": state_dict_split.tensor_to_filename}
-            with open(index_path, "w", encoding="utf-8") as f:
-                f.write(json.dumps(index, indent=2, sort_keys=True) + "\n")
-        elif os.path.isfile(index_path):
-            os.remove(index_path)
+    index_path = os.path.join(output_dir, SAFE_WEIGHTS_INDEX_NAME)
+    if state_dict_split.is_sharded:
+        index = {"metadata": state_dict_split.metadata, "weight_map": state_dict_split.tensor_to_filename}
+        with open(index_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(index, indent=2, sort_keys=True) + "\n")
+    elif os.path.isfile(index_path):
+        os.remove(index_path)
 
-        # Remove the weights files of a previous save: a stale `model.safetensors` takes precedence over a new
-        # sharded checkpoint when loading.
-        for name in os.listdir(output_dir):
-            if model_file_pattern.fullmatch(name) and name not in files:
-                os.remove(os.path.join(output_dir, name))
-
-    _distributed_barrier()
+    # Remove the weights files of a previous save: a stale `model.safetensors` takes precedence over a new
+    # sharded checkpoint when loading.
+    for name in os.listdir(output_dir):
+        if model_file_pattern.fullmatch(name) and name not in files:
+            os.remove(os.path.join(output_dir, name))
 
 
 def is_sharded_checkpoint(checkpoint_dir: str | os.PathLike) -> bool:

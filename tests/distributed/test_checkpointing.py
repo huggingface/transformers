@@ -37,7 +37,6 @@ if is_torch_available():
     import torch.distributed as dist
     import torch.multiprocessing as mp
     from safetensors.torch import load_file
-    from safetensors.torch import save_file as safe_save_file
 
     from transformers import LlamaConfig, LlamaForCausalLM, MixtralConfig, MixtralForCausalLM
     from transformers.core_model_loading import Chunk, WeightConverter
@@ -184,20 +183,6 @@ def _test_save_for_consolidation(rank, directory):
         model.save_pretrained(f"{directory}/checkpoint", distributed_checkpoint=True)
 
 
-def _test_consolidate_on_every_rank(rank, directory):
-    # A separate rendezvous file from the save.
-    with _distributed_context(rank, f"{directory}/rendezvous_consolidate"):
-        with patch("transformers.distributed.checkpoint.safe_save_file", wraps=safe_save_file) as save_file:
-            consolidate_distributed_checkpoint(
-                f"{directory}/checkpoint",
-                f"{directory}/consolidated",
-                max_shard_size="10KB",
-                model=MixtralForCausalLM.from_pretrained(f"{directory}/seed"),
-            )
-        written = [os.path.basename(call.args[1]) for call in save_file.call_args_list]
-        Path(f"{directory}/written_{rank}.json").write_text(json.dumps(written), encoding="utf-8")
-
-
 def _test_save_and_push_to_hub(rank, directory):
     with _distributed_context(rank, directory):
         model = MixtralForCausalLM.from_pretrained(
@@ -229,9 +214,8 @@ def _test_save_and_push_to_hub(rank, directory):
                 create_pr=True,
                 private=True,
             )
-            # Every rank writes some of the consolidated files.
-            consolidate.assert_called_once_with(save_directory, output_dir, max_shard_size="10KB", model=model)
             if rank == 0:
+                consolidate.assert_called_once_with(save_directory, output_dir, max_shard_size="10KB", model=model)
                 api.return_value.create_repo.assert_called_once_with(
                     "test/repo", exist_ok=True, token="test-token", private=True
                 )
@@ -245,6 +229,7 @@ def _test_save_and_push_to_hub(rank, directory):
                     create_pr=True,
                 )
             else:
+                consolidate.assert_not_called()
                 api.return_value.create_repo.assert_not_called()
                 model_card.assert_not_called()
                 upload.assert_not_called()
@@ -452,25 +437,20 @@ class DistributedUtilsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(_test_requested_shard_size, args=(directory,), nprocs=4, join=True)
 
-    @parameterized.expand([("single_process", False), ("every_rank", True)])
     @require_torch_greater_or_equal("2.9")
-    def test_consolidate_distributed_checkpoint_round_trip(self, _, on_every_rank):
+    def test_consolidate_distributed_checkpoint_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
             reference = MixtralForCausalLM(self.moe_config)
             reference.save_pretrained(f"{directory}/seed", max_shard_size="10KB")
             mp.spawn(_test_save_for_consolidation, args=(directory,), nprocs=4, join=True)
 
             output_dir = os.path.join(directory, "consolidated")
-            if on_every_rank:
-                os.makedirs(f"{directory}/rendezvous_consolidate")
-                mp.spawn(_test_consolidate_on_every_rank, args=(directory,), nprocs=4, join=True)
-            else:
-                consolidate_distributed_checkpoint(
-                    os.path.join(directory, "checkpoint"),
-                    output_dir,
-                    max_shard_size="10KB",
-                    model=MixtralForCausalLM.from_pretrained(f"{directory}/seed"),
-                )
+            consolidate_distributed_checkpoint(
+                os.path.join(directory, "checkpoint"),
+                output_dir,
+                max_shard_size="10KB",
+                model=MixtralForCausalLM.from_pretrained(f"{directory}/seed"),
+            )
 
             # Same weight names as a non-distributed save (one tensor per expert, no tied `lm_head`), split in files
             # of at most `max_shard_size`.
@@ -479,14 +459,6 @@ class DistributedUtilsTest(unittest.TestCase):
             self.assertEqual(set(index["weight_map"]), set(seed_index["weight_map"]))
             files = set(index["weight_map"].values())
             self.assertGreater(len(files), 4)
-            if on_every_rank:
-                # Every file is written exactly once, and every rank writes some of them.
-                written = [
-                    json.loads(Path(f"{directory}/written_{rank}.json").read_text(encoding="utf-8"))
-                    for rank in range(4)
-                ]
-                self.assertTrue(all(written))
-                self.assertEqual(sorted(sum(written, [])), sorted(files))
             restored = MixtralForCausalLM.from_pretrained(
                 output_dir, config=self.moe_config, generation_config=reference.generation_config
             )
