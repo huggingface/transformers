@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from abc import ABC, abstractmethod
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from ..utils import is_torch_available, logging
@@ -22,7 +23,7 @@ from .quantizers_utils import get_module_from_name, should_convert_module
 if TYPE_CHECKING:
     from torch.nn import ModuleList
 
-    from ..core_model_loading import ConversionOps, WeightConverter, WeightTransform
+    from ..core_model_loading import QuantizationOp, WeightTransform
     from ..modeling_utils import PreTrainedModel
 
 if is_torch_available():
@@ -391,7 +392,7 @@ class HfQuantizer(ABC):
     # e.g. `{"weight": ["weight", "weight_scale_inv"]}` means a weight becomes weight + scale inv.
     serialized_names: dict[str, list[str]] = {}
 
-    def get_load_operations(self) -> dict[str, type["ConversionOps"]]:
+    def get_load_operations(self) -> dict[str, type["QuantizationOp"]]:
         """
         Op classes loading the serialized tensors, e.g. `{"deserialize": Mxfp4Deserialize, "dequantize": Mxfp4Dequantize}`.
         A deserialization runs after the ops of a param's converter, a dequantization before them (e.g. before a
@@ -399,34 +400,22 @@ class HfQuantizer(ABC):
         """
         return {}
 
-    def get_load_operation(self) -> "type[ConversionOps] | None":
-        """The op loading this checkpoint: its dequantization if the config asks for it, else its deserialization"""
-        if not self.pre_quantized:
+    def get_load_operation(self, reverse: bool = False) -> "QuantizationOp | None":
+        """The `QuantizationOp` instance for load (`reverse=False`) or save (`reverse=True`)."""
+        dequantize = getattr(self.quantization_config, "dequantize", False)
+        load_ops = self.get_load_operations()
+
+        if reverse:
+            if dequantize:
+                return None
+            if "serialize" in load_ops:
+                return load_ops["serialize"](self)
             return None
-        dequantize = getattr(self.quantization_config, "dequantize", False)
-        return self.get_load_operations().get("dequantize" if dequantize else "deserialize")
 
-    def get_weight_conversions(self, model=None):
-        """General converters: a param's serialized names load together. Their ops are set per param, by the plan"""
-        from ..core_model_loading import WeightConverter, _IdentityOp
-
-        # Only to read a checkpoint this format can load (it has a load op). Nothing is converted back on save: a
-        # dequantized model saves unquantized.
-        # TODO: quantize back on save (each format's dequantize reversed). Needs what was dequantized on load per param
-        # (module and layout, e.g. `modules_to_convert`, per-tensor vs block scales): the config alone can't say
-        if self.get_load_operation() is None:
-            return []
-        dequantize = getattr(self.quantization_config, "dequantize", False)
-        if model is None or dequantize:
-            return [WeightConverter(names, param, [_IdentityOp()]) for param, names in self.serialized_names.items()]
-
-        # Deserializing keeps every serialized name on its own target: only a dequantization reads a weight and its
-        # scales together. Collecting them here renames a scale param onto the weight's target, which collides with
-        # the model's own converter (e.g. Mixtral's merged experts).
-        operation = self.get_load_operation() | _IdentityOp
-        return [
-            WeightConverter([name], name, [operation]) for names in self.serialized_names.values() for name in names
-        ]
+        if not self.pre_quantized:
+            return self.get_quantize_ops()
+        op_cls = load_ops.get("dequantize" if dequantize else "deserialize")
+        return op_cls(self) if op_cls is not None else None
 
     # Globs of a checkpoint's keys (the first one naming a key wins) to our name, on the format's layers, see
     # `rename_layer`. E.g. `{"scale": "weight_scale_inv"}` renames `*.scale`
@@ -436,76 +425,95 @@ class HfQuantizer(ABC):
         "This format's `checkpoint_renames`, unless the model needs some of them left alone"
         return self.checkpoint_renames
 
-    def rename_layer(self, key: str) -> str:
-        """
-        The new trick is we rename the serialized parameters to the normal counterparts this way never have to update any
-        of the general weight converters. Once renamed, we just change the converter that maps. Basically if we dequantize
-        we let it map to the same weight converter, otherwise we make a hard copy of it (to collect outside for deserialization).
-        """
-        if not self.pre_quantized:
-            return key
+    def resolve_key(self, target_key: str, component: int) -> str:
+        """Map `(target_key, component_index)` back to its serialized name via `self.serialized_names`."""
+        if not component:
+            return target_key
+        prefix, dot, leaf = target_key.rpartition(".")
+        names = self.serialized_names.get(leaf)
+        if names and component < len(names):
+            return f"{prefix}{dot}{names[component]}"
+        return target_key
 
-        renames = self.serialized_names
-        if not renames:
-            return key
-        import re
+    @cached_property
+    def _checkpoint_renamer(self):
+        if not self.checkpoint_renames:
+            return None
+        from ..core_model_loading import build_glob_alternation
 
-        if self.checkpoint_renames:
-            patterns = [f"({k})$" for k in sorted(self.checkpoint_renames, key=len, reverse=True)]
-            lookup = {p: self.checkpoint_renames[p] for p in self.checkpoint_renames}
-            key = re.sub("|".join(patterns), lambda m: lookup[m.group(0)], key)
-        for k, v in renames.items():
-            key = re.sub("|".join(v[::-1]), k, key)
+        items = sorted(self.checkpoint_renames.items(), key=lambda kv: -len(kv[0]))
+        globs = []
+        for pattern, _ in items:
+            escaped = pattern.replace(".", r"\.")
+            globs.append(rf"(?:^|\.){escaped}$")
+        regex, group_to_glob, _ = build_glob_alternation(globs)
+        by_group = {group: (pattern.rsplit(".", 1)[-1], repl) for group, (pattern, repl) in zip(group_to_glob, items)}
+        return regex, by_group
 
-        return key
+    @cached_property
+    def _serialized_matcher(self):
+        if not self.serialized_names:
+            return None
+        from ..core_model_loading import build_glob_alternation
+
+        entries = sorted(
+            ((name, base, idx) for base, names in self.serialized_names.items() for idx, name in enumerate(names)),
+            key=lambda item: -len(item[0]),
+        )
+        globs = []
+        for name, _, _ in entries:
+            escaped = name.replace(".", r"\.")
+            globs.append(rf"{escaped}$" if name.startswith(".") else rf"(?:^|\.){escaped}$")
+        regex, group_to_glob, _ = build_glob_alternation(globs)
+        return regex, dict(zip(group_to_glob, entries))
+
+    def rename_layer(self, key: str, reverse: bool = False) -> tuple[str, int]:
+        """Map a serialized key to `(canonical_key, component_idx)` via pre-compiled `build_glob_alternation`."""
+        if not self.serialized_names or (not reverse and not self.pre_quantized):
+            return key, 0
+        if reverse and getattr(self.quantization_config, "dequantize", False):
+            return key, 0
+
+        if not reverse and self._checkpoint_renamer is not None:
+            regex, by_group = self._checkpoint_renamer
+            if (match := regex.search(key)) is not None and match.lastgroup is not None:
+                leaf, replacement = by_group[match.lastgroup]
+                key = key[: -len(leaf)] + replacement
+
+        if self._serialized_matcher is not None:
+            regex, by_group = self._serialized_matcher
+            if (match := regex.search(key)) is not None and match.lastgroup is not None:
+                name, base, idx = by_group[match.lastgroup]
+                return key[: -len(name)] + base, idx
+        return key, 0
 
     def weight_converter(
         self,
         transform: "WeightTransform",
         model: "PreTrainedModel",
         param_name: str,
-        source_pattern: str,
-        original_key: str,
+        reverse: bool = False,
     ) -> "WeightTransform":
-        """
-        `transform`, with this format's load op and serialized sources.
-
-        The plan quantizer overrides this to route each param to its own pattern's quantizer.
-        """
+        """Attach this format's `QuantizationOp` to `transform.operations` for load or save."""
         from ..core_model_loading import WeightConverter
 
-        if not self.pre_quantized:
-            if self.param_needs_quantization(model, param_name):
-                transform.quantization_operation = self.get_quantize_ops()
-            return transform, source_pattern
-        operation = self.get_load_operation()
+        if not isinstance(transform, WeightConverter):
+            return transform
+        if not reverse and not self.pre_quantized:
+            if not any(
+                self.param_needs_quantization(model, param_name.replace(transform.target_patterns[0], target, 1))
+                for target in transform.target_patterns
+            ):
+                return transform
 
-        if operation is None or not isinstance(transform, WeightConverter):
-            return transform, source_pattern
-
-        operation = operation(self)
-        dequantize = getattr(self.quantization_config, "dequantize", False)
-        if not dequantize:  # either deserialization or pass-through
-            operations = [*transform.operations, operation]
-            import re
-
-            # TODO: clean up, we rename the source pattern to create a new mapping
-            lookup = {
-                self.serialized_names[p][i]: p
-                for p in self.serialized_names
-                for i in range(len(self.serialized_names[p]))
-            }
-            _keys = sum(self.serialized_names.values(), [])
-            key = re.search("|".join(map(re.escape, sorted(_keys, key=len, reverse=True))), original_key)
-            if key:
-                key = key.group()
-                source_pattern = source_pattern.replace(lookup[key], key)
-            return transform, source_pattern
+        op = self.get_load_operation(reverse=reverse)
+        if op is None:
+            return transform
+        if not reverse and getattr(self.quantization_config, "dequantize", False):
+            transform.operations = [op, *transform.operations]
         else:
-            operations = [operation, *transform.operations]
-
-        transform.operations = operations
-        return transform, source_pattern
+            transform.operations = [*transform.operations, op]
+        return transform
 
 
 class SequentialLlama4TextExperts(ModuleList):

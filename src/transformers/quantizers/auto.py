@@ -568,35 +568,23 @@ class MixQuantizationQuantizer(HfQuantizer):
         self.map_module_to_quantizer(model, weight_conversions)
         return weight_conversions
 
-    def weight_converter(self, transform, model, param_name, original_key):
-        """
-        Routes `param_name` to its pattern's quantizer, then delegates to it. The base
-        `HfQuantizer.weight_converter` attaches the load op and expands serialized sources.
-        """
+    def resolve_key(self, target_key: str, component: int) -> str:
+        quantizer = self.get_quantizer(target_key)
+        return target_key if quantizer is None else quantizer.resolve_key(target_key, component)
+
+    def weight_converter(self, transform, model, param_name, reverse: bool = False):
+        """Routes `param_name` to its pattern's quantizer, then delegates to it."""
         quantizer = self.get_quantizer(param_name)
         if quantizer is None:
-            return transform, original_key
-        # TODO: The on-the-fly quantization will move to the load operations in #50386
-        if not quantizer.pre_quantized:
-            if quantizer.param_needs_quantization(model, param_name):
-                transform.quantization_operation = quantizer.get_quantize_ops()
-            return transform, original_key
-        result = quantizer.weight_converter(transform, model, param_name, original_key)
-        if isinstance(result, tuple):
-            return result
-        return result, original_key
+            return transform
+        return quantizer.weight_converter(transform, model, param_name, reverse=reverse)
 
-    def rename_layer(self, key):
-        """
-        A checkpoint key in its layer's format names: the first of its format's `checkpoint_renames` (theirs -> ours)
-        naming the key's last name. E.g. on an FP8 layer, `q_proj.scale` -> `q_proj.weight_scale_inv`, see
-        `map_module_to_quantizer` for the regex. A key of a format without `checkpoint_renames` is kept.
-        """
+    def rename_layer(self, key: str, reverse: bool = False) -> tuple[str, int]:
+        """Map a serialized key to `(canonical_key, component_idx)` using its layer's quantizer in the plan."""
         quantizer = self.get_quantizer(key)
         if not quantizer:
-            return key
-        key = quantizer.rename_layer(key)
-        return key
+            return key, 0
+        return quantizer.rename_layer(key, reverse=reverse)
 
     def param_needs_quantization(self, model, param_name, **kwargs):
         quantizer = self.get_quantizer(param_name)

@@ -210,7 +210,7 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
     def get_quantize_ops(self):
         from ..integrations.finegrained_fp8 import Fp8Quantize
 
-        return Fp8Quantize(self)
+        return Fp8Quantize(self.quantization_config)
 
     # `weight` first: its converter takes `*.down_proj.weight` before the experts' own-name `down_proj` does
     serialized_names = {

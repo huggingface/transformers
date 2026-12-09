@@ -23,7 +23,7 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 from ..activations import ACT2FN
-from ..core_model_loading import ConversionOps, _IdentityOp
+from ..core_model_loading import ConversionOps, QuantizationOp, _IdentityOp
 from ..quantizers.quantizers_utils import get_module_from_name
 from ..utils import logging
 from ..utils.import_utils import is_kernels_available
@@ -876,21 +876,22 @@ class FP8ExpertsInterface(ExpertsInterface):
 ALL_FP8_EXPERTS_FUNCTIONS = FP8ExpertsInterface()
 
 
-class Fp8Quantize(ConversionOps):
+class Fp8Quantize(QuantizationOp):
     """
     A quantization operation that creates two tensors, weight and scale out of a weight.
     """
 
-    def __init__(self, hf_quantizer):
-        self.hf_quantizer = hf_quantizer
+    def __init__(self, quantization_config):
+        super().__init__()
+        self.quantization_config = getattr(quantization_config, "quantization_config", quantization_config)
 
     def _resolve_block_size(self, value: torch.Tensor) -> tuple[int, int]:
         block_size = None
-        if self.hf_quantizer.quantization_config is not None:
-            if isinstance(self.hf_quantizer.quantization_config, dict):
-                block_size = self.hf_quantizer.quantization_config.get("weight_block_size")
+        if self.quantization_config is not None:
+            if isinstance(self.quantization_config, dict):
+                block_size = self.quantization_config.get("weight_block_size")
             else:
-                block_size = getattr(self.hf_quantizer.quantization_config, "weight_block_size", None)
+                block_size = getattr(self.quantization_config, "weight_block_size", None)
         if block_size is None:
             block_size = (value.shape[-2], value.shape[-1])
         return tuple(block_size)
@@ -923,7 +924,7 @@ class Fp8Quantize(ConversionOps):
         inv_scales = (1.0 / scales).to(torch.float32)
         # ue8m0 stores weight_scale_inv as a power of two. Round it before quantizing and derive the
         # forward scale from it, so dequant multiplies by the exact scale the weight was divided by.
-        if self.hf_quantizer.quantization_config.scale_fmt == "ue8m0":
+        if self.quantization_config.scale_fmt == "ue8m0":
             inv_scales = torch.pow(2.0, torch.ceil(torch.log2(inv_scales.clamp(min=torch.finfo(torch.float32).tiny))))
             inv_scales = inv_scales.to(_get_ue8m0_dtype())
             scales = 1.0 / inv_scales.to(torch.float32)  # forward scale = exact reciprocal of the stored inverse
@@ -935,63 +936,58 @@ class Fp8Quantize(ConversionOps):
         scale_key = key.rsplit(".", 1)[0] + ".weight_scale_inv" if key.endswith(".weight") else key + "_scale_inv"
         return {key: quantized, scale_key: inv_scales}
 
-    def convert(self, input_dict: torch.Tensor, **kwargs) -> dict[str, torch.Tensor]:
-        # Quantize every (key, tensor) entry in the dict. Single-tensor case (legacy
-        # callers that pass one key) and multi-tensor case (reverse of an expert
-        # ``MergeModulelist`` that emits one key per expert) are handled the same way.
-        result: dict[str, torch.Tensor] = {}
-        for key, value in input_dict.items():
-            tensor = value[0] if isinstance(value, list) else value
-            result.update(self._quantize_one(key, tensor))
-        return result
+    def convert(
+        self,
+        input_dict: dict[int | str, torch.Tensor],
+        full_layer_name: str = "",
+        **kwargs,
+    ) -> dict[int, torch.Tensor]:
+        tensor = next(iter(input_dict.values()))
+        tensor = tensor[0] if isinstance(tensor, list) else tensor
+        quantized_dict = self._quantize_one(full_layer_name, tensor)
+        if len(quantized_dict) == 1:
+            return {0: next(iter(quantized_dict.values()))}
+        quantized, inv_scales = quantized_dict.values()
+        return {0: quantized, 1: inv_scales}
 
     @property
     def reverse_op(self) -> ConversionOps:
-        return Fp8Dequantize(self.hf_quantizer)
+        return Fp8Dequantize(self.quantization_config)
 
 
-class Fp8Deserialize(ConversionOps):
-    """
-    This converts safetensors weights into torch data. It's not always required, but some
-    formats like https://github.com/NVIDIA/Model-Optimizer save fp8 differently from how they are used in kernels or in normal linear layers. This step is simply translating to our format.
-    """
+class Fp8Deserialize(QuantizationOp):
+    """Cast/view serialized FP8 tensors into their target module parameters."""
 
-    def __init__(self, hf_quantizer):
-        self.hf_quantizer = hf_quantizer
-
-    def convert(self, input_dict, model=None, full_layer_name=None, **kwargs) -> dict[str, torch.Tensor]:
-        module = get_module_from_name(model, full_layer_name)[0]
+    def convert(
+        self, input_dict: dict[int | str, torch.Tensor], model=None, full_layer_name: str = "", **kwargs
+    ) -> dict[int | str, torch.Tensor]:
         output = {}
-        for key, value in input_dict.items():
+        for component, value in input_dict.items():
             value = value[0] if isinstance(value, list) else value
             value = value.flatten(1) if value.ndim == 4 else value
-            param = getattr(module, key.rpartition(".")[2], None)  # experts: keys are the converter's targets
+            final_key = (
+                self.hf_quantizer.resolve_key(full_layer_name, component)
+                if component and self.hf_quantizer is not None
+                else full_layer_name
+            )
+            param = None
+            if model is not None:
+                try:
+                    module, attr = get_module_from_name(model, final_key)
+                    param = getattr(module, attr, None)
+                except (AttributeError, ValueError):
+                    param = None
             if not isinstance(param, torch.Tensor):
-                output[key] = value
+                output[component] = value
             elif value.dtype == torch.uint8 and param.dtype.is_floating_point and param.element_size() == 1:
-                output[key] = value.view(param.dtype)  # ue8m0 scales saved as bytes (e.g. MXFP8): their bits
+                output[component] = value.view(param.dtype)
             else:
-                output[key] = value.to(param.dtype)
+                output[component] = value.to(param.dtype)
         return output
 
 
-class Fp8Dequantize(ConversionOps):
-    """Dequantize FP8 weights using their per-block ``weight_scale_inv``.
-
-    Designed to run as the *first* op in any :class:`WeightConverter` chain when
-    loading with ``dequantize=True`` — the quantization plan's :meth:`update_weight_transform`
-    prepends it to the converter of each weight, which reads its scales along, so that
-    per-expert (weight, scale) pairs are folded into full-precision tensors before
-    the chain's merge / concat ops collapse the per-expert structure.
-
-    Pattern semantics
-        Input ``input_dict`` carries one entry per source pattern; each value is a
-        list of tensors (one per ``*`` match). For every weight pattern that has a
-        sibling ``*.weight_scale_inv`` pattern in the dict, this op pairs them up by
-        index, dequantizes per-pair, and emits the dequantized list under the
-        original *weight* key. Scale entries are dropped from the output so the
-        remaining ops only see weights.
-    """
+class Fp8Dequantize(QuantizationOp):
+    """Dequantize FP8 weights using their per-block ``weight_scale_inv`` (component 0 + 1 -> component 0)."""
 
     def __init__(self, hf_quantizer):
         self.hf_quantizer = hf_quantizer
@@ -1053,55 +1049,39 @@ class Fp8Dequantize(ConversionOps):
         s = s_fp32.reshape(-1, scale_rows, scale_cols).unsqueeze(-1).unsqueeze(2)
         return (q * s).to(output_dtype).reshape(original_shape)
 
-    def _get_target_dtype(self, model: torch.nn.Module | None, full_layer_name: str | None) -> torch.dtype | None:
-        if model is None or full_layer_name is None:
+    def _get_target_dtype(
+        self, model: torch.nn.Module | None, full_layer_name: str | None, target_layer_name: str | None = None
+    ) -> torch.dtype | None:
+        if model is None:
             return None
-        module, tensor_name = get_module_from_name(model, full_layer_name)
-        param = getattr(module, tensor_name, None)
-        return getattr(param, "dtype", None)
+        for name in (full_layer_name, target_layer_name):
+            if name is None:
+                continue
+            try:
+                module, tensor_name = get_module_from_name(model, name)
+                param = getattr(module, tensor_name, None)
+                if param is not None:
+                    return getattr(param, "dtype", None)
+            except (AttributeError, ValueError):
+                continue
+        return None
 
     def convert(
         self,
-        input_dict: dict[str, list[torch.Tensor] | torch.Tensor],
+        input_dict: dict[int | str, torch.Tensor],
         full_layer_name: str | None = None,
+        target_layer_name: str | None = None,
         model: torch.nn.Module | None = None,
         **kwargs,
-    ) -> dict[str, list[torch.Tensor] | torch.Tensor]:
-        output_dtype = self._get_target_dtype(model, full_layer_name)
-        if "weight" in input_dict:
-            # The downstream renamer in `core_model_loading._convert_one_module` uses the
-            # output dict's *key*, not its content, to derive prefix/suffix; if `full_layer_name`
-            # is unset (direct invocation / tests) fall back to the legacy converter's target.
-            target_key = full_layer_name if full_layer_name is not None else "weight"
-            quantized = input_dict["weight"]
-            quantized = quantized[0] if isinstance(quantized, list) else quantized
-            if "weight_scale_inv" in input_dict:
-                scales = input_dict["weight_scale_inv"]
-                scales = scales[0] if isinstance(scales, list) else scales
-                return {target_key: self._dequantize_one(quantized, scales, output_dtype=output_dtype)}
-            # Not quantized (e.g. a norm saved in float32): in its param's dtype, as it was not cast when read
-            return {target_key: quantized if output_dtype is None else quantized.to(output_dtype)}
-
-        # Generic chain path: dequantize every weight pattern that has a sibling scale.
-        result: dict[str, list[torch.Tensor] | torch.Tensor] = {}
-        for key, value in input_dict.items():
-            if "activation_scale" in key or key.endswith("_scale_inv"):
-                continue  # consumed by the dequant; drop from the chain
-            scale_key = f"{key}_scale_inv"
-            if scale_key not in input_dict:
-                # No scale to apply (e.g. unrelated entry) — pass through untouched.
-                result[key] = value
-                continue
-            weights = value if isinstance(value, list) else [value]
-            scales = input_dict[scale_key]
-            scales = scales if isinstance(scales, list) else [scales]
-            if len(weights) != len(scales):
-                raise ValueError(
-                    f"Fp8Dequantize: weight/scale count mismatch for {key} "
-                    f"({len(weights)} weights vs {len(scales)} scales)."
-                )
-            result[key] = [self._dequantize_one(w, s, output_dtype=output_dtype) for w, s in zip(weights, scales)]
-        return result
+    ) -> dict[int, torch.Tensor]:
+        output_dtype = self._get_target_dtype(model, full_layer_name, target_layer_name)
+        quantized = input_dict.get(0, input_dict.get("weight", next(iter(input_dict.values()))))
+        quantized = quantized[0] if isinstance(quantized, list) else quantized
+        scales = input_dict.get(1, input_dict.get("weight_scale_inv"))
+        if scales is not None:
+            scales = scales[0] if isinstance(scales, list) else scales
+            return {0: self._dequantize_one(quantized, scales, output_dtype=output_dtype)}
+        return {0: quantized if output_dtype is None else quantized.to(output_dtype)}
 
     @property
     def reverse_op(self) -> ConversionOps:

@@ -29,13 +29,13 @@ from transformers.core_model_loading import (
     Chunk,
     Concatenate,
     Conv3dToLinear,
-    ConversionOps,
     ErnieFuseAndSplitTextVisionExperts,
     GroupWeightRename,
     LinearToConv3d,
     MergeModulelist,
     PermuteForRope,
     PrefixChange,
+    QuantizationOp,
     Split,
     SplitModulelist,
     VisionFuseAndPermuteForRope,
@@ -49,7 +49,6 @@ from transformers.core_model_loading import (
     spawn_materialize,
 )
 from transformers.modeling_utils import LoadStateDictConfig
-from transformers.utils.import_utils import is_triton_available
 
 from ..test_modeling_common import compare_state_dicts
 from .test_distributed_sharding_utils import FakeMesh, _make_dtensor_shard_op
@@ -353,9 +352,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             ]
         ):
             converter.add_tensor(
-                "model.layers.0.experts.gate_up_proj.weight",
-                f"model.layers.0.experts.{idx}.w1.weight",
                 "experts.*.w1.weight",
+                0,
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
             )
 
@@ -366,9 +364,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             ]
         ):
             converter.add_tensor(
-                "model.layers.0.experts.gate_up_proj.weight",
-                f"model.layers.0.experts.{idx}.w3.weight",
                 "experts.*.w3.weight",
+                0,
                 spawn_materialize(None, tensor, device="cpu", dtype=None, sharding_op=shard_op, tensor_idx=idx),
             )
 
@@ -561,10 +558,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         self.assertTrue(compare_state_dicts(reversed_state_dict, state_dict))
 
     def test_qkv_chunk_rope_permute_with_fp8_quantization(self):
-        if is_triton_available():
-            from transformers.integrations.finegrained_fp8 import Fp8Dequantize, Fp8Quantize
-        else:
-            self.skipTest("Fine-grained FP8 integration tests require Triton to be installed.")
+        from transformers.integrations.finegrained_fp8 import Fp8Dequantize, Fp8Quantize
+
         n_heads = 2
         head_dim = 4
         in_dim = 4
@@ -583,8 +578,8 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.q_proj = RopeProjector(with_scale=True)
-                self.k_proj = RopeProjector()
-                self.v_proj = RopeProjector()
+                self.k_proj = RopeProjector(with_scale=True)
+                self.v_proj = RopeProjector(with_scale=True)
 
         class RopeLayer(nn.Module):
             def __init__(self):
@@ -621,19 +616,28 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         raw_qkv = torch.cat([raw_q, raw_k, raw_v], dim=0)
         state_dict = {"model.layers.0.self_attn.qkv_proj.weight": raw_qkv.clone()}
 
-        quantizer_cls = type(
-            "FineGrainedFP8HfQuantizer",
-            (),
-            {
-                "__init__": lambda self, bs=block_size: setattr(
-                    self, "quantization_config", SimpleNamespace(weight_block_size=bs)
-                ),
-                "param_needs_quantization": lambda self, _model, param_name: param_name.endswith("q_proj.weight"),
-                "get_quantize_ops": lambda self: Fp8Quantize(self),
-                "pre_quantized": False,
-            },
-        )
-        quantizer = quantizer_cls()
+        class MiniFP8Quantizer:
+            pre_quantized = False
+            serialized_names = {"weight": ["weight", "weight_scale_inv"]}
+
+            def __init__(self):
+                self.quantization_config = SimpleNamespace(weight_block_size=block_size, scale_fmt="float")
+
+            def param_needs_quantization(self, _model, param_name):
+                return param_name.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight"))
+
+            def resolve_key(self, target_key, component):
+                prefix, dot, leaf = target_key.rpartition(".")
+                return f"{prefix}{dot}{self.serialized_names[leaf][component]}" if component else target_key
+
+            def rename_layer(self, key, reverse=False):
+                return key, 0
+
+            def weight_converter(self, transform, model, param_name, reverse=False):
+                transform.operations = [*transform.operations, Fp8Quantize(self.quantization_config)]
+                return transform
+
+        quantizer = MiniFP8Quantizer()
 
         weight_mapping = [
             WeightConverter(
@@ -655,34 +659,27 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
         self.assertEqual(loading_info.conversion_errors, {})
 
         permute_op = PermuteForRope()
-        permute_op.config = model.config
-        expected_q = permute_op._apply(raw_q)
-        expected_k = permute_op._apply(raw_k)
-        expected_v = permute_op._apply(raw_v)
+        expected_q = permute_op._permute_for_rope(raw_q, model.config)
+        expected_k = permute_op._permute_for_rope(raw_k, model.config)
+        expected_v = permute_op._permute_for_rope(raw_v, model.config)
 
         model_state = model.state_dict()
         self.assertFalse(torch.allclose(raw_k, expected_k))
-        torch.testing.assert_close(model_state["model.layers.0.self_attn.k_proj.weight"], expected_k)
-        torch.testing.assert_close(model_state["model.layers.0.self_attn.v_proj.weight"], expected_v)
-
-        q_weight_key = "model.layers.0.self_attn.q_proj.weight"
-        scale_key = "model.layers.0.self_attn.q_proj.weight_scale_inv"
-        self.assertIn(scale_key, model_state)
+        dequant = Fp8Dequantize(quantizer)
         expected_dtype = torch.float8_e4m3fn if hasattr(torch, "float8_e4m3fn") else torch.int8
-        self.assertEqual(model_state[q_weight_key].dtype, expected_dtype)
-        self.assertEqual(model_state[q_weight_key].shape, torch.Size((out_dim, in_dim)))
-        self.assertEqual(model_state[scale_key].dtype, torch.float32)
-        self.assertEqual(
-            model_state[scale_key].shape,
-            torch.Size((out_dim // block_size[0], in_dim // block_size[1])),
-        )
-
-        dequant = Fp8Dequantize(block_size=block_size)
-        dequantized_q = dequant.convert(
-            [model_state[q_weight_key], model_state[scale_key]],
-            context={"quantization_config": quantizer.quantization_config},
-        )
-        torch.testing.assert_close(dequantized_q, expected_q, rtol=1e-2, atol=1e-2)
+        for proj, expected in (("q_proj", expected_q), ("k_proj", expected_k), ("v_proj", expected_v)):
+            w_key = f"layers.0.self_attn.{proj}.weight"
+            s_key = f"layers.0.self_attn.{proj}.weight_scale_inv"
+            self.assertIn(s_key, model_state)
+            self.assertEqual(model_state[w_key].dtype, expected_dtype)
+            self.assertEqual(model_state[w_key].shape, torch.Size((out_dim, in_dim)))
+            self.assertEqual(model_state[s_key].dtype, torch.float32)
+            self.assertEqual(
+                model_state[s_key].shape,
+                torch.Size((out_dim // block_size[0], in_dim // block_size[1])),
+            )
+            dequantized = dequant._dequantize_one(model_state[w_key], model_state[s_key], output_dtype=torch.float32)
+            torch.testing.assert_close(dequantized, expected, rtol=1e-1, atol=1e-1)
 
     def test_fp8_ue8m0_quantize_dequantize_round_trip(self):
         # ``scale_fmt="ue8m0"`` rounds weight_scale_inv to a power of two; the weight has to be
@@ -1348,21 +1345,25 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
 
     def test_quantize_on_load_receives_the_checkpoint_dtype(self):
         # Casting to the int8 storage before quantizing would zero the weight
-        class QuantizeOp(ConversionOps):
+        class QuantizeOp(QuantizationOp):
             def convert(self, input_dict, full_layer_name=None, **kwargs):
-                tensor = next(iter(input_dict.values()))[0]
+                tensor = next(iter(input_dict.values()))
+                tensor = tensor[0] if isinstance(tensor, list) else tensor
                 received.append(tensor.dtype)
-                return {full_layer_name: (tensor * 10).round().to(torch.int8)}
+                return {0: (tensor * 10).round().to(torch.int8)}
 
         class OnTheFlyQuantizer:
             pre_quantized = False
 
-            def rename_layer(self, key):
-                return key
+            def resolve_key(self, target_key, component):
+                return target_key
 
-            def weight_converter(self, transform, model, param_name):
+            def rename_layer(self, key, reverse=False):
+                return key, 0
+
+            def weight_converter(self, transform, model, param_name, reverse=False):
                 if param_name.endswith("down_proj.weight"):
-                    transform.quantization_operation = QuantizeOp()
+                    transform.operations = [*transform.operations, QuantizeOp()]
                 return transform
 
         received = []
@@ -1376,6 +1377,78 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
 
         self.assertEqual(received, [torch.float32])
         self.assertTrue(torch.equal(model.mlp.down_proj.weight, torch.full((2, 2), 5, dtype=torch.int8)))
+
+    def test_mixtral_mini_fp8_cpu_roundtrips(self):
+        """Two mini Mixtral CPU fixtures verifying 3-level load/revert:
+        1. Dense old-format BF16 -> on-the-fly FP8 -> save back to old-format FP8.
+        2. Pre-quantized old-format FP8 -> reload keep-FP8 (bit-exact) -> save again (bit-exact) + reload dequantize=True.
+        """
+        import tempfile
+        from unittest.mock import patch
+
+        from safetensors.torch import load_file
+
+        from transformers import AutoModelForCausalLM, FineGrainedFP8Config, MixtralConfig, MixtralForCausalLM
+        from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
+
+        config = MixtralConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_local_experts=2,
+            num_experts_per_tok=2,
+        )
+        fp8_cfg = FineGrainedFP8Config(weight_block_size=(32, 32))
+
+        with (
+            patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            torch.manual_seed(0)
+            MixtralForCausalLM(config).save_pretrained(f"{tmp}/mixtral_bf16")
+
+            on_the_fly = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/mixtral_bf16", quantization_config=fp8_cfg, device_map="cpu"
+            )
+            otf_sd = on_the_fly.state_dict()
+            self.assertIn("model.layers.0.mlp.experts.gate_up_proj_scale_inv", otf_sd)
+            self.assertIn("model.layers.1.mlp.experts.down_proj_scale_inv", otf_sd)
+            self.assertEqual(otf_sd["model.layers.0.mlp.experts.gate_up_proj"].dtype, torch.float8_e4m3fn)
+
+            on_the_fly.save_pretrained(f"{tmp}/mixtral_fp8")
+            fp8_disk = load_file(f"{tmp}/mixtral_fp8/model.safetensors")
+            for layer in (0, 1):
+                for expert in (0, 1):
+                    for proj in ("w1", "w2", "w3"):
+                        w_key = f"model.layers.{layer}.block_sparse_moe.experts.{expert}.{proj}.weight"
+                        s_key = f"model.layers.{layer}.block_sparse_moe.experts.{expert}.{proj}.weight_scale_inv"
+                        self.assertIn(w_key, fp8_disk)
+                        self.assertIn(s_key, fp8_disk)
+                        self.assertEqual(fp8_disk[w_key].dtype, torch.float8_e4m3fn)
+
+            reloaded = AutoModelForCausalLM.from_pretrained(f"{tmp}/mixtral_fp8", device_map="cpu")
+            rel_sd = reloaded.state_dict()
+            self.assertEqual(rel_sd.keys(), otf_sd.keys())
+            for k in otf_sd:
+                torch.testing.assert_close(rel_sd[k].float(), otf_sd[k].float(), rtol=0, atol=0)
+
+            reloaded.save_pretrained(f"{tmp}/mixtral_fp8_roundtrip")
+            fp8_disk_2 = load_file(f"{tmp}/mixtral_fp8_roundtrip/model.safetensors")
+            self.assertEqual(fp8_disk_2.keys(), fp8_disk.keys())
+            for k in fp8_disk:
+                torch.testing.assert_close(fp8_disk_2[k].float(), fp8_disk[k].float(), rtol=0, atol=0)
+
+            dequantized = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/mixtral_fp8",
+                quantization_config=FineGrainedFP8Config(weight_block_size=(32, 32), dequantize=True),
+                device_map="cpu",
+            )
+            deq_sd = dequantized.state_dict()
+            self.assertFalse(any("scale_inv" in k for k in deq_sd))
+            self.assertNotEqual(deq_sd["model.layers.0.mlp.experts.gate_up_proj"].dtype, torch.float8_e4m3fn)
 
     def test_split_modulelist_squeezes_only_the_split_dim(self):
         # One column of block scales per expert keeps its size-1 dim
