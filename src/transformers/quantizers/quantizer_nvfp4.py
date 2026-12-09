@@ -136,8 +136,26 @@ class NVFP4HfQuantizer(HfQuantizer):
 
         return NVFP4Quantize(self.quantization_device)
 
-    # As ModelOpt saves them
-    serialized_names = {"weight": ["weight", "weight_scale", "weight_scale_2", "input_scale"]}
+    # Components: 0 = packed weight, 1 = block scale, 2 = global scale_2, 3 = input_scale, 4 = swizzled sf
+    serialized_names = {
+        "weight": ["weight", "weight_scale", "weight_scale_2", "input_scale", "weight_sf"],
+        "gate_up_proj": [
+            "gate_up_proj",
+            "gate_up_proj_scale",
+            "gate_up_proj_scale_2",
+            "gate_up_proj_input_scale",
+            "gate_up_proj_sf",
+        ],
+        "down_proj": [
+            "down_proj",
+            "down_proj_scale",
+            "down_proj_scale_2",
+            "down_proj_input_scale",
+            "down_proj_sf",
+        ],
+        "w13_weight": ["w13_weight", "w13_weight_scale", "w13_weight_amax", "w13_weight_outer_scale_denominator"],
+        "w2_weight": ["w2_weight", "w2_weight_scale", "w2_weight_amax", "w2_weight_outer_scale_denominator"],
+    }
 
     def get_load_operations(self):
         from ..integrations.nvfp4 import NVFP4Dequantize, NVFP4Deserialize

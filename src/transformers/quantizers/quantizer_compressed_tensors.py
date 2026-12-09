@@ -22,7 +22,6 @@ from .base import HfQuantizer
 if is_torch_available():
     import torch
 
-    from ..core_model_loading import WeightConverter
     from ..integrations.compressed_tensors import CompressedTensorsDequantize
 
 
@@ -137,23 +136,6 @@ class CompressedTensorsHfQuantizer(HfQuantizer):
     def is_serializable(self) -> bool:
         """Models quantized using compressed tensors can be saved to disk"""
         return True
-
-    def get_weight_conversions(self, model=None):
-        """On the FP8 kernel path, a generic converter reshapes the checkpoint ``weight_scale``
-        tensors into the row-wise kernel layout once at load time — see
-        :class:`ConvertFP8LinearScale`."""
-        if not self.use_fp8_kernel:
-            return super().get_weight_conversions(model)
-
-        from ..integrations.compressed_tensors import ConvertFP8LinearScale
-
-        return [
-            WeightConverter(
-                source_patterns=["weight_scale"],
-                target_patterns=["weight_scale"],
-                operations=[ConvertFP8LinearScale()],
-            )
-        ]
 
     # Every name a compressed-tensors format stores for a weight; a checkpoint only has its own format's
     serialized_names = {

@@ -217,6 +217,8 @@ class FineGrainedFP8HfQuantizer(HfQuantizer):
         "weight": ["weight", "weight_scale_inv", "activation_scale"],
         "gate_up_proj": ["gate_up_proj", "gate_up_proj_scale_inv", "gate_up_proj_activation_scale"],
         "down_proj": ["down_proj", "down_proj_scale_inv", "down_proj_activation_scale"],
+        "w13_weight": ["w13_weight", "w13_weight_scale"],
+        "w2_weight": ["w2_weight", "w2_weight_scale"],
     }
 
     def get_load_operations(self):
