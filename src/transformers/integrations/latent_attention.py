@@ -19,7 +19,7 @@ from functools import lru_cache, wraps
 import torch
 from torch import nn
 
-from ..distributed.utils import is_dtensor
+from ..distributed.utils import to_local
 from ..modeling_flash_attention_utils import lazy_import_flash_attention
 from ..utils.generic import is_flash_attention_requested
 from ..utils.import_utils import _make_compile_constant
@@ -77,7 +77,7 @@ def _attention_supports_latents(
 def _weight_is_valid(weight: torch.Tensor) -> bool:
     """Returns True if the given weight is usable for latent attention."""
     # Strip DTensor wrapping if it's there. This is expensive if gradient is enabled, so the caller checks grad first.
-    weight = weight.to_local() if is_dtensor(weight) else weight
+    weight = to_local(weight)
     return (
         type(weight) in (torch.Tensor, torch.nn.Parameter)  # weight must not be a (quantized) tensor subclass
         and weight.dtype in (torch.float16, torch.bfloat16)  # weight must be in half precision
@@ -156,9 +156,7 @@ def precompute_mla_tensors(
         return query, None, None
 
     # Retrieve the local weight of the `kv_b_proj` layer and reshape it
-    kv_weight: torch.Tensor = module.kv_b_proj.weight  # type: ignore
-    if is_dtensor(kv_weight):
-        kv_weight = kv_weight.to_local()
+    kv_weight = to_local(module.kv_b_proj.weight)  # type: ignore
     kv_weight = kv_weight.view(query.shape[2], -1, value.shape[-1])  # [heads, qk_nope + v head dims, kv_lora_rank]
 
     # Split the weight and the query in RoPE and non-RoPE parts
