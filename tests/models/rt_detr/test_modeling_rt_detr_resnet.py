@@ -18,9 +18,9 @@ from transformers import RTDetrResNetConfig
 from transformers.testing_utils import require_torch
 from transformers.utils.import_utils import is_torch_available
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_backbone_common import BackboneTesterMixin
-from ...test_modeling_common import floats_tensor, ids_tensor
 
 
 if is_torch_available():

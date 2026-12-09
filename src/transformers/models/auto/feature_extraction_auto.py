@@ -47,6 +47,7 @@ MISSING_FEATURE_EXTRACTOR_MAPPING_NAMES = OrderedDict(
         ("apertus1p5", "WavTokenizerFeatureExtractor"),
         ("audioflamingo3", "WhisperFeatureExtractor"),
         ("canary", "ParakeetFeatureExtractor"),
+        ("cohere_asr_v2", "CohereAsrFeatureExtractor"),
         ("csm", "EncodecFeatureExtractor"),
         ("data2vec-audio", "Wav2Vec2FeatureExtractor"),
         ("embedding_gemma2", "Gemma4AudioFeatureExtractor"),

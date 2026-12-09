@@ -19,7 +19,7 @@ import unittest
 import numpy as np
 from datasets import load_dataset
 
-from tests.test_modeling_common import floats_tensor, ids_tensor, random_attention_mask
+from tests._helpers import floats_tensor, ids_tensor, random_attention_mask
 from transformers import Data2VecAudioConfig, is_torch_available
 from transformers.testing_utils import require_torch, require_torchcodec, slow, torch_device
 

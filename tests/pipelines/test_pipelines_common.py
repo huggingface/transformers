@@ -541,6 +541,35 @@ class PipelinePadTest(unittest.TestCase):
         )
 
     @require_torch
+    def test_pipeline_variable_image_padding(self):
+        import torch
+
+        tokenizer = mock.Mock(pad_token_id=0, padding_side="left", model_input_names=["input_ids"])
+        image_processor = mock.Mock(
+            padding_value=0,
+            padding_side=None,
+            model_input_names=["pixel_values", "pixel_attention_mask"],
+        )
+
+        for mask_shape in ((), (2, 2)):
+            items = [
+                {
+                    "pixel_values": torch.full((1, n, 3, 2, 2), float(n)),
+                    "pixel_attention_mask": torch.ones((1, n) + mask_shape, dtype=torch.bool),
+                }
+                for n in (1, 3)
+            ]
+
+            for reverse in (False, True):
+                with self.subTest(mask_shape=mask_shape, reverse=reverse):
+                    batch = pad_collate_fn(tokenizer, image_processor)(items[::-1] if reverse else items)
+
+                    for key in ("pixel_values", "pixel_attention_mask"):
+                        padded = torch.cat([items[0][key], torch.zeros_like(items[1][key][:, 1:])], dim=1)
+                        expected = torch.cat([padded, items[1][key]], dim=0)
+                        self.assertTrue(torch.equal(batch[key], expected.flip(0) if reverse else expected), key)
+
+    @require_torch
     def test_pipeline_offset_mapping(self):
         import torch
 
@@ -775,6 +804,25 @@ class PipelineUtilsTest(unittest.TestCase):
         self.assertNotEqual(model_device, target_device)
         pipe = pipeline("text-generation", model=model, device=target_device, tokenizer=tokenizer)
         self.assertEqual(pipe.model.device, torch.device(target_device))
+
+    def test_supported_tasks_default_models(self):
+        from transformers.pipelines import SUPPORTED_TASKS
+        from transformers.pipelines.base import get_default_model_and_revision
+
+        with mock.patch("transformers.pipelines.resolve_revision", side_effect=StopIteration) as mock_resolve:
+            with self.assertRaises(StopIteration):
+                pipeline("any-to-any")
+        mock_resolve.assert_called_once()
+        self.assertEqual(mock_resolve.call_args.args[:2], ("google/gemma-3n-E4B-it", "c1221e9"))
+
+        for task, task_dict in SUPPORTED_TASKS.items():
+            with self.subTest(task=task):
+                default = get_default_model_and_revision(task_dict, None)
+                self.assertIsInstance(default, tuple)
+                model_id, revision = default
+                self.assertIsInstance(model_id, str)
+                self.assertIsInstance(revision, str)
+                self.assertNotIn("tf", task_dict)
 
     @slow
     @require_torch
