@@ -5,6 +5,7 @@ import torch
 from ..modeling_flash_attention_utils import _flash_attention_forward, flash_attn_supports_top_left_mask
 from ..utils import logging
 from ..utils.generic import is_flash_attention_requested
+from ..utils.import_utils import _make_compile_constant
 from .latent_attention import precompute_mla_tensors
 
 
@@ -28,14 +29,27 @@ def get_target_dtype(query: torch.Tensor, module: torch.nn.Module) -> torch.dtyp
 
 
 @lru_cache
+@_make_compile_constant
 def _flash_need_head_padding(attn_implementation: str, head_dim: int, v_head_dim: int) -> bool:
     """Returns True if the flash version needs to pad the value head dim to the query head dim."""
-    # FA4 is the only one that supports different head dims
-    if not is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
-        return head_dim > v_head_dim
-    # On B200 some specific head_dims still need padding
+    # Padding for the values head is never needed if it is already larger than the query head dim
+    if head_dim <= v_head_dim:
+        return False
+
     major = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
-    return major in (10, 11) and head_dim > v_head_dim and head_dim in (256, 512)
+
+    # FA3 on Hopper accepts a smaller value head dim for some shapes, e.g. DeepSeek's (192, 128)
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=3):
+        if major == 9:
+            return 128 < head_dim <= 192 and 96 < v_head_dim <= 128
+
+    # FA4 supports most different head dims, but on Blackwell a query head dim of 256 or 512 still needs padding
+    if is_flash_attention_requested(requested_attention_implementation=attn_implementation, version=4):
+        if major in (10, 11):
+            return head_dim in (256, 512)
+
+    # Other versions, like FA2, require the same head dims
+    return True
 
 
 def flash_attention_forward(
@@ -110,7 +124,7 @@ def flash_attention_forward(
         softcap=softcap,
         use_top_left_mask=_use_top_left_mask,
         target_dtype=target_dtype,
-        attn_implementation=module.config._attn_implementation,  # type: ignore <- the config is cached on the module
+        attn_implementation=attn_implementation,
         layer_idx=module.layer_idx if hasattr(module, "layer_idx") else None,
         s_aux=(s_aux.to(query.dtype) if s_aux is not None else None),  # FA only accepts half precision
         qv=qv,
