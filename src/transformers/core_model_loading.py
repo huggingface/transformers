@@ -276,7 +276,7 @@ class MergeModulelist(ConversionOps):
         target_patterns: list[str],
         **kwargs,
     ) -> dict[str, torch.Tensor]:
-        single_mapping = len(source_patterns) == 1 and len(target_patterns) == 1
+        single_mapping = len(input_dict) == 1 and len(target_patterns) == 1
         merged: dict[str, torch.Tensor] = {}
         for source_pattern in list(input_dict.keys()):
             tensors = input_dict.pop(source_pattern)
@@ -902,6 +902,7 @@ class WeightTransform:
         "source_patterns",
         "target_patterns",
         "compiled_sources",
+        "distributed_operation",
         "collected_tensors",
         "_original_source_patterns",
         "_original_target_patterns",
@@ -919,6 +920,7 @@ class WeightTransform:
         self._original_target_patterns = self.target_patterns.copy()
 
         # 3-level container: component -> pattern -> list[Future | Tensor]
+        self.distributed_operation: Any = None
         self.collected_tensors: dict[Any, dict[str, list[Future]]] = defaultdict(lambda: defaultdict(list))
         self._trace: list[str] = []
 
@@ -974,13 +976,9 @@ class WeightTransform:
         for i, source_pattern in sorted(enumerate(self.source_patterns), key=lambda item: -len(item[1])):
             group_name = f"g{i}"
             pattern = source_pattern.replace("*.", r".*\.")
-            # `gate` matches `*.gate`, not `*.gate_*`
-            # `gate` in a WeightConverter matches `*.gate`, not `*.gate_*` nor `*.gate.weight`
-            # `gate_up_proj.weight` matches `gate_up_proj.weight` but also `gate_up_proj.weight_scale_inv`
-            # `gate_` matches `gate_*`
-            if isinstance(self, WeightConverter) and re.fullmatch(r"\w+", pattern):
-                pattern = rf"(?<![^.]){pattern}$"
-            elif re.search(r"[a-zA-Z0-9]$", pattern):
+            # A pattern ends on a name boundary: `weight` matches `q_proj.weight`, not `q_proj.weight_scale_inv`.
+            # One ending with `_` is the start of a name, e.g. `hc_` for `hc_fn`
+            if re.search(r"[a-zA-Z0-9]$", pattern):
                 pattern += r"(?!\w)"
             branches.append(f"(?P<{group_name}>{pattern})")
         self.compiled_sources = re.compile("|".join(branches))
