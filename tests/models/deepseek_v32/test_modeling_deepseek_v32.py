@@ -16,16 +16,11 @@
 import unittest
 
 import pytest
-from parameterized import parameterized
 
 from transformers import is_torch_available
-from transformers.testing_utils import require_torch, require_torch_accelerator, slow
+from transformers.testing_utils import require_torch, require_torch_accelerator, skip_tpu, slow
 
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-)
 
 
 if is_torch_available():
@@ -133,6 +128,7 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
         if is_torch_available()
         else {}
     )
+    is_compression_based = True
     test_all_params_have_gradient = False
     model_tester_class = DeepseekV32ModelTester
     model_split_percents = [0.5, 0.7, 0.8]
@@ -140,65 +136,18 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
     # used in `test_torch_compile_for_training`
     _torch_compile_train_cls = DeepseekV32ForCausalLM if is_torch_available() else None
 
-    @unittest.skip("DeepseekV32 applies RoPE to qk_rope_head_dim; generic rope scaling tests assume config.head_dim")
-    def test_model_rope_scaling_frequencies(self):
-        pass
-
-    @parameterized.expand([("linear",), ("dynamic",), ("yarn",)])
-    @unittest.skip("DeepseekV32 applies RoPE to qk_rope_head_dim; generic rope scaling tests assume config.head_dim")
-    def test_model_rope_scaling_from_config(self, scaling_type):
-        pass
-
-    @parameterized.expand([("random",), ("same",)])
-    @unittest.skip("DeepseekV32 uses MLA so it is not compatible with assisted decoding")
-    def test_assisted_decoding_matches_greedy_search(self, assistant_type):
-        pass
-
-    @unittest.skip("DeepseekV32 uses MLA so it is not compatible with assisted decoding")
-    def test_prompt_lookup_decoding_matches_greedy_search(self):
-        pass
-
-    @unittest.skip("DeepseekV32 uses MLA so it is not compatible with assisted decoding")
-    def test_assisted_decoding_sample(self):
-        pass
-
-    @unittest.skip("DeepseekV32 uses MLA so it is not compatible with the standard cache format")
-    def test_beam_search_generate_dict_outputs_use_cache(self):
-        pass
-
-    @unittest.skip("DeepseekV32 uses MLA so it is not compatible with the standard cache format")
-    def test_greedy_generate_dict_outputs_use_cache(self):
-        pass
-
-    @unittest.skip(reason="SDPA can't dispatch on flash due to unsupported head dims")
-    def test_sdpa_can_dispatch_on_flash(self):
-        pass
+    def setUp(self):
+        super().setUp()
+        # Collect garbage right before every CUDA graph capture. Otherwise, Triton kernels left over from earlier
+        # compilations (unreachable, in reference cycles) can be finalized by an automatic GC pass *inside* the capture:
+        # `CompiledKernel.__del__` -> `cuModuleUnload` is not allowed during a capture and invalidates it
+        # ("operation failed due to a previous error during capture"). torch >= 2.15 no longer collects by default.
+        if hasattr(torch.compiler.config, "force_cudagraph_gc"):
+            self.enterContext(torch.compiler.config.patch(force_cudagraph_gc=True))
 
     @unittest.skip("Dynamic control flow in MoE")
     @pytest.mark.torch_compile_test
     def test_torch_compile_for_training(self):
-        pass
-
-    # DeepSeek Sparse Attention selects tokens with a hard top-k, which is discontinuous: a tiny numerical
-    # difference in the indexer scores (attention backend, padding, batching, sequence packing) can flip
-    # which tokens are selected and thus change the output. These exact cross-backend / padding-equivalence
-    # tests therefore do not hold for DSA (dense models like DeepSeek-V3 pass them).
-    @parameterized.expand(TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION)
-    @unittest.skip("DSA hard top-k selection is sensitive to tiny numerical differences across backends.")
-    def test_eager_matches_sdpa_inference(self, *args, **kwargs):
-        pass
-
-    @parameterized.expand(TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION)
-    @unittest.skip("DSA hard top-k selection is sensitive to tiny numerical differences across batching.")
-    def test_eager_matches_batched_and_grouped_inference(self, *args, **kwargs):
-        pass
-
-    @unittest.skip("DSA hard top-k selection is sensitive to sequence packing (selection can flip).")
-    def test_eager_padding_matches_padding_free_with_position_ids(self):
-        pass
-
-    @unittest.skip("DSA hard top-k selection is sensitive to sequence packing (selection can flip).")
-    def test_sdpa_padding_matches_padding_free_with_position_ids(self):
         pass
 
     @unittest.skip("MoE routing on a tiny randomly-initialized model makes the overfit target unstable.")
@@ -208,6 +157,7 @@ class DeepseekV32ModelTest(CausalLMModelTest, unittest.TestCase):
 
 @slow
 @require_torch_accelerator
+@skip_tpu("checkpoint does not fit on the runner")
 class DeepseekV32IntegrationTest(unittest.TestCase):
     def test_deepseek_v32(self):
         EXPECTED_TEXT = ['An attention function can be described as mapping a query and a set of key-value pairs to an output, where the query, keys, values, and output are all vectors. The output is computed as a weighted sum of the values, where the weight assigned to each value is computed by a compatibility function of the query with the corresponding key.\n\nWe call our particular attention "Scaled Dot-Product Attention" (Figure (left']  # fmt: skip

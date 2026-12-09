@@ -33,7 +33,7 @@ The table below summarizes what MXFP4 supports in Transformers.
 
 ## Install MXFP4
 
-Transformers downloads the MXFP4 Triton kernels from the [kernels-community/gpt-oss-triton-kernels](https://huggingface.co/kernels-community/gpt-oss-triton-kernels) repository on the Hub. Install the [kernels](https://huggingface.co/docs/kernels/index) library, [Accelerate](https://huggingface.co/docs/accelerate/index), and Triton. CUDA needs Triton 3.4.0 or later, and XPU and CPU need Triton 3.5.0 or later.
+Transformers downloads the MXFP4 Triton kernels from the [kernels-community/gpt-oss-triton-kernels](https://huggingface.co/kernels-community/gpt-oss-triton-kernels) repository on the Hub. On CPU and XPU, the expert layers run with the [MegaBlocks](https://huggingface.co/kernels-community/megablocks) kernel instead. Install the [kernels](https://huggingface.co/docs/kernels/index) library, [Accelerate](https://huggingface.co/docs/accelerate/index), and Triton. CUDA needs Triton 3.4.0 or later, and XPU and CPU need Triton 3.5.0 or later.
 
 ```bash
 pip install -U "transformers[kernels]" accelerate "triton>=3.4.0"
@@ -50,7 +50,7 @@ quantization_config = Mxfp4Config()
 model = AutoModelForCausalLM.from_pretrained(
     "unsloth/gpt-oss-20b-BF16",
     quantization_config=quantization_config,
-    device_map="cuda",
+    device_map="auto",
 )
 ```
 
@@ -63,26 +63,10 @@ The [openai/gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b) and [openai/
 ```py
 from transformers import AutoModelForCausalLM
 
-model = AutoModelForCausalLM.from_pretrained("openai/gpt-oss-20b", device_map="cuda")
+model = AutoModelForCausalLM.from_pretrained("openai/gpt-oss-20b", device_map="auto")
 ```
 
 If your hardware or packages can't run MXFP4, Transformers logs a warning and dequantizes a pre-quantized checkpoint to bf16 instead of raising an error.
-
-## Choose a kernel backend
-
-By default, MXFP4 runs the expert layers with the Triton kernels on CUDA and XPU. Pass `use_kernels=True` to [`~PreTrainedModel.from_pretrained`] to run them with the [MegaBlocks](https://huggingface.co/kernels-community/megablocks) kernel from the Hub instead.
-
-```py
-model = AutoModelForCausalLM.from_pretrained("openai/gpt-oss-20b", device_map="cpu", use_kernels=True)
-```
-
-The backend you get depends on the device.
-
-| Device | `use_kernels=False` | `use_kernels=True` |
-|---|---|---|
-| CUDA | MXFP4 with Triton kernels | Dequantizes to bf16 |
-| XPU | MXFP4 with Triton kernels | MXFP4 with MegaBlocks |
-| CPU | Dequantizes to bf16 | MXFP4 with MegaBlocks |
 
 ## Limitations
 

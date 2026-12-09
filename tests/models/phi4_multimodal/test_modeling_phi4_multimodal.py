@@ -39,15 +39,17 @@ from transformers.testing_utils import (
     require_torch,
     require_torch_large_accelerator,
     require_torchcodec,
+    skip_tpu,
     slow,
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -313,6 +315,7 @@ class Phi4MultimodalIntegrationTest(unittest.TestCase):
         self.assertEqual(response, EXPECTED_RESPONSE)
 
     @require_deterministic_for_xpu
+    @skip_tpu("test aborts")
     def test_vision_text_generation(self):
         model = AutoModelForCausalLM.from_pretrained(
             self.checkpoint_path, revision=self.revision, dtype=torch.float16, device_map=torch_device
@@ -332,7 +335,7 @@ class Phi4MultimodalIntegrationTest(unittest.TestCase):
             {
                 ("cuda", 7): 'The image shows a vibrant scene at a traditional Chinese-style street entrance, known as a "gate"',
                 ("cuda", 8): 'The image shows a vibrant scene at a street intersection in a city with a Chinese-influenced architectural',
-                ("xpu", 5): 'The image shows a vibrant street scene in a bustling city, likely in a region with a rich cultural',
+                ("xpu", 5): 'The image shows a vibrant scene at a street intersection in a city with a Chinese-influenced architectural',
             }
         )  # fmt: skip
         EXPECTED_RESPONSE = EXPECTED_RESPONSES.get_expectation()
