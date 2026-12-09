@@ -22,8 +22,9 @@ from transformers import LxmertConfig, is_torch_available
 from transformers.models.auto import get_values
 from transformers.testing_utils import require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -70,7 +71,7 @@ class LxmertModelTester:
         is_training=True,
         task_matched=True,
         task_mask_lm=True,
-        task_obj_predict=True,
+        task_obj_predict=False,
         task_qa=True,
         visual_obj_loss=True,
         visual_attr_loss=True,
@@ -121,8 +122,9 @@ class LxmertModelTester:
         self.scope = scope
         self.num_hidden_layers = {"vision": r_layers, "cross_encoder": x_layers, "language": l_layers}
 
-    def prepare_config_and_inputs(self):
+    def prepare_config_and_inputs(self, return_obj_labels: bool = False):
         output_attentions = self.output_attentions
+        config = self.get_config()
         input_ids = ids_tensor([self.batch_size, self.seq_length], vocab_size=self.vocab_size)
         visual_feats = torch.rand(self.batch_size, self.num_visual_features, self.visual_feat_dim, device=torch_device)
         bounding_boxes = torch.rand(self.batch_size, self.num_visual_features, 4, device=torch_device)
@@ -134,21 +136,22 @@ class LxmertModelTester:
         if self.use_token_type_ids:
             token_type_ids = ids_tensor([self.batch_size, self.seq_length], self.type_vocab_size)
         obj_labels = None
-        if self.task_obj_predict:
+        if return_obj_labels:
             obj_labels = {}
-        if self.visual_attr_loss and self.task_obj_predict:
+            config.task_obj_predict = True
+        if self.visual_attr_loss and return_obj_labels:
             obj_labels["attr"] = (
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_attr_labels),
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_attr_labels),
             )
-        if self.visual_feat_loss and self.task_obj_predict:
+        if self.visual_feat_loss and return_obj_labels:
             obj_labels["feat"] = (
                 ids_tensor(
                     [self.batch_size, self.num_visual_features, self.visual_feat_dim], self.num_visual_features
                 ),
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_visual_features),
             )
-        if self.visual_obj_loss and self.task_obj_predict:
+        if self.visual_obj_loss and return_obj_labels:
             obj_labels["obj"] = (
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_object_labels),
                 ids_tensor([self.batch_size, self.num_visual_features], self.num_object_labels),
@@ -162,8 +165,6 @@ class LxmertModelTester:
         matched_label = None
         if self.task_matched:
             matched_label = ids_tensor([self.batch_size], self.num_labels)
-
-        config = self.get_config()
 
         return (
             config,
@@ -488,7 +489,7 @@ class LxmertModelTester:
             result_pretrain_more.question_answering_score.shape, (self.batch_size, num_large_labels)
         )
 
-    def prepare_config_and_inputs_for_common(self, return_obj_labels=False):
+    def prepare_config_and_inputs_for_common(self):
         config_and_inputs = self.prepare_config_and_inputs()
         (
             config,
@@ -511,12 +512,6 @@ class LxmertModelTester:
             "token_type_ids": token_type_ids,
             "attention_mask": input_mask,
         }
-
-        if return_obj_labels:
-            inputs_dict["obj_labels"] = obj_labels
-        else:
-            config.task_obj_predict = False
-
         return config, inputs_dict
 
 
@@ -549,19 +544,19 @@ class LxmertModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         self.config_tester.run_common_tests()
 
     def test_lxmert_model(self):
-        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        config_and_inputs = self.model_tester.prepare_config_and_inputs(return_obj_labels=True)
         self.model_tester.create_and_check_lxmert_model(*config_and_inputs)
 
     def test_lxmert_question_answering(self):
-        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        config_and_inputs = self.model_tester.prepare_config_and_inputs(return_obj_labels=True)
         self.model_tester.create_and_check_lxmert_for_question_answering(*config_and_inputs)
 
     def test_lxmert_pretraining(self):
-        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        config_and_inputs = self.model_tester.prepare_config_and_inputs(return_obj_labels=True)
         self.model_tester.create_and_check_lxmert_for_pretraining(*config_and_inputs)
 
     def test_lxmert_question_answering_labels_resize(self):
-        config_and_inputs = self.model_tester.prepare_config_and_inputs()
+        config_and_inputs = self.model_tester.prepare_config_and_inputs(return_obj_labels=True)
         self.model_tester.resize_lxmert_num_qa_labels(*config_and_inputs)
 
     @slow

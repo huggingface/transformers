@@ -23,9 +23,10 @@ from transformers import NeoMMEConfig, is_torch_available
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.testing_utils import require_torch, torch_device
 
+from ..._helpers import floats_tensor, ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():

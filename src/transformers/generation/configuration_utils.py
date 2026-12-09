@@ -1482,7 +1482,8 @@ class WatermarkingConfig(BaseWatermarkingConfig):
                 - "selfhash": "green" tokens selection depends on the current token itself (Algorithm 3 from the paper)
                     The downside of this scheme is that it considers all possible next tokens and can be slower than "lefthash".
         - context_width(`int`):
-            The context length of previous tokens to use in seeding. Higher context length makes watermarking more robust.
+            The number of previous tokens kept when seeding. Only "selfhash" uses all of them; "lefthash" seeds on
+            the last token alone, so `context_width > 1` does not change its green lists.
     """
 
     def __init__(
@@ -1650,7 +1651,7 @@ class CompileConfig:
             Whether to try to use dynamic shape graphs.
         backend (`str` or `Callable`, *optional*, defaults to `"inductor"`):
             Backend to be used.
-        mode (`str`, *optional*, defaults to `"reduce-overhead"`):
+        mode (`str` or `None`, *optional*, defaults to `"reduce-overhead"`):
             Controls balance between performance and overhead.
         options (`dict`, *optional*):
             A dictionary of options to pass to the backend.
@@ -1677,14 +1678,22 @@ class CompileConfig:
     fullgraph: bool = False
     dynamic: bool | None = None
     backend: str | Callable = "inductor"
-    mode: str = "reduce-overhead"
+    mode: str | None = "reduce-overhead"
     options: dict | None = None
     # Used to flag our `generate` call to compile on e.g. CPU. Often not optimal, but useful for testing purposes.
     _compile_all_devices = None
+    # We override some fields by default if the model's Cache does not support them - this allows to skip it
+    _allow_overrides: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this instance to a Python dictionary."""
-        return copy.deepcopy({key: value for key, value in self.__dict__.items() if key != "_compile_all_devices"})
+        return copy.deepcopy(
+            {
+                key: value
+                for key, value in self.__dict__.items()
+                if key not in ("_compile_all_devices", "_allow_overrides")
+            }
+        )
 
 
 # TODO: add the @strict decorator to prevent attributes passed as args rather than kwargs
