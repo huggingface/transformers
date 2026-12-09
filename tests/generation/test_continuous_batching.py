@@ -1743,6 +1743,9 @@ class ContinuousBatchingWithAcceleratorTest(unittest.TestCase):
         seen = []
 
         def record_mask(module, args, kwargs):
+            # The pass that sizes the cache runs a plain forward, outside the engine
+            if "cu_seq_lens_k" not in kwargs:
+                return
             num_keys = int(kwargs["cu_seq_lens_k"]["full_attention"][-1])
             seen.append((kwargs["attention_mask"], kwargs["hidden_states"].shape[1], num_keys))
 
