@@ -227,6 +227,10 @@ class HiggsAudioV2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
             )
         return logits_processor_kwargs
 
+    def _get_modality_bad_words_kwargs(self, config):
+        # Same as above: `bad_words_ids` can't be used with the audio codebook logits
+        return {}
+
     def test_config(self):
         self.config_tester.run_common_tests()
 
