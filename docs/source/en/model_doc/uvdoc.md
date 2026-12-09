@@ -71,7 +71,7 @@ from transformers import AutoImageProcessor, AutoModel
 
 model_path = "PaddlePaddle/UVDoc_safetensors"
 model = AutoModel.from_pretrained(
-    model_path
+    model_path,
     device_map="auto",
 )
 image_processor = AutoImageProcessor.from_pretrained(model_path)

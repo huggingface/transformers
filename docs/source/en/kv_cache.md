@@ -49,7 +49,7 @@ inputs = tokenizer("I like rock music because", return_tensors="pt").to(model.de
 model.generate(**inputs, do_sample=False, max_new_tokens=20, use_cache=False)
 ```
 
-Cache classes can also be initialized first before calling and passing it to the models [`~generation.GenerateDecoderOnlyOutput#past_key_values`] parameter. This can be useful for more fine-grained control, or more advanced usage such as context caching.
+Cache classes can also be initialized first before calling and passing it to the models [`~generation.GenerateDecoderOnlyOutput#cache`] parameter. This can be useful for more fine-grained control, or more advanced usage such as context caching.
 
 In most cases, it's easier to define the cache strategy in the [`~GenerationConfig#cache_implementation`] parameter.
 
@@ -61,8 +61,8 @@ tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b-chat-hf")
 model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-2-7b-chat-hf", dtype=torch.float16, device_map="auto")
 inputs = tokenizer("I like rock music because", return_tensors="pt").to(model.device)
 
-past_key_values = DynamicCache(config=model.config)
-out = model.generate(**inputs, do_sample=False, max_new_tokens=20, past_key_values=past_key_values)
+cache = DynamicCache(config=model.config)
+out = model.generate(**inputs, do_sample=False, max_new_tokens=20, cache=cache)
 ```
 
 ## Fixed-size cache
@@ -73,7 +73,9 @@ A fixed-size cache ([`StaticCache`]) pre-allocates a specific maximum cache size
 
 As for [`DynamicCache`], note that for models using sliding window attention (Mistral, Gemma2,...) or chunked attention (Llama4), the cache will never be larger than the sliding window/chunk size on layers using these types of attention, even if the maximum length specified is larger.
 
-You can enable [`StaticCache`] by configuring `cache_implementation="static"` in [`~GenerationMixin.generate`]. This will also turn on automatic `compilation` of the decoding stage for greedy and sample decoding strategies.
+You can enable [`StaticCache`] by configuring `cache_implementation="static"` in [`~GenerationMixin.generate`]. This will also turn on automatic `compilation` of the decoding stage for greedy, sample and [assisted](./assisted_decoding) decoding strategies.
+
+For assisted decoding, the support of static caches is limited to only a few classes of layer types, because the rejected draft tokens must be rolled back in place, which only works as long as no state was evicted from the cache. For example, a sliding window layer is only usable while the number of processed tokens is smaller than the window, otherwise older tokens start to get evicted from the cache, and since its size must be static, we cannot momentarily keep the additional states in memory the same way we do for a [`DynamicCache`] with a sliding window layer.
 
 ```py
 import torch
@@ -122,7 +124,7 @@ You may want to consider offloading if you have a small GPU and you're getting o
 > You may notice a small degradation in generation throughput compared to a full on-device cache, depending on your model and generation choices (context size, number of generated tokens, number of beams, etc.). This is because moving the key/value states back and forth requires some work.
 
 Offloading is available for both [`DynamicCache`] and [`StaticCache`]. You can enable it by configuring `cache_implementation="offloaded"` for the dynamic version, or `cache_implementation="offloaded_static"` for the static version, in either [`GenerationConfig`] or [`~GenerationMixin.generate`].
-Additionally, you can also instantiate your own [`DynamicCache`] or [`StaticCache`] with the `offloading=True` option, and pass this cache in `generate` or your model's `forward` (for example, `past_key_values=DynamicCache(config=model.config, offloading=True)` for a dynamic cache).
+Additionally, you can also instantiate your own [`DynamicCache`] or [`StaticCache`] with the `offloading=True` option, and pass this cache in `generate` or your model's `forward` (for example, `cache=DynamicCache(config=model.config, offloading=True)` for a dynamic cache).
 
 Note that the 2 [`Cache`] classes mentioned above have an additional option when instantiating them directly, `offload_only_non_sliding`.
 This additional argument decides if the layers using sliding window/chunk attention (if any), will be offloaded as well. Since
@@ -176,34 +178,18 @@ responses = tokenizer.batch_decode(out[:,-28:], skip_special_tokens=True)
 
 ## Quantized cache
 
-The [`QuantizedCache`] reduces memory requirements by quantizing the KV values to a lower precision. [`QuantizedCache`] currently supports two quantization backends:
+The [`QuantizedCache`] reduces memory requirements by quantizing the KV values to a lower precision. [`QuantizedCache`] currently supports three quantization backends:
 
-- `hqq` supports int2, int4, and int8 datatypes.
+- `hqq` supports int1, int2, int3, int4, and int8 datatypes.
 - `quanto` supports int2 and int4 datatypes. This is the default quantization backend.
+- `fp8` stores the KV values in 8-bit floating point (`float8_e4m3fn`). It requires no extra dependency, and quantizes per-tensor rather than per-group, so it rejects `nbits`, `axis_key`, `axis_value`, `q_group_size` and `residual_length`.
 
 > [!WARNING]
 > Quantizing the cache can harm latency if the context length is short and there is enough GPU memory available for generation without enabling cache quantization. Try to find a balance between memory efficiency and latency.
 
-Enable [`QuantizedCache`] by configuring `cache_implementation="quantized"` in [`GenerationConfig`], and the quantization backend, as well as any additional quantization related parameters should also be passed either as a dict. You should use the default values for these additional parameters unless you're running out-of-memory. In that case, consider decreasing the residual length.
+Enable [`QuantizedCache`] by configuring `cache_implementation="quantized"` in [`GenerationConfig`]. The quantization backend, along with any additional quantization parameters, are specified in the `cache_config` dict passed to [`~GenerationMixin.generate`]. You should use the default values for these additional parameters unless you're running out-of-memory. In that case, consider decreasing the residual length.
 
-<hfoptions id="quantized-cache">
-
-For the `hqq` backend, we recommend setting the `axis-key` and `axis-value` parameters to `1`.
-
-```py
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM, QuantizedCache
-
-tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b-chat-hf")
-model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-2-7b-chat-hf", dtype=torch.float16, device_map="auto")
-inputs = tokenizer("I like rock music because", return_tensors="pt").to(model.device)
-
-out = model.generate(**inputs, do_sample=False, max_new_tokens=20, cache_implementation="quantized", cache_config={"backend": "hqq"})
-print(tokenizer.batch_decode(out, skip_special_tokens=True)[0])
-I like rock music because it's loud and energetic. It's a great way to express myself and rel
-```
-
-For `quanto` backend, we recommend setting the `axis-key` and `axis-value` parameters to `0`.
+For the `hqq` backend, we recommend setting the `axis_key` and `axis_value` parameters to `1`.
 
 ```py
 import torch
@@ -213,9 +199,61 @@ tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b-chat-hf")
 model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-2-7b-chat-hf", dtype=torch.float16, device_map="auto")
 inputs = tokenizer("I like rock music because", return_tensors="pt").to(model.device)
 
-out = model.generate(**inputs, do_sample=False, max_new_tokens=20, cache_implementation="quantized", cache_config={"nbits": 4, "backend": "quanto"})
+out = model.generate(
+    **inputs,
+    do_sample=False,
+    max_new_tokens=20,
+    cache_implementation="quantized",
+    cache_config={
+        "nbits": 4,
+        "backend": "hqq",
+        "axis_key": 1,
+        "axis_value": 1
+    }
+)
 print(tokenizer.batch_decode(out, skip_special_tokens=True)[0])
 I like rock music because it's loud and energetic. It's a great way to express myself and rel
+```
+
+For the `quanto` backend, we recommend setting the `axis_key` and `axis_value` parameters to `0`.
+
+```py
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-2-7b-chat-hf")
+model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-2-7b-chat-hf", dtype=torch.float16, device_map="auto")
+inputs = tokenizer("I like rock music because", return_tensors="pt").to(model.device)
+
+out = model.generate(
+    **inputs,
+    do_sample=False,
+    max_new_tokens=20,
+    cache_implementation="quantized",
+    cache_config={
+        "nbits": 4,
+        "backend": "quanto",
+        "axis_key": 0,
+        "axis_value": 0
+    }
+)
+print(tokenizer.batch_decode(out, skip_special_tokens=True)[0])
+I like rock music because it's loud and energetic. It's a great way to express myself and rel
+```
+
+The `fp8` backend does not take any additional parameter, and raises if it is given one of the group-wise ones.
+
+```py
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-4B-Instruct-2507")
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-4B-Instruct-2507", dtype=torch.float16, device_map="auto")
+inputs = tokenizer("I like rock music because", return_tensors="pt").to(model.device)
+
+out = model.generate(**inputs, do_sample=False, max_new_tokens=20, cache_implementation="quantized", cache_config={"backend": "fp8"})
+print(tokenizer.batch_decode(out, skip_special_tokens=True)[0])
+I like rock music because it is powerful and emotional. I also like classical music because it is elegant and sophisticated. I enjoy
 ```
 
 ## Encoder-decoder cache
@@ -226,9 +264,9 @@ This cache type doesn't require any setup. It is a simple wrapper around 2 [`Cac
 
 ## Model-specific caches
 
-Some models have a unique way of storing past kv pairs or states that is not compatible with any other cache classes.
+Models with linear-attention or state-space layers, such as [Mamba](./model_doc/mamba), [Jamba](./model_doc/jamba), and [Qwen3-Next](./model_doc/qwen3_next), don't store kv pairs in those layers. They store a convolution state and a recurrent state instead. [`DynamicCache`] and [`StaticCache`] create the matching layer type for each layer from the model config, so these models work with the cache classes above.
 
-Mamba models, such as [Mamba](./model_doc/mamba), require a specific cache because the model doesn't have an attention mechanism or kv states. Thus, they are not compatible with the above [`Cache`] classes.
+A few models, such as [xLSTM](./model_doc/xlstm) and [Reformer](./model_doc/reformer), store past states in a way the [`Cache`] classes don't support. They use their own cache class, such as `xLSTMCache`, instead of [`DynamicCache`] or [`StaticCache`].
 
 ## Iterative generation
 
@@ -250,14 +288,14 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 
 user_prompts = ["Hello, what's your name?", "Btw, yesterday I was on a rock concert."]
 
-past_key_values = DynamicCache(config=model.config)
+cache = DynamicCache(config=model.config)
 
 messages = []
 for prompt in user_prompts:
     messages.append({"role": "user", "content": prompt})
     inputs = tokenizer.apply_chat_template(messages, add_generation_prompt=True, return_tensors="pt", return_dict=True).to(model.device)
     input_length = inputs["input_ids"].shape[1]
-    outputs = model.generate(**inputs, do_sample=False, max_new_tokens=256, past_key_values=past_key_values)
+    outputs = model.generate(**inputs, do_sample=False, max_new_tokens=256, cache=cache)
     completion = tokenizer.decode(outputs[0, input_length: ], skip_special_tokens=True)
     messages.append({"role": "assistant", "content": completion})
 ```
@@ -268,15 +306,32 @@ Use [`~Cache.crop`] to roll back tokens from a cache, such as when a candidate c
 
 ```py
 # Remove the last three tokens from the cache.
-past_key_values.crop(-3)
+cache.crop(-3)
 ```
 
 Sliding-window and linear-attention layers discard past states as they go, so there's nothing to roll back to by default. Call [`~Cache.activate_past_recording`] before the forward pass to make them hold onto those states. Without it, `crop` raises a `RuntimeError` once a sliding-window layer fills its window, and immediately for linear-attention layers.
 
 ```py
 # Enable this before the forward pass if you need to roll back tokens.
-past_key_values.activate_past_recording()
+cache.activate_past_recording()
 ```
+
+Linear-attention layers in models like [Qwen3-Next](./model_doc/qwen3_next), [Qwen3.5](./model_doc/qwen3_5), and [Mamba](./model_doc/mamba) also keep a recurrent state. The state summarizes every token seen so far, so you can't remove a token from it. Rolling back means restoring a saved copy of an earlier state. Pass `recurrent_states_to_keep` to set how many of those copies the model saves during each forward pass.
+
+```py
+# Save enough recurrent states to roll back a forward pass over 4 draft tokens.
+cache.activate_past_recording(recurrent_states_to_keep=4)
+model(prompt_ids, cache=cache)
+model(draft_ids, cache=cache)  # draft_ids has 4 tokens
+# Reject the last 2 draft tokens.
+cache.crop(-2)
+```
+
+Set `recurrent_states_to_keep` to the number of tokens in the forward pass you'll roll back. A linear-attention layer normally processes all the tokens in a forward pass together and only produces the state at the end. To save a state after each of the last `recurrent_states_to_keep` tokens, it has to process those tokens one at a time, which is slower. A larger value also uses more memory.
+
+`crop` can only restore states saved during the most recent forward pass. If that pass had `recurrent_states_to_keep` tokens or fewer, you can roll back any of them. If it had more, you can roll back at most `recurrent_states_to_keep - 1` tokens. Removing more than that either raises an `IndexError` or silently restores the wrong state, so call `crop` right after the forward pass you want to undo.
+
+[`~GenerationMixin.generate`] sets `recurrent_states_to_keep` for you during [assisted decoding](./assisted_decoding), based on how many tokens the candidate generator drafts per step.
 
 `crop(0)` does not clear the cache. It removes no tokens from the cached sequence and is a no-op for full-attention layers. For sliding-window and linear-attention layers, it can discard cached information that the next model call will not use. This reduces memory use without rolling back tokens.
 
@@ -305,7 +360,7 @@ Passing `0` removes no tokens from the sequence. It's a no-op for full-attention
 
 In some situations, you may want to fill a [`Cache`] with kv pairs for a certain prefix prompt and reuse it to generate different sequences.
 
-The example below initializes a [`StaticCache`], and then caches an initial prompt. Now you can generate several sequences from the prefilled prompt.
+The example below caches the token IDs that every prompt shares, then generates a response for each prompt from its own copy of that cache. [`~GenerationMixin.generate`] skips as many prompt tokens as the cache already holds and doesn't check that they match. Tokenize the complete prompts first, because a prefix tokenized on its own can end in different tokens. For example, the Llama 2 tokenizer turns the trailing space in `"You are a helpful assistant. "` into a separate token, but in the full prompt it merges the space into the next word. If prompts arrive later, check that their token IDs start with the cached prefix before you reuse the cache.
 
 ```py
 import copy
@@ -321,17 +376,25 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 prompt_cache = StaticCache(config=model.config, max_cache_len=1024)
 
 INITIAL_PROMPT = "You are a helpful assistant. "
-inputs_initial_prompt = tokenizer(INITIAL_PROMPT, return_tensors="pt").to(model.device.type)
-# This is the common prompt cached, we need to run forward without grad to be able to copy
-with torch.no_grad():
-     prompt_cache = model(**inputs_initial_prompt, past_key_values = prompt_cache).past_key_values
-
 prompts = ["Help me to write a blogpost about travelling.", "What is the capital of France?"]
+prompt_ids = tokenizer([INITIAL_PROMPT + prompt for prompt in prompts]).input_ids
+
+# Leave at least one token in each prompt for generate() to compute its first logits.
+prefix_ids = []
+for tokens in zip(*(ids[:-1] for ids in prompt_ids)):
+    if len(set(tokens)) != 1:
+        break
+    prefix_ids.append(tokens[0])
+
+with torch.no_grad():
+    if prefix_ids:
+        model(input_ids=torch.tensor([prefix_ids], device=model.device), cache=prompt_cache)
+
 responses = []
-for prompt in prompts:
-    new_inputs = tokenizer(INITIAL_PROMPT + prompt, return_tensors="pt").to(model.device.type)
-    past_key_values = copy.deepcopy(prompt_cache)
-    outputs = model.generate(**new_inputs, past_key_values=past_key_values,max_new_tokens=20)
+for ids in prompt_ids:
+    input_ids = torch.tensor([ids], device=model.device)
+    cache = copy.deepcopy(prompt_cache)
+    outputs = model.generate(input_ids=input_ids, cache=cache, max_new_tokens=20)
     response = tokenizer.batch_decode(outputs)[0]
     responses.append(response)
 

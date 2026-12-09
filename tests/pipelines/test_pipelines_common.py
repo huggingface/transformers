@@ -31,13 +31,14 @@ from transformers import (
     AutoModelForSequenceClassification,
     AutoTokenizer,
     DistilBertForSequenceClassification,
+    ImageTextToTextPipeline,
     MaskGenerationPipeline,
     TextClassificationPipeline,
     TextGenerationPipeline,
     pipeline,
 )
-from transformers.pipelines import PIPELINE_REGISTRY, get_task
-from transformers.pipelines.base import Pipeline, _pad
+from transformers.pipelines import PIPELINE_REGISTRY, REMOVED_TASKS, check_task, get_task
+from transformers.pipelines.base import Pipeline, _pad, pad_collate_fn
 from transformers.testing_utils import (
     TOKEN,
     USER,
@@ -161,6 +162,82 @@ class CommonPipelineTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             # Wrong framework
             get_task("espnet/siddhana_slurp_entity_asr_train_asr_conformer_raw_en_word_valid.acc.ave_10best")
+
+    def test_check_task_deprecated_tasks(self):
+        """
+        Some tasks were deprecated, such as image-to-text. Models which had this pipeline tag can still be loaded
+        through different tasks (in this case, image-text-to-text). This test verifies that there is an adequate
+        warning and that the loaded pipeline is the one expected.
+        """
+        with self.assertWarnsRegex(UserWarning, "image-to-text has been removed"):
+            normalized_task, _, _ = check_task("image-to-text")
+        self.assertEqual(normalized_task, "image-text-to-text")
+
+    def test_check_task_removed_tasks(self):
+        """
+        Same as above, except some pipelines were removed. This test verifies that the correct error is raised.
+        """
+        for task in [*REMOVED_TASKS, "translation_en_to_fr"]:
+            with self.subTest(task=task), self.assertRaisesRegex(KeyError, "has been removed from transformers"):
+                check_task(task)
+
+    @staticmethod
+    def _mock_hub_pipeline_tag(pipeline_tag):
+        model_info = mock.Mock(pipeline_tag=pipeline_tag, library_name="transformers")
+        return mock.patch(
+            "transformers.pipelines.hf_api", return_value=mock.Mock(model_info=lambda *a, **k: model_info)
+        )
+
+    def test_get_task_deprecated_hub_tag(self):
+        """
+        Ensures that when a model has a deprecated pipeline tag, the correct task is returned in `get_task`.
+        """
+        with self._mock_hub_pipeline_tag("image-to-text"):
+            with self.assertWarnsRegex(UserWarning, "image-to-text has been removed"):
+                task = get_task("some/model")
+        self.assertEqual(task, "image-text-to-text")
+
+    def test_get_task_removed_hub_tag(self):
+        """
+        Same as above, but with removed tags.
+        """
+        for task in REMOVED_TASKS:
+            with self.subTest(task=task), self._mock_hub_pipeline_tag(task):
+                with self.assertRaisesRegex(KeyError, f"The task {task} has been removed from transformers"):
+                    get_task("some/model")
+
+    @require_torch
+    def test_pipeline_deprecated_task_is_redirected(self):
+        """
+        Ensures that loading a model with a deprecated pipeline tag redirects to the correct task.
+        """
+        model_id = "hf-internal-testing/tiny-random-LlavaForConditionalGeneration"
+
+        # Task passed explicitly
+        with self.assertWarnsRegex(UserWarning, "image-to-text has been removed"):
+            pipe = pipeline("image-to-text", model=model_id)
+        self.assertIsInstance(pipe, ImageTextToTextPipeline)
+        self.assertEqual(pipe.task, "image-text-to-text")
+
+        # Task inferred from the Hub `pipeline_tag`
+        with self._mock_hub_pipeline_tag("image-to-text"):
+            with self.assertWarnsRegex(UserWarning, "image-to-text has been removed"):
+                pipe = pipeline(model=model_id)
+        self.assertIsInstance(pipe, ImageTextToTextPipeline)
+        self.assertEqual(pipe.task, "image-text-to-text")
+
+    def test_pipeline_removed_task_raises(self):
+        """
+        Same as above, except with removed tasks (should raise).
+        """
+        # Raises before any default model would be downloaded
+        with self.assertRaisesRegex(KeyError, "The task summarization has been removed from transformers"):
+            pipeline("summarization")
+
+        # Task inferred from the Hub `pipeline_tag`
+        with self._mock_hub_pipeline_tag("question-answering"):
+            with self.assertRaisesRegex(KeyError, "The task question-answering has been removed from transformers"):
+                pipeline(model="hf-internal-testing/tiny-random-bert")
 
     @require_torch
     def test_iterator_data(self):
@@ -340,10 +417,10 @@ class CommonPipelineTest(unittest.TestCase):
             from transformers.utils import ADAPTER_CONFIG_NAME
 
             adapter_config_path = tmp_dir / ADAPTER_CONFIG_NAME
-            with open(adapter_config_path, "r") as handle:
+            with open(adapter_config_path, "r", encoding="utf-8") as handle:
                 adapter_config = json.load(handle)
             adapter_config["base_model_name_or_path"] = "some/model/that/does/not/exist"
-            with open(adapter_config_path, "w") as handle:
+            with open(adapter_config_path, "w", encoding="utf-8") as handle:
                 json.dump(adapter_config, handle)
 
             # Load from the saved path and make sure it actually loads despite
@@ -405,11 +482,40 @@ class PipelinePadTest(unittest.TestCase):
                 torch.LongTensor([[10, 10, 1, 23, 24, 2], [1, 23, 24, 43, 44, 2]]),
             )
         )
+        empty = [{"input_ids": torch.LongTensor([[]])}, {"input_ids": torch.LongTensor([[1, 2]])}]
+        self.assertTrue(torch.equal(_pad(empty, "input_ids", 10, "left"), torch.LongTensor([[10, 10], [1, 2]])))
         self.assertTrue(
             torch.allclose(
                 _pad(items, "attention_mask", 0, "right"), torch.LongTensor([[0, 1, 1, 0, 0, 0], [0, 1, 1, 1, 1, 0]])
             )
         )
+
+    @require_torch
+    def test_pipeline_padding_text_left_and_audio_features_right(self):
+        import torch
+
+        tokenizer = mock.Mock(pad_token_id=0, padding_side="left", model_input_names=["input_ids", "attention_mask"])
+        feature_extractor = mock.Mock(padding_value=0.0, padding_side="right", model_input_names=["input_features"])
+        items = [
+            {
+                "input_ids": torch.LongTensor([[5]]),
+                "attention_mask": torch.LongTensor([[1]]),
+                "input_features": torch.ones(1, 1, 2),
+                "input_features_mask": torch.LongTensor([[1]]),
+            },
+            {
+                "input_ids": torch.LongTensor([[5, 6]]),
+                "attention_mask": torch.LongTensor([[1, 1]]),
+                "input_features": torch.ones(1, 2, 2),
+                "input_features_mask": torch.LongTensor([[1, 1]]),
+            },
+        ]
+
+        batch = pad_collate_fn(tokenizer, feature_extractor)(items)
+        self.assertTrue(torch.equal(batch["input_ids"], torch.LongTensor([[0, 5], [5, 6]])))
+        self.assertTrue(torch.equal(batch["attention_mask"], torch.LongTensor([[0, 1], [1, 1]])))
+        self.assertTrue(torch.equal(batch["input_features"][:, :, 0], torch.tensor([[1.0, 0.0], [1.0, 1.0]])))
+        self.assertTrue(torch.equal(batch["input_features_mask"], torch.LongTensor([[1, 0], [1, 1]])))
 
     @require_torch
     def test_pipeline_image_padding(self):
@@ -433,6 +539,35 @@ class PipelinePadTest(unittest.TestCase):
                 torch.zeros((2, 3, 10, 10)),
             )
         )
+
+    @require_torch
+    def test_pipeline_variable_image_padding(self):
+        import torch
+
+        tokenizer = mock.Mock(pad_token_id=0, padding_side="left", model_input_names=["input_ids"])
+        image_processor = mock.Mock(
+            padding_value=0,
+            padding_side=None,
+            model_input_names=["pixel_values", "pixel_attention_mask"],
+        )
+
+        for mask_shape in ((), (2, 2)):
+            items = [
+                {
+                    "pixel_values": torch.full((1, n, 3, 2, 2), float(n)),
+                    "pixel_attention_mask": torch.ones((1, n) + mask_shape, dtype=torch.bool),
+                }
+                for n in (1, 3)
+            ]
+
+            for reverse in (False, True):
+                with self.subTest(mask_shape=mask_shape, reverse=reverse):
+                    batch = pad_collate_fn(tokenizer, image_processor)(items[::-1] if reverse else items)
+
+                    for key in ("pixel_values", "pixel_attention_mask"):
+                        padded = torch.cat([items[0][key], torch.zeros_like(items[1][key][:, 1:])], dim=1)
+                        expected = torch.cat([padded, items[1][key]], dim=0)
+                        self.assertTrue(torch.equal(batch[key], expected.flip(0) if reverse else expected), key)
 
     @require_torch
     def test_pipeline_offset_mapping(self):
@@ -645,6 +780,14 @@ class PipelineUtilsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pipe = pipeline("text-generation", model=model, device="cpu", tokenizer=tokenizer)
 
+    @require_torch_accelerator
+    def test_pipeline_single_device_device_map(self):
+        # A single-device `device_map` must not be overridden by the pipeline's fallback to device 0
+        import torch
+
+        pipe = pipeline("text-generation", model="hf-internal-testing/tiny-random-bert", device_map="cpu")
+        self.assertEqual(pipe.model.device, torch.device("cpu"))
+
     @require_torch_multi_accelerator
     def test_pipeline_device_not_equal_model_device(self):
         # Test when device ids are different, pipeline should move the model to the passed device id
@@ -661,6 +804,25 @@ class PipelineUtilsTest(unittest.TestCase):
         self.assertNotEqual(model_device, target_device)
         pipe = pipeline("text-generation", model=model, device=target_device, tokenizer=tokenizer)
         self.assertEqual(pipe.model.device, torch.device(target_device))
+
+    def test_supported_tasks_default_models(self):
+        from transformers.pipelines import SUPPORTED_TASKS
+        from transformers.pipelines.base import get_default_model_and_revision
+
+        with mock.patch("transformers.pipelines.resolve_revision", side_effect=StopIteration) as mock_resolve:
+            with self.assertRaises(StopIteration):
+                pipeline("any-to-any")
+        mock_resolve.assert_called_once()
+        self.assertEqual(mock_resolve.call_args.args[:2], ("google/gemma-3n-E4B-it", "c1221e9"))
+
+        for task, task_dict in SUPPORTED_TASKS.items():
+            with self.subTest(task=task):
+                default = get_default_model_and_revision(task_dict, None)
+                self.assertIsInstance(default, tuple)
+                model_id, revision = default
+                self.assertIsInstance(model_id, str)
+                self.assertIsInstance(revision, str)
+                self.assertNotIn("tf", task_dict)
 
     @slow
     @require_torch
@@ -892,6 +1054,36 @@ class CustomPipelineTest(unittest.TestCase):
             nested_simplify(results),
             [{"label": "LABEL_0", "score": 0.505}],
         )
+
+    @require_torch
+    def test_custom_decision_pipeline_keeps_its_model_class(self):
+        # A repo declaring its own 'decision' task in 'custom_pipelines' gets the model classes it declares, not the
+        # built-in decision model of its backbone
+        from transformers import Qwen2Config, Qwen2ForCausalLM
+        from transformers.models.auto.modeling_auto import MODEL_FOR_DECISION_MAPPING
+
+        # We need a backbone whose config is a key in 'MODEL_FOR_DECISION_MAPPING'. We use Qwen 2 for its size.
+        self.assertIn(Qwen2Config, MODEL_FOR_DECISION_MAPPING)
+        builtin_class = MODEL_FOR_DECISION_MAPPING[Qwen2Config]
+
+        config = Qwen2Config(
+            vocab_size=99, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2
+        )
+        config.custom_pipelines = {
+            "decision": {"impl": "custom_pipeline.CustomPipeline", "pt": ["AutoModelForCausalLM"]}
+        }
+
+        # Loading the built-in decision model builds a full-size default backbone: fail fast instead
+        no_builtin_model = mock.patch.object(
+            builtin_class, "from_pretrained", side_effect=AssertionError("loaded the built-in decision model")
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir, no_builtin_model:
+            Qwen2ForCausalLM(config).save_pretrained(tmp_dir)
+            pipe = pipeline("decision", model=tmp_dir, pipeline_class=CustomPipeline)
+
+        self.assertIsInstance(pipe.model, Qwen2ForCausalLM)
+        self.assertEqual(pipe.task, "decision")
 
     @require_torch
     def test_cached_pipeline_has_minimum_calls_to_head(self):

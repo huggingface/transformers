@@ -14,6 +14,7 @@
 """Resolves a `ContinuousBatchingConfig` into a fully-specified config ready for cache and runner creation. Each
 helper mutates the config in place; `resolve_continuous_batching_config` orchestrates them in the required order."""
 
+import warnings
 from copy import deepcopy
 from math import ceil
 
@@ -21,18 +22,22 @@ import torch
 
 from ...configuration_utils import PretrainedConfig
 from ...generation.configuration_utils import CompileConfig, ContinuousBatchingConfig
-from ...modeling_flash_attention_utils import lazy_import_paged_flash_attention
+from ...modeling_flash_attention_utils import lazy_import_flash_attention
 from ...utils import is_torch_xpu_available
 from ...utils.generic import is_flash_attention_requested
-from .requests import logger
-from .utils import WorkloadHints
+from .cache import ATTN_TYPE_TO_ALLOCATOR, group_layers_by_attn_type
+from .utils import WorkloadHints, get_accelerator_graph_name, logger
 
 
 FALLBACK_DEFAULTS = {
+    "max_batch_tokens": 8192,
     "max_requests_per_batch": 1024,
     "max_blocks_per_request": 32,
     "q_padding_interval_size": 64,
     "kv_padding_interval_size": 64 * 256,  # 64 blocks of 256 tokens ie. 16384 tokens
+}
+BOUNDS = {
+    "page_size": (4, 2**32),
 }
 
 
@@ -40,31 +45,37 @@ def resolve_continuous_batching_config(
     config: PretrainedConfig,
     cb_config: ContinuousBatchingConfig,
     workload_hints: WorkloadHints | None,
-    has_logit_processors: bool,
+    device: torch.device | None = None,
 ) -> ContinuousBatchingConfig:
     """Returns a deep-copied and fully-resolved `ContinuousBatchingConfig`. The original `cb_config` is not mutated."""
+    if device is None:
+        warnings.warn(
+            "Using resolve_continuous_batching_config without a device is deprecated and will be removed in v5.24.",
+            FutureWarning,
+            stacklevel=2,
+        )
+
     cb_config = deepcopy(cb_config)
 
-    # Look at whether the user explicitly asked for the decode fast path before we assign a default value
-    user_requested_decode_path = cb_config.max_blocks_per_request is not None
+    # Look at whether the user explicitly asked for the block table before we assign a default value
+    user_requested_block_table = cb_config.max_blocks_per_request is not None
     # Same for cuda graphs, if the user signals they want CUDA graphs via any padding/cached-graph parameter
     cuda_graph_requested = any([cb_config.q_padding_interval_size, cb_config.kv_padding_interval_size])
 
     # Resolve missing attributes for which we have hints. Must happen before no-hints resolve.
     resolve_using_hints(cb_config, workload_hints)
 
-    # Resolve remaining missing attributes. Must happen before decode fast path is checked.
+    # Resolve remaining missing attributes. Must happen before the block table is checked.
     resolve_without_hints(cb_config)
 
-    # Check if the decode fast path is available. Must happen before the compile config.
-    ensure_decode_fast_path_is_available(config, cb_config, user_requested_decode_path)
+    # Check if the block table is available
+    ensure_block_table_is_available(config, cb_config, user_requested_block_table)
 
     # Decide if compile should be used. Must happen before CUDA graphs are decided.
     resolve_compile_configs(
         cb_config=cb_config,
         fallback_compile_config=getattr(config, "compile_config", None),
         is_flash_attn=is_flash_attention_requested(config),
-        decode_fast_path_available=cb_config.max_blocks_per_request > 0,
     )
 
     # Decide if CUDA graphs should be used. Should happen after compile configs are decided.
@@ -77,7 +88,9 @@ def resolve_continuous_batching_config(
     decide_use_async_batching(cb_config=cb_config, is_attn_mask_needed=is_attn_mask_needed)
 
     # Resolve the max memory percent. This can happen anytime before cache creation.
-    resolve_max_memory_percent(cb_config=cb_config, has_logit_processors=has_logit_processors)
+    resolve_max_memory_percent(cb_config=cb_config, device=device)
+    # Check bounds on some of the config values
+    check_cb_values_bounds(cb_config)
     return cb_config
 
 
@@ -88,7 +101,7 @@ def resolve_using_hints(cb_config: ContinuousBatchingConfig, workload_hints: Wor
     if cb_config.max_blocks_per_request is None and workload_hints is not None:
         max_sequence_length = workload_hints.max_prompt_length + workload_hints.max_generated_length
         if max_sequence_length > 0:
-            blocks_per_request = int(ceil(max_sequence_length / cb_config.block_size)) + 1
+            blocks_per_request = int(ceil(max_sequence_length / cb_config.page_size)) + 1
             cb_config.max_blocks_per_request = blocks_per_request + (blocks_per_request % 2)
     # The maximum number of requests per batch is the minimum of the workload hints and the fallback default
     if cb_config.max_requests_per_batch is None and workload_hints is not None:
@@ -101,8 +114,12 @@ def resolve_using_hints(cb_config: ContinuousBatchingConfig, workload_hints: Wor
 
 def resolve_without_hints(cb_config: ContinuousBatchingConfig) -> None:
     """Fills any remaining unset/sentinel attribute with a fallback default."""
+    if cb_config.max_batch_tokens is None:
+        cb_config.max_batch_tokens = FALLBACK_DEFAULTS["max_batch_tokens"]
     if cb_config.max_requests_per_batch is None:
         cb_config.max_requests_per_batch = FALLBACK_DEFAULTS["max_requests_per_batch"]
+    # A batch cannot hold more requests than it has tokens
+    cb_config.max_requests_per_batch = min(cb_config.max_requests_per_batch, cb_config.max_batch_tokens)
     if cb_config.max_blocks_per_request is None:
         cb_config.max_blocks_per_request = FALLBACK_DEFAULTS["max_blocks_per_request"]
     if cb_config.q_padding_interval_size == 0:
@@ -111,12 +128,24 @@ def resolve_without_hints(cb_config: ContinuousBatchingConfig) -> None:
         cb_config.kv_padding_interval_size = FALLBACK_DEFAULTS["kv_padding_interval_size"]
 
 
-def ensure_decode_fast_path_is_available(
+def ensure_block_table_is_available(
     config: PretrainedConfig, cb_config: ContinuousBatchingConfig, user_requested: bool
 ) -> None:
-    """Ensures the decode fast path is available. If it is not, set the max blocks per request to 0. If it is
+    """Ensures the block table is available. If it is not, set the max blocks per request to 0. If it is
     available, and no user-provided max blocks per request, set it to the fallback default."""
-    # Then, if the decode fast path is not turned off, check if it is available
+    # The block table path needs to be supported by every attention type to be available
+    all_types_support_block_table = all(
+        ATTN_TYPE_TO_ALLOCATOR[attn_type].supports_block_table for attn_type in group_layers_by_attn_type(config)
+    )
+    if cb_config.max_blocks_per_request != 0 and not all_types_support_block_table:
+        if user_requested:
+            logger.warning(
+                f"Although {cb_config.max_blocks_per_request = }, the block table is not available because "
+                "some of the model's attention types do not support kernel block tables."
+            )
+        cb_config.max_blocks_per_request = 0
+
+    # Then, if the block table is not turned off, check if it is available
     if cb_config.max_blocks_per_request != 0:
         cuda_available = torch.cuda.is_available()
         fa_cuda = is_flash_attention_requested(config, version=[2, 3]) and cuda_available
@@ -124,12 +153,12 @@ def ensure_decode_fast_path_is_available(
         xpu_available = is_torch_xpu_available()
         fa_xpu = is_flash_attention_requested(config, version=2) and xpu_available
         if fa_cuda or fa_xpu:  # Block table is only supported on these
-            flash_attn_with_kvcache = lazy_import_paged_flash_attention(config._attn_implementation)[1]
-            # Throw a warning only if the decode fast path was requested by the user
+            flash_attn_with_kvcache = lazy_import_flash_attention(config._attn_implementation)[0][2]
+            # Throw a warning only if the block table was requested by the user
             if flash_attn_with_kvcache is None:
                 if user_requested:
                     logger.warning(
-                        f"Although {cb_config.max_blocks_per_request = }, the decode fast path is not available "
+                        f"Although {cb_config.max_blocks_per_request = }, the block table is not available "
                         f"because `flash_attn_with_kvcache` is not available for {config._attn_implementation = }."
                     )
                 cb_config.max_blocks_per_request = 0
@@ -137,7 +166,7 @@ def ensure_decode_fast_path_is_available(
         else:
             if user_requested:
                 logger.warning(
-                    f"Although {cb_config.max_blocks_per_request = }, the decode fast path is not available "
+                    f"Although {cb_config.max_blocks_per_request = }, the block table is not available "
                     "because the attention implementation and device combination is not supported. Supported "
                     "combinations are Flash Attention 2/3 on CUDA, or Flash Attention 2 on XPU through "
                     "`kernels-community/flash-attn2`. "
@@ -150,21 +179,21 @@ def resolve_compile_configs(
     cb_config: ContinuousBatchingConfig,
     fallback_compile_config: CompileConfig | None,
     is_flash_attn: bool,
-    decode_fast_path_available: bool,
 ) -> None:
-    """Resolve if the compile configs for varlen and decode paths, modifying these attributes in place if needed.
+    """Resolve the compile configs for varlen and decode batches, modifying these attributes in place if needed.
     Default config use full compile over regional compile, because the throughput is significantly higher (~15%)"""
     default_mode = "max-autotune-no-cudagraphs" if cb_config.default_compile_level >= 2 else "default"
     default_dynamic = cb_config.default_compile_level <= 2
     # For each config, priority is: explicit config, default config, fallback config, None
     if cb_config.varlen_compile_config is None:
         if cb_config.default_compile_level > 0:
-            # TODO: now that max_seqlen_k is bucketted, is that still True?
-            # We don't use compile with flash varlen, because max_seqlen_k is volatile and introduces recompilations
+            # TODO: now that max_length_k is bucketted, is that still True?
+            # We don't use compile with flash varlen, because max_length_k is volatile and introduces recompilations
             if is_flash_attn:
                 varlen_config = None
             else:
-                varlen_config = CompileConfig(mode=default_mode, fullgraph=True, dynamic=default_dynamic)
+                # Paged attention is wrapped in @torch.compiler.disable so we can't use fullgraph
+                varlen_config = CompileConfig(mode=default_mode, fullgraph=False, dynamic=default_dynamic)
         elif fallback_compile_config is not None:
             varlen_config = fallback_compile_config
         else:
@@ -174,6 +203,7 @@ def resolve_compile_configs(
 
     if cb_config.decode_compile_config is None:
         if cb_config.default_compile_level > 0:
+            # Decode batches are always compiled, even without the block table
             # Paged attention is wrapped in @torch.compiler.disable so we can't use fullgraph
             decode_config = CompileConfig(mode=default_mode, fullgraph=False, dynamic=default_dynamic)
         elif fallback_compile_config is not None:
@@ -183,16 +213,11 @@ def resolve_compile_configs(
     else:
         decode_config = cb_config.decode_compile_config
 
-    # For decode, we throw a warning if the fast decode path is not available and a compile config was found
-    if not decode_fast_path_available and cb_config.decode_compile_config is not None:
-        decode_config = None
-        logger.warning("A decode_compile_config was set but fast decode path is not available. Ignoring it.")
-
     # Log what will be compiled
     if varlen_config is not None:
-        logger.info(f"Varlen path will be compiled with {varlen_config.to_dict()}")
+        logger.info(f"Varlen batches will be compiled with {varlen_config.to_dict()}")
     if decode_config is not None:
-        logger.info(f"Decode path will be compiled with {decode_config.to_dict()}")
+        logger.info(f"Decode batches will be compiled with {decode_config.to_dict()}")
     # Modify in place
     cb_config.varlen_compile_config = varlen_config
     cb_config.decode_compile_config = decode_config
@@ -207,12 +232,12 @@ def decide_use_cuda_graphs(
 
     This function modifies the `use_cuda_graph` attribute of the config in place, to a tuple of booleans.
     """
-    # If cuda is not available, we cannot use cuda graphs
-    if not torch.cuda.is_available():
+    # If no graph backend is available on this accelerator, we cannot use graphs.
+    if get_accelerator_graph_name() is None:
         intended_use_cuda_graph = any(cb_config.cuda_graph_booleans)
         if intended_use_cuda_graph:  # throw a warning only if the user intended to use cuda graphs
             logger.warning(
-                f"{cb_config.use_cuda_graph = } but {torch.cuda.is_available() = }: turning off cuda graphs"
+                f"{cb_config.use_cuda_graph = } but no graph backend is available: turning off accelerator graphs."
             )
         cb_config.use_cuda_graph = (False, False)
 
@@ -267,24 +292,28 @@ def decide_use_async_batching(cb_config: ContinuousBatchingConfig, is_attn_mask_
         )
 
 
-def resolve_max_memory_percent(cb_config: ContinuousBatchingConfig, has_logit_processors: bool) -> None:
+def resolve_max_memory_percent(cb_config: ContinuousBatchingConfig, device: torch.device | None = None) -> None:
+    """Fallback function if the max memory percent is not set: 0.6 on MPS and CPU, where memory is shared with the host,
+    and 0.9 otherwise."""
+    if device is None:
+        warnings.warn(
+            "Using resolve_max_memory_percent without a device is deprecated and will be removed in v5.24.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        device_type = torch.get_device_module().__name__.split(".")[-1]
+    else:
+        device_type = device.type
+
     if cb_config.max_memory_percent is None:
-        cb_config.max_memory_percent = 0.8 if has_logit_processors else 0.9
+        # For CPU or MPS, since RAM and VRAM are the same, we use less memory to avoid using swap memory
+        if device_type == "mps" or device_type == "cpu":
+            cb_config.max_memory_percent = 0.6
+        else:
+            cb_config.max_memory_percent = 0.9
 
 
-def update_cb_config_after_cache_creation(
-    cb_config: ContinuousBatchingConfig,
-    num_blocks: int,
-    max_batch_tokens: int,
-    use_prefix_sharing: bool,
-) -> None:
-    """Updates the continuous batching config with the concrete values inferred during the creation of the cache."""
-    # Memoize concrete values
-    cb_config.num_blocks = num_blocks
-    cb_config.max_batch_tokens = max_batch_tokens
-    # Cap the number of max requests per batch to the max tokens per batch
-    cb_config.max_requests_per_batch = min(cb_config.max_requests_per_batch, max_batch_tokens)
-    # And if there is no prefix sharing, we can cap the number of request per batch (1 request = 1 block at least)
-    if not use_prefix_sharing:
-        cb_config.max_requests_per_batch = min(cb_config.max_requests_per_batch, num_blocks)
-    # TODO: should we align the max number of request per batch to a multiple of 32 ?
+def check_cb_values_bounds(cb_config: ContinuousBatchingConfig) -> None:
+    """Checks the bounds on some values of the continuous batching config."""
+    if cb_config.page_size < BOUNDS["page_size"][0]:
+        raise ValueError(f"page_size must be at least {BOUNDS['page_size'][0]} but got {cb_config.page_size = }")

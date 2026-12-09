@@ -26,13 +26,17 @@ import transformers
 from transformers import (
     CONFIG_MAPPING,
     FEATURE_EXTRACTOR_MAPPING,
+    IMAGE_PROCESSOR_MAPPING,
     MODEL_FOR_AUDIO_TOKENIZATION_MAPPING,
     PROCESSOR_MAPPING,
     TOKENIZER_MAPPING,
+    VIDEO_PROCESSOR_MAPPING,
     AutoConfig,
     AutoFeatureExtractor,
+    AutoImageProcessor,
     AutoProcessor,
     AutoTokenizer,
+    AutoVideoProcessor,
     BaseVideoProcessor,
     BertTokenizer,
     CLIPImageProcessor,
@@ -58,6 +62,8 @@ from transformers.testing_utils import (
     is_staging_test,
     require_scipy,
     require_tokenizers,
+    require_torch,
+    require_vision,
 )
 from transformers.tokenization_python import TOKENIZER_CONFIG_FILE
 from transformers.utils import (
@@ -72,8 +78,10 @@ sys.path.append(str(Path(__file__).parent.parent.parent.parent / "utils"))
 
 from test_module.custom_configuration import CustomConfig  # noqa E402
 from test_module.custom_feature_extraction import CustomFeatureExtractor  # noqa E402
-from test_module.custom_processing import CustomProcessor  # noqa E402
+from test_module.custom_image_processing import CustomImageProcessor, CustomImageProcessorOwnFromDict  # noqa E402
+from test_module.custom_processing import CustomOmniProcessor, CustomProcessor  # noqa E402
 from test_module.custom_tokenization import CustomTokenizer  # noqa E402
+from test_module.custom_video_processing import CustomVideoProcessor  # noqa E402
 
 
 SAMPLE_PROCESSOR_CONFIG = get_tests_dir("fixtures/dummy_feature_extractor_config.json")
@@ -177,14 +185,14 @@ class AutoFeatureExtractorTest(unittest.TestCase):
         """
         # case 1: `processor_config.json` doesn't exist in the repo at all
         with tempfile.TemporaryDirectory() as tmpdirname:
-            with open(os.path.join(tmpdirname, IMAGE_PROCESSOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, IMAGE_PROCESSOR_NAME), "w", encoding="utf-8") as f:
                 json.dump({"image_processor_type": "SomeImageProcessor", "size": 224}, f)
             image_processor_dict = get_image_processor_config(tmpdirname)
             self.assertEqual(image_processor_dict, {"image_processor_type": "SomeImageProcessor", "size": 224})
 
-            with open(os.path.join(tmpdirname, FEATURE_EXTRACTOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, FEATURE_EXTRACTOR_NAME), "w", encoding="utf-8") as f:
                 json.dump({"feature_extractor_type": "SomeFeatureExtractor"}, f)
-            with open(os.path.join(tmpdirname, VIDEO_PROCESSOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, VIDEO_PROCESSOR_NAME), "w", encoding="utf-8") as f:
                 json.dump({"video_processor_type": "SomeVideoProcessor"}, f)
             feature_extractor_dict = get_feature_extractor_config(tmpdirname)
             self.assertEqual(feature_extractor_dict, {"feature_extractor_type": "SomeFeatureExtractor"})
@@ -193,16 +201,16 @@ class AutoFeatureExtractorTest(unittest.TestCase):
 
         # case 2: `processor_config.json` exists but does not contain a nested key
         with tempfile.TemporaryDirectory() as tmpdirname:
-            with open(os.path.join(tmpdirname, PROCESSOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, PROCESSOR_NAME), "w", encoding="utf-8") as f:
                 json.dump({"processor_class": "SomeProcessor"}, f)
-            with open(os.path.join(tmpdirname, IMAGE_PROCESSOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, IMAGE_PROCESSOR_NAME), "w", encoding="utf-8") as f:
                 json.dump({"image_processor_type": "SomeImageProcessor", "size": 224}, f)
             image_processor_dict = get_image_processor_config(tmpdirname)
             self.assertEqual(image_processor_dict, {"image_processor_type": "SomeImageProcessor", "size": 224})
 
-            with open(os.path.join(tmpdirname, FEATURE_EXTRACTOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, FEATURE_EXTRACTOR_NAME), "w", encoding="utf-8") as f:
                 json.dump({"feature_extractor_type": "SomeFeatureExtractor"}, f)
-            with open(os.path.join(tmpdirname, VIDEO_PROCESSOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, VIDEO_PROCESSOR_NAME), "w", encoding="utf-8") as f:
                 json.dump({"video_processor_type": "SomeVideoProcessor"}, f)
             feature_extractor_dict = get_feature_extractor_config(tmpdirname)
             self.assertEqual(feature_extractor_dict, {"feature_extractor_type": "SomeFeatureExtractor"})
@@ -222,15 +230,15 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             if not os.path.isfile(os.path.join(tmpdirname, PROCESSOR_NAME)):
                 # create one manually in order to perform this test's objective
                 config_dict = {"processor_class": "Wav2Vec2Processor"}
-                with open(os.path.join(tmpdirname, PROCESSOR_NAME), "w") as fp:
+                with open(os.path.join(tmpdirname, PROCESSOR_NAME), "w", encoding="utf-8") as fp:
                     json.dump(config_dict, fp)
 
             # drop `processor_class` in tokenizer config
-            with open(os.path.join(tmpdirname, TOKENIZER_CONFIG_FILE)) as f:
+            with open(os.path.join(tmpdirname, TOKENIZER_CONFIG_FILE), encoding="utf-8") as f:
                 config_dict = json.load(f)
                 config_dict.pop("processor_class")
 
-            with open(os.path.join(tmpdirname, TOKENIZER_CONFIG_FILE), "w") as f:
+            with open(os.path.join(tmpdirname, TOKENIZER_CONFIG_FILE), "w", encoding="utf-8") as f:
                 f.write(json.dumps(config_dict))
 
             processor = AutoProcessor.from_pretrained(tmpdirname)
@@ -248,10 +256,10 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             processor.save_pretrained(tmpdirname)
 
             # drop `processor_class` in processor
-            with open(os.path.join(tmpdirname, PROCESSOR_NAME)) as f:
+            with open(os.path.join(tmpdirname, PROCESSOR_NAME), encoding="utf-8") as f:
                 config_dict = json.load(f)
                 config_dict.pop("processor_class")
-            with open(os.path.join(tmpdirname, PROCESSOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, PROCESSOR_NAME), "w", encoding="utf-8") as f:
                 f.write(json.dumps(config_dict))
 
             processor = AutoProcessor.from_pretrained(tmpdirname)
@@ -265,7 +273,7 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             # copy relevant files
             copyfile(SAMPLE_VOCAB, os.path.join(tmpdirname, "vocab.json"))
             # create empty sample processor
-            with open(os.path.join(tmpdirname, FEATURE_EXTRACTOR_NAME), "w") as f:
+            with open(os.path.join(tmpdirname, FEATURE_EXTRACTOR_NAME), "w", encoding="utf-8") as f:
                 f.write("{}")
 
             processor = AutoProcessor.from_pretrained(tmpdirname)
@@ -355,6 +363,46 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             if CustomConfig in MODEL_FOR_AUDIO_TOKENIZATION_MAPPING._extra_content:
                 del MODEL_FOR_AUDIO_TOKENIZATION_MAPPING._extra_content[CustomConfig]
             REGISTERED_TOKENIZER_CLASSES.pop("CustomTokenizer", None)
+
+    @require_vision
+    @require_torch
+    def test_custom_image_and_video_processors_save_load_roundtrip(self):
+        class CustomMultimodalProcessor(ProcessorMixin):
+            image_processor_class = "CustomImageProcessor"
+            video_processor_class = "CustomVideoProcessor"
+
+            def __init__(self, image_processor, video_processor):
+                super().__init__(image_processor, video_processor)
+
+        try:
+            AutoConfig.register("custom", CustomConfig)
+            AutoImageProcessor.register(
+                CustomConfig, image_processor_classes={"pil": CustomImageProcessor, "foo": CustomImageProcessor}
+            )
+            AutoVideoProcessor.register(CustomConfig, CustomVideoProcessor)
+
+            processor = CustomMultimodalProcessor(
+                image_processor=CustomImageProcessor(), video_processor=CustomVideoProcessor()
+            )
+
+            with tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as second_dir:
+                processor.save_pretrained(first_dir)
+                loaded = CustomMultimodalProcessor.from_pretrained(first_dir)
+                loaded.save_pretrained(second_dir)
+                reloaded = CustomMultimodalProcessor.from_pretrained(second_dir)
+
+            for new_processor in (loaded, reloaded):
+                self.assertIs(type(new_processor.image_processor), CustomImageProcessor)
+                self.assertIs(type(new_processor.video_processor), CustomVideoProcessor)
+                self.assertEqual(new_processor.image_processor.to_dict(), processor.image_processor.to_dict())
+                self.assertEqual(new_processor.video_processor.to_dict(), processor.video_processor.to_dict())
+        finally:
+            if "custom" in CONFIG_MAPPING._extra_content:
+                del CONFIG_MAPPING._extra_content["custom"]
+            if CustomConfig in IMAGE_PROCESSOR_MAPPING._extra_content:
+                del IMAGE_PROCESSOR_MAPPING._extra_content[CustomConfig]
+            if CustomConfig in VIDEO_PROCESSOR_MAPPING._extra_content:
+                del VIDEO_PROCESSOR_MAPPING._extra_content[CustomConfig]
 
     def test_from_pretrained_dynamic_processor_conflict(self):
         class NewFeatureExtractor(Wav2Vec2FeatureExtractor):
@@ -497,6 +545,33 @@ class AutoFeatureExtractorTest(unittest.TestCase):
                 del MODEL_FOR_AUDIO_TOKENIZATION_MAPPING._extra_content[CustomConfig]
             REGISTERED_TOKENIZER_CLASSES.pop("NewTokenizer", None)
 
+    def test_from_pretrained_processor_with_dynamic_subprocessors(self):
+        subprocessors = (CustomImageProcessor(), CustomVideoProcessor(), CustomFeatureExtractor())
+        for cls in (CustomOmniProcessor, *map(type, subprocessors)):
+            cls.register_for_auto_class()
+            self.addCleanup(delattr, cls, "_auto_class")
+        tokenizer = BertTokenizer(get_tests_dir("fixtures/vocab.txt"))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            CustomOmniProcessor(*subprocessors, tokenizer).save_pretrained(tmp_dir)
+            processor = AutoProcessor.from_pretrained(tmp_dir, trust_remote_code=True)
+        self.assertEqual(processor.__class__.__name__, "CustomOmniProcessor")
+        self.assertEqual(processor.image_processor.__class__.__name__, "CustomImageProcessor")
+        self.assertEqual(processor.video_processor.__class__.__name__, "CustomVideoProcessor")
+        self.assertEqual(processor.feature_extractor.__class__.__name__, "CustomFeatureExtractor")
+
+    def test_from_pretrained_processor_with_dynamic_subprocessor_own_from_dict(self):
+        # a remote-code sub-processor whose `from_dict` ignores `return_unused_kwargs` returns the bare object
+        subprocessors = (CustomImageProcessorOwnFromDict(), CustomVideoProcessor(), CustomFeatureExtractor())
+        for cls in (CustomOmniProcessor, *map(type, subprocessors)):
+            cls.register_for_auto_class()
+            self.addCleanup(delattr, cls, "_auto_class")
+        tokenizer = BertTokenizer(get_tests_dir("fixtures/vocab.txt"))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            CustomOmniProcessor(*subprocessors, tokenizer).save_pretrained(tmp_dir)
+            processor = AutoProcessor.from_pretrained(tmp_dir, trust_remote_code=True)
+        self.assertEqual(processor.__class__.__name__, "CustomOmniProcessor")
+        self.assertEqual(processor.image_processor.__class__.__name__, "CustomImageProcessorOwnFromDict")
+
     def test_auto_processor_creates_tokenizer(self):
         processor = AutoProcessor.from_pretrained("hf-internal-testing/tiny-random-bert")
         self.assertEqual(processor.__class__.__name__, "BertTokenizer")
@@ -541,7 +616,7 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(tmp_dir, "decoder_tokenizer", "tokenizer_config.json")))
 
             # Verify processor_config.json contains image_processor but not tokenizers
-            with open(os.path.join(tmp_dir, "processor_config.json")) as f:
+            with open(os.path.join(tmp_dir, "processor_config.json"), encoding="utf-8") as f:
                 processor_config = json.load(f)
             self.assertIn("image_processor", processor_config)
             self.assertNotIn("tokenizer", processor_config)
@@ -586,7 +661,7 @@ class AutoFeatureExtractorTest(unittest.TestCase):
             processor.save_pretrained(tmp_dir)
 
             # Verify processor_config.json contains both image processors
-            with open(os.path.join(tmp_dir, "processor_config.json")) as f:
+            with open(os.path.join(tmp_dir, "processor_config.json"), encoding="utf-8") as f:
                 processor_config = json.load(f)
             self.assertIn("image_processor", processor_config)
             self.assertIn("encoder_image_processor", processor_config)
@@ -689,7 +764,7 @@ class ProcessorPushToHubTester(unittest.TestCase):
                 )
 
                 # This has added the proper auto_map field to the tokenizer config
-                with open(os.path.join(tmp_dir, "tokenizer_config.json")) as f:
+                with open(os.path.join(tmp_dir, "tokenizer_config.json"), encoding="utf-8") as f:
                     tokenizer_config = json.load(f)
                 self.assertDictEqual(
                     tokenizer_config["auto_map"],

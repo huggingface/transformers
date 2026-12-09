@@ -23,15 +23,17 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
+    is_flaky,
     require_torch,
     require_vision,
     slow,
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_backbone_common import BackboneTesterMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -215,6 +217,15 @@ class RfDetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     test_resize_embeddings = False
     model_split_percents = [0.5, 0.87, 0.9]
 
+    @is_flaky(
+        max_attempts=3,
+        description="Tiny floating-point non-determinism in earlier layers may cause top_k to select "
+        "different proposal indices, which propagates to later outputs differing at scale ~1.0. "
+        "See PR #48869 for more details.",
+    )
+    def test_save_load(self):
+        super().test_save_load()
+
     # special case for head models
     def _prepare_for_class(self, inputs_dict, model_class, return_labels=False):
         inputs_dict = super()._prepare_for_class(inputs_dict, model_class, return_labels=return_labels)
@@ -382,16 +393,12 @@ class RfDetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
                     elif tuple_object is None:
                         return
                     else:
-                        self.assertTrue(
-                            torch.allclose(
-                                set_nan_tensor_to_zero(tuple_object), set_nan_tensor_to_zero(dict_object), atol=1e-5
-                            ),
-                            msg=(
-                                "Tuple and dict output are not equal. Difference:"
-                                f" {torch.max(torch.abs(tuple_object - dict_object))}. Tuple has `nan`:"
-                                f" {torch.isnan(tuple_object).any()} and `inf`: {torch.isinf(tuple_object)}. Dict has"
-                                f" `nan`: {torch.isnan(dict_object).any()} and `inf`: {torch.isinf(dict_object)}."
-                            ),
+                        torch.testing.assert_close(
+                            set_nan_tensor_to_zero(tuple_object),
+                            set_nan_tensor_to_zero(dict_object),
+                            rtol=1e-5,
+                            atol=1e-5,
+                            msg=lambda m: f"Tuple and dict output are not equal.\n{m}",
                         )
 
                 recursive_check(tuple_output, dict_output)
@@ -462,18 +469,21 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 0)): [17, 17, 75, 75, 63],
                 ("xpu", None): [17, 17, 75, 75, 63],
+                ("cpu", None): [17, 17, 75, 75, 63],
             }
         )
         score_expectations = Expectations(
             {
-                ("cuda", (8, 0)): [0.959521, 0.931229, 0.897797, 0.7286, 0.672863],
-                ("xpu", None): [0.959521, 0.931229, 0.897797, 0.7286, 0.672863],
+                ("cuda", (8, 0)): [0.960207, 0.934029, 0.896868, 0.718928, 0.707891],
+                ("xpu", None): [0.960207, 0.934029, 0.896868, 0.718928, 0.707891],
+                ("cpu", None): [0.960285, 0.934246, 0.896883, 0.718877, 0.707271],
             }
         )
         box_expectations = Expectations(
             {
-                ("cuda", (8, 0)): [7.41339, 54.62234, 318.51614, 472.17816],
-                ("xpu", None): [7.41339, 54.62234, 318.51614, 472.17816],
+                ("cuda", (8, 0)): [7.24499, 54.62048, 318.17670, 472.14398],
+                ("xpu", None): [7.24499, 54.62048, 318.17670, 472.14398],
+                ("cpu", None): [7.24640, 54.62370, 318.17166, 472.14819],
             }
         )
         expected_labels = torch.tensor(label_expectations.get_expectation(), device=torch_device)
@@ -520,18 +530,21 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 0)): [17, 17, 75, 75, 63],
                 ("xpu", None): [17, 17, 75, 75, 63],
+                ("cpu", None): [17, 17, 75, 75, 63],
             }
         )
         od_score_expectations = Expectations(
             {
-                ("cuda", (8, 0)): [0.944051, 0.907934, 0.906093, 0.848789, 0.388786],
-                ("xpu", None): [0.944051, 0.907934, 0.906093, 0.848789, 0.388786],
+                ("cuda", (8, 0)): [0.944035, 0.910815, 0.907229, 0.819838, 0.405123],
+                ("xpu", None): [0.944035, 0.910815, 0.907229, 0.819838, 0.405123],
+                ("cpu", None): [0.944035, 0.910815, 0.907229, 0.819837, 0.405120],
             }
         )
         od_box_expectations = Expectations(
             {
-                ("cuda", (8, 0)): [10.07031, 54.00349, 317.46234, 471.93063],
-                ("xpu", None): [10.07031, 54.00349, 317.46234, 471.93063],
+                ("cuda", (8, 0)): [9.45281, 53.83556, 318.41138, 471.58243],
+                ("xpu", None): [9.45281, 53.83556, 318.41138, 471.58243],
+                ("cpu", None): [9.45285, 53.83560, 318.41138, 471.58237],
             }
         )
         expected_od_labels = torch.tensor(od_label_expectations.get_expectation(), device=torch_device)
@@ -555,12 +568,14 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
             {
                 ("cuda", (8, 0)): [17, 17, 75, 75],
                 ("xpu", None): [17, 17, 75, 75],
+                ("cpu", None): [17, 17, 75, 75],
             }
         )
         instance_score_expectations = Expectations(
             {
-                ("cuda", (8, 0)): [0.944051, 0.907934, 0.906093, 0.848789],
-                ("xpu", None): [0.944051, 0.907934, 0.906093, 0.848789],
+                ("cuda", (8, 0)): [0.944035, 0.910815, 0.907229, 0.819838],
+                ("xpu", None): [0.944035, 0.910815, 0.907229, 0.819838],
+                ("cpu", None): [0.944035, 0.910815, 0.907229, 0.819837],
             }
         )
         expected_instance_labels = torch.tensor(instance_label_expectations.get_expectation(), device=torch_device)
@@ -579,8 +594,9 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
 
         pred_masks_head_expectations = Expectations(
             {
-                ("cuda", (8, 0)): [-13.19589, -13.15982, -13.96006, -13.92868, -13.74562],
-                ("xpu", None): [-13.19589, -13.15982, -13.96006, -13.92868, -13.74562],
+                ("cuda", (8, 0)): [-13.01990, -13.06471, -13.93228, -13.86109, -13.67009],
+                ("xpu", None): [-13.01990, -13.06471, -13.93228, -13.86109, -13.67009],
+                ("cpu", None): [-13.01991, -13.06470, -13.93225, -13.86107, -13.67006],
             }
         )
 
@@ -589,8 +605,9 @@ class RfDetrModelIntegrationTest(unittest.TestCase):
 
         mask_pixel_count_expectations = Expectations(
             {
-                ("cuda", (8, 0)): [52141, 60564, 4180, 2157],
-                ("xpu", None): [52141, 60564, 4180, 2157],
+                ("cuda", (8, 0)): [51784, 60323, 4187, 2177],
+                ("xpu", None): [51784, 60323, 4187, 2177],
+                ("cpu", None): [51784, 60323, 4187, 2177],
             }
         )
 

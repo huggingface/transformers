@@ -253,7 +253,7 @@ class MobileNetV2PreTrainedModel(PreTrainedModel):
     main_input_name = "pixel_values"
     input_modalities = ("image",)
     supports_gradient_checkpointing = False
-    _no_split_modules = []
+    _no_split_modules = ["MobileNetV2InvertedResidual", "MobileNetV2DeepLabV3Plus"]
 
 
 @auto_docstring
@@ -526,10 +526,6 @@ class MobileNetV2ForSemanticSegmentation(MobileNetV2PreTrainedModel):
         **kwargs,
     ) -> tuple | SemanticSegmenterOutput:
         r"""
-        labels (`torch.LongTensor` of shape `(batch_size, height, width)`, *optional*):
-            Ground truth semantic segmentation maps for computing the loss. Indices should be in `[0, ...,
-            config.num_labels - 1]`. If `config.num_labels > 1`, a classification loss is computed (Cross-Entropy).
-
         Examples:
 
         ```python

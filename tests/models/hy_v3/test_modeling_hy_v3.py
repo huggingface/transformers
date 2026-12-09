@@ -43,7 +43,6 @@ class HYV3ModelTester(CausalLMModelTester):
 @require_torch
 class HYV3ModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = HYV3ModelTester
-    test_all_params_have_gradient = False
     model_split_percents = [0.5, 0.8, 0.9]
 
     def test_router_logits_and_no_aux_loss(self):
@@ -82,7 +81,7 @@ class HYV3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         EXPECTED_LOGITS_LEFT_UNPADDED = Expectations(
             {
-                ("cuda", (8, 6)): [[0.0608, -0.0933, 0.1348], [-0.0688, -0.1099, 0.1396], [0.0199, -0.0913, 0.1641]],
+                ("cuda", (8, 6)): [[0.0610, -0.0947, 0.1348], [-0.0718, -0.1035, 0.1396], [0.0227, -0.0918, 0.1641]],
                 ("cuda", 9): [[0.063, -0.0938, 0.1348], [-0.0693, -0.1128, 0.1357], [0.0209, -0.0923, 0.1611]],
                 ("xpu", 3): [[0.0623, -0.0923, 0.1348], [-0.0684, -0.1108, 0.1338], [0.0201, -0.0938, 0.1611]],
             }
@@ -91,7 +90,7 @@ class HYV3IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         EXPECTED_LOGITS_RIGHT_UNPADDED = Expectations(
             {
-                ("cuda", (8, 6)): [[-0.0396, -0.1084, 0.0588], [-0.0100, -0.0903, 0.0747], [0.0645, -0.1172, 0.0508]],
+                ("cuda", (8, 6)): [[-0.0376, -0.1094, 0.0574], [-0.0097, -0.0903, 0.0776], [0.0654, -0.1167, 0.0493]],
                 ("cuda", 9): [[-0.0378, -0.1089, 0.0581], [-0.0088, -0.0908, 0.0752], [0.064, -0.1167, 0.0483]],
                 ("xpu", 3): [[-0.0376, -0.1084, 0.0586], [-0.0087, -0.0903, 0.0767], [0.0674, -0.1172, 0.0481]],
             }

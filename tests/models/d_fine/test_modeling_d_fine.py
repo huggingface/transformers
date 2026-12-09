@@ -49,8 +49,9 @@ if is_vision_available():
 
 from transformers import RTDetrImageProcessorPil
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -356,10 +357,6 @@ class DFineModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
 
     @unittest.skip(reason="Feed forward chunking is not implemented")
     def test_feed_forward_chunking(self):
-        pass
-
-    @unittest.skip(reason="Weight tying is hardcoded (module_x = module_y) and always `True`")
-    def test_load_save_without_tied_weights(self):
         pass
 
     def test_attention_outputs(self):

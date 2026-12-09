@@ -14,7 +14,6 @@
 
 import copy
 import weakref
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 import numpy as np
@@ -27,9 +26,6 @@ from .configuration_utils import GenerationConfig
 from .logits_process import LogitsProcessorList, MinLengthLogitsProcessor, SuppressTokensLogitsProcessor
 
 
-if is_sklearn_available():
-    from sklearn.metrics import roc_curve
-
 if TYPE_CHECKING:
     from ..modeling_utils import PreTrainedModel
     from ..tokenization_utils_base import PreTrainedTokenizerBase
@@ -41,7 +37,7 @@ class CandidateGenerator:
 
     requires_model_outputs: bool = False
 
-    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.FloatTensor]:
+    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.Tensor]:
         """
         Fetches the candidates to be tried for the current input.
 
@@ -51,30 +47,27 @@ class CandidateGenerator:
 
         Return:
             `torch.LongTensor` of shape `(batch_size, candidate_length)` containing the candidate sequences to be
-            assessed by the model and, optionally, a `torch.FloatTensor` of shape `(batch_size, candidate_length,
+            assessed by the model and, optionally, a `torch.Tensor` of shape `(batch_size, candidate_length,
             vocabulary_size)` containing the logits associated to each candidate.
         """
         raise NotImplementedError(
             f"{self.__class__} is an abstract class. Only classes inheriting this class can call `get_candidates`."
         )
 
-    def update_candidate_strategy(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, num_matches: int):
+    def update_candidate_strategy(self, input_ids: torch.LongTensor, scores: torch.Tensor, num_matches: int):
         """
-        Updates the candidate generation strategy based on the outcomes.
+        Updates the candidate generation strategy based on the outcomes if needed.
 
         Args:
             input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
                 Indices of input sequence tokens in the vocabulary. [What are input IDs?](../glossary#input-ids)
-            scores (`torch.FloatTensor` of shape `(batch_size, candidate_length, config.vocab_size)`):
+            scores (`torch.Tensor` of shape `(batch_size, candidate_length, config.vocab_size)`):
                 Prediction scores of a language modeling head. These can be logits for each vocabulary when not using
                 beam search or log softmax for each vocabulary token when using beam search
             num_matches (`int`):
                 The number of matches between the candidate sequences and the model predictions.
         """
-        raise NotImplementedError(
-            f"{self.__class__} is an abstract class. Only classes inheriting this class can call "
-            "`update_candidate_strategy`."
-        )
+        pass
 
 
 class AssistedCandidateGenerator(CandidateGenerator):
@@ -131,7 +124,7 @@ class AssistedCandidateGenerator(CandidateGenerator):
         # Prepare the kwargs for the assistant model
         assistant_kwargs = {}
         for key, value in model_kwargs.items():  # deepcopy crashes if we attempt to copy encoder outputs with grads
-            if key not in ("encoder_outputs", "past_key_values"):
+            if key not in ("encoder_outputs", "cache"):
                 assistant_kwargs[key] = (
                     value.detach().to(device) if isinstance(value, torch.Tensor) else copy.deepcopy(value)
                 )
@@ -145,11 +138,13 @@ class AssistedCandidateGenerator(CandidateGenerator):
             inputs_tensor, model_input_name, assistant_kwargs = assistant_model._prepare_model_inputs(
                 inputs_tensor, self.assistant_generation_config.bos_token_id, assistant_kwargs
             )
-            assistant_kwargs = assistant_model._prepare_encoder_decoder_kwargs_for_generation(
+            assistant_kwargs = assistant_model._maybe_prepare_encoder_kwargs_for_generation(
                 inputs_tensor, assistant_kwargs, model_input_name, self.assistant_generation_config
             )
         elif "encoder_outputs" in model_kwargs:
             assistant_kwargs["encoder_outputs"] = model_kwargs["encoder_outputs"]
+        elif "mm_encoder_outputs" in model_kwargs:
+            assistant_kwargs["mm_encoder_outputs"] = model_kwargs["mm_encoder_outputs"]
         self.assistant_kwargs = assistant_kwargs
 
         # Prepare assistant model's keys of inputs
@@ -184,6 +179,10 @@ class AssistedCandidateGenerator(CandidateGenerator):
         self.generation_config.min_new_tokens = None
         self.main_model_max_length = self.generation_config.max_length
         self.generation_config.max_length = None
+        # The assistant threads its own cache through `assistant_kwargs`, so it must not ask `generate` to build one.
+        # Compiling the assistant is not worth it either: it is small and its draft length varies between rounds.
+        self.generation_config.cache_implementation = None
+        self.generation_config.compile_config = None
         self.logits_processor = [
             processor for processor in self.logits_processor if not isinstance(processor, MinLengthLogitsProcessor)
         ]
@@ -196,7 +195,11 @@ class AssistedCandidateGenerator(CandidateGenerator):
             self.probs = []
             self.matches = []
 
-    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.FloatTensor]:
+        # This will keep track of the last drafted length and be updated inside `get_candidates` every iteration, to be able to
+        # rollback the Cache inside `_update_past_and_masks` afterwards
+        self._last_ids_length = 0
+
+    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.Tensor]:
         """
         Fetches the candidates to be tried for the current input.
 
@@ -206,7 +209,7 @@ class AssistedCandidateGenerator(CandidateGenerator):
 
         Return:
             `torch.LongTensor` of shape `(batch_size, candidate_length)` containing the candidate sequences to be
-            assessed by the model and a `torch.FloatTensor` of shape `(batch_size, candidate_length,
+            assessed by the model and a `torch.Tensor` of shape `(batch_size, candidate_length,
             vocabulary_size)` containing the logits associated to each candidate.
         """
         input_ids = input_ids.to(self.assistant_model.device)
@@ -219,16 +222,19 @@ class AssistedCandidateGenerator(CandidateGenerator):
         # Generate candidates
         generation_args = self._prepare_generation_args(input_ids, min_new_tokens, max_new_tokens)
         candidate_ids, candidate_logits = self._generate_candidates(generation_args)
+
+        # Keep track of the last drafted length to rollback the Cache
+        self._last_ids_length = candidate_ids.shape[-1]
         return candidate_ids, candidate_logits
 
-    def update_candidate_strategy(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, num_matches: int):
+    def update_candidate_strategy(self, input_ids: torch.LongTensor, scores: torch.Tensor, num_matches: int):
         """
         Updates the candidate generation strategy based on the outcomes.
 
         Args:
             input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
                 Indices of input sequence tokens in the vocabulary. [What are input IDs?](../glossary#input-ids)
-            scores (`torch.FloatTensor` of shape `(batch_size, candidate_length, config.vocab_size)`):
+            scores (`torch.Tensor` of shape `(batch_size, candidate_length, config.vocab_size)`):
                 Prediction scores of a language modeling head. These can be logits for each vocabulary when not using
                 beam search or log softmax for each vocabulary token when using beam search
             num_matches (`int`):
@@ -267,6 +273,8 @@ class AssistedCandidateGenerator(CandidateGenerator):
             if (
                 len(self.probs) > 5 and {0, 1}.issubset(self.matches)
             ):  # require at least 5 samples to calculate the ROC curve and at least one positive and one negative sample
+                from sklearn.metrics import roc_curve
+
                 fpr, tpr, thresholds = roc_curve(self.matches, self.probs)
                 fnr = 1 - tpr
 
@@ -288,17 +296,13 @@ class AssistedCandidateGenerator(CandidateGenerator):
         min_new_tokens = max(min(max_new_tokens, self.main_model_min_length - new_cur_len), 0)
         return min_new_tokens, max_new_tokens
 
-    def _update_past_and_masks(
-        self, input_ids: torch.LongTensor, remove_from_pkv: int = 0, num_added_tokens: int = 1
-    ) -> bool:
+    def _update_past_and_masks(self, input_ids: torch.LongTensor, num_extra_tokens_to_remove: int = 0) -> bool:
         """Update past key values and attention masks for subsequent generation rounds."""
-        has_past_key_values = self.assistant_kwargs.get("past_key_values", None) is not None
-        if has_past_key_values:
-            target_cache_size = input_ids.shape[-1] - 1 - remove_from_pkv - num_added_tokens
-            current_cache_size = self.assistant_kwargs["past_key_values"].get_seq_length()
-            tokens_to_remove = current_cache_size - target_cache_size
+        has_cache = self.assistant_kwargs.get("cache", None) is not None
+        if has_cache:
+            tokens_to_remove = self._last_ids_length - input_ids.shape[-1] + num_extra_tokens_to_remove
             if tokens_to_remove >= 0:
-                self.assistant_kwargs["past_key_values"].crop(-tokens_to_remove)
+                self.assistant_kwargs["cache"].crop(-tokens_to_remove)
             self.assistant_kwargs = _prepare_attention_mask(
                 self.assistant_kwargs, input_ids.shape[-1], self.assistant_model.config.is_encoder_decoder
             )
@@ -307,7 +311,7 @@ class AssistedCandidateGenerator(CandidateGenerator):
             )
             self.assistant_kwargs = _prepare_token_type_ids(self.assistant_kwargs, input_ids.shape[-1])
 
-        return has_past_key_values
+        return has_cache
 
     def _prepare_generation_args(self, input_ids: torch.LongTensor, min_new_tokens: int, max_new_tokens: int) -> dict:
         """Prepare arguments for the generation call."""
@@ -319,10 +323,10 @@ class AssistedCandidateGenerator(CandidateGenerator):
             "logits_processor": self.logits_processor,
         }
 
-    def _generate_candidates(self, generation_args: dict) -> tuple[torch.LongTensor, torch.FloatTensor | None]:
+    def _generate_candidates(self, generation_args: dict) -> tuple[torch.LongTensor, torch.Tensor | None]:
         """Generate candidate sequences using the assistant model."""
         assistant_output = self.assistant_model.generate(**generation_args, **self.assistant_kwargs)
-        self.assistant_kwargs["past_key_values"] = assistant_output.past_key_values
+        self.assistant_kwargs["cache"] = assistant_output.cache
         if (
             is_sklearn_available()
             and self.assistant_generation_config.assistant_confidence_threshold
@@ -336,6 +340,11 @@ class AssistedCandidateGenerator(CandidateGenerator):
         candidate_logits = torch.stack(assistant_output.scores, dim=1)
         candidate_ids = assistant_output.sequences
         return candidate_ids, candidate_logits
+
+    @property
+    def num_drafting_tokens(self):
+        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
+        return self.num_assistant_tokens
 
 
 class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
@@ -499,7 +508,7 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
         dest_ids = destination_tokenizer(text, add_special_tokens=True, return_tensors="pt")["input_ids"]
         return dest_ids.to(input_ids.device)
 
-    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.FloatTensor]:
+    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.Tensor]:
         """
         Fetches the candidates to be tried for the current input.
 
@@ -509,7 +518,7 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
 
         Return:
             `torch.LongTensor` of shape `(batch_size, candidate_length)` containing the candidate sequences to be
-            assessed by the model and a `torch.FloatTensor` of shape `(batch_size, candidate_length,
+            assessed by the model and a `torch.Tensor` of shape `(batch_size, candidate_length,
             vocabulary_size)` containing the logits associated to each candidate.
         """
         max_new_tokens = int(self.num_assistant_tokens)
@@ -517,14 +526,14 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
             return input_ids, None
 
         input_ids = input_ids.to(self.assistant_model.device)
-        remove_from_pkv = 0
+        num_extra_tokens_to_remove = 0
 
-        assistant_input_ids, remove_from_pkv = self._prepare_assistant_input_ids(input_ids)
+        assistant_input_ids, num_extra_tokens_to_remove = self._prepare_assistant_input_ids(input_ids)
         self.prev_assistant_ids = assistant_input_ids
 
         min_new_tokens = max(min(max_new_tokens, self.main_model_min_length - assistant_input_ids.shape[-1]), 0)
 
-        self._update_past_and_masks(assistant_input_ids, remove_from_pkv)
+        self._update_past_and_masks(assistant_input_ids, num_extra_tokens_to_remove)
         generation_args = self._prepare_generation_args(assistant_input_ids, min_new_tokens, max_new_tokens)
         self.assistant_kwargs.pop("attention_mask", None)
         self.assistant_kwargs.pop("position_ids", None)
@@ -534,8 +543,13 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
 
         # Update state
         self.prev_target_ids_len = input_ids.shape[1]
-        self.assistant_kwargs["past_key_values"] = assistant_output.past_key_values
+        self.assistant_kwargs["cache"] = assistant_output.cache
         self.prev_assistant_ids = assistant_output.sequences
+
+        # Keep track of the last drafted length to rollback the Cache
+        self._last_ids_length = (
+            input_ids.shape[-1] if self.prev_target_ids_len >= new_target_ids.shape[1] else new_target_ids.shape[-1]
+        )
 
         if self.prev_target_ids_len >= new_target_ids.shape[1]:
             return input_ids, None
@@ -548,7 +562,7 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
             "source_tokenizer": self.target_tokenizer,
             "destination_tokenizer": self.assistant_tokenizer,
         }
-        remove_from_pkv = 0
+        num_extra_tokens_to_remove = 0
 
         if self.prev_assistant_ids is not None and self.prev_target_ids_len > self.target_lookbehind:
             # input_ids contains all target prompt input ids and some new target input ids
@@ -575,7 +589,7 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
                         assistant_input_ids = assistant_input_ids[:, :-discrepancy_length_diff]
                         assistant_input_ids[:, -discrepancy_only.shape[1] :] = discrepancy_only
 
-                    remove_from_pkv = discrepancy_length
+                    num_extra_tokens_to_remove = discrepancy_length
 
                 if new_tokens_only.shape[1] > 0:
                     assistant_input_ids = torch.cat([assistant_input_ids, new_tokens_only], dim=-1)
@@ -586,7 +600,7 @@ class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
             assistant_input_ids = self.convert_source_tokens_to_target_tokens(input_ids, **convert_kwargs)
             self.prev_target_ids_len = input_ids.shape[1]
 
-        return assistant_input_ids, remove_from_pkv
+        return assistant_input_ids, num_extra_tokens_to_remove
 
     def _process_assistant_outputs(
         self, input_ids: torch.LongTensor, assistant_sequences: torch.LongTensor
@@ -661,13 +675,13 @@ class _MapInputEmbedding(nn.Module):
         self.assistant_overlap_token_ids = assistant_overlap_token_ids
         self.map = False
 
-    def forward(self, input_ids: torch.LongTensor) -> torch.FloatTensor:
+    def forward(self, input_ids: torch.LongTensor) -> torch.Tensor:
         """
         Args:
             input_ids (torch.LongTensor): Tensor of token IDs (batch_size, seq_len).
 
         Returns:
-            torch.FloatTensor: Corresponding input embeddings.
+            torch.Tensor: Corresponding input embeddings.
         """
         if self.map:
             # Get the last item from input_ids
@@ -820,15 +834,13 @@ class AssistantToTargetTranslator:
             transformed_slice = self._assistant_to_target_input_ids[last_candidate_ids]
             return torch.cat((target_input_ids, transformed_slice.unsqueeze(0)), dim=1)
 
-    def get_target_logits(self, assistant_logits: torch.FloatTensor) -> torch.FloatTensor:
+    def get_target_logits(self, assistant_logits: torch.Tensor) -> torch.Tensor:
         """
         Return the target logits that correspond to the assistant logits.
         """
 
         target_shape: tuple[int, ...] = (*assistant_logits.shape[:-1], self.target_vocab_size)
-        target_logits: torch.FloatTensor = torch.full(
-            target_shape, self.FILTER_VALUE, device=self._assistant_model_device
-        )
+        target_logits: torch.Tensor = torch.full(target_shape, self.FILTER_VALUE, device=self._assistant_model_device)
         # Mask for valid indices
         assistant_indices_mask = self._assistant_to_target_input_ids != self.SUPPRESS_TOKEN_ID
         # Exclude invalid indices
@@ -930,7 +942,7 @@ class UniversalSpeculativeDecodingGenerator(AssistedCandidateGeneratorDifferentT
         self._target_seq_len_with_candidates: int = 0
         self._prev_assistant_ids: torch.LongTensor | None = None
 
-    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.FloatTensor]:
+    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.Tensor]:
         """
         Simplified version of get_candidates that uses the translator cache for token conversion.
         """
@@ -941,7 +953,7 @@ class UniversalSpeculativeDecodingGenerator(AssistedCandidateGeneratorDifferentT
         if max_new_tokens == 0:
             return input_ids, None
 
-        self._update_past_and_masks(assistant_input_ids, num_added_tokens=num_added_tokens)
+        self._update_past_and_masks(assistant_input_ids)
         generation_args = self._prepare_generation_args(assistant_input_ids, min_new_tokens, max_new_tokens)
 
         # Ensure scores are returned
@@ -960,9 +972,12 @@ class UniversalSpeculativeDecodingGenerator(AssistedCandidateGeneratorDifferentT
         self._target_seq_len_with_candidates = target_candidate_ids.shape[-1]
         target_candidate_logits = self._atm_translator.get_target_logits(assistant_candidate_logits)
 
+        # Keep track of the last drafted length to rollback the Cache
+        self._last_ids_length = target_candidate_ids.shape[-1]
+
         return target_candidate_ids, target_candidate_logits
 
-    def _update_past_and_masks(self, assistant_input_ids: torch.LongTensor, num_added_tokens: int = 1) -> bool:
+    def _update_past_and_masks(self, assistant_input_ids: torch.LongTensor) -> bool:
         if self._prev_assistant_ids is None:
             # Prepare attention mask for the first generation.
             # For subsequent generations, the attention mask is updated in super()_update_past_and_masks.
@@ -972,7 +987,7 @@ class UniversalSpeculativeDecodingGenerator(AssistedCandidateGeneratorDifferentT
             self.assistant_kwargs = _prepare_position_ids(
                 self.assistant_kwargs, assistant_input_ids.shape[-1], self.assistant_model.config.is_encoder_decoder
             )
-        return super()._update_past_and_masks(assistant_input_ids, num_added_tokens=num_added_tokens)
+        return super()._update_past_and_masks(assistant_input_ids)
 
     def _prepare_assistant_input_ids(self, target_input_ids: torch.LongTensor) -> torch.LongTensor:
         """
@@ -1059,7 +1074,7 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
         if self.max_matching_ngram_size <= 0 or self.num_output_tokens <= 0:
             raise ValueError("Invalid max_matching_ngram_size or num_output_tokens")
 
-    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.FloatTensor]:
+    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.Tensor]:
         """
         Fetches the candidates to be tried for the current input.
 
@@ -1109,7 +1124,7 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
                     #    logits as input.
                     # 3. compare the output logits with the next candidate token. If they are -inf, then the next
                     #    candidate token is forbidden and we don't want to generate it.
-                    if self.logits_processor is not None:
+                    if self.logits_processor:
                         sequence_with_candidate = input_ids
                         fake_input_logits = torch.ones(
                             (bsz, self.vocab_size), device=input_ids.device, dtype=torch.float32
@@ -1154,21 +1169,10 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
         # assisted_generation expects logits as well, but we don't have those here, so returning None
         return candidate_input_ids, None
 
-    def update_candidate_strategy(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, num_matches: int):
-        """
-        Updates the candidate generation strategy based on the outcomes.
-
-        Args:
-            input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-                Indices of input sequence tokens in the vocabulary. [What are input IDs?](../glossary#input-ids)
-            scores (`torch.FloatTensor` of shape `(batch_size, candidate_length, config.vocab_size)`):
-                Prediction scores of a language modeling head. These can be logits for each vocabulary when not using
-                beam search or log softmax for each vocabulary token when using beam search
-            num_matches (`int`):
-                The number of matches between the candidate sequences and the model predictions.
-        """
-        # Currently does nothing
-        return
+    @property
+    def num_drafting_tokens(self):
+        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
+        return self.num_output_tokens
 
 
 class EarlyExitCandidateGenerator(AssistedCandidateGenerator):
@@ -1217,17 +1221,20 @@ class EarlyExitCandidateGenerator(AssistedCandidateGenerator):
         self.assistant_early_exit = self.generation_config.assistant_early_exit
         self.generation_config.assistant_early_exit = None
 
-    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.FloatTensor]:
+    def get_candidates(self, input_ids: torch.LongTensor, **kwargs) -> tuple[torch.LongTensor, torch.Tensor]:
         # Temporarily sets the number of hidden layers to the early exit value
         base_model = getattr(self.assistant_model, self.assistant_model.base_model_prefix)
         original_num_hidden_layers = base_model.config.num_hidden_layers
         base_model.config.num_hidden_layers = self.assistant_early_exit
         candidate_ids, candidate_logits = super().get_candidates(input_ids)
         base_model.config.num_hidden_layers = original_num_hidden_layers
+
+        # Keep track of the last drafted length to rollback the Cache
+        self._last_ids_length = candidate_ids.shape[-1]
         return candidate_ids, candidate_logits
 
 
-class SinglePositionMultiTokenCandidateGenerator(AssistedCandidateGenerator):
+class SinglePositionMultiTokenCandidateGenerator(CandidateGenerator):
     """Candidate generator for predicting multiple draft tokens from a single token position using the MTP method.
 
     The Multi-Token Prediction (MTP) method defines an assisted candidate generator with an assistant model that
@@ -1252,25 +1259,12 @@ class SinglePositionMultiTokenCandidateGenerator(AssistedCandidateGenerator):
     *   **Use cross-attention** to allow Q from the assistant to attend to KV from the main model.
 
     Args:
-        input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`):
-            Indices of input sequence tokens in the vocabulary. [What are input IDs?](../glossary#input-ids)
         assistant_model (`PreTrainedModel`):
             The model to be used for generating candidates. This model should be smaller than the main model.
         target_model_input_embeddings (`torch.nn.Embedding`):
             The input embedding table from main model, used to get the embeddings from the last seen token.
         generation_config (`~generation.GenerationConfig`, *optional*):
             The generation configuration to be used as base parametrization for the generation call.
-        model_kwargs (`dict`):
-            The keyword arguments that will be passed to the main model, and are used as base inputs for the assistant
-            model as well.
-        inputs_tensor (`torch.Tensor`, *optional*):
-            The model input tensor. In encoder-decoder models, this is the encoder input.
-        logits_processor (`LogitsProcessorList`, *optional*):
-            An instance of [`LogitsProcessorList`]. List of instances of class derived from [`LogitsProcessor`]
-            used to modify the prediction scores of the language modeling head applied at each generation step.
-        eos_token_id (`int` or `list[int]` or `torch.Tensor`, *optional*):
-            The token id of the end of sequence token. If not `None`, only the provided values will be used. If None,
-            values will be inferred from the available `generation_config` and `assistant_generation_config`.
     """
 
     requires_model_outputs: bool = True
@@ -1283,14 +1277,10 @@ class SinglePositionMultiTokenCandidateGenerator(AssistedCandidateGenerator):
 
     def __init__(
         self,
-        input_ids: torch.LongTensor,
         assistant_model: "PreTrainedModel",
         target_model_input_embeddings: nn.Embedding,
         generation_config: "GenerationConfig",
-        model_kwargs: dict,
-        inputs_tensor: torch.Tensor | None = None,
-        logits_processor: Optional["LogitsProcessorList"] = None,
-        eos_token_id: int | list[int] | torch.Tensor | None = None,
+        **kwargs,
     ):
         if (
             "Gemma4Assistant" not in assistant_model.__class__.__name__
@@ -1302,29 +1292,14 @@ class SinglePositionMultiTokenCandidateGenerator(AssistedCandidateGenerator):
                 " dictionary. Currently, only the Gemma4AssistantForCausalLM and Gemma4UnifiedAssistantForCausalLM support this."
             )
 
-        super().__init__(input_ids, assistant_model, generation_config, model_kwargs, inputs_tensor, logits_processor)
+        # Prepare the assistant and the embedding
+        self.assistant_model = assistant_model
         self.target_model_input_embeddings = target_model_input_embeddings
 
-        if eos_token_id is None:
-            eos_token_id: set = set()
-
-            if isinstance(self.generation_config.eos_token_id, Iterable):
-                eos_token_id.update(self.generation_config.eos_token_id)
-            elif isinstance(self.generation_config.eos_token_id, int):
-                eos_token_id.add(self.generation_config.eos_token_id)
-
-            if isinstance(self.assistant_generation_config.eos_token_id, Iterable):
-                eos_token_id.update(self.assistant_generation_config.eos_token_id)
-            elif isinstance(self.assistant_generation_config.eos_token_id, int):
-                eos_token_id.add(self.assistant_generation_config.eos_token_id)
-
-            self.eos_token_id = torch.tensor(list(eos_token_id), dtype=torch.long) if eos_token_id else None
-        elif not isinstance(eos_token_id, torch.Tensor):
-            if isinstance(eos_token_id, int):
-                eos_token_id = [eos_token_id]
-            self.eos_token_id = torch.tensor(eos_token_id, dtype=torch.long)
-        else:
-            self.eos_token_id = eos_token_id.long()
+        self.assistant_generation_config = copy.deepcopy(assistant_model.generation_config)
+        self.generation_config = copy.deepcopy(generation_config)
+        self.num_assistant_tokens = self.assistant_generation_config.num_assistant_tokens
+        self.main_model_max_length = self.generation_config.max_length
 
         self.is_main_model_prefill = True
 
@@ -1336,7 +1311,7 @@ class SinglePositionMultiTokenCandidateGenerator(AssistedCandidateGenerator):
         is_first_iteration: bool,
         n_last_matches: int,
         **kwargs,
-    ) -> tuple[torch.LongTensor, torch.FloatTensor | None]:
+    ) -> tuple[torch.LongTensor, torch.Tensor | None]:
         """Generate draft token candidates using the drafter."""
         # This is a trick to skip the first loop of the main model's `_assisted_decoding` method. Since we need the
         # main model's outputs here to get the candidates, we skip the first loop to allow the main model to get the outputs
@@ -1376,7 +1351,6 @@ class SinglePositionMultiTokenCandidateGenerator(AssistedCandidateGenerator):
             last_hidden_state = last_hidden_state[:, n_last_matches : n_last_matches + 1]
         last_token_id = input_ids[:, -1:]
         position_ids = torch.tensor([[input_ids.shape[1] - 1]], dtype=torch.long, device=self.assistant_model.device)
-        sequence_stopped = torch.zeros(input_ids.shape[0], dtype=torch.bool, device=input_ids.device)
 
         # Drafter autoregressive loop
         drafted_logits = []
@@ -1398,26 +1372,8 @@ class SinglePositionMultiTokenCandidateGenerator(AssistedCandidateGenerator):
             last_token_id = outputs.logits.argmax(dim=-1)
             last_hidden_state = outputs.last_hidden_state
 
-            # For stopped sequences, replace drafted tokens with pad and logits with zeros.
-            if sequence_stopped.any():
-                stopped = sequence_stopped.unsqueeze(1)  # (batch, 1) for broadcasting
-                last_token_id = torch.where(stopped, self.generation_config.pad_token_id, last_token_id)
-                drafted_logits.append(
-                    torch.where(stopped.unsqueeze(-1), torch.zeros_like(outputs.logits), outputs.logits)
-                )
-            else:
-                drafted_logits.append(outputs.logits)
-
+            drafted_logits.append(outputs.logits)
             drafted_tokens.append(last_token_id)
-
-            # Update stop status: mark sequences whose latest token is an EOS token.
-            if self.eos_token_id is not None:
-                sequence_stopped = torch.logical_or(
-                    sequence_stopped,
-                    torch.isin(last_token_id.squeeze(1), self.eos_token_id.to(last_token_id.device)),
-                )
-                if sequence_stopped.all():
-                    break
 
         self.is_main_model_prefill = False
 
@@ -1426,8 +1382,13 @@ class SinglePositionMultiTokenCandidateGenerator(AssistedCandidateGenerator):
         candidate_logits = torch.cat(drafted_logits, dim=1)
         return candidate_ids, candidate_logits
 
+    @property
+    def num_drafting_tokens(self):
+        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
+        return self.num_assistant_tokens
 
-class MTPCandidateGenerator(AssistedCandidateGenerator):
+
+class MTPCandidateGenerator(CandidateGenerator):
     requires_model_outputs: bool = True
     # We always need to pass the hidden states from the main model - it will be overriden in the __init__ to capture only the
     # last layer's hidden_states
@@ -1441,7 +1402,7 @@ class MTPCandidateGenerator(AssistedCandidateGenerator):
         logits_processor: Optional["LogitsProcessorList"] = None,
     ):
         from ..cache_utils import MtpCache
-        from ..modeling_layers import MtpModel
+        from ..modeling_layers import MtpLayerHC, MtpModel
 
         self.num_mtp_layers = getattr(main_model.config.get_text_config(), "num_mtp_layers", None)
         if self.num_mtp_layers is None:
@@ -1451,24 +1412,27 @@ class MTPCandidateGenerator(AssistedCandidateGenerator):
             )
 
         # Override to capture only the last main model's layer to save memory
-        last_layer_idx = main_model.config.get_text_config().num_hidden_layers - 1
-        self.model_kwargs_overrides = {"output_hidden_states": [last_layer_idx]}
+        self.model_kwargs_overrides = {"output_hidden_states": -1}
 
         # Heuristic: use the device of the last layer of the main model for the MTP layers
         base_model = main_model.get_decoder()
         self.device = next(x.device for x in base_model.layers[-1].parameters())  # type: ignore
+        # Offloaded layers have parameters on the meta device go the other way around as fallback
+        if self.device.type == "meta":
+            self.device = main_model.device
         self.mtp_model = MtpModel.from_pretrained(main_model, device_map={"": self.device})
+
+        # HC-based mtp layers require the hidden states before the final hyper-connection
+        if isinstance(self.mtp_model.layers[0], MtpLayerHC):
+            self.model_kwargs_overrides["tie_last_hidden_states"] = False
 
         # Create the mtp cache and allow it to keep its past before we crop it
         self.mtp_cache = MtpCache(config=main_model.config.get_mtp_config())
-        self.mtp_cache.activate_past_recording()
+        self.mtp_cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens)
 
         # Save those to know how to decode mtp tokens
         self.do_sample = generation_config.do_sample
         self.logits_processor = logits_processor
-
-        # Same tensor the stopping criteria are built from, so a draft cropped here stops generation
-        self.eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
 
         self.is_main_model_prefill = True
 
@@ -1480,7 +1444,7 @@ class MTPCandidateGenerator(AssistedCandidateGenerator):
         is_first_iteration: bool,
         n_last_matches: int,
         **kwargs,
-    ) -> tuple[torch.LongTensor, torch.FloatTensor | None]:
+    ) -> tuple[torch.LongTensor, torch.Tensor | None]:
         # This is a trick to skip the first loop of the main model's `_assisted_decoding` method. Since we need the
         # main model's outputs here to get the candidates, we skip the first loop to allow the main model to get the outputs
         # (this is because usually `get_candidates` is called first in the main `_assisted_decoding` loop)
@@ -1516,6 +1480,7 @@ class MTPCandidateGenerator(AssistedCandidateGenerator):
                     [self.full_seq_last_hidden_states, last_hidden_states], dim=1
                 )
 
+        mtp_attention_mask = None
         # This is the tricky part: potentially invalidate and recreate the mtp cache for wrong positions if necessary
         # With one layer, or if validating enough tokens, the cache is always correct since the first mtp layer sees the token
         # drafted directly from main model, which is necessarily correct, so we don't need any correction
@@ -1527,16 +1492,20 @@ class MTPCandidateGenerator(AssistedCandidateGenerator):
 
             # We need the last invalidated tokens, as well as the new one in a single passcfor efficiency
             mtp_input_ids = input_ids[:, -num_last_main_model_tokens - self.num_mtp_layers :]
-            mtp_position_ids = model_kwargs["position_ids"][:, -num_last_main_model_tokens - self.num_mtp_layers :]
-            mtp_attention_mask = model_kwargs["attention_mask"][:, -num_last_main_model_tokens - self.num_mtp_layers :]
+            mtp_position_ids = model_kwargs["position_ids"][..., -num_last_main_model_tokens - self.num_mtp_layers :]
+            if model_kwargs.get("attention_mask") is not None:
+                mtp_attention_mask = model_kwargs["attention_mask"][
+                    :, -num_last_main_model_tokens - self.num_mtp_layers :
+                ]
             last_hidden_states = self.full_seq_last_hidden_states[
                 :, -num_last_main_model_tokens - self.num_mtp_layers :, :
             ]
         # If we have a single layer, or validated enough, we can simply pass the new tokens
         else:
             mtp_input_ids = input_ids[:, -num_last_main_model_tokens:]
-            mtp_position_ids = model_kwargs["position_ids"][:, -num_last_main_model_tokens:]
-            mtp_attention_mask = model_kwargs["attention_mask"][:, -num_last_main_model_tokens:]
+            mtp_position_ids = model_kwargs["position_ids"][..., -num_last_main_model_tokens:]
+            if model_kwargs.get("attention_mask") is not None:
+                mtp_attention_mask = model_kwargs["attention_mask"][:, -num_last_main_model_tokens:]
 
         candidate_ids, candidate_logits, _ = self.mtp_model(
             input_ids=mtp_input_ids,
@@ -1553,24 +1522,14 @@ class MTPCandidateGenerator(AssistedCandidateGenerator):
         # Once we arrive here the first time, it's no longer the case
         self.is_main_model_prefill = False
 
-        # Crop the draft after the first EOS, otherwise the target model may accept eos and the rest as valid,
-        # thus not stopping generation after "eos" -- the block is committed before the stopping criteria run,
-        # and they only look at the last committed token. Cropping leaves EOS last, so they fire unchanged.
-        if self.eos_token_id is not None:
-            drafted_tokens = candidate_ids[0]
-            eos_positions = (torch.isin(drafted_tokens, self.eos_token_id.to(drafted_tokens.device))).nonzero()
-            if eos_positions.numel() > 0:
-                num_drafted = eos_positions[0].item() + 1
-                candidate_ids = candidate_ids[:, :num_drafted]
-                candidate_logits = candidate_logits[:, :num_drafted]
-
         # cat everything back together (we need to return the full ids here)
         candidate_ids = torch.cat([input_ids, candidate_ids], dim=-1)
         return candidate_ids, candidate_logits
 
-    def update_candidate_strategy(self, *args, **kwargs):
-        # We never update the strategy
-        return
+    @property
+    def num_drafting_tokens(self):
+        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
+        return self.num_mtp_layers
 
 
 class DFlashTokenCandidateGenerator(CandidateGenerator):
@@ -1615,22 +1574,19 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
 
         # Get the layers used to obtain the intermediate hidden_states from main model, and prepare the diffusion window ids tensor
         self.target_layer_ids = assistant_model.config.target_layer_ids
-        # Override to capture only those specific layers
-        self.model_kwargs_overrides = {"output_hidden_states": self.target_layer_ids}
+        # Override to capture only those specific layers (+1 as the hidden states also include the embeddings)
+        self.model_kwargs_overrides = {"output_hidden_states": [i + 1 for i in self.target_layer_ids]}
         self.block_size = assistant_model.config.block_size
         self.mask_token_id = assistant_model.config.mask_token_id
         self.noise_ids_mask = torch.tensor([self.mask_token_id] * (self.block_size - 1))[None, ...]
 
         # Prepare a cache for the assistant, and activate the past recording
         self.cache = DFlashCache(config=self.assistant_model.config)
-        self.cache.activate_past_recording()
+        self.cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens)
 
         # Save those to allow logits manipulations
         self.do_sample = generation_config.do_sample
         self.logits_processor = logits_processor
-
-        # Same tensor the stopping criteria are built from, so a draft cropped here stops generation
-        self.eos_token_id = getattr(generation_config, "_eos_token_tensor", None)
 
         self.is_main_model_prefill = True
 
@@ -1660,7 +1616,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         is_first_iteration: bool,
         n_last_matches: int,
         **kwargs,
-    ) -> tuple[torch.LongTensor, torch.FloatTensor | None]:
+    ) -> tuple[torch.LongTensor, torch.Tensor | None]:
         """Generate draft token candidates using the drafter."""
         # This is a trick to skip the first loop of the main model's `_assisted_decoding` method. Since we need the
         # main model's outputs here to get the candidates, we skip the first loop to allow the main model to get the outputs
@@ -1682,7 +1638,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         # hidden states of only accepted tokens thus crop out the rest
         context_hidden_states: torch.Tensor = torch.cat(
             [
-                model_outputs.hidden_states[i][:, :num_last_main_model_tokens].to(self.device)
+                model_outputs.hidden_states[i + 1][:, :num_last_main_model_tokens].to(self.device)
                 for i in self.target_layer_ids
             ],
             dim=-1,
@@ -1700,7 +1656,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         # from last position 3 that was processed
         # For `position_ids`, we need only the last token positions, whereas the `attention_mask` should be passed fully (except last "bonus" token)
         position_ids = model_kwargs["position_ids"][:, -num_last_main_model_tokens - 1 : -1]
-        attention_mask = model_kwargs["attention_mask"][:, :-1]
+        attention_mask = model_kwargs["attention_mask"][:, :-1] if model_kwargs["attention_mask"] is not None else None
 
         # Create the new inputs corresponding to only the "noise", or "diffusion window". It's the last bonus token (or "anchor") from
         # the main model, and the noise tokens
@@ -1711,16 +1667,19 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         # that will first be used to populate the assistant kv cache at those positions through the `context_hidden_states`
         noise_position_ids = torch.arange(self.block_size, device=position_ids.device) + position_ids[..., -1:] + 1
         position_ids = torch.cat([position_ids, noise_position_ids], dim=-1)
-        noise_attention_mask = torch.ones(1, self.block_size, device=attention_mask.device, dtype=attention_mask.dtype)
-        attention_mask = torch.cat([attention_mask, noise_attention_mask], dim=-1)
+        if attention_mask is not None:
+            noise_attention_mask = torch.ones(
+                1, self.block_size, device=attention_mask.device, dtype=attention_mask.dtype
+            )
+            attention_mask = torch.cat([attention_mask, noise_attention_mask], dim=-1)
 
         # Get assistant model outputs
         outputs = self.assistant_model(
             noise_embeds=noise_embeds.to(self.device),
             context_hidden_states=context_hidden_states,
             position_ids=position_ids.to(self.device),
-            attention_mask=attention_mask.to(self.device),
-            past_key_values=self.cache,
+            attention_mask=attention_mask.to(self.device) if attention_mask is not None else None,
+            cache=self.cache,
         )
 
         # Once we arrive here the first time, it's no longer the case
@@ -1731,7 +1690,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         ).to(input_ids.device)
 
         # Potentially allow some logits manipulation and sampling - in this case we need to loop over new tokens to correctly apply processors
-        if self.logits_processor is not None:
+        if self.logits_processor:
             candidate_ids = input_ids
             # Upcast for logit manipulations
             candidate_logits = candidate_logits.to(dtype=torch.float32)
@@ -1751,27 +1710,17 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
             if self.do_sample:
                 probs = nn.functional.softmax(candidate_logits, dim=-1, dtype=torch.float32)
                 # Multinomial only works on 2d matrices, and assisted decoding restrict to batch size == 1 anyway
-                candidate_ids = torch.multinomial(probs.squeeze(0), num_samples=1)
+                candidate_ids = torch.multinomial(probs.squeeze(0), num_samples=1).transpose(0, 1)
             else:
                 candidate_ids = candidate_logits.argmax(dim=-1)
             candidate_ids = torch.cat([input_ids, candidate_ids], dim=-1)
 
-        # Crop the draft after the first EOS, otherwise the target model may accept eos and the rest as valid,
-        # thus not stopping generation after "eos" -- the block is committed before the stopping criteria run,
-        # and they only look at the last committed token. Cropping leaves EOS last, so they fire unchanged.
-        if self.eos_token_id is not None:
-            drafted_tokens = candidate_ids[0, input_ids.shape[1] :]
-            eos_positions = (torch.isin(drafted_tokens, self.eos_token_id.to(drafted_tokens.device))).nonzero()
-            if eos_positions.numel() > 0:
-                num_drafted = eos_positions[0].item() + 1
-                candidate_ids = candidate_ids[:, : input_ids.shape[1] + num_drafted]
-                candidate_logits = candidate_logits[:, :num_drafted]
-
         return candidate_ids, candidate_logits
 
-    def update_candidate_strategy(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, num_matches: int):
-        # not used but has to be overriden from an abstract parent
-        return
+    @property
+    def num_drafting_tokens(self):
+        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
+        return self.block_size
 
 
 def _prepare_attention_mask(model_kwargs: dict[str, Any], new_length: int, is_encoder_decoder: bool) -> dict[str, Any]:
@@ -1782,8 +1731,10 @@ def _prepare_attention_mask(model_kwargs: dict[str, Any], new_length: int, is_en
         return model_kwargs
 
     mask = model_kwargs[mask_key]
-    mask_length_diff = new_length - mask.shape[1]
+    if mask is None:
+        return model_kwargs
 
+    mask_length_diff = new_length - mask.shape[1]
     if mask_length_diff < 0:
         model_kwargs[mask_key] = mask[:, :mask_length_diff]
     elif mask_length_diff > 0:
@@ -1821,7 +1772,7 @@ def _prepare_position_ids(model_kwargs: dict[str, Any], new_length: int, is_enco
     position_length_diff = new_length - positions.shape[-1]
 
     if position_length_diff < 0:
-        model_kwargs[position_key] = positions[:, :position_length_diff]
+        model_kwargs[position_key] = positions[..., :position_length_diff]
     elif position_length_diff > 0:
         # Works for 2D and 3D position tensors
         required_dim = [1] * (positions.dim() - 1) + [-1]

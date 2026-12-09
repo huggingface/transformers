@@ -18,11 +18,14 @@ import queue
 import threading
 from abc import abstractmethod
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import timedelta
 from time import perf_counter
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
@@ -30,19 +33,28 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 from ...configuration_utils import PretrainedConfig
 from ...generation.configuration_utils import ContinuousBatchingConfig, GenerationConfig
 from ...utils.generic import is_flash_attention_requested
-from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available
+from ...utils.import_utils import is_flash_attn_2_available, is_flash_attn_3_available, is_torch_greater_or_equal
 from ...utils.logging import logging
 from ..logits_process import LogitsProcessorList
-from .cache import PagedAttentionCache
+from .cache import PagedAttentionCache, hook_cached_tensor_meta
+from .cache_allocators import SLIDING_ATTENTION
 from .cb_logits_processors import ContinuousBatchingLogitsProcessorList
 from .distributed import DistributedHelper
-from .initialization import resolve_continuous_batching_config, update_cb_config_after_cache_creation
+from .initialization import resolve_continuous_batching_config
 from .input_outputs import ContinuousBatchingAsyncIOs, ContinuousBatchingIOs
 from .model_runner import ModelRunner
 from .offloading_manager import OffloadingManager
-from .requests import GenerationOutput, RequestState, RequestStatus, logger
+from .requests import GenerationOutput, RequestState, RequestStatus
 from .scheduler import SCHEDULER_MAPPING, FIFOScheduler, Scheduler
-from .utils import WorkloadHints, drain_queue
+from .utils import (
+    ThreadLocalCounter,
+    WorkloadHints,
+    drain_queue,
+    get_device_and_memory_breakdown,
+    logger,
+    pop_peak_memory,
+    stream_context,
+)
 
 
 """
@@ -63,6 +75,20 @@ memory and time to create, we use an LRU cache with a fixed size to limit memory
 - KV: 8192 tokens (256 blocks at block_size=32) gives reasonable granularity for large caches
 
 All defaults are stored in ContinuousBatchingConfig.resolve_sentinel_values().
+
+There are two kinds of batches:
+- varlen batches, where requests can have any number of query tokens
+- decode batches, where each request has a single query token
+Each kind has its own CUDA graph and compile settings: `use_cuda_graph=(varlen, decode)`, `varlen_compile_config` and
+`decode_compile_config`. The intervals above pad varlen batches, while decode batches pad their number of requests to a
+power of 2, capped at max_requests_per_batch.
+
+The padded sizes form the graph key. It also holds max_length_q, the longest query of a request: num_q_tokens for padded
+varlen batches and 1 for decode batches, so the key keeps the two kinds apart. Batches that use the block table read
+the cache through it and gather no KV, so they are keyed by (num_q_tokens, max_length_q) only. Other batches are keyed
+by (num_q_tokens, max_length_q, max_kv_read, *max_length_k), where max_length_k, the longest key of a request (one per
+attention type), is padded to a power of 2. For now, only decode batches use the block table, when the model and the
+attention kernel support it.
 """
 
 
@@ -137,58 +163,77 @@ class OutputRouter:
 
 class BackgroundThreadStatus:
     """Tracks the status of the background thread locally and in its TP group. The status is an int that can only
-    increase, representing how soon the thread should stop."""
+    increase, representing how soon the thread should stop.
+    Through this object, threads sharing the model can also pause the generation loop. Any number of threads may ask at
+    once, and the loop resumes once they are all done.
+    """
 
+    # Stop statuses, in increasing order of urgency. The local status can only ever increase.
     DONT_STOP = 0
     FLUSH_AND_STOP = 1
     HARD_STOP = 2
     STOPPED = 3
 
     def __init__(self) -> None:
-        self._local_status_lock = threading.Lock()
+        self.fatal_error = None
+        self._condition = threading.Condition()
         self._local_status = self.DONT_STOP
         self._tp_status = self.DONT_STOP
-        self.fatal_error = None
+        self._pauses_requested = 0
+        self._local_pauses_requested = ThreadLocalCounter()
+        self._paused = False
 
     def clear(self) -> None:
-        """Clear the local and TP statuses. This method should ONLY be called by the main thread itself BEFORE starting
-        the background thread."""
-        self._tp_status = self.DONT_STOP
-        with self._local_status_lock:
+        """Clear the statuses and the pause state. This method should ONLY be called by the main thread itself BEFORE
+        starting the background thread."""
+        with self._condition:
+            self._tp_status = self.DONT_STOP
             self._local_status = self.DONT_STOP
-        self.fatal_error = None
+            self.fatal_error = None
+            self._pauses_requested = 0
+            self._local_pauses_requested.value = 0
+            self._paused = False
+            self._condition.notify_all()
+
+    # ---------------------------------------------- STOP STATUS METHODS --------------------------------------------- #
 
     def request_stop(self, status: int, global_rank: int) -> None:
         """Request the background thread to stop. This does not take effect immediately, only after the TP group has
         communicated."""
         if status not in [self.FLUSH_AND_STOP, self.HARD_STOP]:
             raise ValueError(f"Invalid stop status {status} from rank {global_rank}")
-        with self._local_status_lock:
+        with self._condition:
             self._local_status = max(status, self._local_status, self._tp_status)
         logger.info(
             f"Rank {global_rank} requested background thread to stop with {status = }. Now {self._local_status = }"
         )
 
     def record_fatal_error(self, error: Exception) -> None:
-        """Record a fatal error if none has been recorded yet."""
-        if self.fatal_error is not None:
-            logger.error(f"A fatal error was already recorded, ignoring later error: {error}")
-        else:
-            self.fatal_error = error
+        """Record a fatal error if none has been recorded yet. This is called when the thread crashes and the stop
+        status goes to HARD_STOP."""
+        with self._condition:
+            if self.fatal_error is not None:
+                logger.error(f"A fatal error was already recorded, ignoring later error: {error}")
+            else:
+                self.fatal_error = error
+            # If the main thread is waiting for a pause, wake it up since no pause will come (thread just crashed)
+            self._condition.notify_all()
 
     def mark_as_stopped(self) -> None:
-        """Mark the background thread as stopped. This should be called by the main thread when the generation loop
-        finishes."""
-        with self._local_status_lock:
+        """Mark the background thread as stopped. This should be called by the background thread itself when the
+        generation loop finishes, on every exit path."""
+        with self._condition:
             self._local_status = self.STOPPED
+            # If the main thread is waiting for a pause, wake it up since no pause will come (thread just stopped)
+            self._condition.notify_all()
 
     def update_with_tp_status(self, tp_status: int) -> None:
         """Update the local and TP statuses with the new TP status."""
         if tp_status < self._tp_status:
             raise ValueError(f"TP communicated a lower stop status: {tp_status = }, {self._tp_status = }")
         self._tp_status = tp_status
-        # We need to use the lock here because main thread might change the local status after the comm
-        with self._local_status_lock:
+        # We need to use the condition's lock here because main thread might change the local status after the comm
+        with self._condition:
             self._local_status = max(self._local_status, tp_status)
 
     def can_accept_new_requests(self) -> str | None:
@@ -208,6 +253,69 @@ class BackgroundThreadStatus:
     def tp_status(self) -> int:
         """The status last agreed upon by the TP group through a MAX-reduce operation."""
         return self._tp_status
+
+    # ------------------------------------------------ PAUSE METHODS ------------------------------------------------ #
+
+    def _pause_predicate(self) -> bool:
+        """What a thread waiting for a pause blocks on: the loop paused, or it is never going to."""
+        loop_is_done = self._local_status == self.STOPPED or self.fatal_error is not None
+        return self._paused or loop_is_done
+
+    def _drop_pause_request(self) -> None:
+        """Drop a pause request and notifies threads waiting on the condition. Should be called with the condition held."""
+        self._pauses_requested -= 1
+        self._local_pauses_requested.value -= 1
+        if self._pauses_requested == 0:  # the pause ends when all threads have released it, not just the local one
+            self._paused = False
+        self._condition.notify_all()
+
+    def acquire_pause(self, wake_up_loop: threading.Event) -> None:
+        """Called by a thread sharing the model to ask the generation loop to pause. The request is picked up by the
+        loop at its next TP all-reduce, see `is_pause_requested`. Any number of threads may ask at the same time. The
+        thread then waits until the loop is paused, and raises if the loop is gone before waiting is over."""
+        with self._condition:
+            # Request the pause
+            self._pauses_requested += 1
+            self._local_pauses_requested.value += 1
+            # This wakes up the loop if it is waiting for new work (new or cancelled requests)
+            wake_up_loop.set()
+
+            # Wait for the pause, in a try block so we can handle an error that happens while waiting
+            try:
+                self._condition.wait_for(self._pause_predicate)
+            # If an error happens while waiting, we drop the pause request and re-raise the error
+            except BaseException:
+                self._drop_pause_request()
+                raise
+
+            # If the wait_for ended, two possibilities: the loop paused or it is gone. Latter is fatal.
+            if not self._paused:
+                self._drop_pause_request()
+                raise RuntimeError("The generation loop stopped before it could pause.") from self.fatal_error
+
+    def release_pause(self) -> None:
+        """Called by a thread that asked for a pause once it is done with the model. The last one out closes the pause
+        window, letting the generation loop resume."""
+        with self._condition:
+            self._drop_pause_request()
+
+    def is_pause_requested(self, local: bool = False) -> bool:
+        """Whether a thread on this rank asked for a pause and has not released it yet. If the local flag is True, only
+        check the calling thread's counter."""
+        # Local-only check, needs no lock by definition
+        if local:
+            return self._local_pauses_requested.value > 0
+        # Global check, needs to be locked
+        with self._condition:
+            return self._pauses_requested > 0
+
+    def pause_and_wait(self) -> None:
+        """Called by the generation loop to open the pause window. The loop waits here until all threads close the
+        pause window."""
+        with self._condition:
+            self._paused = True
+            self._condition.notify_all()
+            self._condition.wait_for(lambda: not self._paused)
 
 
 # Continuous Batch Processor (Internal Logic)
@@ -252,8 +360,8 @@ class ContinuousBatchProcessor:
         self.config = config
         self.cb_config = continuous_batching_config
         self.logit_processor = logit_processor
-        self.input_queue = input_queue
-        self.cancel_queue = cancel_queue
+        self.input_queue: queue.Queue[RequestState] | None = input_queue
+        self.cancel_queue: queue.Queue[str] | None = cancel_queue
         self.output_router = output_router
         self.background_thread_status = background_thread_status
         self.model_device = model_device
@@ -318,9 +426,8 @@ class ContinuousBatchProcessor:
 
     def __del__(self) -> None:
         self.inputs_and_outputs = None  # clean up CUDA graphs in priority
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if hasattr(device_module := torch.get_device_module(), "empty_cache"):
+            device_module.empty_cache()
 
     def reset(self) -> None:
         """Reset the batch processor for a new generation loop."""
@@ -330,27 +437,56 @@ class ContinuousBatchProcessor:
         self.cache.free_all_requests()
 
     def _update_tp_group_state(self) -> bool:
-        """Communicates with the TP group to get A. the new requests and cancellations from the TP driver, and B. an
-        eventual stop signal from any process in the TP group. Returns True if the TP group is hard-stopping, False
-        otherwise"""
+        """Communicates with the TP group to get A. the new requests and cancellations from the TP driver, and B. a
+        possible stop signal from any process in the TP group. Returns True if the TP group is hard-stopping, False
+        otherwise."""
         # First the TP driver retrieves new requests and cancellations from the queues
         if self.input_queue is not None and self.cancel_queue is not None:
             payload = (drain_queue(self.input_queue), drain_queue(self.cancel_queue))
         else:
             payload = ([], [])
-        # And the size of the payload is inferred (always 0 for non-TP drivers)
-        payload_size = len(payload[0]) + len(payload[1])
 
-        # Cheap 2 ints broadcast of payload size (from rank 0) and requested stop status (all to all)
-        local_requested_status = self.background_thread_status.local_status
-        payload_size, tp_status = self.distributed_helper.tp_all_reduce_state(payload_size, local_requested_status)
+        # Cheap 3 ints broadcast of payload size (from rank 0), requested stop status and requested pause (all to all)
+        payload_size, tp_status, pause_requested = self.distributed_helper.tp_all_reduce_state(
+            payload_size=len(payload[0]) + len(payload[1]),  # always 0 for non-TP drivers
+            stop_status=self.background_thread_status.local_status,
+            pause_requested=self.background_thread_status.is_pause_requested(),
+        )
+
         # Update the local stop status with the new one
         self.background_thread_status.update_with_tp_status(tp_status)
-
         # Exit early if the TP group is hard-stopping
         if self.background_thread_status.tp_status == BackgroundThreadStatus.HARD_STOP:
             return True
-        # Same if there is no payload
+
+        # Pause window: if any thread of the TP group asked for a pause, all ranks wait here until their own threads
+        # are done pausing. Thanks to the barrier (one per rank), all ranks leave the pause at the same time.
+        if pause_requested:
+            # Wait for the work on the compute stream to be done before pausing
+            if self.inputs_and_outputs.compute_stream is not None:
+                self.inputs_and_outputs.compute_stream.synchronize()
+            self.background_thread_status.pause_and_wait()
+            # A thread may have released the cache during the pause, so make sure it is restored before resuming
+            restored_at_same_address = self.cache.restore_memory()  # no-op if there was no release
+            # Under TP, the graphs run collectives, so all ranks drop them together if any rank's cache moved
+            same_address = torch.tensor(restored_at_same_address, dtype=torch.int32)
+            same_address_on_all_ranks = self.distributed_helper.tp_all_reduce_min(same_address, on_cpu=True).item()
+            if not same_address_on_all_ranks and any(self.cb_config.cuda_graph_booleans):
+                self.inputs_and_outputs.clear_graphs()
+                logger.warning_once(
+                    "The KV cache came back at a different address after `pause(release_memory=True)`, so the captured "
+                    "CUDA graphs were dropped and will be captured again. Free the tensors allocated during the pause "
+                    "before it ends, so the cache can take its memory back."
+                )
+            if self.distributed_helper.cpu_comm_group is not None:
+                timeout = self.cb_config.cpu_group_timeout
+                dist.monitored_barrier(  # ty: ignore[possibly-missing-attribute]
+                    group=self.distributed_helper.cpu_comm_group,
+                    timeout=timedelta(seconds=timeout) if timeout is not None else None,
+                    wait_all_ranks=True,
+                )
+
+        # After the pause window is done, we can still exit early if there is no payload
         if payload_size == 0:
             return False
         # Otherwise, distribute the payload of TP rank 0 to all other TP ranks
@@ -360,6 +496,13 @@ class ContinuousBatchProcessor:
         for state in new_states:
             try:
                 self.logit_processor.check_kwargs(state.logit_processor_kwargs)
+                # A request too big for the cache could never be scheduled, so it is denied before it reaches the queue
+                if not self.cache.can_hold_request(len(state.initial_tokens) + 1):
+                    raise ValueError(
+                        f"Request {state.request_id} needs {len(state.initial_tokens) + 1} tokens (prompt and a new "
+                        f"token), but the KV cache holds at most {self.cache.max_single_request_tokens} tokens for a "
+                        "single request."
+                    )
                 self.scheduler.add_waiting_request(state)
             except Exception as e:
                 logger.error(f"Error processing new request: {e}", exc_info=True)
@@ -377,6 +520,9 @@ class ContinuousBatchProcessor:
             state.generated_tokens = []
         # Actual failing of the request
         self.output_router.fail_and_deliver(state, error)
+        # Children not forked yet fail too, otherwise callers waiting for every return sequence would hang
+        for i in range(state.num_children):
+            self.output_router.fail_and_deliver(state.fork(f"{state.request_id}__child#{i}"), error)
 
     def prepare_next_batch(self) -> bool:
         """Prepare tensors and metadata for the next model forward pass. Returns True if there are requests to process,
@@ -395,20 +541,20 @@ class ContinuousBatchProcessor:
             return False
 
         # Schedule the next batch of requests
-        requests_in_batch, use_decode_fast_path, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
-            self.max_batch_tokens, self.cache.num_pages
+        requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
+            self.max_batch_tokens, self.cache.max_tokens_read
         )
 
         # If requests_in_batch is None, it means the cache is full and no requests can be scheduled. We loop over active
         # requests and offload enough so that the remaining ones can all be scheduled. The loop is necessary because of
         # prefix sharing: offloading a fully shared request has 0 impact. Its termination is guaranteed.
         while requests_in_batch is None:
-            # Stop case: no request can be offloaded.
-            if self.offloading_manager.offload_requests() == 0:
+            # Stop case: no request can be offloaded
+            if not self.offloading_manager.offload_requests():
                 raise RuntimeError("No requests can be scheduled and no requests can be offloaded.")
             # Otherwise, the loop has offloaded at least one request, and we try scheduling again.
-            requests_in_batch, use_decode_fast_path, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
-                self.max_batch_tokens, self.cache.num_pages
+            requests_in_batch, use_block_table, num_q_tokens, max_kv_read = self.scheduler.schedule_batch(
+                self.max_batch_tokens, self.cache.max_tokens_read
             )
 
         # If requests_in_batch is an empty list, it means we have no requests to process anymore
@@ -421,21 +567,15 @@ class ContinuousBatchProcessor:
         # Restore any CPU-offloaded requests that were just scheduled
         self.offloading_manager.restore_scheduled_requests(requests_in_batch)
 
-        # Otherwise, we can continue with the non-empty batch and log in the dimensions before padding
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                f"Scheduled: {len(requests_in_batch)}, Waiting: {len(self.scheduler.waiting_requests)}, "
-                f"Active: {len(self.scheduler.active_requests)}. cum Q: {num_q_tokens}. "
-                f"cum KV: {max_kv_read}, free blocks: {self.cache.get_num_free_blocks()}"
-            )
-
         # If inputs are static sized, eg. for compile, we find the padded sizes of the queries and keys/values
-        num_q_tokens, max_kv_read = self.model_runner.maybe_pad_inputs(num_q_tokens, max_kv_read, use_decode_fast_path)
+        num_q_tokens, max_kv_read = self.model_runner.maybe_pad_inputs(
+            num_q_tokens, max_kv_read, len(requests_in_batch), use_block_table
+        )
 
         self.inputs_and_outputs.prepare_batch_tensors(
             requests_in_batch=requests_in_batch,
             logits_processors=self.logit_processor,
-            use_decode_fast_path=use_decode_fast_path,
+            use_block_table=use_block_table,
             num_q_tokens=num_q_tokens,
             max_kv_read=max_kv_read,
             use_padding=self.model_runner.pad_inputs,
@@ -449,8 +589,8 @@ class ContinuousBatchProcessor:
         pending_outputs = []
         for future_state in requests_in_batch:
             state = future_state.state
-            # Early return if the request was finished or offloaded between scheduling and update (async mode)
-            if state.status in (RequestStatus.FINISHED, RequestStatus.PENDING):
+            # Early return if the request was finished, failed or offloaded between scheduling and update (async mode)
+            if state.status in (RequestStatus.FINISHED, RequestStatus.FAILED, RequestStatus.PENDING):
                 if self.use_async_batching:
                     # Skip this request, but still consume its token from new_tokens if it had one
                     if future_state.has_new_token:
@@ -469,55 +609,63 @@ class ContinuousBatchProcessor:
 
                 # Update the request and stop if it is complete
                 is_finished = state.update_and_check_completion(token, logprob)
-                # We mark the completed blocks as such
-                self.cache.mark_shareable_blocks_as_complete(state, future_state.complete_blocks)
+                # Register the hashes of the blocks completed in this forward pass (before the request may finish)
+                self.cache.mark_complete_blocks(state, future_state.complete_blocks)
+
+                # If the request is finished, we can schedule new requests again
                 if is_finished:
                     self.scheduler.finish_request(state.request_id)
                     self.scheduler.block_new_requests = False
+                # If the next token can't fit in the cache even if the request is alone, fail it. The current length
+                # counts the tokens in flight, so this check holds in async mode too.
+                elif not self.cache.can_hold_request(state.current_len() + 1):
+                    # TODO: in async mode, the token in flight may be an EOS or the last one allowed by max_new_tokens,
+                    # which would end the request instead
+                    error = RuntimeError(
+                        f"Request {state.request_id} filled the KV cache before its end or max_new_tokens: it needs "
+                        f"{state.current_len() + 1} tokens, but the KV cache holds at most "
+                        f"{self.cache.max_single_request_tokens} tokens for a single request."
+                    )
+                    self._handle_request_error(error, state)
+                    self.scheduler.finish_request(state.request_id)
+                    self.scheduler.block_new_requests = False
+                    continue  # no need to add to pending outputs because _handle_request_error takes care of it
+
                 if state.streaming or state.status == RequestStatus.FINISHED:
                     pending_outputs.append(state.to_generation_output())
             #  Otherwise, the request is still prefilling, but the prefill has been split
             elif state.status == RequestStatus.PREFILLING:
-                self.cache.mark_shareable_blocks_as_complete(state, future_state.complete_blocks)
+                self.cache.mark_complete_blocks(state, future_state.complete_blocks)
 
         if pending_outputs:
             self.output_router.deliver_batch(pending_outputs)
 
-        # If some requests need to be forked, we do it now
-        copy_source, copy_destination = [], []
-        while self.scheduler._requests_to_fork:
-            # Get the number of children and reset it so it's not forked again
-            state_to_fork = self.scheduler._requests_to_fork.pop()
-            num_children = state_to_fork.num_children
-            state_to_fork.num_children = 0
-            new_request_ids = [f"{state_to_fork.request_id}__child#{i}" for i in range(num_children)]
-            # If there are not enough free blocks, some children are created as new pending requests rather than forked
-            num_to_fork = min(num_children, self.cache.compute_max_num_forks(state_to_fork.request_id))
-            num_to_schedule = num_children - num_to_fork
-            for _ in range(num_to_schedule):
-                new_request_id = new_request_ids.pop()
-                child_state = state_to_fork.create_equivalent_initial_request()
-                child_state.request_id = new_request_id
-                self.scheduler.add_waiting_request(child_state)
-            # Early stop if no forks can be done
-            if num_to_fork == 0:
-                continue
-            # Create the new request and add them to the scheduler
-            for new_request_id in new_request_ids:
-                self.scheduler.active_requests[new_request_id] = state_to_fork.fork(new_request_id)
-            # Fork the cache
-            copy_src, copy_dst = self.cache.fork_request(state_to_fork.request_id, new_request_ids)
-            copy_source.extend(copy_src)
-            copy_destination.extend(copy_dst)
+        # If some requests need to be forked, we do it now. The block copies run on the compute stream so they cannot
+        # race with the in-flight forward when async batching is used.
+        if self.scheduler._requests_to_fork:
+            self.cache.pool.try_to_free_sectors()  # once to maximize the nb of free sectors available for the forks
 
-        # The copy induced by the fork is done in one go (if it's even needed)
-        if copy_source:
-            # FIXME: this will avoid any race condition, but it can cause issue when using async batching with a sliding
-            # window model. Fix will be fixed in a PR in the near future (tempfix, v5.3)
-            compute_stream = self.inputs_and_outputs.compute_stream
-            maybe_stream = torch.cuda.stream(compute_stream) if compute_stream is not None else nullcontext()
-            with maybe_stream:
-                self.cache.copy_cache(copy_source, copy_destination)
+            # Loop over the requests to fork and accumulate the block copies to do
+            fork_src_and_dst = {name: ([], []) for name in self.cache.cache_allocators}
+            while self.scheduler._requests_to_fork:
+                # Get the number of children and reset it so the request is not forked again
+                state_to_fork = self.scheduler._requests_to_fork.pop()
+                num_children = state_to_fork.num_children
+                state_to_fork.num_children = 0
+                new_request_ids = [f"{state_to_fork.request_id}__child#{i}" for i in range(num_children)]
+                # Fork the cache of as many children as it can hold and register them as active requests
+                forked_ids = self.cache.prepare_fork_request(state_to_fork, new_request_ids, fork_src_and_dst)
+                for new_request_id in forked_ids:
+                    self.scheduler.active_requests[new_request_id] = state_to_fork.fork(new_request_id)
+                # Children that did not fit become new pending requests instead, prefilled from scratch
+                for new_request_id in new_request_ids[len(forked_ids) :]:
+                    child_state = state_to_fork.create_equivalent_initial_request()
+                    child_state.request_id = new_request_id
+                    self.scheduler.add_waiting_request(child_state)
+
+            # Actually perform the block copies
+            with stream_context(self.inputs_and_outputs.compute_stream):
+                self.cache.perform_cache_copy(fork_src_and_dst)
 
     def has_pending_requests(self) -> bool:
         """Check if there are any active or waiting requests."""
@@ -555,8 +703,10 @@ class ContinuousBatchProcessor:
         batch_data = self.inputs_and_outputs.get_model_kwargs(use_padding=self.model_runner.pad_inputs)
 
         # This takes care of the forward pass, logits processing, and sampling. After this returns, the compute is
-        # scheduled on the device's compute stream, but may not have finished yet.
-        self.model_runner.compute_batch(model, batch_data)
+        # scheduled on the device's compute stream, but may not have finished yet. A batch with no query token, eg. a
+        # request waiting to be forked, has nothing to compute: it only goes through the step to get updated.
+        if batch_data["max_length_q"] > 0:
+            self.model_runner.compute_batch(model, batch_data)
 
         # This initiates the transfer of the outputs to the host. It is blocking in sync mode and non-blocking in async
         # mode.
@@ -564,8 +714,8 @@ class ContinuousBatchProcessor:
 
     @torch.no_grad()
     def warmup(self, model: nn.Module) -> None:
-        """Pre-capture CUDA graphs (or trigger compile warmup) for varlen and decode paths. In async mode, both IO
-        pairs are warmed up since each has its own graph buffer and static tensors. The varlen path is warmed up at
+        """Pre-capture CUDA graphs (or trigger compile warmup) for varlen and decode batches. In async mode, both IO
+        pairs are warmed up since each has its own graph buffer and static tensors. Varlen batches are warmed up at
         the largest possible `(q, kv)` sizes so subsequent captures fit inside it without growing the pool."""
         self.model_runner.warmup(model)
 
@@ -596,11 +746,11 @@ class ContinuousBatchingManager:
             workload_hints: Workload hints for the continuous batching initialization (optional)
         """
         # Accumulators for request handling
-        self.input_queue = queue.Queue(maxsize=continuous_batching_config.max_queue_size)
+        self.input_queue: queue.Queue[RequestState] = queue.Queue(maxsize=continuous_batching_config.max_queue_size)
         self.cancel_queue: queue.Queue[str] = queue.Queue()
         self._request_counter = 0
         self._request_lock = threading.Lock()
-        self._has_new_requests = threading.Event()
+        self._wake_up_loop = threading.Event()
 
         # Processor-related attributes
         self.background_thread_status = BackgroundThreadStatus()
@@ -613,7 +763,7 @@ class ContinuousBatchingManager:
 
         # Model-related attributes
         self._original_attn_impl = None  # needs to be set before the model is switched to paged attention
-        self.switch_to_cb_friendly_attn(model)
+        self.switch_to_cb_friendly_attn(model, continuous_batching_config.auto_switch_to_flash)
         self.model = model.eval()
 
         # Generation config related attributes
@@ -625,6 +775,7 @@ class ContinuousBatchingManager:
         self.distributed_helper = DistributedHelper(
             device_mesh=getattr(self.model, "_device_mesh", None),
             cpu_group_timeout=continuous_batching_config.cpu_group_timeout,
+            tp_plan=getattr(self.model, "tp_plan", {}),
         )
         self.is_tp_driver = self.distributed_helper.is_tp_driver
         # If TP is on, check if NCCL graph mixing is disabled (helps with performance)
@@ -643,50 +794,74 @@ class ContinuousBatchingManager:
             config=self.model.config.get_text_config(),
             cb_config=continuous_batching_config,
             workload_hints=workload_hints,
-            has_logit_processors=self.logit_processor.do_processing,
+            device=model.device,
         )
         # This is an approximation until the cache is created: it will infer the correct value in cache.__init__
         self._use_prefix_sharing = self.continuous_batching_config.allow_block_sharing
+        # The activations of a batch measured by the sizing probe, kept for the caches re-created with the same size
+        self._activation_sizes: tuple[float, ...] | None = None
 
-    def switch_to_cb_friendly_attn(self, model: ProtoPretrainedModel) -> None:
-        """Switch the attn implementation to one that is CB friendly: try to find a flash implementation if flash is
-        requested and, in any cases, switch to a paged implementation."""
+        # For MPS, warn if the torch version is old enough to cause performance issues
+        if self.model.device.type == "mps" and not is_torch_greater_or_equal("2.14", accept_dev=True):
+            logger.warning(
+                f"Continuous batching on MPS with torch {torch.__version__} is slow and memory-hungry (cache reads "
+                "and memory allocation are much slower than on torch >= 2.14). For correct performance, please upgrade "
+                "to torch >= 2.14."
+            )
+
+    def switch_to_cb_friendly_attn(self, model: ProtoPretrainedModel, auto_switch_to_flash: bool = True) -> None:
+        """Switch the attn implementation to one that is CB compatible. If auto_switch_to_flash is True, and the attn
+        implementation is SDPA or eager, also switch to flash if it is supported and available."""
         # The self._original_attn_impl is set only if the attn implementation is changed (makes this fn idempotent)
         original_attn_impl = model.config._attn_implementation
         target_implem = original_attn_impl
 
         # Check if flash attention is supported and available
         is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
-        is_paged = "paged|" in target_implem
-        if not is_flash and not is_paged and model._supports_flash_attn:
+        is_paged = target_implem == "paged|eager"
+        # Flash attention only runs in half precision: a model in another dtype (e.g. float32) is not switched
+        is_half_precision = model.dtype in (torch.float16, torch.bfloat16)
+        if not is_flash and not is_paged and is_half_precision and model._supports_flash_attn and auto_switch_to_flash:
             # Try to use FA3, then FA2, then give up. Both regular package or kernels is fine.
             if is_flash_attn_3_available(kernels_fallback_ok=True):
                 version = 3
             elif is_flash_attn_2_available(kernels_fallback_ok=True):
                 version = 2
+            # TODO: add FA4 to this list
             else:
                 version = None
             # Change and warn
             msg = "Continuous batching is much better when using flash attention."
             if version is not None:
-                target_implem = f"flash_attention_{version}"  # no "paged|" prefix here to enter the branch below
+                target_implem = f"flash_attention_{version}"
                 logger.warning(
-                    f"{msg} Switching from {original_attn_impl} to {target_implem}. "
-                    "If you need to use eager or sdpa, use paged|eager or paged|sdpa as the `attn_implementation`."
+                    f"{msg} Switching from {original_attn_impl} to {target_implem}. If you need to use eager or sdpa, "
+                    "set `auto_switch_to_flash=False` in the continuous batching config."
                 )
             else:
                 logger.info(f"{msg} Consider using a flash `attn_implementation` when loading the model.")
 
-        # Switch to a paged implementation (always entered if conversion to flash happened)
-        if "paged|" not in target_implem:
-            model.set_attn_implementation(f"paged|{target_implem}")
+        # If the implementation is still eager, switch to paged|eager to avoid a crash
+        target_implem = "paged|eager" if target_implem == "eager" else target_implem
+
+        # Check the implementation is valid for CB
+        is_flash = is_flash_attention_requested(requested_attention_implementation=target_implem)
+        if not (target_implem in ["paged|eager", "sdpa"] or is_flash):
+            raise ValueError(
+                f"Implementation {target_implem} is not supported for continuous batching. Use 'paged|eager', 'sdpa' "
+                "or a flash implementation instead."
+            )
+
+        # If the target implementation is different from the original, set it and save the original
+        if target_implem != original_attn_impl:
+            model.set_attn_implementation(target_implem)
             self._original_attn_impl = original_attn_impl
 
     def warmup(self) -> None:
-        """Pre-capture CUDA graphs for varlen and decode paths by running dummy batches. Initializes the batch
+        """Pre-capture CUDA graphs for varlen and decode batches by running dummy batches. Initializes the batch
         processor if not already done."""
         if self.batch_processor is None:
-            self.batch_processor = self._create_batch_processor()
+            self.batch_processor = self._get_batch_processor()
         self.batch_processor.warmup(self.model)
         self.warmed_up = True
 
@@ -702,7 +877,11 @@ class ContinuousBatchingManager:
             logger.warning("Manager thread is already running.")
             return None
         self.background_thread_status.clear()
-        self._generation_thread = threading.Thread(target=self._run_generation_loop)
+        # Inference mode is thread-local: run the generation loop with the same inference mode as the caller
+        use_inference_mode = torch.is_inference_mode_enabled()
+        self._generation_thread = threading.Thread(
+            target=self._run_generation_loop, kwargs={"use_inference_mode": use_inference_mode}
+        )
         self._generation_thread.start()
 
     def stop(
@@ -729,6 +908,14 @@ class ContinuousBatchingManager:
             logger.warning(msg)
             return None
 
+        # Stopping and pausing are conflicting operations: a thread inside a pause cannot stop the manager, because that
+        # would deadlock (pause waits for the stop to complete, stop hangs because the loop is paused)
+        if self.background_thread_status.is_pause_requested(local=True):
+            raise RuntimeError(
+                "Cannot stop the manager from inside a pause: the generation loop is paused and cannot exit, so "
+                "this would wait forever. Leave the `pause` context before calling `stop`."
+            )
+
         # Signal the background thread to stop
         stop_trigger_time = perf_counter()
         stop_status = BackgroundThreadStatus.HARD_STOP if hard_stop else BackgroundThreadStatus.FLUSH_AND_STOP
@@ -743,7 +930,7 @@ class ContinuousBatchingManager:
         # Otherwise, we keep the batch processor and cache the manager as a model attribute
         else:
             logger.info("Continuous batching manager will be kept for next session.")
-            self.model._cached_continuous_batching_manager = self
+            self.model._cached_continuous_batching_manager = self  # type: ignore
 
         # Restore the original attention implementation
         if self._original_attn_impl is not None:
@@ -752,8 +939,8 @@ class ContinuousBatchingManager:
 
         # In all cases, a little cleanup is good
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if hasattr(device_module := torch.get_device_module(), "empty_cache"):
+            device_module.empty_cache()
 
     def join(self, stop_trigger_time: float, timeout: float | None = None) -> None:
         """Wait for the background thread to finish. Wait can be capped using the timeout argument (in seconds)."""
@@ -776,6 +963,35 @@ class ContinuousBatchingManager:
         if self.is_running():
             self.stop(block=True, keep_for_next_session=False)
         self.distributed_helper.destroy_cpu_comm_group()
+
+    @contextmanager
+    def pause(self, release_memory: bool = False) -> Generator[int | None]:
+        """A context manager that pauses the generation loop, so the calling thread can use the model, typically to
+        update it in place. The thread only enters this context once the loop is paused, and the loop resumes on exit,
+        keeping its cache and its in-flight requests: nothing is drained and no request is lost.
+        Several threads may hold the pause at the same time, and the loop resumes once the last one leaves.
+        If TP is on, all ranks must enter this context, otherwise other ranks will hang forever.
+        If `release_memory` is True, the KV cache is offloaded to host and the device memory is freed. When the
+        generation loop resumes, it copies it back to the device (captured graphs are dropped and captured again if the
+        cache comes back at a different address). The host-side buffer is kept alive for future releases.
+        If `release_memory` is True, this yields the number of bytes released by this thread, or 0 if the cache was
+        already released. If `release_memory` is False, this yields None.
+        """
+        # Error out if the caller asks for a pause while no generation loop is running
+        if not self.is_running():
+            raise RuntimeError("Cannot pause generation while no generation loop is running.")
+
+        self.background_thread_status.acquire_pause(self._wake_up_loop)
+        try:
+            released_bytes = None
+            if release_memory:
+                # Make sure the batch processor is still there
+                if self.batch_processor is None:
+                    raise RuntimeError("Cannot release the KV cache: the manager was stopped during the pause.")
+                released_bytes = self.batch_processor.cache.release_memory()
+            yield released_bytes
+        finally:
+            self.background_thread_status.release_pause()
 
     # ---------------------------- REQUEST SUBMISSION, CANCELLATION AND RETRIEVAL METHODS ---------------------------- #
 
@@ -834,7 +1050,7 @@ class ContinuousBatchingManager:
 
         # Use block=True with timeout to handle backpressure if queue is full
         self.input_queue.put(state, block=True, timeout=10)
-        self._has_new_requests.set()
+        self._wake_up_loop.set()
         return request_id
 
     def add_requests(
@@ -877,7 +1093,7 @@ class ContinuousBatchingManager:
         driver processes interact with the manager."""
         if self.is_tp_driver:
             self.cancel_queue.put(request_id)
-            self._has_new_requests.set()
+            self._wake_up_loop.set()
 
     # TODO (remi-or) : handle benchmarking properly when updating / fixing the requeue logic
     # TODO (remi-or) : this NEEDS to get fixed in a future PR -- it's quite wasteful
@@ -967,54 +1183,56 @@ class ContinuousBatchingManager:
             return False
         # Otherwise, we wait for new requests and retry
         else:
-            self._has_new_requests.wait(timeout=0.1)  # wait for new requests instead of busy-spinning.
-            self._has_new_requests.clear()
+            self._wake_up_loop.wait(timeout=0.1)  # wait for new requests instead of busy-spinning.
+            self._wake_up_loop.clear()
             return True
 
-    @torch.no_grad()
-    def _run_generation_loop(self) -> None:
-        """Main processing loop running in the background thread."""
+    def _run_generation_loop(self, use_inference_mode: bool) -> None:
+        """Main processing loop running in the background thread, in the caller's inference mode."""
         batch_processor = None
+        torch_cm = torch.inference_mode if use_inference_mode else torch.no_grad
 
-        # Everything is inside this try / except / finally block so we can handle critical errors gracefully
-        try:
-            # Scope the device for the generation loop (thread-scoped)
-            if self.model.device.type == "cuda" and self.model.device.index is not None:
-                torch.cuda.set_device(self.model.device)
+        with torch_cm():
+            # Everything is inside this try / except / finally block so we can handle critical errors gracefully
+            try:
+                # Scope the device for the generation loop (thread-scoped)
+                if self.model.device.type == "cuda" and self.model.device.index is not None:
+                    torch.cuda.set_device(self.model.device)
 
-            # Start the generation loop
-            batch_processor = self._create_batch_processor()
-            self.batch_processor = batch_processor  # register the batch processor for main thread access
-            self.current_batch = 0
+                # Start the generation loop
+                batch_processor = self._get_batch_processor()
+                self.batch_processor = batch_processor  # register the batch processor for main thread access
+                self.current_batch = 0
 
-            # If using the async API, we bootstrap the first batch w/out update
-            if batch_processor.use_async_batching:
-                while self._generation_loop_body(batch_processor, bootstrapping=True):
+                # If using the async API, we bootstrap the first batch w/out update
+                if batch_processor.use_async_batching:
+                    while self._generation_loop_body(batch_processor, bootstrapping=True):
+                        pass
+
+                # The loop continues until a stop signal has been broadcasted in the TP group
+                while self._generation_loop_body(batch_processor, bootstrapping=False):
                     pass
 
-            # The loop continues until a stop signal has been broadcasted in the TP group
-            while self._generation_loop_body(batch_processor, bootstrapping=False):
-                pass
+                # In async mode, the last batch's results are still in flight: switch to the right IO pair and process
+                # them. Also happens for a hard stop, since the results are already available on the device
+                if isinstance(batch_processor.inputs_and_outputs, ContinuousBatchingAsyncIOs):
+                    async_ios = batch_processor.inputs_and_outputs
+                    async_ios.current_pair = 1 - async_ios.current_pair
+                    batch_processor.update_batch()
 
-            # In async mode, the last batch's results are still in flight: switch to the right IO pair and process them
-            # Also happens for a hard stop, since the results are already available on the device
-            if isinstance(batch_processor.inputs_and_outputs, ContinuousBatchingAsyncIOs):
-                batch_processor.inputs_and_outputs.current_pair = 1 - batch_processor.inputs_and_outputs.current_pair
-                batch_processor.update_batch()
+                # This should be a no-op unless a user asked for a hard stop
+                error = RuntimeError(
+                    f"Generation loop finished before this request completed w/ {self.background_thread_status.tp_status = }"
+                )
+                self._fail_all_remaining_requests(error, batch_processor)
 
-            # This should be a no-op unless a user asked for a hard stop
-            error = RuntimeError(
-                f"Generation loop finished before this request completed w/ {self.background_thread_status.tp_status = }"
-            )
-            self._fail_all_remaining_requests(error, batch_processor)
-
-        # All exceptions are caught here so we can shut down the thread and TP group as gracefully as possible
-        except Exception as e:
-            logger.error(f"Error in generation loop: {e}", exc_info=True)
-            self._handle_critical_error(e, batch_processor)
-        finally:
-            self.background_thread_status.mark_as_stopped()
-            logger.info("Generation loop finished and background thread exited successfully.")
+            # All exceptions are caught here so we can shut down the thread and TP group as gracefully as possible
+            except Exception as e:
+                logger.error(f"Error in generation loop: {e}", exc_info=True)
+                self._handle_critical_error(e, batch_processor)
+            finally:
+                self.background_thread_status.mark_as_stopped()
+                logger.info("Generation loop finished and background thread exited successfully.")
 
     def _generation_step(self) -> None:
         """Perform a single generation step. This is mostly cuda graphed"""
@@ -1022,7 +1240,7 @@ class ContinuousBatchingManager:
             raise RuntimeError("Tried to perform a generation step before the batch processor was initialized.")
         self.batch_processor._generation_step(self.model)
 
-    def _create_batch_processor(self) -> ContinuousBatchProcessor:
+    def _get_batch_processor(self) -> ContinuousBatchProcessor:
         """Create a new batch processor. If an already initialized batch processor exists, it is reset and returned."""
         # Early return if a batch processor exists already
         batch_processor = getattr(self, "batch_processor", None)
@@ -1030,48 +1248,68 @@ class ContinuousBatchingManager:
             batch_processor.reset()
             return batch_processor
 
-        # Create the PagedAttentionCache
+        # Run a forward pass to get the shapes of the tensors each layer caches
+        cached_tensor_meta = hook_cached_tensor_meta(self.model, num_tokens=16)
+
+        # Unless the size of the cache is set, measure the memory a batch needs and fill the rest with cache
+        if self.continuous_batching_config.num_sectors is None and self.continuous_batching_config.num_blocks is None:
+            # TODO: each non-persistent manager runs the probe again. The measured sizes depend on the model + config,
+            # not on free memory, so we could keep them on the model and only recompute the number of sectors.
+            num_sectors = self._run_probe_and_infer_num_sectors(cached_tensor_meta)
+
+            # TP ranks must align to the minimal number of sectors across the group to stay in sync
+            if self.distributed_helper.tp_size > 1:
+                sync = torch.tensor([num_sectors], device=self.model.device, dtype=torch.int64)
+                self.distributed_helper.tp_all_reduce_min(sync)
+                num_sectors = int(sync.item())
+            self.continuous_batching_config.num_sectors = num_sectors
+
+        batch_processor = self._build_cache_and_batch_processor(cached_tensor_meta, self.continuous_batching_config)
+        # Before any graph is captured, reserve the memory the sizing planned for their activations
+        if self._activation_sizes is not None:
+            batch_processor.model_runner.reserve_graph_pool(*self._activation_sizes)
+        # Memoize the size of the cache in the config, so a re-created cache gets the same size
+        self.continuous_batching_config.num_sectors = batch_processor.cache.num_sectors
+        # Update the approximation now that we know if there is prefix sharing
+        self._use_prefix_sharing = batch_processor.cache.use_prefix_sharing
+        return batch_processor
+
+    def _build_cache_and_batch_processor(
+        self,
+        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        continuous_batching_config: ContinuousBatchingConfig,
+    ) -> ContinuousBatchProcessor:
+        """Builds a batch processor with its cache and scheduler."""
         paged_attention_cache = PagedAttentionCache(
             config=self.model.config.get_text_config(),
-            continuous_batching_config=self.continuous_batching_config,
+            continuous_batching_config=continuous_batching_config,
             device=self.model.device,
-            distributed_helper=self.distributed_helper,
-            tp_plan=getattr(self.model, "tp_plan", {}),
+            cached_tensor_meta=cached_tensor_meta,
             dtype=self.model.dtype,
         )
-        # Update the approximation now that we know if there is prefix sharing
-        self._use_prefix_sharing = paged_attention_cache.use_prefix_sharing
-        # And update continuous batching config now that we have concrete values
-        update_cb_config_after_cache_creation(
-            cb_config=self.continuous_batching_config,
-            num_blocks=paged_attention_cache.num_blocks,
-            max_batch_tokens=paged_attention_cache.max_batch_tokens,
-            use_prefix_sharing=self._use_prefix_sharing,
-        )
 
-        # Disable the decode path if the model has sliding window attention (TODO)
-        if paged_attention_cache.num_sliding_attention_groups > 0:
-            self.continuous_batching_config.max_blocks_per_request = 0
+        # Disable the block table if the model has sliding window attention (TODO)
+        if SLIDING_ATTENTION in paged_attention_cache.cache_allocators:
+            continuous_batching_config.max_blocks_per_request = 0
 
         # Retrieve the scheduler class
-        scheduler_type = self.continuous_batching_config.scheduler_type
-        scheduler_cls = SCHEDULER_MAPPING.get(scheduler_type, None)
+        scheduler_cls = SCHEDULER_MAPPING.get(continuous_batching_config.scheduler_type, None)
         if scheduler_cls is None:
-            logger.warning(f"Scheduler '{scheduler_type}' not found. Defaulting to FIFO.")
+            logger.warning(f"Scheduler '{continuous_batching_config.scheduler_type}' not found. Defaulting to FIFO.")
             scheduler_cls = FIFOScheduler
         # Instantiate the actual scheduler
         scheduler = scheduler_cls(
             cache=paged_attention_cache,
-            safety_margin=self.continuous_batching_config.safety_margin,
-            max_requests_per_batch=self.continuous_batching_config.max_requests_per_batch,
+            safety_margin=continuous_batching_config.safety_margin,
+            max_requests_per_batch=continuous_batching_config.max_requests_per_batch,
         )
 
         # Create the batch processor
-        batch_processor = ContinuousBatchProcessor(
+        return ContinuousBatchProcessor(
             cache=paged_attention_cache,
             config=self.model.config.get_text_config(),
             generation_config=self.generation_config,
-            continuous_batching_config=self.continuous_batching_config,
+            continuous_batching_config=continuous_batching_config,
             logit_processor=self.logit_processor,
             input_queue=self.input_queue if self.is_tp_driver else None,
             cancel_queue=self.cancel_queue if self.is_tp_driver else None,
@@ -1082,21 +1320,82 @@ class ContinuousBatchingManager:
             scheduler=scheduler,
             distributed_helper=self.distributed_helper,
         )
-        return batch_processor
+
+    def _run_probe_and_infer_num_sectors(
+        self, cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]]
+    ) -> int:
+        """Infers how many cache sectors fit in memory. To do that with real values, this function creates a temporary
+        batch processor with a small cache and measures the memory cost of a batch. On devices that do not track peak
+        memory (MPS, CPU) activations are not measured so CB relies on the margin left by `max_memory_percent` instead.
+        Returns the number of sectors and saves the activation sizes for later use.
+        """
+        # Get the total memory available for CB on this device
+        _, total, reserved, allocated = get_device_and_memory_breakdown()
+        available = int((total - max(allocated, reserved)) * self.continuous_batching_config.max_memory_percent)
+        # Activations are only measured on devices that track the peak of allocated memory
+        memory_before_probe = pop_peak_memory(self.model.device)
+
+        # Prepare the probe's config and build it
+        probe_config = deepcopy(self.continuous_batching_config)
+        probe_config.cpu_offload_space = 0.0  # a CPU swap pool would fault the measurements
+        probe_config.num_blocks = ModelRunner._infer_probe_num_blocks(probe_config)
+        try:
+            probe = self._build_cache_and_batch_processor(cached_tensor_meta, probe_config)
+
+            # The probe gives details about cache geometry
+            bytes_per_cache_token = probe.inputs_and_outputs._bytes_per_cache_token()
+
+            # And if memory tracking is available, we can measure static and transient memory usage
+            probe_static_bytes, pre_lm_head_peak, read_cost, lm_head_peak = None, 0.0, 0.0, 0.0
+
+            if memory_before_probe is not None:
+                # Static cost
+                memory_after_probe = pop_peak_memory(self.model.device)
+                if memory_after_probe is None:
+                    raise RuntimeError(f"The peak of allocated memory stopped being tracked on {self.model.device}.")
+                probe_static_bytes = memory_after_probe[0] - memory_before_probe[0]
+                # Transient cost, measured by running a few forwards
+                pre_lm_head_peak, read_cost, lm_head_peak = probe.model_runner._measure_batch_activations(self.model)
+        # The probe is not bounded by `max_memory_percent`, so the device itself can run out of memory
+        except torch.OutOfMemoryError as error:
+            raise MemoryError(
+                f"Not enough memory for the sizing probe, which runs batches of {probe_config.max_batch_tokens} tokens "
+                f"on a cache of {probe_config.num_blocks * probe_config.page_size} tokens. Lower `max_batch_tokens` or "
+                "`max_requests_per_batch`, or set `num_blocks` to size the cache yourself and skip the probe."
+            ) from error
+
+        # If any batch kind uses CUDA graphs, all batches run in the graph pool, where we reserve the memory needed for
+        # activations in one go, with some slack, to avoid fragmentation
+        scale = 1 + ModelRunner._graph_pool_slack if any(self.continuous_batching_config.cuda_graph_booleans) else 1
+        # Compute the number of sectors that fit in memory
+        sizes = (pre_lm_head_peak * scale, read_cost * scale, lm_head_peak * scale)
+        num_sectors = probe.cache._max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *sizes)
+
+        # Free the probe before the real cache is built, and run garbage collection if the allocated memory isnt freed
+        del probe
+        memory_after_free = pop_peak_memory(self.model.device)
+        if memory_before_probe is None or memory_after_free is None or memory_after_free[0] > memory_before_probe[0]:
+            gc.collect()
+        if hasattr(device_module := torch.get_device_module(), "empty_cache"):
+            device_module.empty_cache()
+
+        # Save the measured activation sizes
+        self._activation_sizes = (pre_lm_head_peak, read_cost, lm_head_peak)
+        return num_sectors
 
     def _handle_critical_error(self, error: Exception, batch_processor: ContinuousBatchProcessor | None) -> None:
         """Handle critical errors that terminate the generation loop."""
-        # Request a hard stop
+        # Request a hard stop., only on this rank. Other ranks will be notified at the comm
         self.background_thread_status.request_stop(
             status=BackgroundThreadStatus.HARD_STOP, global_rank=self.distributed_helper.global_rank
         )
-        # Communicate to other processes in the TP group that the group is stopping (they could have not crashed)
-        # Since the other processes need to reach the collective, it may take a few seconds to complete.
-        self.distributed_helper.tp_all_reduce_state(0, BackgroundThreadStatus.HARD_STOP)
         # Fail all remaining requests
         self._fail_all_remaining_requests(error, batch_processor)
         # After failing the remaining requests (and so retrieving their partial outputs), record the fatal error
         self.background_thread_status.record_fatal_error(error)
+        # Communicate to other ranks in the TP group that the group is stopping (they could have not crashed)
+        # Since the other processes need to reach the collective, it may take a few seconds to complete.
+        self.distributed_helper.tp_all_reduce_state(0, BackgroundThreadStatus.HARD_STOP)
 
     def _fail_all_remaining_requests(self, error: Exception, batch_processor: ContinuousBatchProcessor | None) -> None:
         """Fail all remaining requests in the input queue and active requests."""
@@ -1155,7 +1454,8 @@ class ContinuousMixin:
                 "Cached continuous batching manager found: it will be re-used instead of creating a new one. If you"
                 " want to create a new manager, you should call `destroy_cached_continuous_batching_manager` first."
             )
-            cached_manager.switch_to_cb_friendly_attn(self)  # might have switched in .stop
+            auto_switch_to_flash = cached_manager.continuous_batching_config.auto_switch_to_flash
+            cached_manager.switch_to_cb_friendly_attn(self, auto_switch_to_flash)  # might have switched in .stop
             return cached_manager
 
         # Retrieve generation config
@@ -1333,17 +1633,22 @@ class ContinuousMixin:
             except Exception as e:
                 logger.error(f"Error during batch generation: {e}", exc_info=True)
 
-        # Re-order requests to match the order of the inputs
+        # Re-order requests to match the order of the inputs, forked children right after their parent
         reordered_results = {}
         missing_keys, failed_keys = [], []
-        for req_id in request_ids:
-            result = results.get(req_id)
-            if result is not None:
-                reordered_results[req_id] = result
-                if result.error is not None:
-                    failed_keys.append(req_id)
-            else:
-                missing_keys.append(req_id)
+        for request_id in request_ids:
+            # If there are multiple return sequences, taken it into account
+            selected_ids = [f"{request_id}__child#{i}" for i in range(num_return_sequences - 1)]
+            selected_ids.append(request_id)
+            # Add the parent and child IDs to the list
+            for selected_id in selected_ids:
+                result = results.get(selected_id)
+                if result is not None:
+                    reordered_results[selected_id] = result
+                    if result.error is not None:
+                        failed_keys.append(selected_id)
+                else:
+                    missing_keys.append(selected_id)
 
         if missing_keys:
             logger.error(f"Requests {missing_keys} not found in results.")

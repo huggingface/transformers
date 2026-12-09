@@ -38,6 +38,8 @@ class LasrEncoderConfig(PreTrainedConfig):
         The kernel size of the subsampling convolution layers.
     subsampling_conv_stride (`int`, *optional*, defaults to 2):
         The stride of the subsampling convolution layers.
+    subsampler_hidden_act (`str`, *optional*, defaults to `"relu"`):
+        Activation function of the subsampling convolution layers.
     dropout_positions (`float`, *optional*, defaults to 0.0):
         The dropout ratio for the positions in the input sequence.
     feed_forward_residual_weights (`tuple[float, float]`, *optional*, defaults to `[1.5, 0.5]`):
@@ -66,13 +68,13 @@ class LasrEncoderConfig(PreTrainedConfig):
     """
 
     model_type = "lasr_encoder"
-    keys_to_ignore_at_inference = ["past_key_values"]
 
     hidden_size: int = 512
     num_hidden_layers: int = 17
     num_attention_heads: int = 8
     intermediate_size: int = 2048
     hidden_act: str = "silu"
+    subsampler_hidden_act: str = "relu"
     attention_bias: bool = False
     convolution_bias: bool = False
     conv_kernel_size: int = 32
@@ -125,7 +127,9 @@ class LasrCTCConfig(PreTrainedConfig):
     """
 
     model_type = "lasr_ctc"
-    sub_configs = {"encoder_config": LasrEncoderConfig}
+    sub_configs_defaults = {
+        "encoder_config": LasrEncoderConfig,
+    }
 
     vocab_size: int = 512
     ctc_loss_reduction: str = "mean"
@@ -134,12 +138,8 @@ class LasrCTCConfig(PreTrainedConfig):
     pad_token_id: int = 0
 
     def __post_init__(self, **kwargs):
-        if isinstance(self.encoder_config, dict):
-            self.encoder_config = LasrEncoderConfig(**self.encoder_config)
-        elif self.encoder_config is None:
-            self.encoder_config = LasrEncoderConfig()
-        self.initializer_range = self.encoder_config.initializer_range
         super().__post_init__(**kwargs)
+        self.initializer_range = self.encoder_config.initializer_range
 
     @property
     def inputs_to_logits_ratio(self):

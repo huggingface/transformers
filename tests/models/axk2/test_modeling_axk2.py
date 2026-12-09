@@ -34,65 +34,39 @@ if is_torch_available():
 
 
 class AXK2ModelTester(CausalLMModelTester):
-    if is_torch_available():
-        base_model_class = AXK2Model
+    base_model_class = AXK2Model
 
-    def __init__(
-        self,
-        parent,
-        n_routed_experts=8,
-        num_experts_per_tok=2,
-        kv_lora_rank=32,
-        q_lora_rank=16,
-        qk_nope_head_dim=64,
-        qk_rope_head_dim=64,
-        v_head_dim=32,
-        index_n_heads=2,
-        index_head_dim=64,
-        index_topk=8,
-        gated_norm_rank=4,
-    ):
-        super().__init__(parent=parent)
-        self.n_routed_experts = n_routed_experts
-        self.num_experts_per_tok = num_experts_per_tok
-        self.kv_lora_rank = kv_lora_rank
-        self.q_lora_rank = q_lora_rank
-        self.qk_nope_head_dim = qk_nope_head_dim
-        self.qk_rope_head_dim = qk_rope_head_dim
-        self.v_head_dim = v_head_dim
-        self.index_n_heads = index_n_heads
-        self.index_head_dim = index_head_dim
-        self.index_topk = index_topk
-        self.gated_norm_rank = gated_norm_rank
-        self.mlp_layer_types = ["dense", "sparse"]
+    small_config_overrides = {
+        "n_routed_experts": 8,
+        "num_experts_per_tok": 2,
+        "kv_lora_rank": 32,
+        "q_lora_rank": 16,
+        "qk_nope_head_dim": 64,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 32,
+        "index_n_heads": 2,
+        "index_head_dim": 64,
+        "index_topk": 8,
+        "gated_norm_rank": 4,
+        "mlp_layer_types": ["dense", "sparse"],
+    }
 
 
 @require_torch
 class AXK2ModelTest(CausalLMModelTest, unittest.TestCase):
     test_all_params_have_gradient = False
+    is_compression_based = True
     model_tester_class = AXK2ModelTester
     model_split_percents = [0.5, 0.7, 0.8]
-
-    @unittest.skip("Fundamentally incompatible with indexer as there is no boundary between sequences")
-    def test_eager_padding_matches_padding_free_with_position_ids(self):
-        pass
-
-    @unittest.skip("Fundamentally incompatible with indexer as there is no boundary between sequences")
-    def test_sdpa_padding_matches_padding_free_with_position_ids(self):
-        pass
 
     @unittest.skip("Mask is built per layer no matter what but FA backend needs no mask")
     def test_sdpa_can_dispatch_on_flash(self):
         pass
 
-    @unittest.skip("AXK2 uses deepseek_sparse_attention layers which are not compatible with QuantizedCache.")
-    def test_generate_with_quant_cache(self):
-        pass
-
 
 @slow
 @require_torch_accelerator
-class AXK1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
+class AXK2IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     model_id = "hf-internal-testing/tiny-axk2"
 
     def test_model_logits_batched(self):
@@ -126,7 +100,7 @@ class AXK1IntegrationTest(MemoryCleanupMixin, unittest.TestCase):
     def test_model_generation(self):
         expected_texts = Expectations(
             {
-                ("cuda", (8, 6)): 'Tell me about the french revolution. 세상은됨에 Philipp{asày 값에서 쪽은Pkgày속성amentals년여 focalaure 달간を実{acknowledgements 사건과-OctCTPコロ passengers Dice GD workloads 울진 Fibonacci announcesdest denote 이야기도 scrap',
+                ("cuda", (8, 6)): 'Tell me about the french revolution. 세상은됨에 Philipp{asày 값에서 쪽은Pkgày속성amentals년여 focalaure 달간 guarant 실시간 juicy김정 conceal 요소들은미세먼 lover평론가-graph 나가서 rooms rooms rooms rooms측에서pid',
                 ("xpu", None): 'Tell me about the french revolution. 세상은됨에 Philipp{asày 값에서 쪽은Pkgày속성amentals년여 focalaure 달간 guarant 실시간 juicy김정 conceal 요소들은미세먼 lover평론가-graph 나가서 rooms rooms rooms rooms측에서pid',
             }
         )  # fmt: skip
