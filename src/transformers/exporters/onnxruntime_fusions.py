@@ -838,6 +838,9 @@ def _fuse_group_query_attention(
     whether per-head query and key norms are folded in too (CUDA only); `rotary` whether the rotary embedding is
     (WebGPU's reads its positions off `seqlens_k`, not `position_ids`)."""
     graph = model.graph
+    # A mask taken whole, `[batch, 1, query, key]` (a VLM's language model's): it may let a token attend ahead
+    # (PaliGemma's bidirectional prefix), which `GroupQueryAttention`, causal, doesn't.
+    full_masks = tuple(value for value in graph.inputs if value.shape is not None and len(value.shape) == 4)
     # A cache update several attentions read (layers sharing another layer's cache, Gemma 4's): its own layer's,
     # fused once; the others, reading it, stay as they are.
     readers = {}
@@ -885,6 +888,8 @@ def _fuse_group_query_attention(
         if past_key is not None and query_length != 1 and _static_dim(query, 0) != 1:
             continue
         if past_key is None and not prefill:
+            continue
+        if query_length != 1 and _computed_from(bias, full_masks):
             continue
         # A bias computed from the updated cache (Doge's, from its values) would read the fused attention's own output.
         if past_key is not None and _computed_from(bias, (key_present, value_present)):
@@ -1075,19 +1080,17 @@ def _fuse_mixture_of_experts(model: ir.Model) -> None:
     output feeds one (microsoft/onnxruntime#33866)."""
     graph = model.graph
     for index, combine in enumerate(_nodes(model, "ReduceSum")):
-        # The routed rows' outputs summed per token, `ReduceSum(Reshape(weighted), axes=[1])`; a float16 model sums
-        # them in float32.
+        # The routed rows' outputs weighted and summed per token, `ReduceSum(Reshape(rows) * weights, axes=[1])`; a
+        # float16 model sums them in float32, weighted in float32 or not, then casts the sum back.
         if combine.attributes.get_int("keepdims", 1) != 0 or len(combine.inputs) < 2:
             continue
         axes = _constant(combine.inputs[1])
-        upcast = _producer(combine.inputs[0], "Cast")
-        reshape = _producer(upcast.inputs[0] if upcast is not None else combine.inputs[0], "Reshape")
-        weighted = _producer(reshape.inputs[0], "Mul") if reshape is not None else None
+        weighted = _producer(_uncast(combine.inputs[0]), "Mul")
         if axes is None or axes.tolist() != [1] or weighted is None:
             continue
-        for projected, scale in (weighted.inputs, weighted.inputs[::-1]):
-            # A float16 model weights the experts' outputs in float32.
-            down = _batched_matmul(_uncast(projected))
+        for rows, scale in (weighted.inputs, weighted.inputs[::-1]):
+            reshape = _producer(_uncast(rows), "Reshape")
+            down = _batched_matmul(reshape.inputs[0]) if reshape is not None else None
             if down is not None:
                 break
         else:
@@ -1103,10 +1106,12 @@ def _fuse_mixture_of_experts(model: ir.Model) -> None:
         repeated = _producer(repeated_rows, "Reshape")
         tile = _producer(repeated.inputs[0], "Tile") if repeated is not None else None
         tokens = _producer(tile.inputs[0], "Unsqueeze") if tile is not None else None
-        # Each routed row's weight, the flattened routing weights.
+        # Each routed row's weight: the `[tokens, k]` routing weights, through a reshape to that shape or not.
         unsqueeze = _producer(_uncast(scale), "Unsqueeze")
-        flat = _producer(_uncast(unsqueeze.inputs[0]), "Reshape") if unsqueeze is not None else None
-        router = _router(flat.inputs[0]) if flat is not None else None
+        routing = _uncast(unsqueeze.inputs[0]) if unsqueeze is not None else None
+        if (reshape := _producer(routing, "Reshape")) is not None:
+            routing = reshape.inputs[0]
+        router = _router(routing) if routing is not None else None
         if tokens is None or router is None or up_ids is not down_ids:
             continue
         logits, k, normalize, indices = router
@@ -1119,6 +1124,14 @@ def _fuse_mixture_of_experts(model: ir.Model) -> None:
             continue
         if logits.dtype != tokens.dtype:
             continue
+        combined = combine.outputs[0]
+        if combined.dtype != tokens.dtype:
+            # `MoE` gives the float32 sum's cast back to the model's dtype directly.
+            uses = list(combined.uses())
+            downcast = uses[0][0] if len(uses) == 1 else None
+            if downcast is None or downcast.op_type != "Cast" or downcast.outputs[0].dtype != tokens.dtype:
+                continue
+            combined = downcast.outputs[0]
         half = fc1.shape[1] // 2
         gate_rows, up_rows = (slice(0, half), slice(half, None)) if gate_first else (slice(half, None), slice(0, half))
         biases = (up_biases[:, gate_rows], up_biases[:, up_rows]) if up_biases is not None else (None, None)
@@ -1126,7 +1139,6 @@ def _fuse_mixture_of_experts(model: ir.Model) -> None:
         for slot, array in enumerate([fc1[:, gate_rows], biases[0], fc2, down_biases, fc1[:, up_rows], biases[1]]):
             name = f"mixture_of_experts_{index}_{slot}"
             weights.append(_initializer(graph, name, array) if array is not None else None)
-        combined = combine.outputs[0]
         attributes = {"k": k, "normalize_routing_weights": normalize, "activation_type": "silu"}
         output = _add_node(
             graph,
@@ -1138,8 +1150,6 @@ def _fuse_mixture_of_experts(model: ir.Model) -> None:
             "com.microsoft",
             **attributes,
         )
-        if upcast is not None:
-            output = _add_node(graph, combine, "Cast", [output], combined.shape, combined.dtype, to=combined.dtype)
         _replace(combined, output)
 
 
@@ -1409,7 +1419,7 @@ _STEPS = (
     (_unfuse_leftover_attentions, None),
     (_unfuse_attention_activation_biases, None),
     (_unfuse_group_norms, None),
-    (_untranspose_batch_matmuls, ("cuda", "dml")),
+    (_untranspose_batch_matmuls, ("cpu", "cuda", "dml")),
     (partial(_untranspose_batch_matmuls, matmuls=True), ("webgpu",)),
     # 5. More fusions.
     (_WEIGHTLESS_RMS_NORMS.apply_to_model, None),
