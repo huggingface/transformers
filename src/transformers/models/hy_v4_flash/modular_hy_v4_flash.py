@@ -24,13 +24,17 @@ from huggingface_hub.dataclasses import strict
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec, remap_legacy_layer_types
-from ...masking_utils import create_causal_mask, create_sliding_window_causal_mask
+from ...masking_utils import (
+    build_attention_mask_from_topk,
+    create_compression_mask,
+    create_sliding_window_causal_mask,
+)
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
     MultimodalMoeBaseModelOutputWithPast,
 )
-from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_update
+from ...modeling_rope_utils import ROPE_INIT_FUNCTIONS
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS
 from ...processing_utils import Unpack
 from ...utils import TransformersKwargs, auto_docstring
@@ -40,6 +44,7 @@ from ..auto import AutoConfig, AutoModel
 from ..cohere_compass.modeling_cohere_compass import CohereCompassRotaryEmbedding
 from ..deepseek_v3.modeling_deepseek_v3 import DeepseekV3Attention
 from ..ernie4_5.modeling_ernie4_5 import apply_rotary_pos_emb
+from ..glm5_next.modeling_glm5_next import prepare_compression_groups, select_compression_indices
 from ..hy_v4.modeling_hy_v4 import (
     HYV4MLP,
     HYV4DecoderLayer,
@@ -68,27 +73,25 @@ class HYV4FlashTextConfig(HYV4VLTextConfig):
         Latent width the routed experts run in.
     index_kpool (`int`, *optional*, defaults to 4):
         Number of consecutive tokens pooled into one compressed index entry.
-    engram_layer_ids (`list[int]`, *optional*):
-        One-based indices of the layers carrying an Engram memory block. `None` disables Engram.
-    engram_max_ngram_size (`int`, *optional*, defaults to 3):
-        Longest n-gram hashed into the Engram memory. Orders `2..engram_max_ngram_size` are used.
-    engram_n_head_per_ngram (`int`, *optional*, defaults to 8):
+    ple_layer_ids (`list[int]`, *optional*):
+        One-based indices of the layers carrying a Per-Layer Embedding (PLE / Engram) memory block.
+        `None` disables PLE.
+    ngram_size (`int`, *optional*, defaults to 3):
+        Longest n-gram hashed into the PLE memory. Orders `2..ngram_size` are used.
+    heads_per_ngram (`int`, *optional*, defaults to 8):
         Number of hash heads per n-gram order.
-    engram_n_embed_per_ngram (`int`, *optional*, defaults to 768):
+    ple_embed_dim_per_ngram (`int`, *optional*, defaults to 768):
         Total embedding width per n-gram order, split evenly across its hash heads.
-    engram_layer_head_vocab_sizes (`dict[str, list[list[int]]]`, *optional*):
-        Hash-head vocabulary sizes of each Engram layer, keyed by its one-based index: one list per n-gram
-        order from 2 to `engram_max_ngram_size`, each holding `engram_n_head_per_ngram` sizes. Every size is
-        a distinct prime so two heads never share a modulus.
-    engram_pad_id (`int`, *optional*, defaults to 120002):
+    ple_layer_head_vocab_sizes (`dict[str, list[list[int]]]`, *optional*):
+        Hash-head vocabulary sizes of each PLE layer, keyed by its one-based index: one list per n-gram
+        order from 2 to `ngram_size`, each holding `heads_per_ngram` sizes. Every size is a distinct prime
+        so two heads never share a modulus.
+    ple_pad_id (`int`, *optional*, defaults to 120002):
         Token id used to pad n-grams that reach past the start of a sequence.
-    engram_fp8_embedding (`bool`, *optional*, defaults to `True`):
-        Whether Engram embeddings undergo per-vector dynamic fp8 (e4m3) round-trip quantization on lookup,
-        matching training. Published checkpoints store the tables in bf16 without quantization scales.
-    engram_seed (`int`, *optional*, defaults to 0):
-        Seed the hash multipliers of every Engram layer are drawn from. The trained memory is only readable
+    seed (`int`, *optional*, defaults to 0):
+        Seed the hash multipliers of every PLE layer are drawn from. The trained memory is only readable
         with the multipliers it was built with, so this must match the checkpoint.
-    engram_lookup_table_size (`int`, *optional*, defaults to 120818):
+    ple_lookup_table_size (`int`, *optional*, defaults to 120818):
         Number of token ids the frozen normalized-vocabulary map covers: the tokenizer's vocabulary, which
         `vocab_size` pads past. Ids beyond it read as padding.
     n_group (`int`, *optional*, defaults to 1):
@@ -158,15 +161,14 @@ class HYV4FlashTextConfig(HYV4VLTextConfig):
     index_head_dim: int = 128
     index_n_heads: int = 16
     index_kpool: int = 4
-    engram_layer_ids: list[int] | None = None
-    engram_max_ngram_size: int = 3
-    engram_n_head_per_ngram: int = 8
-    engram_n_embed_per_ngram: int = 768
-    engram_layer_head_vocab_sizes: dict | None = None
-    engram_pad_id: int = 120002
-    engram_fp8_embedding: bool = True
-    engram_seed: int = 0
-    engram_lookup_table_size: int = 120818
+    ple_layer_ids: list[int] | None = None
+    ngram_size: int = 3
+    heads_per_ngram: int = 8
+    ple_embed_dim_per_ngram: int = 768
+    ple_layer_head_vocab_sizes: dict | None = None
+    ple_pad_id: int = 120002
+    seed: int = 0
+    ple_lookup_table_size: int = 120818
 
     # Every indexed layer runs its own compressed indexer, so HYV4's full/shared split is unused.
     indexer_types = AttributeError()
@@ -175,6 +177,22 @@ class HYV4FlashTextConfig(HYV4VLTextConfig):
         # BC: published checkpoints name the latent expert width `routed_expert_hidden_size`.
         if "routed_expert_hidden_size" in kwargs:
             self.moe_hidden_size = kwargs.pop("routed_expert_hidden_size")
+
+        # BC: map legacy `engram_*` checkpoint config keys to the shared `ple_*` / n-gram names.
+        for legacy_key, canonical_key in (
+            ("engram_layer_ids", "ple_layer_ids"),
+            ("engram_max_ngram_size", "ngram_size"),
+            ("engram_n_head_per_ngram", "heads_per_ngram"),
+            ("engram_n_embed_per_ngram", "ple_embed_dim_per_ngram"),
+            ("engram_layer_head_vocab_sizes", "ple_layer_head_vocab_sizes"),
+            ("engram_pad_id", "ple_pad_id"),
+            ("engram_seed", "seed"),
+            ("engram_lookup_table_size", "ple_lookup_table_size"),
+        ):
+            if legacy_key in kwargs:
+                setattr(self, canonical_key, kwargs.pop(legacy_key))
+        # BC: per-vector fp8 e4m3 round-trip on PLE lookups is always enabled; discard legacy flag.
+        kwargs.pop("engram_fp8_embedding", None)
 
         # Accept the published checkpoint's compressed-indexer aliases alongside the canonical `index_*` names.
         if "compressed_indexer_compress_ratio" in kwargs:
@@ -278,23 +296,27 @@ class HYV4FlashTextConfig(HYV4VLTextConfig):
 
         # The sizes are the hash moduli, read by n-gram order and head; a table of the wrong shape would not
         # fail later, it would hash against the wrong moduli.
-        if self.engram_layer_ids and not self.engram_pad_id < self.engram_lookup_table_size:
+        if self.ple_layer_ids and not self.ple_pad_id < self.ple_lookup_table_size:
             raise ValueError(
-                f"`engram_lookup_table_size` ({self.engram_lookup_table_size}) must cover `engram_pad_id` "
-                f"({self.engram_pad_id}): ids past the map read as padding."
+                f"`ple_lookup_table_size` ({self.ple_lookup_table_size}) must cover `ple_pad_id` "
+                f"({self.ple_pad_id}): ids past the map read as padding."
             )
-        num_orders = self.engram_max_ngram_size - 1
-        for layer_id in self.engram_layer_ids or []:
-            sizes = (self.engram_layer_head_vocab_sizes or {}).get(str(layer_id))
+        num_orders = self.ngram_size - 1
+        for layer_id in self.ple_layer_ids or []:
+            sizes = (self.ple_layer_head_vocab_sizes or {}).get(str(layer_id))
             if (
                 not isinstance(sizes, list)
                 or len(sizes) != num_orders
-                or any(not isinstance(order, list) or len(order) != self.engram_n_head_per_ngram for order in sizes)
+                or any(not isinstance(order, list) or len(order) != self.heads_per_ngram for order in sizes)
             ):
                 raise ValueError(
-                    f"`engram_layer_head_vocab_sizes['{layer_id}']` must hold {num_orders} lists (n-gram orders 2 "
-                    f"to {self.engram_max_ngram_size}) of {self.engram_n_head_per_ngram} sizes each, got {sizes}."
+                    f"`ple_layer_head_vocab_sizes['{layer_id}']` must hold {num_orders} lists (n-gram orders 2 "
+                    f"to {self.ngram_size}) of {self.heads_per_ngram} sizes each, got {sizes}."
                 )
+
+    @property
+    def index_group_size(self) -> int:
+        return self.index_kpool
 
 
 @auto_docstring(checkpoint="tencent/Hy4-flash")
@@ -335,7 +357,6 @@ class HYV4FlashRMSNorm(HYV4RMSNorm):
 
 
 class HYV4FlashRotaryEmbedding(CohereCompassRotaryEmbedding):
-    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type: str):
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
@@ -377,7 +398,7 @@ class HYV4FlashMoE(HYV4MoE):
         super().__init__(config)
         self.pre_expert_proj = nn.Linear(config.hidden_size, config.moe_hidden_size, bias=False)
         self.post_expert_proj = nn.Linear(config.moe_hidden_size, config.hidden_size, bias=False)
-        self.combine_output_norm = HYV4FlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_experts_norm = HYV4FlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         orig_shape = hidden_states.shape
@@ -390,22 +411,16 @@ class HYV4FlashMoE(HYV4MoE):
         routed_out = self.post_expert_proj(routed_out)
 
         hidden_states = routed_out + self.shared_experts(hidden_states)
-        return self.combine_output_norm(hidden_states).view(*orig_shape)
+        return self.post_experts_norm(hidden_states).view(*orig_shape)
 
 
 class HYV4FlashCompressedIndexer(nn.Module):
     """Compressed Lightning Indexer: pick which `index_kpool`-token groups a query may attend to.
 
-    Every `index_kpool` consecutive tokens are pooled into one compressed key, so scoring a query
-    against the whole context costs a quarter of a per-token indexer. Unlike `Glm5NextTextIndexer`,
-    the pooling transforms cached normalized token keys through separate fp32 value and gate
-    projections (`key_value_projection`, `key_gate_projection`) biased by `intra_group_ape` followed
-    by `key_norm`, and both queries and pooled group keys receive interleaved 3D M-RoPE on their
-    trailing `qk_rope_head_dim` channels (at each query's position and each group's first token
-    position respectively).
-
-    A query keeps the `index_topk // index_kpool - 1` best-scoring complete groups plus the group
-    it sits in, and attention then runs over the tokens those groups expand to.
+    Every `index_kpool` valid tokens are pooled in fp32 through learned value/gate projections biased
+    by `index_kpool_compress_ape` followed by `index_kpool_compress_norm`. Both queries and pooled
+    group keys receive interleaved 3D M-RoPE on their trailing `qk_rope_head_dim` channels (at each
+    query's position and each group's first token position respectively).
     """
 
     def __init__(self, config: HYV4FlashTextConfig, layer_idx: int):
@@ -415,117 +430,102 @@ class HYV4FlashCompressedIndexer(nn.Module):
         self.n_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
         self.index_topk = config.index_topk
-        self.group_topk = config.index_topk // config.index_kpool
         self.qk_rope_head_dim = config.qk_rope_head_dim
 
-        self.query_projection = nn.Linear(config.q_lora_rank, self.n_heads * self.head_dim, bias=False)
-        self.head_weight_projection = nn.Linear(config.hidden_size, self.n_heads, bias=False)
-        self.token_key_projection = nn.Linear(config.hidden_size, self.head_dim, bias=False)
-        self.token_key_norm = HYV4FlashRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.wq_b = nn.Linear(config.q_lora_rank, self.n_heads * self.head_dim, bias=False)
+        self.weights_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
+        self.wk = nn.Linear(config.hidden_size, self.head_dim, bias=False)
+        self.k_norm = HYV4FlashRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         # The pooling runs in fp32: it is a softmax over only `index_kpool` slots, so a bf16
         # interior loses the ordering of near-ties and flips which groups a query recalls.
-        self.key_value_projection = nn.Linear(self.head_dim, self.head_dim, bias=False, dtype=torch.float32)
-        self.key_gate_projection = nn.Linear(self.head_dim, self.head_dim, bias=False, dtype=torch.float32)
-        self.key_norm = HYV4FlashRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.intra_group_ape = nn.Parameter(torch.empty(self.index_kpool, self.head_dim, dtype=torch.float32))
+        self.index_kpool_compress_value = nn.Linear(self.head_dim, self.head_dim, bias=False, dtype=torch.float32)
+        self.index_kpool_compress_gate = nn.Linear(self.head_dim, self.head_dim, bias=False, dtype=torch.float32)
+        self.index_kpool_compress_norm = HYV4FlashRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.index_kpool_compress_ape = nn.Parameter(torch.empty(self.index_kpool, self.head_dim, dtype=torch.float32))
 
-    def pool_groups(self, token_keys: torch.Tensor) -> torch.Tensor:
-        """Pool `[batch, tokens, head_dim]` token keys into `[batch, groups, head_dim]` group keys."""
-        batch_size, num_tokens, _ = token_keys.shape
-        num_groups = num_tokens // self.index_kpool
-        grouped = token_keys[:, : num_groups * self.index_kpool].reshape(
-            batch_size, num_groups, self.index_kpool, self.head_dim
-        )
-        with maybe_autocast(device_type=token_keys.device.type, enabled=False):
-            # The pooling weights are declared fp32 and kept there by `_keep_in_fp32_modules_strict`;
-            # meet them in their own precision rather than casting them down to the activations'.
-            grouped = grouped.to(self.key_value_projection.weight.dtype)
-            values = self.key_value_projection(grouped)
-            gates = self.key_gate_projection(grouped) + self.intra_group_ape
+    def pool_groups(self, grouped: torch.Tensor) -> torch.Tensor:
+        """Pool `[batch, groups, index_kpool, head_dim]` token keys into `[batch, groups, head_dim]` group keys."""
+        with maybe_autocast(device_type=grouped.device.type, enabled=False):
+            grouped = grouped.to(self.index_kpool_compress_value.weight.dtype)
+            values = self.index_kpool_compress_value(grouped)
+            gates = self.index_kpool_compress_gate(grouped) + self.index_kpool_compress_ape
             pooled = (values * gates.softmax(dim=2)).sum(dim=2)
-        return self.key_norm(pooled).to(token_keys.dtype)
+        return self.index_kpool_compress_norm(pooled)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
         self,
         hidden_states: torch.Tensor,
         q_resid: torch.Tensor,
-        attention_mask: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        group_position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
-        cache: Cache | None,
-        kv_length: int,
+        attention_mask: torch.Tensor,
+        cache: Cache | None = None,
+        **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        """Overlay the compressed indexer's group selection onto the causal attention mask.
-
-        The token keys are cached rather than the pooled groups: a decoding step only carries its own
-        token, and the group it belongs to is only complete once `index_kpool` tokens have arrived.
-        The indexer only pays off once the context outgrows `index_topk`, so below it the layer
-        attends densely and the pooling is skipped entirely.
-        """
-        ratio = self.index_kpool
+        """Select physical top-k KV indices per query using compressed key groups."""
         batch_size, seq_length, _ = hidden_states.shape
+        group_size = self.index_kpool
+        tail = cache.get_compression_tail(self.layer_idx) if cache is not None else None
 
-        token_keys = self.token_key_norm(self.token_key_projection(hidden_states))
-        cached_length = kv_length
-        if cache is not None:
-            token_keys = cache.update_indexer(token_keys, self.layer_idx)
-            # Under a static cache `kv_length` is the preallocated buffer size while `get_seq_length`
-            # tracks the tokens written so far.
-            cached_length = cache.get_seq_length(self.layer_idx)
-        if kv_length <= self.index_topk:
-            return attention_mask
-
-        group_keys = self.pool_groups(token_keys)
-        num_groups = group_keys.shape[1]
-        # Groups follow token slots rather than positions, which the vision spans make non-contiguous.
-        query_slots = torch.arange(seq_length, device=hidden_states.device) + (cached_length - seq_length)
-        query_group_index = (query_slots // ratio).expand(batch_size, -1)
-
-        # Flipped RoPE position (trailing `qk_rope_head_dim` channels rotated, as in HYV4Indexer).
-        # Queries reuse the backbone's indexed-attention cos/sin; group keys use the group-start cos/sin
-        # computed once per forward in `HYV4FlashTextModel`.
+        cos, sin = position_embeddings
         nope_dim = self.head_dim - self.qk_rope_head_dim
-        query = self.query_projection(q_resid).view(batch_size, seq_length, self.n_heads, self.head_dim)
-        query_cos, query_sin = position_embeddings
-        q_pass, q_rot = torch.split(query, [nope_dim, self.qk_rope_head_dim], dim=-1)
-        q_rot, _ = apply_rotary_pos_emb(q_rot, q_rot, query_cos, query_sin, unsqueeze_dim=2)
-        query = torch.cat((q_pass, q_rot), dim=-1)
 
-        group_cos, group_sin = group_position_embeddings
-        k_pass, k_rot = torch.split(group_keys.unsqueeze(2), [nope_dim, self.qk_rope_head_dim], dim=-1)
-        k_rot, _ = apply_rotary_pos_emb(k_rot, k_rot, group_cos, group_sin, unsqueeze_dim=2)
-        keys = torch.cat((k_pass, k_rot), dim=-1).squeeze(2)
+        # Flipped RoPE position: trailing `qk_rope_head_dim` channels rotated (as in HYV4Indexer).
+        q = self.wq_b(q_resid).view(batch_size, seq_length, self.n_heads, self.head_dim)
+        q_pass, q_rot = torch.split(q, [nope_dim, self.qk_rope_head_dim], dim=-1)
+        q_rot, _ = apply_rotary_pos_emb(q_rot, q_rot, cos, sin, unsqueeze_dim=2)
+        q = torch.cat((q_pass, q_rot), dim=-1)
 
-        head_weights = self.head_weight_projection(hidden_states).float() * (self.n_heads**-0.5 * self.head_dim**-0.5)
+        token_keys = self.k_norm(self.wk(hidden_states))
+        # Retain group-start M-RoPE across decoding steps alongside uncompressed token keys.
+        rope_dim = cos.shape[-1]
+        states = torch.cat((token_keys, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
 
-        # [batch, queries, heads, group] scores, then one weighted sum over the heads
-        scores = F.relu(torch.matmul(query.float(), keys.float().unsqueeze(1).transpose(-1, -2)))
-        logits = torch.matmul(head_weights.unsqueeze(-2), scores).squeeze(-2)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail, **kwargs)
+        keys, cos_groups, sin_groups = groups.split([self.head_dim, rope_dim, rope_dim], dim=-1)
 
-        # A query only sees groups that closed before it; its own group is recalled unconditionally.
-        group_ids = torch.arange(num_groups, device=logits.device)
-        logits = logits.masked_fill(group_ids >= query_group_index.unsqueeze(-1), float("-inf"))
+        k = self.pool_groups(keys).to(token_keys.dtype)
+        k_pass, k_rot = torch.split(k.unsqueeze(2), [nope_dim, self.qk_rope_head_dim], dim=-1)
+        k_rot, _ = apply_rotary_pos_emb(k_rot, k_rot, cos_groups[:, :, 0], sin_groups[:, :, 0], unsqueeze_dim=2)
+        k = torch.cat((k_pass, k_rot), dim=-1).squeeze(2)
 
-        complete_topk = min(self.group_topk - 1, num_groups)
-        recalled_groups = torch.cat(
-            (logits.topk(complete_topk, dim=-1).indices, query_group_index.unsqueeze(-1)), dim=-1
+        if cache is not None:
+            k = cache.update_compressed_states(
+                k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
+            )
+
+        weights = self.weights_proj(hidden_states).float() * (self.n_heads**-0.5 * self.head_dim**-0.5)
+        scores = F.relu(torch.matmul(q.float(), k.float().unsqueeze(1).transpose(-1, -2)))
+        scores = torch.matmul(weights.unsqueeze(-2), scores).squeeze(-2)
+
+        # Each query recalls `group_topk - 1` strictly-earlier complete groups plus its own group unconditionally.
+        mask_2d = torch.atleast_2d(attention_mask)
+        counts = mask_2d[:, -(seq_length + 1) :, None]
+        query_counts = counts[:, 1:].masked_fill(counts.diff(dim=1) == 0, 0)
+        own_group = (query_counts - 1).clamp_min(0) // group_size
+        candidates = torch.arange(scores.shape[-1], device=scores.device)
+        scores = scores.masked_fill(candidates >= own_group, float("-inf"))
+
+        prior_indices = select_compression_indices(
+            scores, attention_mask, self.index_topk - group_size, group_size=group_size, include_tail=False, **kwargs
         )
-
-        # Expand the recalled groups back into the token slots they stand for.
-        offsets = torch.arange(ratio, device=recalled_groups.device)
-        recalled = (recalled_groups.unsqueeze(-1) * ratio + offsets).flatten(-2).clamp(max=kv_length - 1)
-        unrecalled = attention_mask.new_ones((batch_size, seq_length, kv_length), dtype=torch.bool)
-        unrecalled.scatter_(-1, recalled, False)
-        return attention_mask.masked_fill(unrecalled.unsqueeze(1), torch.finfo(attention_mask.dtype).min)
+        offsets = torch.arange(group_size, device=scores.device)
+        own_tokens = own_group * group_size + offsets
+        own_tokens = own_tokens.masked_fill((query_counts == 0) | (own_tokens >= query_counts), -1)
+        own_indices = (
+            torch.searchsorted(mask_2d, own_tokens.flatten(1), right=True, out_int32=True).reshape_as(own_tokens)
+            - 1
+            + mask_2d[0, 0]
+        )
+        return torch.cat((prior_indices, own_indices), dim=-1)
 
 
 class HYV4FlashAttention(DeepseekV3Attention):
     """Gated MLA whose per-layer head dimensions come from `config.per_layer_config[layer_idx]`.
 
     `sliding_attention` layers attend to the last `config.sliding_window` keys with a wider head
-    count; `indexed_attention` layers attend to the tokens `compressed_indexer` recalled. Both carry
-    learned attention sinks.
+    count; `indexed_attention` layers attend to the tokens `indexer` recalled. Both carry learned
+    attention sinks.
     """
 
     def __init__(self, config: HYV4FlashTextConfig, layer_idx: int):
@@ -540,7 +540,7 @@ class HYV4FlashAttention(DeepseekV3Attention):
         self.gate_projection_size = self.v_head_dim
         self.gate_proj = nn.Linear(config.hidden_size, self.num_heads * self.gate_projection_size, bias=False)
         self.sinks = nn.Parameter(torch.full((self.num_heads,), config.learnable_sink_init, dtype=torch.float32))
-        self.compressed_indexer = (
+        self.indexer = (
             HYV4FlashCompressedIndexer(model_config, layer_idx) if self.attention_type == "indexed_attention" else None
         )
 
@@ -551,7 +551,6 @@ class HYV4FlashAttention(DeepseekV3Attention):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor,
         cache: Cache | None = None,
-        indexer_group_position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch_size, seq_length = hidden_states.shape[:-1]
@@ -577,15 +576,21 @@ class HYV4FlashAttention(DeepseekV3Attention):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         key_states, value_states = self.expand_kv(k_pass, k_rot)
 
-        if self.compressed_indexer is not None:
-            attention_mask = self.compressed_indexer(
-                hidden_states,
-                q_resid,
-                attention_mask,
-                position_embeddings,
-                indexer_group_position_embeddings,
-                cache,
-                key_states.shape[2],
+        topk_indices = None
+        if self.indexer is not None:
+            topk_indices = self.indexer(
+                hidden_states=hidden_states,
+                q_resid=q_resid,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                cache=cache,
+                **kwargs,
+            )
+            attention_mask = build_attention_mask_from_topk(
+                self.config,
+                topk_indices=topk_indices,
+                query_states=query_states,
+                kv_length=key_states.shape[2],
             )
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -599,6 +604,7 @@ class HYV4FlashAttention(DeepseekV3Attention):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            indices=topk_indices,
             s_aux=self.sinks,
             **kwargs,
         )
@@ -648,12 +654,11 @@ class HYV4FlashEngramBranchScales(nn.Module):
 
 
 class HYV4FlashEngramLayer(nn.Module):
-    """Engram memory: a hashed n-gram lookup added to the hidden streams before attention.
+    """PLE / Engram memory: a hashed n-gram lookup added to the hidden streams before attention.
 
-    Each n-gram order from 2 to `engram_max_ngram_size` is mixed into `engram_n_head_per_ngram` hash
-    ids, which index this layer's embedding table. The looked-up vectors are normalized per head,
-    concatenated and projected once into a shared value, then gated per hyper-connection channel by
-    how well that channel's query matches the memory's key.
+    Each n-gram order from 2 to `ngram_size` is mixed into `heads_per_ngram` hash ids, which index
+    this layer's embedding table. Looked-up vectors undergo per-vector fp8 (e4m3) round-trip, per-head
+    RMSNorm, shared value projection, and per-hyper-connection channel gating.
     """
 
     def __init__(self, config: HYV4FlashTextConfig, layer_id: int):
@@ -661,31 +666,22 @@ class HYV4FlashEngramLayer(nn.Module):
         self.layer_id = layer_id
         self.hidden_size = config.hidden_size
         self.hc_mult = config.hc_mult
-        self.max_ngram_size = config.engram_max_ngram_size
-        self.n_head_per_ngram = config.engram_n_head_per_ngram
-        self.fp8_embedding = config.engram_fp8_embedding
-        self.pad_id = config.engram_pad_id
-        self.seed = config.engram_seed
+        self.ngram_size = config.ngram_size
+        self.heads_per_ngram = config.heads_per_ngram
+        self.pad_id = config.ple_pad_id
+        self.seed = config.seed
 
         # One table for all heads, laid out n-gram-major: the order `hash_ngrams` produces the hash ids in.
-        head_vocab_sizes = [size for order in config.engram_layer_head_vocab_sizes[str(layer_id)] for size in order]
+        head_vocab_sizes = [size for order in config.ple_layer_head_vocab_sizes[str(layer_id)] for size in order]
         self.config_head_vocab_sizes = head_vocab_sizes
         self.num_hash_heads = len(head_vocab_sizes)
-        head_dim = config.engram_n_embed_per_ngram // self.n_head_per_ngram
-        engram_size = (self.max_ngram_size - 1) * config.engram_n_embed_per_ngram
+        head_dim = config.ple_embed_dim_per_ngram // self.heads_per_ngram
+        engram_size = (self.ngram_size - 1) * config.ple_embed_dim_per_ngram
 
         self.head_vocab_sizes = nn.Buffer(torch.tensor(head_vocab_sizes), persistent=False)
-        # Engram hashes a normalized vocabulary in which tokens that only differ by case, accent or
-        # whitespace share an id. The map is frozen with the checkpoint rather than rebuilt from the
-        # tokenizer, so the hashes stay the ones the memory was trained on.
-        self.lookup_table = nn.Buffer(torch.arange(config.engram_lookup_table_size, dtype=torch.int32))
-        # The multipliers define the hash, so the trained memory is only readable with the values it was built
-        # with. The checkpoint keeps the seed they were drawn from; the draw is bounded by the size of the
-        # compressed vocabulary, which for the identity map above is its length. `_init_weights` draws them
-        # again from the map the checkpoint loads.
-        self.hash_multipliers = nn.Buffer(
-            self.draw_hash_multipliers(config.engram_lookup_table_size), persistent=False
-        )
+        # Frozen normalized-vocabulary map shipped with the checkpoint.
+        self.lookup_table = nn.Buffer(torch.arange(config.ple_lookup_table_size, dtype=torch.int32))
+        self.hash_multipliers = nn.Buffer(self.draw_hash_multipliers(config.ple_lookup_table_size), persistent=False)
 
         self.multi_head_embedding = HYV4FlashEngramEmbedding(head_vocab_sizes, head_dim)
         self.lookup_per_head_norms = nn.ModuleList([nn.RMSNorm(head_dim) for _ in range(self.num_hash_heads)])
@@ -698,39 +694,34 @@ class HYV4FlashEngramLayer(nn.Module):
         self.unified_per_hc_scales = HYV4FlashEngramBranchScales(self.hc_mult, self.hidden_size)
 
     def draw_hash_multipliers(self, compressed_vocab_size: int) -> torch.Tensor:
-        """Draw the odd multipliers an n-gram is mixed with, as the memory was built: NumPy's default generator
-        seeded per layer, bounded so that a product with any compressed id stays within int64."""
+        """Draw odd n-gram hash multipliers with NumPy's default generator seeded per layer."""
         half_bound = max(1, np.iinfo(np.int64).max // compressed_vocab_size // 2)
         generator = np.random.default_rng(self.seed + 10007 * self.layer_id)
-        drawn = generator.integers(0, half_bound, size=self.max_ngram_size, dtype=np.int64)
+        drawn = generator.integers(0, half_bound, size=self.ngram_size, dtype=np.int64)
         return torch.tensor((drawn * 2 + 1).tolist(), dtype=torch.int64)
 
-    def hash_ngrams(self, ngram_tokens: torch.Tensor) -> torch.Tensor:
-        """Mix `[batch, tokens, max_ngram_size]` shifted token ids into one hash id per head."""
-        # The map covers the tokenizer's ids; the embedding pads past them and resizing adds more. Those ids
-        # have no normalized form and read as padding.
+    def hash_ngrams(self, ple_input_ids: torch.Tensor) -> torch.Tensor:
+        """Mix `[batch, tokens, ngram_size]` shifted token ids into one hash id per head."""
         table_size = self.lookup_table.shape[0]
-        compressed = self.lookup_table[ngram_tokens.clamp_max(table_size - 1)]
-        compressed = torch.where(ngram_tokens < table_size, compressed, self.lookup_table[self.pad_id])
+        compressed = self.lookup_table[ple_input_ids.clamp_max(table_size - 1)]
+        compressed = torch.where(ple_input_ids < table_size, compressed, self.lookup_table[self.pad_id])
         mixed = compressed.long() * self.hash_multipliers
         hash_ids = []
-        for ngram_size in range(2, self.max_ngram_size + 1):
+        for order in range(2, self.ngram_size + 1):
             mix = mixed[..., 0]
-            for offset in range(1, ngram_size):
+            for offset in range(1, order):
                 mix = torch.bitwise_xor(mix, mixed[..., offset])
-            order_start = (ngram_size - 2) * self.n_head_per_ngram
-            moduli = self.head_vocab_sizes[order_start : order_start + self.n_head_per_ngram]
+            order_start = (order - 2) * self.heads_per_ngram
+            moduli = self.head_vocab_sizes[order_start : order_start + self.heads_per_ngram]
             hash_ids.append(mix.unsqueeze(-1) % moduli)
         return torch.cat(hash_ids, dim=-1)
 
     def forward(
-        self, hidden_states: torch.Tensor, ngram_tokens: torch.Tensor, engram_mask: torch.Tensor
+        self, hidden_states: torch.Tensor, ple_input_ids: torch.Tensor, ple_mask: torch.Tensor
     ) -> torch.Tensor:
         """Return the residual to add to `[batch, tokens, hc_mult, hidden_size]` hidden streams."""
-        hash_ids = self.hash_ngrams(ngram_tokens)
-        embeddings = self.multi_head_embedding(hash_ids).to(hidden_states.dtype)
-        if self.fp8_embedding:
-            embeddings = _fp8_round_trip(embeddings)
+        hash_ids = self.hash_ngrams(ple_input_ids)
+        embeddings = _fp8_round_trip(self.multi_head_embedding(hash_ids).to(hidden_states.dtype))
         embeddings = torch.stack(
             [norm(embeddings[:, :, head]) for head, norm in enumerate(self.lookup_per_head_norms)], dim=2
         )
@@ -749,15 +740,11 @@ class HYV4FlashEngramLayer(nn.Module):
         main_signal = self.unified_pre_gamma * self.unified_rmsnorm(self.value_proj(embeddings))
         branch = self.unified_per_hc_scales(main_signal)
         engram_output = gates * main_signal.unsqueeze(2) + branch
-        return engram_output.masked_fill(~engram_mask[:, :, None, None], 0.0)
+        return engram_output.masked_fill(~ple_mask[:, :, None, None], 0.0)
 
 
 def _fp8_round_trip(x: torch.Tensor) -> torch.Tensor:
-    """Quantize to fp8 (e4m3) per vector and back, as Engram embeddings were trained to be read.
-
-    Published checkpoints store the Engram table in bf16 with no `quantization_config` or per-tensor
-    `weight_scale`, so `FineGrainedFP8Config` (`modules_to_convert` / `FP8Embedding`) does not apply.
-    """
+    """Per-vector dynamic fp8 (e4m3) round-trip matching QAT on bf16 checkpoints."""
     info = torch.finfo(torch.float8_e4m3fn)
     scale = x.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / info.max
     quantized = (x / scale).clamp(-info.max, info.max).to(torch.float8_e4m3fn).to(x.dtype) * scale
@@ -770,7 +757,7 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         self.attention_type = config.layer_types[layer_idx]
         self.post_self_attn_layernorm = HYV4FlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = HYV4FlashMoE(config) if config.mlp_layer_types[layer_idx] == "sparse" else HYV4FlashMLP(config)
-        # Dense layers apply their sandwich norm right after the MLP; MoE layers carry `combine_output_norm`
+        # Dense layers apply their sandwich norm right after the MLP; MoE layers carry `post_experts_norm`
         # inside the block so `HYV4FlashMLP` stays plain for both dense layers and `shared_experts`.
         self.post_mlp_layernorm = (
             nn.Identity()
@@ -778,7 +765,7 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
             else HYV4FlashRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         )
         self.engram_layer = None
-        if config.engram_layer_ids is not None and layer_idx + 1 in config.engram_layer_ids:
+        if config.ple_layer_ids is not None and layer_idx + 1 in config.ple_layer_ids:
             self.engram_layer = HYV4FlashEngramLayer(config, layer_idx + 1)
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -790,17 +777,14 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         cache: Cache | None = None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        indexer_group_position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        ngram_tokens: torch.Tensor | None = None,
-        engram_mask: torch.Tensor | None = None,
+        ple_input_ids: torch.Tensor | None = None,
+        ple_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
         dtype = hidden_states.dtype
 
-        # No token ids means no n-gram to look up, the same situation as a visual span, so the memory
-        # contributes nothing rather than guessing at hashes.
-        if self.engram_layer is not None and ngram_tokens is not None:
-            hidden_states = hidden_states + self.engram_layer(hidden_states, ngram_tokens, engram_mask)
+        if self.engram_layer is not None and ple_input_ids is not None:
+            hidden_states = hidden_states + self.engram_layer(hidden_states, ple_input_ids, ple_mask)
 
         residual = hidden_states
         post, hidden_states = self.attn_hc(hidden_states)
@@ -812,7 +796,6 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
             cache=cache,
             use_cache=use_cache,
             position_embeddings=position_embeddings,
-            indexer_group_position_embeddings=indexer_group_position_embeddings,
             **kwargs,
         )
         hidden_states = self.post_self_attn_layernorm(hidden_states)
@@ -832,14 +815,11 @@ class HYV4FlashPreTrainedModel(HYV4PreTrainedModel):
     config: HYV4FlashConfig
     input_modalities = ("image", "video", "text")
     _no_split_modules = ["HYV4FlashDecoderLayer"]
-    # Each Engram table is ~32 GB in bf16; skip placing it on accelerators under `device_map="auto"` when
-    # a GPU cannot fit the layer, mirroring `Qwen4ExpPreTrainedModel`.
+    # Keep ~32 GB PLE tables on CPU under `device_map="auto"` when GPUs cannot fit them.
     _no_placement_params = ["engram_layer.multi_head_embedding.embedding.weight"]
-    # The released checkpoints also carry the speculative-decoding draft layers (`mtp_layers` or `dfly_layers`),
-    # which only serving engines use.
-    _keys_to_ignore_on_load_unexpected = [r"model\.language_model\.(mtp|dfly)_layers\..*"]
-    # Spelled out rather than inherited: the entries are matched as substrings, and HY4's bare `scale`
-    # also catches this model's `unified_per_hc_scales`.
+    # Ignore serving-only speculative draft layers (`mtp` / `dfly`).
+    _keys_to_ignore_on_load_unexpected = [r"\.(mtp|dfly).*"]
+    # Explicit list so HYV4's bare `"scale"` does not match `unified_per_hc_scales`.
     _keep_in_fp32_modules_strict = [
         "e_score_correction_bias",
         "gate.weight",
@@ -853,24 +833,23 @@ class HYV4FlashPreTrainedModel(HYV4PreTrainedModel):
         "hc_head.hc_scale",
         "hc_head.hc_base",
         "sinks",
-        "key_value_projection",
-        "key_gate_projection",
-        "intra_group_ape",
+        "index_kpool_compress_value",
+        "index_kpool_compress_gate",
+        "index_kpool_compress_ape",
     ]
 
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, HYV4FlashCompressedIndexer):
-            init.normal_(module.intra_group_ape, mean=0.0, std=self.config.get_text_config().initializer_range)
+            init.normal_(
+                module.index_kpool_compress_ape, mean=0.0, std=self.config.get_text_config().initializer_range
+            )
         elif isinstance(module, HYV4FlashEngramLayer):
             init.ones_(module.unified_pre_gamma)
             for scale in module.unified_per_hc_scales.parameters():
                 init.normal_(scale, mean=0.0, std=0.006)
             init.copy_(module.head_vocab_sizes, torch.tensor(module.config_head_vocab_sizes))
-            # Without a trained map every token keeps its own id, which is the identity compression. A loaded
-            # map is left as is.
             init.copy_(module.lookup_table, torch.arange(module.lookup_table.shape[0], dtype=torch.int32))
-            # Loading fills the map before this runs, so the draw sees the map the memory was trained with.
             if not module.lookup_table.is_meta:
                 compressed_vocab_size = int(module.lookup_table.max()) + 1
                 init.copy_(module.hash_multipliers, module.draw_hash_multipliers(compressed_vocab_size))
@@ -895,23 +874,33 @@ class HYV4FlashTextModel(HYV4VLTextModel):
         super().__init__(config)
         self.rotary_emb = HYV4FlashRotaryEmbedding(config=config)
 
-    def build_ngram_tokens(self, input_ids: torch.LongTensor, position_ids: torch.LongTensor | None) -> torch.Tensor:
-        """Stack the token at each position with the `max_ngram_size - 1` tokens before it.
+    def reverse_embedding(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        """Recreate `input_ids` from `inputs_embeds` when PLE is active without `input_ids`."""
+        with torch.no_grad():
+            input_ids = (
+                (inputs_embeds[:, :, None, :] == self.embed_tokens.weight[None, None, :, :]).all(dim=3).nonzero()[:, 2]
+            )
+            try:
+                input_ids = input_ids.view(inputs_embeds.shape[:2])
+            except RuntimeError:
+                raise RuntimeError(
+                    "It seems like you tried to call `forward` from `inputs_embeds` without providing `input_ids`, and that "
+                    "the `inputs_embeds` you provided do not exactly match the embedding weights. Since HYV4Flash needs to "
+                    "reverse the embedding to compute PLE n-grams, make sure you provide exact `inputs_embeds`."
+                )
+        return input_ids
 
-        Positions reaching past the start of their sequence are filled with the pad id, so an n-gram
-        never spans two documents of a packed batch.
-        """
+    def build_ngram_tokens(self, input_ids: torch.LongTensor, position_ids: torch.LongTensor | None) -> torch.Tensor:
+        """Stack the token at each position with the `ngram_size - 1` tokens before it."""
         config = self.config
-        pad_id = config.engram_pad_id
-        # The leading position plane restarts at zero on every document, which is also where n-grams
-        # must stop. Without positions each row is one document, so plain offsets are enough.
+        pad_id = config.ple_pad_id
         if position_ids is None:
             document_offsets = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
         else:
             document_offsets = position_ids[0] if position_ids.ndim == 3 else position_ids
 
         shifted = [input_ids]
-        for offset in range(1, config.engram_max_ngram_size):
+        for offset in range(1, config.ngram_size):
             previous = F.pad(input_ids, (offset, 0), value=pad_id)[:, : input_ids.shape[1]]
             shifted.append(torch.where(document_offsets < offset, pad_id, previous))
         return torch.stack(shifted, dim=-1)
@@ -925,16 +914,16 @@ class HYV4FlashTextModel(HYV4VLTextModel):
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         use_cache: bool | None = None,
-        ngram_tokens: torch.Tensor | None = None,
-        engram_mask: torch.Tensor | None = None,
+        ple_input_ids: torch.Tensor | None = None,
+        ple_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> MoeModelOutputWithPast:
         r"""
-        ngram_tokens (`torch.LongTensor` of shape `(batch_size, sequence_length, engram_max_ngram_size)`, *optional*):
-            Token ids of the n-gram ending at each position, built by [`HYV4FlashModel.build_engram_inputs`].
-            Required when the model carries Engram memories.
-        engram_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Positions that own an n-gram. Visual and padding positions are left out, so the Engram
+        ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length, ngram_size)`, *optional*):
+            Shifted token ids of the n-gram ending at each position, built by [`HYV4FlashModel.build_ple_inputs`].
+            Computed from `input_ids` (or via `reverse_embedding`) when omitted and PLE is enabled.
+        ple_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Positions that own an n-gram. Visual and padding positions are left out, so the PLE
             memories add nothing there.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
@@ -958,36 +947,15 @@ class HYV4FlashTextModel(HYV4VLTextModel):
         if position_ids.shape[0] == 4:
             text_position_ids, position_ids = position_ids[0], position_ids[1:]
         elif position_ids.shape[0] == 1:
-            # A text-only step carries one plane; the three M-RoPE axes then all read the same positions.
             text_position_ids = position_ids[0]
             position_ids = position_ids.expand(3, -1, -1)
 
-        # Every indexer scores against the whole history, so the positions of the tokens already in the
-        # cache are kept with it. Storing them on the first indexed layer lets cache operations such as
-        # reset, crop and beam reordering carry the position history along.
-        indexer_position_ids = position_ids
-        if cache is not None and "indexed_attention" in self.config.layer_types:
-            indexer_cache = cache.layers[self.config.layer_types.index("indexed_attention")]
-            if hasattr(indexer_cache, "max_cache_len"):
-                # Static cache: write positions in-place into a fixed-shape buffer so CUDAGraphs never
-                # recompile or overwrite a dynamically concatenated history tensor across decode steps.
-                if indexer_cache.indexer_position_ids is None:
-                    indexer_cache.indexer_position_ids = torch.zeros(
-                        (position_ids.shape[0], position_ids.shape[1], indexer_cache.max_cache_len),
-                        dtype=position_ids.dtype,
-                        device=position_ids.device,
-                    )
-                    if not torch.compiler.is_compiling():
-                        torch._dynamo.mark_static_address(indexer_cache.indexer_position_ids)
-                write_slots = (
-                    torch.arange(position_ids.shape[-1], device=position_ids.device) + indexer_cache.get_seq_length()
-                )
-                indexer_cache.indexer_position_ids.index_copy_(-1, write_slots, position_ids)
-                indexer_position_ids = indexer_cache.indexer_position_ids
-            else:
-                if indexer_cache.indexer_position_ids is not None:
-                    indexer_position_ids = torch.cat([indexer_cache.indexer_position_ids, position_ids], dim=-1)
-                indexer_cache.indexer_position_ids = indexer_position_ids
+        if self.config.ple_layer_ids and ple_input_ids is None:
+            ple_source_ids = input_ids if input_ids is not None else self.reverse_embedding(inputs_embeds)
+            ple_input_ids = self.build_ngram_tokens(
+                ple_source_ids, text_position_ids if text_position_ids is not None else position_ids
+            )
+            ple_mask = ple_source_ids != self.config.ple_pad_id
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             mask_kwargs = {
@@ -996,10 +964,9 @@ class HYV4FlashTextModel(HYV4VLTextModel):
                 "attention_mask": attention_mask,
                 "cache": cache,
                 "position_ids": text_position_ids,
-                "allow_is_causal_skip": False,  # Always force creation to account for the indexer's selection
             }
             causal_mask_mapping = {
-                "indexed_attention": create_causal_mask(**mask_kwargs),
+                "indexed_attention": create_compression_mask(**mask_kwargs, **kwargs),
                 "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
             }
 
@@ -1007,15 +974,6 @@ class HYV4FlashTextModel(HYV4VLTextModel):
             layer_type: self.rotary_emb(inputs_embeds, position_ids=position_ids, layer_type=layer_type)
             for layer_type in self.rotary_emb.layer_types
         }
-        indexer_group_position_embeddings = None
-        if "indexed_attention" in self.config.layer_types and indexer_position_ids.shape[-1] > self.config.index_topk:
-            # A group carries the rotary phase of its first token; compute once for all indexed layers.
-            ratio = self.config.index_kpool
-            num_groups = indexer_position_ids.shape[-1] // ratio
-            group_position_ids = indexer_position_ids[..., : num_groups * ratio : ratio]
-            indexer_group_position_embeddings = self.rotary_emb(
-                inputs_embeds, position_ids=group_position_ids, layer_type="indexed_attention"
-            )
         hidden_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
 
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
@@ -1027,9 +985,8 @@ class HYV4FlashTextModel(HYV4VLTextModel):
                 position_ids=position_ids,
                 cache=cache,
                 use_cache=use_cache,
-                indexer_group_position_embeddings=indexer_group_position_embeddings,
-                ngram_tokens=ngram_tokens,
-                engram_mask=engram_mask,
+                ple_input_ids=ple_input_ids,
+                ple_mask=ple_mask,
                 **kwargs,
             )
 
@@ -1046,24 +1003,20 @@ class HYV4FlashModel(HYV4VLModel):
         self.vision_tower = AutoModel.from_config(config.vision_config)
         self.language_model = AutoModel.from_config(config.text_config)
 
-    def build_engram_inputs(
+    def build_ple_inputs(
         self, input_ids: torch.LongTensor | None, position_ids: torch.LongTensor | None
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Hash inputs for the Engram layers, and the mask of positions that own an n-gram.
-
-        Visual spans carry projector output rather than tokens, so no n-gram is defined over them; the
-        padding token is neutral for the same reason.
-        """
+        """Hash inputs for the PLE layers and the mask of positions that own an n-gram."""
         text_config = self.language_model.config
-        if text_config.engram_layer_ids is None or input_ids is None:
+        if text_config.ple_layer_ids is None or input_ids is None:
             return None, None
-        ngram_tokens = self.language_model.build_ngram_tokens(input_ids, position_ids)
-        engram_mask = (
+        ple_input_ids = self.language_model.build_ngram_tokens(input_ids, position_ids)
+        ple_mask = (
             (input_ids != self.config.image_token_id)
             & (input_ids != self.config.video_token_id)
-            & (input_ids != text_config.engram_pad_id)
+            & (input_ids != text_config.ple_pad_id)
         )
-        return ngram_tokens, engram_mask
+        return ple_input_ids, ple_mask
 
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
     def forward(
@@ -1080,17 +1033,16 @@ class HYV4FlashModel(HYV4VLModel):
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
-        ngram_tokens: torch.Tensor | None = None,
-        engram_mask: torch.Tensor | None = None,
+        ple_input_ids: torch.Tensor | None = None,
+        ple_mask: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalMoeBaseModelOutputWithPast:
         r"""
-        ngram_tokens (`torch.LongTensor` of shape `(batch_size, sequence_length, engram_max_ngram_size)`, *optional*):
-            Compressed token ids of the n-gram ending at each position. Built from `input_ids` when omitted;
-            `generate` passes them in because a cached step forwards one token but its n-gram reaches back
-            into the history.
-        engram_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
-            Positions that own an n-gram, built alongside `ngram_tokens`.
+        ple_input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length, ngram_size)`, *optional*):
+            Shifted token ids of the n-gram ending at each position. Built from `input_ids` (or via
+            `reverse_embedding`) when omitted; `generate` passes them in across cached decode steps.
+        ple_mask (`torch.BoolTensor` of shape `(batch_size, sequence_length)`, *optional*):
+            Positions that own an n-gram, built alongside `ple_input_ids`.
         """
         if (pixel_values is not None or pixel_values_videos is not None) and mm_encoder_outputs is not None:
             raise ValueError(
@@ -1099,6 +1051,11 @@ class HYV4FlashModel(HYV4VLModel):
 
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
+
+        # Recover token ids before visual features overwrite placeholder embeddings.
+        ple_source_ids = input_ids
+        if ple_input_ids is None and ple_source_ids is None and self.language_model.config.ple_layer_ids:
+            ple_source_ids = self.language_model.reverse_embedding(inputs_embeds)
 
         mm_encoder_outputs = mm_encoder_outputs if mm_encoder_outputs is not None else {}
         if mm_encoder_outputs.get("image") is None and pixel_values is not None:
@@ -1140,10 +1097,10 @@ class HYV4FlashModel(HYV4VLModel):
                 mm_token_type_ids=mm_token_type_ids,
             )
 
-        # Key difference: the Engram memories read the token ids, which the text backbone never sees
-        # once the visual features have been scattered into the embeddings.
-        if ngram_tokens is None:
-            ngram_tokens, engram_mask = self.build_engram_inputs(input_ids, position_ids)
+        # Key difference: PLE memories read token ids, which the text backbone never sees once visual
+        # features have been scattered into `inputs_embeds`.
+        if ple_input_ids is None:
+            ple_input_ids, ple_mask = self.build_ple_inputs(ple_source_ids, position_ids)
 
         outputs = self.language_model(
             input_ids=None,
@@ -1152,8 +1109,8 @@ class HYV4FlashModel(HYV4VLModel):
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            ngram_tokens=ngram_tokens,
-            engram_mask=engram_mask,
+            ple_input_ids=ple_input_ids,
+            ple_mask=ple_mask,
             **kwargs,
         )
 
@@ -1170,11 +1127,12 @@ class HYV4FlashForConditionalGeneration(HYV4VLForConditionalGeneration):
         model_inputs = super().prepare_inputs_for_generation(input_ids, **kwargs)
         # The n-gram ending at the token being generated reaches back into the history, which a cached
         # step no longer forwards, so hash the whole history here and keep the forwarded window.
-        ngram_tokens, engram_mask = self.model.build_engram_inputs(input_ids, None)
-        if ngram_tokens is not None:
-            forwarded = model_inputs["input_ids"].shape[1]
-            model_inputs["ngram_tokens"] = ngram_tokens[:, -forwarded:]
-            model_inputs["engram_mask"] = engram_mask[:, -forwarded:]
+        if model_inputs.get("input_ids") is not None and input_ids is not None and input_ids.shape[1] > 0:
+            ple_input_ids, ple_mask = self.model.build_ple_inputs(input_ids, None)
+            if ple_input_ids is not None:
+                forwarded = model_inputs["input_ids"].shape[1]
+                model_inputs["ple_input_ids"] = ple_input_ids[:, -forwarded:]
+                model_inputs["ple_mask"] = ple_mask[:, -forwarded:]
         return model_inputs
 
 

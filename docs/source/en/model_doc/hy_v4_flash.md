@@ -80,7 +80,6 @@ inputs = processor.apply_chat_template(
     add_generation_prompt=True,
     return_dict=True,
     return_tensors="pt",
-    processor_kwargs={"images_kwargs": {"device": model.device}},
 ).to(model.device)
 
 outputs = model.generate(**inputs, max_new_tokens=512, do_sample=False)

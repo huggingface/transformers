@@ -28,7 +28,7 @@ from transformers import (
 )
 from transformers.testing_utils import require_torch, torch_device
 
-from ...test_modeling_common import floats_tensor
+from ..._helpers import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -70,14 +70,14 @@ class HYV4FlashVisionText2TextModelTester(VLMModelTester):
         "index_n_heads": 2,
         "index_topk": 16,
         "index_kpool": 4,
-        "engram_layer_ids": [2],
-        "engram_max_ngram_size": 3,
-        "engram_n_head_per_ngram": 2,
-        "engram_n_embed_per_ngram": 16,
-        "engram_layer_head_vocab_sizes": {"2": [[101, 103], [107, 109]]},
-        "engram_pad_id": 0,
+        "ple_layer_ids": [2],
+        "ngram_size": 3,
+        "heads_per_ngram": 2,
+        "ple_embed_dim_per_ngram": 16,
+        "ple_layer_head_vocab_sizes": {"2": [[101, 103], [107, 109]]},
+        "ple_pad_id": 0,
         # Shorter than the vocabulary, as in the released checkpoint, so random ids also reach past the map
-        "engram_lookup_table_size": 250,
+        "ple_lookup_table_size": 250,
         "rope_parameters": {
             "indexed_attention": {"rope_type": "default", "rope_theta": 1e7, "mrope_section": [2, 1, 1]},
             "sliding_attention": {"rope_type": "default", "rope_theta": 1e4, "mrope_section": [2, 1, 1]},
@@ -147,6 +147,7 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = HYV4FlashVisionText2TextModelTester
     # Each token is routed to a subset of the experts, so not every expert receives a gradient.
     test_all_params_have_gradient = False
+    is_compression_based = True
     # Packed vision features have a leading singleton dimension and one newline token per merged row
     skip_test_image_features_output_shape = True
     skip_test_video_features_output_shape = True
@@ -201,13 +202,6 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
             key_shape, value_shape = self._get_attention_shape(batch_size, cached_length, text_config)
             self._check_attention_shapes(layer, cached_length, key_shape, value_shape)
 
-    @unittest.skip(
-        "The compressed indexer pools fixed-size groups of token slots, so left padding moves the group "
-        "boundaries and changes which tokens a query recalls"
-    )
-    def test_left_padding_compatibility(self):
-        pass
-
     def test_attention_outputs(self):
         """Override to account for the two head counts of the sliding and indexed layers"""
         config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
@@ -256,10 +250,6 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
     def test_can_set_attention_dynamically_composite_model(self):
         pass
 
-    @unittest.skip("Fundamentally incompatible with indexer - indexer has no boundary offset telling sequences apart")
-    def test_eager_padding_matches_padding_free_with_position_ids(self):
-        pass
-
     @unittest.skip(
         "mHC hidden states are wrongfully cropped, needs adjustments in `_split_model_outputs` in generation"
     )
@@ -286,8 +276,10 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
     def test_get_video_features_attentions(self):
         pass
 
-    @unittest.skip("The Engram memories read the token ids, which `inputs_embeds` alone cannot carry")
-    def test_inputs_embeds_matches_input_ids(self):
+    @unittest.skip(
+        "Cannot generate from random embeds since the PLE embedding needs to revert them if input_ids are not provided"
+    )
+    def test_generate_from_random_inputs_embeds(self):
         pass
 
     def test_reverse_loading_mapping(self, check_keys_were_modified=True, skip_base_model=True):
@@ -305,7 +297,7 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
         self.assertTrue(torch.isfinite(logits).all())
 
     def test_engram_forward_and_generate(self):
-        """Engram zeros visual/padding spans and produces identical outputs across cached and uncached generation."""
+        """PLE zeros visual/padding spans and produces identical outputs across cached and uncached generation."""
         config = self.model_tester.get_config()
         text_config = config.text_config
         torch.manual_seed(0)
@@ -315,20 +307,20 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
         )
 
         # Visual and padding positions must contribute zero residual.
-        input_ids = torch.tensor([[10, 11, config.image_token_id, text_config.engram_pad_id, 12]], device=torch_device)
-        ngram_tokens, engram_mask = model.model.build_engram_inputs(input_ids, None)
-        self.assertEqual(engram_mask.tolist(), [[True, True, False, False, True]])
+        input_ids = torch.tensor([[10, 11, config.image_token_id, text_config.ple_pad_id, 12]], device=torch_device)
+        ple_input_ids, ple_mask = model.model.build_ple_inputs(input_ids, None)
+        self.assertEqual(ple_mask.tolist(), [[True, True, False, False, True]])
         hidden_states = torch.randn(
             1, input_ids.shape[1], text_config.hc_mult, text_config.hidden_size, device=torch_device
         )
         with torch.no_grad():
-            residual = engram(hidden_states, ngram_tokens, engram_mask)
+            residual = engram(hidden_states, ple_input_ids, ple_mask)
         self.assertTrue((residual[0, 2] == 0).all())
         self.assertTrue((residual[0, 3] == 0).all())
         self.assertFalse((residual[0, 4] == 0).all())
 
-        # Cached generation must match uncached generation when Engram layers read the trailing n-gram history.
-        prompt = torch.randint(10, text_config.engram_lookup_table_size, (1, 8), device=torch_device)
+        # Cached generation must match uncached generation when PLE layers read the trailing n-gram history.
+        prompt = torch.randint(10, text_config.ple_lookup_table_size, (1, 8), device=torch_device)
         with torch.no_grad():
             cached = model.generate(
                 prompt,
@@ -374,10 +366,11 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
     def test_compressed_indexer_static_cache_matches_dynamic_cache(self):
         """StaticCache must place queries at their seen-token slots, not at the end of the preallocated buffer."""
         config = self.model_tester.get_config()
+        config.text_config.index_n_heads = 8
         # Prompt exceeds `index_topk` (16) so the compressed indexer actively prunes on every step.
         torch.manual_seed(0)
         model = HYV4FlashForConditionalGeneration(config).to(torch_device).eval()
-        input_ids = torch.randint(10, config.text_config.engram_lookup_table_size, (1, 20), device=torch_device)
+        input_ids = torch.randint(10, config.text_config.ple_lookup_table_size, (1, 20), device=torch_device)
 
         with torch.no_grad():
             dynamic = model.generate(
@@ -415,3 +408,27 @@ class HYV4FlashModelTest(VLMModelTest, unittest.TestCase):
         self.assertEqual(fp8_experts.hidden_dim, 16)
         self.assertEqual(fp8_experts.gate_up_proj.shape[-1], 16)
         self.assertEqual(fp8_experts.down_proj.shape[-2], 16)
+
+    def test_legacy_engram_config_bc_aliases(self):
+        """Legacy `engram_*` config keys map to canonical `ple_*` fields and drop `engram_fp8_embedding` cleanly."""
+        text_config = HYV4FlashTextConfig(
+            engram_layer_ids=[2],
+            engram_max_ngram_size=3,
+            engram_n_head_per_ngram=2,
+            engram_n_embed_per_ngram=16,
+            engram_layer_head_vocab_sizes={"2": [[101, 103], [107, 109]]},
+            engram_pad_id=7,
+            engram_seed=42,
+            engram_lookup_table_size=1024,
+            engram_fp8_embedding=True,
+        )
+        self.assertEqual(text_config.ple_layer_ids, [2])
+        self.assertEqual(text_config.ngram_size, 3)
+        self.assertEqual(text_config.heads_per_ngram, 2)
+        self.assertEqual(text_config.ple_embed_dim_per_ngram, 16)
+        self.assertEqual(text_config.ple_layer_head_vocab_sizes, {"2": [[101, 103], [107, 109]]})
+        self.assertEqual(text_config.ple_pad_id, 7)
+        self.assertEqual(text_config.seed, 42)
+        self.assertEqual(text_config.ple_lookup_table_size, 1024)
+        self.assertFalse(hasattr(text_config, "engram_fp8_embedding"))
+        self.assertFalse(hasattr(text_config, "engram_layer_ids"))

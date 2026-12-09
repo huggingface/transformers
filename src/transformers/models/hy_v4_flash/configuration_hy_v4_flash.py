@@ -35,27 +35,25 @@ class HYV4FlashTextConfig(PreTrainedConfig):
         Latent width the routed experts run in.
     index_kpool (`int`, *optional*, defaults to 4):
         Number of consecutive tokens pooled into one compressed index entry.
-    engram_layer_ids (`list[int]`, *optional*):
-        One-based indices of the layers carrying an Engram memory block. `None` disables Engram.
-    engram_max_ngram_size (`int`, *optional*, defaults to 3):
-        Longest n-gram hashed into the Engram memory. Orders `2..engram_max_ngram_size` are used.
-    engram_n_head_per_ngram (`int`, *optional*, defaults to 8):
+    ple_layer_ids (`list[int]`, *optional*):
+        One-based indices of the layers carrying a Per-Layer Embedding (PLE / Engram) memory block.
+        `None` disables PLE.
+    ngram_size (`int`, *optional*, defaults to 3):
+        Longest n-gram hashed into the PLE memory. Orders `2..ngram_size` are used.
+    heads_per_ngram (`int`, *optional*, defaults to 8):
         Number of hash heads per n-gram order.
-    engram_n_embed_per_ngram (`int`, *optional*, defaults to 768):
+    ple_embed_dim_per_ngram (`int`, *optional*, defaults to 768):
         Total embedding width per n-gram order, split evenly across its hash heads.
-    engram_layer_head_vocab_sizes (`dict[str, list[list[int]]]`, *optional*):
-        Hash-head vocabulary sizes of each Engram layer, keyed by its one-based index: one list per n-gram
-        order from 2 to `engram_max_ngram_size`, each holding `engram_n_head_per_ngram` sizes. Every size is
-        a distinct prime so two heads never share a modulus.
-    engram_pad_id (`int`, *optional*, defaults to 120002):
+    ple_layer_head_vocab_sizes (`dict[str, list[list[int]]]`, *optional*):
+        Hash-head vocabulary sizes of each PLE layer, keyed by its one-based index: one list per n-gram
+        order from 2 to `ngram_size`, each holding `heads_per_ngram` sizes. Every size is a distinct prime
+        so two heads never share a modulus.
+    ple_pad_id (`int`, *optional*, defaults to 120002):
         Token id used to pad n-grams that reach past the start of a sequence.
-    engram_fp8_embedding (`bool`, *optional*, defaults to `True`):
-        Whether Engram embeddings undergo per-vector dynamic fp8 (e4m3) round-trip quantization on lookup,
-        matching training. Published checkpoints store the tables in bf16 without quantization scales.
-    engram_seed (`int`, *optional*, defaults to 0):
-        Seed the hash multipliers of every Engram layer are drawn from. The trained memory is only readable
+    seed (`int`, *optional*, defaults to 0):
+        Seed the hash multipliers of every PLE layer are drawn from. The trained memory is only readable
         with the multipliers it was built with, so this must match the checkpoint.
-    engram_lookup_table_size (`int`, *optional*, defaults to 120818):
+    ple_lookup_table_size (`int`, *optional*, defaults to 120818):
         Number of token ids the frozen normalized-vocabulary map covers: the tokenizer's vocabulary, which
         `vocab_size` pads past. Ids beyond it read as padding.
     n_group (`int`, *optional*, defaults to 1):
@@ -163,20 +161,35 @@ class HYV4FlashTextConfig(PreTrainedConfig):
     moe_hidden_size: int = 1536
     sliding_window: int = 512
     index_kpool: int = 4
-    engram_layer_ids: list[int] | None = None
-    engram_max_ngram_size: int = 3
-    engram_n_head_per_ngram: int = 8
-    engram_n_embed_per_ngram: int = 768
-    engram_layer_head_vocab_sizes: dict | None = None
-    engram_pad_id: int = 120002
-    engram_fp8_embedding: bool = True
-    engram_seed: int = 0
-    engram_lookup_table_size: int = 120818
+    ple_layer_ids: list[int] | None = None
+    ngram_size: int = 3
+    heads_per_ngram: int = 8
+    ple_embed_dim_per_ngram: int = 768
+    ple_layer_head_vocab_sizes: dict | None = None
+    ple_pad_id: int = 120002
+    seed: int = 0
+    ple_lookup_table_size: int = 120818
 
     def __post_init__(self, **kwargs):
         # BC: published checkpoints name the latent expert width `routed_expert_hidden_size`.
         if "routed_expert_hidden_size" in kwargs:
             self.moe_hidden_size = kwargs.pop("routed_expert_hidden_size")
+
+        # BC: map legacy `engram_*` checkpoint config keys to the shared `ple_*` / n-gram names.
+        for legacy_key, canonical_key in (
+            ("engram_layer_ids", "ple_layer_ids"),
+            ("engram_max_ngram_size", "ngram_size"),
+            ("engram_n_head_per_ngram", "heads_per_ngram"),
+            ("engram_n_embed_per_ngram", "ple_embed_dim_per_ngram"),
+            ("engram_layer_head_vocab_sizes", "ple_layer_head_vocab_sizes"),
+            ("engram_pad_id", "ple_pad_id"),
+            ("engram_seed", "seed"),
+            ("engram_lookup_table_size", "ple_lookup_table_size"),
+        ):
+            if legacy_key in kwargs:
+                setattr(self, canonical_key, kwargs.pop(legacy_key))
+        # BC: per-vector fp8 e4m3 round-trip on PLE lookups is always enabled; discard legacy flag.
+        kwargs.pop("engram_fp8_embedding", None)
 
         # Accept the published checkpoint's compressed-indexer aliases alongside the canonical `index_*` names.
         if "compressed_indexer_compress_ratio" in kwargs:
@@ -230,6 +243,10 @@ class HYV4FlashTextConfig(PreTrainedConfig):
         # Skips `HYV4Config.__post_init__`, which derives `indexer_types` for HYV4's full/shared indexer split.
         super().__post_init__(**kwargs)
 
+    @property
+    def index_group_size(self) -> int:
+        return self.index_kpool
+
     def convert_rope_params_to_dict(self, **kwargs):
         # Two things `PreTrainedConfig.convert_rope_params_to_dict` cannot do on its own:
         # 1. `remap_legacy_layer_types` remaps `layer_types`, not the keys inside `rope_parameters`, so the
@@ -280,22 +297,22 @@ class HYV4FlashTextConfig(PreTrainedConfig):
 
         # The sizes are the hash moduli, read by n-gram order and head; a table of the wrong shape would not
         # fail later, it would hash against the wrong moduli.
-        if self.engram_layer_ids and not self.engram_pad_id < self.engram_lookup_table_size:
+        if self.ple_layer_ids and not self.ple_pad_id < self.ple_lookup_table_size:
             raise ValueError(
-                f"`engram_lookup_table_size` ({self.engram_lookup_table_size}) must cover `engram_pad_id` "
-                f"({self.engram_pad_id}): ids past the map read as padding."
+                f"`ple_lookup_table_size` ({self.ple_lookup_table_size}) must cover `ple_pad_id` "
+                f"({self.ple_pad_id}): ids past the map read as padding."
             )
-        num_orders = self.engram_max_ngram_size - 1
-        for layer_id in self.engram_layer_ids or []:
-            sizes = (self.engram_layer_head_vocab_sizes or {}).get(str(layer_id))
+        num_orders = self.ngram_size - 1
+        for layer_id in self.ple_layer_ids or []:
+            sizes = (self.ple_layer_head_vocab_sizes or {}).get(str(layer_id))
             if (
                 not isinstance(sizes, list)
                 or len(sizes) != num_orders
-                or any(not isinstance(order, list) or len(order) != self.engram_n_head_per_ngram for order in sizes)
+                or any(not isinstance(order, list) or len(order) != self.heads_per_ngram for order in sizes)
             ):
                 raise ValueError(
-                    f"`engram_layer_head_vocab_sizes['{layer_id}']` must hold {num_orders} lists (n-gram orders 2 "
-                    f"to {self.engram_max_ngram_size}) of {self.engram_n_head_per_ngram} sizes each, got {sizes}."
+                    f"`ple_layer_head_vocab_sizes['{layer_id}']` must hold {num_orders} lists (n-gram orders 2 "
+                    f"to {self.ngram_size}) of {self.heads_per_ngram} sizes each, got {sizes}."
                 )
 
 

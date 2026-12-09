@@ -268,6 +268,36 @@ def _build_checkpoint_conversion_mapping():
             WeightRenaming(r"\.mlp\.post_fc2_norm\.weight", ".post_mlp_layernorm.weight"),
             WeightRenaming(r"\.mlp\.routed_expert_down_proj\.weight", ".mlp.pre_expert_proj.weight"),
             WeightRenaming(r"\.mlp\.routed_expert_up_proj\.weight", ".mlp.post_expert_proj.weight"),
+            WeightRenaming(r"\.mlp\.combine_output_norm\.weight", ".mlp.post_experts_norm.weight"),
+            # Align compressed indexer submodule names with other DSA models
+            WeightRenaming(
+                r"\.self_attn\.compressed_indexer\.query_projection\.weight", ".self_attn.indexer.wq_b.weight"
+            ),
+            WeightRenaming(
+                r"\.self_attn\.compressed_indexer\.head_weight_projection\.weight",
+                ".self_attn.indexer.weights_proj.weight",
+            ),
+            WeightRenaming(
+                r"\.self_attn\.compressed_indexer\.token_key_projection\.weight", ".self_attn.indexer.wk.weight"
+            ),
+            WeightRenaming(
+                r"\.self_attn\.compressed_indexer\.token_key_norm\.weight", ".self_attn.indexer.k_norm.weight"
+            ),
+            WeightRenaming(
+                r"\.self_attn\.compressed_indexer\.intra_group_ape", ".self_attn.indexer.index_kpool_compress_ape"
+            ),
+            WeightRenaming(
+                r"\.self_attn\.compressed_indexer\.key_gate_projection\.weight",
+                ".self_attn.indexer.index_kpool_compress_gate.weight",
+            ),
+            WeightRenaming(
+                r"\.self_attn\.compressed_indexer\.key_value_projection\.weight",
+                ".self_attn.indexer.index_kpool_compress_value.weight",
+            ),
+            WeightRenaming(
+                r"\.self_attn\.compressed_indexer\.key_norm\.weight",
+                ".self_attn.indexer.index_kpool_compress_norm.weight",
+            ),
             # Follow DSv4 HC standards, dropping the `hc_pre` level the checkpoint carries
             WeightRenaming(r"\.hc_attn_layer\.hc_pre\.hc_fn", ".attn_hc.fn"),
             WeightRenaming(r"\.hc_attn_layer\.hc_pre\.hc_base", ".attn_hc.base"),
