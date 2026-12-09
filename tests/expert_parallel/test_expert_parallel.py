@@ -148,10 +148,8 @@ class TestExpertParallelLayer(TestCasePlus):
             ({"kernels_available": False}, "kernel unavailable"),
             ({"cuda_available": False}, "requires CUDA"),
             ({"capability": (8, 0)}, "compute capability 9.0"),
-            ({"nvcc_present": False}, "needs a CUDA toolkit"),
-            ({"nvcc_version": (12, 9)}, "toolkit ≥ 13.1"),
-            ({"nccl_libraries": ()}, "0 are loaded"),
-            ({"nccl_libraries": ("libnccl.so.2", "other/libnccl.so.2")}, "2 are loaded"),
+            ({"nvcc_present": False}, "toolkit ≥ 13.1 with `nvcc`, found none"),
+            ({"nvcc_version": (12, 9)}, "toolkit ≥ 13.1 with `nvcc`, found 12.9"),
             ({"nccl_version": (2, 30, 7)}, "NCCL ≥ 2.32.3, but PyTorch loaded 2.30.7"),
             ({"kernel": None}, "Failed to load"),
         ):
@@ -410,7 +408,6 @@ def _deepep_environment(
     capability=(9, 0),
     nvcc_present=True,
     nvcc_version=(13, 1),
-    nccl_libraries=("libnccl.so.2",),
     nccl_version=(2, 32, 3),
     kernel=SimpleNamespace(EPBuffer=object),
 ):
@@ -426,8 +423,7 @@ def _deepep_environment(
             (torch.cuda, "get_device_capability", capability),
             (deepep, "_get_cuda_home", cuda_home),
             (deepep, "_get_nvcc_version", nvcc_version),
-            (deepep, "_get_loaded_nccl_libraries", list(nccl_libraries)),
-            (deepep, "_get_nccl_runtime_version", nccl_version),
+            (deepep, "_get_nccl_version", nccl_version),
             (deepep, "lazy_load_kernel", kernel),
         ):
             stack.enter_context(patch.object(target, name, return_value=value))

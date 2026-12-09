@@ -45,31 +45,16 @@ MIN_NVCC_VERSION = (13, 1)
 # ── Kernel loading ─────────────────────────────────────────────────────────────
 
 
-def _get_loaded_nccl_libraries() -> list[str]:
-    """Paths of the NCCL libraries mapped into this process: the ones PyTorch loaded, which DeepEP's NCCL symbols
-    resolve to."""
-    libraries = []
-    try:
-        with open("/proc/self/maps", encoding="utf-8") as f:
-            for line in f:
-                path = line.split()[-1]
-                if "libnccl" in os.path.basename(path) and ".so" in path and path not in libraries:
-                    libraries.append(path)
-    except OSError:
-        pass
-    return libraries
-
-
-def _get_nccl_runtime_version(library: str) -> tuple[int, int, int] | None:
-    """Version of the NCCL library at `library`, from its `ncclGetVersion`. `torch.cuda.nccl.version()` is the
-    version PyTorch was built against, not necessarily the one it loaded."""
+def _get_nccl_version() -> tuple[int, int, int] | None:
+    """The version of the NCCL PyTorch loaded, which DeepEP runs on. `torch.cuda.nccl.version()` is the one PyTorch was
+    built against."""
     try:
         code = ctypes.c_int()
-        if ctypes.CDLL(library).ncclGetVersion(ctypes.byref(code)) != 0:
+        if ctypes.CDLL("libnccl.so.2").ncclGetVersion(ctypes.byref(code)) != 0:
             return None
     except (OSError, AttributeError):
         return None
-    return code.value // 10000, (code.value % 10000) // 100, code.value % 100
+    return code.value // 10000, code.value % 10000 // 100, code.value % 100
 
 
 @functools.lru_cache
@@ -93,38 +78,25 @@ def is_deepep_loadable(raise_error: bool = False) -> bool:
     # DeepEP JIT-compiles its kernels with nvcc, found the same way DeepGEMM's JIT finds it.
     required_nvcc = ".".join(map(str, MIN_NVCC_VERSION))
     cuda_home = _get_cuda_home()
-    if cuda_home is None or not os.path.isfile(os.path.join(cuda_home, "bin", "nvcc")):
-        return maybe_import_error(
-            f"DeepEP compiles its kernels at runtime and needs a CUDA toolkit ≥ {required_nvcc} with `nvcc`, but none "
-            f"was found{f' in `{cuda_home}/bin`' if cuda_home else ''}. Set `CUDA_HOME` to one, e.g. after "
-            f'`pip install "nvidia-cuda-nvcc>={required_nvcc}"`, its `nvidia/cu13` directory.',
-            raise_error=raise_error,
-        )
-    nvcc_version = _get_nvcc_version()
+    has_nvcc = cuda_home is not None and os.path.isfile(os.path.join(cuda_home, "bin", "nvcc"))
+    nvcc_version = _get_nvcc_version() if has_nvcc else None
     if nvcc_version is None or nvcc_version < MIN_NVCC_VERSION:
-        found = "an unknown version" if nvcc_version is None else ".".join(map(str, nvcc_version))
+        found = ".".join(map(str, nvcc_version)) if nvcc_version else "none"
         return maybe_import_error(
-            f"DeepEP needs a CUDA toolkit ≥ {required_nvcc} to compile its kernels, but `{cuda_home}` holds "
-            f"{found}. Point `CUDA_HOME` at a newer toolkit.",
+            f"DeepEP compiles its kernels at runtime and needs a CUDA toolkit ≥ {required_nvcc} with `nvcc`, found "
+            f'{found} (`CUDA_HOME={cuda_home}`). Point `CUDA_HOME` at one, e.g. `pip install "nvidia-cuda-nvcc>='
+            f'{required_nvcc}"` and its `nvidia/cu13` directory.',
             raise_error=raise_error,
         )
 
     # DeepEP links no NCCL of its own: it runs on the one PyTorch loaded, which needs the device API of 2.32.3.
     required_nccl = ".".join(map(str, MIN_NCCL_VERSION))
-    libraries = _get_loaded_nccl_libraries()
-    if len(libraries) != 1:
-        return maybe_import_error(
-            f"DeepEP runs on the NCCL library PyTorch loads, but {len(libraries)} are loaded"
-            f"{': ' + ', '.join(libraries) if libraries else ''}. Use a PyTorch build that loads one NCCL "
-            f"≥ {required_nccl}.",
-            raise_error=raise_error,
-        )
-    nccl_version = _get_nccl_runtime_version(libraries[0])
+    nccl_version = _get_nccl_version()
     if nccl_version is None or nccl_version < MIN_NCCL_VERSION:
         found = "an unknown version" if nccl_version is None else ".".join(map(str, nccl_version))
         return maybe_import_error(
-            f"DeepEP requires NCCL ≥ {required_nccl}, but PyTorch loaded {found} ({libraries[0]}). Upgrade the NCCL "
-            f'PyTorch loads, e.g. `pip install "nvidia-nccl-cu13>={required_nccl}"` for a CUDA 13 build of PyTorch.',
+            f"DeepEP requires NCCL ≥ {required_nccl}, but PyTorch loaded {found}. Upgrade the NCCL PyTorch loads, "
+            f'e.g. `pip install "nvidia-nccl-cu13>={required_nccl}"` for a CUDA 13 build of PyTorch.',
             raise_error=raise_error,
         )
 
@@ -388,18 +360,14 @@ _deepep_combine.register_autograd(_combine_backward, setup_context=_combine_setu
 
 def deepep_dispatch(hidden_states, top_k_index, top_k_weights, group, num_experts, capacity, cpu_sync):
     """
-    DeepEP's dispatch in its expanded layout: one received row per (token, local expert) slot, grouped by local
-    expert, with that slot's routing weight. `capacity` bounds the tokens of every rank of `group` and must be the same
-    on all of them.
+    DeepEP's dispatch in its expanded layout: one row per (token, local expert), grouped by local expert, with that
+    row's routing weight. `capacity` bounds every rank's tokens and is the same on all ranks of `group`.
 
-    With `cpu_sync`, DeepEP reads the received counts back to the host and returns exactly the received rows. Without
-    it, nothing waits on the host (CUDA graph capture, `torch.compile`): the rows are sized for the worst case, every
-    rank sending `capacity` tokens with all of their top-k experts on this rank, so they can never overflow, and the
-    rows past the received total are zero and routed to the local expert id `num_local_experts`, which the experts
-    skip.
+    - With `cpu_sync`, the rows are exactly the received ones.
+    - Without it (CUDA graph capture, `torch.compile`), the rows are sized for the worst case. The unused ones are zero
+      and routed to the local expert id `num_local_experts`, which the experts skip.
 
-    Returns the rows, their local expert ids, their routing weights and the handle `deepep_combine` takes. Tokens travel
-    in bfloat16.
+    Returns the rows (bfloat16), their local expert ids, their routing weights and the handle `deepep_combine` takes.
     """
     if hidden_states.size(-1) % 256:
         # DeepEP's combine moves rows in chunks of 32 lanes x 8 bfloat16 values

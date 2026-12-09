@@ -45,6 +45,7 @@ if is_torch_distributed_available():
     from torch.distributed._functional_collectives import all_to_all_single_autograd
     from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
+    from ..integrations.deepep import deepep_combine, deepep_dispatch, load_deepep_kernel
     from .parallel_utils import _AllReduceBackward, _AllReduceForward, _WaitTensor
 
 
@@ -177,16 +178,6 @@ class EPImplementation:
         raise NotImplementedError
 
 
-def _run_on_received(experts_forward, tokens, expert_ids, weights):
-    """This rank's experts on the rows a token exchange brought them."""
-    if tokens.shape[0] == 0:
-        # Keep the empty rows connected to backward, so the reverse exchange and FSDP's reduction still run.
-        return experts_forward(
-            tokens.sum(dim=0, keepdim=True), expert_ids.new_zeros((1, 1)), weights.new_ones((1, 1))
-        )[:0]
-    return experts_forward(tokens, expert_ids, weights)
-
-
 class _AllToAllState(NamedTuple):
     top_k_weights: torch.Tensor
     order: torch.Tensor
@@ -226,7 +217,14 @@ class AllToAllEP(EPImplementation):
 
     def __call__(self, hidden_states, top_k_index, top_k_weights):
         tokens, expert_ids, weights, state = self._dispatch_tokens(hidden_states, top_k_index, top_k_weights)
-        return self._combine_tokens(_run_on_received(self.experts_forward, tokens, expert_ids, weights), state)
+        if tokens.shape[0] == 0:
+            # Keep the empty rows connected to backward, so the reverse exchange and FSDP's reduction still run.
+            expert_output = self.experts_forward(
+                tokens.sum(dim=0, keepdim=True), expert_ids.new_zeros((1, 1)), weights.new_ones((1, 1))
+            )[:0]
+        else:
+            expert_output = self.experts_forward(tokens, expert_ids, weights)
+        return self._combine_tokens(expert_output, state)
 
     def _dispatch_tokens(self, hidden_states, top_k_index, top_k_weights):
         """Each (token, expert) pair to the expert's rank: the rows this rank's experts run on, their local expert ids
@@ -310,57 +308,34 @@ class AllReduceEP(EPImplementation):
         return _AllReduceForward.apply(expert_output, ep_group)
 
 
-class DeepEP(EPImplementation):
+class DeepEP(AllToAllEP):
     """
-    DeepEP's dispatch and combine (`kernels-community/deep-ep`), in its expanded layout: each rank receives one row per
-    (token, local expert) slot, grouped by local expert, with that slot's routing weight, so its experts only see their
-    own routes and apply the weights, and the combine sums each token's rows back on the token's rank. The ranks of a
-    TP group each send a disjoint slice of the batch they share, as with `AllToAllEP`. Tokens travel in bfloat16.
+    `AllToAllEP` with DeepEP's dispatch and combine (`kernels-community/deep-ep`). Each rank receives one row per
+    (token, local expert), with that row's routing weight, and the combine sums each token's rows back.
 
-    Eagerly, DeepEP reads the received counts back to the host, so the experts get exactly the received rows. Under CUDA
-    graph capture or `torch.compile`, it runs without that sync: the received rows are sized for the worst case (every
-    rank sending its whole capacity of tokens with all of their top-k experts here), so they cannot overflow, and the
-    rows past the received total are zeroed and skipped by the experts. The capacity is the batch per rank rounded up to
-    a power of two, and must be the same on every rank of the EP group: eagerly, ranks holding different batches agree
-    on it with one small all-reduce; under capture or compilation, each rank derives it from its own batch, so the
-    ranks of a group must run batches of the same size (as padded CUDA graph batches are).
-
-    Every layer of an EP group shares one DeepEP buffer, built on the first forward and rebuilt larger when a batch
-    outgrows it. Buffers are never allocated during capture: run the batch size eagerly once before capturing it (the
-    usual warm-up). `transformers.integrations.deepep.destroy_deepep_buffers()` frees them; call it on every rank
-    before destroying the process groups.
-
-    Needs a GPU of compute capability 9.0 or newer, the NCCL PyTorch loads ≥ 2.32.3 and a CUDA toolkit ≥ 13.1 (`nvcc`)
-    at runtime; building the implementation raises an `ImportError` naming the missing requirement.
+    - Eagerly, DeepEP reads the received counts back to the host, like the all-to-all.
+    - Under CUDA graph capture or `torch.compile`, it skips that sync. The rows are sized for the worst case and the
+      unused ones are skipped by the experts, so decode captures in a CUDA graph. The ranks of the EP group must then
+      run batches of the same size.
+    - Every layer of an EP group shares one buffer. Run each batch size eagerly once before capturing it.
+      `transformers.integrations.deepep.destroy_deepep_buffers()` frees the buffers.
     """
 
     def __init__(self, experts: nn.Module, ep_mesh: DeviceMesh, tp_mesh: DeviceMesh):
         super().__init__(experts, ep_mesh, tp_mesh)
-        from ..integrations.deepep import load_deepep_kernel
-
         load_deepep_kernel()
 
-    def tokens_per_rank(self, num_tokens, sync_free, device):
-        """The most tokens a rank of the EP group sends: the largest TP slice. Eagerly, ranks holding different
-        batches agree on it with one small all-reduce; under capture or compilation, the ranks must run batches of the
-        same size."""
-        tokens = max(1, -(-num_tokens // self.tp_mesh.size()))
-        if sync_free or self.shares_batch:
-            return tokens
-        tokens = torch.tensor([tokens], device=device)
-        all_reduce(tokens, op=ReduceOp.MAX, group=self.ep_mesh.get_group())
-        return int(tokens.item())
-
-    def __call__(self, hidden_states, top_k_index, top_k_weights):
-        tokens, expert_ids, weights, state = self._dispatch_tokens(hidden_states, top_k_index, top_k_weights)
-        return self._combine_tokens(_run_on_received(self.experts_forward, tokens, expert_ids, weights), state)
-
     def _dispatch_tokens(self, hidden_states, top_k_index, top_k_weights):
-        from ..integrations.deepep import deepep_dispatch
-
         num_tokens = hidden_states.size(0)
         sync_free = torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
-        capacity = _power_of_two_at_least(self.tokens_per_rank(num_tokens, sync_free, hidden_states.device))
+        # The most tokens a rank sends (the largest TP slice), the same on every rank: ranks holding different batches
+        # agree on it eagerly. Rounded up to a power of two, so batch sizes share a buffer.
+        tokens = max(1, -(-num_tokens // self.tp_mesh.size()))
+        if not (sync_free or self.shares_batch):
+            tokens = torch.tensor([tokens], device=hidden_states.device)
+            all_reduce(tokens, op=ReduceOp.MAX, group=self.ep_mesh.get_group())
+            tokens = int(tokens.item())
+        capacity = 1 << (tokens - 1).bit_length()
         hidden_states, top_k_index, top_k_weights = _slice_over_tp(
             self.tp_mesh, hidden_states, top_k_index, top_k_weights
         )
@@ -378,8 +353,6 @@ class DeepEP(EPImplementation):
         return tokens, expert_ids.unsqueeze(-1), weights.unsqueeze(-1).to(tokens.dtype), (handle, num_tokens)
 
     def _combine_tokens(self, expert_output, state):
-        from ..integrations.deepep import deepep_combine
-
         handle, num_tokens = state
         return _gather_over_tp(self.tp_mesh, deepep_combine(expert_output, handle), num_tokens)
 
@@ -412,14 +385,6 @@ class AutoEP(EPImplementation):
         if self.all_reduce is not None and not (torch.is_grad_enabled() and hidden_states.requires_grad):
             return self.all_reduce(hidden_states, top_k_index, top_k_weights)
         return self.all_to_all(hidden_states, top_k_index, top_k_weights)
-
-
-def _power_of_two_at_least(n):
-    """DeepEP sizes its exchange by tokens per rank; rounding them up to a power of two lets batch sizes share it."""
-    capacity = 1
-    while capacity < n:
-        capacity *= 2
-    return capacity
 
 
 class MegaMoeEP(EPImplementation):
