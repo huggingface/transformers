@@ -54,7 +54,7 @@ from ...utils import (
     torch_int,
 )
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
+from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..clip.configuration_clip import CLIPVisionConfig
 from ..clip.modeling_clip import CLIPAttention, CLIPEncoderLayer, CLIPVisionEmbeddings, CLIPVisionModel
@@ -272,13 +272,12 @@ class UnlimitedOcrProcessor(DeepseekOcr2Processor):
         """
         vision_data = {}
         if image_sizes is not None:
-            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
-                **self._merge_kwargs(**kwargs)["images_kwargs"]
-            )
-            min_patches = images_kwargs["min_patches"]
-            max_patches = images_kwargs["max_patches"]
-            tile_size = images_kwargs["tile_size"]
-            crop_to_patches = images_kwargs["crop_to_patches"]
+            images_kwargs = self._merge_kwargs(**kwargs)["images_kwargs"]
+            image_processor = self.image_processor
+            min_patches = images_kwargs.get("min_patches", image_processor.min_patches)
+            max_patches = images_kwargs.get("max_patches", image_processor.max_patches)
+            tile_size = images_kwargs.get("tile_size", image_processor.tile_size)
+            crop_to_patches = images_kwargs.get("crop_to_patches", image_processor.crop_to_patches)
 
             num_image_tokens = []
             for height, width in image_sizes:
@@ -1103,13 +1102,6 @@ def create_reference_sliding_window_causal_mask(
     # is also an or mask.
     if or_mask_function is not None:
         prefill_mask_function = or_masks(prefill_mask_function, or_mask_function)
-
-    # Flash Attention attends to the whole cache (the prefill and the last window), which is right unless several
-    # tokens follow the prefill in one forward: the overlay is kept then, so that Flash Attention raises
-    prefill_cumulative_length = 0 if layer is None else layer.prefill_cumulative_length
-    num_tokens_after_prefill = inputs_embeds.shape[1] - (prefill_length - prefill_cumulative_length)
-    if is_flash_attention_requested(config) and num_tokens_after_prefill <= 1:
-        prefill_mask_function = or_mask_function
 
     return create_sliding_window_causal_mask(
         config=config,

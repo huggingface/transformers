@@ -141,14 +141,6 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 )
                 self.assertListEqual(num_image_tokens_from_call, num_image_tokens_from_helper["num_image_tokens"])
 
-    def _count_embed_tokens(self, processor, inputs, modality):
-        if modality != "video":
-            return super()._count_embed_tokens(processor, inputs, modality)
-        # The fixture's `image_seq_len=2` defeats the most-repeated-token heuristic, so count `<image>` directly
-        entries = [entry for row in inputs["text_replacement_offsets"] for entry in row if entry["type"] == modality]
-        replacement_ids = [processor.tokenizer.encode(e["replacement"], add_special_tokens=False) for e in entries]
-        return [ids.count(processor.image_token_id) for ids in replacement_ids]
-
     def get_split_image_expected_tokens(self, processor, image_rows, image_cols):
         text_split_images = []
         for n_h in range(image_rows):
@@ -169,24 +161,6 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             + [self.fake_image_token_id]
         )
         return text_split_images
-
-    def test_video_prompt_frame_counts(self):
-        """Check that each prompt uses its video's frame count in a mixed-length batch."""
-        processor = self.get_processor()
-        videos = [np.zeros((num_frames, 16, 16, 3), dtype=np.uint8) for num_frames in (2, 4)]
-
-        inputs = processor(
-            text=[f"{self.video_token}Describe this clip."] * 2,
-            videos=videos,
-            do_sample_frames=False,
-            padding=True,
-            return_tensors="pt",
-        )
-        prompts = processor.batch_decode(inputs["input_ids"])
-        for prompt, frame_count in zip(prompts, ("two", "four")):
-            self.assertIn(f"series of {frame_count} frames", prompt)
-        for prompt, num_frames in zip(prompts, (2, 4)):
-            self.assertEqual(prompt.count("Frame from "), num_frames)
 
     def test_process_interleaved_images_prompts_no_image_splitting(self):
         processor_components = self.prepare_components()

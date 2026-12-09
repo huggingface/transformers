@@ -50,9 +50,9 @@ from ..glm4v.modeling_glm4v import (
     Glm4vTextModel,
     Glm4vTextRotaryEmbedding,
     Glm4vVisionModel,
+    Glm4vVisionRotaryEmbedding,
 )
 from ..gpt_neox.modeling_gpt_neox import apply_rotary_pos_emb
-from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen3_vl_moe.modeling_qwen3_vl_moe import (
     load_balancing_loss_func,
 )
@@ -232,7 +232,7 @@ class Glm4vMoePreTrainedModel(Glm4MoePreTrainedModel):
     _can_record_outputs = {}
 
 
-class Glm4vMoeVisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
+class Glm4vMoeVisionRotaryEmbedding(Glm4vVisionRotaryEmbedding):
     pass
 
 
@@ -426,10 +426,15 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
         mm_token_type_ids: torch.IntTensor | None = None,
+        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | MultimodalMoeCausalLMOutputWithPast:
+        output_router_logits = (
+            output_router_logits if output_router_logits is not None else self.config.text_config.output_router_logits
+        )
+
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -442,6 +447,7 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
             inputs_embeds=inputs_embeds,
             mm_token_type_ids=mm_token_type_ids,
             mm_encoder_outputs=mm_encoder_outputs,
+            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -456,7 +462,7 @@ class Glm4vMoeForConditionalGeneration(Glm4vForConditionalGeneration):
             )
 
         aux_loss = None
-        if outputs.router_logits is not None:
+        if output_router_logits:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

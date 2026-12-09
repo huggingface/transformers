@@ -694,6 +694,7 @@ class T5Gemma2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCa
         else ()
     )
 
+    _is_stateful = True
     is_encoder_decoder = True
 
     # MP works but offload doesn't work when the SigLIP MultiheadAttention is offloaded

@@ -262,10 +262,10 @@ as a query:
 
 ```py
 >>> url = "http://images.cocodataset.org/val2017/000000039769.jpg"
->>> image_target = load_image(url)
+>>> image_target = Image.open(requests.get(url, stream=True).raw)
 
 >>> query_url = "http://images.cocodataset.org/val2017/000000524280.jpg"
->>> query_image = load_image(query_url)
+>>> query_image = Image.open(requests.get(query_url, stream=True).raw)
 ```
 
 Let's take a quick look at the images:

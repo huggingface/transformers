@@ -60,11 +60,11 @@ class DoryL2Norm(Llama4TextWeightlessRMSNorm):
 
 
 class DoryRotaryEmbedding(Gemma3RotaryEmbedding):
-    def __init__(self, config: DoryConfig):
+    def __init__(self, config: DoryConfig, device=None):
         super().__init__(config)
 
     def compute_default_rope_parameters(
-        config: DoryConfig, layer_type: str | None = None, **kwargs
+        config: DoryConfig, device=None, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         return super().compute_default_rope_parameters(config, layer_type)
 
@@ -344,7 +344,6 @@ class DoryModel(LlamaModel):
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 position_embeddings=position_embeddings[decoder_layer.attention_type],
-                position_ids=position_ids,
                 cache=cache,
                 **kwargs,
             )
@@ -362,7 +361,6 @@ class DoryModel(LlamaModel):
                     hidden_states,
                     attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                     position_embeddings=position_embeddings[decoder_layer.attention_type],
-                    position_ids=position_ids,
                     cache=cache,
                     cache_offset=cache_offset,
                     **kwargs,
@@ -374,7 +372,6 @@ class DoryModel(LlamaModel):
                 hidden_states,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 position_embeddings=position_embeddings[decoder_layer.attention_type],
-                position_ids=position_ids,
                 cache=cache,
                 **kwargs,
             )

@@ -29,17 +29,11 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig, SubConfigSpec
 from ...image_processing_utils import BatchFeature
 from ...image_transforms import group_images_by_shape, reorder_images
-from ...image_utils import (
-    ImageInput,
-    SizeDict,
-    is_valid_image,
-    make_flat_list_of_images,
-    make_nested_list_of_images,
-)
+from ...image_utils import ImageInput, SizeDict, is_valid_image, make_nested_list_of_images
 from ...masking_utils import create_causal_mask
 from ...modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling
 from ...modeling_utils import PreTrainedModel, slice_logits_to_keep
-from ...processing_utils import MultiModalData, ProcessingKwargs, ProcessorMixin, Unpack
+from ...processing_utils import MultiModalData, ProcessorMixin, Unpack
 from ...utils import TensorType, TransformersKwargs, auto_docstring, can_return_tuple, logging
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
@@ -77,7 +71,7 @@ logger = logging.get_logger(__name__)
     Configuration of the SigLIP-style vision encoder that embeds every 512x512 tile of a page, and of the connector
     that turns its outputs into image tokens.
     """,
-    checkpoint="ibm-granite/granite-docling-v2-500m",
+    checkpoint="ibm-granite/granite-for-docling-500m",
 )
 @strict
 class GraniteDoclingVisionConfig(Idefics3VisionConfig):
@@ -99,10 +93,10 @@ class GraniteDoclingVisionConfig(Idefics3VisionConfig):
     ```python
     >>> from transformers import GraniteDoclingVisionConfig, GraniteDoclingVisionModel
 
-    >>> # Initializing a GraniteDoclingVisionConfig with ibm-granite/granite-docling-v2-500m style configuration
+    >>> # Initializing a GraniteDoclingVisionConfig with ibm-granite/granite-for-docling-500m style configuration
     >>> configuration = GraniteDoclingVisionConfig()
 
-    >>> # Initializing a GraniteDoclingVisionModel (with random weights) from the ibm-granite/granite-docling-v2-500m style configuration
+    >>> # Initializing a GraniteDoclingVisionModel (with random weights) from the ibm-granite/granite-for-docling-500m style configuration
     >>> model = GraniteDoclingVisionModel(configuration)
 
     >>> # Accessing the model configuration
@@ -126,7 +120,7 @@ class GraniteDoclingVisionConfig(Idefics3VisionConfig):
         PreTrainedConfig.__post_init__(**kwargs)
 
 
-@auto_docstring(checkpoint="ibm-granite/granite-docling-v2-500m")
+@auto_docstring(checkpoint="ibm-granite/granite-for-docling-500m")
 @strict
 class GraniteDoclingTextConfig(GraniteConfig):
     model_type = "granite_docling_text"
@@ -150,7 +144,7 @@ class GraniteDoclingTextConfig(GraniteConfig):
     attention_multiplier: float | int = 0.015625
 
 
-@auto_docstring(checkpoint="ibm-granite/granite-docling-v2-500m")
+@auto_docstring(checkpoint="ibm-granite/granite-for-docling-500m")
 @strict
 class GraniteDoclingConfig(PreTrainedConfig):
     r"""
@@ -215,8 +209,12 @@ class GraniteDoclingImageProcessorKwargs(GotOcr2ImageProcessorKwargs):
     dense_max_aspect (`float`, *optional*, defaults to 0.0):
         Width/height ratio a page may not exceed to get `dense_max_patches`, which keeps strips such as single
         formula lines on `max_patches`. 0 means no upper bound.
+    fine_route (`bool`, *optional*, defaults to `False`):
+        Whether the pages take the fine connector path, which yields four times as many image tokens per tile.
+        Returned as `tile_fine_mask`, one value per sample.
     """
 
+    fine_route: bool
     dense_max_patches: int
     dense_max_scale: float
     dense_min_aspect: float
@@ -341,6 +339,7 @@ def get_page_tile_grid(
     Splits a page into 512x512 tiles on the grid that best matches its aspect ratio (`crop_to_patches`, at most
     `max_patches` tiles and 16 per side), adds a thumbnail of the whole page when there is more than one tile, and
     pads the samples of a batch to the same number of tiles. `pixel_attention_mask` marks the real tiles.
+    `fine_route=True` marks the samples for the fine connector path (`tile_fine_mask`, one value per sample).
     """
 )
 class GraniteDoclingImageProcessor(GotOcr2ImageProcessor):
@@ -348,6 +347,7 @@ class GraniteDoclingImageProcessor(GotOcr2ImageProcessor):
     size = {"height": 512, "width": 512}
     crop_to_patches = True
     max_patches = 32
+    fine_route = False
     dense_max_patches = 0
     dense_max_scale = 0.0
     dense_min_aspect = 0.0
@@ -373,6 +373,7 @@ class GraniteDoclingImageProcessor(GotOcr2ImageProcessor):
         crop_to_patches: bool = True,
         min_patches: int = 1,
         max_patches: int = 32,
+        fine_route: bool = False,
         dense_max_patches: int = 0,
         dense_max_scale: float = 0.0,
         dense_min_aspect: float = 0.0,
@@ -423,6 +424,8 @@ class GraniteDoclingImageProcessor(GotOcr2ImageProcessor):
                 [torch.ones(len(tiles), dtype=torch.bool) for tiles in sample_tiles], batch_first=True
             ),
         }
+        if fine_route:
+            data["tile_fine_mask"] = torch.ones(len(sample_tiles), dtype=torch.bool)
         # The tile grids are lists of different lengths, only the processor reads them to build the prompt
         data["rows"] = [[grid[0] for grid in sample] for sample in grids]
         data["cols"] = [[grid[1] for grid in sample] for sample in grids]
@@ -460,6 +463,7 @@ class GraniteDoclingImageProcessorPil(GotOcr2ImageProcessorPil):
     size = {"height": 512, "width": 512}
     crop_to_patches = True
     max_patches = 32
+    fine_route = False
     dense_max_patches = 0
     dense_max_scale = 0.0
     dense_min_aspect = 0.0
@@ -484,6 +488,7 @@ class GraniteDoclingImageProcessorPil(GotOcr2ImageProcessorPil):
         crop_to_patches: bool = True,
         min_patches: int = 1,
         max_patches: int = 32,
+        fine_route: bool = False,
         dense_max_patches: int = 0,
         dense_max_scale: float = 0.0,
         dense_min_aspect: float = 0.0,
@@ -529,6 +534,8 @@ class GraniteDoclingImageProcessorPil(GotOcr2ImageProcessorPil):
         for index, sample_tiles in enumerate(tiles):
             pixel_attention_mask[index, : len(sample_tiles)] = True
         data = {"pixel_values": pixel_values, "pixel_attention_mask": pixel_attention_mask}
+        if fine_route:
+            data["tile_fine_mask"] = np.ones(len(tiles), dtype=bool)
         # The tile grids are lists of different lengths, only the processor reads them to build the prompt
         data["rows"] = rows
         data["cols"] = cols
@@ -565,21 +572,9 @@ class GraniteDoclingImageProcessorPil(GotOcr2ImageProcessorPil):
         return num_rows * num_cols + 1 if num_rows * num_cols > 1 else 1
 
 
-class GraniteDoclingProcessorKwargs(ProcessingKwargs, total=False):
-    """
-    fine_route (`bool`, *optional*, defaults to `False`):
-        Whether to build the prompt of the fine connector path, which has four times as many image tokens per tile.
-        Pass the same `fine_route` to the model.
-    """
-
-    fine_route: bool
-
-
 @auto_docstring
 class GraniteDoclingProcessor(Idefics3Processor):
-    valid_processor_kwargs = GraniteDoclingProcessorKwargs
     images_kwargs = AttributeError()  # different image processor
-    fine_route = False
 
     # rows/cols build the prompt. They are ragged across a batch, so they stay Python lists and are dropped
     # before the processor returns.
@@ -601,57 +596,17 @@ class GraniteDoclingProcessor(Idefics3Processor):
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
         ProcessorMixin.__init__(self, image_processor, tokenizer, chat_template=chat_template, **kwargs)
 
-    def __call__(self, images=None, text=None, **kwargs: Unpack[GraniteDoclingProcessorKwargs]) -> BatchFeature:
+    def __call__(self, images=None, text=None, **kwargs):
         r"""
         Returns:
-            [`BatchFeature`]: The tokenized prompts with `pixel_values` and `pixel_attention_mask`. The tile grids
-            only build the prompt and are not returned.
+            [`BatchEncoding`]: The tokenized prompts with `pixel_values` and `pixel_attention_mask`, and
+            `tile_fine_mask` when `fine_route=True`. The tile grids only build the prompt and are not returned.
         """
-        # Diff: unlike Idefics we have to pass `fine_route` arg down to the image replacing method
-        images, text, *_ = self.prepare_inputs_layout(images=images, text=text, **kwargs)
-        self.validate_inputs(images=images, text=text, **kwargs)
-        merged_kwargs = self._merge_kwargs(tokenizer_init_kwargs=self.tokenizer.init_kwargs, **kwargs)
-
-        image_inputs, images_replacements = {}, []
-        if images is not None:
-            image_inputs, images_replacements = self._process_images(
-                images, fine_route=merged_kwargs["fine_route"], **merged_kwargs["images_kwargs"]
-            )
-            image_inputs.pop("rows", None)
-            image_inputs.pop("cols", None)
-
-        text_inputs = {}
-        return_tensors = merged_kwargs["text_kwargs"].get("return_tensors", None)
-        if text is not None:
-            # text_kwargs has priority for backwards compatibility
-            return_mm_token_type_ids = merged_kwargs["text_kwargs"].pop(
-                "return_mm_token_type_ids", merged_kwargs["return_mm_token_type_ids"]
-            )
-            return_text_replacement_offsets = merged_kwargs["text_kwargs"].pop(
-                "return_text_replacement_offsets", merged_kwargs["return_text_replacement_offsets"]
-            )
-            text, text_replacement_offsets = self.get_text_with_replacements(text, images_replacements)
-            text_inputs = self.tokenizer(text, **merged_kwargs["text_kwargs"])
-            self._check_special_mm_tokens(text, text_inputs, modalities=["image"])
-            if return_text_replacement_offsets:
-                text_inputs["text_replacement_offsets"] = text_replacement_offsets
-            if return_mm_token_type_ids:
-                text_inputs["mm_token_type_ids"] = self.create_mm_token_type_ids(text_inputs["input_ids"])
-
-        return BatchFeature(
-            {**text_inputs, **image_inputs},
-            tensor_type=return_tensors,
-            skip_tensor_conversion=self.skip_tensor_conversion,
-        )
-
-    def _process_images(self, images: ImageInput, fine_route: bool = False, **kwargs):
-        processed_images = self.image_processor(images, **kwargs)
-        num_images = len(make_flat_list_of_images(images))
-        image_replacements = [
-            self.replace_image_token(processed_images, image_idx=idx, fine_route=fine_route)
-            for idx in range(num_images)
-        ]
-        return processed_images, image_replacements
+        outputs = super().__call__(images=images, text=text, **kwargs)
+        # The tile grids only build the prompt
+        outputs.pop("rows", None)
+        outputs.pop("cols", None)
+        return outputs
 
     def prepare_inputs_layout(self, images=None, text=None, videos=None, audio=None, **kwargs):
         """Idefics3's layout: one list of images per prompt, matched to the `<image>` placeholders."""
@@ -683,10 +638,11 @@ class GraniteDoclingProcessor(Idefics3Processor):
 
         return images, text, videos, audio
 
-    def replace_image_token(self, image_inputs: dict, image_idx: int, fine_route: bool = False, **kwargs) -> str:
+    def replace_image_token(self, image_inputs: dict, image_idx: int, **kwargs) -> str:
         image_rows = [row for row_list in image_inputs["rows"] for row in row_list][image_idx]
         image_cols = [col for col_list in image_inputs["cols"] for col in col_list][image_idx]
-        tokens_per_tile = self.image_seq_len * 4 if fine_route else self.image_seq_len
+        # The image processor decides the route; the prompt follows the mask it returned
+        tokens_per_tile = self.image_seq_len * 4 if "tile_fine_mask" in image_inputs else self.image_seq_len
         image_tokens = self.image_token * tokens_per_tile
         text_split_images = ""
         for n_h in range(image_rows):
@@ -716,16 +672,15 @@ class GraniteDoclingProcessor(Idefics3Processor):
         if image_sizes is not None:
             num_image_tokens = []
             num_image_patches = []
-            merged_kwargs = self._merge_kwargs(**kwargs)
-            images_kwargs = self.image_processor._merge_and_standardize_kwargs(**merged_kwargs["images_kwargs"])
+            fine_route = kwargs.get("fine_route", self.image_processor.fine_route)
             for height, width in image_sizes:
-                num_rows, num_cols = self.image_processor.get_tile_grid(height, width, images_kwargs)
+                num_rows, num_cols = self.image_processor.get_tile_grid(height, width, kwargs)
                 image_inputs = {"rows": [[num_rows]], "cols": [[num_cols]]}
-                image_prompt = self.replace_image_token(image_inputs, 0, fine_route=merged_kwargs["fine_route"])
+                if fine_route:
+                    image_inputs["tile_fine_mask"] = None
+                image_prompt = self.replace_image_token(image_inputs, 0)
                 num_image_tokens.append(len(self.tokenizer(image_prompt, add_special_tokens=False)["input_ids"]))
-                num_image_patches.append(
-                    self.image_processor.get_number_of_image_patches(height, width, images_kwargs)
-                )
+                num_image_patches.append(self.image_processor.get_number_of_image_patches(height, width, kwargs))
             vision_data.update({"num_image_tokens": num_image_tokens, "num_image_patches": num_image_patches})
         return MultiModalData(**vision_data)
 
@@ -756,13 +711,10 @@ class GraniteDoclingImageFeaturesOutput(BaseModelOutputWithPooling):
         entry is split per sample, with the same layout as `pooler_output`.
     router_logits (`torch.FloatTensor` of shape `(batch_size,)`, *optional*):
         Logits of the density router, one per sample. Returned when the model has a router.
-    fine_route_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
-        The connector path of each sample, `True` for the fine path.
     """
 
     deepstack_features: list[torch.FloatTensor] | None = None
     router_logits: torch.FloatTensor | None = None
-    fine_route_mask: torch.BoolTensor | None = None
 
 
 class GraniteDoclingTextPreTrainedModel(GranitePreTrainedModel):
@@ -1024,7 +976,7 @@ class GraniteDoclingVisionModel(Idefics3VisionTransformer):
     def forward(
         self,
         pixel_values: torch.FloatTensor,
-        fine: bool | None = False,
+        fine: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | GraniteDoclingImageFeaturesOutput:
         r"""
@@ -1032,17 +984,13 @@ class GraniteDoclingVisionModel(Idefics3VisionTransformer):
             Tiles flattened across the batch, without padding tiles.
         fine (`bool`, *optional*, defaults to `False`):
             Whether the tiles take the fine connector path, which yields four times as many image tokens per tile.
-            `None` skips the connector: `pooler_output` is then empty and `deepstack_features` holds the DeepStack
-            taps of the encoder, for a caller that chooses the path of each tile from the encoder output.
 
         Returns:
             Image tokens of every tile in tile order (`pooler_output`) and one projected DeepStack feature per
             tapped vision layer (`deepstack_features`), with the same tile order.
         """
-        last_hidden_state, deepstack_features = self.encode(pixel_values)
-        image_features = None
-        if fine is not None:
-            image_features, deepstack_features = self.connector(last_hidden_state, deepstack_features, fine=fine)
+        last_hidden_state, deepstack_hidden_states = self.encode(pixel_values)
+        image_features, deepstack_features = self.connector(last_hidden_state, deepstack_hidden_states, fine=fine)
         return GraniteDoclingImageFeaturesOutput(
             last_hidden_state=last_hidden_state,
             pooler_output=image_features,
@@ -1109,7 +1057,7 @@ class GraniteDoclingModel(Idefics3Model):
         self,
         pixel_values: torch.FloatTensor,
         pixel_attention_mask: torch.BoolTensor,
-        fine_route: bool | str = False,
+        tile_fine_mask: torch.BoolTensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | GraniteDoclingImageFeaturesOutput:
         r"""
@@ -1117,74 +1065,37 @@ class GraniteDoclingModel(Idefics3Model):
             The tensors corresponding to the input image tiles.
         pixel_attention_mask (`torch.BoolTensor` of shape `(batch_size, num_tiles)`):
             Real tiles, as returned by the processor. Padding tiles are false.
-        fine_route (`bool` or `"auto"`, *optional*, defaults to `False`):
-            The connector path: `True` for the fine path of the whole batch (the processor called with
-            `fine_route=True`), `False` for the coarse path. With `"auto"` the density router chooses the path of
-            each sample from the vision encoder output; `fine_route_mask` of the output holds the choice.
+        tile_fine_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
+            Requires processor called with `fine_route=True`: the batch takes the fine connector
+            path, which yields four times as many image tokens per tile.
         """
-        if fine_route not in (True, False, "auto"):
-            raise ValueError(f'`fine_route` must be `True`, `False` or `"auto"`, got {fine_route!r}.')
-        if fine_route == "auto" and self.density_router is None:
-            raise ValueError(
-                '`fine_route="auto"` needs a density router, set `density_router_hidden_size` in the config.'
-            )
         batch_size = pixel_values.shape[0]
+        fine = tile_fine_mask is not None
         tiles_per_sample = pixel_attention_mask.sum(-1)
-        tile_sample_index = torch.arange(batch_size, device=pixel_values.device).repeat_interleave(tiles_per_sample)
-        # One pass of the vision encoder; the connector path is chosen per sample from its output
         image_outputs = self.vision_model(
-            pixel_values=pixel_values[pixel_attention_mask].to(self.dtype), fine=None, return_dict=True, **kwargs
+            pixel_values=pixel_values[pixel_attention_mask].to(self.dtype), fine=fine, return_dict=True, **kwargs
         )
-        last_hidden_state, deepstack_hidden_states = image_outputs.last_hidden_state, image_outputs.deepstack_features
+        tokens_per_tile = self.image_seq_len * 4 if fine else self.image_seq_len
+        split_sizes = (tiles_per_sample * tokens_per_tile).tolist()
+        image_outputs.pooler_output = torch.split(image_outputs.pooler_output, split_sizes)
+        image_outputs.deepstack_features = [
+            torch.split(features, split_sizes) for features in image_outputs.deepstack_features
+        ]
         if self.density_router is not None:
-            image_outputs.router_logits = self.density_router(last_hidden_state, tile_sample_index, batch_size)
-
-        if fine_route == "auto":
-            fine_route_mask = torch.sigmoid(image_outputs.router_logits) >= self.config.density_router_threshold
-        else:
-            # Every sample takes the same path
-            fine_route_mask = torch.full((batch_size,), fine_route, dtype=torch.bool, device=pixel_values.device)
-
-        # One device sync for the routing, outside the loop
-        fine_route_mask_list = fine_route_mask.tolist()
-        tiles_per_sample_list = tiles_per_sample.tolist()
-
-        # Per-sample outputs, filled in by the path (coarse or fine) that handles the sample
-        image_features = [None] * batch_size
-        deepstack_features = [[None] * batch_size for _ in deepstack_hidden_states]
-        for use_fine in (False, True):
-            route_sample_ids = [idx for idx, is_fine in enumerate(fine_route_mask_list) if is_fine == use_fine]
-            if not route_sample_ids:
-                continue
-
-            # Run the connector only on the tiles of this path's samples
-            route_tile_mask = fine_route_mask[tile_sample_index] == use_fine
-            route_image_features, route_deepstack_features = self.vision_model.connector(
-                last_hidden_state[route_tile_mask],
-                [hidden[route_tile_mask] for hidden in deepstack_hidden_states],
-                fine=use_fine,
+            tile_sample_index = torch.arange(batch_size, device=pixel_values.device).repeat_interleave(
+                tiles_per_sample
             )
-
-            # The connector returns one flat tensor; split it back into one chunk per sample
-            tokens_per_tile = self.image_seq_len * 4 if use_fine else self.image_seq_len
-            split_sizes = [tiles_per_sample_list[idx] * tokens_per_tile for idx in route_sample_ids]
-            for sample_idx, sample_features in zip(route_sample_ids, route_image_features.split(split_sizes)):
-                image_features[sample_idx] = sample_features
-            for per_sample_layer_features, route_layer_features in zip(deepstack_features, route_deepstack_features):
-                for sample_idx, sample_features in zip(route_sample_ids, route_layer_features.split(split_sizes)):
-                    per_sample_layer_features[sample_idx] = sample_features
-        image_outputs.pooler_output = tuple(image_features)
-        image_outputs.deepstack_features = [tuple(layer_features) for layer_features in deepstack_features]
-        image_outputs.fine_route_mask = fine_route_mask
+            image_outputs.router_logits = self.density_router(
+                image_outputs.last_hidden_state, tile_sample_index, batch_size
+            )
         return image_outputs
 
     def predict_fine_route(
         self, pixel_values: torch.FloatTensor, pixel_attention_mask: torch.BoolTensor
     ) -> torch.BoolTensor:
         r"""
-        Predicts with the density router which samples need the fine connector path. Route them by passing
-        `fine_route=True` to the processor and the model, or pass `fine_route="auto"` to the model to let it route
-        them from a single pass of the vision encoder.
+        Predicts with the density router which samples need the fine connector path. Route them by calling the
+        processor again with `fine_route=True`.
 
         Args:
             pixel_values (`torch.FloatTensor` of shape `(batch_size, num_tiles, num_channels, image_size, image_size)`):
@@ -1205,46 +1116,6 @@ class GraniteDoclingModel(Idefics3Model):
         router_logits = self.density_router(last_hidden_state, tile_sample_index, batch_size)
         return torch.sigmoid(router_logits) >= self.config.density_router_threshold
 
-    def _route_and_expand(
-        self,
-        input_ids: torch.LongTensor,
-        attention_mask: torch.Tensor | None = None,
-        pixel_values: torch.FloatTensor | None = None,
-        pixel_attention_mask: torch.BoolTensor | None = None,
-        mm_encoder_outputs: dict | None = None,
-    ) -> tuple[torch.LongTensor, torch.Tensor, dict]:
-        """
-        `fine_route="auto"`: lets the density router choose the path of each sample, then gives the samples on the
-        fine path the image tokens of that path. Takes the prompt of the coarse path (the processor called without
-        `fine_route`) and returns the prompt the model reads, its attention mask and the image features.
-        """
-        mm_encoder_outputs = {} if mm_encoder_outputs is None else mm_encoder_outputs
-        if mm_encoder_outputs.get("image") is None:
-            mm_encoder_outputs["image"] = self.get_image_features(
-                pixel_values, pixel_attention_mask, fine_route="auto", return_dict=True
-            )
-        if attention_mask is None:
-            attention_mask = torch.ones_like(input_ids)
-
-        is_image_token = input_ids == self.config.image_token_id
-        fine_route_mask = mm_encoder_outputs["image"].fine_route_mask.to(input_ids.device)
-        repeats = torch.where(is_image_token & fine_route_mask[:, None], 4, 1)
-        lengths = repeats.sum(-1)
-        max_length = int(lengths.max())
-
-        # Keep the padding side of the prompts
-        pad_left = bool((attention_mask[:, 0] == 0).any()) or not bool((attention_mask[:, -1] == 0).any())
-        pad_token_id = self.config.text_config.pad_token_id
-        expanded_ids = input_ids.new_full((input_ids.shape[0], max_length), pad_token_id or 0)
-        expanded_mask = attention_mask.new_zeros((input_ids.shape[0], max_length))
-        for sample_idx, sample_repeats in enumerate(repeats):
-            length = int(lengths[sample_idx])
-            positions = slice(max_length - length, max_length) if pad_left else slice(0, length)
-            expanded_ids[sample_idx, positions] = input_ids[sample_idx].repeat_interleave(sample_repeats)
-            expanded_mask[sample_idx, positions] = attention_mask[sample_idx].repeat_interleave(sample_repeats)
-
-        return expanded_ids, expanded_mask, mm_encoder_outputs
-
     @can_return_tuple
     @auto_docstring(
         custom_intro="""
@@ -1263,38 +1134,28 @@ class GraniteDoclingModel(Idefics3Model):
         cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.FloatTensor | None = None,
+        tile_fine_mask: torch.BoolTensor | None = None,
         pixel_attention_mask: torch.BoolTensor | None = None,
-        fine_route: bool | str = False,
         mm_encoder_outputs: dict | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | GraniteDoclingBaseModelOutputWithPast:
         r"""
+        tile_fine_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
+            All True when the processor is called with `fine_route=True`: the batch takes the fine connector path,
+            which yields four times as many image tokens per tile.
         pixel_attention_mask (`torch.BoolTensor` of shape `(batch_size, num_tiles)`, *optional*):
             Real tiles, as returned by the processor. Padding tiles are false. Required with `pixel_values`.
-        fine_route (`bool` or `"auto"`, *optional*, defaults to `False`):
-            `True` when the processor was called with `fine_route=True`: the batch takes the fine connector path,
-            which yields four times as many image tokens per tile. With `"auto"`, pass the inputs of the processor
-            called without `fine_route`: the density router chooses the path of each sample and the samples on the
-            fine path get their image tokens, so the outputs cover the longer sequence. `"auto"` needs `input_ids`
-            and an empty cache; `generate` supports it too.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if inputs_embeds is None:
+            inputs_embeds = self.text_model.get_input_embeddings()(input_ids).to(self.device)
+
         if pixel_values is not None and mm_encoder_outputs is not None:
             raise ValueError("You cannot specify both pixel_values and mm_encoder_outputs at the same time")
         if mm_encoder_outputs is not None and not isinstance(mm_encoder_outputs, dict):
             raise ValueError("mm_encoder_outputs must be a dict of cached encoder outputs.")
-
-        if fine_route == "auto":
-            if cache is not None and cache.get_seq_length() > 0:
-                raise ValueError('`fine_route="auto"` is only supported with an empty cache.')
-            input_ids, attention_mask, mm_encoder_outputs = self._route_and_expand(
-                input_ids, attention_mask, pixel_values, pixel_attention_mask, mm_encoder_outputs
-            )
-            pixel_values = None
-
-        if inputs_embeds is None:
-            inputs_embeds = self.text_model.get_input_embeddings()(input_ids).to(self.device)
 
         image_hidden_states = None
         deepstack_visual_embeds = None
@@ -1303,7 +1164,7 @@ class GraniteDoclingModel(Idefics3Model):
         if mm_encoder_outputs.get("image") is not None or pixel_values is not None:
             if mm_encoder_outputs.get("image") is None:
                 mm_encoder_outputs["image"] = self.get_image_features(
-                    pixel_values, pixel_attention_mask, fine_route=fine_route, return_dict=True
+                    pixel_values, pixel_attention_mask, tile_fine_mask=tile_fine_mask, return_dict=True
                 )
             image_outputs = mm_encoder_outputs["image"]
             image_hidden_states = torch.cat(image_outputs.pooler_output, dim=0).to(
@@ -1353,8 +1214,8 @@ class GraniteDoclingForConditionalGeneration(Idefics3ForConditionalGeneration):
         cache: Cache | None = None,
         inputs_embeds: torch.FloatTensor | None = None,
         pixel_values: torch.FloatTensor | None = None,
+        tile_fine_mask: torch.BoolTensor | None = None,
         pixel_attention_mask: torch.BoolTensor | None = None,
-        fine_route: bool | str = False,
         mm_encoder_outputs: dict | None = None,
         labels: torch.LongTensor | None = None,
         router_labels: torch.Tensor | None = None,
@@ -1363,14 +1224,11 @@ class GraniteDoclingForConditionalGeneration(Idefics3ForConditionalGeneration):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | GraniteDoclingCausalLMOutputWithPast:
         r"""
+        tile_fine_mask (`torch.BoolTensor` of shape `(batch_size,)`, *optional*):
+            All True when the processor is called with `fine_route=True`: the batch takes the fine connector path,
+            which yields four times as many image tokens per tile.
         pixel_attention_mask (`torch.BoolTensor` of shape `(batch_size, num_tiles)`, *optional*):
             Real tiles, as returned by the processor. Padding tiles are false. Required with `pixel_values`.
-        fine_route (`bool` or `"auto"`, *optional*, defaults to `False`):
-            `True` when the processor was called with `fine_route=True`: the batch takes the fine connector path,
-            which yields four times as many image tokens per tile. With `"auto"`, pass the inputs of the processor
-            called without `fine_route`: the density router chooses the path of each sample and the samples on the
-            fine path get their image tokens, so the logits cover the longer sequence. `"auto"` needs `input_ids`
-            and an empty cache; `generate` supports it too.
         labels (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Labels for computing the masked language modeling loss. Indices should either be in `[0, ...,
             config.vocab_size]` or `model.image_token_id` (where `model` is your instance of `GraniteDoclingForConditionalGeneration`).
@@ -1386,10 +1244,10 @@ class GraniteDoclingForConditionalGeneration(Idefics3ForConditionalGeneration):
         >>> from transformers import AutoProcessor, AutoModelForImageTextToText
         >>> from transformers.image_utils import load_image
 
-        >>> image = load_image("https://huggingface.co/ibm-granite/granite-docling-v2-500m/resolve/main/docling_technical_report_p1.png")
+        >>> image = load_image("https://huggingface.co/ibm-granite/granite-for-docling-500m/resolve/main/docling_technical_report_p1.png")
 
-        >>> processor = AutoProcessor.from_pretrained("ibm-granite/granite-docling-v2-500m")
-        >>> model = AutoModelForImageTextToText.from_pretrained("ibm-granite/granite-docling-v2-500m", device_map="auto")
+        >>> processor = AutoProcessor.from_pretrained("ibm-granite/granite-for-docling-500m")
+        >>> model = AutoModelForImageTextToText.from_pretrained("ibm-granite/granite-for-docling-500m", device_map="auto")
 
         >>> messages = [
         ...     {
@@ -1413,8 +1271,8 @@ class GraniteDoclingForConditionalGeneration(Idefics3ForConditionalGeneration):
             cache=cache,
             inputs_embeds=inputs_embeds,
             pixel_values=pixel_values,
+            tile_fine_mask=tile_fine_mask,
             pixel_attention_mask=pixel_attention_mask,
-            fine_route=fine_route,
             mm_encoder_outputs=mm_encoder_outputs,
             use_cache=use_cache,
             return_dict=True,
@@ -1450,22 +1308,6 @@ class GraniteDoclingForConditionalGeneration(Idefics3ForConditionalGeneration):
             image_outputs=outputs.image_outputs,
             router_logits=router_logits,  # for BC
         )
-
-    def _prepare_model_inputs(self, inputs=None, bos_token_id=None, model_kwargs=None):
-        inputs, input_name, model_kwargs = super()._prepare_model_inputs(inputs, bos_token_id, model_kwargs)
-        # With `fine_route="auto"` the prompt grows once the router has chosen the paths, before generation starts
-        if model_kwargs.get("fine_route") == "auto":
-            if input_name != "input_ids":
-                raise ValueError('`fine_route="auto"` needs `input_ids`, it can not expand `inputs_embeds`.')
-            model_kwargs.pop("fine_route")
-            inputs, model_kwargs["attention_mask"], model_kwargs["mm_encoder_outputs"] = self.model._route_and_expand(
-                inputs,
-                model_kwargs.get("attention_mask"),
-                model_kwargs.pop("pixel_values", None),
-                model_kwargs.pop("pixel_attention_mask", None),
-                model_kwargs.get("mm_encoder_outputs"),
-            )
-        return inputs, input_name, model_kwargs
 
 
 __all__ = [

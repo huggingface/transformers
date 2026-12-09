@@ -21,7 +21,6 @@ import torch
 from huggingface_hub.dataclasses import strict
 from torch import nn
 
-from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...feature_extraction_utils import BatchFeature
 from ...masking_utils import create_bidirectional_mask
@@ -87,8 +86,6 @@ class NemotronAsrStreamingEncoderConfig(ParakeetEncoderConfig):
         The kernel size of the subsampling convolution layers.
     subsampling_conv_stride (`int`, *optional*, defaults to 2):
         The stride of the subsampling convolution layers.
-    subsampler_hidden_act (`str`, *optional*, defaults to `"relu"`):
-        Activation function of the subsampling convolution layers.
     dropout_positions (`float`, *optional*, defaults to 0.0):
         The dropout ratio for the positions in the input sequence.
     scale_input (`bool`, *optional*, defaults to `True`):
@@ -750,7 +747,7 @@ class NemotronAsrStreamingEncoderSubsamplingConv2D(nn.Module):
         self.layers = nn.ModuleList(
             NemotronAsrStreamingEncoderSubsamplingLayer(config, layer_idx=i) for i in range(1, num_layers)
         )
-        self.act_fn = ACT2FN[config.subsampler_hidden_act]
+        self.act_fn = nn.ReLU()
         self.linear = nn.Linear(config.subsampling_out_hidden_size, config.hidden_size, bias=True)
 
     def forward(

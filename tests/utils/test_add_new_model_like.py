@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
-import re
 import shutil
 import tempfile
 import textwrap
@@ -42,35 +41,28 @@ class TestAddNewModelLike(unittest.TestCase):
         os.makedirs(os.path.join(cls.FAKE_REPO, "tests", "models"), exist_ok=True)
         os.makedirs(os.path.join(cls.FAKE_REPO, "docs", "source", "en", "model_doc"), exist_ok=True)
 
-        # Only swap the leading `REPO_PATH`: in CI the repo lives at `/transformers`, which also matches `src/transformers`
         # We need to copy the utils to run the cleanup commands
         utils_src = os.path.join(REPO_PATH, "utils")
-        shutil.copytree(utils_src, utils_src.replace(REPO_PATH, cls.FAKE_REPO, 1))
+        shutil.copytree(utils_src, utils_src.replace(REPO_PATH, cls.FAKE_REPO))
         # Copy the __init__ files
         model_init = os.path.join(REPO_PATH, "src", "transformers", "models", "__init__.py")
-        shutil.copy(model_init, model_init.replace(REPO_PATH, cls.FAKE_REPO, 1))
+        shutil.copy(model_init, model_init.replace(REPO_PATH, cls.FAKE_REPO))
         doc_toc = os.path.join(REPO_PATH, "docs", "source", "en", "_toctree.yml")
-        shutil.copy(doc_toc, doc_toc.replace(REPO_PATH, cls.FAKE_REPO, 1))
+        shutil.copy(doc_toc, doc_toc.replace(REPO_PATH, cls.FAKE_REPO))
         # We need the pyproject for ruff as well
         pyproject = os.path.join(REPO_PATH, "pyproject.toml")
-        shutil.copy(pyproject, pyproject.replace(REPO_PATH, cls.FAKE_REPO, 1))
+        shutil.copy(pyproject, pyproject.replace(REPO_PATH, cls.FAKE_REPO))
         # Copy over all the specific model files
         for model in MODELS_TO_COPY:
             model_src = os.path.join(REPO_PATH, "src", "transformers", "models", model)
-            shutil.copytree(model_src, model_src.replace(REPO_PATH, cls.FAKE_REPO, 1))
+            shutil.copytree(model_src, model_src.replace(REPO_PATH, cls.FAKE_REPO))
 
             test_src = os.path.join(REPO_PATH, "tests", "models", model)
-            shutil.copytree(test_src, test_src.replace(REPO_PATH, cls.FAKE_REPO, 1))
+            shutil.copytree(test_src, test_src.replace(REPO_PATH, cls.FAKE_REPO))
 
             if model != "auto":
                 doc_src = os.path.join(REPO_PATH, "docs", "source", "en", "model_doc", f"{model}.md")
-                shutil.copy(doc_src, doc_src.replace(REPO_PATH, cls.FAKE_REPO, 1))
-
-        # `utils/check_doc_toc.py` requires a doc page for every model in the toctree, so stub out the others
-        fake_model_doc = os.path.join(cls.FAKE_REPO, "docs", "source", "en", "model_doc")
-        with open(doc_toc, encoding="utf-8") as f:
-            for doc_name in re.findall(r"- local: model_doc/(\S+)", f.read()):
-                Path(fake_model_doc, f"{doc_name}.md").touch()
+                shutil.copy(doc_src, doc_src.replace(REPO_PATH, cls.FAKE_REPO))
 
         # For convenience
         cls.MODEL_PATH = os.path.join(cls.FAKE_REPO, "src", "transformers", "models")

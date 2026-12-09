@@ -40,8 +40,7 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, loggi
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..glm.modeling_glm import GlmAttention, apply_rotary_pos_emb
-from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
+from ..glm.modeling_glm import GlmAttention, GlmRotaryEmbedding, apply_rotary_pos_emb
 from ..llama.modeling_llama import LlamaDecoderLayer, LlamaModel, eager_attention_forward
 from ..whisper.modeling_whisper import WhisperModel, shift_tokens_right
 
@@ -186,7 +185,7 @@ class MoonshineDecoderMLP(nn.Module):
         return hidden_states
 
 
-class MoonshineRotaryEmbedding(GPTNeoXRotaryEmbedding):
+class MoonshineRotaryEmbedding(GlmRotaryEmbedding):
     pass
 
 
@@ -604,6 +603,9 @@ class MoonshineDecoder(LlamaModel):
 
 
 class MoonshineModel(WhisperModel):
+    def _mask_input_features(self):
+        raise AttributeError("Not needed for Moonshine")
+
     @can_return_tuple
     @auto_docstring
     @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
@@ -675,12 +677,6 @@ class MoonshineModel(WhisperModel):
             encoder_hidden_states=encoder_outputs.hidden_states,
             encoder_attentions=encoder_outputs.attentions,
         )
-
-    def freeze_encoder(self):
-        raise AttributeError("Not needed for Moonshine")
-
-    def _mask_input_features(self):
-        raise AttributeError("Not needed for Moonshine")
 
 
 @auto_docstring(

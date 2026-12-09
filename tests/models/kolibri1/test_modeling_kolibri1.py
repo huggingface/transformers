@@ -22,6 +22,7 @@ from transformers.testing_utils import (
     Expectations,
     require_torch,
     require_torch_accelerator_memory,
+    require_torch_gpu,
     slow,
     torch_device,
 )
@@ -66,7 +67,7 @@ class Kolibri1ModelTest(CausalLMModelTest, unittest.TestCase):
         self.assertEqual(len(with_router_logits.router_logits), config.num_hidden_layers)
         torch.testing.assert_close(with_router_logits.loss, plain.loss)
 
-    @unittest.skipUnless(torch_device in ("cuda", "xpu"), "test requires CUDA or XPU")
+    @require_torch_gpu
     def test_router_with_activations_in_another_dtype(self):
         config, input_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = Kolibri1ForCausalLM(config).to(torch_device, torch.bfloat16).eval()

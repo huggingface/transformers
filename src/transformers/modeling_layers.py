@@ -328,55 +328,6 @@ class GenericForTokenClassification:
         )
 
 
-class MtpLayerHC(nn.Module):
-    def __init__(
-        self,
-        config: PreTrainedConfig,
-        decoder_layer_cls: type[nn.Module],
-        norm_cls: type[nn.Module],
-        mixer_cls: type[nn.Module],
-        layer_idx: int,
-        **kwargs,
-    ):
-        super().__init__()
-        self.config = config
-        self.enorm = norm_cls(config.hidden_size, eps=config.rms_norm_eps)
-        self.hnorm = norm_cls(
-            config.hc_count * config.hidden_size, group_size=config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.e_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.h_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
-        self.mtp_block = decoder_layer_cls(config, layer_idx)
-        self.hyper_connection_mixer = mixer_cls(config, use_combine=False)
-
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
-    def forward(
-        self,
-        inputs_embeds: torch.Tensor,
-        previous_hidden_state: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_mask: torch.Tensor | None,
-        position_ids: torch.Tensor | None,
-        cache: Cache | None,
-        **kwargs,
-    ) -> torch.Tensor:
-        inputs_embeds = self.e_proj(self.enorm(inputs_embeds))
-        hidden_states = self.hnorm(previous_hidden_state)
-        hidden_states = hidden_states.unflatten(-1, (self.config.hc_count, self.config.hidden_size))
-        hidden_states = (self.h_proj(hidden_states) + inputs_embeds.unsqueeze(-2)).flatten(-2)
-
-        hidden_states = self.mtp_block(
-            hidden_states,
-            attention_mask=attention_mask,
-            position_embeddings=position_embeddings,
-            position_ids=position_ids,
-            cache=cache,
-            **kwargs,
-        )
-
-        return self.hyper_connection_mixer(hidden_states)
-
-
 class MtpLayer(nn.Module):
     def __init__(
         self,
@@ -385,7 +336,6 @@ class MtpLayer(nn.Module):
         norm_cls: type[nn.Module],
         layer_idx: int,
         use_post_norm: bool = True,
-        **kwargs,
     ):
         super().__init__()
         self.config = config
@@ -433,8 +383,8 @@ class MtpModel(PreTrainedModel):
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_flash_attn = True
-    # Ignore redundant shared embedding/head weights + vision weights from multimodal checkpoints
-    _keys_to_ignore_on_load_unexpected = ["shared_head.head.weight", "embed_tokens.weight", r"^visual\."]
+    # Since the embedding/head are shared with main model, silence any warning if they are provided again
+    _keys_to_ignore_on_load_unexpected = ["shared_head.head.weight", "embed_tokens.weight"]
     # Silence as well when not provided, since one again we take them from main model
     _keys_to_ignore_on_load_missing = ["shared_head.weight", "embed_tokens.weight"]
 
@@ -458,22 +408,10 @@ class MtpModel(PreTrainedModel):
             self.use_post_norm = False
             self.use_shared_post_norm = self.config.chain_hidden_post_norm
 
-        # Get the necessary kwargs to create the right mtp layer
-        mtp_layer_cls = MtpLayer
-        mtp_layer_kwargs = {"use_post_norm": self.use_post_norm}
-
-        if hasattr(base_model, "hyper_connection_mixer"):
-            mtp_layer_cls = MtpLayerHC
-            mtp_layer_kwargs = {"mixer_cls": type(base_model.hyper_connection_mixer)}
-
         # Instantiate new mtp layers
         self.layers = nn.ModuleList(
-            [
-                mtp_layer_cls(self.config, layer_cls, norm_cls, layer_idx=k, **mtp_layer_kwargs)
-                for k in range(num_mtp_layers)
-            ]
+            [MtpLayer(self.config, layer_cls, norm_cls, k, self.use_post_norm) for k in range(num_mtp_layers)]
         )
-
         if self.use_shared_post_norm:
             self.shared_post_norm = norm_cls(self.config.hidden_size, eps=self.config.rms_norm_eps)
 
@@ -554,7 +492,6 @@ class MtpModel(PreTrainedModel):
         internal_layer_expected_kwarg_mapping = {
             "full_attention": "attention_mask",
             "sliding_attention": "attention_mask",
-            "indexed_attention": "attention_mask",
             "linear_attention": "conv_mask",
         }
         # Remap so that we can feed diretcly into the layer
@@ -625,7 +562,7 @@ class MtpModel(PreTrainedModel):
             input_ids = torch.cat([input_ids[:, 1:], next_mtp_token], dim=-1)
             if attention_mask is not None:
                 attention_mask = torch.cat([attention_mask[:, 1:], attention_mask.new_ones(batch_size, 1)], dim=-1)  # type: ignore
-            position_ids = torch.cat([position_ids[..., 1:], position_ids[..., -1:] + 1], dim=-1)
+            position_ids = torch.cat([position_ids[:, 1:], position_ids[:, -1:] + 1], dim=-1)
 
             # Need to cat ful_ids as well for the processors
             if full_input_ids is not None:
@@ -656,20 +593,8 @@ class MtpModel(PreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids).to(last_hidden_states.device)
 
-        # Separate text positions from multimodal rope positions (3d)
-        text_position_ids = position_ids
-        if position_ids is not None and position_ids.ndim == 3:
-            if position_ids.shape[0] == 4:
-                text_position_ids = position_ids[0]
-                position_ids = position_ids[1:]
-            elif position_ids.shape[0] == 1:
-                text_position_ids = position_ids[0]
-                position_ids = position_ids.expand(3, -1, -1)
-            else:
-                text_position_ids = None
-
         # In full generality, we may need to recompute masks for every layer due to the position offset of each layer
-        masks = self.create_masks_for_mtp_layer(layer_idx, inputs_embeds, mtp_cache, text_position_ids)
+        masks = self.create_masks_for_mtp_layer(layer_idx, inputs_embeds, mtp_cache, position_ids)
 
         position_embeddings = None
         if self.rotary_emb is not None:
@@ -677,12 +602,11 @@ class MtpModel(PreTrainedModel):
             if self.has_per_layer_rope:
                 rope_kwargs["layer_type"] = self.config.layer_types[layer_idx]
             position_embeddings = self.rotary_emb(inputs_embeds, position_ids=position_ids, **rope_kwargs)
-
         last_hidden_states = self.layers[layer_idx](
             inputs_embeds,
             last_hidden_states,
             position_embeddings=position_embeddings,
-            position_ids=text_position_ids,
+            position_ids=position_ids,
             cache=mtp_cache,
             **masks,
             **kwargs,
@@ -708,8 +632,6 @@ class MtpModel(PreTrainedModel):
             final_mtp_patterns.append(pattern)
         if len(final_mtp_patterns) == 0:
             raise ValueError(f"{main_model.__class__.__name__} does not seem to register any known MTP layer patterns")
-        # Base model weights that the mtp layers also load
-        final_mtp_patterns.extend(getattr(main_model, "_keys_shared_with_mtp", []))
         return re.compile("|".join(rf"({pattern})" for pattern in final_mtp_patterns))
 
     def get_weight_conversions(self, main_model: PreTrainedModel) -> list[WeightTransform]:
@@ -793,7 +715,7 @@ class MtpModel(PreTrainedModel):
         for k in all_pointer:
             k.__exit__(None, None, None)
 
-        # Filter out expected missing and unexpected checkpoint keys
+        # Maybe remove the shared head/embedding from unexpected
         mtp_model._adjust_missing_and_unexpected_keys(loading_info)
 
         # For MTP, we need to raise if anything is missing, otherwise inference will not make any sense

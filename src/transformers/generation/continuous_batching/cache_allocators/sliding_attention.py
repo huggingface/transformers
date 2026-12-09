@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import numpy as np
 import torch
 
 from ....configuration_utils import PreTrainedConfig
@@ -34,7 +33,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         self,
         index: int,
         config: PreTrainedConfig,
-        cached_tensor_meta: dict[int, list[tuple[torch.Size, torch.dtype, torch.device]]],
+        num_key_value_heads: int,
         cache_dtype: torch.dtype,
         page_size: int,
         layer_indices: list[int],
@@ -43,8 +42,8 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         """Initializes the cache allocator for a group of sliding attention layers.
 
         Args:
-            - config: the configuration of the model, used to retrieve the sliding window
-            - cached_tensor_meta: metadata of the cached tensors, as layer_idx -> [(shape, dtype, device), ...]
+            - config: the configuration of the model, used to determine the number of bytes per token
+            - num_key_value_heads: the number of key value heads, accounting for TP if enabled
             - cache_dtype: the dtype of the cache, also used to determine the number of bytes per token
             - page_size: the number of tokens per page
             - layer_indices: the indices of the layers which cache is handled by this allocator
@@ -58,7 +57,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         super().__init__(
             index=index,
             config=config,
-            cached_tensor_meta=cached_tensor_meta,
+            num_key_value_heads=num_key_value_heads,
             cache_dtype=cache_dtype,
             page_size=page_size,
             layer_indices=layer_indices,
@@ -126,7 +125,9 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
             physical_indices = [self.write_trash_index] * padding_length + physical_indices
         return physical_indices
 
-    def fill_block_table(self, request_id: str, past_length: int, query_length: int, block_table: np.ndarray) -> None:
+    def fill_block_table(
+        self, request_id: str, past_length: int, query_length: int, block_table: torch.Tensor
+    ) -> None:
         """Fills the block table for a given request_id, past_length and query_length."""
         raise NotImplementedError("Not implemented for sliding attention cache allocator")
 

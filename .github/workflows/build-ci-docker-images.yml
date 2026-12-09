@@ -94,15 +94,6 @@ jobs:
           image: huggingface/transformers-${{ matrix.file }}${{ env.TAG_SUFFIX }}
           clientId: ${{ vars.WIZ_CLI_CLIENT_ID }}
           clientSecret: ${{ secrets.WIZ_CLI_CLIENT_SECRET }}
-      -
-        # Not the `:dev` images. `continue-on-error`: Docker Hub is still where the CI pulls from.
-        name: Copy ${{ matrix.file }} to cr.hf.co
-        if: ${{ !env.TAG_SUFFIX }}
-        continue-on-error: true
-        uses: ./.github/actions/copy-image-to-hf
-        with:
-          name: transformers-${{ matrix.file }}
-          hf-token: ${{ secrets.HF_CR_WRITE_TOKEN }}
 
   notify:
     permissions: {}

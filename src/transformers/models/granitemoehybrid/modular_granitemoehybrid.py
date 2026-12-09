@@ -28,6 +28,7 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import capture_outputs
 from ..bamba.modeling_bamba import BambaMixer, BambaRMSNormGated
+from ..gemma2.modeling_gemma2 import Gemma2RotaryEmbedding
 from ..granitemoeshared.modeling_granitemoeshared import (
     GraniteFlashAttentionKwargs,
     GraniteMoeSharedAttention,
@@ -40,7 +41,6 @@ from ..granitemoeshared.modeling_granitemoeshared import (
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..llama.modeling_llama import LlamaRotaryEmbedding
 from .configuration_granitemoehybrid import GraniteMoeHybridConfig
 
 
@@ -105,7 +105,7 @@ class GraniteMoeHybridMLP(GraniteMoeSharedMLP):
     pass
 
 
-class GraniteMoeHybridRotaryEmbedding(LlamaRotaryEmbedding):
+class GraniteMoeHybridRotaryEmbedding(Gemma2RotaryEmbedding):
     pass
 
 
@@ -181,6 +181,7 @@ class GraniteMoeHybridDecoderLayer(GraniteMoeSharedDecoderLayer):
 class GraniteMoeHybridPreTrainedModel(GraniteMoeSharedPreTrainedModel):
     config: GraniteMoeHybridConfig
     _no_split_modules = ["GraniteMoeHybridDecoderLayer"]
+    _is_stateful = True
 
     def _init_weights(self, module):
         super()._init_weights(module)

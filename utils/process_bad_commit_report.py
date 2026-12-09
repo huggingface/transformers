@@ -78,19 +78,17 @@ if __name__ == "__main__":
 
     # TODO: extend
     team_members = [
-        "Abdennacer-Badaoui",
         "ArthurZucker",
         "Cyrilvallez",
-        "IlyasMoutawwakil",
         "LysandreJik",
+        "MekkCyber",
         "Rocketknight1",
         "SunMarc",
-        "3outeille",
         "ebezzam",
         "eustlb",
-        "guarin",
-        "hmellor",
+        "gante",
         "itazap",
+        "ivarflakstad",
         "molbap",
         "remi-or",
         "stevhliu",

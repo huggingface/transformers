@@ -72,14 +72,14 @@ def smart_resize(
         )
     h_bar = round(height / factor) * factor
     w_bar = round(width / factor) * factor
-    t_bar = math.ceil(num_frames / temporal_factor) * temporal_factor
+    t_bar = round(num_frames / temporal_factor) * temporal_factor
 
     if t_bar * h_bar * w_bar > max_pixels:
-        beta = math.sqrt((t_bar * height * width) / max_pixels)
+        beta = math.sqrt((num_frames * height * width) / max_pixels)
         h_bar = max(factor, math.floor(height / beta / factor) * factor)
         w_bar = max(factor, math.floor(width / beta / factor) * factor)
     elif t_bar * h_bar * w_bar < min_pixels:
-        beta = math.sqrt(min_pixels / (t_bar * height * width))
+        beta = math.sqrt(min_pixels / (num_frames * height * width))
         h_bar = math.ceil(height * beta / factor) * factor
         w_bar = math.ceil(width * beta / factor) * factor
 
@@ -249,10 +249,10 @@ class GlmgaImageProcessor(TorchvisionBackend):
         Returns:
             `int`: Number of image patches per image.
         """
-        images_kwargs = self._merge_and_standardize_kwargs(**(images_kwargs or {}))
-        patch_size = images_kwargs["patch_size"]
-        merge_size = images_kwargs["merge_size"]
-        size = images_kwargs["size"]
+        images_kwargs = images_kwargs or {}
+        patch_size = images_kwargs.get("patch_size", self.patch_size)
+        merge_size = images_kwargs.get("merge_size", self.merge_size)
+        size = images_kwargs.get("size", self.size)
 
         factor = patch_size * merge_size
         resized_height, resized_width = smart_resize(

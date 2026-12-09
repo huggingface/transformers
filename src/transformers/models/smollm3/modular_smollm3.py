@@ -33,11 +33,10 @@ from ..llama.modeling_llama import (
     LlamaForSequenceClassification,
     LlamaForTokenClassification,
     LlamaPreTrainedModel,
-    LlamaRotaryEmbedding,
     apply_rotary_pos_emb,
     eager_attention_forward,
 )
-from ..qwen2.modeling_qwen2 import Qwen2Model
+from ..qwen2.modeling_qwen2 import Qwen2Model, Qwen2RotaryEmbedding
 
 
 logger = logging.get_logger(__name__)
@@ -132,7 +131,7 @@ class SmolLM3Config(PreTrainedConfig):
         super().__post_init__(**kwargs)
 
 
-class SmolLM3RotaryEmbedding(LlamaRotaryEmbedding):
+class SmolLM3RotaryEmbedding(Qwen2RotaryEmbedding):
     pass
 
 

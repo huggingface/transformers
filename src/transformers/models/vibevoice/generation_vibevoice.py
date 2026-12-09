@@ -613,7 +613,8 @@ class VibeVoiceGenerationMixin(GenerationMixin):
                 model_inputs.pop("padding_mask", None)
                 model_inputs["inputs_embeds"] = inputs_embeds
                 # ============================================
-                outputs = model_forward(**model_inputs, return_dict=True)
+                with self._optimize_model_for_decode():
+                    outputs = model_forward(**model_inputs, return_dict=True)
             prefill_consumed = True
             model_kwargs = self._update_model_kwargs_for_generation(
                 outputs,

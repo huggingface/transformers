@@ -771,8 +771,8 @@ class ErnieSplitAndDecoupleTextVisionExperts(ConversionOps):
 
 class Inkling2LoopDequantizeExperts(ConversionOps):
     r"""
-    Temporary op that dequantizes the NVFP4 and MXFP8 expert weights of the original Inkling2Loop checkpoints to the
-    dtype of the model param, until these formats can be loaded quantized.
+    Dequantizes NVFP4 and MXFP8 expert weights from Inkling2 and Inkling2Loop checkpoints to the dtype of the model
+    param, until these formats can be loaded quantized.
 
     - NVFP4 (`amax` present): two E2M1 codes per byte (even element in the low nibble), one float8 scale per 16 values
       and a per-expert factor `amax / outer_scale_denominator`.
@@ -1093,7 +1093,6 @@ class WeightTransform:
             # inside that matched named group
             replaced_group_idx = self.compiled_sources.groupindex[matching_group_name] + 1
             replacement = replacement.replace(r"\1", match_object.group(replaced_group_idx))
-
         renamed_key = key_to_match.replace(match_object.group(0), replacement, 1)
         if prefix_dot is not None:
             renamed_key = prefix_dot + renamed_key
@@ -1941,10 +1940,11 @@ def convert_and_load_state_dict_in_model(
             if is_dtensor(empty_param):
                 sharding_op = DtensorShardOperation(empty_param)
 
-            # Very large params (e.g. qwen4_exp ple_embedding ~95 GiB) would blow up memory if sharded
-            # on-device, so defer to "cpu"; accelerate moves them back afterwards. Only for `device_map`,
-            # not `tp_plan`, since tp shards locally first and the conversion spike is small.
-            # TODO: move comment to the force_cpu doc, the flow is broken.
+            # Some parameters are so large (qwen4_exp ple_embedding is about ~95 GiB) that we cannot afford to perform the Operations
+            # directly on the device, as it will completely blow up the memory during the ops memory spike. So defer to "cpu", then
+            # accelerate will take care of putting back on correct device after loading
+            # Note that we only do it with `device_map` but not with `tp_plan`, as tp will perform local sharding before, so memory
+            # spike during conversion ops should be fine
             if sharding_op is None and isinstance(mapping, WeightConverter) and mapping.force_cpu:
                 param_device = "cpu"
 

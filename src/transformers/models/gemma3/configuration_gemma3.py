@@ -99,7 +99,7 @@ class Gemma3TextConfig(PreTrainedConfig):
 
     def __post_init__(self, **kwargs):
         if self.use_bidirectional_attention:
-            self.sliding_window = self.sliding_window // 2  # inclusive radius on each side
+            self.sliding_window = (self.sliding_window // 2) + 1  # due to fa we set exclusive bounds
 
         # BC -> the pattern used to be a simple int, and it's still present in configs on the Hub
         self._sliding_window_pattern = kwargs.get("sliding_window_pattern", 6)
@@ -126,7 +126,7 @@ class Gemma3TextConfig(PreTrainedConfig):
         # instead of halving the already-halved window. Configs that inherit this one without the
         # flag never convert, hence the `False` fallback.
         if getattr(self, "use_bidirectional_attention", False):
-            output["sliding_window"] = self.sliding_window * 2
+            output["sliding_window"] = (self.sliding_window - 1) * 2
         return output
 
     def convert_rope_params_to_dict(self, **kwargs):

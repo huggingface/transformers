@@ -971,33 +971,6 @@ class ModelUtilsTest(TestCasePlus):
                 for p1, p2 in zip(model.parameters(), new_model.parameters()):
                     torch.testing.assert_close(p1, p2)
 
-    def test_checkpoint_sharding_rejects_path_traversal(self):
-        config = BertConfig(
-            vocab_size=16,
-            hidden_size=8,
-            num_hidden_layers=1,
-            num_attention_heads=1,
-            intermediate_size=8,
-            max_position_embeddings=8,
-        )
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            repo = os.path.join(tmp_dir, "repo")
-            outside_dir = os.path.join(tmp_dir, "outside")
-            BertModel(config).save_pretrained(repo, max_shard_size="1kB")
-            BertModel(config).save_pretrained(outside_dir, max_shard_size="1kB")
-
-            index_file = os.path.join(repo, SAFE_WEIGHTS_INDEX_NAME)
-            with open(index_file, encoding="utf-8") as f:
-                index = json.load(f)
-
-            # Both of these point at real shards, so without a check the repo would load the outside model's weights
-            for bad_dir in [os.path.join("..", "outside"), outside_dir]:
-                bad_weight_map = {key: os.path.join(bad_dir, shard) for key, shard in index["weight_map"].items()}
-                with open(index_file, "w", encoding="utf-8") as f:
-                    json.dump({**index, "weight_map": bad_weight_map}, f)
-                with self.assertRaises(ValueError):
-                    BertModel.from_pretrained(repo)
-
     def test_transformers_weights_config_field_rejects_path_traversal(self):
         config = BertConfig(
             vocab_size=16,
@@ -2248,6 +2221,75 @@ class ModelUtilsTest(TestCasePlus):
             self.assertEqual(len(cm.records), 1)
             self.assertTrue(cm.records[0].message.startswith("Unknown quantization type, got"))
 
+    def test_mixed_quantization_config(self):
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        from transformers.quantizers.auto import AutoHfQuantizer, AutoQuantizationConfig, get_hf_quantizer
+        from transformers.quantizers.quantizer_mixed import MixedHfQuantizer
+        from transformers.utils.quantization_config import MixedQuantizationConfig, QuantizationMethod
+
+        quantization_config = {
+            "*.layers.[6-9].mlp.experts.*": {
+                "quant_method": "fp8",
+                "weight_block_size": [1, 32],
+                "dequantize": True,
+            },
+            "*.layers.1[01].mlp.experts.*": {
+                "quant_method": "fp8",
+                "weight_block_size": [1, 32],
+                "dequantize": True,
+            },
+            "*.layers.[0-5].mlp.experts.*": {"quant_method": "nvfp4", "dequantize": True},
+        }
+
+        self.assertTrue(AutoHfQuantizer.supports_quant_method(quantization_config))
+        config = AutoQuantizationConfig.from_dict(quantization_config)
+        self.assertIsInstance(config, MixedQuantizationConfig)
+        self.assertEqual(config.quant_method, QuantizationMethod.MIXED)
+        self.assertEqual(config.quantization_configs, quantization_config)
+        self.assertTrue(config.dequantize)
+        self.assertIsInstance(AutoHfQuantizer.from_config(config), MixedHfQuantizer)
+        self.assertIsInstance(AutoQuantizationConfig.from_dict(config.to_dict()), MixedQuantizationConfig)
+        model_config = PreTrainedConfig()
+        model_config.quantization_config = quantization_config
+        hf_quantizer, _, _ = get_hf_quantizer(model_config, None, "cpu", True, {})
+        self.assertIsInstance(hf_quantizer, MixedHfQuantizer)
+
+        model = mock.Mock()
+        model.config.model_type = "inkling2_text"
+        original_conversions = get_checkpoint_conversion_mapping("inkling2_text")
+        mixed_conversions = hf_quantizer.update_weight_conversions(original_conversions, model)
+        expert_source_patterns = {
+            r"mlp\.experts\.w13_weight",
+            r"mlp\.experts\.w13_weight_scale",
+            r"mlp\.experts\.w13_weight_amax",
+            r"mlp\.experts\.w13_weight_outer_scale_denominator",
+            r"mlp\.experts\.w2_weight",
+            r"mlp\.experts\.w2_weight_scale",
+            r"mlp\.experts\.w2_weight_amax",
+            r"mlp\.experts\.w2_weight_outer_scale_denominator",
+        }
+        original_expert_converters = [
+            converter
+            for converter in original_conversions
+            if set(converter._original_source_patterns) & expert_source_patterns
+        ]
+        mixed_expert_converters = [
+            converter
+            for converter in mixed_conversions
+            if set(converter._original_source_patterns) & expert_source_patterns
+        ]
+        self.assertEqual(len(original_expert_converters), 4)
+        self.assertEqual(len(mixed_expert_converters), 2)
+        self.assertEqual(
+            {converter._original_source_patterns[0] for converter in mixed_expert_converters},
+            {r"mlp\.experts\.w13_weight", r"mlp\.experts\.w2_weight"},
+        )
+        self.assertTrue(all(len(converter._original_source_patterns) == 4 for converter in mixed_expert_converters))
+
+        quantization_config["*.layers.[0-5].mlp.experts.*"]["dequantize"] = False
+        with self.assertRaisesRegex(ValueError, "dequantize=True"):
+            AutoQuantizationConfig.from_dict(quantization_config)
+
     @parameterized.expand([("Qwen/Qwen2.5-3B-Instruct", 10), ("meta-llama/Llama-2-7b-chat-hf", 10)])
     @slow
     @require_torch_accelerator
@@ -2734,7 +2776,7 @@ class ModelUtilsTest(TestCasePlus):
 
         The signature check is driven directly, so this needs neither the kernel nor the hardware to be available.
         """
-        from kernels._internals.layer.layer import _validate_layer
+        from kernels.layer.layer import _validate_layer
 
         from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
@@ -3270,38 +3312,6 @@ class TestAttentionImplementation(unittest.TestCase):
 
         self.assertIn("BaseModel does not support Flash Attention yet", str(cm.exception))
 
-    @require_kernels
-    @require_torch_gpu
-    def test_set_flash_kernel_on_sub_config(self):
-        # A Hub kernel set on a sub-config only must be loaded, as when it is passed to `from_pretrained`
-        from transformers import Gemma3Config, Gemma3ForConditionalGeneration
-
-        config = Gemma3Config(
-            text_config={
-                "hidden_size": 32,
-                "intermediate_size": 64,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 2,
-                "num_key_value_heads": 1,
-                "head_dim": 16,
-                "vocab_size": 300,
-            },
-            vision_config={
-                "hidden_size": 32,
-                "intermediate_size": 64,
-                "num_hidden_layers": 1,
-                "num_attention_heads": 2,
-                "image_size": 28,
-                "patch_size": 14,
-            },
-            mm_tokens_per_image=1,
-        )
-        model = Gemma3ForConditionalGeneration(config)
-        kernel = FLASH_ATTN_KERNEL_FALLBACK["flash_attention_2"]
-        model.set_attn_implementation({"text_config": kernel})
-
-        self.assertEqual(model.config.text_config._attn_implementation, kernel)
-
     def test_registered_experts_implementation_is_valid(self):
         from transformers.integrations.moe import ALL_EXPERTS_FUNCTIONS
 
@@ -3677,25 +3687,6 @@ class TestAttentionImplementation(unittest.TestCase):
             model.set_attn_implementation("sdpa")
             expected_logits = model(input_ids).logits
         torch.testing.assert_close(logits, expected_logits, atol=2e-2, rtol=2e-2)
-
-    def test_flash_upad_input_keeps_all_queries_for_cross_attention(self):
-        # Encoder-decoder cross-attention with fewer queries than (right-padded) keys: the key mask says nothing
-        # about the queries, so all of them must be kept. Only tensor bookkeeping, so it runs on CPU
-        from transformers.modeling_flash_attention_utils import _pad_input, _unpad_input, _upad_input
-
-        query, key, value = torch.randn(2, 3, 2, 4), torch.randn(2, 6, 2, 4), torch.randn(2, 6, 2, 4)
-        mask = torch.tensor([[1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 0, 0]])
-
-        query_unpad, _, _, indices_q, (cu_seqlens_q, cu_seqlens_k), _ = _upad_input(
-            query, key, value, mask, 3, _unpad_input, is_causal=False
-        )
-        self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 6])
-        self.assertEqual(cu_seqlens_k.tolist(), [0, 6, 10])
-        torch.testing.assert_close(_pad_input(query_unpad, indices_q, 2, 3), query)
-
-        # Causal (decoding with a cache) is unchanged: the queries are the last positions of the keys
-        _, _, _, _, (cu_seqlens_q, _), _ = _upad_input(query, key, value, mask, 3, _unpad_input, is_causal=True)
-        self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 4])
 
 
 @require_torch

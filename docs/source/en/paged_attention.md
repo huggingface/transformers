@@ -15,9 +15,9 @@ specific language governing permissions and limitations under the License.
 
 This page documents the paged attention forward function used in [continuous batching](./continuous_batching).
 
-## Without the block table
+## Varlen path
 
-The `flash_attn_varlen_func` kernel handles batches that don't use the block table, where requests can have any number of query tokens. Varlen batches, which hold requests in prefill, always use it.
+The `flash_attn_varlen_func` kernel handles variable length batches. This path is recommended for batches with a large number of requests in prefill.
 
 ### Cache behavior
 
@@ -55,9 +55,9 @@ K request index: [r1, r2, r2, r2, r2, r2, r2, r2]  (r0 has 0 K tokens)
 cu_seq_lens_k: 0,0_1_______________________8
 ```
 
-## With the block table
+## Decode path
 
-The `flash_attn_with_kvcache` kernel reads the paged cache in place through a block table. For now, only decode batches, where each request has exactly one query token, use it. This is more efficient than reading the cache without the block table, but it can't handle varlen batches.
+The `flash_attn_with_kvcache` kernel handles decode-only batches where each sequence has exactly one query token. This is more efficient than the varlen path but cannot handle batches with prefilling requests.
 
 ### Cache behavior
 

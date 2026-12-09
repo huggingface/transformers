@@ -37,7 +37,6 @@ from ..lfm2.modeling_lfm2 import Lfm2DecoderLayer
 from ..lfm2_vl.modeling_lfm2_vl import Lfm2VlPreTrainedModel
 from ..lfm3.modeling_lfm3 import Lfm3MLP, Lfm3RMSNorm
 from ..llama.modeling_llama import eager_attention_forward
-from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import (
     Qwen2VisionTransformerPretrainedModel,
     Qwen2VLForConditionalGeneration,
@@ -45,7 +44,7 @@ from ..qwen2_vl.modeling_qwen2_vl import (
     apply_rotary_pos_emb_vision,
 )
 from ..qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
-from ..qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionAttention
+from ..qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionAttention, Qwen3VLVisionRotaryEmbedding
 from ..qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
 
 
@@ -114,7 +113,7 @@ class Lfm3VlVisionMLP(Lfm3MLP):
     pass
 
 
-class Lfm3VlVisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
+class Lfm3VlVisionRotaryEmbedding(Qwen3VLVisionRotaryEmbedding):
     pass
 
 
@@ -308,7 +307,7 @@ class Lfm3VlVisionModel(Qwen2VisionTransformerPretrainedModel):
 
         hidden_states = self.patch_embed(pixel_values)
         hidden_states = self.embedding_norm(hidden_states)
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
 
         for layer in self.layers:
             hidden_states = layer(
@@ -609,9 +608,6 @@ class Lfm3VlProcessor(Qwen3VLProcessor):
 
     def model_input_names(self):
         raise AttributeError("Lfm3Vl doesn't need to override it")
-
-    def get_text_with_replacements(self):
-        raise AttributeError("Lfm3Vl expects the chat template's outer vision wrapper, so it uses the default")
 
 
 __all__ = [

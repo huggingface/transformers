@@ -58,7 +58,7 @@ class LasrEncoderSubsampling(nn.Module):
             stride=config.subsampling_conv_stride,
         )
         self.dense_1 = nn.Linear(config.subsampling_conv_channels, config.hidden_size)
-        self.act_fn = ACT2FN[config.subsampler_hidden_act]
+        self.act_fn = nn.ReLU()
 
     def forward(self, input_features: torch.Tensor) -> torch.Tensor:
         hidden_states = self.act_fn(self.dense_0(input_features))

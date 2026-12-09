@@ -38,7 +38,6 @@ from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..llama.modeling_llama import (
     LlamaDecoderLayer,
     LlamaPreTrainedModel,
-    LlamaRotaryEmbedding,
     repeat_kv,
 )
 from ..mixtral.modeling_mixtral import (
@@ -48,7 +47,7 @@ from ..mixtral.modeling_mixtral import (
     MixtralModel,
 )
 from ..olmo2.modeling_olmo2 import Olmo2RMSNorm
-from ..qwen2.modeling_qwen2 import Qwen2Attention
+from ..qwen2.modeling_qwen2 import Qwen2Attention, Qwen2RotaryEmbedding
 from .configuration_gpt_oss import GptOssConfig
 
 
@@ -124,6 +123,7 @@ class GptOssTopKRouter(nn.Module):
         return router_logits, router_scores, router_indices
 
 
+@use_kernel_forward_from_hub("MegaBlocksMoeMLP")
 class GptOssMLP(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -139,7 +139,7 @@ class GptOssMLP(nn.Module):
         return hidden_states, router_scores
 
 
-class GptOssRotaryEmbedding(LlamaRotaryEmbedding):
+class GptOssRotaryEmbedding(Qwen2RotaryEmbedding):
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids):
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
@@ -147,7 +147,7 @@ class GptOssRotaryEmbedding(LlamaRotaryEmbedding):
         cos = emb.cos() * self.attention_scaling
         sin = emb.sin() * self.attention_scaling
 
-        return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+        return cos.to(x.dtype), sin.to(x.dtype)
 
 
 def _apply_rotary_emb(

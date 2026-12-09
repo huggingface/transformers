@@ -35,7 +35,7 @@ from .deepgemm import (
     is_sm100,
 )
 from .hub_kernels import _MISSING_KERNELS_MESSAGE, lazy_load_kernel
-from .moe import ExpertsInterface, _grouped_mm, get_best_experts_implementation, use_experts_implementation
+from .moe import ExpertsInterface, _grouped_mm, use_experts_implementation
 
 
 logger = logging.get_logger(__name__)
@@ -595,10 +595,6 @@ def fp8_batched_mm_experts_forward(
         expert_ids=expert_ids,
     )  # (S, hidden_dim)
 
-    # Apply optional post expert norm (sentinel rows are masked below, so any in-bounds id does)
-    if self.has_post_expert_norm:
-        proj_out = self._apply_post_expert_norm(proj_out, expert_ids.clamp(max=self.num_experts - 1))
-
     # Apply routing weights
     weighted_out = proj_out * sample_weights.to(proj_out.dtype).unsqueeze(-1)  # (S, hidden_dim)
 
@@ -695,10 +691,6 @@ def fp8_grouped_mm_experts_forward(
         self.block_size,
     )  # (S, hidden_dim)
 
-    # Apply optional post expert norm (sentinel rows are masked below, so any in-bounds id does)
-    if self.has_post_expert_norm:
-        proj_out = self._apply_post_expert_norm(proj_out, expert_ids_g.clamp(max=self.num_experts - 1))
-
     # Apply routing weights
     weighted_out = proj_out * sample_weights_g.to(proj_out.dtype).unsqueeze(-1)  # (S, hidden_dim)
 
@@ -731,7 +723,6 @@ class FP8Experts(nn.Module):
         has_bias: bool = False,
         has_gate: bool = True,
         expert_dtype: str = "fp8",
-        swiglu_limit: float | None = None,
     ):
         super().__init__()
 
@@ -748,9 +739,9 @@ class FP8Experts(nn.Module):
         self.num_experts = _first_attr(config, "num_local_experts", "num_experts")
         self.intermediate_dim = _first_attr(config, "moe_intermediate_size", "intermediate_size")
         self.swiglu_alpha = getattr(config, "swiglu_alpha", None)
+        self.swiglu_limit = getattr(config, "swiglu_limit", None)
         self.act_fn = ACT2FN[_first_attr(config, "hidden_activation", "hidden_act")]
-        self.limit_after_act = getattr(config, "limit_after_act", False)
-        self.limit = swiglu_limit if swiglu_limit is not None else getattr(config, "swiglu_limit", None)
+        self.limit = getattr(config, "swiglu_limit", None)
         self.gate_softcap = getattr(config, "mlp_gate_softcap", None)
         self.up_softcap = getattr(config, "mlp_up_softcap", None)
 
@@ -807,14 +798,10 @@ class FP8Experts(nn.Module):
             return (gate_factor * torch.sigmoid(gate) * up).to(input_dtype)
         if self.swiglu_alpha is not None:
             # Clamped SwiGLU-OAI gate (same math as the model's non-quantized experts).
-            gate = gate.clamp(max=self.limit)
-            up = up.clamp(min=-self.limit, max=self.limit)
+            gate = gate.clamp(max=self.swiglu_limit)
+            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
             glu = gate * torch.sigmoid(gate * self.swiglu_alpha)
             return (up + 1.0) * glu
-        elif self.limit is not None and self.limit_after_act:
-            gate = self.act_fn(gate).clamp(max=self.limit)
-            up = up.clamp(min=-self.limit, max=self.limit)
-            return gate * up
         elif self.limit is not None:
             gate = gate.clamp(max=self.limit)
             up = up.clamp(min=-self.limit, max=self.limit)
@@ -885,23 +872,10 @@ class FP8Experts(nn.Module):
         )
 
 
-def fp8_auto_experts_forward(
-    self: torch.nn.Module,
-    hidden_states: torch.Tensor,
-    top_k_index: torch.Tensor,
-    top_k_weights: torch.Tensor,
-) -> torch.Tensor:
-    """`batched_mm` or `grouped_mm`, whichever is faster on these tokens (see `get_best_experts_implementation`)."""
-    if get_best_experts_implementation(self, hidden_states, top_k_index) == "batched_mm":
-        return fp8_batched_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
-    return fp8_grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
-
-
 class FP8ExpertsInterface(ExpertsInterface):
     """Interface for registering custom FP8 experts forward functions."""
 
     _global_mapping = {
-        "auto": fp8_auto_experts_forward,
         "batched_mm": fp8_batched_mm_experts_forward,
         "grouped_mm": fp8_grouped_mm_experts_forward,
         "deepgemm": deepgemm_fp8_fp4_experts_forward,
@@ -988,7 +962,6 @@ def replace_with_fp8_linear(
             if module_name.endswith(".experts"):
                 has_gate = getattr(module, "has_gate", True)
                 has_bias = getattr(module, "has_bias", False)
-                swiglu_limit = getattr(module, "limit", None)
                 config = getattr(module, "config", model.config.get_text_config())
                 new_class = use_experts_implementation(
                     experts_class=FP8Experts,
@@ -1004,7 +977,6 @@ def replace_with_fp8_linear(
                     has_bias=has_bias,
                     has_gate=has_gate,
                     expert_dtype=quantization_config.expert_dtype,
-                    swiglu_limit=swiglu_limit,
                 )
             elif type(module) is nn.Linear:
                 # Vanilla `nn.Linear` → standard FP8Linear swap.

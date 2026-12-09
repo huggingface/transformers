@@ -30,12 +30,7 @@ from ... import initialization as init
 from ...activations import ACT2FN
 from ...cache_utils import Cache, DynamicCache
 from ...generation import GenerationMixin
-from ...integrations import (
-    use_experts_implementation,
-    use_kernel_forward_from_hub,
-    use_kernel_func_from_hub_with_fallback,
-    use_kernelized_func,
-)
+from ...integrations import use_experts_implementation, use_kernel_func_from_hub_with_fallback, use_kernelized_func
 from ...integrations.accelerate import force_accelerate_hooks
 from ...masking_utils import (
     create_causal_mask,
@@ -266,11 +261,10 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
-    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = (weight.shape[-1] - 1) * dilation
+    padding = weight.shape[-1] - 1
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -278,68 +272,13 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
-        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
     return out.to(hidden_states.dtype)
 
 
-@use_kernel_forward_from_hub("causal_conv1d_forward")
-def causal_conv1d_forward(
-    conv1d: nn.Conv1d,
-    hidden_states: torch.Tensor,
-    cache: Cache | None,
-    layer_idx: int,
-    activation: str | None = None,
-    state_idx: int = 0,
-    **kwargs,
-) -> torch.Tensor:
-    """
-    Causal depthwise convolution of a linear attention layer, reading and updating its conv state in `cache`.
-    Layers list it in `use_kernelized_func`, so that `kernelize` can replace it, e.g. with a runtime that manages
-    the conv state itself.
-
-    Args:
-        conv1d (`nn.Conv1d`):
-            The depthwise convolution, whose weights and kernel size are used.
-        hidden_states (`torch.Tensor` of shape `(batch_size, channels, seq_len)`):
-            The input to the convolution.
-        cache (`Cache`, *optional*):
-            The cache holding the conv state, updated in place.
-        layer_idx (`int`):
-            The index of the layer in `cache`.
-        activation (`str`, *optional*):
-            The activation applied to the output of the convolution.
-        state_idx (`int`, *optional*, defaults to 0):
-            Which of the layer's conv states to use.
-        kwargs:
-            Passed to the convolution kernel.
-
-    Returns:
-        `torch.Tensor` of shape `(batch_size, channels, seq_len)`: The output of the convolution.
-    """
-    seq_len = hidden_states.shape[-1]
-    conv_state = cache.get_conv_state(layer_idx, state_idx=state_idx) if cache is not None else None
-    weight = conv1d.weight.squeeze(1)
-
-    # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
-    if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
-        cache.increase_count(layer_idx, state_idx)
-        return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
-
-    if cache is not None:
-        hidden_states = cache.update_conv_state(
-            hidden_states, layer_idx, state_idx=state_idx, conv_kernel_size=conv1d.kernel_size[0]
-        )
-    hidden_states = causal_conv1d_fn(hidden_states, weight, conv1d.bias, activation=activation, **kwargs)
-    # Drop the previous states prepended by the cache
-    if cache is not None:
-        hidden_states = hidden_states[:, :, -seq_len:]
-    return hidden_states
-
-
-@use_kernelized_func([causal_conv1d_update, causal_conv1d_forward, causal_conv1d_fn])
+@use_kernelized_func([causal_conv1d_update, causal_conv1d_fn])
 class Inkling2ShortConvolution(nn.Module):
     def __init__(self, hidden_size: int, conv_kernel_size: int, layer_idx: int, conv_idx: int):
         super().__init__()
@@ -379,16 +318,27 @@ class Inkling2ShortConvolution(nn.Module):
 
         residual = hidden_states
         hidden_states = apply_mask_to_padding_states(hidden_states, conv_mask)
+        seq_len = hidden_states.shape[1]
         hidden_states = hidden_states.transpose(1, 2)
 
-        hidden_states = causal_conv1d_forward(
-            self.conv1d,
-            hidden_states,
-            cache,
-            cache_layer_idx,
-            state_idx=self.conv_idx,
-            **kwargs,
-        )
+        conv_state = None if cache is None else cache.get_conv_state(cache_layer_idx, state_idx=self.conv_idx)
+
+        if conv_state is not None and seq_len == 1 and not cache.is_recording_past(cache_layer_idx):
+            hidden_states = causal_conv1d_update(
+                hidden_states, conv_state, self.conv1d.weight.squeeze(1), self.conv1d.bias
+            )
+        else:
+            if cache is not None:
+                hidden_states = cache.update_conv_state(
+                    hidden_states, cache_layer_idx, state_idx=self.conv_idx, conv_kernel_size=self.conv_kernel_size
+                )
+
+            hidden_states = causal_conv1d_fn(
+                hidden_states, self.conv1d.weight.squeeze(1), self.conv1d.bias, seq_idx=kwargs.get("seq_idx")
+            )
+
+            if cache is not None:
+                hidden_states = hidden_states[:, :, -seq_len:]
 
         hidden_states = hidden_states.transpose(1, 2)
         # Different from Inkling which has no output scale
@@ -1047,7 +997,9 @@ class Inkling2VisionRotaryEmbedding(nn.Module):
         self.original_inv_freq = nn.Buffer(inv_freq.clone(), persistent=False)
 
     @staticmethod
-    def compute_axial_rope_parameters(config: Inkling2VisionConfig, **kwargs) -> tuple[torch.Tensor, float]:
+    def compute_axial_rope_parameters(
+        config: Inkling2VisionConfig, device=None, **kwargs
+    ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
         Args:
@@ -1063,10 +1015,10 @@ class Inkling2VisionRotaryEmbedding(nn.Module):
 
         attention_factor = 1.0  # Unused in this type of RoPE
         inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
-        return inv_freq, attention_factor
+        return inv_freq.to(device), attention_factor
 
     def forward(self, x, position_ids):
-        # position_ids: (N, 2) — column 0 = h coords, column 1 = w coords
+        # position_ids: (2, N) — row 0 = h coords, row 1 = w coords
         freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float)
         cos = freqs.cos() * self.attention_scaling
         sin = freqs.sin() * self.attention_scaling

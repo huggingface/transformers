@@ -66,8 +66,7 @@ def create_position_bias_mask(
     Note that we cannot create this in advance when we create the mask in the model, as the position_bias is usually learned
     differently in every layer.
     """
-    # Under autocast, the position bias can be lower precision than the key: the fill value must fit both
-    min_dtype = max(torch.finfo(key.dtype).min, torch.finfo(position_bias.dtype).min)
+    min_dtype = torch.finfo(key.dtype).min
     # If we don't have a mask already, we need to check causality to be sure to respect it
     if attention_mask is None:
         # If we were gonna rely on `is_causal`, we need to create a mask to respect causality on top of the position_bias mask

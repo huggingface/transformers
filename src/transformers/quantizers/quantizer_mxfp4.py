@@ -20,7 +20,6 @@ if TYPE_CHECKING:
     from ..modeling_utils import PreTrainedModel
     from ..utils.quantization_config import Mxfp4Config
 
-from ..integrations.hub_kernels import _kernels_enabled
 from ..utils import (
     get_current_accelerator,
     is_accelerate_available,
@@ -120,14 +119,6 @@ class Mxfp4HfQuantizer(HfQuantizer):
                 )
                 self.quantization_config.dequantize = True
                 return
-
-            if device.type == "cpu" and not _kernels_enabled():
-                logger.warning_once(
-                    "MXFP4 inference on CPU requires the MegaBlocks hub kernel, but hub kernels are disabled through "
-                    "`USE_HUB_KERNELS`. We will default to dequantizing the model to bf16."
-                )
-                self.quantization_config.dequantize = True
-                return
         elif not is_device_supported_mxfp4:
             raise ValueError(
                 "MXFP4 quantization is only supported on GPUs with compute capability >= 7.5 "
@@ -140,11 +131,6 @@ class Mxfp4HfQuantizer(HfQuantizer):
             )
         elif not kernels_installed:
             raise ValueError("MXFP4 quantization requires the `kernels` package: `pip install kernels>=0.12.0`")
-        elif device.type == "cpu" and not _kernels_enabled():
-            raise ValueError(
-                "MXFP4 inference on CPU requires the MegaBlocks hub kernel, but hub kernels are disabled through "
-                "`USE_HUB_KERNELS`."
-            )
 
         device_map = kwargs.get("device_map")
         if device_map is not None and isinstance(device_map, dict):
@@ -175,9 +161,27 @@ class Mxfp4HfQuantizer(HfQuantizer):
     def _process_model_before_weight_loading(
         self,
         model: "PreTrainedModel",
+        use_kernels: bool = False,
         **kwargs,
     ):
         from ..integrations import replace_with_mxfp4_linear
+
+        # if we are using kernels, we can't use the quantized model, since the forward pass is different and needs special handling
+        # only CPU and XPU kernels can work with pre-quantized models
+        device = get_current_accelerator() or torch.device("cpu")
+        if use_kernels and device.type not in ["cpu", "xpu"]:
+            logger.warning_once(
+                "You are using full precision kernels, we will dequantize the model to bf16. "
+                "To use the quantized model with quantization kernels, please set use_kernels=False"
+            )
+            self.quantization_config.dequantize = True
+
+        if not use_kernels and device.type in ["cpu"]:
+            logger.warning_once(
+                "MXFP4 inference on CPU requires use_kernels=True, but use_kernels is disabled. "
+                "We will dequantize the model to bf16. To run MXFP4 natively on CPU, please set use_kernels=True."
+            )
+            self.quantization_config.dequantize = True
 
         self.modules_to_not_convert = self.get_modules_to_not_convert(
             model, self.quantization_config.modules_to_not_convert, model._keep_in_fp32_modules

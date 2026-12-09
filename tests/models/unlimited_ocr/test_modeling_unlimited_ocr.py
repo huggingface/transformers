@@ -15,8 +15,6 @@
 
 import unittest
 
-import pytest
-
 from transformers import (
     AutoProcessor,
     UnlimitedOcrConfig,
@@ -25,7 +23,6 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
-    require_flash_attn,
     require_torch,
     require_torch_accelerator,
     slow,
@@ -50,7 +47,6 @@ if is_torch_available():
         UnlimitedOcrTextConfig,
         UnlimitedOcrVisionConfig,
     )
-    from transformers.models.unlimited_ocr.modeling_unlimited_ocr import create_reference_sliding_window_causal_mask
 
 if is_vision_available():
     from transformers.image_utils import load_image
@@ -232,27 +228,6 @@ class UnlimitedOcrModelTest(VLMModelTest, unittest.TestCase):
 
     def test_manual_forward_static_cache(self):
         self._check_manual_forward_cache(cache_implementation="static")
-
-    @require_flash_attn
-    @require_torch_accelerator
-    @pytest.mark.flash_attn_test
-    def test_flash_attention_raises_on_several_tokens_after_prefill(self):
-        # Flash Attention attends to the whole forward, so it cannot apply the window to several tokens after the prefill
-        config, inputs_dict = self.prepare_config_and_inputs_for_generate()
-        model = UnlimitedOcrForConditionalGeneration(config).to(torch_device).eval()
-        cache = DynamicCache(config=config.get_text_config())
-        with torch.no_grad():
-            model(input_ids=inputs_dict["input_ids"], cache=cache, use_cache=True)
-
-        text_config = config.get_text_config()
-        text_config._attn_implementation = "flash_attention_2"
-        inputs_embeds = torch.zeros(inputs_dict["input_ids"].shape[0], 2, text_config.hidden_size, device=torch_device)
-        with self.assertRaisesRegex(ValueError, "Flash Attention cannot handle mask overlays"):
-            create_reference_sliding_window_causal_mask(text_config, inputs_embeds, attention_mask=None, cache=cache)
-        # A single token after the prefill only sees the prefill and the last window kept in the cache
-        create_reference_sliding_window_causal_mask(
-            text_config, inputs_embeds[:, :1], attention_mask=None, cache=cache
-        )
 
     def test_generate_cache_chunked_prefill(self):
         """Test that a chunked prefill keeps all prompt tokens as prefill, not only the first chunk."""

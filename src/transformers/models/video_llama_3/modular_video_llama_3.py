@@ -337,7 +337,7 @@ class VideoLlama3VisionModel(VideoLlama3PreTrainedModel):
 
     def __init__(self, config: VideoLlama3VisionConfig):
         super().__init__(config)
-        self.rotary_emb = VideoLlama3VisionRotaryEmbedding(config)
+        self.rotary_pos_emb = VideoLlama3VisionRotaryEmbedding(config)
         self.embeddings = VideoLlama3VisionEmbeddings(config)
         self.encoder = VideoLlama3VisionEncoder(config)
         self.post_layernorm = LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
@@ -390,7 +390,7 @@ class VideoLlama3VisionModel(VideoLlama3PreTrainedModel):
         cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
 
         hidden_states = self.embeddings(pixel_values.type(self.dtype))
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
 
         encoder_outputs: BaseModelOutput = self.encoder(
             hidden_states,
@@ -693,9 +693,6 @@ class VideoLlama3Processor(Qwen3VLProcessor):
 
     def _calculate_timestamps(self):
         raise AttributeError("VideoLlama doesn't need this method")
-
-    def get_text_with_replacements(self):
-        raise AttributeError("VideoLlama has no per-frame vision wrappers, so it uses the default replacement")
 
 
 class VideoLlama3ImageProcessorKwargs(Qwen2VLImageProcessorKwargs):
@@ -1059,8 +1056,7 @@ class VideoLlama3VideoProcessor(Qwen2VLVideoProcessor):
         )
 
     def get_num_of_video_patches(self, num_frames: int, height: int, width: int, videos_kwargs=None):
-        videos_kwargs = self._merge_and_standardize_kwargs(**(videos_kwargs or {}))
-        size = videos_kwargs["size"]
+        size = videos_kwargs.get("size", None) or self.size
         size = {
             "shortest_edge": size["shortest_edge"],
             "longest_edge": size["longest_edge"] // num_frames,

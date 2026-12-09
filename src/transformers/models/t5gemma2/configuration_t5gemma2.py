@@ -108,7 +108,7 @@ class T5Gemma2TextConfig(PreTrainedConfig):
         # instead of halving the already-halved window. Configs that inherit this one without the
         # flag never convert, hence the `False` fallback.
         if getattr(self, "use_bidirectional_attention", False):
-            output["sliding_window"] = self.sliding_window * 2
+            output["sliding_window"] = (self.sliding_window - 1) * 2
         return output
 
     def convert_rope_params_to_dict(self, **kwargs):
@@ -275,7 +275,7 @@ class T5Gemma2DecoderConfig(PreTrainedConfig):
         # instead of halving the already-halved window. Configs that inherit this one without the
         # flag never convert, hence the `False` fallback.
         if getattr(self, "use_bidirectional_attention", False):
-            output["sliding_window"] = self.sliding_window * 2
+            output["sliding_window"] = (self.sliding_window - 1) * 2
         return output
 
     def convert_rope_params_to_dict(self, **kwargs):

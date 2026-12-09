@@ -38,8 +38,6 @@ class LasrEncoderConfig(PreTrainedConfig):
         The kernel size of the subsampling convolution layers.
     subsampling_conv_stride (`int`, *optional*, defaults to 2):
         The stride of the subsampling convolution layers.
-    subsampler_hidden_act (`str`, *optional*, defaults to `"relu"`):
-        Activation function of the subsampling convolution layers.
     dropout_positions (`float`, *optional*, defaults to 0.0):
         The dropout ratio for the positions in the input sequence.
     feed_forward_residual_weights (`tuple[float, float]`, *optional*, defaults to `[1.5, 0.5]`):
@@ -74,7 +72,6 @@ class LasrEncoderConfig(PreTrainedConfig):
     num_attention_heads: int = 8
     intermediate_size: int = 2048
     hidden_act: str = "silu"
-    subsampler_hidden_act: str = "relu"
     attention_bias: bool = False
     convolution_bias: bool = False
     conv_kernel_size: int = 32

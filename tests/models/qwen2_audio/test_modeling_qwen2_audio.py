@@ -17,8 +17,6 @@ import unittest
 from io import BytesIO
 from urllib.request import urlopen
 
-from parameterized import parameterized
-
 from transformers import (
     AutoProcessor,
     Qwen2AudioConfig,
@@ -85,11 +83,6 @@ class Qwen2AudioForConditionalGenerationModelTest(ALMModelTest, unittest.TestCas
 
     @unittest.skip(reason="inputs_embeds is the audio-fused path; can't match raw token-only embeddings.")
     def test_inputs_embeds_matches_input_ids(self):
-        pass
-
-    @parameterized.expand([("greedy", 1), ("beam search", 2)])
-    @unittest.skip(reason="`forward` drops `input_features` given `inputs_embeds`, so the outputs differ (#51635)")
-    def test_generate_from_inputs_embeds(self, _, num_beams):
         pass
 
 

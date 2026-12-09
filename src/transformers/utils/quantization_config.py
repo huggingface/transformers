@@ -67,6 +67,7 @@ class QuantizationMethod(str, Enum):
     FOUR_OVER_SIX = "fouroversix"
     SINQ = "sinq"
     GEMMA = "gemma"
+    MIXED = "mixed"
 
 
 class AwqFormat(str, Enum):
@@ -202,6 +203,22 @@ class QuantizationConfigMixin:
         # Remove all the attributes that were updated, without modifying the input dict
         unused_kwargs = {key: value for key, value in kwargs.items() if key not in to_remove}
         return unused_kwargs
+
+
+class MixedQuantizationConfig(QuantizationConfigMixin):
+    """Configuration for checkpoints with per-layer quantization methods that are dequantized on load."""
+
+    def __init__(self, quantization_configs: dict[str, dict[str, Any]], **kwargs):
+        if not quantization_configs or not all(
+            isinstance(config, dict) and config.get("dequantize") is True for config in quantization_configs.values()
+        ):
+            raise ValueError("Mixed quantization configs currently require `dequantize=True` for every layer.")
+        quant_methods = {config["quant_method"] for config in quantization_configs.values()}
+        if quant_methods != {"fp8", "nvfp4"}:
+            raise ValueError("Mixed quantization configs currently support Inkling2 FP8 and NVFP4 experts only.")
+        self.quant_method = QuantizationMethod.MIXED
+        self.quantization_configs = quantization_configs
+        self.dequantize = True
 
 
 @dataclass
@@ -1263,7 +1280,7 @@ class CompressedTensorsConfig(QuantizationConfigMixin):
         if ct_qconfig is None:
             return False
         for group in ct_qconfig.config_groups.values():
-            weights = group.weights  # ty: ignore
+            weights = group.weights
             if weights is not None and weights.type == "float" and weights.num_bits == 8:
                 return True
         return False

@@ -35,7 +35,6 @@ from ..utils import (
     is_accelerate_available,
     is_torch_available,
     is_torch_hpu_available,
-    is_torch_mps_available,
     is_torch_npu_available,
     is_torch_supa_available,
     is_torch_xpu_available,
@@ -93,7 +92,6 @@ def env(
         pt_npu_available = is_torch_npu_available()
         pt_hpu_available = is_torch_hpu_available()
         pt_supa_available = is_torch_supa_available()
-        pt_mps_available = is_torch_mps_available()
 
         if pt_supa_available:
             pt_accelerator = "SUPA"
@@ -105,8 +103,6 @@ def env(
             pt_accelerator = "NPU"
         elif pt_hpu_available:
             pt_accelerator = "HPU"
-        elif pt_mps_available:
-            pt_accelerator = "MPS"
 
     deepspeed_version = "not installed"
     if is_deepspeed_available():
@@ -130,7 +126,7 @@ def env(
     if is_torch_available():
         if pt_supa_available:
             info["Using SUPA in script?"] = "<fill in>"
-            info["SUPA type"] = torch.supa.get_device_name()  # ty: ignore
+            info["SUPA type"] = torch.supa.get_device_name()
             if hasattr(torch.version, "supa"):
                 info["SUPA version"] = torch.version.supa
         elif pt_cuda_available:

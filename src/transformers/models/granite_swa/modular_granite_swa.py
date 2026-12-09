@@ -48,8 +48,9 @@ from ..granite.modeling_granite import (
     GraniteForCausalLM,
     GraniteModel,
     GranitePreTrainedModel,
+    GraniteRotaryEmbedding,
 )
-from ..llama.modeling_llama import LlamaAttention, LlamaRotaryEmbedding, apply_rotary_pos_emb, repeat_kv
+from ..llama.modeling_llama import LlamaAttention, apply_rotary_pos_emb, repeat_kv
 
 
 logger = logging.get_logger(__name__)
@@ -241,7 +242,7 @@ class GraniteSWAPreTrainedModel(GranitePreTrainedModel):
             init.zeros_(module.sinks)
 
 
-class GraniteSWARotaryEmbedding(LlamaRotaryEmbedding):
+class GraniteSWARotaryEmbedding(GraniteRotaryEmbedding):
     pass
 
 

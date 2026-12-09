@@ -112,6 +112,7 @@ class GraniteDoclingImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
             self.assertEqual(encoding["pixel_values"].shape, (1, 3, 3, 20, 20))
             self.assertEqual(encoding["rows"], [[2]])
             self.assertEqual(encoding["cols"], [[1]])
+            self.assertNotIn("tile_fine_mask", encoding)
 
             # A small square image fits in a single tile, which gets no thumbnail
             encoding = image_processor(
@@ -176,12 +177,15 @@ class GraniteDoclingImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
             image_processor = image_processing_class(**{**self.image_processor_dict, "crop_to_patches": True})
             tall_image = np.random.randint(0, 255, size=(80, 40, 3), dtype=np.uint8)
             square_image = np.random.randint(0, 255, size=(20, 20, 3), dtype=np.uint8)
-            encoding = image_processor([[tall_image, square_image], [square_image]], return_tensors="pt")
+            encoding = image_processor(
+                [[tall_image, square_image], [square_image]], return_tensors="pt", fine_route=True
+            )
             # 3 + 1 tiles for the first sample, 1 for the second, padded with all-zero tiles
             self.assertEqual(encoding["pixel_values"].shape, (2, 4, 3, 20, 20))
             self.assertTrue(torch.all(encoding["pixel_values"][1, 1:] == 0))
             self.assertEqual(encoding["rows"], [[2, 1], [1]])
             self.assertEqual(encoding["cols"], [[1, 1], [1]])
+            self.assertEqual(encoding["tile_fine_mask"].tolist(), [True, True])
             self.assertEqual(
                 encoding["pixel_attention_mask"].tolist(),
                 [[True, True, True, True], [True, False, False, False]],
@@ -199,7 +203,7 @@ class GraniteDoclingImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
         encodings = {}
         for backend_name, image_processing_class in self.image_processing_classes.items():
             image_processor = image_processing_class(**image_processor_dict)
-            encodings[backend_name] = image_processor(images, return_tensors="pt")
+            encodings[backend_name] = image_processor(images, return_tensors="pt", fine_route=True)
 
         backend_names = list(encodings.keys())
         reference_backend = backend_names[0]

@@ -28,9 +28,8 @@ from ..llama.modeling_llama import (
     LlamaForCausalLM,
     LlamaModel,
     LlamaPreTrainedModel,
-    LlamaRotaryEmbedding,
 )
-from ..qwen2.modeling_qwen2 import Qwen2Attention
+from ..qwen2.modeling_qwen2 import Qwen2Attention, Qwen2RotaryEmbedding
 
 
 logger = logging.get_logger(__name__)
@@ -92,7 +91,7 @@ class CwmConfig(LlamaConfig):
         super().__post_init__(**kwargs)
 
 
-class CwmRotaryEmbedding(LlamaRotaryEmbedding):
+class CwmRotaryEmbedding(Qwen2RotaryEmbedding):
     pass
 
 

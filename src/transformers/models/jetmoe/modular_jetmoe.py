@@ -34,10 +34,11 @@ from ...utils import TransformersKwargs, auto_docstring, can_return_tuple, loggi
 from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
-from ..llama.modeling_llama import LlamaDecoderLayer, LlamaRMSNorm, LlamaRotaryEmbedding
+from ..llama.modeling_llama import LlamaDecoderLayer, LlamaRMSNorm
 from ..mixtral.modeling_mixtral import (
     MixtralModel,
     MixtralPreTrainedModel,
+    MixtralRotaryEmbedding,
     apply_rotary_pos_emb,
     eager_attention_forward,
     load_balancing_loss_func,
@@ -52,7 +53,7 @@ class JetMoeRMSNorm(LlamaRMSNorm):
     pass
 
 
-class JetMoeRotaryEmbedding(LlamaRotaryEmbedding):
+class JetMoeRotaryEmbedding(MixtralRotaryEmbedding):
     pass
 
 
@@ -542,8 +543,13 @@ class JetMoeForCausalLM(JetMoePreTrainedModel, GenerationMixin):
         labels: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
+        output_router_logits: bool | None = None,
         **kwargs,
     ) -> MoeCausalLMOutputWithPast:
+        output_router_logits = (
+            output_router_logits if output_router_logits is not None else self.config.output_router_logits
+        )
+
         outputs: MoeModelOutputWithPast = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -551,6 +557,7 @@ class JetMoeForCausalLM(JetMoePreTrainedModel, GenerationMixin):
             cache=cache,
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
+            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -568,7 +575,7 @@ class JetMoeForCausalLM(JetMoePreTrainedModel, GenerationMixin):
             )
 
         aux_loss = None
-        if outputs.router_logits is not None:
+        if output_router_logits:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

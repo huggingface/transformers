@@ -63,12 +63,16 @@ class GraniteDoclingImageProcessorKwargs(ImagesKwargs, total=False):
     dense_max_aspect (`float`, *optional*, defaults to 0.0):
         Width/height ratio a page may not exceed to get `dense_max_patches`, which keeps strips such as single
         formula lines on `max_patches`. 0 means no upper bound.
+    fine_route (`bool`, *optional*, defaults to `False`):
+        Whether the pages take the fine connector path, which yields four times as many image tokens per tile.
+        Returned as `tile_fine_mask`, one value per sample.
     """
 
     crop_to_patches: bool
     min_patches: int
     max_patches: int
 
+    fine_route: bool
     dense_max_patches: int
     dense_max_scale: float
     dense_min_aspect: float
@@ -245,6 +249,7 @@ class GraniteDoclingImageProcessorPil(PilBackend):
     crop_to_patches = True
     min_patches = 1
     max_patches = 32
+    fine_route = False
     dense_max_patches = 0
     dense_max_scale = 0.0
     dense_min_aspect = 0.0
@@ -339,6 +344,7 @@ class GraniteDoclingImageProcessorPil(PilBackend):
         crop_to_patches: bool = True,
         min_patches: int = 1,
         max_patches: int = 32,
+        fine_route: bool = False,
         dense_max_patches: int = 0,
         dense_max_scale: float = 0.0,
         dense_min_aspect: float = 0.0,
@@ -384,6 +390,8 @@ class GraniteDoclingImageProcessorPil(PilBackend):
         for index, sample_tiles in enumerate(tiles):
             pixel_attention_mask[index, : len(sample_tiles)] = True
         data = {"pixel_values": pixel_values, "pixel_attention_mask": pixel_attention_mask}
+        if fine_route:
+            data["tile_fine_mask"] = np.ones(len(tiles), dtype=bool)
         # The tile grids are lists of different lengths, only the processor reads them to build the prompt
         data["rows"] = rows
         data["cols"] = cols

@@ -34,6 +34,7 @@ from ..utils.quantization_config import (
     HiggsConfig,
     HqqConfig,
     MetalConfig,
+    MixedQuantizationConfig,
     Mxfp4Config,
     NVFP4Config,
     QuantizationConfigMixin,
@@ -64,6 +65,7 @@ from .quantizer_gptq import GptqHfQuantizer
 from .quantizer_higgs import HiggsHfQuantizer
 from .quantizer_hqq import HqqHfQuantizer
 from .quantizer_metal import MetalHfQuantizer
+from .quantizer_mixed import MixedHfQuantizer
 from .quantizer_mxfp4 import Mxfp4HfQuantizer
 from .quantizer_nvfp4 import NVFP4HfQuantizer
 from .quantizer_quanto import QuantoHfQuantizer
@@ -105,6 +107,7 @@ AUTO_QUANTIZER_MAPPING = {
     "metal": MetalHfQuantizer,
     "sinq": SinqHfQuantizer,
     "gemma": GemmaQuantizer,
+    "mixed": MixedHfQuantizer,
 }
 
 AUTO_QUANTIZATION_CONFIG_MAPPING = {
@@ -135,6 +138,7 @@ AUTO_QUANTIZATION_CONFIG_MAPPING = {
     "metal": MetalConfig,
     "sinq": SinqConfig,
     "gemma": GemmaQuantizationConfig,
+    "mixed": MixedQuantizationConfig,
 }
 
 LOADING_ATTRIBUTES_CONFIG_TYPES = (
@@ -158,16 +162,38 @@ class AutoQuantizationConfig:
     """
 
     @classmethod
-    def from_dict(cls, quantization_config_dict: dict):
+    def _get_quant_method(cls, quantization_config_dict: dict):
         quant_method = quantization_config_dict.get("quant_method")
         # We need a special care for bnb models to make sure everything is BC ..
         if quantization_config_dict.get("load_in_8bit", False) or quantization_config_dict.get("load_in_4bit", False):
             suffix = "_4bit" if quantization_config_dict.get("load_in_4bit", False) else "_8bit"
             quant_method = QuantizationMethod.BITS_AND_BYTES + suffix
         elif quant_method is None:
+            if quantization_config_dict and all(
+                isinstance(config, dict) and config.get("quant_method") is not None
+                for config in quantization_config_dict.values()
+            ):
+                return QuantizationMethod.MIXED
             raise ValueError(
                 "The model's quantization config from the arguments has no `quant_method` attribute. Make sure that the model has been correctly quantized"
             )
+        return quant_method
+
+    @classmethod
+    def from_dict(cls, quantization_config_dict: dict):
+        quant_method = cls._get_quant_method(quantization_config_dict)
+
+        if quant_method == QuantizationMethod.MIXED:
+            layer_configs = quantization_config_dict.get("quantization_configs", quantization_config_dict)
+            if not isinstance(layer_configs, dict) or not layer_configs:
+                raise ValueError("Mixed quantization config must contain per-layer configurations.")
+            if not all(
+                isinstance(config, dict) and config.get("dequantize") is True for config in layer_configs.values()
+            ):
+                raise ValueError("Mixed quantization configs currently require `dequantize=True` for every layer.")
+            for config in layer_configs.values():
+                cls.from_dict(config)
+            return MixedQuantizationConfig(quantization_configs=layer_configs)
 
         if quant_method not in AUTO_QUANTIZATION_CONFIG_MAPPING:
             raise ValueError(
@@ -284,14 +310,17 @@ class AutoHfQuantizer:
 
     @staticmethod
     def supports_quant_method(quantization_config_dict):
-        quant_method = quantization_config_dict.get("quant_method", None)
-        if quantization_config_dict.get("load_in_8bit", False) or quantization_config_dict.get("load_in_4bit", False):
-            suffix = "_4bit" if quantization_config_dict.get("load_in_4bit", False) else "_8bit"
-            quant_method = QuantizationMethod.BITS_AND_BYTES + suffix
-        elif quant_method is None:
-            raise ValueError(
-                "The model's quantization config from the arguments has no `quant_method` attribute. Make sure that the model has been correctly quantized"
-            )
+        quant_method = AutoQuantizationConfig._get_quant_method(quantization_config_dict)
+
+        if quant_method == QuantizationMethod.MIXED:
+            layer_configs = quantization_config_dict.get("quantization_configs", quantization_config_dict)
+            if not isinstance(layer_configs, dict) or not layer_configs:
+                raise ValueError("Mixed quantization config must contain per-layer configurations.")
+            if not all(
+                isinstance(config, dict) and config.get("dequantize") is True for config in layer_configs.values()
+            ):
+                raise ValueError("Mixed quantization configs currently require `dequantize=True` for every layer.")
+            return all(AutoHfQuantizer.supports_quant_method(config) for config in layer_configs.values())
 
         if quant_method not in AUTO_QUANTIZATION_CONFIG_MAPPING:
             logger.warning(

@@ -35,8 +35,7 @@ from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import select_hidden_states
 from ..auto import AutoConfig, AutoModel
 from ..granite.configuration_granite import GraniteConfig
-from ..granite.modeling_granite import GraniteAttention, GraniteDecoderLayer, GraniteModel
-from ..llama.modeling_llama import LlamaRotaryEmbedding
+from ..granite.modeling_granite import GraniteAttention, GraniteDecoderLayer, GraniteModel, GraniteRotaryEmbedding
 from ..llava_next.configuration_llava_next import LlavaNextConfig
 from ..llava_next.modeling_llava_next import (
     LlavaNextCausalLMOutputWithPast,
@@ -344,7 +343,7 @@ class Granite4VisionWindowQFormerDownsampler(nn.Module):
 # ── Model ───────────────────────────────────────────────────────────────────
 
 
-class Granite4VisionTextRotaryEmbedding(LlamaRotaryEmbedding):
+class Granite4VisionTextRotaryEmbedding(GraniteRotaryEmbedding):
     pass
 
 
