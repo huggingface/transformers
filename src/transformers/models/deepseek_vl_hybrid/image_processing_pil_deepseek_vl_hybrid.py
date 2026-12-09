@@ -214,10 +214,6 @@ class DeepseekVLHybridImageProcessorPil(PilBackend):
             tensor_type=return_tensors,
         )
 
-    def postprocess(self):
-        """Applies post-processing to the decoded image tokens by reversing transformations applied during preprocessing."""
-        raise AttributeError("Not needed for DeepseekVLHybrid")
-
     def _standardize_kwargs(
         self,
         size: int | Iterable[int] | dict[str, int] | SizeDict | None = None,

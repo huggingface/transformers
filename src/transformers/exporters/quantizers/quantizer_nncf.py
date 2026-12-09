@@ -228,6 +228,28 @@ class NNCFOnnxQuantizer(_NNCFQuantizer):
         return onnx_ir.from_proto(quantized)
 
 
+def _slice_tensor_splits(model: torch.fx.GraphModule) -> None:
+    """Rewrite each part of a `tensor_split` (Mamba's chunked scan) as a `slice`: NNCF only knows `split_with_sizes`
+    as a split, finds no shape for the other's outputs and fails to build its graph."""
+    for node in list(model.graph.nodes):
+        if node.target is not torch.ops.aten.tensor_split.indices:
+            continue
+        source, indices = node.args[:2]
+        dim = node.args[2] if len(node.args) > 2 else node.kwargs.get("dim", 0)
+        bounds = [0, *indices, None]
+        for part in list(node.users):
+            index = part.args[1]
+            with model.graph.inserting_before(part):
+                sliced = model.graph.call_function(
+                    torch.ops.aten.slice.Tensor, (source, dim, bounds[index], bounds[index + 1])
+                )
+            sliced.meta.update(part.meta)
+            part.replace_all_uses_with(sliced)
+            model.graph.erase_node(part)
+        model.graph.erase_node(node)
+    model.recompile()
+
+
 class NNCFTorchFXQuantizer(_NNCFQuantizer):
     """
     Quantize the `torch.export` FX graph with [NNCF](https://github.com/openvinotoolkit/nncf) through its TorchFX
@@ -254,5 +276,6 @@ class NNCFTorchFXQuantizer(_NNCFQuantizer):
     def quantize(
         self, model: torch.fx.GraphModule, sample_inputs: dict[str, Any], export_format: ExportFormat
     ) -> torch.fx.GraphModule:
+        _slice_tensor_splits(model)
         with torch.no_grad():
             return self._quantize_with_nncf(model, self.traced_calibration(sample_inputs))
