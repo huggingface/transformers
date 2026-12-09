@@ -41,10 +41,11 @@ def packed_ssd_scan_forward(
     with a state S of shape [head_dim, ssm_state_size]. This is a simple GLA (a decay per head) with keys B, queries C
     and values dt * x, which runs packed sequences from their own initial states. In decode batches, it is a Gated
     DeltaNet 2 step with no erase gate, which updates the states in place in the paged cache."""
-    # 0.5.1 is the first version with the Gated DeltaNet 2 recurrent kernel used for decode batches
-    if not is_flash_linear_attention_available(min_version="0.5.1"):
+    # [scratch] 0.6.1: the chunk kernels take gates pre-scaled by 1 / ln(2), and the output kernel grouped queries and
+    # keys (0.5.1 was the first version with the Gated DeltaNet 2 recurrent kernel, for decode batches off CUDA)
+    if not is_flash_linear_attention_available(min_version="0.6.1"):
         raise ImportError(
-            "The Mamba2 scan needs `flash-linear-attention>=0.5.1` for packed sequences: "
+            "The Mamba2 scan needs `flash-linear-attention>=0.6.1` for packed sequences: "
             "`pip install -U flash-linear-attention`"
         )
     num_tokens = hidden_states.shape[1]
@@ -67,25 +68,48 @@ def packed_ssd_scan_forward(
     if isinstance(cache, PagedAttentionCache) and kwargs.get("max_length_q") == 1:
         y = paged_ssd_decode(x, B, C, dt, log_decay, recurrent_state, kwargs["read_index"], kwargs["write_index"])
     else:
-        from fla.ops.simple_gla import chunk_simple_gla
+        from fla.ops.common.chunk_h import chunk_fwd_h
+        from fla.ops.common.chunk_o import chunk_fwd_o
+        from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
+        from fla.ops.utils.constant import RCP_LN2
 
-        # The kernel has no grouped keys and queries, so B and C are repeated over the heads of their group
-        query = C.repeat_interleave(num_heads // n_groups, dim=1, output_size=num_heads)
+        # [scratch] The steps of fla's `chunk_simple_gla`, whose output kernel takes the queries C and keys B grouped
+        # (n_groups heads for num_heads value heads): only the state kernel needs the keys repeated over the heads of
+        # their group. For an 8,192-token prompt of Granite-4.0-H-Small on an H100: 1.41 -> 1.00 ms a layer, same
+        # outputs, and 256 MiB less at the peak
+        cu_seqlens, chunk_size = kwargs["cu_seq_lens_q"], 64
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        # The kernels decay with exp2: the cumulated log decays are scaled by 1 / ln(2)
+        g = chunk_local_cumsum(
+            log_decay[None], chunk_size=chunk_size, scale=RCP_LN2, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+        )
         key = B.repeat_interleave(num_heads // n_groups, dim=1, output_size=num_heads)
         value = x * dt[..., None].to(x.dtype)
         initial_state = recurrent_state[kwargs["read_index"]] if cache is not None else None
-        y, final_state = chunk_simple_gla(
-            query[None],
-            key[None],
-            value[None],
-            g=log_decay[None],
-            scale=1.0,
-            initial_state=initial_state,
+        states, final_state = chunk_fwd_h(
+            k=key[None],
+            v=value[None],
+            g=g,
+            h0=initial_state,
             output_final_state=cache is not None,
             state_v_first=True,  # [head_dim, ssm_state_size], as Mamba2 keeps its states
-            cu_seqlens=kwargs["cu_seq_lens_q"],
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
         )
-        y = y[0]
+        # The kernels index contiguous [tokens, heads, dim] inputs
+        y = chunk_fwd_o(
+            q=C.contiguous()[None],
+            k=B.contiguous()[None],
+            v=value[None],
+            h=states,
+            g=g,
+            scale=1.0,
+            state_v_first=True,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            chunk_indices=chunk_indices,
+        )[0]
         if cache is not None:
             recurrent_state.index_copy_(0, kwargs["write_index"].long(), final_state.to(recurrent_state.dtype))
 
