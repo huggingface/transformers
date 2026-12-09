@@ -165,7 +165,6 @@ class MiniCPMV4_6ImageProcessor(TorchvisionBackend):
         """Reshape ``[C, H, W]`` into NaViT patchified format ``[C, patch_size, H*W/patch_size]``."""
         num_channels, height, width = image.shape
         num_patches_h, num_patches_w = height // patch_size, width // patch_size
-        image = image[:, : num_patches_h * patch_size, : num_patches_w * patch_size]
         patches = image.reshape(num_channels, num_patches_h, patch_size, num_patches_w, patch_size)
         patches = patches.permute(0, 2, 1, 3, 4).reshape(num_channels, patch_size, -1)
         return patches

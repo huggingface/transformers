@@ -286,7 +286,6 @@ class MiniCPMV4_6VideoProcessor(BaseVideoProcessor):
         "Reshape ``[B, T, C, H, W]`` into NaViT patchified format ``[B, T, C, patch_size, H*W/patch_size]``."
         batch, time, num_channels, height, width = videos.shape
         num_patches_h, num_patches_w = height // patch_size, width // patch_size
-        videos = videos[..., : num_patches_h * patch_size, : num_patches_w * patch_size]
         patches = videos.reshape(batch, time, num_channels, num_patches_h, patch_size, num_patches_w, patch_size)
         patches = patches.permute(0, 1, 2, 4, 3, 5, 6).reshape(batch, time, num_channels, patch_size, -1)
         return patches
