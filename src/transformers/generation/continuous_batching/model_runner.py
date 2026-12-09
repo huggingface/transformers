@@ -41,6 +41,7 @@ from .requests import FutureRequestState, RequestStatus, create_warmup_future_st
 from .utils import (
     MLA_PREFILL_MIN_TOKENS,
     accelerator_graph_capture_context,
+    attn_mask_is_needed,
     create_accelerator_graph,
     get_memory_pools,
     logger,
@@ -1013,6 +1014,9 @@ class ModelRunner:
                     f"Failed to warm up: no blocks allocated for {num_requests = }, {num_q_tokens = }, {past_length = }."
                 )
                 return 0.0
+            # A small cache can hold fewer requests than asked: the batch is padded after the ones it holds, as a real
+            # batch is, so the linear attention layers get one state index per padded sequence
+            num_requests = len(future_states)
             if use_block_table and _CB_MTP_BT:
                 for fs in future_states:
                     fs.state.mtp_has_draft = True  # gap3-mtp prototype: the decode graphs verify a draft
@@ -1160,11 +1164,12 @@ class ModelRunner:
 
     def _measure_batch_activations(self, model: nn.Module) -> tuple[float, ...]:
         """Measures the activations of the worst-case batch with eager steps on fake requests. Returns the peak before
-        the LM head of a batch reading no cache, the growth of that peak per cache token read, and the peak of the LM
-        head onwards (LM head, logits processing and sampling) for `max_requests_per_batch` rows of logits. The cache
-        must have at least `probe_num_blocks` blocks."""
-        max_batch_tokens, num_rows = self.cache.max_batch_tokens, self.cb_config.max_requests_per_batch
-        probed_rows = min(num_rows, self._probe_max_rows, max_batch_tokens // 2)
+        the LM head of a one-request batch reading no cache, its growth per request, its growth per cache token read, and
+        the peak of the LM head onwards (LM head, logits processing and sampling) for one row of logits and its growth
+        per row. The growths per request are left to the cache sizing, since a batch cannot hold more requests than the
+        cache. The cache must have at least `probe_num_blocks` blocks."""
+        max_batch_tokens = self.cache.max_batch_tokens
+        probed_rows = min(self.cb_config.max_requests_per_batch, self._probe_max_rows, max_batch_tokens // 2)
         read_tokens = max(max_batch_tokens, self._probe_read_tokens)
 
         # Peaks of a batch made of a single request with all the batch tokens
@@ -1172,17 +1177,16 @@ class ModelRunner:
         # Both peaks grow linearly with the number of requests. The slope is measured between two small forwards with
         # the same number of tokens, so token activations cancel out, made of requests of 2+ tokens to take the varlen
         # path, which can allocate per request (eg. linear attention states)
+        pre_row_cost, row_cost = 0.0, 0.0
         if probed_rows > 1:
             half_rows = probed_rows // 2
             half_pre_peak, half_lm_head_peak, half_alloc_head = self._measure_peak_memory(model, half_rows, 4, 0)
             full_pre_peak, full_lm_head_peak, full_alloc_head = self._measure_peak_memory(model, probed_rows, 2, 0)
             pre_row_cost = max(0, full_pre_peak - half_pre_peak) / (probed_rows - half_rows)
-            pre_lm_head_peak += pre_row_cost * (num_rows - 1)
             # What the LM head onwards allocates by itself, on top of what the decoder left allocated
             half_rows_cost = half_lm_head_peak - half_alloc_head
             full_rows_cost = full_lm_head_peak - full_alloc_head
             row_cost = max(0, full_rows_cost - half_rows_cost) / (probed_rows - half_rows)
-            lm_head_peak += row_cost * (num_rows - 1)
 
         # Here, we want to measure the growth of memory cost per cache token read. To avoid measuring something that
         # only depends on the number of input tokens, we use only a few query tokens, and measure the slope between two
@@ -1195,8 +1199,13 @@ class ModelRunner:
             )
             full_read_peak, _, _ = self._measure_peak_memory(model, 1, num_q_tokens, read_tokens, use_padding=True)
             read_costs.append(max(0, full_read_peak - half_read_peak) / (read_tokens - read_tokens // 2))
-        read_cost = read_costs[0]
-        if len(read_costs) > 1:
+        # Attention through a mask (eager, sdpa) builds [query, key] scores, so the cost per cache token read grows with
+        # the number of query tokens: it is extrapolated to a batch of `max_batch_tokens` query tokens. Other attention
+        # kernels read the cache at a cost per token that does not depend on the query tokens, and the other transient
+        # peaks of a forward can hide that cost at some query lengths (eg. MoE experts on a few tokens), so the largest
+        # cost measured is kept
+        read_cost = max(read_costs)
+        if attn_mask_is_needed(self.cache.config) and len(read_costs) > 1:
             per_query_token = max(0.0, (read_costs[1] - read_costs[0]) / (query_lengths[1] - query_lengths[0]))
-            read_cost += per_query_token * (max_batch_tokens - query_lengths[0])
-        return pre_lm_head_peak, read_cost, lm_head_peak
+            read_cost = read_costs[0] + per_query_token * (max_batch_tokens - query_lengths[0])
+        return pre_lm_head_peak, pre_row_cost, read_cost, lm_head_peak, row_cost

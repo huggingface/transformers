@@ -1723,7 +1723,7 @@ class ContinuousBatchingManager:
             bytes_per_cache_token = probe.inputs_and_outputs._bytes_per_cache_token()
 
             # And if memory tracking is available, we can measure static and transient memory usage
-            probe_static_bytes, pre_lm_head_peak, read_cost, lm_head_peak = None, 0.0, 0.0, 0.0
+            probe_static_bytes, activations = None, (0.0, 0.0, 0.0, 0.0, 0.0)
 
             if memory_before_probe is not None:
                 # Static cost
@@ -1732,7 +1732,7 @@ class ContinuousBatchingManager:
                     raise RuntimeError(f"The peak of allocated memory stopped being tracked on {self.model.device}.")
                 probe_static_bytes = memory_after_probe[0] - memory_before_probe[0]
                 # Transient cost, measured by running a few forwards
-                pre_lm_head_peak, read_cost, lm_head_peak = probe.model_runner._measure_batch_activations(self.model)
+                activations = probe.model_runner._measure_batch_activations(self.model)
         # The probe is not bounded by `max_memory_percent`, so the device itself can run out of memory
         except torch.OutOfMemoryError as error:
             raise MemoryError(
@@ -1744,9 +1744,12 @@ class ContinuousBatchingManager:
         # If any batch kind uses CUDA graphs, all batches run in the graph pool, where we reserve the memory needed for
         # activations in one go, with some slack, to avoid fragmentation
         scale = 1 + ModelRunner._graph_pool_slack if any(self.continuous_batching_config.cuda_graph_booleans) else 1
-        # Compute the number of sectors that fit in memory
-        sizes = (pre_lm_head_peak * scale, read_cost * scale, lm_head_peak * scale)
-        num_sectors = probe.cache._max_num_sectors(available, probe_static_bytes, bytes_per_cache_token, *sizes)
+        # Compute the number of sectors that fit in memory, and the most requests a batch on such a cache can have
+        max_rows = self.continuous_batching_config.max_requests_per_batch
+        sizes = [size * scale for size in activations]
+        num_sectors, num_rows = probe.cache._max_num_sectors(
+            available, probe_static_bytes, bytes_per_cache_token, max_rows, *sizes
+        )
 
         # Free the probe before the real cache is built, and run garbage collection if the allocated memory isnt freed
         del probe
@@ -1756,7 +1759,10 @@ class ContinuousBatchingManager:
         if hasattr(device_module := torch.get_device_module(), "empty_cache"):
             device_module.empty_cache()
 
-        # Save the measured activation sizes
+        # Save the activation sizes of the largest batch
+        pre_lm_head_peak, pre_row_cost, read_cost, lm_head_peak, lm_head_row_cost = activations
+        pre_lm_head_peak += pre_row_cost * (num_rows - 1)
+        lm_head_peak += lm_head_row_cost * (num_rows - 1)
         self._activation_sizes = (pre_lm_head_peak, read_cost, lm_head_peak)
         return num_sectors
 

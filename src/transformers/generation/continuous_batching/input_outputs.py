@@ -205,6 +205,9 @@ class ContinuousBatchingIOs:
         self.config = config
         self.model_dtype = model_dtype
         self.max_requests_per_batch = continuous_batching_config.max_requests_per_batch
+        # Varlen batches only need static shapes when they are captured in a CUDA graph or compiled
+        compile_varlen = continuous_batching_config.varlen_compile_config is not None
+        self.pad_varlen_sequences = continuous_batching_config.cuda_graph_booleans[0] or compile_varlen
         # The linear attention groups read and write one state per sequence, on the block table path too
         self.linear_groups = [
             i for i, ca in enumerate(cache.cache_allocators.values()) if isinstance(ca, LinearAttentionCacheAllocator)
@@ -1008,6 +1011,10 @@ class ContinuousBatchingIOs:
                 if _PROTO_VARLEN_BUCKETS_IO:  # gap4 zsbench prototype: powers of 2, see CB_PROTO_VARLEN_BUCKETS
                     return pad_to_pow2(self.num_request_in_batch, self.max_requests_per_batch, 64)
                 return pad_to_interval(self.num_request_in_batch, 64, self.max_requests_per_batch)
+            # Varlen batches that run eagerly get no padding sequences: each would cost a state read and write in the
+            # linear attention layers
+            if self.max_length_q > 1 and not self.pad_varlen_sequences:
+                return self.num_request_in_batch
             # With varlen block tables, the logits rows (and the sequences FA sees) follow the requests, padded to a
             # power of 2, so a step that prefills a long prompt does not run the LM head on every query token
             if self.use_block_table and self.cache.use_varlen_block_table:

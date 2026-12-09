@@ -312,17 +312,24 @@ class PagedAttentionCache:
         available_bytes: int,
         probe_static_bytes: int | None,
         bytes_per_cache_token: int,
+        max_rows: int,
         pre_lm_head_peak: float,
+        pre_row_cost: float,
         read_cost: float,
         lm_head_peak: float,
-    ) -> int:
+        lm_head_row_cost: float,
+    ) -> tuple[int, int]:
         """Returns the largest number of sectors a cache with the same allocators can have, for continuous batching to
-        fit in `available_bytes`. This cache is the probe that measured the memory of a batch:
+        fit in `available_bytes`, and the most requests a batch on that cache can have. This cache is the probe that
+        measured the memory of a batch:
             - probe_static_bytes: the bytes allocated to build the probe (this cache and the IO tensors), None if unknown
             - bytes_per_cache_token: the bytes of the IO tensors that have one column per cache token
-            - pre_lm_head_peak: the peak before the LM head of a batch reading no cache
+            - max_rows: the most requests a batch can have, `max_requests_per_batch`
+            - pre_lm_head_peak: the peak before the LM head of a one-request batch reading no cache
+            - pre_row_cost: the growth of that peak per request in the batch
             - read_cost: the growth of that peak per cache token read
-            - lm_head_peak: the peak of the LM head onwards (LM head, logits processing and sampling)
+            - lm_head_peak: the peak of the LM head onwards (LM head, logits processing and sampling) for one request
+            - lm_head_row_cost: the growth of that peak per request in the batch
         """
         # Each sector costs its own bytes, plus the columns of the IO tensors sized after the cache
         sector_cost = self.bytes_per_sector + self.tokens_per_sector * bytes_per_cache_token
@@ -331,19 +338,38 @@ class PagedAttentionCache:
         static_bytes = (probe_static_bytes - self.num_sectors * sector_cost) if probe_static_bytes is not None else 0
         # At least allocate two sectors worth of static bytes for the trash sectors
         static_bytes = max(2 * self.bytes_per_sector, static_bytes)
-
         budget = available_bytes - static_bytes
+
+        # A batch has one row per request, and a request holds at least one block of each allocator: a cache of n
+        # sectors holds at most n * requests_per_sector requests, which caps the rows of its batches. That matters when
+        # the blocks are large, like the states of linear attention layers
+        requests_per_sector = self.bytes_per_sector / sum(ca.bytes_per_block for ca in self.cache_allocators.values())
+
+        def fitting_sectors(peak: float, row_cost: float, cost_per_sector: float) -> float:
+            """The largest n such that n * cost_per_sector + peak + row_cost * (rows - 1) <= budget, where rows is
+            min(max_rows, n * requests_per_sector)."""
+            num_sectors = (budget - peak - row_cost * (max_rows - 1)) / cost_per_sector
+            # If that cache cannot hold a full batch, its batches have as many rows as it holds requests
+            if num_sectors * requests_per_sector < max_rows:
+                num_sectors = (budget - peak + row_cost) / (cost_per_sector + row_cost * requests_per_sector)
+            return num_sectors
+
         # In the worst case, a step reads the whole cache, which adds to the peak before the LM head but not to the LM
         # head peak, which does not depend on the cache.
-        sectors_for_pre_lm_head = (budget - pre_lm_head_peak) / (sector_cost + self.tokens_per_sector * read_cost)
-        sectors_for_lm_head = (budget - lm_head_peak) / sector_cost
+        sectors_for_pre_lm_head = fitting_sectors(
+            pre_lm_head_peak, pre_row_cost, sector_cost + self.tokens_per_sector * read_cost
+        )
+        sectors_for_lm_head = fitting_sectors(lm_head_peak, lm_head_row_cost, sector_cost)
         num_sectors = int(min(sectors_for_pre_lm_head, sectors_for_lm_head))
+        num_rows = max(1, min(max_rows, int(num_sectors * requests_per_sector)))
 
         mb = 1024**2
         logger.info(
             f"Cache sizing: {available_bytes // mb} MB available, {static_bytes // mb} MB of static tensors, peak "
-            f"before the LM head of {int(pre_lm_head_peak) // mb} MB + {read_cost:.0f} B per cache token read, LM head "
-            f"peak of {int(lm_head_peak) // mb} MB. Cache of {num_sectors} sectors of {self.bytes_per_sector // mb} MB."
+            f"before the LM head of {int(pre_lm_head_peak + pre_row_cost * (num_rows - 1)) // mb} MB + "
+            f"{read_cost:.0f} B per cache token read, LM head peak of "
+            f"{int(lm_head_peak + lm_head_row_cost * (num_rows - 1)) // mb} MB for batches of up to {num_rows} "
+            f"requests. Cache of {num_sectors} sectors of {self.bytes_per_sector // mb} MB."
         )
         if num_sectors <= 0:
             batch_bytes = int(static_bytes + max(pre_lm_head_peak, lm_head_peak))
@@ -352,7 +378,7 @@ class PagedAttentionCache:
                 f"{self.max_batch_tokens} tokens already needs {batch_bytes // mb} MB. Lower `max_batch_tokens` or "
                 "`max_requests_per_batch`, or raise `max_memory_percent`."
             )
-        return num_sectors
+        return num_sectors, num_rows
 
     def _infer_read_cache_limit(self) -> int | None:
         """The maximum number of tokens that can be read from the cache for a single request."""
