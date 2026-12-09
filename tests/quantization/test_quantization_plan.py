@@ -129,8 +129,10 @@ class QuantizationPlanTest(unittest.TestCase):
         )
         plan.map_module_to_quantizer(model)
         plan.postprocess_model(model)
-        self.assertIsNone(model.config.quantization_config["*.self_attn.*"])  # stays, so no broader pattern claims it
-        self.assertIsNotNone(model.config.quantization_config["*.mlp.*"])
+        self.assertIsNone(
+            model.config.quantization_config.plan["*.self_attn.*"]
+        )  # stays, so no broader pattern claims it
+        self.assertIsNotNone(model.config.quantization_config.plan["*.mlp.*"])
         self.assertIsNone(plan.get_quantizer("model.layers.0.self_attn.q_proj.weight"))
         self.assertFalse(plan.is_serializable())  # NVFP4 can't be saved
 
@@ -245,7 +247,7 @@ class QuantizationPlanTest(unittest.TestCase):
         )
         config = plan.quantization_config
         self.assertEqual(config.quant_method, "mix")
-        self.assertEqual(list(config), ["*.mlp.*", "*"])
+        self.assertEqual(list(config.plan), ["*.mlp.*", "*"])
         self.assertEqual(config.to_dict()["quant_method"], "mix")
         self.assertEqual(list(config.to_dict()["plan"]), ["*.mlp.*", "*"])
         self.assertFalse(plan.is_serializable())  # nvfp4, so the error message is what names the method
@@ -315,11 +317,11 @@ class QuantizationPlanTest(unittest.TestCase):
         for name, expected in examples:
             self.assertIs(hf_quantizer.get_quantizer(name), expected, name)
         # The base quantizer covers everything ModelOpt left out, its `ignore` included
-        self.assertNotIn("head", hf_quantizer.quantization_config)
+        self.assertNotIn("head", hf_quantizer.quantization_config.plan)
 
     def test_modelopt_single_algo_and_weight_only(self):
         saved = {"quant_method": "modelopt", "quant_algo": "NVFP4", "group_size": 16, "ignore": ["lm_head"]}
-        plan = self.plan_from_config(saved)[0].quantization_config
+        plan = self.plan_from_config(saved)[0].quantization_config.plan
         self.assertEqual(list(plan), ["lm_head", "*"])
         self.assertIsNone(plan["lm_head"])
         self.assertEqual(repr(plan["*"]), repr(NVFP4Config()))

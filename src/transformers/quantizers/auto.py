@@ -199,40 +199,15 @@ class MixQuantizationConfig(QuantizationConfigMixin):
     """
     A plan: the glob pattern a module or param matches picks its format's config, `None` meaning unquantized.
 
-    It is saved with a top-level `quant_method` and the patterns under `plan`, so anything reading
-    `quantization_config.quant_method` (the save error, `trainer_utils`, vLLM, SGLang...) gets a method instead of
-    crashing on a bare dict:
+    It is saved with a top-level `quant_method="mix"` and the patterns under `plan`, and reloaded via
+    `schema_readers.mix_plan`:
 
         {"quant_method": "mix", "plan": {"layers.0.mlp.experts": {...}, "*": {...}}}
-
-    TODO: loading a saved plan back needs `AUTO_QUANTIZER_MAPPING["mix"]`, which `MixQuantizationQuantizer.from_config`
-    would have to read `plan` from.
     """
 
     def __init__(self, plan: dict[str, QuantizationConfigMixin | None] | None = None):
         self.quant_method = "mix"
         self.plan = plan or {}
-
-    def __getitem__(self, pattern: str):
-        return self.plan[pattern]
-
-    def __iter__(self):
-        return iter(self.plan)
-
-    def __len__(self):
-        return len(self.plan)
-
-    def __contains__(self, pattern: str):
-        return pattern in self.plan
-
-    def keys(self):
-        return self.plan.keys()
-
-    def items(self):
-        return self.plan.items()
-
-    def get(self, pattern: str, default=None):
-        return self.plan.get(pattern, default)
 
     def to_dict(self) -> dict:
         return {
@@ -430,17 +405,12 @@ class MixQuantizationQuantizer(HfQuantizer):
         # A single quantizer keeps its config as is, a plan gets one of its own so it still has a `quant_method`
         self.quantization_config = configs["*"] if list(configs) == ["*"] else MixQuantizationConfig(configs)
 
-    @property
-    def quantizer(self):
-        """The quantizer of the whole model, if a single one"""
-        return self.quantizers["*"] if list(self.quantizers) == ["*"] else None
-
     def map_module_to_quantizer(self, model, transforms=None):
         r"""
         E.g. for a plan `{"layers.0.mlp.experts": nvfp4, "*": fp8}` we create the following:
 
-            self.patterns = [("*layers.0.mlp.experts.*", nvfp4), ("**.*", fp8)]  # exact names first, `"*"` last
-            self.matcher  = (?P<p0>.*layers\.0\.mlp\.experts\..*)|(?P<p1>.*\..*)  # one group per pattern
+            self.patterns = [("layers.0.mlp.experts", nvfp4), ("*", fp8)]  # exact names first, `"*"` last
+            self.matcher  = (?P<p0>.*(?<![^.])layers\.0\.mlp\.experts\..*)|(?P<p1>.*)
 
         Then, when the weight loader has the following keys:
             get_quantizer("model.layers.0.mlp.experts.gate_up_proj")  # matches `p0` -> nvfp4
@@ -449,45 +419,53 @@ class MixQuantizationQuantizer(HfQuantizer):
         from ..core_model_loading import WeightConverter, WeightRenaming, rename_source_key
 
         checkpoint = {}
-        if self.checkpoint_names and transforms is not None:  # Loading from a file with renames
+        if transforms is not None:
             converters = [t for t in transforms if isinstance(t, WeightConverter)]
             renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
-            checkpoint = {pattern: quantizer for pattern, quantizer in self.quantizers.items() if "*" not in pattern}
-            renamed = {
-                rename_source_key(f"{pattern}.weight", renamings, converters)[0].rpartition(".")[0]: quantizer
-                for pattern, quantizer in self.quantizers.items()
-            }
-            self.set_quantizers(renamed)
-            self.checkpoint_names = False
+            if self.checkpoint_names:
+                checkpoint = {
+                    pattern: quantizer for pattern, quantizer in self.quantizers.items() if "*" not in pattern
+                }
+                renamed = {
+                    rename_source_key(f"{pattern}.weight", renamings, converters)[0].rpartition(".")[0]: quantizer
+                    for pattern, quantizer in self.quantizers.items()
+                }
+                self.set_quantizers(renamed)
+                self.checkpoint_names = False
+            # Also include reversed checkpoint names so a saved plan written in model names (e.g. `layers.0.mlp.experts`)
+            # matches reverted checkpoint keys (`layers.0.block_sparse_moe.experts.*.w1.weight_scale_inv`) in `rename_layer`.
+            reversed_renamings = [r.reverse_transform() for r in renamings[::-1]]
+            for pattern, quantizer in self.quantizers.items():
+                if "*" not in pattern:
+                    reverted = rename_source_key(f"{pattern}.weight", reversed_renamings, [])[0].rpartition(".")[0]
+                    if reverted != pattern:
+                        checkpoint.setdefault(reverted, quantizer)
 
-        # Exact names first (the checkpoint's too, for `rename_layer` on its keys), then globs, `"*"` last. `P` (or
-        # `P.*`) names the module `P` under any prefix, and everything under it
+        # Exact names first (the checkpoint's too, for `rename_layer` on its keys), then globs, `"*"` last.
         patterns = self.quantizers | checkpoint
         order = sorted(patterns, key=lambda pattern: ("*" in pattern) + (pattern == "*"))
-        self.patterns = [(f"*{pattern.removesuffix('.*')}.*", patterns[pattern]) for pattern in order]
+        self.patterns = [(pattern, patterns[pattern]) for pattern in order]
         self.compile_matcher()
 
     def compile_matcher(self):
         """
-        `self.patterns` as one regex, the first matching pattern wins. In `*P.*`, the dots around `P` are module
-        boundaries: `mlp.gate` doesn't name `mlp.gate_proj`, nor `layers.1` `layers.11`, nor `experts` `shared_experts`.
+        Compile `self.patterns` into one regex (first match wins). Dots around a pattern are module boundaries so
+        `mlp.gate` doesn't match `mlp.gate_proj`, `layers.1` doesn't match `layers.11`, and `experts` doesn't match
+        `shared_experts`.
         """
         if self.patterns is None:
-            # Before `map_module_to_quantizer`: exact names first, globs, `"*"` last
             order = sorted(self.quantizers, key=lambda p: ("*" in p) + (p == "*"))
-            self.patterns = [(f"*{p.removesuffix('.*')}.*", self.quantizers[p]) for p in order]
+            self.patterns = [(pattern, self.quantizers[pattern]) for pattern in order]
         groups = []
-        for i, (glob, _) in enumerate(self.patterns):
-            name = glob[1:].removesuffix(".*")
-            if not name:  # the `*` fallback, everything else below only refines it
+        for i, (pattern, _) in enumerate(self.patterns):
+            name = pattern.removesuffix(".*")
+            if name == "*" or not name:  # fallback matching everything
                 groups.append(f"(?P<p{i}>.*)")
                 continue
-            # `*` is the plan's only wildcard, the rest of the pattern is the module's own name: its dots are
-            # boundaries rather than any-char, and it starts on one so `experts` can't name `shared_experts`
             literal = "".join(r".*" if part == "*" else re.escape(part) for part in re.split(r"(\*)", name))
             groups.append(f"(?P<p{i}>.*(?<![^.])(?:{literal})\\..*)")
         self.matcher = re.compile("|".join(groups))
-        self.matched = set()  # the patterns a module or key resolved to, see `get_quantizer`
+        self.matched = set()  # patterns a module or key resolved to, see `postprocess_model`
 
     def get_quantizer(self, name):
         """
@@ -537,14 +515,18 @@ class MixQuantizationQuantizer(HfQuantizer):
             config = quantizer.update_attn_implementation(config)
         return config
 
-    def get_new_dtype(self, converter, param, dtype):
-        return (self.quantizer or super()).get_new_dtype(converter, param, dtype)
-
-    def dequantize(self, model, dtype=None):
-        return (self.quantizer or super()).dequantize(model, dtype)
-
     def get_state_dict_and_metadata(self, model):
-        return (self.quantizer or super()).get_state_dict_and_metadata(model)
+        custom = [
+            q
+            for q in self.all_quantizers
+            if type(q).get_state_dict_and_metadata is not HfQuantizer.get_state_dict_and_metadata
+        ]
+        if custom:
+            if len(self.all_quantizers) == 1 and list(self.quantizers) == ["*"]:
+                return custom[0].get_state_dict_and_metadata(model)
+            names = ", ".join(type(q).__name__ for q in custom)
+            raise NotImplementedError(f"Saving a mixed quantization plan containing {names} is not supported yet.")
+        return super().get_state_dict_and_metadata(model)
 
     @property
     def is_compileable(self):
@@ -576,37 +558,33 @@ class MixQuantizationQuantizer(HfQuantizer):
 
     def replace_modules(self, model):
         """
-        Each format's `modules_to_not_convert` (an exact name, a regex like `layers.*` or a suffix like `fc1`) is
-        folded once into the plan as an unquantized pattern, so a module costs a single `get_quantizer`. They go after
-        the plan's exact names, which win (e.g. `lm_head: fp8`), and before its globs.
+        Each format's `modules_to_not_convert` (an exact name, a glob like `layers.*`, or a suffix like `fc1`) is
+        folded once into the plan as an unquantized pattern (`None`). Skips go after exact plan names (so an explicit
+        `lm_head: fp8` wins) and before globs.
         """
         skipped = []
         for quantizer in self.all_quantizers:
-            if quantizer.replaces_modules:  # the others skip modules in their own swaps
+            if quantizer.replaces_modules:
                 skipped += getattr(quantizer, "modules_to_not_convert", None) or []
         if skipped:
             if self.patterns is None:
-                # Not yet set: build from the plan's own patterns first, then insert skips
-                order = sorted(self.quantizers, key=lambda p: ("*" in p) + (p == "*"))
-                self.patterns = [(f"*{p.removesuffix('.*')}.*", self.quantizers[p]) for p in order]
-            exact = [glob for glob, _ in self.patterns if "*" not in glob[1:-2]]
-            skips = [(f"*{name.removesuffix('$').removesuffix('.*')}.*", None) for name in dict.fromkeys(skipped)]
+                self.compile_matcher()
+            exact = [entry for entry in self.patterns if "*" not in entry[0]]
+            skips = [(name.removesuffix("$").removesuffix(".*"), None) for name in dict.fromkeys(skipped)]
             self.patterns = self.patterns[: len(exact)] + skips + self.patterns[len(exact) :]
             self.compile_matcher()
         super().replace_modules(model)
 
     def postprocess_model(self, model, **kwargs):
         """
-        The patterns loaded with `dequantize=True` become unquantized (`None`, so a broader pattern like `"*"` can't
-        claim their modules): with none quantized left, the model is plain unquantized. TODO: this should in general not be needed anymore!
+        Finalize all quantizers in the plan, warn on unmatched plan patterns, and drop patterns loaded with
+        `dequantize=True` (marking them `None` so broader patterns don't reclaim them on save).
         """
-        # TODO: this calls `_process_model_after_weight_loading` directly, skipping the base `postprocess_model`
-        # (config setup, dequantize cleanup). Unify once every quantizer works through the plan.
         for quantizer in self.all_quantizers:
             quantizer._process_model_after_weight_loading(model, **kwargs)
 
         for pattern, _ in self.patterns:
-            if pattern != "**.*" and pattern not in self.matched:  # `*` matches everything, the rest name modules
+            if pattern != "*" and pattern not in self.matched:
                 logger.warning(
                     f"The plan's `{pattern}` names no module of this model: the modules it was meant for keep the "
                     "format of `*`, or stay unquantized. Check the module names it was written for."
@@ -618,8 +596,8 @@ class MixQuantizationQuantizer(HfQuantizer):
             if quantizer.pre_quantized and getattr(quantizer.quantization_config, "dequantize", False)
         }
         self.set_quantizers({p: None if q in dequantized else q for p, q in self.quantizers.items()})
-        # TODO: why that fuck is this even needed here ?
-        self.patterns = [(glob, None if q in dequantized else q) for glob, q in self.patterns]
+        # Keep compiled patterns in sync with updated quantizers for `save_pretrained`
+        self.patterns = [(pattern, None if q in dequantized else q) for pattern, q in self.patterns]
 
         if not self.all_quantizers:
             self.remove_quantization_config(model)
@@ -719,13 +697,18 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
     # Patterns that had non-None quantizers in the original saved plan have pre-quantized weights
     saved_pre_quantized_patterns = {p for p, c in (saved_plan or {}).items() if c is not None}
     if user_plan is not None:
+        user_plan = dict(user_plan)
         if saved_plan is None:
             if pre_quantized:
                 # The user's plan narrows the saved config: matched patterns stay pre-quantized,
                 # unmatched gets the saved config with dequantize=True (their weight_scale_inv
                 # keys are consumed during dequantization, not reported as missing).
                 if "*" not in user_plan:
-                    fallback = quantization_params_from_config.to_dict()
+                    fallback = (
+                        dict(quantization_params_from_config)
+                        if isinstance(quantization_params_from_config, dict)
+                        else quantization_params_from_config.to_dict()
+                    )
                     fallback["dequantize"] = True
                     user_plan["*"] = fallback
             else:
@@ -754,7 +737,7 @@ def get_hf_quantizer(config, quantization_config, device_map, weights_only, user
             config.quantization_config = hf_quantizer.quantization_config
 
     if hf_quantizer is not None:
-        quant_method = getattr(hf_quantizer.quantization_config, "quant_method", "plan")
+        quant_method = getattr(hf_quantizer.quantization_config, "quant_method", "mix")
         if gguf_file is not None and quant_method != QuantizationMethod.GGUF:
             raise ValueError(
                 "You cannot combine Quantization and loading a model from a GGUF file, try again by making sure "

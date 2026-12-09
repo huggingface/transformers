@@ -2010,7 +2010,11 @@ def convert_and_load_state_dict_in_model(
     return loading_info, disk_offload_index
 
 
-def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch.Tensor]):
+def revert_weight_conversion(
+    model: PreTrainedModel,
+    state_dict: dict[str, torch.Tensor],
+    hf_quantizer: HfQuantizer | None = None,
+):
     """
     Revert the conversion mapping used to load `model` with `from_pretrained` (stored on `model._weight_conversions`),
     or fall back to the default `get_model_conversion_mapping(model, add_legacy=False)` if instantiated from scratch.
@@ -2019,11 +2023,14 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
     1. Peels quantized companion keys via `hf_quantizer.rename_layer(original_key, reverse=True)` -> `(key, component)`.
     2. Matches reversed converters (`Chunk`, `SplitModulelist`, ...) first and collects into 3-level
        `collected_tensors[component][pattern]`, letting `hf_quantizer.weight_converter(..., reverse=True)` attach any
-       optional `serialize` op.
+       optional `serialize` op (or on-the-fly `quantize` op when saving a dense model with an explicit `hf_quantizer`).
     3. Runs `reversed_converter.convert(..., rename_component=hf_quantizer.resolve_key)` so every component (`0` weight,
        `1` scale_inv, ...) is split in lockstep and emitted under its serialized disk name, then applies reversed
        `WeightRenaming`s (e.g. `.mlp.` -> `.block_sparse_moe.`).
     """
+    if hf_quantizer is None:
+        hf_quantizer = getattr(model, "hf_quantizer", None)
+
     weight_conversions = getattr(model, "_weight_conversions", None)
     if weight_conversions is None:
         from .conversion_mapping import get_model_conversion_mapping
@@ -2032,12 +2039,10 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
         weight_conversions = [x for x in weight_conversions if not isinstance(x, PrefixChange)]
         weight_conversions = weight_conversions if len(weight_conversions) > 0 else None
 
-    if weight_conversions is None:
+    if weight_conversions is None and hf_quantizer is None:
         return state_dict
 
-    hf_quantizer = getattr(model, "hf_quantizer", None)
-
-    weight_conversions = weight_conversions[::-1]
+    weight_conversions = (weight_conversions or [])[::-1]
     reverse_weight_conversions = [conversion.reverse_transform() for conversion in weight_conversions]
     renamings = [entry for entry in reverse_weight_conversions if isinstance(entry, WeightRenaming)]
     converters = [entry for entry in reverse_weight_conversions if isinstance(entry, WeightConverter)]
@@ -2047,7 +2052,7 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
     state_dict = sorted(state_dict.items(), key=lambda kv: dot_natural_key(kv[0]))
     for original_key, tensor in state_dict:
         key, component = original_key, 0
-        if hf_quantizer is not None:
+        if hf_quantizer is not None and getattr(model, "hf_quantizer", None) is not None:
             key, component = hf_quantizer.rename_layer(original_key, reverse=True)
         renamed_key, source_pattern = apply_converters(key, converters)
         if source_pattern is not None:
@@ -2057,6 +2062,12 @@ def revert_weight_conversion(model: PreTrainedModel, state_dict: dict[str, torch
                     conv = hf_quantizer.weight_converter(conv, model, original_key, reverse=True)
                 conversion_mapping[renamed_key] = conv
             conversion_mapping[renamed_key].add_tensor(source_pattern, component, tensor)
+        elif hf_quantizer is not None:
+            conv = hf_quantizer.weight_converter(
+                WeightConverter(original_key, original_key, []), model, original_key, reverse=True
+            )
+            conversion_mapping[original_key] = conv
+            conv.add_tensor(original_key, 0, tensor)
         else:
             renamed_key = apply_renamings(original_key, renamings)
             mapping = conversion_mapping.setdefault(renamed_key, WeightRenaming(original_key, renamed_key))

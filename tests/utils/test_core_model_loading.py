@@ -1450,6 +1450,137 @@ class TestConvertAndLoadStateDict(unittest.TestCase):
             self.assertFalse(any("scale_inv" in k for k in deq_sd))
             self.assertNotEqual(deq_sd["model.layers.0.mlp.experts.gate_up_proj"].dtype, torch.float8_e4m3fn)
 
+    def test_reverse_save_mixed_precision_and_on_the_fly_quantize_cpu(self):
+        """Reverse saving end-to-end on CPU:
+        1. Mixed-precision Mixtral (layer 0 experts + layer 1 q_proj FP8, rest BF16) -> save back to original
+           unfused format -> reload bit-exact with identical module types.
+        2. Dense BF16 Mixtral -> `save_pretrained(..., quantization_config=plan)` (quantize on the fly during save,
+           leaving live model BF16) -> reload as mixed-precision FP8.
+        3. Dense BF16 Llama (no model converters) -> `save_pretrained(..., quantization_config=fp8)` -> reload FP8.
+        """
+        import tempfile
+        from unittest.mock import patch
+
+        from safetensors.torch import load_file
+
+        from transformers import (
+            AutoModelForCausalLM,
+            FineGrainedFP8Config,
+            LlamaConfig,
+            LlamaForCausalLM,
+            MixtralConfig,
+            MixtralForCausalLM,
+        )
+        from transformers.integrations.finegrained_fp8 import FP8Experts, FP8Linear
+        from transformers.quantizers.quantizer_finegrained_fp8 import FineGrainedFP8HfQuantizer
+
+        mixtral_cfg = MixtralConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_local_experts=2,
+            num_experts_per_tok=2,
+        )
+        fp8_cfg = FineGrainedFP8Config(weight_block_size=(32, 32))
+        mix_plan = {
+            "layers.0.mlp.experts": fp8_cfg,
+            "layers.1.self_attn.q_proj": fp8_cfg,
+            "*": None,
+        }
+
+        with (
+            patch.object(FineGrainedFP8HfQuantizer, "validate_environment", lambda *args, **kwargs: None),
+            tempfile.TemporaryDirectory() as tmp,
+        ):
+            torch.manual_seed(0)
+            bf16_mixtral = MixtralForCausalLM(mixtral_cfg)
+            bf16_mixtral.save_pretrained(f"{tmp}/mixtral_bf16")
+
+            # 1. Mixed-precision load -> save back to original unfused format -> reload bit-exact
+            mixed = AutoModelForCausalLM.from_pretrained(
+                f"{tmp}/mixtral_bf16", quantization_config=mix_plan, device_map="cpu"
+            )
+            self.assertIsInstance(mixed.model.layers[0].mlp.experts, FP8Experts)
+            self.assertNotIsInstance(mixed.model.layers[1].mlp.experts, FP8Experts)
+            self.assertIsInstance(mixed.model.layers[1].self_attn.q_proj, FP8Linear)
+            self.assertNotIsInstance(mixed.model.layers[0].self_attn.q_proj, FP8Linear)
+
+            mixed.save_pretrained(f"{tmp}/mixtral_mixed")
+            mixed_disk = load_file(f"{tmp}/mixtral_mixed/model.safetensors")
+            self.assertIn("model.layers.0.block_sparse_moe.experts.0.w1.weight_scale_inv", mixed_disk)
+            self.assertNotIn("model.layers.1.block_sparse_moe.experts.0.w1.weight_scale_inv", mixed_disk)
+            self.assertIn("model.layers.1.self_attn.q_proj.weight_scale_inv", mixed_disk)
+            self.assertNotIn("model.layers.0.self_attn.q_proj.weight_scale_inv", mixed_disk)
+
+            reloaded = AutoModelForCausalLM.from_pretrained(f"{tmp}/mixtral_mixed", device_map="cpu")
+            self.assertIsInstance(reloaded.model.layers[0].mlp.experts, FP8Experts)
+            self.assertNotIsInstance(reloaded.model.layers[1].mlp.experts, FP8Experts)
+            self.assertIsInstance(reloaded.model.layers[1].self_attn.q_proj, FP8Linear)
+            self.assertNotIsInstance(reloaded.model.layers[0].self_attn.q_proj, FP8Linear)
+            mixed_sd, rel_sd = mixed.state_dict(), reloaded.state_dict()
+            self.assertEqual(rel_sd.keys(), mixed_sd.keys())
+            for k in mixed_sd:
+                torch.testing.assert_close(rel_sd[k].float(), mixed_sd[k].float(), rtol=0, atol=0)
+
+            # 2. BF16 Mixtral -> revert_weight_conversion(..., hf_quantizer=plan) quantizing on the fly
+            from safetensors.torch import save_file
+
+            from transformers.quantizers.auto import AutoHfQuantizer
+
+            save_plan_quantizer = AutoHfQuantizer.from_plan(mix_plan, mix_plan, pre_quantized=False)
+            for q in save_plan_quantizer.all_quantizers:
+                q._process_model_before_weight_loading(bf16_mixtral)
+            save_plan_quantizer.map_module_to_quantizer(bf16_mixtral)
+            otf_disk = revert_weight_conversion(
+                bf16_mixtral, bf16_mixtral.state_dict(), hf_quantizer=save_plan_quantizer
+            )
+            # Live model remains untouched dense BF16
+            self.assertNotIsInstance(bf16_mixtral.model.layers[0].mlp.experts, FP8Experts)
+            self.assertIn("model.layers.0.block_sparse_moe.experts.0.w1.weight_scale_inv", otf_disk)
+            self.assertNotIn("model.layers.1.block_sparse_moe.experts.0.w1.weight_scale_inv", otf_disk)
+            self.assertIn("model.layers.1.self_attn.q_proj.weight_scale_inv", otf_disk)
+            self.assertNotIn("model.layers.0.self_attn.q_proj.weight_scale_inv", otf_disk)
+
+            # Write to disk with the saved plan config and reload as mixed-precision FP8
+            import os
+
+            os.makedirs(f"{tmp}/mixtral_otf_save", exist_ok=True)
+            bf16_mixtral.config.quantization_config = save_plan_quantizer.quantization_config
+            bf16_mixtral.config.save_pretrained(f"{tmp}/mixtral_otf_save")
+            delattr(bf16_mixtral.config, "quantization_config")
+            save_file(otf_disk, f"{tmp}/mixtral_otf_save/model.safetensors", metadata={"format": "pt"})
+            reloaded_otf = AutoModelForCausalLM.from_pretrained(f"{tmp}/mixtral_otf_save", device_map="cpu")
+            self.assertIsInstance(reloaded_otf.model.layers[0].mlp.experts, FP8Experts)
+            self.assertNotIsInstance(reloaded_otf.model.layers[1].mlp.experts, FP8Experts)
+            self.assertIsInstance(reloaded_otf.model.layers[1].self_attn.q_proj, FP8Linear)
+
+            # 3. BF16 Llama (no model converters) -> revert_weight_conversion(..., hf_quantizer=fp8)
+            llama_cfg = LlamaConfig(
+                vocab_size=64,
+                hidden_size=64,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=4,
+            )
+            bf16_llama = LlamaForCausalLM(llama_cfg)
+            save_fp8_quantizer = AutoHfQuantizer.from_plan({"*": fp8_cfg}, fp8_cfg, pre_quantized=False)
+            save_fp8_quantizer._process_model_before_weight_loading(bf16_llama)
+            llama_disk = revert_weight_conversion(bf16_llama, bf16_llama.state_dict(), hf_quantizer=save_fp8_quantizer)
+            self.assertIn("model.layers.0.self_attn.q_proj.weight_scale_inv", llama_disk)
+            self.assertNotIn("lm_head.weight_scale_inv", llama_disk)
+            os.makedirs(f"{tmp}/llama_otf_save", exist_ok=True)
+            bf16_llama.config.quantization_config = save_fp8_quantizer.quantization_config
+            bf16_llama.config.save_pretrained(f"{tmp}/llama_otf_save")
+            delattr(bf16_llama.config, "quantization_config")
+            save_file(llama_disk, f"{tmp}/llama_otf_save/model.safetensors", metadata={"format": "pt"})
+            reloaded_llama = AutoModelForCausalLM.from_pretrained(f"{tmp}/llama_otf_save", device_map="cpu")
+            self.assertIsInstance(reloaded_llama.model.layers[0].self_attn.q_proj, FP8Linear)
+            self.assertNotIsInstance(reloaded_llama.lm_head, FP8Linear)
+
     def test_split_modulelist_squeezes_only_the_split_dim(self):
         # One column of block scales per expert keeps its size-1 dim
         scales = torch.arange(4.0).reshape(2, 2, 1)
