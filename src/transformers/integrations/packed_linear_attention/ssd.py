@@ -14,6 +14,7 @@
 """Packed-sequence version of the selective scan of Mamba2 layers (state space duality, SSD)."""
 
 import torch
+from packaging import version
 from torch import nn
 from torch.nn import functional as F
 
@@ -41,11 +42,10 @@ def packed_ssd_scan_forward(
     with a state S of shape [head_dim, ssm_state_size]. This is a simple GLA (a decay per head) with keys B, queries C
     and values dt * x, which runs packed sequences from their own initial states. In decode batches, it is a Gated
     DeltaNet 2 step with no erase gate, which updates the states in place in the paged cache."""
-    # [scratch] 0.6.1: the chunk kernels take gates pre-scaled by 1 / ln(2), and the output kernel grouped queries and
-    # keys (0.5.1 was the first version with the Gated DeltaNet 2 recurrent kernel, for decode batches off CUDA)
-    if not is_flash_linear_attention_available(min_version="0.6.1"):
+    # 0.5.1 is the first version with the Gated DeltaNet 2 recurrent kernel used for decode batches
+    if not is_flash_linear_attention_available(min_version="0.5.1"):
         raise ImportError(
-            "The Mamba2 scan needs `flash-linear-attention>=0.6.1` for packed sequences: "
+            "The Mamba2 scan needs `flash-linear-attention>=0.5.1` for packed sequences: "
             "`pip install -U flash-linear-attention`"
         )
     num_tokens = hidden_states.shape[1]
@@ -68,10 +68,17 @@ def packed_ssd_scan_forward(
     if isinstance(cache, PagedAttentionCache) and kwargs.get("max_length_q") == 1:
         y = paged_ssd_decode(x, B, C, dt, log_decay, recurrent_state, kwargs["read_index"], kwargs["write_index"])
     else:
+        import fla
         from fla.ops.common.chunk_h import chunk_fwd_h
         from fla.ops.common.chunk_o import chunk_fwd_o
         from fla.ops.utils import chunk_local_cumsum, prepare_chunk_indices
         from fla.ops.utils.constant import RCP_LN2
+
+        # [scratch] The version of the module imported, not of the package metadata found first (an overlay can ship
+        # flash-linear-attention 0.6.0's metadata without its kernels). 0.6.1: the kernels take gates pre-scaled by
+        # 1 / ln(2), the output kernel grouped queries and keys
+        if version.parse(fla.__version__) < version.parse("0.6.1"):
+            raise ImportError(f"The packed Mamba2 scan needs `flash-linear-attention>=0.6.1`, got {fla.__version__}")
 
         # [scratch] The steps of fla's `chunk_simple_gla`, whose output kernel takes the queries C and keys B grouped
         # (n_groups heads for num_heads value heads): only the state kernel needs the keys repeated over the heads of
