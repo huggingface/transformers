@@ -511,12 +511,26 @@ class HfQuantizer(ABC):
         without mutating `source_patterns` or `target_patterns`:
         - load with `dequantize=True`: prepended before structural ops so scales fold into dense weights first;
         - load with `deserialize` or on-the-fly `quantize`: appended after structural ops;
-        - save (`reverse=True`): appends optional `serialize` op (no op needed when `resolve_key` suffices).
+        - save (`reverse=True`): appends `get_quantize_ops()` if `model` is dense (no `model.hf_quantizer`), or
+          optional `serialize` op if `model` is already quantized.
         """
         from ..core_model_loading import WeightConverter
 
         if not isinstance(transform, WeightConverter):
             return transform
+
+        if reverse and not self.pre_quantized and getattr(model, "hf_quantizer", None) is None:
+            module_name, _, leaf = param_name.rpartition(".")
+            modules_to_not_convert = getattr(self, "modules_to_not_convert", None) or []
+            if (not self.serialized_names or leaf in self.serialized_names) and should_convert_module(
+                module_name, modules_to_not_convert
+            ):
+                module = model.get_submodule(module_name) if module_name else model
+                if self.quantized_module(module_name, module) is not None:
+                    if (quant_op := self.get_quantize_ops()) is not None:
+                        transform.operations = [*transform.operations, quant_op]
+            return transform
+
         if self.pre_quantized and self.serialized_names:
             leaf = param_name.rpartition(".")[2]
             if leaf not in self.serialized_names and f".{leaf}" not in self.serialized_names:
