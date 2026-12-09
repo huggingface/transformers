@@ -25,14 +25,15 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
-def supports_packed_eval(varlen_func: Callable[..., R]) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Decorator to re-route a function to a version for packed-sequence eval, if the `cu_seq_lens_q` keyword argument
-    indicates packed sequences."""
+def supports_packed_eval(varlen_func: Callable[..., R], keyword: str = "cu_seq_lens_q") -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Decorator to re-route an operation to a version that supports packed sequences for evaluation, if the `keyword`
+    keyword argument is present in the kwargs. By default, the keyword is `cu_seq_lens_q`, which usually indicates
+    packed sequences."""
 
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
         @wraps(func)
         def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            is_packed = kwargs.get("cu_seq_lens_q") is not None
+            is_packed = kwargs.get(keyword) is not None
             is_eval = torch.is_grad_enabled()
             return varlen_func(*args, **kwargs) if is_packed and is_eval else func(*args, **kwargs)
 
