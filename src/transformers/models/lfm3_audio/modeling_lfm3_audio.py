@@ -64,7 +64,12 @@ from .generation_lfm3_audio import Lfm3AudioGenerationMixin
 
 
 class Lfm3AudioRotaryEmbedding(nn.Module):
-    def __init__(self, config: Lfm3AudioConfig):
+    def __init__(
+        self,
+        config: Lfm3AudioAudioConfig | Lfm3AudioDepthDecoderConfig,
+        device=None,
+        rotate_in_float32: bool = True,
+    ):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -81,6 +86,7 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
+        self.rotate_in_float32 = rotate_in_float32
 
     @staticmethod
     def compute_default_rope_parameters(
@@ -108,9 +114,8 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         return inv_freq, attention_factor
 
-    @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
+    @dynamic_rope_update
     def forward(self, x, position_ids, layer_type):
-        # diff -> returns cos/sin in fp32 without casting to `x.dtype`
         inv_freq = getattr(self, f"{layer_type}_inv_freq")
         attention_scaling = getattr(self, f"{layer_type}_attention_scaling")
 
@@ -119,6 +124,11 @@ class Lfm3AudioRotaryEmbedding(nn.Module):
         cos = emb.cos() * attention_scaling
         sin = emb.sin() * attention_scaling
 
+        # diff -> as the original: cos / sin rounded to the model dtype. The depth decoder then rotates in float32,
+        # the speech encoder (an LFM2 model in the original) in the model dtype
+        cos, sin = cos.to(x.dtype), sin.to(x.dtype)
+        if self.rotate_in_float32:
+            cos, sin = cos.float(), sin.float()
         return cos, sin
 
 
@@ -524,152 +534,6 @@ class Lfm3AudioDecoderLayer(GradientCheckpointingLayer):
         return hidden_states
 
 
-class Lfm3AudioEncoderAttention(nn.Module):
-    """RoPE in the model dtype: the speech encoder is an LFM2 model in the original."""
-
-    def __init__(self, config: Lfm3AudioConfig, layer_idx: int):
-        super().__init__()
-        self.layer_type = config.layer_types[layer_idx] if hasattr(config, "layer_types") else None
-        self.config = config
-        self.layer_idx = layer_idx
-        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
-        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
-        self.scaling = self.head_dim**-0.5
-        self.attention_dropout = config.attention_dropout
-        self.is_causal = True
-
-        self.q_proj = nn.Linear(
-            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.k_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.v_proj = nn.Linear(
-            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.o_proj = nn.Linear(
-            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
-        )
-        self.q_norm = Lfm3AudioRMSNorm(self.head_dim, eps=config.rms_norm_eps)  # unlike olmo, only on the head dim!
-        self.k_norm = Lfm3AudioRMSNorm(
-            self.head_dim, eps=config.rms_norm_eps
-        )  # thus post q_norm does not need reshape
-        self.sliding_window = config.sliding_window if self.layer_type == "sliding_attention" else None
-        self.g_proj = (
-            nn.Linear(config.hidden_size, config.num_attention_heads, bias=False)
-            if config.use_attention_gate
-            else None
-        )
-
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        attention_mask: torch.Tensor | None,
-        cache: Cache | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)
-
-        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-
-        query_states, key_states = self.rotate(query_states, key_states, *position_embeddings)
-
-        if cache is not None:
-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
-
-        attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, eager_attention_forward
-        )
-
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
-        )
-        if self.g_proj is not None:
-            attn_output = attn_output * torch.sigmoid(self.g_proj(hidden_states)).unsqueeze(-1)
-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-        attn_output = self.o_proj(attn_output)
-        return attn_output, attn_weights
-
-    def rotate(self, query_states, key_states, cos, sin):
-        cos, sin = cos.unsqueeze(1).to(query_states.dtype), sin.unsqueeze(1).to(query_states.dtype)
-        query_states = (query_states * cos) + (rotate_half(query_states) * sin)
-        key_states = (key_states * cos) + (rotate_half(key_states) * sin)
-        return query_states, key_states
-
-
-class Lfm3AudioEncoderLayer(GradientCheckpointingLayer):
-    def __init__(self, config: Lfm3AudioAudioConfig, layer_idx: int):
-        super().__init__()
-        self.is_attention_layer = config.layer_types[layer_idx] != "conv"
-
-        if self.is_attention_layer:
-            self.self_attn = Lfm3AudioAttention(config, layer_idx)
-        else:
-            self.conv = Lfm3AudioShortConv(config, layer_idx)
-        self.feed_forward = Lfm3AudioMLP(config)
-        self.operator_norm = Lfm3AudioRMSNorm(config.hidden_size, eps=config.norm_eps)
-        self.ffn_norm = Lfm3AudioRMSNorm(config.hidden_size, eps=config.norm_eps)
-        self.post_operator_norm = (
-            Lfm3AudioRMSNorm(config.hidden_size, eps=config.norm_eps) if config.use_sandwich_norm else nn.Identity()
-        )
-        self.post_ffn_norm = (
-            Lfm3AudioRMSNorm(config.hidden_size, eps=config.norm_eps) if config.use_sandwich_norm else nn.Identity()
-        )
-        if self.is_attention_layer:
-            self.self_attn = Lfm3AudioEncoderAttention(config, layer_idx)
-
-    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        attention_mask: torch.Tensor | None = None,
-        position_ids: torch.LongTensor | None = None,
-        cache: Cache | None = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        residual = hidden_states
-        if self.is_attention_layer:
-            hidden_states, _ = self.self_attn(
-                hidden_states=self.operator_norm(hidden_states),
-                position_embeddings=position_embeddings,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                cache=cache,
-                **kwargs,
-            )
-        else:
-            hidden_states = self.conv(
-                hidden_states=self.operator_norm(hidden_states),
-                cache=cache,
-                attention_mask=attention_mask,
-                **kwargs,
-            )
-        hidden_states = self.post_operator_norm(hidden_states)
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.ffn_norm(hidden_states)
-        hidden_states = self.feed_forward(hidden_states)
-        hidden_states = self.post_ffn_norm(hidden_states)
-        hidden_states = residual + hidden_states
-
-        return hidden_states
-
-
 @auto_docstring
 class Lfm3AudioPreTrainedModel(PreTrainedModel):
     config: Lfm3AudioConfig
@@ -677,7 +541,6 @@ class Lfm3AudioPreTrainedModel(PreTrainedModel):
     supports_gradient_checkpointing = True
     _no_split_modules = [
         "Lfm3AudioDecoderLayer",
-        "Lfm3AudioEncoderLayer",
         "Lfm3AudioEncoderSubsamplingConv2D",
         "Lfm3AudioDepthDecoderModel",
     ]
@@ -881,7 +744,7 @@ class Lfm3AudioEncoderSubsamplingConv2D(nn.Module):
         self.layers = nn.ModuleList(
             Lfm3AudioEncoderSubsamplingLayer(config, layer_idx=i) for i in range(1, num_layers)
         )
-        self.act_fn = nn.SiLU()
+        self.act_fn = ACT2FN["silu"]
         # a pointwise convolution in place of Nemotron's linear
         self.conv_out = nn.Conv1d(config.subsampling_out_hidden_size, config.hidden_size, kernel_size=1)
 
@@ -944,17 +807,13 @@ class Lfm3AudioAudioModel(Lfm3AudioPreTrainedModel):
     config: Lfm3AudioAudioConfig
     main_input_name = "input_features"
     input_modalities = "audio"
-    _can_record_outputs = {
-        "hidden_states": Lfm3AudioEncoderLayer,
-        "attentions": Lfm3AudioEncoderAttention,
-    }
 
     def __init__(self, config: Lfm3AudioAudioConfig):
         super().__init__(config)
         self.layers = nn.ModuleList(
-            [Lfm3AudioEncoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+            [Lfm3AudioDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        self.rotary_emb = Lfm3AudioRotaryEmbedding(config=config)
+        self.rotary_emb = Lfm3AudioRotaryEmbedding(config=config, rotate_in_float32=False)
         self.gradient_checkpointing = False
         self.embedding_norm = Lfm3AudioRMSNorm(config.hidden_size, eps=config.norm_eps)
         self.subsampling = Lfm3AudioEncoderSubsamplingConv2D(config)
@@ -1190,7 +1049,7 @@ class Lfm3AudioDepthDecoderHead(nn.Module):
 
     def forward(self, hidden_states: torch.FloatTensor) -> torch.FloatTensor:
         hidden_states = self.norm(hidden_states)
-        return torch.bmm(hidden_states.transpose(0, 1), self.weight.transpose(1, 2)).transpose(0, 1).contiguous()
+        return (hidden_states.transpose(0, 1) @ self.weight.transpose(1, 2)).transpose(0, 1).contiguous()
 
 
 @auto_docstring(
@@ -1231,12 +1090,17 @@ class Lfm3AudioDepthDecoderForMaskedLM(Lfm3AudioPreTrainedModel):
 
         loss = None
         if labels is not None:
-            loss = self.loss_function(
-                logits=logits,
-                labels=labels,
-                vocab_size=self.config.codebook_size,
-                num_items_in_batch=(labels != -100).sum().clamp(min=1),
-            )
+            # mean over learned codes, zero without any. A caller count (gradient accumulation) replaces the
+            # local one when it is a non-zero scalar
+            count = kwargs.get("num_items_in_batch")
+            local_count = labels.ne(kwargs.get("ignore_index", -100)).sum().clamp_min(1)
+            if count is not None:
+                count = torch.as_tensor(count, device=labels.device)
+                if count.numel() == 1:
+                    count = count.reshape(())
+                    local_count = torch.where(count != 0, count, local_count.float())
+            kwargs["num_items_in_batch"] = local_count
+            loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.codebook_size, **kwargs)
 
         return MaskedLMOutput(
             loss=loss, logits=logits, hidden_states=outputs.hidden_states, attentions=outputs.attentions
@@ -1351,6 +1215,9 @@ class Lfm3AudioModel(Lfm3AudioPreTrainedModel):
         Returns:
             [`Lfm3AudioAudioModelOutput`], `pooler_output`: projected valid tokens of all clips, flattened.
         """
+        if self.audio_model is None:
+            raise ValueError("`input_features` need the speech encoder, which `audio_config=None` dropped")
+
         encoder_outputs = self.audio_model(
             input_features,
             input_features_mask=input_features_mask,
@@ -1437,9 +1304,6 @@ class Lfm3AudioModel(Lfm3AudioPreTrainedModel):
 
         audio_embeds = None
         if input_features is not None:
-            if self.audio_model is None:
-                raise ValueError("`input_features` need the speech encoder, which `audio_config=None` dropped")
-
             audio_embeds = self.get_audio_features(
                 input_features, input_features_mask, padding_cache, encoder_cache, return_dict=True
             ).pooler_output.to(inputs_embeds.device, inputs_embeds.dtype)

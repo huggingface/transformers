@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import itertools
 import json
 import tempfile
@@ -23,6 +24,7 @@ from transformers import (
     AutoModelForMultimodalLM,
     AutoProcessor,
     Lfm3AudioConfig,
+    Lfm3AudioDepthDecoderForMaskedLM,
     Lfm3AudioForConditionalGeneration,
     Lfm3AudioModel,
     LogitsProcessor,
@@ -333,6 +335,83 @@ class Lfm3AudioModelTest(ALMModelTest, unittest.TestCase):
                 if getattr(layer, "keys", None) is not None:
                     self.assertLessEqual(layer.keys.shape[-2], encoder.config.sliding_window)
 
+    def test_rotary_embedding_precision(self):
+        config = self.model_tester.get_config()
+        model = Lfm3AudioForConditionalGeneration(config).to(torch_device, torch.bfloat16)
+        hidden_states = torch.zeros(1, 1, 8, device=torch_device, dtype=torch.bfloat16)
+        position_ids = torch.tensor([[3]], device=torch_device)
+
+        # cos / sin rounded to the model dtype: the speech encoder keeps it, the depth decoder goes back to float32
+        for rotary_emb, dtype in (
+            (model.model.audio_model.rotary_emb, torch.bfloat16),
+            (model.depth_decoder.model.rotary_emb, torch.float32),
+        ):
+            layer_type = rotary_emb.layer_types[0]
+            angles = position_ids[..., None].float() * getattr(rotary_emb, f"{layer_type}_inv_freq").float()
+            angles = torch.cat((angles, angles), dim=-1)
+            self.assertFalse(torch.equal(angles.cos(), angles.cos().to(torch.bfloat16).float()))
+
+            cos, sin = rotary_emb(hidden_states, position_ids, layer_type)
+            self.assertEqual((cos.dtype, sin.dtype), (dtype, dtype))
+            torch.testing.assert_close(cos, angles.cos().to(torch.bfloat16).to(dtype), rtol=0, atol=0)
+            torch.testing.assert_close(sin, angles.sin().to(torch.bfloat16).to(dtype), rtol=0, atol=0)
+
+    def test_depth_decoder_follows_its_config_dtype(self):
+        config = self.model_tester.get_config()
+        config.depth_decoder_config.dtype = torch.bfloat16
+        model = Lfm3AudioForConditionalGeneration(config)
+        self.assertEqual(model.depth_decoder.dtype, torch.bfloat16)
+
+    def test_depth_decoder_loss_num_items_in_batch(self):
+        config = self.model_tester.get_config().depth_decoder_config
+        model = Lfm3AudioDepthDecoderForMaskedLM(config).to(torch_device).eval()
+
+        def prepare_inputs(num_frames, num_learned):
+            input_ids = ids_tensor([num_frames, config.num_codebooks], config.codebook_size)
+            labels = input_ids.clone()
+            labels.flatten()[num_learned:] = -100
+            hidden_states = floats_tensor([num_frames, config.backbone_hidden_size])
+            return {"input_ids": input_ids, "backbone_last_hidden_state": hidden_states, "labels": labels}
+
+        def summed_loss(inputs):
+            logits = model(**inputs).logits.float()
+            return torch.nn.functional.cross_entropy(logits.flatten(0, 1), inputs["labels"].flatten(), reduction="sum")
+
+        first, second = prepare_inputs(2, 5), prepare_inputs(2, 4)
+        with torch.no_grad():
+            # no count: mean over the learned codes
+            torch.testing.assert_close(model(**first).loss, summed_loss(first) / 5)
+
+            # the count of a gradient accumulation group: the two losses add up to the mean over the group
+            count = torch.tensor(9.0, device=torch_device)
+            group_loss = model(**first, num_items_in_batch=count).loss + model(**second, num_items_in_batch=count).loss
+            torch.testing.assert_close(group_loss, (summed_loss(first) + summed_loss(second)) / 9)
+
+            # a group without learned codes, as `Trainer` counts it
+            empty = prepare_inputs(2, 0)
+            loss = model(**empty, num_items_in_batch=torch.tensor(0.0, device=torch_device)).loss
+            self.assertEqual(loss.item(), 0.0)
+
+            # a zero count falls back to the local one, which no half precision dtype rounds
+            many = prepare_inputs(65, 257)
+            zero = torch.tensor(0, dtype=torch.bfloat16, device=torch_device)
+            torch.testing.assert_close(model(**many, num_items_in_batch=zero).loss, model(**many).loss, rtol=0, atol=0)
+            torch.testing.assert_close(model(**many).loss, summed_loss(many) / 257)
+
+    def test_live_transcription_budgets_fall_back_when_unset(self):
+        config = self.model_tester.get_config()
+        model = Lfm3AudioForConditionalGeneration(config)
+
+        for unset in (None, 0):
+            generation_config = copy.deepcopy(model.generation_config)
+            generation_config.max_new_tokens_per_audio_chunk = unset
+            generation_config.max_new_tokens_last_audio_chunk = unset
+            self.assertEqual(model._audio_chunk_generation_config(generation_config, False).max_new_tokens, 48)
+            self.assertEqual(model._audio_chunk_generation_config(generation_config, True).max_new_tokens, 96)
+
+        generation_config.max_new_tokens_per_audio_chunk = 3
+        self.assertEqual(model._audio_chunk_generation_config(generation_config, False).max_new_tokens, 3)
+
     def test_windowed_repetition_penalty(self):
         processor = Lfm3AudioWindowedRepetitionPenaltyLogitsProcessor(penalty=2.0, window=2)
         scores = torch.tensor([[1.0, -1.0, 4.0, 3.0]])
@@ -468,6 +547,7 @@ class Lfm3AudioIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        super().setUpClass()
         path = Path(__file__).parent.parent.parent / "fixtures/lfm3_audio/expected_results.json"
         with open(path, encoding="utf-8") as handle:
             cls.expected = json.load(handle)

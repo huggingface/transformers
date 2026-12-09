@@ -20,9 +20,9 @@ import torch
 
 from ...audio_utils import AudioInput, load_audio, make_list_of_audio
 from ...feature_extraction_utils import BatchFeature
-from ...processing_utils import AUDIO_TOKENIZER_KWARGS, ProcessingKwargs, ProcessorMixin, Unpack
+from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
 from ...tokenization_utils_base import PreTokenizedInput, TextInput
-from ...utils import auto_docstring, is_soundfile_available
+from ...utils import auto_docstring, is_soundfile_available, logging
 from ...utils.chat_template_utils import _get_template_variables
 from ...utils.import_utils import requires
 
@@ -31,16 +31,15 @@ if is_soundfile_available():
     import soundfile as sf
 
 
+logger = logging.get_logger(__name__)
+
+
 @requires(backends=("torch",))
 @auto_docstring
 class Lfm3AudioProcessor(ProcessorMixin):
-    tokenizer_class = "AutoTokenizer"
     audio_tokenizer_class = "LiquidCodecModel"
 
     text_kwargs = {"padding": True}
-
-    # set by `__call__` while it expands the `audio_out_token` placeholders
-    _audio_out_replacements: list[str] = []
 
     def __init__(
         self,
@@ -86,6 +85,8 @@ class Lfm3AudioProcessor(ProcessorMixin):
         self.audio_start_token_id = tokenizer.convert_tokens_to_ids(self.audio_start_token)
         self.num_audio_tokens_per_chunk = num_audio_tokens_per_chunk
         self.max_audio_chunks_per_context = max_audio_chunks_per_context
+        # set by `__call__` while it expands the `audio_out_token` placeholders
+        self._audio_out_replacements = []
 
         super().__init__(
             feature_extractor,
@@ -185,13 +186,14 @@ class Lfm3AudioProcessor(ProcessorMixin):
         Args:
             generation_mode (`str` or `list[str]`, *optional*):
                 Marker opening the assistant answer: `"text"` (none), `"audio"` (`<|audio_start|>`) or `"interleaved"`
-                (`<|mixed_start|>`). One for all conversations, or one each. Requires `add_generation_prompt=True`.
+                (`<|mixed_start|>`). One for all conversations, or one each. Sets `add_generation_prompt=True`.
         """
         if generation_mode is None:
             return super().apply_chat_template(conversation, chat_template=chat_template, **kwargs)
 
-        if not kwargs.get("add_generation_prompt"):
-            raise ValueError("`generation_mode` opens the assistant answer: it requires `add_generation_prompt=True`.")
+        if kwargs.get("add_generation_prompt") is False:
+            logger.warning("`generation_mode` opens the assistant answer: setting `add_generation_prompt=True`.")
+        kwargs["add_generation_prompt"] = True
 
         template = self._resolve_chat_template(chat_template)
         if "generation_mode" not in _get_template_variables(template):
@@ -406,24 +408,6 @@ class Lfm3AudioProcessor(ProcessorMixin):
             if torch.is_tensor(waveform):
                 waveform = waveform.cpu().float().numpy()
             sf.write(path, waveform, sampling_rate)
-
-    # TODO: @eustlb, to be standardized in core
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, audio_tokenizer_kwargs: dict | None = None, **kwargs):
-        r"""
-        audio_tokenizer_kwargs (`dict`, *optional*):
-            Kwargs passed only to the audio tokenizer's `from_pretrained`, e.g. `{"encoder_config": None}` to load
-            the codec without its encoder.
-        """
-        processor = super().from_pretrained(pretrained_model_name_or_path, **kwargs)
-        if audio_tokenizer_kwargs:
-            # loaded again: the base class passes the audio tokenizer its Hub access and placement kwargs only
-            audio_tokenizer = processor.audio_tokenizer
-            hub_kwargs = {key: kwargs[key] for key in AUDIO_TOKENIZER_KWARGS if key in kwargs}
-            processor.audio_tokenizer = type(audio_tokenizer).from_pretrained(
-                audio_tokenizer.name_or_path, **hub_kwargs, **audio_tokenizer_kwargs
-            )
-        return processor
 
     @property
     def model_input_names(self):
