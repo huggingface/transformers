@@ -879,6 +879,8 @@ class PagedAttentionCache:
 class HookedDummyCache:
     def __init__(self) -> None:
         self.hooked = {}
+        # No per-layer cache objects: the masks of indexed attention layers look them up
+        self.layers = []
 
     def update(
         self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, kwargs: dict[str, Any]
