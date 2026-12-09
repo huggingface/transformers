@@ -22,6 +22,8 @@ plain pytest (`assert`, `pytest.skip`, `setup_method`, ...) and this module remo
 
 import unittest
 
+import pytest
+
 
 # Only used to provide the `unittest.TestCase` assertion methods (same failure messages, and still patched by
 # `patch_testing_methods_to_collect_info` in `testing_utils.py`). It is never run as a test.
@@ -45,6 +47,11 @@ class UnittestCompatMixin:
             cls.__init__ = object.__init__
 
     def setup_method(self, method):
+        # Like `unittest.TestCase`, skip before running the test if it is marked by `@unittest.skip*` (e.g.
+        # `@require_torch_accelerator`). pytest only does it for `unittest.TestCase` classes. Otherwise, a decorator
+        # wrapping a skipped test (e.g. `@run_test_using_subprocess`) would still run it and report it as passed.
+        if getattr(method, "__unittest_skip__", False):
+            pytest.skip(getattr(method, "__unittest_skip_why__", ""))
         # `unittest.TestCase` attributes/hooks still used by the shared test code
         self._testMethodName = method.__name__
         if hasattr(self, "setUp"):
