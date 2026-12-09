@@ -77,6 +77,8 @@ class Bienenelfe1Config(Qwen3MoeConfig):
     num_experts_per_tok: int = 6
     num_experts: int = 384
     layer_types: list[str] | None = None
+    pad_token_id: int | None = 127901
+    eos_token_id: int | list[int] | None = 127906
 
     intermediate_size = AttributeError()
     use_sliding_window = AttributeError()

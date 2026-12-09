@@ -112,9 +112,9 @@ class Bienenelfe1_1Config(PreTrainedConfig):
     num_experts: int = 384
     norm_topk_prob: bool = False
     output_router_logits: bool = False
-    pad_token_id: int | None = None
+    pad_token_id: int | None = 127901
     bos_token_id: int | None = None
-    eos_token_id: int | list[int] | None = None
+    eos_token_id: int | list[int] | None = 127906
     head_dim: int = 128
     shared_expert_intermediate_size: int = 512
     layer_types: list[str] | None = None
