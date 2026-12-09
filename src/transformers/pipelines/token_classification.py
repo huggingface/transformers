@@ -370,10 +370,10 @@ class TokenClassificationPipeline(ChunkPipeline):
             all_entities.extend(entities)
         num_chunks = len(all_outputs)
         if num_chunks > 1:
-            all_entities = self.aggregate_overlapping_entities(all_entities)
+            all_entities = self.aggregate_overlapping_entities(all_entities, all_outputs[0]["sentence"])
         return all_entities
 
-    def aggregate_overlapping_entities(self, entities):
+    def aggregate_overlapping_entities(self, entities, sentence=None):
         if len(entities) == 0:
             return entities
         entities = sorted(entities, key=lambda x: x["start"])
@@ -383,12 +383,21 @@ class TokenClassificationPipeline(ChunkPipeline):
             if previous_entity["start"] <= entity["start"] < previous_entity["end"]:
                 current_length = entity["end"] - entity["start"]
                 previous_length = previous_entity["end"] - previous_entity["start"]
+                # Two chunks found different parts of the same entity: keep the text covered by either of them
+                extends_previous = (
+                    entity["entity_group"] == previous_entity["entity_group"]
+                    and previous_entity["start"] < entity["start"]
+                    and previous_entity["end"] < entity["end"]
+                )
+                start, end = previous_entity["start"], entity["end"]
                 if (
                     current_length > previous_length
                     or current_length == previous_length
                     and entity["score"] > previous_entity["score"]
                 ):
                     previous_entity = entity
+                if extends_previous and sentence is not None:
+                    previous_entity = {**previous_entity, "start": start, "end": end, "word": sentence[start:end]}
             else:
                 aggregated_entities.append(previous_entity)
                 previous_entity = entity

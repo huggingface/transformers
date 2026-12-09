@@ -416,6 +416,27 @@ class TokenClassificationPipelineTests(unittest.TestCase):
         self.assertEqual(nested_simplify(results), expected_stride_results)
 
     @require_torch
+    def test_aggregate_overlapping_entities_partial_overlap(self):
+        pipe = pipeline(model="hf-internal-testing/tiny-bert-for-token-classification")
+        sentence = "Sabrina Rubin Erdely writes for The Wall Street Journal."
+        # Spans two `stride` chunks returned for "Sabrina Rubin Erdely" in a real article
+        entities = [
+            {"entity_group": "PER", "score": 0.99, "word": "Sabrina Rubin E", "start": 0, "end": 15},
+            {"entity_group": "PER", "score": 0.98, "word": "Erdely", "start": 14, "end": 20},
+            {"entity_group": "LOC", "score": 0.9, "word": "Wall Street", "start": 36, "end": 47},
+            {"entity_group": "ORG", "score": 0.9, "word": "Street Journal", "start": 41, "end": 55},
+        ]
+        self.assertEqual(
+            pipe.aggregate_overlapping_entities(entities, sentence),
+            [
+                # Same label: the parts seen by each chunk are merged
+                {"entity_group": "PER", "score": 0.99, "word": "Sabrina Rubin Erdely", "start": 0, "end": 20},
+                # Different labels: the longest entity is kept
+                {"entity_group": "ORG", "score": 0.9, "word": "Street Journal", "start": 41, "end": 55},
+            ],
+        )
+
+    @require_torch
     @slow
     def test_spanish_bert(self):
         # https://github.com/huggingface/transformers/pull/4987
