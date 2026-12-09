@@ -480,12 +480,12 @@ class HrmTextModel(HrmTextPreTrainedModel):
             .contiguous()
         )
 
-        # Each run of a stack has its own cache layers, see `HrmTextConfig.cache_layer_map`
-        num_layers_per_stack = self.config.num_layers_per_stack
-        cache_layer_map = self.config.cache_layer_map
-        first_H_layer = num_layers_per_stack
-        L_offsets = iter([i for i, owner in enumerate(cache_layer_map) if owner == 0])
-        H_offsets = iter([i - first_H_layer for i, owner in enumerate(cache_layer_map) if owner == first_H_layer])
+        # Each run of a stack has its own cache layers (see `HrmTextConfig.cache_layer_owners`). A run's `cache_offset`
+        # is the cache layer of its first layer minus that layer's `layer_idx`
+        owners = self.config.cache_layer_owners
+        first_H_layer = self.config.num_layers_per_stack
+        L_offsets = iter([i for i, owner in enumerate(owners) if owner == 0])
+        H_offsets = iter([i - first_H_layer for i, owner in enumerate(owners) if owner == first_H_layer])
         for high_cycle_idx in range(self.config.H_cycles):
             # `L_bp_cycles` k-step grad trick: only the trailing `num_grad_iterations` of the
             # `L_cycles` inner iterations propagate gradients; earlier iterations run under

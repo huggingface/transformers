@@ -2004,9 +2004,9 @@ def get_layer_types_and_kwargs(config: PreTrainedConfig) -> tuple[list[str], lis
         per_layer_kwargs.append(layer_kwargs)
 
     # Layers called more than once per forward pass have a cache layer per call
-    if (cache_layer_map := getattr(config, "cache_layer_map", None)) is not None:
-        layer_types = [layer_types[i] for i in cache_layer_map]
-        per_layer_kwargs = [per_layer_kwargs[i] for i in cache_layer_map]
+    if (cache_layer_owners := getattr(config, "cache_layer_owners", None)) is not None:
+        layer_types = [layer_types[i] for i in cache_layer_owners]
+        per_layer_kwargs = [per_layer_kwargs[i] for i in cache_layer_owners]
 
     return layer_types, per_layer_kwargs
 

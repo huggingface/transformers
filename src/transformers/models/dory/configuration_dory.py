@@ -106,14 +106,18 @@ class DoryConfig(PreTrainedConfig):
 
     @property
     def total_num_hidden_layers(self) -> int:
-        """Total number of decoder layers visited in each forward pass. This takes the recurrent loops into account."""
+        """Number of decoder layer calls in each forward pass, counting every loop. In `last_loop` mode, this can
+        exceed the number of cache layers."""
         return self.num_hidden_layers + (self.n_recurrent_loops - 1) * self.n_recurrent_layers
 
     @property
-    def cache_layer_map(self) -> list[int]:
-        """The `layer_idx` of the layer that owns each cache layer. Loops after the first add cache layers for the
-        recurrent layers after the model's own: one set per loop in `per_loop` mode, one shared read-only set in
-        `last_loop` mode."""
+    def cache_layer_owners(self) -> list[int]:
+        """For each cache layer, the `layer_idx` of the decoder layer it belongs to. Loops after the first add cache
+        layers for the recurrent layers after the model's own: one set per loop in `per_loop` mode, one shared
+        read-only set in `last_loop` mode.
+
+        For example, with 1 input, 2 recurrent and 1 output layers and 3 loops, `per_loop` gives
+        `[0, 1, 2, 3, 1, 2, 1, 2]` and `last_loop` gives `[0, 1, 2, 3, 1, 2]`."""
         recurrent = list(range(self.n_input_layers, self.n_input_layers + self.n_recurrent_layers))
         num_extra = self.n_recurrent_loops - 1
         if self.recurrent_kv_cache_mode == "last_loop":

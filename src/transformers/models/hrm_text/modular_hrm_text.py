@@ -116,25 +116,28 @@ class HrmTextConfig(LlamaConfig):
         PreTrainedConfig.__post_init__(self, **kwargs)
 
     @property
-    def cache_layer_map(self) -> list[int]:
-        """The `layer_idx` of the layer that owns each cache layer. Each high cycle runs the L stack `L_cycles` times,
-        then the H stack once. Their first runs use the stacks' own cache layers, later runs one more set each."""
+    def cache_layer_owners(self) -> list[int]:
+        """For each cache layer, the `layer_idx` of the decoder layer it belongs to. Each high cycle runs the L stack
+        `L_cycles` times, then the H stack once. The stacks' first runs use their own cache layers, and every later run
+        one more set, in order.
+
+        For example, with 1 layer per stack, `H_cycles=2` and `L_cycles=2`, the L stack is `layer_idx` 0, the H stack
+        `layer_idx` 1, and the cache layers are `[0, 1, 0, 0, 0, 1]`."""
         L_layers = list(range(self.num_layers_per_stack))
         H_layers = list(range(self.num_layers_per_stack, self.num_hidden_layers))
-        runs = ([L_layers] * self.L_cycles + [H_layers]) * self.H_cycles
-        runs.remove(L_layers)
-        runs.remove(H_layers)
-        return [*L_layers, *H_layers, *(layer_idx for run in runs for layer_idx in run)]
+        first_high_cycle_rest = L_layers * (self.L_cycles - 1)
+        later_high_cycles = (L_layers * self.L_cycles + H_layers) * (self.H_cycles - 1)
+        return [*L_layers, *H_layers, *first_high_cycle_rest, *later_high_cycles]
 
     @property
     def total_num_hidden_layers(self) -> int:
-        """Total number of decoder layers visited in each forward pass. This takes the stacks' repeated runs into account."""
-        return len(self.cache_layer_map)
+        """Number of decoder layer calls in each forward pass, counting every run of each stack."""
+        return len(self.cache_layer_owners)
 
     def to_dict(self):
         output = super().to_dict()
         # Older versions size the cache from `num_hidden_layers`, so it stores one layer per cache layer
-        output["num_hidden_layers"] = len(self.cache_layer_map)
+        output["num_hidden_layers"] = len(self.cache_layer_owners)
         return output
 
     @property
@@ -378,12 +381,12 @@ class HrmTextModel(LlamaModel):
             .contiguous()
         )
 
-        # Each run of a stack has its own cache layers, see `HrmTextConfig.cache_layer_map`
-        num_layers_per_stack = self.config.num_layers_per_stack
-        cache_layer_map = self.config.cache_layer_map
-        first_H_layer = num_layers_per_stack
-        L_offsets = iter([i for i, owner in enumerate(cache_layer_map) if owner == 0])
-        H_offsets = iter([i - first_H_layer for i, owner in enumerate(cache_layer_map) if owner == first_H_layer])
+        # Each run of a stack has its own cache layers (see `HrmTextConfig.cache_layer_owners`). A run's `cache_offset`
+        # is the cache layer of its first layer minus that layer's `layer_idx`
+        owners = self.config.cache_layer_owners
+        first_H_layer = self.config.num_layers_per_stack
+        L_offsets = iter([i for i, owner in enumerate(owners) if owner == 0])
+        H_offsets = iter([i - first_H_layer for i, owner in enumerate(owners) if owner == first_H_layer])
         for high_cycle_idx in range(self.config.H_cycles):
             # `L_bp_cycles` k-step grad trick: only the trailing `num_grad_iterations` of the
             # `L_cycles` inner iterations propagate gradients; earlier iterations run under

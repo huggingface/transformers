@@ -139,13 +139,13 @@ class Inkling2LoopTextConfig(Inkling2TextConfig):
 
     @property
     def total_num_hidden_layers(self) -> int:
-        """Total number of decoder layers visited in each forward pass. This takes looped layers into account."""
-        return len(self.cache_layer_map)
+        """Number of decoder layer calls in each forward pass, counting every pass of the loop layers."""
+        return len(self.cache_layer_owners)
 
     @property
-    def cache_layer_map(self) -> list[int]:
-        """The `layer_idx` of the layer that owns each cache layer. Passes after the first add one set of cache layers
-        for the loop layers after the model's own."""
+    def cache_layer_owners(self) -> list[int]:
+        """For each cache layer, the `layer_idx` of the decoder layer it belongs to. Passes after the first add one set
+        of cache layers for the loop layers after the model's own."""
         loop_layers = list(range(self.loop_layer_index_start, self.loop_layer_index_end))
         return [*range(self.num_hidden_layers), *loop_layers * (self.loop_num_passes - 1)]
 
@@ -495,9 +495,10 @@ class Inkling2LoopTextModel(Inkling2TextModel):
         num_loop_layers = loop_end - loop_start
 
         if cache is not None and len(cache.layers) >= self.config.num_hidden_layers:
-            # Passes after the first use the cache layers after the model's own (see `cache_layer_map`), which caches not
-            # built from the config lack
-            cache.layers += [copy.deepcopy(cache.layers[i]) for i in self.config.cache_layer_map[len(cache.layers) :]]
+            # Passes after the first use the cache layers after the model's own (see `cache_layer_owners`), which
+            # caches not built from the config lack
+            owners = self.config.cache_layer_owners
+            cache.layers += [copy.deepcopy(cache.layers[i]) for i in owners[len(cache.layers) :]]
 
         hidden_states = inputs_embeds
         block_states = inputs_embeds.new_zeros(*inputs_embeds.shape[:-1], 0, inputs_embeds.shape[-1])

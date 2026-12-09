@@ -646,9 +646,9 @@ class PreTrainedConfig(PushToHubMixin, RotaryEmbeddingConfigMixin, Heterogeneous
         return self.return_dict
 
     @property
-    def cache_layer_map(self) -> list[int]:
-        """The `layer_idx` of the layer that owns each cache layer: one per layer, then one per extra call for models that
-        call layers more than once per forward pass (e.g. looped models), which override this."""
+    def cache_layer_owners(self) -> list[int]:
+        """For each cache layer, the `layer_idx` of the decoder layer it belongs to. Models that call layers more than
+        once per forward pass (e.g. looped models) override this to add cache layers for the extra calls."""
         return list(range(self.num_hidden_layers))
 
     @torch_dtype.setter
