@@ -237,7 +237,7 @@ outputs = model.generate_batch(
 
 ### KV cache page size
 
-`page_size` sets how many tokens of KV a full attention page holds for one layer. It must be at least `4`, or initialization raises a `ValueError`. The default `256` works for most workloads.
+`page_size` sets how many tokens of KV a full attention page holds for one layer. It must be at least `4`, or initialization raises a `ValueError`. It defaults to `32` with Flash Attention 3 and to `256` otherwise, since the Flash Attention 2 paged kernel needs multiples of `256`.
 
 > [!NOTE]
 > The `block_size` parameter is deprecated and replaced by `page_size`.
