@@ -287,7 +287,6 @@ class NemotronHPreTrainedModel(PreTrainedModel):
     _supports_flash_attn_2 = True
     _supports_sdpa = True
     _supports_flex_attn = True
-    _is_stateful = True
     _can_compile_fullgraph = True
     _can_record_outputs = {
         "hidden_states": NemotronHBlock,
@@ -301,6 +300,8 @@ class NemotronHPreTrainedModel(PreTrainedModel):
         """Initialize the weights."""
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2Mixer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             # Only re-initialise params that were NOT loaded from a checkpoint.
             # `_is_hf_initialized` is set by `from_pretrained` on each loaded
             # parameter; without this guard a post-load safety pass of

@@ -215,10 +215,11 @@ def causal_conv1d_fn(
     weight: nn.Parameter,
     bias: nn.Parameter | None = None,
     activation: str | None = None,
+    dilation: int = 1,
     **kwargs,
 ):
     _, hidden_size, seq_len = hidden_states.shape
-    padding = weight.shape[-1] - 1
+    padding = (weight.shape[-1] - 1) * dilation
 
     out = F.conv1d(
         hidden_states.to(weight.dtype),
@@ -226,6 +227,7 @@ def causal_conv1d_fn(
         bias=bias,
         padding=padding,
         groups=hidden_size,
+        dilation=dilation,
     )[:, :, :seq_len]
     if activation is not None:
         out = ACT2FN[activation](out)
@@ -272,6 +274,7 @@ def causal_conv1d_forward(
 
     # Single-token cached decode: the fused per-step kernel updates the conv state in-place.
     if conv_state is not None and seq_len == 1 and not cache.is_recording_past(layer_idx):
+        cache.increase_count(layer_idx, state_idx)
         return causal_conv1d_update(hidden_states, conv_state, weight, conv1d.bias, activation=activation)
 
     if cache is not None:
@@ -557,7 +560,14 @@ def mamba2_scan_forward(
     batch_size, seq_len, _ = hidden_states.shape
     recurrent_state = cache.get_recurrent_state(module.layer_idx, state_idx=0) if cache is not None else None
     A = -torch.exp(module.A_log.float())
+    dt_bias = module.dt_bias
+    dt_softplus = not module.uses_dt_softplus
+    if not dt_softplus:
+        # The recurrent update kernel has no dt_limit argument.
+        dt = F.softplus(dt.float() + dt_bias.float()).clamp(*module.time_step_limit)
+        dt_bias = module.dt_softplus_bias  # Some kernel versions require a bias tensor.
 
+    # Recurrent form
     if recurrent_state is not None and seq_len == 1:
         hidden_states = hidden_states.view(batch_size, module.num_heads, module.head_dim)
         dt = dt.transpose(1, 2).expand(-1, -1, module.head_dim)
@@ -565,35 +575,94 @@ def mamba2_scan_forward(
         B = B.view(batch_size, module.n_groups, module.ssm_state_size)
         C = C.view(batch_size, module.n_groups, module.ssm_state_size)
         D = module.D[:, None].expand(-1, module.head_dim)
-        dt_bias = module.dt_bias[:, None].expand(-1, module.head_dim)
+        dt_bias = dt_bias[:, None].expand(-1, module.head_dim)
+        # We need to clone here because the kernel below updates it in-place, and we want out-of-place for the Cache in case
+        # we record the history
+        next_state = recurrent_state.clone()
         scan_output = mamba2_selective_state_update(
-            recurrent_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=True, **kwargs
+            next_state, hidden_states, dt, A, B, C, D, z=None, dt_bias=dt_bias, dt_softplus=dt_softplus, **kwargs
         )
+        cache.update_recurrent_state(next_state, module.layer_idx)
         return scan_output.view(batch_size, 1, -1)
 
-    output_final_state = cache is not None
-    scan_result = mamba2_chunk_scan(
-        hidden_states.view(batch_size, seq_len, module.num_heads, module.head_dim),
-        dt,
+    # Chunked form
+    num_intermediate_recurrent_states = (
+        cache.get_recurrent_states_to_keep(module.layer_idx) if cache is not None else 0
+    )
+    # Cannot be more than the number of tokens
+    num_intermediate_recurrent_states = min(num_intermediate_recurrent_states, seq_len)
+    # Since we want the last num_intermediate_recurrent_states, we need to artifically remove them from the chunks, and split the inputs
+    effective_sequence_length = seq_len - num_intermediate_recurrent_states
+    chunked_hidden_states, sequential_hidden_states = torch.tensor_split(
+        hidden_states, [effective_sequence_length], dim=1
+    )
+    chunked_dt, sequential_dt = torch.tensor_split(dt, [effective_sequence_length], dim=1)
+    chunked_B, sequential_B = torch.tensor_split(B, [effective_sequence_length], dim=1)
+    chunked_C, sequential_C = torch.tensor_split(C, [effective_sequence_length], dim=1)
+
+    all_outputs = []
+    # First, perform the fast scan computation (if we don't need only sequential)
+    scan_output = mamba2_chunk_scan(
+        chunked_hidden_states.view(batch_size, effective_sequence_length, module.num_heads, module.head_dim),
+        chunked_dt,
         A,
-        B.view(batch_size, seq_len, module.n_groups, module.ssm_state_size),
-        C.view(batch_size, seq_len, module.n_groups, module.ssm_state_size),
+        chunked_B.view(batch_size, effective_sequence_length, module.n_groups, module.ssm_state_size),
+        chunked_C.view(batch_size, effective_sequence_length, module.n_groups, module.ssm_state_size),
         chunk_size=module.chunk_size,
         D=module.D,
         z=None,
-        return_final_states=output_final_state,
-        dt_bias=module.dt_bias,
-        dt_softplus=True,
+        return_final_states=cache is not None,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
         initial_states=recurrent_state,
         dt_limit=module.time_step_limit,
         **kwargs,
     )
-    if output_final_state:
-        scan_output, final_state = scan_result
-        cache.update_recurrent_state(final_state, layer_idx=module.layer_idx)
-    else:
-        scan_output = scan_result
-    return scan_output.reshape(batch_size, seq_len, -1)
+    last_scan_recurrent_state = recurrent_state
+    # The number of outputs varies depending on the flag
+    if cache is not None:
+        scan_output, last_scan_recurrent_state = scan_output
+    # Collect it
+    all_outputs.append(scan_output.reshape(batch_size, effective_sequence_length, module.intermediate_size))
+
+    # If we need to return intermediate recurrent state, we now do it sequentially after the chunked part
+    intermediate_recurrent_states = []
+    last_recurrent_state = (
+        last_scan_recurrent_state if last_scan_recurrent_state is not None else A.new_zeros(B.shape[0], *A.shape)
+    )
+    # Keep the state at the scan/recurrent boundary to allow rolling back all sequential tokens
+    if effective_sequence_length > 0 and num_intermediate_recurrent_states > 0:
+        intermediate_recurrent_states.append(last_recurrent_state.clone())
+    for i in range(num_intermediate_recurrent_states):
+        local_output = mamba2_selective_state_update(
+            last_recurrent_state,
+            sequential_hidden_states[:, i].view(batch_size, module.num_heads, module.head_dim),
+            sequential_dt[:, i : i + 1].transpose(1, 2).expand(-1, -1, module.head_dim),
+            A[:, None, None].expand(-1, module.head_dim, module.ssm_state_size),
+            sequential_B[:, i].view(batch_size, module.n_groups, module.ssm_state_size),
+            sequential_C[:, i].view(batch_size, module.n_groups, module.ssm_state_size),
+            module.D[:, None].expand(-1, module.head_dim),
+            z=None,
+            dt_bias=dt_bias[:, None].expand(-1, module.head_dim),
+            dt_softplus=dt_softplus,
+            **kwargs,
+        )
+        # Combine them
+        all_outputs.append(local_output.view(batch_size, 1, -1))
+        # Note that we need to copy here to correctly store them since it's updated in-place
+        intermediate_recurrent_states.append(last_recurrent_state.clone())
+
+    # Cat all outputs
+    scan_output = torch.cat(all_outputs, dim=1)
+
+    # In case we needed intermediate states, we return them, otherwise the last one is the chunked one
+    last_recurrent_state = (
+        intermediate_recurrent_states if len(intermediate_recurrent_states) > 0 else last_scan_recurrent_state
+    )
+    if cache is not None:
+        cache.update_recurrent_state(last_recurrent_state, module.layer_idx)
+
+    return scan_output
 
 
 @use_kernel_func_from_hub_with_fallback("mamba_split_conv1d_scan_combined", "mamba_ssm")
@@ -682,6 +751,12 @@ class GraniteMoeHybridMambaLayer(nn.Module):
 
         # time step projection (discretization)
         self.dt_bias = nn.Parameter(torch.empty(self.num_heads))
+        self.uses_dt_softplus = self.time_step_limit is not None and (
+            self.time_step_limit[0] > 0.0 or self.time_step_limit[1] < float("inf")
+        )
+        self.dt_softplus_bias = (
+            nn.Buffer(torch.zeros_like(self.dt_bias), persistent=False) if self.uses_dt_softplus else None
+        )
 
         # S4D real initialization. These are not discretized!
         # The core is to load them, compute the discrete states, then write the updated state. Keeps the memory bounded
@@ -1078,7 +1153,6 @@ class GraniteMoeHybridPreTrainedModel(PreTrainedModel):
         "hidden_states": GraniteMoeHybridDecoderLayer,
         "attentions": GraniteMoeHybridAttention,
     }
-    _is_stateful = True
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -1088,6 +1162,8 @@ class GraniteMoeHybridPreTrainedModel(PreTrainedModel):
         elif isinstance(module, GraniteMoeHybridTopKRouter):
             init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
         if isinstance(module, GraniteMoeHybridMambaLayer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             init.ones_(module.dt_bias)
             init.copy_(module.A_log, torch.log(torch.arange(1, module.num_heads + 1)))
             init.ones_(module.D)
@@ -1151,6 +1227,7 @@ class GraniteMoeHybridModel(GraniteMoeHybridPreTrainedModel):
                 "inputs_embeds": inputs_embeds,
                 "attention_mask": attention_mask,
                 "cache": cache,
+                "position_ids": position_ids,
             }
             # Create the masks
             causal_mask_mapping = {
@@ -1284,7 +1361,6 @@ class GraniteMoeHybridForCausalLM(GraniteMoeHybridPreTrainedModel, GenerationMix
         cache: Cache | None = None,
         inputs_embeds: torch.Tensor | None = None,
         labels: torch.LongTensor | None = None,
-        output_router_logits: bool | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs,
     ) -> tuple | MoeCausalLMOutputWithPast:
@@ -1305,9 +1381,6 @@ class GraniteMoeHybridForCausalLM(GraniteMoeHybridPreTrainedModel, GenerationMix
         >>> tokenizer.batch_decode(generate_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
         "Hey, are you conscious? Can you talk to me?\nI'm not conscious, but I can talk to you."
         ```"""
-        output_router_logits = (
-            output_router_logits if output_router_logits is not None else self.config.output_router_logits
-        )
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -1315,7 +1388,6 @@ class GraniteMoeHybridForCausalLM(GraniteMoeHybridPreTrainedModel, GenerationMix
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
-            output_router_logits=output_router_logits,
             **kwargs,
         )
 
@@ -1336,7 +1408,7 @@ class GraniteMoeHybridForCausalLM(GraniteMoeHybridPreTrainedModel, GenerationMix
             )
 
         aux_loss = None
-        if output_router_logits:
+        if outputs.router_logits is not None:
             aux_loss = load_balancing_loss_func(
                 outputs.router_logits,
                 self.num_experts,

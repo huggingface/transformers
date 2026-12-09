@@ -362,7 +362,6 @@ class FalconH1PreTrainedModel(PreTrainedModel):
     _no_split_modules = ["FalconH1DecoderLayer"]
     _supports_flash_attn = True
     _supports_sdpa = True
-    _is_stateful = True
     _can_compile_fullgraph = False  # StaticCache has no entry for ``"hybrid"`` layers (KV + SSM state).
 
     _can_record_outputs = {
@@ -373,6 +372,8 @@ class FalconH1PreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         super()._init_weights(module)
         if isinstance(module, FalconH1Mixer):
+            if module.dt_softplus_bias is not None:
+                init.zeros_(module.dt_softplus_bias)
             init.ones_(module.dt_bias)
             init.copy_(module.A_log, torch.log(torch.arange(1, module.num_heads + 1)))
             init.ones_(module.D)

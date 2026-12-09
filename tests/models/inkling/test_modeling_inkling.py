@@ -36,9 +36,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -124,6 +124,33 @@ class InklingTextModelTests(CausalLMModelTest, unittest.TestCase):
         torch.testing.assert_close(loaded_gate.global_scale.cpu(), gate.global_scale, rtol=0, atol=0)
         self.assertEqual(weights.dtype, dtype)
         self.assertEqual(gammas.dtype, dtype)
+
+    @require_torch_bf16
+    def test_sdpa_padded_float32_model_under_bfloat16_autocast(self):
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        model = InklingForCausalLM(config).to(torch_device)
+        model.set_attn_implementation("sdpa")
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[0, :2] = 0
+        with torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            logits = model(input_ids, attention_mask=attention_mask).logits
+        self.assertTrue(torch.isfinite(logits).all())
+
+    def test_generate_static_cache_matches_dynamic_cache(self):
+        """
+        Verify that greedy generation with `cache_implementation="static"` succeeds and matches
+        `cache_implementation="dynamic"` when sequence length exceeds `sliding_window_size` on `hybrid_sliding` layers.
+        """
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        config.sliding_window = 4
+        config.sliding_window_size = 4
+        config._attn_implementation = "eager"
+
+        model = InklingForCausalLM(config).to(torch_device).eval()
+
+        out_dynamic = model.generate(input_ids, max_new_tokens=5, cache_implementation="dynamic", do_sample=False)
+        out_static = model.generate(input_ids, max_new_tokens=5, cache_implementation="static", do_sample=False)
+        torch.testing.assert_close(out_static, out_dynamic)
 
 
 class InklingAudio2TextModelTester(ALMModelTester):

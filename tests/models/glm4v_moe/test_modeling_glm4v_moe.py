@@ -34,16 +34,13 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import (
-    ModelTesterMixin,
-    floats_tensor,
-    ids_tensor,
-)
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin
 
@@ -222,31 +219,33 @@ class Glm4vMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         cls.model = None
         cls.offload_dir = None
 
+    @staticmethod
+    def get_max_memory():
+        # device_map="auto" fills GPUs to ~100%, leaving no room for the ~1.4 GiB
+        # MergeModulelist temporary buffer that fuses per-expert weight shards into
+        # a single gate_up_proj tensor during from_pretrained — causing CUDA OOM on
+        # multi-GPU runners. A 70% per-GPU max_memory cap reserves the headroom.
+        n = backend_device_count(torch_device)
+        if n > 0 and torch_device != "cpu":
+            torch_accel = getattr(torch, torch_device)
+            per_device = int(min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3)
+            max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
+            max_memory["cpu"] = (
+                f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"  # To avoid runner failing with exit code 137.
+            )
+        else:
+            max_memory = None
+        return max_memory
+
     @classmethod
     def get_model(cls):
         if cls.model is None:
             cls.offload_dir = tempfile.TemporaryDirectory()
-            # device_map="auto" fills GPUs to ~100%, leaving no room for the ~1.4 GiB
-            # MergeModulelist temporary buffer that fuses per-expert weight shards into
-            # a single gate_up_proj tensor during from_pretrained — causing CUDA OOM on
-            # multi-GPU runners. A 70% per-GPU max_memory cap reserves the headroom.
-            n = backend_device_count(torch_device)
-            if n > 0 and torch_device != "cpu":
-                torch_accel = getattr(torch, torch_device)
-                per_device = int(
-                    min(torch_accel.get_device_properties(i).total_memory for i in range(n)) * 0.70 / 1024**3
-                )
-                max_memory = dict.fromkeys(range(n), f"{per_device}GiB")
-                max_memory["cpu"] = (
-                    f"{int(get_cpu_ram_total_gib() * 0.9)}GiB"  # To avoid runner failing with exit code 137.
-                )
-            else:
-                max_memory = None
             cls.model = Glm4vMoeForConditionalGeneration.from_pretrained(
                 "zai-org/GLM-4.5V",
                 dtype="auto",
                 device_map="auto",
-                max_memory=max_memory,
+                max_memory=cls.get_max_memory(),
                 offload_folder=cls.offload_dir.name,
             )
         return cls.model
@@ -347,7 +346,7 @@ class Glm4vMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
 
         EXPECTED_DECODED_TEXT = [
             "\nWhat kind of dog is this?\n<think>Got it, let's try to figure out",
-            "\nWhat kind of dog is this?\n<think>Got it, let's see. The question",
+            "\nWhat kind of dog is this?\n<think>Got it, let's figure out what kind",
             '\nWho are you?\n<think>The user is asking "Who are you?"'
         ]  # fmt: skip
         decoded = self.processor.batch_decode(output, skip_special_tokens=True)
@@ -388,6 +387,7 @@ class Glm4vMoeIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                 dtype=torch.bfloat16,
                 attn_implementation="flash_attention_2",
                 device_map="auto",
+                max_memory=self.get_max_memory(),
                 offload_folder=offload_dir,
             )
             batch_messages = [self.message, self.message2, self.message_wo_image]

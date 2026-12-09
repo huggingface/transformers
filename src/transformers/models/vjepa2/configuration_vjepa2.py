@@ -60,6 +60,7 @@ class VJEPA2Config(PreTrainedConfig):
     ```"""
 
     model_type = "vjepa2"
+    attribute_map = {"num_frames": "frames_per_clip"}
 
     patch_size: int | list[int] | tuple[int, int] = 16
     crop_size: int = 256
