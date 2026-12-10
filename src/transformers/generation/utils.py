@@ -1345,6 +1345,12 @@ class GenerationMixin(ContinuousMixin):
                     "Setting `assistant_ensemble_weight` requires candidate logits from the assistant model. "
                     "It is not supported with prompt lookup decoding."
                 )
+            input_only_token_ids = [
+                token_id
+                for modality in self.input_modalities
+                if modality not in self.output_modalities
+                and (token_id := getattr(self.config, f"{modality}_token_id", None)) is not None
+            ]
             candidate_generator = PromptLookupCandidateGenerator(
                 eos_token_id=generation_config._eos_token_tensor,
                 num_output_tokens=generation_config.prompt_lookup_num_tokens,
@@ -1352,6 +1358,7 @@ class GenerationMixin(ContinuousMixin):
                 max_length=generation_config.max_length,
                 logits_processor=logits_processor,
                 vocab_size=self.config.get_text_config().vocab_size,
+                input_only_token_ids=input_ids.new_tensor(input_only_token_ids) if input_only_token_ids else None,
             )
         elif generation_config.use_mtp:
             candidate_generator = MTPCandidateGenerator(
