@@ -4071,7 +4071,7 @@ class GenerationMixin(ContinuousMixin):
 
             # Record one recurrent state per candidate of this round, so that any of them can be rolled back (a prefill
             # without drafts needs none, and some candidate generators change the number of candidates between rounds)
-            # Note: we need the +1 to be able to correctly roll-back to the last prefill, or last "bonus" token if rejecting all candidates
+            # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
             cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1)
 
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain

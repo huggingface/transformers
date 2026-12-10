@@ -1435,6 +1435,7 @@ class MTPCandidateGenerator(CandidateGenerator):
 
         # Create the mtp cache and allow it to keep its past before we crop it
         self.mtp_cache = MtpCache(config=main_model.config.get_mtp_config())
+        # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
         self.mtp_cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens + 1)
 
         # Save those to know how to decode mtp tokens
@@ -1589,6 +1590,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
 
         # Prepare a cache for the assistant, and activate the past recording
         self.cache = DFlashCache(config=self.assistant_model.config)
+        # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
         self.cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens + 1)
 
         # Save those to allow logits manipulations
