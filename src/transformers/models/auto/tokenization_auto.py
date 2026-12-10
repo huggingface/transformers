@@ -265,6 +265,7 @@ TOKENIZER_MAPPING_NAMES = OrderedDict[str, str | None](
         ("nomic_bert", "BertTokenizer" if is_tokenizers_available() else None),
         ("nougat", "NougatTokenizer" if is_tokenizers_available() else None),
         ("nystromformer", "TokenizersBackend" if is_tokenizers_available() else None),
+        ("olmicro", "TokenizersBackend" if is_tokenizers_available() else None),
         ("olmo", "GPTNeoXTokenizer" if is_tokenizers_available() else None),
         ("olmo2", "TokenizersBackend" if is_tokenizers_available() else None),
         ("olmo3", "TokenizersBackend" if is_tokenizers_available() else None),
