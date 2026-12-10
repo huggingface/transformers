@@ -162,7 +162,6 @@ def conv1d_and_update_varlen(
 
     # If there is a cache, write the new states: the last state_len inputs of (old state ++ new tokens)
     if conv_state is not None and write_index is not None:
-
         # Position of each new state row in its sequence, negative when it comes from the old state. Both gathers clamp
         # their indices, and the out-of-range rows are discarded by the torch.where.
         new_state_positions = seq_lengths - state_len + state_positions  # [batch_size, state_len]
