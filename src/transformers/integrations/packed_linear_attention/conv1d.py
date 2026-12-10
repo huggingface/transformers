@@ -128,8 +128,8 @@ def conv1d_and_update_varlen(
         old_states = conv_state
 
     # Use token-major tensors, and fp32 weights (which means the conv will be accumulated in fp32).
-    hidden_states = hidden_states.t()  # [num_tokens, conv_dim]
-    weight = weight.t().float()  # [conv_kernel_size, conv_dim]
+    hidden_states = hidden_states.transpose(0, 1)  # [num_tokens, conv_dim]
+    weight = weight.transpose(0, 1).float()  # [conv_kernel_size, conv_dim]
     bias = bias.float() if bias is not None else None
 
     # Convolve the whole packed stream as if it were one sequence. The output is right for tokens that have at least
@@ -183,7 +183,7 @@ def conv1d_and_update_varlen(
         new_states = torch.where(is_new_token, from_new_tokens.to(old_states.dtype), from_old_state)
         conv_state.index_copy_(0, write_index, new_states.to(conv_state.dtype))
 
-    return output.t().to(dtype)
+    return output.transpose(0, 1).to(dtype)
 
 
 # TODO: add `kernels` mapping
@@ -238,7 +238,7 @@ def conv1d_and_update_decode(
     else:
         old_states = conv_state
     # Append the new token: [num_sequences, conv_dim, conv_kernel_size]
-    all_states = torch.cat([old_states, hidden_states.t()[:, :, None].to(old_states.dtype)], dim=-1)
+    all_states = torch.cat([old_states, hidden_states.transpose(0, 1)[:, :, None].to(old_states.dtype)], dim=-1)
 
     # If needed, write the new states back to the cache
     if conv_state is not None and write_index is not None:
@@ -248,4 +248,4 @@ def conv1d_and_update_decode(
     out = nn.functional.conv1d(all_states.to(weight.dtype), weight[:, None], bias, groups=conv_dim)[:, :, 0]
     out = ACT2FN[activation](out) if activation is not None else out
 
-    return out.t().to(hidden_states.dtype)
+    return out.transpose(0, 1).to(hidden_states.dtype)
