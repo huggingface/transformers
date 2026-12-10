@@ -26,7 +26,7 @@ from transformers.testing_utils import (
     torch_device,
 )
 
-from ...test_modeling_common import ids_tensor
+from ..._helpers import ids_tensor
 from ..bart.test_modeling_bart import BartStandaloneDecoderModelTester
 from ..bert.test_modeling_bert import BertModelTester
 from ..bert_generation.test_modeling_bert_generation import BertGenerationEncoderTester
@@ -561,7 +561,7 @@ class EncoderDecoderMixin:
 
         model = EncoderDecoderModel(encoder=encoder_model, decoder=decoder_model)
         model.to(torch_device)
-        model.gradient_checkpointing_enable()
+        model.activation_checkpointing_enable()
         model.train()
 
         model.config.decoder_start_token_id = 0

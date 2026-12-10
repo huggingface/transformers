@@ -24,7 +24,7 @@ import torch
 
 from ...configuration_utils import PreTrainedConfig
 from ...utils import is_psutil_available, is_torch_xpu_available
-from ...utils.logging import logging
+from ...utils.logging import get_logger, logging
 
 
 if is_psutil_available():
@@ -43,7 +43,7 @@ _NUMA_NODE_MEMTOTAL_PATTERN = re.compile(r"Node \d+ MemTotal:\s+(?P<size_kb>\d+)
 
 
 # We centralize the logger here to coordinate between logging and progress bar
-logger = logging.getLogger("ContinuousBatchingLogger")
+logger = get_logger("ContinuousBatchingLogger")
 # Add a handler to the logger to print the logs to the console. Only happens once thanks to setting propagate to False.
 if logger.propagate:
     handler = logging.StreamHandler()
@@ -89,19 +89,18 @@ def attn_mask_is_needed(config: PreTrainedConfig) -> bool:
     return config._attn_implementation in ["paged|eager", "sdpa"]
 
 
-def pad_to_interval(size: int, interval_size: int, max_value: int) -> int:
-    """Return the smallest multiple of (interval_size) >= (size), capped at (max_value)."""
-    if interval_size <= 0:
-        return max_value
-    padded = ceil(size / interval_size) * interval_size if size > 0 else interval_size
-    return min(padded, max_value)
-
-
 def pad_to_pow2(value: int, max_value: int, min_value: int = 0) -> int:
     """Return the smallest power of 2 >= (value), capped at (max_value). If a minimum value is provided, the value is at
     least padded to that value."""
     value = max(value, max(1, min_value))
     padded = 2 ** int(ceil(log2(value)))
+    return min(padded, max_value)
+
+
+def pad_to_pow4(value: int, max_value: int, min_value: int) -> int:
+    """Return the smallest power of 4 >= (value) and >= (min_value), capped at (max_value)."""
+    value = max(value, min_value, 1)
+    padded = 4 ** int(ceil(log2(value) / 2))
     return min(padded, max_value)
 
 
@@ -253,7 +252,10 @@ def get_available_accelerator_module() -> Any | None:
 def create_device_stream(device: torch.device) -> torch.cuda.Stream | None:
     """If the given device is available and supports streams, returns a new stream. Otherwise, returns None."""
     device_module = torch.get_device_module()
-    if torch.accelerator.is_available() and hasattr(device_module, "Stream"):
+    # MPS streams are broken in torch 2.15: `torch.mps.Stream` rejects `device`, and even without it the compute stream
+    # reads stale inputs because writes on the default stream aren't committed when switching streams. See #50395.
+    # TODO: gate this on the torch version once 2.16 is out and the fix is in place in torch
+    if device.type != "mps" and torch.accelerator.is_available() and hasattr(device_module, "Stream"):
         return device_module.Stream(device=device)
     return None
 
@@ -320,6 +322,40 @@ def memory_pool_context(mem_pool: Any) -> AbstractContextManager:
     """A context manager to use a specific memory pool for allocations. This function assumes that the current device
     supports memory pools."""
     return torch.get_device_module().use_mem_pool(mem_pool)
+
+
+def synchronize_device(device: torch.device) -> None:
+    """Blocks until all the work queued on the device, on any of its streams, is done. Does nothing on CPU."""
+    if device.type != "cpu":
+        torch.accelerator.synchronize(device)
+
+
+def pop_peak_memory(device: torch.device) -> tuple[int, int] | None:
+    """Returns the memory allocated on the device and its peak since the previous call, then restarts the peak tracking.
+    Returns None if the peak is not tracked, eg. on CPU or on MPS before torch 2.13."""
+    if device.type == "cpu":
+        return None
+    required = ("memory_allocated", "max_memory_allocated", "reset_peak_memory_stats")
+    module = torch.get_device_module(device)
+    accelerator = getattr(torch, "accelerator", None)
+
+    # Try the accelerator API first
+    if accelerator is not None and all(hasattr(accelerator, name) for name in (*required, "memory_stats")):
+        # The accelerator API exists for all devices, but raises if the device allocator does not track memory stats
+        try:
+            accelerator.memory_stats(device)
+            module = accelerator
+        except RuntimeError:
+            pass
+
+    # Module is now the device module or the accelerator module, exit if it does not track the peak
+    if not all(hasattr(module, name) for name in required):
+        return None
+
+    # Counters are updated on the host at each allocation and free, so there is no need to synchronize
+    allocated, peak = module.memory_allocated(device), module.max_memory_allocated(device)
+    module.reset_peak_memory_stats(device)
+    return allocated, peak
 
 
 # --------------------------------------------------- MEMORY UTILS --------------------------------------------------- #

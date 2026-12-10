@@ -21,7 +21,7 @@ from ...image_processing_backends import PilBackend
 from ...image_processing_utils import BatchFeature, get_size_dict
 from ...image_utils import ChannelDimension, ImageInput, SizeDict, get_image_size
 from ...processing_utils import ImagesKwargs, Unpack
-from ...utils import TensorType, auto_docstring, is_torch_available, requires_backends
+from ...utils import TensorType, auto_docstring, is_torch_available
 from ...utils.import_utils import requires
 
 
@@ -58,13 +58,11 @@ def torch_extract_patches(image_tensor, patch_height, patch_width):
         patch_width (int):
             The width of the patches to extract.
     """
-    patches = torch.nn.functional.unfold(image_tensor, (patch_height, patch_width), stride=(patch_height, patch_width))
-    patches = patches.reshape(image_tensor.size(0), image_tensor.size(1), patch_height, patch_width, -1)
-    patches = patches.permute(0, 4, 2, 3, 1).reshape(
-        image_tensor.size(0),
-        image_tensor.size(2) // patch_height,
-        image_tensor.size(3) // patch_width,
-        image_tensor.size(1) * patch_height * patch_width,
+    batch_size, channels, height, width = image_tensor.shape
+    rows, columns = height // patch_height, width // patch_width
+    patches = image_tensor.reshape(batch_size, channels, rows, patch_height, columns, patch_width)
+    patches = patches.permute(0, 2, 4, 3, 5, 1).reshape(
+        batch_size, rows, columns, channels * patch_height * patch_width
     )
     return patches
 
@@ -129,8 +127,6 @@ class Kosmos2_5ImageProcessorPil(PilBackend):
                 - rows (`int`): Number of patch rows.
                 - columns (`int`): Number of patch columns.
         """
-        requires_backends(self, ["torch"])
-
         # Convert to torch tensor
         image_tensor = torch.from_numpy(image).unsqueeze(0)  # Add batch dimension
 

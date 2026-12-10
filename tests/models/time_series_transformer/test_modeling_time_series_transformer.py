@@ -25,8 +25,9 @@ from transformers import is_torch_available
 from transformers.testing_utils import is_flaky, require_torch, slow, torch_device
 from transformers.utils import check_torch_load_is_safe
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -247,7 +248,7 @@ class TimeSeriesTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, unit
                     "future_observed_mask",
                     "decoder_attention_mask",
                     "encoder_outputs",
-                    "past_key_values",
+                    "cache",
                     "use_cache",
                     "kwargs",
                 ]
@@ -255,7 +256,7 @@ class TimeSeriesTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, unit
                 else [
                     "decoder_attention_mask",
                     "encoder_outputs",
-                    "past_key_values",
+                    "cache",
                     "use_cache",
                     "kwargs",
                 ]
@@ -306,8 +307,8 @@ class TimeSeriesTransformerModelTest(ModelTesterMixin, PipelineTesterMixin, unit
             if "last_hidden_state" in outputs:
                 correct_outlen += 1
 
-            if "past_key_values" in outputs:
-                correct_outlen += 1  # past_key_values have been returned
+            if "cache" in outputs:
+                correct_outlen += 1  # cache have been returned
 
             if "loss" in outputs:
                 correct_outlen += 1
