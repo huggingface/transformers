@@ -95,7 +95,13 @@ model.train()
 outputs = model(**inputs, labels=inputs["input_ids"], use_cache=False, skip_logits=True)
 outputs.loss.backward()
 assert outputs.logits is None
+loss_value = outputs.loss.detach()  # Keep only a detached value for logging.
+del outputs
 ```
+
+Repeated backward calls are supported, so precomputed head-gradient buffers remain allocated while the loss is
+referenced, even after backward. In custom training loops, release `outputs` and any other references to its
+loss before the next forward; keep only detached values or scalars for logging.
 
 This option supports the default loss with `logits_to_keep=0`. Tensor parallelism, quantized or adapter-wrapped
 output heads, and higher-order differentiation are not supported. It is opt-in on each forward call;
