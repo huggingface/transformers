@@ -4532,6 +4532,9 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
         config, _ = self.model_tester.prepare_config_and_inputs_for_common()
         if not hasattr(config, "kv_lora_rank") or not self.all_generative_model_classes:
             self.skipTest("Not a generative text model with KV latents")
+        model_classes = [c for c in self.all_generative_model_classes if c._supports_flash_attn]
+        if not model_classes:
+            self.skipTest("No generative model class supports flash attention")
 
         # Use the latent dims of the real model (instance, to resolve derived defaults)
         from transformers.integrations.latent_attention import _attention_supports_latents
@@ -4547,10 +4550,8 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
             with patch(gate, lambda *args, **kwargs: use_latents):
                 return model(input_ids[:, -2:], cache=cache).logits
 
-        for model_class in self.all_generative_model_classes:
+        for model_class in model_classes:
             with self.subTest(model_class.__name__):
-                if not model_class._supports_flash_attn:
-                    self.skipTest(f"{model_class.__name__} does not support flash attention")
                 model = model_class._from_config(config, attn_implementation=attn_implementation, dtype=torch.bfloat16)
                 model = model.to(torch_device).eval()
                 # Some layers with KV latents always expand them, like DSA layers
