@@ -103,7 +103,7 @@ def use_latents_for_attention(
           heads per key head, in tiles of 128)
         - no autograd, since the FA3 backward ignores `qv` and the FA4 one asserts
         - the weight of `kv_b_proj` itself: a plain linear layer in half precision, not offloaded (on the meta device)
-    This function is not cached because its args have a high variance, so the cache would have a low hit rate. The
+    NOTE: This function is not cached because its args have a high variance, so the cache would have a low hit rate. The
     expensive checks are performed in `_attention_supports_latents`, which is cached.
     """
     # Special case: if the implementation is vLLM's MLA, we never expand the latent and leave the choice to vLLM
