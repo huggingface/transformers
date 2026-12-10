@@ -39,7 +39,6 @@ class DbrxModelTester(CausalLMModelTester):
         "is_decoder": True,
         # Set DBRX's unusual params
         "clip_qkv": 8,
-        "clip_qkv": 8,
         "rope_parameters": {"rope_theta": 500000, "rope_type": "default"},
         "moe_jitter_eps": 0.0,
         "moe_loss_weight": 0.05,
