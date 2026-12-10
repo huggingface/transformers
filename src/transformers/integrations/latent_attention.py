@@ -96,7 +96,7 @@ def use_latents_for_attention(
     """
     Returns True if the given module should use latents (as in MLA) for flash attention instead of expanding them. The
     module should use latents if all these conditions are met:
-        - it is an MLA layer that can attend to its latents (`is_mla`, False for DSA layers)
+        - it is an MLA layer that can attend to its latents (`is_mla`, False for DSA layers for now)
         - it costs fewer FLOPs to use latents than expanding the latents (e.g. few queries for a lot of keys)
         - a compatible attention implementation, with appropriate dims: FA3 takes rotary dims up to 64 and latent ones
           from 256 to 512, FA4 only 64 and 512, with a number of heads that divides 128 (it packs at most 128 query
