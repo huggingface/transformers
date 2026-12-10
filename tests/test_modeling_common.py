@@ -3850,8 +3850,7 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
 
         torch.testing.assert_close(features(outputs), features(outputs_all))
         torch.testing.assert_close(features(outputs_first), features(outputs_all))
-        if outputs_first.hidden_states is not None:
-            self.assertIsNotNone(outputs_first.hidden_states[0], "The selected hidden state should be captured")
+        self.assertIsNotNone(outputs_first.hidden_states[0], "The selected hidden state should be captured")
 
         # Most models only capture hidden states when requested, so there is nothing to compare
         hidden_states = outputs.hidden_states
