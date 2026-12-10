@@ -3557,22 +3557,30 @@ class PreTrainedModel(
         )
 
         # Clean the folder from a previous save
+        weights_no_suffix = weights_name.replace(".bin", "").replace(".safetensors", "")
+        reg = re.compile(r"(.*?)-\d{5}-of-\d{5}")
+        # The plain weights file is loaded in preference to shards, so it (and a stale index
+        # for an unsharded save) must not survive a save that does not write them.
+        index_name = _add_variant(SAFE_WEIGHTS_INDEX_NAME, variant)
+        written_files = set(state_dict_split.filename_to_tensors)
+        if state_dict_split.is_sharded:
+            written_files.add(index_name)
+        stale_files = {weights_name, index_name} - written_files
+
         for filename in os.listdir(save_directory):
             full_filename = os.path.join(save_directory, filename)
             # If we have a shard file that is not going to be replaced, we delete it, but only from the main process
             # in distributed settings to avoid race conditions.
-            weights_no_suffix = weights_name.replace(".bin", "").replace(".safetensors", "")
-
-            # make sure that file to be deleted matches format of sharded file, e.g. pytorch_model-00001-of-00005
             filename_no_suffix = filename.replace(".bin", "").replace(".safetensors", "")
-            reg = re.compile(r"(.*?)-\d{5}-of-\d{5}")
 
             if (
-                filename.startswith(weights_no_suffix)
-                and os.path.isfile(full_filename)
-                and filename not in state_dict_split.filename_to_tensors
+                os.path.isfile(full_filename)
                 and save_on_this_rank
-                and reg.fullmatch(filename_no_suffix) is not None
+                and filename not in state_dict_split.filename_to_tensors
+                and (
+                    filename in stale_files
+                    or (filename.startswith(weights_no_suffix) and reg.fullmatch(filename_no_suffix) is not None)
+                )
             ):
                 os.remove(full_filename)
 
