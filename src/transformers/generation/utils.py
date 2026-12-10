@@ -4069,11 +4069,6 @@ class GenerationMixin(ContinuousMixin):
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 
-            # Record one recurrent state per candidate of this round, so that any of them can be rolled back (a prefill
-            # without drafts needs none, and some candidate generators change the number of candidates between rounds)
-            # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
-            cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1)
-
             # 2. Use the original model to obtain the next token logits given the candidate sequence. We obtain
             # `candidate_length + 1` relevant logits from this process: in the event that all candidates are correct,
             # we use this forward pass to also pick the subsequent logits in the original model.
@@ -4098,6 +4093,10 @@ class GenerationMixin(ContinuousMixin):
 
             if "logits_to_keep" in model_inputs:
                 model_inputs["logits_to_keep"] = candidate_length + 1
+            # Reset the number of states to keep in the cache before the forward as some candidate generator may draft a different
+            # number of tokens each iteration
+            # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
+            cache.activate_past_recording(recurrent_states_to_keep=candidate_length + 1 if candidate_length > 0 else 0)
 
             # We usually need to force returning hidden_states and some others if the candidate_generator requires the model's outputs
             if candidate_generator.requires_model_outputs:
