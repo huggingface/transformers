@@ -29,6 +29,7 @@ from transformers import (
 from transformers.testing_utils import (
     Expectations,
     cleanup,
+    require_flash_attn,
     require_torch,
     require_torch_accelerator,
     require_torch_multi_gpu,
@@ -36,10 +37,12 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
 from ...generation.test_utils import GenerationTesterMixin
+from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -138,48 +141,42 @@ class Gemma4UnifiedTextModelTest(CausalLMModelTest, unittest.TestCase):
             super().flash_attn_inference_equivalence(attn_implementation, padding_side, atol, rtol)
 
 
-class Gemma4UnifiedAudio2TextModelTester:
-    def __init__(
-        self,
-        parent,
-        image_token_id=4,
-        boi_token_id=5,
-        eoi_token_id=6,
-        audio_token_id=7,
-        boa_token_id=8,
-        eoa_token_index=9,
-        video_token_id=10,
-        seq_length=50,
-        audio_seq_length=50,
-        audio_num_channels=32,
-        is_training=True,
-        audio_config={"audio_embed_dim": 32},
-    ):
+class Gemma4UnifiedAudio2TextModelTester(ModelTesterConfigMixin):
+    defaults = {}
+
+    small_config_overrides = {
+        "image_token_id": 4,
+        "boi_token_id": 5,
+        "eoi_token_id": 6,
+        "audio_token_id": 7,
+        "boa_token_id": 8,
+        "eoa_token_index": 9,
+        "video_token_id": 10,
+        "seq_length": 50,
+        "audio_seq_length": 50,
+        "audio_num_channels": 32,
+        "is_training": True,
+        "audio_config": {"audio_embed_dim": 32},
+        "batch_size": 3,
+    }
+
+    def __init__(self, parent, **kwargs):
         self.parent = parent
-        self.image_token_id = image_token_id
-        self.boi_token_id = boi_token_id
-        self.eoi_token_id = eoi_token_id
-        self.audio_token_id = audio_token_id
-        self.boa_token_id = boa_token_id
-        self.eoa_token_index = eoa_token_index
-        self.video_token_id = video_token_id
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
         self.llm_tester = Gemma4UnifiedTextModelTester(self.parent)
         self.llm_tester.use_bidirectional_attention = None
         self.text_config = self.llm_tester.get_config()
-        self.audio_config = audio_config
-        self.seq_length = seq_length
-        self.audio_seq_length = audio_seq_length
-        self.audio_num_channels = audio_num_channels
-        self.pad_token_id = self.text_config.pad_token_id
 
-        self.num_hidden_layers = self.text_config.num_hidden_layers
-        self.vocab_size = self.text_config.vocab_size
-        self.hidden_size = self.text_config.hidden_size
-        self.num_attention_heads = self.text_config.num_attention_heads
-        self.is_training = is_training
-
-        self.batch_size = 3
-        self.encoder_seq_length = seq_length
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        # mirror the text model tester's sizes
+        text_values = Gemma4UnifiedTextModelTester.get_small_config_defaults()
+        for key in ("pad_token_id", "num_hidden_layers", "vocab_size", "hidden_size", "num_attention_heads"):
+            values[key] = text_values[key]
+        values["encoder_seq_length"] = values["seq_length"]
+        return values
 
     def get_config(self):
         return Gemma4UnifiedConfig(
@@ -227,6 +224,8 @@ class Gemma4UnifiedAudio2TextModelTester:
 
 @require_torch
 class Gemma4UnifiedAudio2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+    model_tester_class = Gemma4UnifiedAudio2TextModelTester
+
     all_model_classes = (Gemma4UnifiedModel, Gemma4UnifiedForConditionalGeneration) if is_torch_available() else ()
     all_generative_model_classes = (Gemma4UnifiedForConditionalGeneration,) if is_torch_available() else ()
     test_resize_embeddings = False
@@ -273,19 +272,20 @@ class Gemma4UnifiedAudio2TextModelTest(ModelTesterMixin, GenerationTesterMixin, 
         pass
 
 
-class Gemma4UnifiedVision2TextModelTester:
-    def __init__(
-        self,
-        parent,
-        mm_tokens_per_image=2,
-        image_token_id=4,
-        video_token_id=7,
-        audio_token_id=8,
-        boi_token_id=5,
-        eoi_token_id=6,
-        seq_length=25,
-        is_training=True,
-        vision_config={
+class Gemma4UnifiedVision2TextModelTester(ModelTesterConfigMixin):
+    defaults = {}
+
+    small_config_overrides = {
+        "mm_tokens_per_image": 2,
+        # `image_token_id` is set to 0 to pass "resize_embeddings" test, do not modify
+        "image_token_id": 4,
+        "video_token_id": 7,
+        "audio_token_id": 8,
+        "boi_token_id": 5,
+        "eoi_token_id": 6,
+        "seq_length": 25,
+        "is_training": True,
+        "vision_config": {
             "use_labels": True,
             "mm_embed_dim": 64,
             "output_proj_dims": 64,
@@ -296,31 +296,27 @@ class Gemma4UnifiedVision2TextModelTester:
             "initializer_range": 0.02,
             "pooling_kernel_size": 2,
         },
-    ):
+        "batch_size": 3,
+    }
+
+    def __init__(self, parent, **kwargs):
         self.parent = parent
-        # `image_token_id` is set to 0 to pass "resize_embeddings" test, do not modify
-        self.mm_tokens_per_image = mm_tokens_per_image
-        self.image_token_id = image_token_id
-        self.video_token_id = video_token_id
-        self.audio_token_id = audio_token_id
-        self.boi_token_id = boi_token_id
-        self.eoi_token_id = eoi_token_id
+        for key, value in self.get_small_config_defaults(**kwargs).items():
+            setattr(self, key, value)
         self.llm_tester = Gemma4UnifiedTextModelTester(self.parent)
         self.text_config = self.llm_tester.get_config()
-        self.vision_config = vision_config
-        self.seq_length = seq_length
-        self.pad_token_id = self.text_config.pad_token_id
 
-        self.num_hidden_layers = self.text_config.num_hidden_layers
-        self.vocab_size = self.text_config.vocab_size
-        self.hidden_size = self.text_config.hidden_size
-        self.num_attention_heads = self.text_config.num_attention_heads
-        self.is_training = is_training
-
-        self.batch_size = 3
-        self.num_channels = vision_config["num_channels"]
-        self.image_size = vision_config["image_size"]
-        self.encoder_seq_length = seq_length
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        # mirror the text model tester's sizes
+        text_values = Gemma4UnifiedTextModelTester.get_small_config_defaults()
+        for key in ("pad_token_id", "num_hidden_layers", "vocab_size", "hidden_size", "num_attention_heads"):
+            values[key] = text_values[key]
+        values["encoder_seq_length"] = values["seq_length"]
+        values["num_channels"] = values["vision_config"]["num_channels"]
+        values["image_size"] = values["vision_config"]["image_size"]
+        return values
 
     def get_config(self):
         return Gemma4UnifiedConfig(
@@ -383,6 +379,8 @@ class Gemma4UnifiedVision2TextModelTester:
 
 @require_torch
 class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.TestCase):
+    model_tester_class = Gemma4UnifiedVision2TextModelTester
+
     all_model_classes = (Gemma4UnifiedModel, Gemma4UnifiedForConditionalGeneration) if is_torch_available() else ()
     all_generative_model_classes = (Gemma4UnifiedForConditionalGeneration,) if is_torch_available() else ()
     additional_model_inputs = ["mm_token_type_ids"]
@@ -392,6 +390,26 @@ class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin,
         self.model_tester = Gemma4UnifiedVision2TextModelTester(self)
         self.config_tester = ConfigTester(self, config_class=Gemma4UnifiedConfig, hidden_size=37)
         self.skip_mm_output_format()
+        self.skip_flash_attn_tests()
+
+    def skip_flash_attn_tests(self):
+        skippable_tests = [
+            "test_eager_matches_fa2_generate",
+            "test_eager_matches_fa3_generate",
+            "test_eager_matches_fa4_generate",
+            "test_flash_attention_2_continue_generate_with_position_ids",
+            "test_flash_attn_2_fp32_ln",
+            "test_flash_attn_2_from_config",
+            "test_flash_attn_3_from_config",
+            "test_flash_attn_4_from_config",
+            "test_flash_attn_2_inference_equivalence",
+            "test_flash_attn_3_inference_equivalence",
+            "test_flash_attn_4_inference_equivalence",
+            "test_flash_attn_kernels_inference_equivalence",
+        ]
+        for test in skippable_tests:
+            if self._testMethodName.startswith(test):
+                self.skipTest(reason="Flash Attention is refused with `use_bidirectional_attention='vision'`")
 
     def skip_mm_output_format(self):
         # This test doesn't have any audio/videos in input
@@ -450,6 +468,21 @@ class Gemma4UnifiedVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin,
     @unittest.skip("We use vision based masks that use `block_sequence_ids` which force mask materialization")
     def test_sdpa_can_dispatch_on_flash(self):
         pass
+
+    @require_flash_attn
+    @require_torch_accelerator
+    @pytest.mark.flash_attn_test
+    def test_flash_attention_on_language_model_without_images(self):
+        # Without images there is no bidirectional mask to drop, so Flash Attention can run the language model
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        input_ids = inputs_dict["input_ids"].to(torch_device)
+        input_ids[input_ids == config.image_token_id] = self.model_tester.pad_token_id
+        model = Gemma4UnifiedForConditionalGeneration(config).to(torch_device, dtype=torch.bfloat16).eval()
+        with torch.no_grad():
+            expected = model(input_ids=input_ids).logits
+            model.get_decoder().set_attn_implementation("flash_attention_2")
+            output = model(input_ids=input_ids).logits
+        torch.testing.assert_close(output, expected, atol=4e-2, rtol=4e-2)
 
 
 @slow

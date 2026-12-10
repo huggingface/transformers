@@ -68,9 +68,6 @@ class HYV4Config(PreTrainedConfig):
         "layers.*.self_attn.gate_proj": "colwise",
         "layers.*.self_attn.sinks": "colwise",
         "layers.*.self_attn": "local_params",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -155,6 +152,10 @@ class HYV4Config(PreTrainedConfig):
             ]
 
         super().__post_init__(**kwargs)
+
+    @property
+    def index_group_size(self) -> int:
+        return 1
 
 
 __all__ = ["HYV4Config"]

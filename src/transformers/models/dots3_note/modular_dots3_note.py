@@ -28,11 +28,18 @@ from ...audio_utils import make_list_of_audio
 from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...feature_extraction_utils import BatchFeature
-from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_sliding_window_causal_mask
+from ...masking_utils import (
+    build_attention_mask_from_topk,
+    create_bidirectional_mask,
+    create_causal_mask,
+    create_compression_mask,
+    create_sliding_window_causal_mask,
+)
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
-    MoeCausalLMOutputWithPast,
     MoeModelOutputWithPast,
+    MultimodalMoeBaseModelOutputWithPast,
+    MultimodalMoeCausalLMOutputWithPast,
 )
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
 from ...processing_utils import ProcessingKwargs, ProcessorMixin, Unpack
@@ -69,16 +76,17 @@ from ..diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaTextRotaryE
 from ..evolla.modeling_evolla import EvollaFeedForward
 from ..glm_image.modeling_glm_image import GlmImageVisionPatchEmbed
 from ..glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaIndexer, apply_rotary_pos_emb_interleave
-from ..glm_ocr.modeling_glm_ocr import GlmOcrVisionAttention, GlmOcrVisionRotaryEmbedding
+from ..glm_ocr.modeling_glm_ocr import GlmOcrVisionAttention
 from ..glmasr.configuration_glmasr import GlmAsrEncoderConfig
+from ..gpt_neox.modeling_gpt_neox import GPTNeoXRotaryEmbedding
 from ..hy_v3.modeling_hy_v3 import HYV3TopKRouter
 from ..inkling.modeling_inkling import InklingModel
 from ..llama.modeling_llama import LlamaMLP
 from ..mimo_v2_flash.modeling_mimo_v2_flash import MiMoV2FlashMoE
 from ..nemotron.modeling_nemotron import NemotronAttention
 from ..nemotron_asr_streaming.modeling_nemotron_asr_streaming import _mask_subsampled_frames
-from ..phi.modeling_phi import PhiRotaryEmbedding
 from ..phi3.modeling_phi3 import Phi3DecoderLayer, Phi3MLP, Phi3PreTrainedModel
+from ..qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLVisionRotaryEmbedding
 from ..qwen2_vl.modeling_qwen2_vl import (
     PatchMerger,
     Qwen2VisionTransformerPretrainedModel,
@@ -112,11 +120,6 @@ class Dots3NoteVisionConfig(VideoLlama3VisionConfig):
 
     model_type = "dots3_note_vision_encoder"
     layer_norm_eps = AttributeError()
-    base_model_tp_plan = {
-        "blocks.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "blocks.*.mlp.experts.down_proj": "rowwise",
-        "blocks.*.mlp.experts": "moe_tp_experts",
-    }
     base_model_ep_plan = {
         "blocks.*.mlp.experts.gate_up_proj": "grouped_gemm",
         "blocks.*.mlp.experts.down_proj": "grouped_gemm",
@@ -271,9 +274,6 @@ class Dots3NoteTextConfig(DeepseekV32Config):
         "layers.*.self_attn.kv_b_proj": "colwise",
         "layers.*.self_attn.g_proj": "colwise",
         "layers.*.self_attn.o_proj": "rowwise",
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
         "layers.*.mlp.shared_experts.gate_proj": "colwise",
         "layers.*.mlp.shared_experts.up_proj": "colwise",
         "layers.*.mlp.shared_experts.down_proj": "rowwise",
@@ -532,28 +532,23 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
         query_states = torch.cat((q_pass, q_rot), dim=-1)
         key_states, value_states = self.expand_kv(k_pass, k_rot)
 
-        sparse_indices = None
+        topk_indices = None
         if self.indexer is not None:
             topk_indices = self.indexer(
-                hidden_states,
-                q_resid,
-                position_embeddings,
-                attention_mask[:, 0],
-                position_ids=None,  # Unused backward-compatibility argument in the shared indexer.
+                hidden_states=hidden_states,
+                q_resid=q_resid,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
                 cache=cache,
+                **kwargs,
             )
-            if self.config._attn_implementation in ("eager", "sdpa"):
-                index_mask = (
-                    topk_indices.new_ones((batch_size, seq_length, key_states.shape[-2]), dtype=torch.bool)
-                    .scatter(-1, topk_indices.long(), False)
-                    .unsqueeze(1)
-                )
-                if attention_mask.dtype == torch.bool:
-                    attention_mask = attention_mask & ~index_mask
-                else:
-                    attention_mask = attention_mask.masked_fill(index_mask, torch.finfo(hidden_states.dtype).min)
-            else:
-                sparse_indices = topk_indices
+
+            attention_mask = build_attention_mask_from_topk(
+                self.config,
+                topk_indices=topk_indices,
+                query_states=query_states,
+                kv_length=key_states.shape[2],
+            )
 
         attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -567,7 +562,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
             dropout=self.attention_dropout if self.training else 0.0,
             scaling=self.scaling,
             sliding_window=self.sliding_window,
-            indices=sparse_indices,
+            indices=topk_indices,
             **kwargs,
         )
 
@@ -666,7 +661,7 @@ class Dots3NoteTextModel(Dots3NotePreTrainedModel, DeepseekV32Model):
             mask_functions = {
                 "full_attention": lambda: create_causal_mask(**mask_kwargs),
                 "sliding_attention": lambda: create_sliding_window_causal_mask(**mask_kwargs),
-                "indexed_attention": lambda: create_causal_mask(**mask_kwargs, allow_is_causal_skip=False),
+                "indexed_attention": lambda: create_compression_mask(**mask_kwargs, **kwargs),
             }
             causal_masks = {layer_type: mask_functions[layer_type]() for layer_type in set(self.config.layer_types)}
 
@@ -712,7 +707,7 @@ class Dots3NoteForCausalLM(Dots3NotePreTrainedModel, DeepseekV32ForCausalLM):
 
 
 # Audio encoder and adapter
-class Dots3NoteAudioRotaryEmbedding(PhiRotaryEmbedding):
+class Dots3NoteAudioRotaryEmbedding(GPTNeoXRotaryEmbedding):
     pass
 
 
@@ -796,7 +791,7 @@ class Dots3NoteAudioModel(Dots3NoteAudioPreTrainedModel):
     def __init__(self, config: Dots3NoteAudioConfig):
         super().__init__(config)
         self.conv_stem = Dots3NoteAudioConvStem(config)
-        self.rotary_embedding = Dots3NoteAudioRotaryEmbedding(config)
+        self.rotary_emb = Dots3NoteAudioRotaryEmbedding(config)
         self.layers = nn.ModuleList([Dots3NoteAudioLayer(config) for _ in range(config.num_hidden_layers)])
         self.layer_norm = Dots3NoteRMSNorm(config.hidden_size)
         self.adapter = Dots3NoteAudioAdapter(config)
@@ -820,7 +815,7 @@ class Dots3NoteAudioModel(Dots3NoteAudioPreTrainedModel):
             raise ValueError("input_features and chunk_sample_lengths must contain the same number of audio chunks")
         inputs_embeds, padding_mask = self.conv_stem(input_features, chunk_sample_lengths)
         position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device)[None, :]
-        position_embeddings = self.rotary_embedding(inputs_embeds, position_ids)
+        position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
         hidden_states = F.dropout(inputs_embeds, p=self.dropout, training=self.training)
         attention_mask = create_bidirectional_mask(self.config, hidden_states, padding_mask)
         for layer in self.layers:
@@ -846,7 +841,7 @@ class Dots3NoteAudioAdapter(EvollaFeedForward):
 
 
 # Vision encoder and adapter
-class Dots3NoteVisionRotaryEmbedding(GlmOcrVisionRotaryEmbedding):
+class Dots3NoteVisionRotaryEmbedding(Qwen2_5_VLVisionRotaryEmbedding):
     pass
 
 
@@ -883,7 +878,7 @@ class Dots3NoteVisionMoE(MiMoV2FlashMoE):
         layer_config = config.per_layer_config[layer_idx]
         self.experts = Dots3NoteExperts(layer_config)
         self.gate = Dots3NoteVisionTopKRouter(layer_config)
-        self.e_score_correction_bias = nn.Buffer(torch.zeros(layer_config.num_local_experts))
+        self.e_score_correction_bias = nn.Buffer(torch.zeros(layer_config.num_local_experts, dtype=torch.float32))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         super().forward(hidden_states)
@@ -921,7 +916,7 @@ class Dots3NoteVisionPreTrainedModel(Qwen2VLPreTrainedModel):
     main_input_name = "pixel_values"
     input_modalities = ("image", "video")
     _no_split_modules = ["Dots3NoteVisionBlock"]
-    _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+    _keep_in_fp32_modules_strict = ["e_score_correction_bias", "gate.weight"]
 
     def _init_weights(self, module: nn.Module):
         PreTrainedModel._init_weights(self, module)
@@ -968,7 +963,7 @@ class Dots3NoteVisionModel(Dots3NoteVisionPreTrainedModel, Qwen2VisionTransforme
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size, kwargs=kwargs)
         cu_seqlens, max_seqlen = get_vision_attention_seqlens(grid_thw, self.config, kwargs=kwargs)
         hidden_states = self.patch_embed(pixel_values)
-        position_embeddings = self.rotary_pos_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         for block in self.blocks:
             hidden_states = block(
@@ -1065,7 +1060,7 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, InklingModel):
         chunk_sample_lengths: torch.Tensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs,
-    ) -> MoeModelOutputWithPast | tuple:
+    ) -> MultimodalMoeBaseModelOutputWithPast | tuple:
         r"""
         chunk_sample_lengths (`torch.Tensor`, *optional*):
             Waveform sample count for each audio feature chunk.
@@ -1110,12 +1105,15 @@ class Dots3NoteModel(Dots3NotePreTrainedModel, InklingModel):
             )
             inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_embeddings.to(inputs_embeds))
 
-        return self.language_model(
+        outputs = self.language_model(
             attention_mask=attention_mask,
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
             **kwargs,
+        )
+        return MultimodalMoeBaseModelOutputWithPast(
+            **outputs, image_outputs=mm_encoder_outputs.get("image"), video_outputs=mm_encoder_outputs.get("video")
         )
 
 
@@ -1192,7 +1190,7 @@ class Dots3NoteForConditionalGeneration(Dots3NotePreTrainedModel, VoxtralForCond
         chunk_sample_lengths: torch.Tensor | None = None,
         mm_encoder_outputs: dict[str, BaseModelOutputWithPooling] | None = None,
         **kwargs: Unpack[TransformersKwargs],
-    ) -> MoeCausalLMOutputWithPast:
+    ) -> MultimodalMoeCausalLMOutputWithPast:
         r"""
         chunk_sample_lengths (`torch.Tensor`, *optional*):
             Number of waveform samples in each audio chunk.
@@ -1224,12 +1222,13 @@ class Dots3NoteForConditionalGeneration(Dots3NotePreTrainedModel, VoxtralForCond
                 logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size, **kwargs
             )
 
-        return MoeCausalLMOutputWithPast(
+        return MultimodalMoeCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
+            image_outputs=outputs.image_outputs,
             router_logits=outputs.router_logits,
         )
 

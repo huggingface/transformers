@@ -27,7 +27,8 @@ from ...utils.deprecation import deprecate_kwarg
 from ...utils.generic import merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from ..mixtral.modeling_mixtral import MixtralModel, MixtralPreTrainedModel
-from ..olmo2.modeling_olmo2 import Olmo2Attention, Olmo2RMSNorm, Olmo2RotaryEmbedding
+from ..olmo.modeling_olmo import OlmoRotaryEmbedding
+from ..olmo2.modeling_olmo2 import Olmo2Attention, Olmo2RMSNorm
 from ..olmoe.modeling_olmoe import (
     OlmoeDecoderLayer,
     OlmoeForCausalLM,
@@ -64,9 +65,6 @@ class FlexOlmoConfig(PreTrainedConfig):
         "layers.*.self_attn.k_proj": "colwise_gather_output",  # we need to replicate here due to the added norm on q and k
         "layers.*.self_attn.v_proj": "colwise_gather_output",  # we need to replicate here due to the added norm on q and k
         "layers.*.self_attn.o_proj": "rowwise_split_input",  # input is replicated due to the added norm on q and k
-        "layers.*.mlp.experts.gate_up_proj": "packed_colwise",
-        "layers.*.mlp.experts.down_proj": "rowwise",
-        "layers.*.mlp.experts": "moe_tp_experts",
     }
     base_model_pp_plan = {
         "embed_tokens": (["input_ids"], ["inputs_embeds"]),
@@ -116,7 +114,7 @@ class FlexOlmoRMSNorm(Olmo2RMSNorm):
 
 # FlexOlmo RMS norm reuses Olmo2 RMS norm, so that the output cos and sin are returned
 # as float32 rather than the input type.
-class FlexOlmoRotaryEmbedding(Olmo2RotaryEmbedding):
+class FlexOlmoRotaryEmbedding(OlmoRotaryEmbedding):
     pass
 
 

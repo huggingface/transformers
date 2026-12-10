@@ -52,6 +52,8 @@ SPECIAL_CASES_TO_ALLOW = {
     "Glm5NextTextConfig": ["head_dim"],
     # Kept as a config field, the ViT-style attention has no output dropout
     "RadioConfig": ["hidden_dropout_prob"],
+    # Kept for BC, the old `rotary_dim` clamp it fed was a no-op for every published checkpoint
+    "CodeGenConfig": ["n_ctx"],
     # EP related refactor that also relies on correct naming for FP8/4 conventions
     "DeepseekV3Config": ["n_routed_experts"],
     "Glm4MoeConfig": ["n_routed_experts"],
@@ -87,6 +89,7 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     "OpenAIPrivacyFilterConfig": ["classifier_dropout", "router_aux_loss_coef"],
     "Qwen4ExpTextConfig": ["split_ngram_parts"],  # Used by Concatenate during checkpoint conversion
+    "Qwen4MoeTextConfig": ["split_ngram_parts", "mtp_layer_types"],  # Used by Concatenate during checkpoint conversion
     "NougatConfig": ["decoder", "encoder"],
     "PI0Config": ["vlm_projection_dim"],
     "EuroBertConfig": ["is_causal"],  # not used directly, allows causal-bidirectional switch
@@ -154,6 +157,7 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     # Consumed by config logic: `mlp_ratio` sets `intermediate_size`.
     "Inkling2VisionConfig": ["mlp_ratio"],
+    "Inkling2LoopTextConfig": ["hidden_act"],
     "FalconMambaConfig": ["expand"],
     "FSMTConfig": ["langs", "common_kwargs", "early_stopping", "length_penalty", "max_length", "num_beams"],
     "GPTNeoConfig": ["attention_types"],
@@ -215,6 +219,10 @@ SPECIAL_CASES_TO_ALLOW = {
         "temporal_patch_size",
     ],
     "Cohere2MoeConfig": ["rope_scaling", "sliding_window_pattern"],
+    "ErgoConfig": [
+        "global_attention_every_n_layers",  # used to derive layer_types
+        "num_dense_blocks",  # used to derive mlp_layer_types
+    ],
     "CsmConfig": ["tie_codebooks_embeddings"],
     "DeepseekV2Config": ["norm_topk_prob"],
     "DeepseekV4Config": [
@@ -326,6 +334,7 @@ SPECIAL_CASES_TO_ALLOW = {
     "GlmgaConfig": ["vision_config"],
     # Use the Llama implementation, which the auto mappings point to
     "InternLM3Config": True,
+    "ExaoneConfig": True,
     "IQuestCoderConfig": True,
     "Sapiens2Config": [
         "num_first_full_attention_layers",  # builder attr consumed in __post_init__ to compute num_key_value_heads_per_layer
@@ -335,7 +344,32 @@ SPECIAL_CASES_TO_ALLOW = {
     ],
     # Consumed by cache_utils to select indexed-attention cache layers.
     "HYV4VLTextConfig": ["layer_types"],
+    # Geometry metadata, variables used by channel-layout properties, and loss settings read by `loss_weathernext2`.
+    "WeatherNext2Config": [
+        "attention_k_hop",
+        "loss_weights",
+        "vars_with_nan_targets",
+        "ball_query_radius_fraction",
+        "mesh_splits",
+        "atmospheric_variables",
+        "forcing_variables",
+        "global_variables",
+        "input_variables",
+        "num_input_timesteps",
+        "pressure_levels",
+        "static_variables",
+        "target_variables",
+        "time_step_hours",
+    ],
     "UnlimitedOcrTextConfig": ["sliding_window"],  # only used for cache init
+    # Use the DeepseekV3 implementation, which the auto mappings point to
+    "SarvamMLAConfig": True,
+    # Use the GLM-4-MoE implementation, which the auto mappings point to
+    "SarvamMoEConfig": True,
+    "Param2MoeConfig": True,
+    "BailingMoeConfig": True,
+    # Read by `generation_molmo3.py` (grounding head decoding), which this check does not scan
+    "Molmo3Config": ["seg_mask_id"],
 }
 
 # Common and important attributes, even if they do not always appear in the modeling files (can be a regex pattern)
