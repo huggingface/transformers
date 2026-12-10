@@ -18,7 +18,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 from huggingface_hub.dataclasses import strict
 
 from ...configuration_utils import PreTrainedConfig
@@ -29,17 +28,22 @@ from ...utils import auto_docstring
 @strict
 class ExaoneMoeConfig(PreTrainedConfig):
     r"""
+    sliding_window (`int`, *optional*, defaults to 4096):
+        Sliding window attention window size. K-EXAONE 2.0 Hub configs give one window per layer in a
+        `sliding_windows` list (`0` for global attention layers) instead: the most common window becomes
+        `sliding_window` and the others are set per layer with `per_layer_config`.
     sliding_window_pattern (`str`, *optional*, defaults to 4):
         The pattern to use for sliding window attention. Can be one of:
             - `None`: No sliding window attention is used
-            - `int`: Every `sliding_window` layers, use global attention, else use local attention.
+            - `int`: Every `sliding_window_pattern` layers, use global attention, else use local attention.
             - `str`: A sequence of "L" (local attention) and "G" (global attention) characters that defines the
-                attention pattern. The pattern starts from layer 0 and repeats every `sliding_window` layers. The
-                final layer always uses global attention regardless of the pattern.
-        For instance, sliding_window_pattern="LLLG" same as sliding_window=4, which means:
+                attention pattern. The pattern starts from layer 0 and repeats every `len(sliding_window_pattern)`
+                layers. The final layer always uses global attention regardless of the pattern.
+        For instance, sliding_window_pattern="LLLG" is the same as sliding_window_pattern=4, which means:
             - Layer 0, 1, 2: local attention,
             - Layer 3: global attention,
             ...(repeated)
+        Ignored when `layer_types` is given.
     mlp_layer_types (`list`, *optional*):
         MLP pattern for each layer. Prioritized over `first_k_dense_replace`.
     first_k_dense_replace (`int`, *optional*, defaults to 1):
@@ -47,9 +51,11 @@ class ExaoneMoeConfig(PreTrainedConfig):
                                                     \--k dense layers--/
     n_group (`int`, *optional*, defaults to 1):
         Number of groups for routed experts.
-    swiglu_limit (`float`, *optional*):
+    swiglu_limit (`float`, *optional*, defaults to `inf`):
         Bound that the SwiGLU gate (from above) and up projections (from both sides) are clamped to before the
-        activation. `None` means no clamping. Like `sliding_window`, it can be set per layer with `per_layer_config`.
+        activation, in the dense MLPs, shared experts and routed experts alike. The default `inf` means no clamping.
+        K-EXAONE 2.0 Hub configs give one limit per layer in a `swiglu_limits` list (`0` for no clamping), which is
+        set per layer with `per_layer_config`.
 
     Example:
 
@@ -121,7 +127,7 @@ class ExaoneMoeConfig(PreTrainedConfig):
     routed_scaling_factor: float = 2.5
     n_group: int = 1
     topk_group: int = 1
-    swiglu_limit: float | None = None
+    swiglu_limit: float = float("inf")
 
     def __post_init__(self, **kwargs):
         if self.mlp_layer_types is None:
@@ -140,16 +146,19 @@ class ExaoneMoeConfig(PreTrainedConfig):
 
         per_layer_config = {}
         if sliding_windows is not None:
+            # The most common window becomes the global one, the others are per-layer overrides
             windows = [window for window in sliding_windows if window]
-            if windows:
-                self.sliding_window = max(set(windows), key=windows.count)
+            self.sliding_window = max(set(windows), key=windows.count)
+
             for layer_idx, window in enumerate(sliding_windows):
                 if window and window != self.sliding_window:
                     per_layer_config.setdefault(layer_idx, {})["sliding_window"] = window
+
         if swiglu_limits is not None:
             for layer_idx, limit in enumerate(swiglu_limits):
                 if limit:
                     per_layer_config.setdefault(layer_idx, {})["swiglu_limit"] = limit
+
         if per_layer_config:
             kwargs.setdefault("per_layer_config", per_layer_config)
         if self.sliding_window is None:

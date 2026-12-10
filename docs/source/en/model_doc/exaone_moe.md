@@ -59,6 +59,33 @@ All model weights including quantized version are available at [Huggingface Coll
 - Context Length: 262,144 tokens
 - Knowledge Cutoff: Dec 2024 (2024/12)
 
+### Model Configuration of K-EXAONE 2.0
+
+[K-EXAONE 2.0](https://huggingface.co/collections/LGAI-EXAONE/k-exaone-20) uses the same architecture with two per-layer
+settings. The Hub configs store them as the `sliding_windows` and `swiglu_limits` lists, which [`ExaoneMoeConfig`] turns
+into `per_layer_config` overrides when it loads.
+
+- Number of Parameters: 750B in total and 37B activated
+- Hidden Dimension: 6,144
+- Number of Layers: 78 Main layers + 1 MTP layer
+  - 58 Sliding window attention layers + 20 Global attention layers
+- Sliding Window Attention
+  - Number of Attention Heads: 64 Q-heads and 8 KV-heads
+  - Head Dimension: 128 for both Q/KV
+  - Sliding Window Size: 128 (4,096 for one layer)
+- Global Attention
+  - Number of Attention Heads: 64 Q-heads and 8 KV-heads
+  - Head Dimension: 128 for both Q/KV
+  - No Rotary Positional Embedding Used (NoPE)
+- Mixture of Experts:
+  - Number of Experts: 256
+  - Number of Activated Experts: 8
+  - Number of Shared Experts: 1
+  - MoE Intermediate Size: 2,048
+  - Clamped SwiGLU: the gate (from above) and up (both sides) projections are clamped to 7.0 in 16 layers
+- Vocab Size: 153,600
+- Context Length: 262,144 tokens
+
 ## Usage Tips
 
 ### Reasoning mode
