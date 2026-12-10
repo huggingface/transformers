@@ -28,6 +28,30 @@ from ...utils import auto_docstring
 from ..auto import CONFIG_MAPPING, AutoConfig
 
 
+# LongRoPE factors of Phi-3.5-vision-instruct, copied from its `config.json`
+PHI3_5_VISION_SHORT_FACTOR = [
+    1.08, 1.1, 1.1300000000000001, 1.2800000000000002, 1.3100000000000003, 1.4500000000000004, 1.4500000000000004,
+    1.9500000000000008, 2.030000000000001, 2.4299999999999926, 2.5699999999999896, 2.9499999999999815,
+    3.729999999999965, 3.869999999999962, 4.189999999999955, 4.43999999999995, 4.6399999999999455, 4.979999999999938,
+    5.159999999999934, 5.279999999999932, 5.759999999999922, 5.889999999999919, 5.889999999999919, 5.969999999999917,
+    6.089999999999915, 6.2799999999999105, 6.7699999999999, 6.8899999999998975, 7.109999999999893, 7.129999999999892,
+    7.179999999999891, 7.289999999999889, 7.339999999999888, 7.559999999999883, 7.619999999999882, 7.69999999999988,
+    7.879999999999876, 7.879999999999876, 7.879999999999876, 7.939999999999875, 7.949999999999875, 7.979999999999874,
+    8.19999999999987, 8.439999999999864, 8.469999999999864, 8.589999999999861, 8.809999999999857, 8.999999999999853
+]  # fmt: skip
+PHI3_5_VISION_LONG_FACTOR = [
+    1.0800000429153442, 1.1100000143051147, 1.1399999856948853, 1.340000033378601, 1.5899999141693115,
+    1.600000023841858, 1.6200000047683716, 2.620000123977661, 3.2300000190734863, 3.2300000190734863,
+    4.789999961853027, 7.400000095367432, 7.700000286102295, 9.09000015258789, 12.199999809265137, 17.670000076293945,
+    24.46000099182129, 28.57000160217285, 30.420001983642578, 30.840002059936523, 32.590003967285156,
+    32.93000411987305, 42.320003509521484, 44.96000289916992, 50.340003967285156, 50.45000457763672, 57.55000305175781,
+    57.93000411987305, 58.21000289916992, 60.1400032043457, 62.61000442504883, 62.62000274658203, 62.71000289916992,
+    63.1400032043457, 63.1400032043457, 63.77000427246094, 63.93000411987305, 63.96000289916992, 63.970001220703125,
+    64.02999877929688, 64.06999969482422, 64.08000183105469, 64.12000274658203, 64.41000366210938, 64.4800033569336,
+    64.51000213623047, 64.52999877929688, 64.83999633789062
+]  # fmt: skip
+
+
 @auto_docstring(checkpoint="microsoft/Phi-3.5-vision-instruct")
 @strict
 class Phi3VConfig(PreTrainedConfig):
@@ -50,7 +74,24 @@ class Phi3VConfig(PreTrainedConfig):
     model_type = "phi3_v"
     attribute_map = {"image_token_id": "image_token_index"}
     sub_configs_defaults = {
-        "text_config": SubConfigSpec(config_class=AutoConfig, model_type="phi3"),
+        "text_config": SubConfigSpec(
+            config_class=AutoConfig,
+            model_type="phi3",
+            # Phi-3-mini with LongRoPE from 4k to 128k. Loading the checkpoint keeps its legacy `type` next to `rope_type`
+            init_kwargs={
+                "max_position_embeddings": 131072,
+                "sliding_window": 262144,
+                "eos_token_id": 2,
+                "rope_parameters": {
+                    "rope_type": "longrope",
+                    "type": "su",
+                    "rope_theta": 10000.0,
+                    "original_max_position_embeddings": 4096,
+                    "short_factor": PHI3_5_VISION_SHORT_FACTOR,
+                    "long_factor": PHI3_5_VISION_LONG_FACTOR,
+                },
+            },
+        ),
         "vision_config": SubConfigSpec(
             config_class=AutoConfig,
             model_type="clip_vision_model",
@@ -83,7 +124,7 @@ class Phi3VConfig(PreTrainedConfig):
             for key in ("_attn_implementation", "embd_layer", "img_processor"):
                 kwargs.pop(key, None)
             text_keys = {field.name for field in fields(CONFIG_MAPPING["phi3"])} | {"rope_scaling", "rope_theta"}
-            self.text_config = {key: kwargs.pop(key) for key in list(kwargs) if key in text_keys}
+            self.text_config = {key: kwargs.pop(key) for key in list(kwargs) if key in text_keys} or None
         super().__post_init__(**kwargs)
 
 
