@@ -60,7 +60,7 @@ from ...utils import (
     torch_int,
 )
 from ...utils.deprecation import deprecate_kwarg
-from ...utils.generic import merge_with_config_defaults
+from ...utils.generic import is_flash_attention_requested, merge_with_config_defaults
 from ...utils.output_capturing import OutputRecorder, capture_outputs
 from .configuration_unlimited_ocr import (
     UnlimitedOcrConfig,
@@ -1125,7 +1125,7 @@ class UnlimitedOcrTextTopkRouter(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_experts
         self.hidden_dim = config.hidden_size
-        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
+        self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim, dtype=torch.float32))
         self.routed_scaling_factor = config.routed_scaling_factor
         self.topk_method = config.topk_method
         self.num_group = config.n_group
@@ -1258,6 +1258,7 @@ class UnlimitedOcrTextPreTrainedModel(PreTrainedModel):
         "attentions": UnlimitedOcrTextAttention,
         "router_logits": OutputRecorder(UnlimitedOcrTextTopkRouter, index=0),
     }
+    _keep_in_fp32_modules_strict = ["gate.weight"]
 
     def _init_weights(self, module):
         super()._init_weights(module)
@@ -1612,10 +1613,6 @@ class UnlimitedOcrStaticReferenceSlidingWindowLayer(StaticSlidingWindowLayer):
             return False
         return self.prefill_max_cache_len <= self.prefill_length
 
-    # We never want to set it, but this is needed as the parent tries it - so just do nothing
-    @is_croppable.setter
-    def is_croppable(self, x): ...
-
 
 class UnlimitedOcrTextRotaryEmbedding(nn.Module):
     def __init__(self, config: UnlimitedOcrTextConfig):
@@ -1697,6 +1694,13 @@ def create_reference_sliding_window_causal_mask(
     # is also an or mask.
     if or_mask_function is not None:
         prefill_mask_function = or_masks(prefill_mask_function, or_mask_function)
+
+    # Flash Attention attends to the whole cache (the prefill and the last window), which is right unless several
+    # tokens follow the prefill in one forward: the overlay is kept then, so that Flash Attention raises
+    prefill_cumulative_length = 0 if layer is None else layer.prefill_cumulative_length
+    num_tokens_after_prefill = inputs_embeds.shape[1] - (prefill_length - prefill_cumulative_length)
+    if is_flash_attention_requested(config) and num_tokens_after_prefill <= 1:
+        prefill_mask_function = or_mask_function
 
     return create_sliding_window_causal_mask(
         config=config,

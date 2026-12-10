@@ -87,11 +87,6 @@ class PocketTTSAudioTokenizerConfig(MimiConfig):
         Dimension of the continuous latents. Mimi's residual vector quantizer is replaced by this bottleneck: the
         encoder's downsampling convolution outputs `latent_dim` channels, and the decoder projects them back to
         `hidden_size` before upsampling.
-    encoder_config (`None`, *optional*):
-        Set to `None` to drop the encoder, e.g. to only decode latents. Otherwise it is derived from the other fields,
-        which the encoder and the decoder share.
-    decoder_config (`None`, *optional*):
-        Set to `None` to drop the decoder, e.g. to only encode audio. Otherwise it is derived from the other fields.
 
     Example:
 

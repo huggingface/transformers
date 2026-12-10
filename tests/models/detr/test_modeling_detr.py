@@ -24,13 +24,13 @@ from parameterized import parameterized
 from transformers import DetrConfig, ResNetConfig, is_torch_available, is_vision_available
 from transformers.testing_utils import Expectations, require_timm, require_torch, require_vision, slow, torch_device
 
+from ..._helpers import floats_tensor
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_sdpa_inference,
-    floats_tensor,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 
@@ -226,6 +226,14 @@ class DetrModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
 
     def test_config(self):
         self.config_tester.run_common_tests()
+
+    def test_config_with_null_backbone_kwargs(self):
+        """Regression test for configs with backbone_kwargs=None: https://github.com/huggingface/transformers/pull/51027"""
+        config = DetrConfig(backbone_kwargs=None)
+        self.assertEqual(config.backbone_config.model_type, "timm_backbone")
+
+        config = DetrConfig(backbone="microsoft/resnet-18", use_timm_backbone=False, backbone_kwargs=None)
+        self.assertIsInstance(config.backbone_config, ResNetConfig)
 
     def test_detr_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()

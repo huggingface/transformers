@@ -43,6 +43,8 @@ from ...vlm_tester import VLMModelTest, VLMModelTester
 if is_torch_available():
     import torch
 
+    from transformers.core_model_loading import build_glob_alternation
+
 
 class Dots3NoteTextModelTester(CausalLMModelTester):
     # The common tester's constructor-signature filter omits the inherited per_layer_config argument.
@@ -81,6 +83,7 @@ class Dots3NoteTextModelTester(CausalLMModelTester):
 class Dots3NoteTextModelTest(CausalLMModelTest, unittest.TestCase):
     model_tester_class = Dots3NoteTextModelTester
     test_all_params_have_gradient = False  # The shared DSA indexer has no auxiliary training loss.
+    is_compression_based = True
 
     @unittest.skip("DSA/SWA require attention masks, which the Flash-only SDPA backend does not support.")
     def test_sdpa_can_dispatch_on_flash(self):
@@ -90,14 +93,6 @@ class Dots3NoteTextModelTest(CausalLMModelTest, unittest.TestCase):
         super().setUp()
         # DSA and SWA have different head counts, so no global num_attention_heads exists.
         self.config_tester.common_properties = ["hidden_size", "num_hidden_layers"]
-
-    @unittest.skip("DSA hard top-k selection is sensitive to sequence packing, as in GLM-MoE-DSA.")
-    def test_eager_padding_matches_padding_free_with_position_ids(self):
-        pass
-
-    @unittest.skip("DSA hard top-k selection is sensitive to sequence packing, as in GLM-MoE-DSA.")
-    def test_sdpa_padding_matches_padding_free_with_position_ids(self):
-        pass
 
 
 @require_torch
@@ -244,6 +239,7 @@ class Dots3NoteAudio2TextModelTester(ALMModelTester):
 class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
     model_tester_class = Dots3NoteVision2TextModelTester
     test_all_params_have_gradient = False
+    is_compression_based = True
     additional_model_inputs = ["pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw"]
     # TODO: Cover packed/variable-resolution feature shapes instead of batch-first assertions.
     skip_test_image_features_output_shape = True
@@ -275,15 +271,12 @@ class Dots3NoteVision2TextModelTest(VLMModelTest, unittest.TestCase):
 @require_torch
 class Dots3NoteAudio2TextModelTest(ALMModelTest, unittest.TestCase):
     model_tester_class = Dots3NoteAudio2TextModelTester
+    is_compression_based = True
     test_all_params_have_gradient = False
     additional_model_inputs = ["chunk_sample_lengths"]
 
     @unittest.skip("DSA/SWA require attention masks, which the Flash-only SDPA backend does not support.")
     def test_sdpa_can_dispatch_on_flash(self):
-        pass
-
-    @unittest.skip("Image features are covered by Dots3NoteVision2TextModelTest")
-    def test_multimodal_outputs_are_returned(self):
         pass
 
     def _image_features_prepare_config_and_inputs(self):
@@ -315,6 +308,10 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "\ufffd3\u0229\u0016\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\u001f"
                     "\ufffd1\ufffd(\u007fj\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd"
                 ),
+                ("xpu", None): (
+                    "\ufffd3\u0229\u0016\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\u001f"
+                    "\ufffd1\ufffd(\u007fj\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd"
+                ),
             }
         )
         self._check_generation("text", None, "Briefly introduce yourself.", expected)
@@ -327,6 +324,11 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "ts_function_response>H\u001f\ufffd1\ufffd\u0016H\u001f\ufffd1\ufffd\u0016"
                 ),
                 ("cuda", None): (
+                    "\ufffd3\u0229\u0016\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\u001f"
+                    "\ufffdG\ufffd\u007fj\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<do"
+                    "ts_function_response>H"
+                ),
+                ("xpu", None): (
                     "\ufffd3\u0229\u0016\ufffd\ufffd\ufffd<no_think>\ufffd<dots_function_response>H\u001f"
                     "\ufffdG\ufffd\u007fj\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<do"
                     "ts_function_response>H"
@@ -360,6 +362,11 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
                     "\ufffd<no_think>\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<dots_f"
                     "unction_response>H"
                 ),
+                ("xpu", None): (
+                    "\ufffd3\u0229(\u007fj\ufffd<dots_function_response>H\u001f\ufffd1\ufffd\ufffd\ufffd"
+                    "\ufffd<no_think>\ufffd<dots_function_response>H\u001f\ufffdG\ufffd\u007fj\ufffd<dots_f"
+                    "unction_response>H"
+                ),
             }
         )
         url = "https://huggingface.co/datasets/hf-internal-testing/fixtures_videos/resolve/main/tiny_video.mp4"
@@ -377,7 +384,11 @@ class Dots3NoteHubIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         model = model.to(torch_device).eval()
         for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
             self.assertFalse(loading_info.get(key), loading_info)
-        self.assertTrue(all(parameter.dtype == torch.bfloat16 for parameter in model.parameters()))
+        # Parameters matching `_keep_in_fp32_modules_strict` (e.g. the MoE router `gate.weight`) stay in fp32
+        fp32_modules, _, _ = build_glob_alternation(list(model._keep_in_fp32_modules_strict))
+        for name, parameter in model.named_parameters():
+            expected_dtype = torch.float32 if fp32_modules.search(name) else torch.bfloat16
+            self.assertEqual(parameter.dtype, expected_dtype, name)
 
         content = [] if url is None else [{"type": modality, "url": url_to_local_path(url)}]
         content.append({"type": "text", "text": question})

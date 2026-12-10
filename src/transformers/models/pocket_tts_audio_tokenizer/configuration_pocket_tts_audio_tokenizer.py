@@ -37,11 +37,6 @@ mono = interval(min=1, max=1)
 @strict
 class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
     r"""
-    encoder_config (`None`, *optional*):
-        Set to `None` to drop the encoder, e.g. to only decode latents. Otherwise it is derived from the other fields,
-        which the encoder and the decoder share.
-    decoder_config (`None`, *optional*):
-        Set to `None` to drop the decoder, e.g. to only encode audio. Otherwise it is derived from the other fields.
     audio_channels (`int`, *optional*, defaults to 1):
         Number of channels in the audio data; the released checkpoints, and this implementation, are mono.
     num_filters (`int`, *optional*, defaults to 64):
@@ -143,10 +138,6 @@ class PocketTTSAudioTokenizerConfig(PreTrainedConfig):
     def encodec_frame_rate(self) -> int:
         hop_length = np.prod(self.upsampling_ratios)
         return math.ceil(self.sampling_rate / hop_length)
-
-    @property
-    def num_codebooks(self) -> int:
-        raise AttributeError("The Pocket TTS audio tokenizer has continuous latents, not codebooks.")
 
     @property
     def frame_size(self) -> int:
