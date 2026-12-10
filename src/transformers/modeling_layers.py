@@ -324,7 +324,8 @@ class GenericForTokenClassification:
             loss=loss,
             logits=logits,
             hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
+            # backbones without attention layers, like Mamba2, have no `attentions` in their output
+            attentions=getattr(outputs, "attentions", None),
         )
 
 
