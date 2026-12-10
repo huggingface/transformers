@@ -118,9 +118,9 @@ class Kosmos2_5Processor(ProcessorMixin):
 
     @property
     def model_input_names(self):
-        tokenizer_input_names = self.tokenizer.model_input_names
-        image_processor_input_names = self.image_processor.model_input_names
-        return list(dict.fromkeys(tokenizer_input_names + image_processor_input_names))
+        model_input_names = super().model_input_names
+        model_input_names = [name for name in model_input_names if name not in ["rows", "cols"]]
+        return model_input_names + ["image_embeds_position_mask"]
 
 
 __getattr__ = deprecate_attr(__name__, rename={"Kosmos2_5ProcessorKwargs": (ProcessingKwargs, "5.29.0")})

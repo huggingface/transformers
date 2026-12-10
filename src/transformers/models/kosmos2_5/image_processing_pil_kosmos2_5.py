@@ -78,6 +78,7 @@ class Kosmos2_5ImageProcessorPil(PilBackend):
     max_patches = 4096
     rescale_factor = None
     valid_kwargs = Kosmos2_5ImageProcessorKwargs
+    model_input_names = ["flattened_patches", "attention_mask", "width", "height", "rows", "cols"]
 
     def __init__(self, **kwargs: Unpack[Kosmos2_5ImageProcessorKwargs]):
         super().__init__(**kwargs)
