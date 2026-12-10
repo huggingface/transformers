@@ -13,6 +13,7 @@
 # limitations under the License.
 import contextlib
 import re
+import threading
 
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import is_torch_available, is_torch_distributed_available
@@ -95,10 +96,43 @@ def _use_local_dtensor_params(module):
                 )
 
 
+_DEFERRED_ALL_REDUCE = threading.local()
+
+
+def _is_all_reduce_deferred(process_group) -> bool:
+    """Whether inference all-reduces on `process_group` are currently deferred to an enclosing block."""
+    return process_group in getattr(_DEFERRED_ALL_REDUCE, "groups", ())
+
+
+@contextlib.contextmanager
+def defer_all_reduce(*process_groups):
+    """Defer inference all-reduces on `process_groups` so the enclosing block can sum partials and reduce once."""
+    prev = getattr(_DEFERRED_ALL_REDUCE, "groups", ())
+    _DEFERRED_ALL_REDUCE.groups = process_groups
+    try:
+        yield
+    finally:
+        _DEFERRED_ALL_REDUCE.groups = prev
+
+
 if is_torch_distributed_available():
 
     class _AllReduceForward(torch.autograd.Function):
-        """Allreduce-sum forward, identity backward."""
+        """Allreduce-sum forward, identity backward.
+
+        `apply` reduces directly when no gradient can flow, like `_AllReduceBackward.apply`: at inference the per-call
+        overhead of an `autograd.Function` compounds across layers, e.g. in eager decode.
+        """
+
+        @classmethod
+        def apply(cls, tensor, process_group):
+            if torch.is_grad_enabled() and tensor.requires_grad:
+                return super().apply(tensor, process_group)
+            if _is_all_reduce_deferred(process_group):
+                return tensor
+            if dist.get_world_size(process_group) > 1:
+                dist.all_reduce(tensor, group=process_group)
+            return tensor
 
         @staticmethod
         def forward(ctx, tensor, process_group):
