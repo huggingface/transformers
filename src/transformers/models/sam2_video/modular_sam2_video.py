@@ -2260,7 +2260,8 @@ class Sam2VideoModel(Sam2Model):
 
         return maskmem_features, maskmem_pos_enc
 
-    @torch.inference_mode()
+    # no_grad rather than inference_mode: inductor can't compile view ops on inference tensors
+    @torch.no_grad()
     @auto_docstring(custom_intro="Propagate the objects through a streamed video frame.")
     def forward(
         self,
@@ -2442,7 +2443,7 @@ class Sam2VideoModel(Sam2Model):
                 output_dict[storage_key][frame_idx]["maskmem_features"] = maskmem_features
                 output_dict[storage_key][frame_idx]["maskmem_pos_enc"] = maskmem_pos_enc
 
-    @torch.inference_mode()
+    @torch.no_grad()
     @auto_docstring(
         custom_intro="""
         Propagate the objects through the video frames. Used when initializing an inference session with a whole video.
