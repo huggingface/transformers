@@ -229,13 +229,15 @@ The `"deepep"` implementation requires:
 - A hidden size that is a multiple of 256.
 
 ```py
+import os
+
 from transformers import AutoModelForCausalLM
 from transformers.distributed import DistributedConfig
 
 distributed_config = DistributedConfig(
     tp_size=1,
-    fsdp_size=8,
-    ep_size=8,
+    fsdp_size=int(os.environ["WORLD_SIZE"]),
+    ep_size=int(os.environ["WORLD_SIZE"]),
     ep_implementation="deepep",
 )
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-30B-A3B", distributed_config=distributed_config)

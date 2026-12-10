@@ -317,9 +317,9 @@ class DeepEP(AllToAllEP):
     - Under CUDA graph capture or `torch.compile`, it skips that sync. The rows are sized for the worst case and the
       unused ones are skipped by the experts, so decode captures in a CUDA graph. The ranks of the EP group must then
       run batches of the same size.
-    - Every layer of an EP group shares one buffer. Run each batch size eagerly once before capturing it or compiling
-      it with `fullgraph=True`.
-      `transformers.integrations.deepep.destroy_deepep_buffers()` frees the buffers.
+    - Every layer of an EP group shares one buffer, which grows with the batch. Warm up eagerly at the largest batch
+      before capturing or compiling with `fullgraph=True`.
+    - `transformers.integrations.deepep.destroy_deepep_buffers()` frees the buffers.
     """
 
     def __init__(self, experts: nn.Module, ep_mesh: DeviceMesh, tp_mesh: DeviceMesh):

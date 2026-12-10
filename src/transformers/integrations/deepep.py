@@ -26,8 +26,8 @@ since DeepEP JIT-compiles its kernels.
 import ctypes
 import functools
 import os
-from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from types import ModuleType
 
 import torch
 import torch.distributed as dist
@@ -41,21 +41,17 @@ from .hub_kernels import _MISSING_KERNELS_MESSAGE, lazy_load_kernel
 
 logger = logging.get_logger(__name__)
 
-MIN_NCCL_VERSION = (2, 32, 3)
-MIN_NVCC_VERSION = (13, 1)
-
 
 # ── Kernel loading ─────────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class DeepEPKernel:
-    """Entry points of `kernels-community/deep-ep`: its buffer and its dispatch and combine Torch ops."""
+    """Entry points of `kernels-community/deep-ep`, named as on the kernel module."""
 
-    ep_buffer: type
-    dispatch: Callable
-    cached_dispatch: Callable
-    combine: Callable
+    EPBuffer: type
+    # `register` (a buffer's id) and the differentiable Torch ops `ep_dispatch` and `ep_combine`
+    ep_ops: ModuleType
 
 
 def _get_nccl_version() -> tuple[int, int, int] | None:
@@ -72,10 +68,16 @@ def _get_nccl_version() -> tuple[int, int, int] | None:
 
 @functools.lru_cache
 def is_deepep_loadable(raise_error: bool = False) -> bool:
-    """Whether DeepEP runs in this environment: `kernels` installed, a CUDA GPU of compute capability 9.0 or newer,
-    a CUDA toolkit ≥ 13.1 for DeepEP's JIT, one NCCL ≥ 2.32.3 loaded by PyTorch (DeepEP uses PyTorch's NCCL), and
-    `kernels-community/deep-ep` loading from the Hub. Decided once per process. With `raise_error=True` (used by
-    `load_deepep_kernel`) it raises the `ImportError` explaining what is missing instead of returning `False`.
+    """Whether DeepEP runs in this environment, decided once per process. It needs:
+
+    - `kernels` installed.
+    - A CUDA GPU of compute capability 9.0 or newer.
+    - A CUDA toolkit ≥ 13.1 for DeepEP's JIT.
+    - NCCL ≥ 2.32.3 loaded by PyTorch, which DeepEP runs on.
+    - `kernels-community/deep-ep` loading from the Hub.
+
+    With `raise_error=True` (used by `load_deepep_kernel`) it raises the `ImportError` naming what is missing instead
+    of returning `False`.
     """
     if not is_kernels_available():
         return maybe_import_error(f"DeepEP kernel unavailable: {_MISSING_KERNELS_MESSAGE}", raise_error=raise_error)
@@ -89,27 +91,25 @@ def is_deepep_loadable(raise_error: bool = False) -> bool:
         )
 
     # DeepEP JIT-compiles its kernels with nvcc, found the same way DeepGEMM's JIT finds it.
-    required_nvcc = ".".join(map(str, MIN_NVCC_VERSION))
     cuda_home = _get_cuda_home()
     has_nvcc = cuda_home is not None and os.path.isfile(os.path.join(cuda_home, "bin", "nvcc"))
     nvcc_version = _get_nvcc_version() if has_nvcc else None
-    if nvcc_version is None or nvcc_version < MIN_NVCC_VERSION:
+    if nvcc_version is None or nvcc_version < (13, 1):
         found = ".".join(map(str, nvcc_version)) if nvcc_version else "none"
         return maybe_import_error(
-            f"DeepEP compiles its kernels at runtime and needs a CUDA toolkit ≥ {required_nvcc} with `nvcc`, found "
-            f'{found} (`CUDA_HOME={cuda_home}`). Point `CUDA_HOME` at one, e.g. `pip install "nvidia-cuda-nvcc>='
-            f'{required_nvcc}"` and its `nvidia/cu13` directory.',
+            f"DeepEP compiles its kernels at runtime and needs a CUDA toolkit ≥ 13.1 with `nvcc`, found {found} "
+            f'(`CUDA_HOME={cuda_home}`). Point `CUDA_HOME` at one, e.g. `pip install "nvidia-cuda-nvcc>=13.1"` and '
+            "its `nvidia/cu13` directory.",
             raise_error=raise_error,
         )
 
     # DeepEP links no NCCL of its own: it runs on the one PyTorch loaded, which needs the device API of 2.32.3.
-    required_nccl = ".".join(map(str, MIN_NCCL_VERSION))
     nccl_version = _get_nccl_version()
-    if nccl_version is None or nccl_version < MIN_NCCL_VERSION:
+    if nccl_version is None or nccl_version < (2, 32, 3):
         found = "an unknown version" if nccl_version is None else ".".join(map(str, nccl_version))
         return maybe_import_error(
-            f"DeepEP requires NCCL ≥ {required_nccl}, but PyTorch loaded {found}. Upgrade the NCCL PyTorch loads, "
-            f'e.g. `pip install "nvidia-nccl-cu13>={required_nccl}"` for a CUDA 13 build of PyTorch.',
+            f"DeepEP requires NCCL ≥ 2.32.3, but PyTorch loaded {found}. Upgrade the NCCL PyTorch loads, e.g. "
+            '`pip install "nvidia-nccl-cu13>=2.32.3"` for a CUDA 13 build of PyTorch.',
             raise_error=raise_error,
         )
 
@@ -117,7 +117,8 @@ def is_deepep_loadable(raise_error: bool = False) -> bool:
         kernel = lazy_load_kernel("deep-ep")
     except Exception as error:  # a Hub or import failure: report it like the other unmet requirements
         return maybe_import_error(f"Failed to load `kernels-community/deep-ep`: {error}", raise_error=raise_error)
-    missing = ["the module"] if kernel is None else [name for name in ("EPBuffer", "ops") if not hasattr(kernel, name)]
+    names = [field.name for field in fields(DeepEPKernel)]
+    missing = ["the module"] if kernel is None else [name for name in names if not hasattr(kernel, name)]
     if missing:
         return maybe_import_error(
             f"Failed to load `kernels-community/deep-ep` (missing {', '.join(missing)}): check that a build matches "
@@ -133,27 +134,23 @@ def load_deepep_kernel() -> DeepEPKernel:
     cannot run here."""
     is_deepep_loadable(raise_error=True)
     kernel = lazy_load_kernel("deep-ep")
-    return DeepEPKernel(
-        ep_buffer=kernel.EPBuffer,
-        dispatch=kernel.ops.ep_dispatch,
-        cached_dispatch=kernel.ops.ep_cached_dispatch,
-        combine=kernel.ops.ep_combine,
-    )
+    return DeepEPKernel(**{field.name: getattr(kernel, field.name) for field in fields(DeepEPKernel)})
 
 
 # ── Buffers ────────────────────────────────────────────────────────────────────
 
-# EP group name -> (kernel, DeepEP buffer, (tokens per rank, hidden size, top-k) it holds, SMs its ops use). Every
-# layer of an EP group shares the group's buffer, since the layers run one after another.
+# EP group name -> (kernel, DeepEP buffer, its id for the ops, (tokens per rank, hidden size, top-k) it holds, SMs its
+# ops use). Every layer of an EP group shares the group's buffer, since the layers run one after another.
 _BUFFERS: dict[str, tuple] = {}
 
 
 def _get_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: int, num_experts: int):
-    """The kernel, the DeepEP buffer of the EP group `group_name` and the SMs its ops use, the buffer rebuilt larger (a
-    collective) when it does not hold `capacity` tokens per rank of `hidden_dim` and `num_top_k`."""
-    kernel, buffer, size, num_sms = _BUFFERS.get(group_name, (None, None, (0, 0, 0), 0))
+    """The kernel, the id of the DeepEP buffer of the EP group `group_name` and the SMs its ops use, the buffer rebuilt
+    larger (a collective) when it does not hold `capacity` tokens per rank of `hidden_dim` and `num_top_k`. Rebuilding
+    breaks a `fullgraph=True` graph and a CUDA graph capture: warm up eagerly at the largest batch first."""
+    kernel, buffer, buffer_id, size, num_sms = _BUFFERS.get(group_name, (None, None, None, (0, 0, 0), 0))
     if buffer is not None and capacity <= size[0] and hidden_dim <= size[1] and num_top_k <= size[2]:
-        return kernel, buffer, num_sms
+        return kernel, buffer_id, num_sms
     return _build_buffer(group_name, capacity, hidden_dim, num_top_k, num_experts)
 
 
@@ -161,7 +158,7 @@ def _get_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: int,
 @torch.compiler.disable
 def _build_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: int, num_experts: int):
     """Builds the buffer `_get_buffer` returns. Never under CUDA graph capture."""
-    _, buffer, size, _ = _BUFFERS.get(group_name, (None, None, (0, 0, 0), 0))
+    _, buffer, _, size, _ = _BUFFERS.get(group_name, (None, None, None, (0, 0, 0), 0))
     if is_cuda_stream_capturing():
         raise RuntimeError(
             f"The DeepEP buffer of this expert-parallel group does not hold {capacity} tokens per rank yet, and it "
@@ -178,7 +175,7 @@ def _build_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: in
     dist.all_reduce(torch.zeros(1, device=torch.cuda.current_device()), group=group)
     kernel = load_deepep_kernel()
     # nothing runs alongside the dispatch and combine, so they may take more SMs (1-2% faster from 4096 tokens per rank)
-    buffer = kernel.ep_buffer(
+    buffer = kernel.EPBuffer(
         group,
         num_max_tokens_per_rank=size[0],
         hidden=size[1],
@@ -188,81 +185,22 @@ def _build_buffer(group_name: str, capacity: int, hidden_dim: int, num_top_k: in
     )
     # DeepEP's bandwidth model, run here since `torch.compile` cannot trace it
     num_sms = buffer.get_theoretical_num_sms(num_experts, size[2])
-    _BUFFERS[group_name] = (kernel, buffer, size, num_sms)
-    return kernel, buffer, num_sms
+    buffer_id = kernel.ep_ops.register(buffer)
+    _BUFFERS[group_name] = (kernel, buffer, buffer_id, size, num_sms)
+    return kernel, buffer_id, num_sms
 
 
 def destroy_deepep_buffers():
     """Free the DeepEP buffers of every EP group. A collective: every rank calls it, before the process groups are
     destroyed."""
-    for _, buffer, _, _ in _BUFFERS.values():
+    for _, buffer, *_ in _BUFFERS.values():
         buffer.destroy()
     _BUFFERS.clear()
 
 
 # ── Dispatch and combine ───────────────────────────────────────────────────────
-# The kernel's ops take the buffer by id and return DeepEP's layout as tensors (`handle`), which the combine and the
-# cached dispatch take back.
-
-
-def _mask_padding(rows: torch.Tensor, psum_per_expert: torch.Tensor) -> torch.Tensor:
-    """Zero the rows past the received total, which the sync-free dispatch leaves uninitialized."""
-    received = torch.arange(rows.size(0), device=rows.device) < psum_per_expert[-1]
-    return rows.masked_fill(~received.view(-1, *([1] * (rows.dim() - 1))), 0)
-
-
-class _DeepEPDispatch(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx, hidden_states, top_k_index, top_k_weights, kernel, buffer_id, num_experts, capacity, num_sms, cpu_sync
-    ):
-        recv_hidden_states, recv_weights, *handle = kernel.dispatch(
-            buffer_id, hidden_states, top_k_index, top_k_weights, num_experts, capacity, num_sms, cpu_sync
-        )
-        ctx.save_for_backward(top_k_index, *handle)
-        ctx.args = (kernel, buffer_id, num_experts, capacity, num_sms)
-        ctx.mark_non_differentiable(*handle)
-        return recv_hidden_states, recv_weights, *handle
-
-    @staticmethod
-    def backward(ctx, grad_hidden_states, grad_weights, *_):
-        # the combine sends each slot's gradient back to its token and sums them; the slot weights' gradients come
-        # back as `[tokens, top-k]`
-        top_k_index, *handle = ctx.saved_tensors
-        kernel, buffer_id, num_experts, capacity, num_sms = ctx.args
-        grad_hidden_states, grad_top_k_weights = kernel.combine(
-            buffer_id,
-            grad_hidden_states.contiguous(),
-            top_k_index,
-            handle,
-            None if grad_weights is None else grad_weights.float().contiguous(),
-            num_experts,
-            capacity,
-            num_sms,
-        )
-        grad_top_k_weights = None if grad_weights is None else grad_top_k_weights
-        return grad_hidden_states, None, grad_top_k_weights, None, None, None, None, None, None
-
-
-class _DeepEPCombine(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, expert_output, top_k_index, handle, kernel, buffer_id, num_experts, capacity, num_sms):
-        combined, _ = kernel.combine(
-            buffer_id, expert_output, top_k_index, list(handle), None, num_experts, capacity, num_sms
-        )
-        ctx.save_for_backward(top_k_index, *handle)
-        ctx.args = (expert_output.size(0), kernel, buffer_id, num_experts, capacity, num_sms)
-        return combined
-
-    @staticmethod
-    def backward(ctx, grad_combined):
-        # dispatching the gradient along the forward's layout hands each slot its token's gradient
-        top_k_index, *handle = ctx.saved_tensors
-        num_rows, kernel, buffer_id, num_experts, capacity, num_sms = ctx.args
-        grad_expert_output = kernel.cached_dispatch(
-            buffer_id, grad_combined.contiguous(), top_k_index, handle, num_rows, num_experts, capacity, num_sms
-        )
-        return _mask_padding(grad_expert_output, handle[1]), None, None, None, None, None, None, None
+# The kernel's ops take the buffer by id and return DeepEP's layout as tensors, which the combine takes back. They are
+# differentiable, and zero the rows past the received ones.
 
 
 def deepep_dispatch(hidden_states, top_k_index, top_k_weights, group, num_experts, capacity, cpu_sync):
@@ -283,15 +221,14 @@ def deepep_dispatch(hidden_states, top_k_index, top_k_weights, group, num_expert
         # DeepEP's combine moves rows in chunks of 32 lanes x 8 bfloat16 values
         raise ValueError(f"DeepEP needs a hidden size that is a multiple of 256, got {hidden_states.size(-1)}.")
     top_k_index = top_k_index.to(torch.int64).contiguous()
-    kernel, buffer, num_sms = _get_buffer(
+    kernel, buffer_id, num_sms = _get_buffer(
         group.group_name, capacity, hidden_states.size(-1), top_k_index.size(-1), num_experts
     )
-    recv_hidden_states, recv_weights, *handle_tensors = _DeepEPDispatch.apply(
+    recv_hidden_states, recv_weights, *handle_tensors = kernel.ep_ops.ep_dispatch(
+        buffer_id,
         hidden_states.to(torch.bfloat16).contiguous(),
         top_k_index,
         top_k_weights.float().contiguous(),
-        kernel,
-        buffer.runtime.id,
         num_experts,
         capacity,
         num_sms,
@@ -301,31 +238,19 @@ def deepep_dispatch(hidden_states, top_k_index, top_k_weights, group, num_expert
     psum_per_expert = handle_tensors[1]
     rows = torch.arange(recv_hidden_states.size(0), device=recv_hidden_states.device, dtype=psum_per_expert.dtype)
     expert_ids = torch.searchsorted(psum_per_expert, rows, right=True)
-    if not cpu_sync:
-        recv_hidden_states = _mask_padding(recv_hidden_states, psum_per_expert)
-        recv_weights = _mask_padding(recv_weights, psum_per_expert)
-    handle = (
-        top_k_index,
-        tuple(handle_tensors),
-        kernel,
-        buffer.runtime.id,
-        num_experts,
-        capacity,
-        num_sms,
-        hidden_states.dtype,
-    )
+    handle = (top_k_index, handle_tensors, kernel, buffer_id, num_experts, capacity, num_sms, hidden_states.dtype)
     return recv_hidden_states, expert_ids, recv_weights, handle
 
 
 def deepep_combine(expert_output, handle):
     """DeepEP's combine: sums the rows of each token, already weighted by the experts, back on the token's rank."""
     top_k_index, handle_tensors, kernel, buffer_id, num_experts, capacity, num_sms, dtype = handle
-    combined = _DeepEPCombine.apply(
+    combined, _ = kernel.ep_ops.ep_combine(
+        buffer_id,
         expert_output.to(torch.bfloat16).contiguous(),
         top_k_index,
         handle_tensors,
-        kernel,
-        buffer_id,
+        None,
         num_experts,
         capacity,
         num_sms,
