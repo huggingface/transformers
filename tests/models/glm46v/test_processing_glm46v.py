@@ -14,8 +14,6 @@
 
 import unittest
 
-from parameterized import parameterized
-
 from transformers.testing_utils import require_torch, require_vision
 from transformers.utils import is_vision_available
 
@@ -58,4 +56,3 @@ class Glm46VProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"do_sample_frames": False, "fps": 2, "expected_dim": 0, "output_length": 24},
             {"do_sample_frames": False, "expected_dim": 0, "output_length": 24},
         ]
-

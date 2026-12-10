@@ -15,8 +15,7 @@
 import unittest
 
 from transformers import Ovis2_5Processor
-from transformers.testing_utils import require_torch, require_torchcodec, require_torchvision, require_vision
-from transformers.utils import is_torchcodec_usable
+from transformers.testing_utils import require_torch, require_torchvision, require_vision
 
 from ...test_processing_common import ProcessorTesterMixin
 

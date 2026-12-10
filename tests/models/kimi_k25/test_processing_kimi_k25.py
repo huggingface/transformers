@@ -14,8 +14,6 @@
 
 import unittest
 
-from parameterized import parameterized
-
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_vision_available
 

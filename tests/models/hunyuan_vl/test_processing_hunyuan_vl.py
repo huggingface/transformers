@@ -27,7 +27,7 @@ from ...test_processing_common import ProcessorTesterMixin
 
 
 if is_torch_available():
-    import torch
+    pass
 
 if is_vision_available():
     from PIL import Image

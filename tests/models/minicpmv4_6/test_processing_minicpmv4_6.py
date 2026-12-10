@@ -15,7 +15,6 @@
 import unittest
 
 import numpy as np
-from parameterized import parameterized
 
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_torch_available, is_vision_available

@@ -131,60 +131,6 @@ def prepare_image_inputs(
     return image_inputs
 
 
-def prepare_video(num_frames, num_channels, width=10, height=10, numpify=False, torchify=False):
-    """This function prepares a video as a list of PIL images/NumPy arrays/PyTorch tensors."""
-
-    video = []
-    for frame_idx in range(num_frames):
-        video.append(np.random.randint(255, size=(num_channels, width, height), dtype=np.uint8))
-
-    if not numpify and not torchify:
-        # PIL expects the channel dimension as last dimension
-        video = [Image.fromarray(np.moveaxis(frame, 0, -1)) for frame in video]
-
-    if torchify:
-        video = [torch.from_numpy(frame) for frame in video]
-
-    return video
-
-
-def prepare_video_inputs(
-    batch_size,
-    num_frames,
-    num_channels,
-    min_resolution,
-    max_resolution,
-    equal_resolution=False,
-    numpify=False,
-    torchify=False,
-):
-    """This function prepares a batch of videos: a list of list of PIL images, or a list of list of numpy arrays if
-    one specifies numpify=True, or a list of list of PyTorch tensors if one specifies torchify=True.
-
-    One can specify whether the videos are of the same resolution or not.
-    """
-
-    assert not (numpify and torchify), "You cannot specify both numpy and PyTorch tensors at the same time"
-
-    video_inputs = []
-    for _ in range(batch_size):
-        if equal_resolution:
-            width = height = max_resolution
-        else:
-            width, height = np.random.choice(np.arange(min_resolution, max_resolution), 2)
-        video = prepare_video(
-            num_frames=num_frames,
-            num_channels=num_channels,
-            width=width,
-            height=height,
-            numpify=numpify,
-            torchify=torchify,
-        )
-        video_inputs.append(video)
-
-    return video_inputs
-
-
 class ImageProcessingTester:
     """Provides default attributes and fixtures for ImageProcessingTestMixin.
 
@@ -889,8 +835,6 @@ class ImageProcessingTestMixin:
             if hasattr(image_processor.preprocess, "_filter_out_non_signature_kwargs"):
                 if hasattr(self.image_processor_tester, "prepare_image_inputs"):
                     inputs = self.image_processor_tester.prepare_image_inputs()
-                elif hasattr(self.image_processor_tester, "prepare_video_inputs"):
-                    inputs = self.image_processor_tester.prepare_video_inputs()
                 else:
                     self.skipTest(reason="No valid input preparation method found")
 

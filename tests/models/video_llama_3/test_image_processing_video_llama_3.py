@@ -28,7 +28,6 @@ from ...test_image_processing_common import (
     ImageProcessingTestMixin,
     load_coco_image,
     prepare_image_inputs,
-    prepare_video_inputs,
 )
 
 
@@ -63,18 +62,6 @@ class VideoLlama3ImageProcessingTester(ImageProcessingTester):
             torchify=torchify,
         )
         return [[image] for image in images]
-
-    def prepare_video_inputs(self, equal_resolution=False, numpify=False, torchify=False):
-        return prepare_video_inputs(
-            batch_size=self.batch_size,
-            num_channels=self.num_channels,
-            num_frames=self.num_frames,
-            min_resolution=self.min_resolution,
-            max_resolution=self.max_resolution,
-            equal_resolution=equal_resolution,
-            numpify=numpify,
-            torchify=torchify,
-        )
 
 
 @require_torch

@@ -191,8 +191,6 @@ class Phi4MultimodalImageProcessingTest(ImageProcessingTestMixin, unittest.TestC
             if hasattr(image_processor.preprocess, "_filter_out_non_signature_kwargs"):
                 if hasattr(self.image_processor_tester, "prepare_image_inputs"):
                     inputs = self.image_processor_tester.prepare_image_inputs()
-                elif hasattr(self.image_processor_tester, "prepare_video_inputs"):
-                    inputs = self.image_processor_tester.prepare_video_inputs()
                 else:
                     self.skipTest(reason="No valid input preparation method found")
 
