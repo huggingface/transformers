@@ -51,6 +51,7 @@ from transformers.utils import is_torch_available, is_vision_available
 from transformers.video_utils import get_video_size
 
 from .test_image_processing_common import prepare_image_inputs
+from .test_video_processing_common import prepare_video_inputs
 
 
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -532,19 +533,25 @@ class ProcessorTesterMixin:
 
     @require_vision
     def prepare_videos_inputs(
-        self, batch_size: int | None = None, video_sizes: list[list[int, int, int]] | None = None
+        self,
+        batch_size: int | None = None,
+        num_frames: int = 8,
+        min_resolution: int = 30,
+        max_resolution: int = 400,
+        num_channels: int = 3,
+        equal_resolution: bool = False,
+        return_tensors: str = "pil",
     ):
-        """This function prepares a list of numpy videos."""
-        if video_sizes is not None:
-            batch_size = len(video_sizes)
-        else:
-            video_sizes = [[3, 40, 400]] * (batch_size or 1)
-
-        video_input = [
-            np.array([np.random.randint(255, size=(3, height, width), dtype=np.uint8)] * time)
-            for time, height, width in video_sizes
-        ]
-        return video_input
+        """This function prepares a list of videos for testing"""
+        return prepare_video_inputs(
+            batch_size=batch_size or 1,
+            num_frames=num_frames,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            equal_resolution=equal_resolution,
+            return_tensors=return_tensors,
+        )
 
     def prepare_audio_inputs(self, batch_size: int | None = None, audio_lengths: list[int] | None = None):
         """This function prepares a list of numpy audio."""
@@ -1927,8 +1934,11 @@ class ProcessorTesterMixin:
             min_resolution=30,
             max_resolution=500,
             equal_resolution=False,
+            torchify=True,
         )
-        image_sizes = [[image.size[1], image.size[0]] for image in image_inputs]
+        image_sizes = [
+            image.shape[-2:] if not isinstance(image, list) else image[0].shape[-2:] for image in image_inputs
+        ]
         text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"])
         inputs = processor(
             text=text,
@@ -1975,7 +1985,7 @@ class ProcessorTesterMixin:
 
         # An odd frame count, so that the temporal padding of the models is covered. NOTE: not all models
         # support diff frame counts per video, so we keep it equal
-        video_inputs = self.prepare_videos_inputs(video_sizes=[[7, 30, 400], [7, 30, 200]])
+        video_inputs = self.prepare_videos_inputs(batch_size=2, num_frames=7, return_tensors="torch")
         self._check_num_video_tokens_match_processor_call(processor, video_inputs)
 
         # Load the video processor with another `size` and pass the tested one at call time, flat and nested: the

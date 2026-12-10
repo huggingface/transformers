@@ -80,16 +80,32 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             max_resolution=56,
             num_channels=num_channels,
             size_divisor=size_divisor,
-            equal_resolution=equal_resolution,
+            equal_resolution=True,
             numpify=numpify,
             torchify=torchify,
             nested=nested,
         )
 
-    def prepare_videos_inputs(self, batch_size=None, video_sizes: list[list[int, int, int]] | None = None):
-        if video_sizes is None:
-            video_sizes = [[8, 64, 64]] * (batch_size or 1)
-        return super().prepare_videos_inputs(batch_size, video_sizes=video_sizes)
+    def prepare_videos_inputs(
+        self,
+        batch_size: int | None = None,
+        num_frames: int = 8,
+        min_resolution: int = 30,
+        max_resolution: int = 400,
+        num_channels: int = 3,
+        equal_resolution: bool = False,
+        return_tensors: str = "pil",
+    ):
+        # force small size of (56, 56) for all videos
+        return super().prepare_videos_inputs(
+            batch_size=batch_size,
+            num_frames=num_frames,
+            min_resolution=min_resolution,
+            max_resolution=56,
+            num_channels=num_channels,
+            equal_resolution=True,
+            return_tensors=return_tensors,
+        )
 
     def test_image_placeholder_expansion(self):
         processor = self.get_processor()

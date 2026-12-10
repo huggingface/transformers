@@ -119,15 +119,27 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         )
 
     def prepare_videos_inputs(
-        self, batch_size: int | None = None, video_sizes: list[list[int, int, int]] | None = None
+        self,
+        batch_size: int | None = None,
+        num_frames: int = 8,
+        min_resolution: int = 30,
+        max_resolution: int = 400,
+        num_channels: int = 3,
+        equal_resolution: bool = False,
+        return_tensors: str = "pil",
     ):
-        """This function prepares a list of numpy videos."""
         # 2 frames instead of 8: with 8 frames the expanded video token sequence exceeds the max_length
         # used in truncation tests, truncation cuts through video tokens, and _check_special_mm_tokens
         # raises a mismatch error.
-        if video_sizes is None:
-            video_sizes = [[2, 30, 400]] * (batch_size or 1)
-        return super().prepare_videos_inputs(batch_size, video_sizes=video_sizes)
+        return super().prepare_videos_inputs(
+            batch_size=batch_size,
+            num_frames=2,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            equal_resolution=equal_resolution,
+            return_tensors=return_tensors,
+        )
 
     def _count_embed_tokens(self, processor, inputs, modality):
         if modality != "video":
