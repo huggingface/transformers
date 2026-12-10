@@ -251,6 +251,7 @@ if TYPE_CHECKING:
     from .idefics3 import *
     from .ijepa import *
     from .imagegpt import *
+    from .indictrans2 import *
     from .informer import *
     from .inkling import *
     from .inkling2 import *
