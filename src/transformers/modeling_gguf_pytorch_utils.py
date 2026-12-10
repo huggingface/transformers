@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import re
 from typing import NamedTuple
 
@@ -55,7 +56,7 @@ GGUF_SUPPORTED_ARCHITECTURES = list(GGUF_TO_TRANSFORMERS_MAPPING["config"].keys(
 
 class GGUFTensor(NamedTuple):
     weights: np.ndarray
-    name: str
+    name: str | None
     metadata: dict
 
 
@@ -389,6 +390,73 @@ class Gemma2TensorProcessor(TensorProcessor):
         return GGUFTensor(weights, name, {})
 
 
+class Gemma3nTensorProcessor(TensorProcessor):
+    # Gemma3nRMSNorm multiplies directly by self.weight (no +1 shift), and llama.cpp
+    # exports Gemma3n with norm_shift=0.0, stacked 3D altup_proj / altup_unembd_proj,
+    # ".weight"-suffixed altup_correct_scale, and vocab-padded per_layer_token_embd.
+    HF_ALTUP_PROJ_PATTERN = re.compile(r"(?:model\.)?altup_projections\.(?P<idx>\d+)\.weight")
+    HF_ALTUP_UNEMBD_PATTERN = re.compile(r"(?:model\.)?altup_unembed_projections\.(?P<idx>\d+)\.weight")
+
+    def __init__(self, config=None):
+        super().__init__(config=config)
+        self._gemma3n_name_map = None
+
+    def perform_fallback_tensor_mapping(
+        self, gguf_to_hf_name_map: dict[str, str], suffix: str, qual_name: str, hf_name: str
+    ):
+        if m := re.fullmatch(self.HF_ALTUP_PROJ_PATTERN, hf_name):
+            gguf_to_hf_name_map[f"altup_proj.weight.{m['idx']}"] = qual_name + hf_name
+        elif m := re.fullmatch(self.HF_ALTUP_UNEMBD_PATTERN, hf_name):
+            gguf_to_hf_name_map[f"altup_unembd_proj.weight.{m['idx']}"] = qual_name + hf_name
+        elif not hf_name.startswith("model.") and self.config and "num_hidden_layers" in self.config:
+            # gguf's tensor mapping registers Gemma 3n custom tensors with a "model." prefix only;
+            # support loading directly into prefix-less Gemma3nTextModel or wrapped text backbones.
+            if self._gemma3n_name_map is None:
+                from gguf import MODEL_ARCH, get_tensor_name_map
+
+                if not hasattr(MODEL_ARCH, "GEMMA3N"):
+                    raise NotImplementedError(
+                        "Gemma 3n GGUF support requires a newer version of `gguf` with `MODEL_ARCH.GEMMA3N`. "
+                        "Please upgrade `gguf`."
+                    )
+                self._gemma3n_name_map = get_tensor_name_map(MODEL_ARCH.GEMMA3N, self.config["num_hidden_layers"])
+            base_name = hf_name[: -len(suffix)] if suffix else hf_name
+            gguf_name = self._gemma3n_name_map.get_name(f"model.{base_name}")
+            if gguf_name is not None:
+                gguf_to_hf_name_map[gguf_name + suffix] = qual_name + hf_name
+
+    def process(self, weights, name, **kwargs):
+        if name.endswith(".altup_correct_scale.weight"):
+            name = name[: -len(".weight")]
+            return GGUFTensor(weights, name, {})
+
+        if name in ("altup_proj.weight", "altup_unembd_proj.weight") and weights.ndim in (2, 3):
+            if weights.ndim == 2:
+                weights = weights[np.newaxis, ...]
+            tensor_key_mapping = kwargs.get("tensor_key_mapping")
+            parsed_parameters = kwargs.get("parsed_parameters")
+            torch_dtype = kwargs.get("torch_dtype")
+            if tensor_key_mapping is not None and parsed_parameters is not None:
+                for idx in range(weights.shape[0]):
+                    key = f"{name}.{idx}"
+                    if key in tensor_key_mapping:
+                        tensor = torch.from_numpy(np.copy(weights[idx]))
+                        if torch_dtype is not None:
+                            tensor = tensor.to(torch_dtype)
+                        parsed_parameters["tensors"][tensor_key_mapping[key]] = tensor
+            return GGUFTensor(weights, None, {})
+
+        if name == "per_layer_token_embd.weight":
+            vocab_size_per_layer = self.config.get(
+                "_target_vocab_size_per_layer_input", self.config.get("vocab_size_per_layer_input")
+            )
+            if vocab_size_per_layer is not None and weights.shape[0] > vocab_size_per_layer:
+                weights = weights[:vocab_size_per_layer]
+            return GGUFTensor(weights, name, {})
+
+        return GGUFTensor(weights, name, {})
+
+
 class Lfm2TensorProcessor(TensorProcessor):
     def __init__(self, config=None):
         super().__init__(config=config)
@@ -466,6 +534,7 @@ TENSOR_PROCESSORS = {
     "nemotron": NemotronTensorProcessor,
     "gemma2": Gemma2TensorProcessor,
     "gemma3": Gemma2TensorProcessor,
+    "gemma3n": Gemma3nTensorProcessor,
     "lfm2": Lfm2TensorProcessor,
     "minimax-m2": MiniMaxM2TensorProcessor,
 }
@@ -514,6 +583,8 @@ def get_gguf_hf_weights_map(
         model_type = "qwen3moe"
     elif model_type == "gemma3_text":
         model_type = "gemma3"
+    elif model_type == "gemma3n_text":
+        model_type = "gemma3n"
     elif model_type == "gemma4_text":
         model_type = "gemma4"
     elif model_type == "umt5":
@@ -697,6 +768,54 @@ def load_gguf_checkpoint(gguf_checkpoint_path, return_tensors=False, model_to_lo
     if parsed_parameters["config"]["model_type"] == "gemma3":
         parsed_parameters["config"]["model_type"] = "gemma3_text"
 
+    # Gemma3n GGUF checkpoint only contains weights of text backbone
+    gemma3n_token_embd_vocab = None
+    if parsed_parameters["config"]["model_type"] == "gemma3n":
+        parsed_parameters["config"]["model_type"] = "gemma3n_text"
+        if "num_kv_shared_layers" in parsed_parameters["config"]:
+            shared_kv = parsed_parameters["config"]["num_kv_shared_layers"]
+            if isinstance(shared_kv, float) and shared_kv.is_integer():
+                parsed_parameters["config"]["num_kv_shared_layers"] = int(shared_kv)
+        if "layer_types" in parsed_parameters["config"]:
+            swa_pattern = parsed_parameters["config"]["layer_types"]
+            if isinstance(swa_pattern, bool):
+                parsed_parameters["config"]["layer_types"] = ["sliding_attention" if swa_pattern else "full_attention"]
+            elif isinstance(swa_pattern, int):
+                if swa_pattern <= 0:
+                    raise ValueError(f"`attention.sliding_window_pattern` must be positive, got {swa_pattern}.")
+                num_layers = parsed_parameters["config"].get("num_hidden_layers")
+                if num_layers is not None:
+                    parsed_parameters["config"]["layer_types"] = [
+                        "full_attention" if (i + 1) % swa_pattern == 0 else "sliding_attention"
+                        for i in range(num_layers)
+                    ]
+            elif isinstance(swa_pattern, list):
+                parsed_parameters["config"]["layer_types"] = [
+                    "sliding_attention" if is_swa else "full_attention" for is_swa in swa_pattern
+                ]
+        if "activation_sparsity_pattern" in parsed_parameters["config"]:
+            sparsity_scale = parsed_parameters["config"]["activation_sparsity_pattern"]
+            if not isinstance(sparsity_scale, list):
+                sparsity_scale = [sparsity_scale]
+            # llama.cpp stores Normal(0, 1).icdf(sparsity); invert via Normal(0, 1).cdf
+            parsed_parameters["config"]["activation_sparsity_pattern"] = [
+                0.0 if math.isinf(x) and x < 0 else round(0.5 * (1.0 + math.erf(x / math.sqrt(2.0))), 6)
+                for x in sparsity_scale
+            ]
+        # Infer laurel_rank and vocab_size_per_layer_input from tensor shapes when absent from metadata
+        for tensor in reader.tensors:
+            if tensor.name == "blk.0.laurel_l.weight" and len(tensor.shape) == 2:
+                # GGUF shape order is [in_features, out_features] = [hidden_size, laurel_rank]
+                parsed_parameters["config"]["laurel_rank"] = int(tensor.shape[1])
+            elif tensor.name == "per_layer_token_embd.weight" and len(tensor.shape) == 2:
+                # llama.cpp pads per_layer_token_embd from 262144 to vocab_size (262400) for official E2B/E4B
+                embd_rows = int(tensor.shape[1])
+                parsed_parameters["config"]["vocab_size_per_layer_input"] = (
+                    262_144 if embd_rows == 262_400 else embd_rows
+                )
+            elif tensor.name == "token_embd.weight" and len(tensor.shape) == 2:
+                gemma3n_token_embd_vocab = int(tensor.shape[1])
+
     # Gemma4 GGUF checkpoint only contains weights of text backbone
     if parsed_parameters["config"]["model_type"] == "gemma4":
         parsed_parameters["config"]["model_type"] = "gemma4_text"
@@ -770,6 +889,8 @@ def load_gguf_checkpoint(gguf_checkpoint_path, return_tensors=False, model_to_lo
         tokenizer_parameters = parsed_parameters["tokenizer"]
         if "tokens" in tokenizer_parameters:
             parsed_parameters["config"]["vocab_size"] = len(tokenizer_parameters["tokens"])
+        elif gemma3n_token_embd_vocab is not None:
+            parsed_parameters["config"]["vocab_size"] = gemma3n_token_embd_vocab
         else:
             logger.warning(
                 "Can't find a way to retrieve missing config vocab_size from tokenizer parameters. "
@@ -781,6 +902,12 @@ def load_gguf_checkpoint(gguf_checkpoint_path, return_tensors=False, model_to_lo
 
         config = parsed_parameters.get("config", {})
 
+        if (
+            architecture == "gemma3n"
+            and model_to_load is not None
+            and getattr(model_to_load.config, "vocab_size_per_layer_input", None) is not None
+        ):
+            config = {**config, "_target_vocab_size_per_layer_input": model_to_load.config.vocab_size_per_layer_input}
         ProcessorClass = TENSOR_PROCESSORS.get(architecture, TensorProcessor)
         processor = ProcessorClass(config=config)
 
@@ -795,6 +922,7 @@ def load_gguf_checkpoint(gguf_checkpoint_path, return_tensors=False, model_to_lo
                 name=name,
                 tensor_key_mapping=tensor_key_mapping,
                 parsed_parameters=parsed_parameters,
+                torch_dtype=torch_dtype,
             )
 
             weights = result.weights

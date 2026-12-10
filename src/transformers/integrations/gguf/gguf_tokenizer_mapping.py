@@ -295,6 +295,7 @@ GGUF_SENTENCEPIECE_BUILDERS = {
     "gemma": gemma_tokenizer,
     "gemma2": gemma_tokenizer,
     "gemma3": gemma_tokenizer,
+    "gemma3n": gemma_tokenizer,
     "phi3": phi3_tokenizer,
 }
 

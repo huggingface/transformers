@@ -18,14 +18,21 @@ from parameterized import parameterized
 
 from transformers import (
     AddedToken,
+    AutoConfig,
     AutoModelForCausalLM,
     AutoModelForSeq2SeqLM,
     AutoTokenizer,
+    Gemma3nForCausalLM,
+    Gemma3nTextConfig,
+    Gemma3nTextModel,
+    GgufConfig,
     UMT5Config,
     UMT5EncoderModel,
 )
 from transformers.testing_utils import (
+    require_accelerate,
     require_gguf,
+    require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
     slow,
@@ -269,6 +276,14 @@ class GgufIntegrationTests(unittest.TestCase):
             )
 
 
+def _is_gemma3n_gguf_supported():
+    if not is_gguf_available("0.17.0"):
+        return False
+    import gguf
+
+    return hasattr(gguf.MODEL_ARCH, "GEMMA3N")
+
+
 @require_gguf
 @require_torch_accelerator
 @slow
@@ -312,6 +327,7 @@ class GgufModelTests(unittest.TestCase):
     qwen3moe_model_id = "Qwen/Qwen3-30B-A3B-GGUF"
     umt5_encoder_model_id = "city96/umt5-xxl-encoder-gguf"
     lfm2_model_id = "LiquidAI/LFM2-1.2B-GGUF"
+    gemma3n_model_id = "unsloth/gemma-3n-E2B-it-GGUF"
 
     q4_0_phi3_model_id = "Phi-3-mini-4k-instruct-q4.gguf"
     q4_0_mistral_model_id = "mistral-7b-instruct-v0.2.Q4_0.gguf"
@@ -352,6 +368,7 @@ class GgufModelTests(unittest.TestCase):
     q4_k_m_qwen3moe_model_id = "Qwen3-30B-A3B-Q4_K_M.gguf"
     q8_0_umt5_encoder_model_id = "umt5-xxl-encoder-Q8_0.gguf"
     q4_k_m_lfm2_model_id = "LFM2-1.2B-Q4_K_M.gguf"
+    q4_k_m_gemma3n_model_id = "gemma-3n-E2B-it-Q4_K_M.gguf"
     gpt_oss_model_id = "unsloth/gpt-oss-20b-GGUF"
     gpt_oss_gguf_file = "gpt-oss-20b-Q5_K_M.gguf"
 
@@ -1148,3 +1165,273 @@ class GgufModelTests(unittest.TestCase):
 
         EXPECTED_TEXT = "Hello Atari 2600! es un videoj"
         self.assertEqual(tokenizer.decode(out[0], skip_special_tokens=True), EXPECTED_TEXT)
+
+    @unittest.skipUnless(_is_gemma3n_gguf_supported(), "test requires gguf with MODEL_ARCH.GEMMA3N support")
+    def test_gemma3n_q4_k_m(self):
+        tokenizer = AutoTokenizer.from_pretrained(self.gemma3n_model_id, gguf_file=self.q4_k_m_gemma3n_model_id)
+        model = AutoModelForCausalLM.from_pretrained(
+            self.gemma3n_model_id,
+            gguf_file=self.q4_k_m_gemma3n_model_id,
+            dtype=torch.bfloat16,
+            device_map="auto",
+        )
+
+        text = tokenizer(self.example_text, return_tensors="pt").to(model.device)
+        out = model.generate(**text, max_new_tokens=10, do_sample=False)
+
+        EXPECTED_TEXT = "Hello, I am a large language model created by Google"
+        self.assertEqual(tokenizer.decode(out[0], skip_special_tokens=True), EXPECTED_TEXT)
+
+
+@require_gguf
+@require_torch
+@require_accelerate
+@unittest.skipUnless(_is_gemma3n_gguf_supported(), "test requires gguf with MODEL_ARCH.GEMMA3N support")
+class GgufGemma3nTests(unittest.TestCase):
+    """Fast CPU unit tests for Gemma 3n GGUF config, tokenizer, and tensor loading."""
+
+    @staticmethod
+    def _write_gemma3n_gguf(
+        gguf_path: str,
+        model: Gemma3nForCausalLM,
+        *,
+        pad_per_layer_embd_to: int | None = None,
+        add_tokenizer: bool = True,
+        shared_kv_as_float: bool = False,
+        sliding_window_pattern_int: int | None = None,
+        rope_freq_base_swa: float | None = None,
+    ):
+        import gguf
+        import numpy as np
+
+        cfg = model.config
+        writer = gguf.GGUFWriter(gguf_path, "gemma3n")
+        writer.add_name("tiny-gemma3n-test")
+        writer.add_context_length(cfg.max_position_embeddings)
+        writer.add_block_count(cfg.num_hidden_layers)
+        writer.add_feed_forward_length(cfg.intermediate_size)
+        writer.add_embedding_length(cfg.hidden_size)
+        writer.add_key_length(cfg.head_dim)
+        writer.add_value_length(cfg.head_dim)
+        writer.add_head_count(cfg.num_attention_heads)
+        writer.add_head_count_kv(cfg.num_key_value_heads)
+        writer.add_layer_norm_rms_eps(cfg.rms_norm_eps)
+        writer.add_rope_freq_base(cfg.rope_parameters["full_attention"]["rope_theta"])
+        if rope_freq_base_swa is not None:
+            writer.add_rope_freq_base_swa(rope_freq_base_swa)
+        writer.add_sliding_window(cfg.sliding_window)
+        if sliding_window_pattern_int is not None:
+            writer.add_sliding_window_pattern(sliding_window_pattern_int)
+        else:
+            writer.add_sliding_window_pattern([t == "sliding_attention" for t in cfg.layer_types])
+        if shared_kv_as_float:
+            writer.add_float32("gemma3n.attention.shared_kv_layers", float(cfg.num_kv_shared_layers))
+        else:
+            writer.add_shared_kv_layers(cfg.num_kv_shared_layers)
+        writer.add_altup_active_idx(cfg.altup_active_idx)
+        writer.add_altup_num_inputs(cfg.altup_num_inputs)
+        writer.add_embedding_length_per_layer_input(cfg.hidden_size_per_layer_input)
+        writer.add_final_logit_softcapping(cfg.final_logit_softcapping)
+
+        normal = torch.distributions.normal.Normal(0, 1)
+        sparsity_scale = [
+            normal.icdf(torch.tensor(s, dtype=torch.float32)).item() for s in cfg.activation_sparsity_pattern
+        ]
+        writer.add_activation_sparsity_scale(sparsity_scale)
+
+        if add_tokenizer:
+            tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "▁Hello", "▁world", "▁", "  "] + [
+                f"tok{i}" for i in range(8, cfg.vocab_size)
+            ]
+            writer.add_tokenizer_model("llama")
+            writer.add_token_list(tokens)
+            writer.add_token_scores([0.0] * len(tokens))
+            writer.add_token_types([1] * len(tokens))
+            writer.add_bos_token_id(2)
+            writer.add_eos_token_id(1)
+            writer.add_unk_token_id(3)
+            writer.add_pad_token_id(0)
+            writer.add_add_space_prefix(False)
+
+        name_map = gguf.get_tensor_name_map(gguf.MODEL_ARCH.GEMMA3N, cfg.num_hidden_layers)
+        state = model.state_dict()
+        altup_projs = [None] * (cfg.altup_num_inputs - 1)
+        altup_unembds = [None] * (cfg.altup_num_inputs - 1)
+
+        for hf_name, tensor in state.items():
+            if hf_name == "lm_head.weight" and cfg.tie_word_embeddings:
+                continue
+            arr = tensor.detach().cpu().float().numpy()
+            if hf_name.startswith("model.altup_projections."):
+                idx = int(hf_name.split(".")[2])
+                altup_projs[idx] = arr
+                continue
+            if hf_name.startswith("model.altup_unembed_projections."):
+                idx = int(hf_name.split(".")[2])
+                altup_unembds[idx] = arr
+                continue
+            if hf_name == "model.embed_tokens_per_layer.weight" and pad_per_layer_embd_to is not None:
+                if arr.shape[0] < pad_per_layer_embd_to:
+                    pad = np.zeros((pad_per_layer_embd_to - arr.shape[0], arr.shape[1]), dtype=np.float32)
+                    arr = np.concatenate([arr, pad], axis=0)
+
+            base_name, suffix = hf_name, ""
+            if hf_name.endswith(".weight") or hf_name.endswith(".bias"):
+                base_name, suffix = hf_name.rsplit(".", 1)
+                suffix = "." + suffix
+            elif hf_name.endswith("_scale"):
+                # Match llama.cpp Gemma3NModel.filter_tensors appending ".weight"
+                suffix = ".weight"
+            gguf_name = name_map.get_name(base_name)
+            assert gguf_name is not None, f"Unmapped HF tensor in test helper: {hf_name}"
+            writer.add_tensor(gguf_name + suffix, arr)
+
+        writer.add_tensor("altup_proj.weight", np.stack(altup_projs, axis=0))
+        writer.add_tensor("altup_unembd_proj.weight", np.stack(altup_unembds, axis=0))
+
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+
+    def _make_tiny_model(self, *, tie_word_embeddings: bool = True) -> Gemma3nForCausalLM:
+        torch.manual_seed(0)
+        cfg = Gemma3nTextConfig(
+            vocab_size=64,
+            vocab_size_per_layer_input=64,
+            hidden_size=32,
+            hidden_size_per_layer_input=8,
+            intermediate_size=[64, 48, 64, 48],
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            num_kv_shared_layers=1,
+            layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
+            altup_num_inputs=4,
+            altup_active_idx=0,
+            laurel_rank=6,
+            sliding_window=16,
+            activation_sparsity_pattern=[0.95, 0.95, 0.0, 0.0],
+            final_logit_softcapping=30.0,
+            tie_word_embeddings=tie_word_embeddings,
+        )
+        model = Gemma3nForCausalLM(cfg).eval()
+        # Populate non-trivial weights for all norms/scales so norm_shift errors would immediately surface
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "norm" in name or "scale" in name:
+                    param.copy_(torch.linspace(0.7, 1.3, param.numel()).reshape(param.shape))
+        return model
+
+    def test_gemma3n_gguf_roundtrip_exact_parity(self):
+        orig_model = self._make_tiny_model(tie_word_embeddings=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gguf_filename = "tiny-gemma3n.gguf"
+            self._write_gemma3n_gguf(f"{tmpdir}/{gguf_filename}", orig_model)
+
+            loaded_cfg = AutoConfig.from_pretrained(tmpdir, gguf_file=gguf_filename)
+            self.assertIsInstance(loaded_cfg, Gemma3nTextConfig)
+            self.assertEqual(loaded_cfg.model_type, "gemma3n_text")
+            self.assertEqual(loaded_cfg.layer_types, orig_model.config.layer_types)
+            self.assertEqual(loaded_cfg.num_kv_shared_layers, 1)
+            self.assertEqual(loaded_cfg.altup_num_inputs, 4)
+            self.assertEqual(loaded_cfg.altup_active_idx, 0)
+            self.assertEqual(loaded_cfg.hidden_size_per_layer_input, 8)
+            self.assertEqual(loaded_cfg.laurel_rank, 6)
+            self.assertEqual(loaded_cfg.vocab_size_per_layer_input, 64)
+            self.assertEqual(loaded_cfg.intermediate_size, [64, 48, 64, 48])
+            self.assertEqual(loaded_cfg.activation_sparsity_pattern, [0.95, 0.95, 0.0, 0.0])
+
+            tokenizer = AutoTokenizer.from_pretrained(tmpdir, gguf_file=gguf_filename)
+            self.assertEqual(tokenizer.vocab_size, 64)
+            self.assertEqual(tokenizer.bos_token_id, 2)
+            self.assertEqual(tokenizer.eos_token_id, 1)
+
+            loaded_model, loading_info = AutoModelForCausalLM.from_pretrained(
+                tmpdir, gguf_file=gguf_filename, dtype=torch.float32, output_loading_info=True, use_kernels=False
+            )
+            loaded_model.eval()
+            self.assertEqual(set(loading_info["missing_keys"]), set())
+            self.assertEqual(set(loading_info["unexpected_keys"]), set())
+            self.assertEqual(set(loading_info["mismatched_keys"]), set())
+
+            for k, v in orig_model.state_dict().items():
+                torch.testing.assert_close(loaded_model.state_dict()[k], v, rtol=0, atol=0)
+
+            input_ids = torch.tensor([[2, 4, 5, 6]], dtype=torch.long)
+            with torch.no_grad():
+                orig_logits = orig_model(input_ids=input_ids).logits
+                loaded_logits = loaded_model(input_ids=input_ids).logits
+            torch.testing.assert_close(loaded_logits, orig_logits, rtol=0, atol=0)
+
+            out = loaded_model.generate(input_ids, max_new_tokens=3, do_sample=False)
+            self.assertEqual(out.shape, (1, 7))
+
+    def test_gemma3n_gguf_bfloat16_and_base_model(self):
+        orig_model = self._make_tiny_model(tie_word_embeddings=False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gguf_filename = "tiny-gemma3n-untied.gguf"
+            self._write_gemma3n_gguf(f"{tmpdir}/{gguf_filename}", orig_model)
+
+            loaded_bf16 = AutoModelForCausalLM.from_pretrained(
+                tmpdir,
+                gguf_file=gguf_filename,
+                dtype=torch.bfloat16,
+                quantization_config=GgufConfig(dequantize=True),
+                use_kernels=False,
+            )
+            self.assertEqual(loaded_bf16.model.altup_projections[0].weight.dtype, torch.bfloat16)
+            self.assertEqual(loaded_bf16.model.altup_unembed_projections[0].weight.dtype, torch.bfloat16)
+            self.assertFalse(loaded_bf16.config.tie_word_embeddings)
+
+            # Verify loading directly into Gemma3nTextModel (no "model." prefix)
+            base_model, loading_info = Gemma3nTextModel.from_pretrained(
+                tmpdir, gguf_file=gguf_filename, dtype=torch.float32, output_loading_info=True, use_kernels=False
+            )
+            self.assertEqual(set(loading_info["missing_keys"]), set())
+            self.assertEqual(set(loading_info["unexpected_keys"]), set())
+            self.assertEqual(set(loading_info["mismatched_keys"]), set())
+            torch.testing.assert_close(
+                base_model.altup_projections[0].weight,
+                orig_model.model.altup_projections[0].weight,
+                rtol=0,
+                atol=0,
+            )
+
+    def test_gemma3n_gguf_metadata_and_padding_edge_cases(self):
+        from transformers.modeling_gguf_pytorch_utils import load_gguf_checkpoint
+
+        orig_model = self._make_tiny_model(tie_word_embeddings=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) f32 shared_kv_layers, integer sliding_window_pattern, rope_freq_base_swa,
+            #    missing tokenizer (vocab_size inferred from token_embd.weight), and 262400 PLE padding
+            gguf_path = f"{tmpdir}/edge-gemma3n.gguf"
+            self._write_gemma3n_gguf(
+                gguf_path,
+                orig_model,
+                pad_per_layer_embd_to=262_400,
+                add_tokenizer=False,
+                shared_kv_as_float=True,
+                sliding_window_pattern_int=4,
+                rope_freq_base_swa=50_000.0,
+            )
+            loaded_cfg = AutoConfig.from_pretrained(tmpdir, gguf_file="edge-gemma3n.gguf")
+            self.assertEqual(loaded_cfg.num_kv_shared_layers, 1)
+            self.assertIsInstance(loaded_cfg.num_kv_shared_layers, int)
+            self.assertEqual(
+                loaded_cfg.layer_types,
+                ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            )
+            self.assertEqual(loaded_cfg.rope_parameters["sliding_attention"]["rope_theta"], 50_000.0)
+            self.assertEqual(loaded_cfg.vocab_size, 64)
+            self.assertEqual(loaded_cfg.vocab_size_per_layer_input, 262_144)
+
+            parsed = load_gguf_checkpoint(gguf_path, return_tensors=True, model_to_load=orig_model)
+            self.assertEqual(parsed["tensors"]["model.embed_tokens_per_layer.weight"].shape, (64, 32))
+
+            # 2) Extended-vocab per_layer_token_embd (e.g., 262200 != 262400) is NOT truncated
+            ext_path = f"{tmpdir}/ext-gemma3n.gguf"
+            self._write_gemma3n_gguf(ext_path, orig_model, pad_per_layer_embd_to=262_200, add_tokenizer=False)
+            ext_cfg = AutoConfig.from_pretrained(tmpdir, gguf_file="ext-gemma3n.gguf")
+            self.assertEqual(ext_cfg.vocab_size_per_layer_input, 262_200)
