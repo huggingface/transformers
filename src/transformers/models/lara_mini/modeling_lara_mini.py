@@ -35,7 +35,7 @@ from ...integrations import (
     use_kernelized_func,
 )
 from ...integrations.accelerate import force_accelerate_hooks
-from ...integrations.packed_linear_attention import packed_causal_conv1d_forward, supports_packed_eval
+from ...integrations.packed_linear_attention import packed_causal_conv1d_forward, supports_packed_inference
 from ...masking_utils import create_causal_mask, create_recurrent_attention_mask, create_sliding_window_causal_mask
 from ...modeling_flash_attention_utils import FlashAttentionKwargs
 from ...modeling_layers import GradientCheckpointingLayer
@@ -343,7 +343,7 @@ def causal_conv1d_fn(
 
 
 @use_kernel_forward_from_hub("causal_conv1d_forward")
-@supports_packed_eval(packed_causal_conv1d_forward)
+@supports_packed_inference(packed_causal_conv1d_forward)
 def causal_conv1d_forward(
     conv1d: nn.Conv1d,
     hidden_states: torch.Tensor,

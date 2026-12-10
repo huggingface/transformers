@@ -25,7 +25,7 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
-def supports_packed_eval(
+def supports_packed_inference(
     varlen_func: Callable[..., R], keyword: str = "cu_seq_lens_q"
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator to re-route an operation to a version that supports packed sequences for evaluation, if the `keyword`

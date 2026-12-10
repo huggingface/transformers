@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from .conv1d import packed_causal_conv1d_forward
-from .utils import supports_packed_eval
+from .utils import supports_packed_inference
 
 
 __all__ = ["supports_packed_eval", "packed_causal_conv1d_forward"]
