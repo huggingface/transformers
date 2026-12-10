@@ -206,6 +206,8 @@ class Concatenate(ConversionOps):
     ) -> dict[str, torch.Tensor]:
         target_pattern = self.get_target_pattern(target_patterns)
         all_tensors = []
+        # Very important to keep the relative order of the source patterns here, so we iterate over them not the
+        # input directly as it's unordered! Skip patterns that prior ops in the chain (e.g. `Fp8Dequantize`)
 
         for source_pattern in source_patterns:
             if source_pattern not in input_dict:
@@ -279,6 +281,9 @@ class MergeModulelist(ConversionOps):
         single_mapping = len(input_dict) == 1 and len(target_patterns) == 1
         merged: dict[str, torch.Tensor] = {}
         for source_pattern in list(input_dict.keys()):
+            # Immediately free the input dict, so that we do not keep many copies simultaneously - otherwise we have to
+            # wait for this function to return to be able to clean-up, and if the size of the input_dict is larger than 1
+            # (such as the MoEs' gate_proj/up_proj merging), we are wasting quite some memory
             tensors = input_dict.pop(source_pattern)
             target_pattern = target_patterns[0] if single_mapping else source_pattern
             if isinstance(tensors, torch.Tensor):
@@ -925,8 +930,9 @@ class WeightTransform:
         # `distributed_operation`, `quantization_operation`, `layer_targets` kept for PEFT BC
         self.distributed_operation: Any = None
         self.quantization_operation: Any = None
-        self.collected_tensors: dict[Any, dict[str, list[Future]]] = defaultdict(lambda: defaultdict(list))
         self.layer_targets: dict[str, set[str]] = defaultdict(set)
+
+        self.collected_tensors: dict[Any, dict[str, list[Future]]] = defaultdict(lambda: defaultdict(list))
         self._trace: list[str] = []
 
         # Flag to notice if the Transform was used
@@ -1007,7 +1013,7 @@ class WeightTransform:
 
     @trace_loading
     def add_tensor(self, pattern: str, component: str, future: Any, _legacy_future: Any = None):
-        # Accept legacy 4-arg PEFT call `add_tensor(target_key, source_key, source_pattern, tensor)`
+        # Accept legacy 4-arg PEFT call `add_tensor(target_key, source_key, source_pattern, tensor)` for BC only
         if _legacy_future is not None:
             target_key, source_key, source_pattern, tensor = pattern, component, future, _legacy_future
             self.collected_tensors[""][source_pattern].append(tensor)
@@ -1094,7 +1100,7 @@ class WeightTransform:
 
     def materialize_tensors(self) -> dict[Any, dict[str, list[torch.Tensor]]]:
         """
-        Materialize all tensors collected in `self.collected_tensors` (`component -> pattern -> list[Future | Callable | Tensor]`).
+        Materialize all tensors collected in `self.collected_tensors`. We collect them with 3 nesting levels: `component -> pattern -> list[Future | Callable | Tensor]`
         Entries are popped from `self.collected_tensors` as they are materialized so references are freed early during
         conversion rather than held for the entire `convert` pass.
 
