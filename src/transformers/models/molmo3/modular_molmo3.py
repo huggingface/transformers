@@ -1182,7 +1182,7 @@ class Molmo3Model(Molmo2Model):
 
         # Difference from Molmo2: position embeddings are added before pooling
         position_embeddings = self.patch_position_embedding(patch_features, image_position_ids.clamp(min=0))
-        patch_features = patch_features + position_embeddings.to(patch_features.device, patch_features.dtype)
+        patch_features = patch_features + position_embeddings.to(patch_features)
         split_sizes = image_grids[:, 0] * image_grids[:, 1] + image_grids[:, 2] * image_grids[:, 3]
         # As in Molmo2, the pooling indices of each image index its own patches
         if image_grids.shape[0] > 1:
@@ -1248,8 +1248,7 @@ class Molmo3Model(Molmo2Model):
             special_image_mask = inputs_embeds[..., None, :] == self.get_input_embeddings()(image_token_ids)
             special_image_mask = special_image_mask.all(-1).any(-1)
         else:
-            special_image_mask = (input_ids[..., None] == image_token_ids.to(input_ids.device)).any(-1)
-            special_image_mask = special_image_mask.to(inputs_embeds.device)
+            special_image_mask = (input_ids[..., None].to(inputs_embeds.device) == image_token_ids).any(-1)
 
         n_image_tokens = special_image_mask.sum()
         n_image_features = image_features.shape[0]
