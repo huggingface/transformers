@@ -297,6 +297,7 @@ Load a feature extractor to preprocess the audio file and return the `input` as 
 Pass your inputs to the model and return the logits:
 
 ```py
+>>> import torch
 >>> from transformers import AutoModelForAudioClassification
 
 >>> model = AutoModelForAudioClassification.from_pretrained("stevhliu/my_awesome_minds_model")
@@ -307,8 +308,6 @@ Pass your inputs to the model and return the logits:
 Get the class with the highest probability, and use the model's `id2label` mapping to convert it to a label:
 
 ```py
->>> import torch
-
 >>> predicted_class_ids = torch.argmax(logits).item()
 >>> predicted_label = model.config.id2label[predicted_class_ids]
 >>> predicted_label

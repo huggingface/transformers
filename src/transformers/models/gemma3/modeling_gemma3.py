@@ -33,6 +33,8 @@ from ...integrations import use_kernel_forward_from_hub, use_kernelized_func
 from ...masking_utils import (
     _preprocess_mask_arguments,
     blockwise_overlay,
+    create_bidirectional_mask,
+    create_bidirectional_sliding_window_mask,
     create_causal_mask,
     create_masks_for_generate,
     create_sliding_window_causal_mask,
@@ -137,7 +139,7 @@ class Gemma3RMSNorm(nn.Module):
 
 
 class Gemma3RotaryEmbedding(nn.Module):
-    def __init__(self, config: Gemma3TextConfig, device=None):
+    def __init__(self, config: Gemma3TextConfig):
         super().__init__()
         self.max_seq_len_cached = config.max_position_embeddings
         self.original_max_seq_len = config.max_position_embeddings
@@ -153,14 +155,14 @@ class Gemma3RotaryEmbedding(nn.Module):
             rope_init_fn: Callable = self.compute_default_rope_parameters
             if self.rope_type[layer_type] != "default":
                 rope_init_fn = ROPE_INIT_FUNCTIONS[self.rope_type[layer_type]]
-            curr_inv_freq, curr_attention_scaling = rope_init_fn(self.config, device, layer_type=layer_type)
+            curr_inv_freq, curr_attention_scaling = rope_init_fn(self.config, layer_type=layer_type)
             setattr(self, f"{layer_type}_inv_freq", nn.Buffer(curr_inv_freq, persistent=False))
             setattr(self, f"{layer_type}_original_inv_freq", nn.Buffer(curr_inv_freq.clone(), persistent=False))
             setattr(self, f"{layer_type}_attention_scaling", curr_attention_scaling)
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: Gemma3TextConfig, device=None, layer_type: str | None = None, **kwargs
+        config: Gemma3TextConfig, layer_type: str | None = None, **kwargs
     ) -> tuple[torch.Tensor, float]:
         """
         Computes the inverse frequencies according to the original RoPE implementation
@@ -182,7 +184,7 @@ class Gemma3RotaryEmbedding(nn.Module):
         attention_factor = 1.0  # Unused in this type of RoPE
         # Compute the inverse frequencies
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-        return inv_freq.to(device), attention_factor
+        return inv_freq, attention_factor
 
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
     def forward(self, x, position_ids, layer_type):
@@ -304,7 +306,12 @@ class Gemma3Attention(nn.Module):
             config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
         )
         self.attn_logit_softcapping = self.config.attn_logit_softcapping
-        self.sliding_window = config.sliding_window if self.layer_type == "sliding_attention" else None
+        # Bidirectional configs store the half window, +1 because flash attention sets inclusive boundaries
+        self.sliding_window = (
+            config.sliding_window + int(getattr(config, "use_bidirectional_attention", False))
+            if self.layer_type == "sliding_attention"
+            else None
+        )
         self.is_sliding = self.layer_type == "sliding_attention"
 
         self.q_norm = Gemma3RMSNorm(config.head_dim, eps=config.rms_norm_eps)
@@ -440,19 +447,6 @@ class Gemma3PreTrainedModel(PreTrainedModel):
                 init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), curr_inv_freq)
 
 
-def _bidirectional_window_overlay(sliding_window: int) -> Callable[[int, int, int, int], bool]:
-    """
-    Enables a bidirectional mask within the sliding window.
-    """
-
-    def inner_mask(batch_idx: int, head_idx: int, q_idx: int, kv_idx: int) -> bool:
-        """A token can attend to any other token if their absolute distance is within
-        the (exclusive) sliding window size (distance < sliding_window)."""
-        return abs(q_idx - kv_idx) < sliding_window
-
-    return inner_mask
-
-
 @auto_docstring
 class Gemma3TextModel(Gemma3PreTrainedModel):
     config: Gemma3TextConfig
@@ -515,17 +509,18 @@ class Gemma3TextModel(Gemma3PreTrainedModel):
                 "cache": cache,
                 "position_ids": position_ids,
             }
-            sliding_mask_kwargs = mask_kwargs.copy()
-
-            if self.config.use_bidirectional_attention:
-                mask_kwargs["or_mask_function"] = lambda *args: torch.tensor(True, dtype=torch.bool)
-                sliding_mask_kwargs["or_mask_function"] = _bidirectional_window_overlay(self.config.sliding_window)
 
             # Create the masks
-            causal_mask_mapping = {
-                "full_attention": create_causal_mask(**mask_kwargs),
-                "sliding_attention": create_sliding_window_causal_mask(**sliding_mask_kwargs),
-            }
+            if self.config.use_bidirectional_attention:
+                causal_mask_mapping = {
+                    "full_attention": create_bidirectional_mask(**mask_kwargs),
+                    "sliding_attention": create_bidirectional_sliding_window_mask(**mask_kwargs),
+                }
+            else:
+                causal_mask_mapping = {
+                    "full_attention": create_causal_mask(**mask_kwargs),
+                    "sliding_attention": create_sliding_window_causal_mask(**mask_kwargs),
+                }
 
         # embed positions
         hidden_states = inputs_embeds

@@ -36,9 +36,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -124,6 +124,17 @@ class InklingTextModelTests(CausalLMModelTest, unittest.TestCase):
         torch.testing.assert_close(loaded_gate.global_scale.cpu(), gate.global_scale, rtol=0, atol=0)
         self.assertEqual(weights.dtype, dtype)
         self.assertEqual(gammas.dtype, dtype)
+
+    @require_torch_bf16
+    def test_sdpa_padded_float32_model_under_bfloat16_autocast(self):
+        config, input_ids, *_ = self.model_tester.prepare_config_and_inputs()
+        model = InklingForCausalLM(config).to(torch_device)
+        model.set_attn_implementation("sdpa")
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[0, :2] = 0
+        with torch.autocast(device_type=torch_device, dtype=torch.bfloat16):
+            logits = model(input_ids, attention_mask=attention_mask).logits
+        self.assertTrue(torch.isfinite(logits).all())
 
     def test_generate_static_cache_matches_dynamic_cache(self):
         """
@@ -215,10 +226,6 @@ class InklingAudio2TextModelTest(ALMModelTest, unittest.TestCase):
 
     @unittest.skip("The tester has no image in input dict")
     def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_multimodal_outputs_are_returned(self):
         pass
 
     @parameterized.expand([True, False, None])
