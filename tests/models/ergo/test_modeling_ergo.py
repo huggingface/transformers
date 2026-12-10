@@ -174,6 +174,16 @@ class ErgoModelTest(CausalLMModelTest, unittest.TestCase):
                         self.assertEqual(torch.count_nonzero(parameter.grad), 0)
 
     @require_torch_greater_or_equal("2.14")
+    def test_chunked_loss_retained_graph(self):
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        model = ErgoForCausalLM(config).to(torch_device).train()
+        loss = model(**inputs_dict, labels=inputs_dict["input_ids"], use_cache=False, skip_logits=True).loss
+        gradient = torch.autograd.grad(loss, model.lm_head.weight, retain_graph=True)[0]
+        scaled_gradient = torch.autograd.grad(2 * loss, model.lm_head.weight)[0]
+        self.assertGreater(torch.count_nonzero(gradient), 0)
+        torch.testing.assert_close(scaled_gradient, 2 * gradient)
+
+    @require_torch_greater_or_equal("2.14")
     def test_chunked_loss_requires_supported_head_and_loss(self):
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         model = ErgoForCausalLM(config).to(torch_device)

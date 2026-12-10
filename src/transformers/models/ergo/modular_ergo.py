@@ -366,8 +366,10 @@ class ErgoLinearWithFP32Output(nn.Linear):
                     weight.float(),
                     labels.reshape(-1),
                     ignore_index=ignore_index,
-                    reduction="none",
-                    options=nn.LinearCrossEntropyOptions(acc_policy="accurate", acc_dtype=torch.float32),
+                    reduction="sum",
+                    options=nn.LinearCrossEntropyOptions(
+                        acc_policy="accurate", acc_dtype=torch.float32, allow_retain_graph=True
+                    ),
                 )
             if (
                 hidden_states.is_cuda
@@ -657,7 +659,7 @@ class ErgoForCausalLM(DeepseekV3ForCausalLM):
                 raise ValueError("Shifted labels must match the hidden-state token dimensions.")
             shift_labels = shift_labels.to(hidden_states.device).contiguous()
             # Call the module so sharding hooks also run for the loss-only path.
-            loss = self.lm_head(hidden_states, labels=shift_labels, ignore_index=ignore_index).sum()
+            loss = self.lm_head(hidden_states, labels=shift_labels, ignore_index=ignore_index)
             num_items = kwargs.get("num_items_in_batch")
             if num_items is None:
                 count = (shift_labels != ignore_index).sum()
