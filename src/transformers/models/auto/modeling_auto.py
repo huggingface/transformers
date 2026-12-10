@@ -1678,7 +1678,7 @@ MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES = OrderedDict(
         ("squeezebert", "SqueezeBertForSequenceClassification"),
         ("stablelm", "StableLmForSequenceClassification"),
         ("starcoder2", "Starcoder2ForSequenceClassification"),
-        ("t5", "T5ForSequenceClassification"),
+        ("t5", ("T5ForSequenceClassification", "T5EncoderForSequenceClassification")),
         ("t5gemma", "T5GemmaForSequenceClassification"),
         ("t5gemma2", "T5Gemma2ForSequenceClassification"),
         ("tapas", "TapasForSequenceClassification"),
