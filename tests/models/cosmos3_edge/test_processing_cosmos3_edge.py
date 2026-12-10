@@ -58,15 +58,30 @@ class Cosmos3EdgeProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             {"expected_dim": 0, "output_length": 176},
         ]
 
-    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False, image_sizes=None):
-        """Create small 64x96 inputs aligned to patch_size * merge_size (32).
-
-        The fixed size keeps the processor tests lightweight and valid for patch
-        merging; it is unrelated to testing per-image keyword arguments.
-        """
-        if not image_sizes:
-            image_sizes = [[64, 96]] * (batch_size or 1)
-        return super().prepare_images_inputs(batch_size=batch_size, nested=nested, image_sizes=image_sizes)
+    def prepare_images_inputs(
+        self,
+        batch_size: int | None = None,
+        min_resolution: int = 30,
+        max_resolution: int = 400,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        equal_resolution: bool = True,
+        numpify: bool = False,
+        torchify: bool = False,
+        nested: bool = False,
+    ):
+        """Create small inputs aligned to patch_size * merge_size (32)."""
+        return super().prepare_images_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=32,
+            equal_resolution=equal_resolution,
+            numpify=numpify,
+            torchify=torchify,
+            nested=nested,
+        )
 
     def prepare_videos_inputs(
         self, batch_size: int | None = None, video_sizes: list[list[int, int, int]] | None = None

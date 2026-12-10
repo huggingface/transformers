@@ -37,13 +37,6 @@ if is_torch_available():
 class Sam2ProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = Sam2Processor
 
-    def prepare_images_inputs(self, **kwargs):
-        """This function prepares a list of PIL images, or a list of numpy arrays if one specifies numpify=True,
-        or a list of PyTorch tensors if one specifies torchify=True.
-        """
-        image_inputs = torch.randint(0, 256, size=(1, 3, 30, 400), dtype=torch.uint8)
-        return image_inputs
-
     def prepare_mask_inputs(self):
         """This function prepares a list of PIL images, or a list of numpy arrays if one specifies numpify=True,
         or a list of PyTorch tensors if one specifies torchify=True.

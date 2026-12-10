@@ -33,12 +33,31 @@ class GlmImageProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     # Tiny processor created with make_tiny_processor.py from "zai-org/GLM-Image"
     tiny_model_id = "hf-internal-testing/tiny-processor-glm_image"
 
-    def prepare_images_inputs(self, batch_size: int | None = None, nested: bool = False, image_sizes=None):
+    def prepare_images_inputs(
+        self,
+        batch_size: int | None = None,
+        min_resolution: int = 30,
+        max_resolution: int = 400,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        equal_resolution: bool = True,
+        numpify: bool = False,
+        torchify: bool = False,
+        nested: bool = False,
+    ):
         """Override to create images with valid aspect ratio (< 4) for GLM-Image."""
-        # GLM-Image requires aspect ratio < 4, so use near-square images
-        if not image_sizes:
-            image_sizes = [[256, 256]] * (batch_size or 1)
-        return super().prepare_images_inputs(batch_size=batch_size, nested=nested, image_sizes=image_sizes)
+        # GLM-Image requires aspect ratio < 4, so use square images
+        return super().prepare_images_inputs(
+            batch_size=batch_size,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            equal_resolution=True,
+            numpify=numpify,
+            torchify=torchify,
+            nested=nested,
+        )
 
     def test_processor_text_has_no_visual(self):
         # GLM-Image generates images and requires homogeneous source-image counts within a batch.

@@ -50,6 +50,8 @@ from transformers.testing_utils import (
 from transformers.utils import is_torch_available, is_vision_available
 from transformers.video_utils import get_video_size
 
+from .test_image_processing_common import prepare_image_inputs
+
 
 parent_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.append(os.path.join(parent_dir, "utils"))
@@ -59,7 +61,7 @@ from fetch_hub_objects_for_ci import url_to_local_path  # noqa: E402
 global_rng = random.Random()
 
 if is_vision_available():
-    from PIL import Image
+    pass
 
 if is_torch_available():
     import torch
@@ -116,14 +118,6 @@ MODALITY_TEST_SPECS = {
         "valid_kwargs_key": None,
     },
 }
-
-
-def prepare_images_inputs(image_size: list[int, int] | None = None):
-    """This function prepares a list of PIL images"""
-    image_size = image_size if image_size is not None else [30, 400]
-    image_inputs = [np.random.randint(255, size=(3, *image_size), dtype=np.uint8)]
-    image_inputs = [Image.fromarray(np.moveaxis(x, 0, -1)) for x in image_inputs]
-    return image_inputs
 
 
 def floats_list(shape, scale=1.0, rng=None, name=None):
@@ -507,19 +501,34 @@ class ProcessorTesterMixin:
 
     @require_vision
     def prepare_images_inputs(
-        self, batch_size: int | None = None, nested: bool = False, image_sizes: list[list[int, int]] | None = None
+        self,
+        batch_size: int | None = None,
+        min_resolution: int = 30,
+        max_resolution: int = 400,
+        num_channels: int = 3,
+        size_divisor: int | None = None,
+        equal_resolution: bool = False,
+        numpify: bool = False,
+        torchify: bool = False,
+        nested: bool = False,
     ):
         """This function prepares a list of PIL images for testing"""
-        if image_sizes is not None:
-            batch_size = len(image_sizes)
+        image_inputs = prepare_image_inputs(
+            batch_size=batch_size or 1,
+            min_resolution=min_resolution,
+            max_resolution=max_resolution,
+            num_channels=num_channels,
+            size_divisor=size_divisor,
+            equal_resolution=equal_resolution,
+            numpify=numpify,
+            torchify=torchify,
+            nested=nested,
+        )
 
+        # delete this branch if it doesnt break many tests
         if batch_size is None:
-            return prepare_images_inputs()[0]
-        if batch_size < 1:
-            raise ValueError("batch_size must be greater than 0")
-        if nested:
-            return [prepare_images_inputs(size) for size in image_sizes]
-        return [prepare_images_inputs(size)[0] for size in image_sizes]
+            return image_inputs[0]
+        return image_inputs
 
     @require_vision
     def prepare_videos_inputs(
@@ -1912,8 +1921,14 @@ class ProcessorTesterMixin:
         if processor.tokenizer.pad_token_id is None:
             processor.tokenizer.pad_token_id = processor.tokenizer.eos_token_id
 
-        image_sizes = [[100, 100], [300, 100], [500, 30], [213, 167]]
-        image_inputs = self.prepare_images_inputs(image_sizes=image_sizes)
+        # Generate random sized images in every run, or. is it better to force these sizes???
+        image_inputs = self.prepare_images_inputs(
+            batch_size=4,
+            min_resolution=30,
+            max_resolution=500,
+            equal_resolution=False,
+        )
+        image_sizes = [[image.size[1], image.size[0]] for image in image_inputs]
         text = self.prepare_text_inputs(batch_size=len(image_sizes), modalities=["image"])
         inputs = processor(
             text=text,

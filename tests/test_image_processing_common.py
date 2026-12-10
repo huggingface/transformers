@@ -96,6 +96,7 @@ def prepare_image_inputs(
     equal_resolution=False,
     numpify=False,
     torchify=False,
+    nested=False,
 ):
     """This function prepares a list of PIL images, or a list of numpy arrays if one specifies numpify=True,
     or a list of PyTorch tensors if one specifies torchify=True.
@@ -104,6 +105,7 @@ def prepare_image_inputs(
     """
 
     assert not (numpify and torchify), "You cannot specify both numpy and PyTorch tensors at the same time"
+    assert batch_size >= 1, "batch_size must be greater than 0"
 
     image_inputs = []
     for i in range(batch_size):
@@ -128,6 +130,8 @@ def prepare_image_inputs(
         # Numpy images are typically in channels last format
         image_inputs = [image.transpose(1, 2, 0) for image in image_inputs]
 
+    if nested:
+        image_inputs = [[image] for image in image_inputs]
     return image_inputs
 
 

@@ -14,9 +14,6 @@
 
 import unittest
 
-import numpy as np
-from PIL import Image
-
 from transformers.testing_utils import require_torch, require_torchvision, require_vision
 from transformers.utils import is_vision_available
 
@@ -25,13 +22,6 @@ from ...test_processing_common import ProcessorTesterMixin
 
 if is_vision_available():
     from transformers import VideoLlama3Processor
-
-
-def prepare_images_inputs():
-    """This function prepares a list of PIL images"""
-    image_inputs = [np.random.randint(255, size=(3, 15, 50), dtype=np.uint8)]
-    image_inputs = [Image.fromarray(np.moveaxis(x, 0, -1)) for x in image_inputs]
-    return image_inputs
 
 
 @require_vision
