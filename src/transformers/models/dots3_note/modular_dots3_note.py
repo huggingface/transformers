@@ -531,7 +531,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
-        key_states, value_states = self.expand_kv(seq_length, k_pass, k_rot, **kwargs)
+        key_states, value_states = self.expand_kv(k_pass, k_rot, query_length=seq_length, **kwargs)
 
         topk_indices = None
         if self.indexer is not None:
