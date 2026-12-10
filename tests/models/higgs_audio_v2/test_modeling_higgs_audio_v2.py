@@ -36,10 +36,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import global_rng, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin, has_similar_generate_outputs
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, global_rng, ids_tensor, random_attention_mask
+from ...test_modeling_common import ModelTesterMixin
 from ...test_processing_common import url_to_local_path
 
 
@@ -225,6 +226,10 @@ class HiggsAudioV2ModelTest(ModelTesterMixin, GenerationTesterMixin, unittest.Te
                 }
             )
         return logits_processor_kwargs
+
+    def _get_modality_bad_words_kwargs(self, config):
+        # Same as above: `bad_words_ids` can't be used with the audio codebook logits
+        return {}
 
     def test_config(self):
         self.config_tester.run_common_tests()

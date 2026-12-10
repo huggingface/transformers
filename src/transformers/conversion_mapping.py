@@ -2529,8 +2529,8 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
     ]
 
-    mapping["sarvam_moe"] = mapping["qwen2_moe"].copy()
-    mapping["sarvam_moe"] += [
+    mapping["bailing_moe"] = mapping["qwen2_moe"].copy()
+    mapping["bailing_moe"] += [
         WeightRenaming(r"^model\.word_embeddings\.", "model.embed_tokens."),
         WeightRenaming(r"\.attention\.", ".self_attn."),
         # GQA, so the fused rows `[q|k|v]` are split by each target's size
@@ -2544,8 +2544,9 @@ def _build_checkpoint_conversion_mapping():
         WeightRenaming(r"\.self_attn\.key_layernorm\.", ".self_attn.k_norm."),
         WeightRenaming(r"\.mlp\.gate\.expert_bias", ".mlp.gate.e_score_correction_bias"),
     ]
-    # Param2Moe checkpoints use the same original names as SarvamMoE
-    mapping["param2moe"] = mapping["sarvam_moe"].copy()
+    # SarvamMoE and Param2Moe checkpoints use the same original names as Ling 2 (BailingMoeV2)
+    mapping["sarvam_moe"] = mapping["bailing_moe"].copy()
+    mapping["param2moe"] = mapping["bailing_moe"].copy()
 
     mapping["ernie4_5_moe"] = mapping["qwen2_moe"].copy()
     mapping["ernie4_5_moe"] += [
