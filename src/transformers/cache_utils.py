@@ -2364,7 +2364,8 @@ class DynamicCache(Cache):
                 if config is None:
                     # If there is a sliding window tensor, use it to initialize the layer
                     if sliding_window_tensor is not None:
-                        layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor.item()))
+                        # DataParallel gathers one sliding window per replica and cat them - it's the same value so take the 1st one
+                        layers.append(DynamicSlidingWindowLayer(sliding_window=sliding_window_tensor[0].item()))
                     else:
                         layers.append(DynamicLayer())
                 # Update the layer with the data if any. Without a config, layers without data (uninitialized layers
