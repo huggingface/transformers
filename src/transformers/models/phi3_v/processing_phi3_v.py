@@ -56,9 +56,11 @@ class Phi3VProcessor(ProcessorMixin):
         """
         vision_data = {}
         if image_sizes is not None:
-            images_kwargs = self._merge_kwargs(**kwargs)["images_kwargs"]
-            num_crops = images_kwargs.get("num_crops", self.image_processor.num_crops)
-            crop_size = images_kwargs.get("size", self.image_processor.size)["height"]
+            images_kwargs = self.image_processor._merge_and_standardize_kwargs(
+                **self._merge_kwargs(**kwargs)["images_kwargs"]
+            )
+            num_crops = images_kwargs["num_crops"]
+            crop_size = images_kwargs["size"].height
             num_image_tokens, num_image_patches = [], []
             for image_size in image_sizes:
                 height, width = self.image_processor.get_resized_size(*image_size, num_crops, crop_size)
