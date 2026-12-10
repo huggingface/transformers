@@ -24,7 +24,6 @@ from typing import Any, Optional
 import numpy as np
 import torch
 from torch import nn
-from torchvision.io import read_image
 from torchvision.transforms.v2 import functional as tvF
 
 from ...image_processing_backends import TorchvisionBackend
@@ -50,6 +49,7 @@ from ...image_utils import (
     get_image_size,
     get_image_size_for_max_height_width,
     get_max_height_width,
+    load_image_as_tensor,
     validate_annotations,
 )
 from ...processing_utils import ImagesKwargs, Unpack
@@ -227,7 +227,7 @@ def compute_segments(
     return segmentation, segments
 
 
-# inspired by https://github.com/facebookresearch/conditional_detr/blob/master/datasets/coco.py#L33
+# inspired by https://github.com/facebookresearch/detr/blob/master/datasets/coco.py#L33
 def convert_coco_poly_to_mask(segmentations, height: int, width: int, device: torch.device) -> torch.Tensor:
     """
     Convert a COCO polygon annotation to a mask.
@@ -262,7 +262,7 @@ def convert_coco_poly_to_mask(segmentations, height: int, width: int, device: to
     return masks
 
 
-# inspired by https://github.com/facebookresearch/conditional_detr/blob/master/datasets/coco.py#L50
+# inspired by https://github.com/facebookresearch/detr/blob/master/datasets/coco.py#L50
 def prepare_coco_detection_annotation(
     image,
     target,
@@ -396,7 +396,7 @@ def prepare_coco_panoptic_annotation(
     new_target["orig_size"] = torch.as_tensor([image_height, image_width], dtype=torch.int64, device=image.device)
 
     if "segments_info" in target:
-        masks = read_image(annotation_path).permute(1, 2, 0).to(dtype=torch.int32, device=image.device)
+        masks = load_image_as_tensor(str(annotation_path)).permute(1, 2, 0).to(dtype=torch.int32, device=image.device)
         masks = rgb_to_id(masks)
 
         ids = torch.as_tensor([segment_info["id"] for segment_info in target["segments_info"]], device=image.device)
