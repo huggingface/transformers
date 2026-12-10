@@ -103,8 +103,8 @@ from transformers.utils.import_utils import (
     is_torch_npu_available,
 )
 
+from .._helpers import compare_state_dicts
 from ..test_memory_cleanup_mixin import MemoryCleanupMixin
-from ..test_modeling_common import compare_state_dicts
 
 
 sys.path.append(str(Path(__file__).parent.parent.parent / "utils"))
@@ -191,6 +191,20 @@ if is_torch_available():
 
         def forward(self, x):
             return self.linear_2(self.linear(x))
+
+    class BaseModelWithFrozenModule(PreTrainedModel):
+        base_model_prefix = "base"
+        config_class = PreTrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.linear = nn.Linear(5, 5)
+            self.frozen = nn.Linear(5, 5)
+            self.frozen.requires_grad_(False)
+            self.post_init()
+
+        def forward(self, x):
+            return self.linear(x) + self.frozen(x)
 
     class BaseModelWithTiedWeights(PreTrainedModel):
         config_class = PreTrainedConfig
@@ -600,6 +614,19 @@ class ModelUtilsTest(TestCasePlus):
             model_loaded = BertModel.from_pretrained(tmp_dir, subfolder=subfolder)
 
         self.assertTrue(check_models_equal(model, model_loaded))
+
+    def test_model_from_pretrained_legacy_checkpoint_with_weights_only_false(self):
+        model = BaseModel(PreTrainedConfig())
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model.config.save_pretrained(tmp_dir)
+            torch.save(
+                model.state_dict(),
+                Path(tmp_dir) / "pytorch_model.bin",
+                _use_new_zipfile_serialization=False,
+            )
+            loaded = BaseModel.from_pretrained(tmp_dir, weights_only=False)
+
+        torch.testing.assert_close(loaded.state_dict(), model.state_dict())
 
     def test_model_manually_shared_disjointed_tensors_optimum(self):
         config = BertConfig.from_pretrained("hf-internal-testing/tiny-random-bert")
@@ -2432,6 +2459,20 @@ class ModelUtilsTest(TestCasePlus):
         for k, v in model.state_dict().items():
             self.assertTrue(v.device.type == "cpu", f"{k} is not on cpu!")
 
+    def test_frozen_module_stays_frozen_after_loading(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            BaseModelWithFrozenModule(PreTrainedConfig()).save_pretrained(tmp_dir)
+            model = BaseModelWithFrozenModule.from_pretrained(tmp_dir)
+        self.assertFalse(model.frozen.weight.requires_grad)
+        self.assertTrue(model.linear.weight.requires_grad)
+
+    def test_missing_frozen_module_stays_frozen_after_loading(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            BaseModel(PreTrainedConfig()).save_pretrained(tmp_dir)
+            model = BaseModelWithFrozenModule.from_pretrained(tmp_dir)
+        self.assertFalse(model.frozen.weight.requires_grad)
+        self.assertTrue(model.linear.weight.requires_grad)
+
     def test_device_map_works_with_unexpected_keys(self):
         """Test that if a parameter is specified in `_keys_to_ignore_on_load_unexpected` and is actually
         present in the checkpoint, it will correctly be removed from the weights we load, especially those
@@ -2679,6 +2720,44 @@ class ModelUtilsTest(TestCasePlus):
         with torch.no_grad():
             unset = model(input_ids, output_hidden_states=True)
         torch.testing.assert_close(unset.hidden_states[-1], unset.last_hidden_state)
+
+    def test_composite_model_does_not_duplicate_submodel_output_capturing_hooks(self):
+        """Test that `install_all_output_capturing_hooks` skips child `PreTrainedModel`s that already have
+        `_output_capturing_hooks_installed = True`, so calling a parent composite model with `output_hidden_states=True`
+        does not register duplicate forward hooks on an already-hooked submodel."""
+        from transformers import GitConfig, GitModel
+
+        config = GitConfig(
+            vision_config={
+                "num_channels": 3,
+                "image_size": 16,
+                "patch_size": 8,
+                "hidden_size": 32,
+                "intermediate_size": 37,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+            },
+            vocab_size=99,
+            hidden_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            intermediate_size=37,
+            max_position_embeddings=64,
+        )
+        model = GitModel(config).to(torch_device).eval()
+        pixel_values = torch.randn(2, 3, 16, 16, device=torch_device)
+        input_ids = torch.randint(0, 99, (2, 7), device=torch_device)
+
+        with torch.no_grad():
+            before = model.image_encoder(pixel_values, output_hidden_states=True)
+            parent_outputs = model(input_ids=input_ids, pixel_values=pixel_values, output_hidden_states=True)
+            after = model.image_encoder(pixel_values, output_hidden_states=True)
+
+        self.assertEqual(len(before.hidden_states), config.vision_config.num_hidden_layers + 1)
+        self.assertEqual(len(after.hidden_states), len(before.hidden_states))
+        self.assertEqual(len(parent_outputs.hidden_states), config.num_hidden_layers + 1)
+        for before_hidden_state, after_hidden_state in zip(before.hidden_states, after.hidden_states):
+            self.assertTrue((before_hidden_state == after_hidden_state).all())
 
     def test_linear_attention_models_can_use_accelerate_hooks(self):
         """

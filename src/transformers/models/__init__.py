@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .axk2 import *
     from .aya_vision import *
     from .bailing_hybrid import *
+    from .bailing_moe import *
     from .bamba import *
     from .bark import *
     from .bart import *
@@ -115,6 +116,7 @@ if TYPE_CHECKING:
     from .deepseek_v32 import *
     from .deepseek_vl import *
     from .deepseek_vl_hybrid import *
+    from .deepseek_vl_v2 import *
     from .deformable_detr import *
     from .deimv2 import *
     from .deit import *

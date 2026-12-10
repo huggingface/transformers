@@ -1,6 +1,9 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 from collections import UserDict, defaultdict
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -11,13 +14,18 @@ from .utils import (
     is_quanto_greater,
     is_torch_greater_or_equal,
     is_torchdynamo_compiling,
+    logging,
 )
 
 
 if is_hqq_available():
     from hqq.core.quantize import Quantizer as HQQQuantizer
 
+if TYPE_CHECKING:
+    from .generation import CompileConfig
+
 _is_torch_greater_or_equal_than_2_7 = is_torch_greater_or_equal("2.7", accept_dev=True)
+logger = logging.get_logger(__name__)
 
 
 class CacheLayerMixin(ABC):
@@ -735,6 +743,17 @@ class StaticSlidingWindowLayer(StaticLayer):
         # in the `__init__`
         return self._is_croppable
 
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        # It can be None, which is valid, so checking is False
+        if compile_config.dynamic is False:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} will re-compile every forward with `dynamic=False`. We overrode the compile_config with "
+                    "`dynamic=True`"
+                )
+            compile_config.dynamic = True
+        return compile_config
+
 
 class StaticCompressedLayer(StaticLayer):
     """
@@ -767,11 +786,6 @@ class StaticCompressedLayer(StaticLayer):
     def activate_past_recording(self, **kwargs):
         """Retain raw compression candidates until the next crop."""
         self.record_past = True
-
-    @property
-    def is_compileable(self) -> bool:
-        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
-        return not self.record_past
 
     def update_compressed_states(
         self,
@@ -882,6 +896,16 @@ class StaticCompressedLayer(StaticLayer):
             for tensor in stream.values():
                 tensor.copy_(tensor.index_select(0, beam_idx.to(tensor.device)))
 
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
+                    "compile_config with `mode=None`"
+                )
+            compile_config.mode = None
+        return compile_config
+
 
 # Compression and sliding-window methods compose through cooperative super() calls
 class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
@@ -936,6 +960,10 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
         super().reset()
         self.keys_history.clear()
         self.values_history.clear()
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        compile_config = StaticCompressedLayer.restrict_compile_config(self, compile_config, warnings)
+        return StaticSlidingWindowLayer.restrict_compile_config(self, compile_config, warnings)
 
 
 class BaseQuantizedLayer(DynamicLayer):
@@ -1266,6 +1294,7 @@ class LinearAttentionCacheLayerMixin(ABC):
     """Base, abstract class for a linear attention single layer's cache."""
 
     is_croppable = True
+    is_compileable = True
     # Linear attention layers track their own conv/recurrent states; they don't use the key/value early-init path.
     supports_early_init = False
 
@@ -1336,16 +1365,6 @@ class LinearAttentionCacheLayerMixin(ABC):
             if self.is_recurrent_states_initialized[i]:
                 self.recurrent_states[i] = self.recurrent_states[i].index_select(0, beam_idx.to(self.device))
 
-    @property
-    def is_compileable(self) -> bool:
-        """
-        All shapes are static by essence in a LinearAttention layer, so it is compilable. The exception is when we record the past to
-        be able to `crop` later: the conv states then grow, and they are assigned instead of copied in place, so they lose their
-        static address and may alias a cudagraph output.
-        """
-        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
-        return not self.record_past
-
     def activate_past_recording(self, recurrent_states_to_keep: int = 0):
         """
         Calling this function will activate past state recording, meaning that a call to `update_conv_states` will
@@ -1379,13 +1398,13 @@ class LinearAttentionCacheLayerMixin(ABC):
             if self.is_conv_states_initialized[i]:
                 # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
                 if tokens_to_remove == 0:
-                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
+                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :].contiguous()
                 # This both crops the last `tokens_to_remove`, as well as resizes the conv states to `conv_kernel_size` as we never
                 # need more for the next forward
                 else:
                     self.conv_states[i] = self.conv_states[i][
                         ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
-                    ]
+                    ].contiguous()
 
             # Reassign the recurrent states (if they exist, as recurrent state is optional)
             if tokens_to_remove != 0 and self.is_recurrent_states_initialized[i]:
@@ -1408,6 +1427,16 @@ class LinearAttentionCacheLayerMixin(ABC):
         """
         if state_idx == 0:
             self.cumulative_length_linear.add_(1)
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
+                    "compile_config with `mode=None`"
+                )
+            compile_config.mode = None
+        return compile_config
 
 
 class LinearAttentionLayer(LinearAttentionCacheLayerMixin):
@@ -1674,6 +1703,10 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
 
     def get_seq_length(self) -> int:
         return StaticSlidingWindowLayer.get_seq_length(self)
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        compile_config = LinearAttentionLayer.restrict_compile_config(self, compile_config, warnings)
+        return StaticSlidingWindowLayer.restrict_compile_config(self, compile_config, warnings)
 
 
 class DummyLayer:
@@ -2168,6 +2201,15 @@ class Cache:
         count correct.
         """
         self.layers[layer_idx].increase_count(state_idx)
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        """
+        Update the `compile_config` by overwriting any arguments that are incompatible with the current Cache object.
+        """
+        for layer in self.layers:
+            if hasattr(layer, "restrict_compile_config"):
+                compile_config = layer.restrict_compile_config(compile_config, warnings)
+        return compile_config
 
     @property
     def batch_size(self) -> int:
@@ -2670,6 +2712,9 @@ class EncoderDecoderCache(Cache):
     def get_recurrent_states_to_keep(self, layer_idx: int | None = None) -> int:
         return self.self_attention_cache.get_recurrent_states_to_keep(layer_idx)
 
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        return self.self_attention_cache.restrict_compile_config(compile_config, warnings)
+
 
 # Deprecated alias: SlidingWindowCache was removed in transformers v5. StaticCache is the replacement.
 SlidingWindowCache = StaticCache
@@ -2716,7 +2761,7 @@ class KVSharingDict(UserDict[str, tuple[torch.Tensor, ...]]):
     means that once we enter a new layer group on a new device, the shared KV states don't need to be moved again.
     """
 
-    def to(self, device: torch.device, non_blocking: bool = False) -> "KVSharingDict":
+    def to(self, device: torch.device, non_blocking: bool = False) -> KVSharingDict:
         keys = list(self.keys())
         for key in keys:
             self[key] = tuple(v.to(device, non_blocking=non_blocking) for v in self[key])

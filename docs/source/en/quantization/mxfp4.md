@@ -26,14 +26,14 @@ The table below summarizes what MXFP4 supports in Transformers.
 | `quant_method` | `mxfp4` |
 | Workflow | Quantize while loading, load pre-quantized |
 | Bits | 4 |
-| Hardware | CUDA (compute capability 7.5+), XPU |
+| Hardware | CUDA (compute capability 7.5+), XPU, CPU |
 | Save | ✅ |
 | Fine-tune | ❌ |
 | Auto-compile | ❌ |
 
 ## Install MXFP4
 
-Transformers downloads the MXFP4 Triton kernels from the [kernels-community/gpt-oss-triton-kernels](https://huggingface.co/kernels-community/gpt-oss-triton-kernels) repository on the Hub. Install the [kernels](https://huggingface.co/docs/kernels/index) library, [Accelerate](https://huggingface.co/docs/accelerate/index), and Triton. CUDA needs Triton 3.4.0 or later, and XPU needs Triton 3.5.0 or later.
+Transformers downloads the MXFP4 Triton kernels from the [kernels-community/gpt-oss-triton-kernels](https://huggingface.co/kernels-community/gpt-oss-triton-kernels) repository on the Hub. On CPU and XPU, the expert layers run with the [MegaBlocks](https://huggingface.co/kernels-community/megablocks) kernel instead. Install the [kernels](https://huggingface.co/docs/kernels/index) library, [Accelerate](https://huggingface.co/docs/accelerate/index), and Triton. CUDA needs Triton 3.4.0 or later, and XPU and CPU need Triton 3.5.0 or later.
 
 ```bash
 pip install -U "transformers[kernels]" accelerate "triton>=3.4.0"
@@ -50,7 +50,7 @@ quantization_config = Mxfp4Config()
 model = AutoModelForCausalLM.from_pretrained(
     "unsloth/gpt-oss-20b-BF16",
     quantization_config=quantization_config,
-    device_map="cuda",
+    device_map="auto",
 )
 ```
 
@@ -63,7 +63,7 @@ The [openai/gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b) and [openai/
 ```py
 from transformers import AutoModelForCausalLM
 
-model = AutoModelForCausalLM.from_pretrained("openai/gpt-oss-20b", device_map="cuda")
+model = AutoModelForCausalLM.from_pretrained("openai/gpt-oss-20b", device_map="auto")
 ```
 
 If your hardware or packages can't run MXFP4, Transformers logs a warning and dequantizes a pre-quantized checkpoint to bf16 instead of raising an error.
@@ -71,7 +71,7 @@ If your hardware or packages can't run MXFP4, Transformers logs a warning and de
 ## Limitations
 
 - MXFP4 quantizes only GPT-OSS expert layers. Other models load without any quantized layers, and Transformers logs a warning.
-- MXFP4 needs a CUDA GPU with compute capability 7.5 or later, or an XPU. Quantizing a model on unsupported hardware or without Triton or kernels raises a `ValueError`. Quantizing a model on a machine with another accelerator, like MPS, raises a `RuntimeError`.
+- MXFP4 needs a CUDA GPU with compute capability 7.5 or later, an XPU, or a CPU. Quantizing a model on unsupported hardware or without Triton or kernels raises a `ValueError`. Quantizing a model on a machine with another accelerator, like MPS, raises a `RuntimeError`.
 - Quantizing a model while it loads can't offload to disk. A `device_map` that includes `"disk"` raises a `ValueError`.
 - MXFP4 models can't be fine-tuned. Load the model with `dequantize=True` to train it in bf16.
 

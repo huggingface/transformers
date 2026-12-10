@@ -35,9 +35,10 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, random_attention_mask
 from ...test_configuration_common import ConfigTester
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin, floats_tensor, random_attention_mask
+from ...test_modeling_common import GenerationTesterMixin, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -486,6 +487,12 @@ class CohereAsrV2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTest
         )
         self.model_tester.prepare_config_and_inputs_for_common = lambda: (config, inputs_dict)
         self.flash_attn_from_config(attn_implementation="flash_attention_2")
+
+    @unittest.skip(
+        reason="The test upcasts the parameters but not the buffers: BatchNorm1d's weight and running_mean differ in dtype."
+    )
+    def test_flash_attn_2_fp32_ln(self):
+        pass
 
     def test_reverse_loading_mapping(self):
         # the renaming rules of the word timestamp and word boundary heads need the heads, which only the generation
