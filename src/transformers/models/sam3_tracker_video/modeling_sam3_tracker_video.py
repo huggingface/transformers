@@ -126,6 +126,9 @@ class Sam3TrackerVideoInferenceSession:
             The dtype to use for the video.
         max_vision_features_cache_size (`int`, *optional*, defaults to 1):
             The maximum number of vision features to cache.
+        keep_history (`bool`, *optional*, defaults to `True`):
+            Whether to keep all the frames and outputs of a streamed video. Set it to `False` to stream with constant
+            memory: frames that are too old to be used for tracking are dropped and can't be revisited.
     """
 
     def __init__(
@@ -138,6 +141,7 @@ class Sam3TrackerVideoInferenceSession:
         video_storage_device: torch.device | str = "cpu",
         dtype: torch.dtype | str = "float32",
         max_vision_features_cache_size: int = 1,
+        keep_history: bool = True,
     ):
         # store as a dictionary to avoid double memory allocation with torch.cat when adding new frames
         self.processed_frames = (
@@ -151,6 +155,7 @@ class Sam3TrackerVideoInferenceSession:
         self.video_storage_device = video_storage_device
         self.dtype = dtype
         self.max_vision_features_cache_size = max_vision_features_cache_size
+        self.keep_history = keep_history
 
         # Cache for computed features
         self.cache = Sam3TrackerVideoInferenceCache(
@@ -177,7 +182,8 @@ class Sam3TrackerVideoInferenceSession:
 
     @property
     def num_frames(self) -> int | None:
-        return len(self.processed_frames) if self.processed_frames is not None else None
+        # not `len`, since the oldest frames are dropped when `keep_history=False`
+        return max(self.processed_frames, default=-1) + 1 if self.processed_frames is not None else None
 
     # Object management
     def obj_id_to_idx(self, obj_id: int) -> int:
@@ -307,7 +313,7 @@ class Sam3TrackerVideoInferenceSession:
             pixel_values = pixel_values.squeeze(0)
 
         if frame_idx is None:
-            frame_idx = len(self.processed_frames) if self.processed_frames is not None else 0
+            frame_idx = self.num_frames or 0
 
         if self.processed_frames is None:
             self.processed_frames = {frame_idx: pixel_values}
@@ -319,6 +325,14 @@ class Sam3TrackerVideoInferenceSession:
     def get_frame(self, frame_idx: int) -> torch.Tensor:
         """Get frame from video."""
         return self.processed_frames[frame_idx].to(self.inference_device, non_blocking=True)
+
+    def drop_history(self, frame_idx: int):
+        """Drop the frames before `frame_idx` and their outputs, except the outputs of conditioning frames."""
+        histories = [self.processed_frames, *self.frames_tracked_per_obj.values()]
+        histories += [outputs["non_cond_frame_outputs"] for outputs in self.output_dict_per_obj.values()]
+        for history in histories:
+            for old_frame_idx in [idx for idx in history if idx < frame_idx]:
+                del history[old_frame_idx]
 
     def reset_tracking_data(self):
         """Reset tracking data but keep cache."""
@@ -1859,6 +1873,8 @@ class Sam3TrackerVideoModel(Sam3TrackerVideoPreTrainedModel):
                     reverse=reverse,
                     streaming=frame is not None,
                 )
+                # only needed to encode the memory of this frame, so there is no point in storing them in the session
+                high_res_masks = current_out.pop("high_res_masks")
                 inference_session.store_output(
                     obj_idx, frame_idx, output_value=current_out, is_conditioning_frame=is_init_cond_frame
                 )
@@ -1868,7 +1884,7 @@ class Sam3TrackerVideoModel(Sam3TrackerVideoPreTrainedModel):
                 # Collect data for batched memory encoding
                 if run_mem_encoder and self.num_maskmem > 0:
                     objects_needing_memory_encoding.append(obj_idx)
-                    high_res_masks_for_memory.append(current_out["high_res_masks"])
+                    high_res_masks_for_memory.append(high_res_masks)
                     object_score_logits_for_memory.append(object_score_logits)
                     is_mask_from_pts_per_obj.append(point_inputs is not None or mask_inputs is not None)
 
@@ -1887,6 +1903,11 @@ class Sam3TrackerVideoModel(Sam3TrackerVideoPreTrainedModel):
             object_score_logits_for_memory=object_score_logits_for_memory,
             is_mask_from_pts_per_obj=is_mask_from_pts_per_obj,
         )
+
+        if frame is not None and not inference_session.keep_history:
+            # the oldest frame that can be used to track the next one
+            window = max(self.num_maskmem, self.config.max_object_pointers_in_encoder)
+            inference_session.drop_history(frame_idx + 2 - window)
 
         # Resize the output mask to the original video resolution (we directly use
         # the mask scores on GPU for output to avoid any CPU conversion in between)

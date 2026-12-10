@@ -15,7 +15,7 @@ limitations under the License.
 ⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2025-11-19.*
+*This model was contributed to Hugging Face Transformers on 2026-12-07.*
 
 # SAM3 Tracker Video
 
@@ -177,7 +177,9 @@ for sam3_tracker_video_output in model.propagate_in_video_iterator(inference_ses
 
 ### Streaming Video Inference
 
-For real-time applications, Sam3TrackerVideo supports processing video frames as they arrive:
+For real-time applications, Sam3TrackerVideo supports processing video frames as they arrive.
+
+A session keeps all the frames and outputs by default. To stream a long video with constant memory, pass `keep_history=False` to [`~Sam3TrackerVideoProcessor.init_video_session`].
 
 ```python
 # Initialize session for streaming

@@ -23,6 +23,7 @@ from transformers.testing_utils import (
     backend_empty_cache,
     is_torch_bf16_available_on_device,
     is_torch_fp16_available_on_device,
+    require_torch,
     slow,
     torch_device,
 )
@@ -33,7 +34,8 @@ from transformers.video_utils import load_video
 if is_torch_available():
     import torch
 
-    from transformers import Sam2VideoModel, Sam2VideoProcessor
+    from transformers import Sam2VideoConfig, Sam2VideoModel, Sam2VideoProcessor
+    from transformers.models.sam2_video.modeling_sam2_video import Sam2VideoInferenceSession
 
 
 if is_vision_available():
@@ -62,6 +64,59 @@ def prepare_video():
     video_url = "https://huggingface.co/datasets/hf-internal-testing/sam2-fixtures/resolve/main/bedroom.mp4"
     raw_video, _ = load_video(video_url)
     return raw_video
+
+
+@require_torch
+class Sam2VideoStreamingTest(unittest.TestCase):
+    def test_streaming_without_history(self):
+        config = Sam2VideoConfig(
+            image_size=128,
+            num_maskmem=3,
+            max_object_pointers_in_encoder=5,
+            memory_attention_num_layers=1,
+            memory_attention_rope_feat_sizes=[8, 8],
+            prompt_encoder_config={"image_size": 128},
+            vision_config={
+                "model_type": "sam2_vision_model",
+                "backbone_channel_list": [64, 32, 16, 8],
+                "backbone_feature_sizes": [[32, 32], [16, 16], [8, 8]],
+                "backbone_config": {
+                    "model_type": "sam2_hiera_det_model",
+                    "hidden_size": 8,
+                    "image_size": [128, 128],
+                    "blocks_per_stage": [1, 1, 1, 1],
+                    "embed_dim_per_stage": [8, 16, 32, 64],
+                    "num_attention_heads_per_stage": [1, 1, 1, 1],
+                    "window_size_per_stage": [4, 4, 4, 4],
+                    "global_attention_blocks": [],
+                },
+            },
+        )
+        model = Sam2VideoModel(config).to(torch_device).eval()
+        video = torch.rand(10, 3, 128, 128)
+
+        def stream(keep_history):
+            session = Sam2VideoInferenceSession(
+                inference_device=torch_device, dtype=torch.float32, keep_history=keep_history
+            )
+            points = {"point_coords": torch.full((1, 1, 1, 2), 64.0), "point_labels": torch.ones(1, 1, 1).int()}
+            session.add_point_inputs(session.obj_id_to_idx(1), 0, points)
+            session.obj_with_new_inputs = [1]
+            masks = [model(inference_session=session, frame=frame).pred_masks for frame in video]
+            return session, masks
+
+        full_session, expected_masks = stream(keep_history=True)
+        session, masks = stream(keep_history=False)
+
+        for mask, expected_mask in zip(masks, expected_masks):
+            torch.testing.assert_close(mask, expected_mask)
+        self.assertEqual(list(full_session.processed_frames), list(range(10)))
+        self.assertEqual(session.num_frames, 10)
+        # only what is needed to track frame 10: the prompted frame, and the object pointers of the last 4 frames
+        self.assertEqual(list(session.processed_frames), [6, 7, 8, 9])
+        self.assertEqual(list(session.output_dict_per_obj[0]["cond_frame_outputs"]), [0])
+        self.assertEqual(list(session.output_dict_per_obj[0]["non_cond_frame_outputs"]), [6, 7, 8, 9])
+        self.assertNotIn("high_res_masks", session.output_dict_per_obj[0]["cond_frame_outputs"][0])
 
 
 @slow

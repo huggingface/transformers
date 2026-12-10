@@ -15,7 +15,7 @@ limitations under the License.
 ⚠️ Note that this file is in Markdown but contains specific syntax for our doc-builder (similar to MDX) that may not be rendered properly in your Markdown viewer.
 
 -->
-*This model was published in HF papers on 2025-01-13 and contributed to Hugging Face Transformers on 2025-09-29.*
+*This model was published in HF papers on 2025-01-13 and contributed to Hugging Face Transformers on 2026-12-07.*
 
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
@@ -178,7 +178,9 @@ for sam2_video_output in model.propagate_in_video_iterator(inference_session):
 
 ### Streaming Video Inference
 
-For real-time applications, EdgeTAM Video supports processing video frames as they arrive:
+For real-time applications, EdgeTAM Video supports processing video frames as they arrive.
+
+A session keeps all the frames and outputs by default. To stream a long video with constant memory, pass `keep_history=False` to [`~Sam2VideoProcessor.init_video_session`].
 
 ```python
 # Initialize session for streaming
