@@ -1626,7 +1626,7 @@ class WhisperGenerationMixin(GenerationMixin):
     def detect_language(
         self,
         input_features: torch.Tensor | None = None,
-        encoder_outputs: torch.Tensor | BaseModelOutput | None = None,
+        encoder_outputs: torch.Tensor | BaseModelOutput | tuple[torch.Tensor, ...] | None = None,
         generation_config: GenerationConfig | None = None,
         num_segment_frames: int = 3000,
     ) -> torch.Tensor:
@@ -1666,9 +1666,10 @@ class WhisperGenerationMixin(GenerationMixin):
             batch_size = input_features.shape[0]
         elif encoder_outputs is not None:
             inputs = {"encoder_outputs": encoder_outputs}
-            batch_size = (
-                encoder_outputs[0].shape[0] if isinstance(encoder_outputs, BaseModelOutput) else encoder_outputs[0]
+            hidden_states = (
+                encoder_outputs[0] if isinstance(encoder_outputs, (tuple, BaseModelOutput)) else encoder_outputs
             )
+            batch_size = hidden_states.shape[0]
 
         generation_config = generation_config or self.generation_config
         decoder_input_ids = (
