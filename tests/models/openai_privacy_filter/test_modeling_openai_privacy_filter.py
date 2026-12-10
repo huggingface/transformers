@@ -26,6 +26,7 @@ from transformers.models.openai_privacy_filter.configuration_openai_privacy_filt
 )
 from transformers.testing_utils import Expectations, require_torch, slow, torch_device
 
+from ..._helpers import ids_tensor, random_attention_mask
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
 from ...test_expert_parallel_mixin import ExpertParallelTesterMixin
@@ -33,8 +34,6 @@ from ...test_modeling_common import (
     TEST_EAGER_MATCHES_BATCHED_AND_GROUPED_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
     _test_eager_matches_batched_and_grouped_inference,
-    ids_tensor,
-    random_attention_mask,
 )
 from ...test_pipeline_mixin import PipelineTesterMixin
 from ...test_tensor_parallel_mixin import TensorParallelTesterMixin

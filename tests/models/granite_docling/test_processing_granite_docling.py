@@ -32,7 +32,7 @@ if is_torch_available():
 class GraniteDoclingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
     processor_class = GraniteDoclingProcessor
     tiny_model_id = "hf-internal-testing/tiny-processor-granite-docling"
-    model_id = "ibm-granite/granite-for-docling-500m"
+    model_id = "ibm-granite/granite-docling-v2-500m"
 
     @classmethod
     def _setup_test_attributes(cls, processor):
@@ -83,7 +83,6 @@ class GraniteDoclingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         self.assertEqual(inputs["input_ids"].tolist(), expected_ids.tolist())
         self.assertEqual((inputs["input_ids"] == self.image_token_id).sum().item(), 3 * self.image_seq_len)
         self.assertEqual(inputs["pixel_values"].shape, (1, 3, 3, 16, 16))
-        self.assertNotIn("tile_fine_mask", inputs)
 
     @require_torch
     def test_fine_route(self):
@@ -95,7 +94,7 @@ class GraniteDoclingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         expected_ids = processor.tokenizer(expected_text, return_tensors="pt")["input_ids"]
         self.assertEqual(inputs["input_ids"].tolist(), expected_ids.tolist())
         self.assertEqual((inputs["input_ids"] == self.image_token_id).sum().item(), 12 * self.image_seq_len)
-        self.assertEqual(inputs["tile_fine_mask"].tolist(), [True])
+        self.assertNotIn("tile_fine_mask", inputs)
 
     @require_torch
     def test_batched_images_are_padded(self):
@@ -107,7 +106,6 @@ class GraniteDoclingProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # Three tiles for the tall page, a single tile (no thumbnail) for the square one
         self.assertEqual(inputs["pixel_values"].shape, (2, 3, 3, 16, 16))
         self.assertTrue(torch.all(inputs["pixel_values"][1, 1:] == 0))
-        self.assertEqual(inputs["tile_fine_mask"].tolist(), [True, True])
         image_tokens_per_sample = (inputs["input_ids"] == self.image_token_id).sum(dim=1).tolist()
         self.assertEqual(image_tokens_per_sample, [12 * self.image_seq_len, 4 * self.image_seq_len])
 
