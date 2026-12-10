@@ -811,6 +811,12 @@ class Gemma4Vision2TextModelTest(VLMModelTest, unittest.TestCase):
         with self.assertRaises(RuntimeError):
             text_model.get_per_layer_inputs(input_ids=None, inputs_embeds=inputs_embeds)
 
+        # Zero-match at pos 0 + duplicate-match at pos 1 must not cancel out by global count
+        combined_embeds = text_model.embed_tokens(torch.tensor([[6, 5]], device=torch_device)).clone()
+        combined_embeds[0, 0, 2] += 1.0
+        with self.assertRaises(RuntimeError):
+            text_model.get_per_layer_inputs(input_ids=None, inputs_embeds=combined_embeds)
+
     @parameterized.expand([True, False, None])
     def test_get_image_features_output(self, return_dict: bool | None):
         "Override to infer last hidden states' `batch_size` from image position ids"

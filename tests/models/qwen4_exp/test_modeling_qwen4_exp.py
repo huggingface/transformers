@@ -407,6 +407,12 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
         with self.assertRaises(RuntimeError):
             model.reverse_embedding(inputs_embeds)
 
+        # Zero-match at pos 0 + duplicate-match at pos 1 must not cancel out by global count
+        combined_embeds = model.embed_tokens(torch.tensor([[6, 5]], device=torch_device)).clone()
+        combined_embeds[0, 0, 2] += 1.0
+        with self.assertRaises(RuntimeError):
+            model.reverse_embedding(combined_embeds)
+
 
 class Qwen4ExpVisionText2TextModelTester(VLMModelTester):
     config_class = Qwen4ExpConfig
