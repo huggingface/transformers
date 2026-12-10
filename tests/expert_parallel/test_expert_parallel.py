@@ -152,6 +152,7 @@ class TestExpertParallelLayer(TestCasePlus):
             ({"nvcc_version": (12, 9)}, "toolkit ≥ 13.1 with `nvcc`, found 12.9"),
             ({"nccl_version": (2, 30, 7)}, "NCCL ≥ 2.32.3, but PyTorch loaded 2.30.7"),
             ({"kernel": None}, "Failed to load"),
+            ({"kernel": SimpleNamespace(EPBuffer=object)}, "missing functional"),
         ):
             with self.subTest(env=env), _deepep_environment(**env):
                 self.assertFalse(deepep.is_deepep_loadable())
@@ -182,7 +183,7 @@ class TestExpertParallelLayer(TestCasePlus):
 
     def test_deepep_captures_and_compiles(self):
         """After an eager warm-up, `"deepep"` captures in a CUDA graph whose replays match eager forwards, and compiles
-        with `fullgraph=True`: both run DeepEP without its host sync."""
+        with `fullgraph=True`, backward included: both run DeepEP without its host sync."""
         self._skip_unless_deepep_runs()
         run_distributed(world_size=2, backend="nccl")(_deepep_captures_and_compiles)()
 
@@ -398,6 +399,15 @@ def _deepep_captures_and_compiles(rank):
         compiled = torch.compile(module, fullgraph=True)
         inputs = routes()
         torch.testing.assert_close(compiled(*inputs), module(*inputs))
+
+    # the compiled backward matches the eager one
+    hidden_states, top_k_index, top_k_weights = routes()
+    grads = []
+    for forward in (module, compiled):
+        h, w = hidden_states.clone().requires_grad_(), top_k_weights.clone().requires_grad_()
+        forward(h, top_k_index, w).sum().backward()
+        grads.append((h.grad, w.grad))
+    torch.testing.assert_close(grads[1], grads[0])
     deepep.destroy_deepep_buffers()
 
 
@@ -409,10 +419,11 @@ def _deepep_environment(
     nvcc_present=True,
     nvcc_version=(13, 1),
     nccl_version=(2, 32, 3),
-    kernel=SimpleNamespace(EPBuffer=object),
+    kernel=SimpleNamespace(EPBuffer=object, functional=object),
 ):
     """A faked environment for `is_deepep_loadable`, a real toolkit directory holding `bin/nvcc` or not."""
     deepep.is_deepep_loadable.cache_clear()
+    deepep.load_deepep_kernel.cache_clear()
     with tempfile.TemporaryDirectory() as cuda_home, contextlib.ExitStack() as stack:
         if nvcc_present:
             os.makedirs(os.path.join(cuda_home, "bin"))
@@ -429,3 +440,4 @@ def _deepep_environment(
             stack.enter_context(patch.object(target, name, return_value=value))
         yield
     deepep.is_deepep_loadable.cache_clear()
+    deepep.load_deepep_kernel.cache_clear()

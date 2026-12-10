@@ -55,7 +55,7 @@ Each MoE model defines two plans in its config: `base_model_tp_plan` for the den
 | `"all_to_all"`, see [token dispatch](#token-dispatch) | Works for any layout, including `ep_size > tp_size`. Only the routed tokens move. | Two all-to-all collectives and one host sync per layer, so it does not capture in a CUDA graph. |
 | `"all_reduce"` | No tokens move and no host sync, so decode captures in a CUDA graph. | Requires `ep_size=tp_size`. Every rank runs its experts over the whole batch, so its cost grows with the batch. |
 | `"deepgemm_megamoe"`, see [Mega MoE](#mega-moe) | DeepGEMM Mega MoE fuses the dispatch, the experts and the combine in one kernel. Every layer of an EP group shares its symmetric-memory buffers. | Requires `ep_size=tp_size`, and FP8 activations with FP4 experts on SM100+. Inference only. |
-| `"deepep"`, see [DeepEP](#deepep) | Works for any layout. Only the routed tokens move, and decode captures in a CUDA graph. | Needs SM90+, a recent NCCL and a CUDA toolkit at runtime. Slower than `"all_reduce"` for small shared batches. |
+| `"deepep"`, see [DeepEP](#deepep) | Works for any layout. Only the routed tokens move. | Requires SM90+, see [DeepEP](#deepep) for the NCCL and CUDA toolkit versions. Slower than `"all_reduce"` for small shared batches. |
 | `"auto"`, the default | Runs `"all_reduce"` at inference when the ranks of an expert group share one batch, and `"all_to_all"` otherwise. | Not always the fastest choice: a workload can benefit from a custom implementation, see [Adding an implementation](#adding-an-implementation). |
 
 > [!NOTE]
@@ -192,7 +192,7 @@ The `"deepgemm_megamoe"` implementation hands each rank's batch to [DeepGEMM](ht
 The `"deepgemm_megamoe"` implementation requires:
 
 - A Blackwell GPU (compute capability ≥ 10.0) with a CUDA toolkit (`nvcc`) 12.9 or later.
-- FP4-packed expert weights with UE8M0 scales. Pre-quantized checkpoints usually declare `expert_dtype="fp4"` and `scale_fmt="ue8m0"`.
+- MXFP4 expert weights: FP4 values with UE8M0 scales. Pre-quantized checkpoints usually declare `expert_dtype="fp4"` and `scale_fmt="ue8m0"`.
 - `ep_size=tp_size`, so every rank of an expert group holds the same tokens.
 - Inference only.
 
@@ -227,7 +227,6 @@ The `"deepep"` implementation requires:
 - NCCL 2.32.3 or later, loaded by PyTorch (e.g. `nvidia-nccl-cu13==2.32.3`).
 - A full CUDA toolkit with `nvcc`, version 13.1 or later, for the kernel's JIT compilation. Transformers locates it the same way as for [DeepGEMM](./experts_interface#deepgemm).
 - A hidden size that is a multiple of 256.
-- The [kernels](https://github.com/huggingface/kernels) package.
 
 ```py
 from transformers import AutoModelForCausalLM
@@ -242,7 +241,8 @@ distributed_config = DistributedConfig(
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-30B-A3B", distributed_config=distributed_config)
 ```
 
-Loading fails with an error that names the missing requirement. Every layer of an EP group shares one DeepEP buffer, which grows when a batch outgrows it. Warm up eagerly at the largest batch you capture. `transformers.integrations.deepep.destroy_deepep_buffers()` frees the buffers.
+> [!NOTE]
+> Every layer of an EP group shares one DeepEP buffer, which grows when a batch outgrows it. Warm up eagerly at the largest batch you capture or compile with `fullgraph=True`. `transformers.integrations.deepep.destroy_deepep_buffers()` frees the buffers.
 
 ## Combining with FSDP2
 

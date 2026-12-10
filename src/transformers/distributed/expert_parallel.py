@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from ..utils import logging
 from ..utils.generic import GeneralInterface
-from ..utils.import_utils import is_torch_available, is_torch_distributed_available
+from ..utils.import_utils import is_cuda_stream_capturing, is_torch_available, is_torch_distributed_available
 from .parallel_utils import ALL_PARALLEL_STYLES, _use_local_dtensor_params
 
 
@@ -317,7 +317,8 @@ class DeepEP(AllToAllEP):
     - Under CUDA graph capture or `torch.compile`, it skips that sync. The rows are sized for the worst case and the
       unused ones are skipped by the experts, so decode captures in a CUDA graph. The ranks of the EP group must then
       run batches of the same size.
-    - Every layer of an EP group shares one buffer. Run each batch size eagerly once before capturing it.
+    - Every layer of an EP group shares one buffer. Run each batch size eagerly once before capturing it or compiling
+      it with `fullgraph=True`.
       `transformers.integrations.deepep.destroy_deepep_buffers()` frees the buffers.
     """
 
@@ -327,7 +328,7 @@ class DeepEP(AllToAllEP):
 
     def _dispatch_tokens(self, hidden_states, top_k_index, top_k_weights):
         num_tokens = hidden_states.size(0)
-        sync_free = torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
+        sync_free = torch.compiler.is_compiling() or is_cuda_stream_capturing()
         # The most tokens a rank sends (the largest TP slice), the same on every rank: ranks holding different batches
         # agree on it eagerly. Rounded up to a power of two, so batch sizes share a buffer.
         tokens = max(1, -(-num_tokens // self.tp_mesh.size()))
