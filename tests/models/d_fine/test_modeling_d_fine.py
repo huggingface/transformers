@@ -685,6 +685,84 @@ class DFineModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
         for key in ("loss_vfl", "loss_bbox", "loss_giou"):
             torch.testing.assert_close(outputs.loss_dict[key], reference[key])
 
+    def test_auxiliary_loss_stage_alignment(self):
+        """Auxiliary refined stages must pair each decoder layer's logits/boxes with its own corners/refs,
+        while supervising the layer-0 pre-head prediction separately without corner distribution losses.
+        """
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        config.decoder_layers = 3
+        config.num_denoising = 10
+        config.auxiliary_loss = True
+        inputs_dict = self._prepare_for_class(inputs_dict, DFineForObjectDetection, return_labels=True)
+
+        model = DFineForObjectDetection(config)
+        model.to(torch_device)
+        model.train()
+
+        outputs = model(**inputs_dict)
+        num_layers = config.decoder_layers
+        num_dn, _ = outputs.denoising_meta_values["dn_num_split"]
+
+        # Decoder produces L+1 logits/boxes (slot 0 = pre-head, slots 1..L = refined) and L corners/refs.
+        self.assertEqual(outputs.intermediate_logits.shape[1], num_layers + 1)
+        self.assertEqual(outputs.intermediate_reference_points.shape[1], num_layers + 1)
+
+        # Matching auxiliary_outputs: (L - 1) refined stages + enc_topk + pre-head = L + 1 entries.
+        self.assertEqual(len(outputs.auxiliary_outputs), num_layers + 1)
+        for stage_idx in range(num_layers - 1):
+            aux = outputs.auxiliary_outputs[stage_idx]
+            torch.testing.assert_close(aux["logits"], outputs.intermediate_logits[:, stage_idx + 1, num_dn:])
+            torch.testing.assert_close(
+                aux["pred_boxes"], outputs.intermediate_reference_points[:, stage_idx + 1, num_dn:].clamp(min=0, max=1)
+            )
+            self.assertIn("pred_corners", aux)
+
+        # Encoder top-k entry and pre-head entry have logits/boxes only (no pred_corners).
+        enc_aux = outputs.auxiliary_outputs[num_layers - 1]
+        pre_aux = outputs.auxiliary_outputs[num_layers]
+        self.assertNotIn("pred_corners", enc_aux)
+        self.assertNotIn("pred_corners", pre_aux)
+        torch.testing.assert_close(pre_aux["logits"], outputs.intermediate_logits[:, 0, num_dn:])
+        torch.testing.assert_close(
+            pre_aux["pred_boxes"], outputs.intermediate_reference_points[:, 0, num_dn:].clamp(min=0, max=1)
+        )
+
+        # Final refined DN stage (index L - 1) must supervise the final DN logits/boxes (slot L), not slot L - 1,
+        # and the DN pre-head (slot 0) must be supervised at index L without corner losses.
+        criterion = DFineLoss(config).to(torch_device)
+        dn_indices = criterion.get_cdn_matched_indices(outputs.denoising_meta_values, inputs_dict["labels"])
+        num_boxes = max(1, sum(len(t["class_labels"]) for t in inputs_dict["labels"]))
+        dn_num_boxes = num_boxes * outputs.denoising_meta_values["dn_num_group"]
+
+        final_dn_ref = (
+            criterion.loss_labels_vfl(
+                {
+                    "logits": outputs.intermediate_logits[:, -1, :num_dn],
+                    "pred_boxes": outputs.intermediate_reference_points[:, -1, :num_dn].clamp(min=0, max=1),
+                },
+                inputs_dict["labels"],
+                dn_indices,
+                dn_num_boxes,
+            )["loss_vfl"]
+            * criterion.weight_dict["loss_vfl"]
+        )
+        torch.testing.assert_close(outputs.loss_dict[f"loss_vfl_dn_{num_layers - 1}"], final_dn_ref)
+
+        pre_dn_ref = (
+            criterion.loss_labels_vfl(
+                {
+                    "logits": outputs.intermediate_logits[:, 0, :num_dn],
+                    "pred_boxes": outputs.intermediate_reference_points[:, 0, :num_dn].clamp(min=0, max=1),
+                },
+                inputs_dict["labels"],
+                dn_indices,
+                dn_num_boxes,
+            )["loss_vfl"]
+            * criterion.weight_dict["loss_vfl"]
+        )
+        torch.testing.assert_close(outputs.loss_dict[f"loss_vfl_dn_{num_layers}"], pre_dn_ref)
+        self.assertNotIn(f"loss_fgl_dn_{num_layers}", outputs.loss_dict)
+
     @parameterized.expand(["float32", "float16", "bfloat16"])
     @require_torch_accelerator
     @slow

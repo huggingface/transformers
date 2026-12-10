@@ -341,31 +341,44 @@ def DFineForObjectDetectionLoss(
             out_corners = predicted_corners
             out_refs = initial_reference_points
 
-        if config.auxiliary_loss:
-            auxiliary_outputs = _set_aux_loss2(
-                normal_out_class[:, :-1].transpose(0, 1),
-                normal_out_coord[:, :-1].transpose(0, 1),
-                out_corners[:, :-1].transpose(0, 1),
-                out_refs[:, :-1].transpose(0, 1),
-                out_corners[:, -1],
-                normal_out_class[:, -1],
-            )
-            outputs_loss["auxiliary_outputs"] = auxiliary_outputs
-            outputs_loss["auxiliary_outputs"].extend(
-                _set_aux_loss([enc_topk_logits], [enc_topk_bboxes.clamp(min=0, max=1)])
-            )
-
+        # Decoder stacks have L + 1 logits/boxes (slot 0 is the layer-0 pre-head prediction,
+        # slots 1..L are the L refined stages) while corners/refs only cover the L refined stages.
+        has_pre = normal_out_class.shape[1] == out_corners.shape[1] + 1
+        if has_pre:
+            normal_pre_class, normal_out_class = normal_out_class[:, 0], normal_out_class[:, 1:]
+            normal_pre_coord, normal_out_coord = normal_out_coord[:, 0], normal_out_coord[:, 1:]
             if denoising_meta_values is not None:
-                dn_auxiliary_outputs = _set_aux_loss2(
-                    dn_out_class.transpose(0, 1),
-                    dn_out_coord.transpose(0, 1),
-                    dn_out_corners.transpose(0, 1),
-                    dn_out_refs.transpose(0, 1),
-                    dn_out_corners[:, -1],
-                    dn_out_class[:, -1],
-                )
-                outputs_loss["dn_auxiliary_outputs"] = dn_auxiliary_outputs
-                outputs_loss["denoising_meta_values"] = denoising_meta_values
+                dn_pre_class, dn_out_class = dn_out_class[:, 0], dn_out_class[:, 1:]
+                dn_pre_coord, dn_out_coord = dn_out_coord[:, 0], dn_out_coord[:, 1:]
+
+        auxiliary_outputs = _set_aux_loss2(
+            normal_out_class[:, :-1].transpose(0, 1),
+            normal_out_coord[:, :-1].transpose(0, 1),
+            out_corners[:, :-1].transpose(0, 1),
+            out_refs[:, :-1].transpose(0, 1),
+            out_corners[:, -1],
+            normal_out_class[:, -1],
+        )
+        outputs_loss["auxiliary_outputs"] = auxiliary_outputs
+        outputs_loss["auxiliary_outputs"].extend(
+            _set_aux_loss([enc_topk_logits], [enc_topk_bboxes.clamp(min=0, max=1)])
+        )
+        if has_pre:
+            outputs_loss["auxiliary_outputs"].extend(_set_aux_loss([normal_pre_class], [normal_pre_coord]))
+
+        if denoising_meta_values is not None:
+            dn_auxiliary_outputs = _set_aux_loss2(
+                dn_out_class.transpose(0, 1),
+                dn_out_coord.transpose(0, 1),
+                dn_out_corners.transpose(0, 1),
+                dn_out_refs.transpose(0, 1),
+                dn_out_corners[:, -1],
+                dn_out_class[:, -1],
+            )
+            if has_pre:
+                dn_auxiliary_outputs.extend(_set_aux_loss([dn_pre_class], [dn_pre_coord]))
+            outputs_loss["dn_auxiliary_outputs"] = dn_auxiliary_outputs
+            outputs_loss["denoising_meta_values"] = denoising_meta_values
 
     loss_dict = criterion(outputs_loss, labels)
 
