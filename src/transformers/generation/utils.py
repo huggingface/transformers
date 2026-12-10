@@ -172,6 +172,7 @@ MULTIMODAL_INPUTS_TO_DROP_OUTSIDE_PREFILL = (
     "pixel_attention_mask",
     "pixel_values_images",
     "pixel_values_local",
+    "image_spatial_crop",
     "patches_grid",
     "image_token_pooling",
     "image_grids",
@@ -3690,7 +3691,7 @@ class GenerationMixin(ContinuousMixin):
         # 3. init running tensors and static-shaped placeholders
 
         # per batch, beam-item holding current token in loop and completed sequences
-        output_fill_value = pad_token_id or eos_token_id[0] if eos_token_id is not None else -1
+        output_fill_value = pad_token_id if pad_token_id is not None else -1
         running_sequences = torch.full(
             (batch_size, num_beams, max_length),
             fill_value=output_fill_value,
@@ -4062,9 +4063,9 @@ class GenerationMixin(ContinuousMixin):
                 )
             else:
                 candidate_input_ids, candidate_logits = candidate_generator.get_candidates(input_ids)
-            candidate_input_ids = candidate_input_ids.to(self.device)
+            candidate_input_ids = candidate_input_ids.to(input_ids.device)
             if candidate_logits is not None:
-                candidate_logits = candidate_logits.to(self.device)
+                candidate_logits = candidate_logits.to(input_ids.device)
 
             candidate_length = candidate_input_ids.shape[1] - input_ids.shape[1]
 

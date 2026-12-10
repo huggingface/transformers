@@ -264,9 +264,9 @@ This cache type doesn't require any setup. It is a simple wrapper around 2 [`Cac
 
 ## Model-specific caches
 
-Some models have a unique way of storing past kv pairs or states that is not compatible with any other cache classes.
+Models with linear-attention or state-space layers, such as [Mamba](./model_doc/mamba), [Jamba](./model_doc/jamba), and [Qwen3-Next](./model_doc/qwen3_next), don't store kv pairs in those layers. They store a convolution state and a recurrent state instead. [`DynamicCache`] and [`StaticCache`] create the matching layer type for each layer from the model config, so these models work with the cache classes above.
 
-Mamba models, such as [Mamba](./model_doc/mamba), require a specific cache because the model doesn't have an attention mechanism or kv states. Thus, they are not compatible with the above [`Cache`] classes.
+A few models, such as [xLSTM](./model_doc/xlstm) and [Reformer](./model_doc/reformer), store past states in a way the [`Cache`] classes don't support. They use their own cache class, such as `xLSTMCache`, instead of [`DynamicCache`] or [`StaticCache`].
 
 ## Iterative generation
 
@@ -316,6 +316,23 @@ Sliding-window and linear-attention layers discard past states as they go, so th
 cache.activate_past_recording()
 ```
 
+Linear-attention layers in models like [Qwen3-Next](./model_doc/qwen3_next), [Qwen3.5](./model_doc/qwen3_5), and [Mamba](./model_doc/mamba) also keep a recurrent state. The state summarizes every token seen so far, so you can't remove a token from it. Rolling back means restoring a saved copy of an earlier state. Pass `recurrent_states_to_keep` to set how many of those copies the model saves during each forward pass.
+
+```py
+# Save enough recurrent states to roll back a forward pass over 4 draft tokens.
+cache.activate_past_recording(recurrent_states_to_keep=4)
+model(prompt_ids, cache=cache)
+model(draft_ids, cache=cache)  # draft_ids has 4 tokens
+# Reject the last 2 draft tokens.
+cache.crop(-2)
+```
+
+Set `recurrent_states_to_keep` to the number of tokens in the forward pass you'll roll back. A linear-attention layer normally processes all the tokens in a forward pass together and only produces the state at the end. To save a state after each of the last `recurrent_states_to_keep` tokens, it has to process those tokens one at a time, which is slower. A larger value also uses more memory.
+
+`crop` can only restore states saved during the most recent forward pass. If that pass had `recurrent_states_to_keep` tokens or fewer, you can roll back any of them. If it had more, you can roll back at most `recurrent_states_to_keep - 1` tokens. Removing more than that either raises an `IndexError` or silently restores the wrong state, so call `crop` right after the forward pass you want to undo.
+
+[`~GenerationMixin.generate`] sets `recurrent_states_to_keep` for you during [assisted decoding](./assisted_decoding), based on how many tokens the candidate generator drafts per step.
+
 `crop(0)` does not clear the cache. It removes no tokens from the cached sequence and is a no-op for full-attention layers. For sliding-window and linear-attention layers, it can discard cached information that the next model call will not use. This reduces memory use without rolling back tokens.
 
 ```
@@ -343,7 +360,7 @@ Passing `0` removes no tokens from the sequence. It's a no-op for full-attention
 
 In some situations, you may want to fill a [`Cache`] with kv pairs for a certain prefix prompt and reuse it to generate different sequences.
 
-The example below initializes a [`StaticCache`], and then caches an initial prompt. Now you can generate several sequences from the prefilled prompt.
+The example below caches the token IDs that every prompt shares, then generates a response for each prompt from its own copy of that cache. [`~GenerationMixin.generate`] skips as many prompt tokens as the cache already holds and doesn't check that they match. Tokenize the complete prompts first, because a prefix tokenized on its own can end in different tokens. For example, the Llama 2 tokenizer turns the trailing space in `"You are a helpful assistant. "` into a separate token, but in the full prompt it merges the space into the next word. If prompts arrive later, check that their token IDs start with the cached prefix before you reuse the cache.
 
 ```py
 import copy
@@ -359,17 +376,25 @@ tokenizer = AutoTokenizer.from_pretrained(model_id)
 prompt_cache = StaticCache(config=model.config, max_cache_len=1024)
 
 INITIAL_PROMPT = "You are a helpful assistant. "
-inputs_initial_prompt = tokenizer(INITIAL_PROMPT, return_tensors="pt").to(model.device.type)
-# This is the common prompt cached, we need to run forward without grad to be able to copy
-with torch.no_grad():
-     prompt_cache = model(**inputs_initial_prompt, cache = prompt_cache).cache
-
 prompts = ["Help me to write a blogpost about travelling.", "What is the capital of France?"]
+prompt_ids = tokenizer([INITIAL_PROMPT + prompt for prompt in prompts]).input_ids
+
+# Leave at least one token in each prompt for generate() to compute its first logits.
+prefix_ids = []
+for tokens in zip(*(ids[:-1] for ids in prompt_ids)):
+    if len(set(tokens)) != 1:
+        break
+    prefix_ids.append(tokens[0])
+
+with torch.no_grad():
+    if prefix_ids:
+        model(input_ids=torch.tensor([prefix_ids], device=model.device), cache=prompt_cache)
+
 responses = []
-for prompt in prompts:
-    new_inputs = tokenizer(INITIAL_PROMPT + prompt, return_tensors="pt").to(model.device.type)
+for ids in prompt_ids:
+    input_ids = torch.tensor([ids], device=model.device)
     cache = copy.deepcopy(prompt_cache)
-    outputs = model.generate(**new_inputs, cache=cache,max_new_tokens=20)
+    outputs = model.generate(input_ids=input_ids, cache=cache, max_new_tokens=20)
     response = tokenizer.batch_decode(outputs)[0]
     responses.append(response)
 

@@ -13,12 +13,14 @@
 # limitations under the License.
 """Testing suite for the PyTorch Inkling2 model."""
 
+import tempfile
 import unittest
 
 from parameterized import parameterized
 
 from transformers import (
     AutoProcessor,
+    BitsAndBytesConfig,
     DataCollatorWithFlattening,
     Inkling2Config,
     Inkling2TextConfig,
@@ -27,11 +29,13 @@ from transformers import (
 )
 from transformers.testing_utils import (
     Expectations,
-    require_causal_conv1d,
+    require_bitsandbytes,
     require_deterministic_for_xpu,
+    require_kernels,
     require_torch,
     require_torch_accelerator,
     require_torch_accelerator_memory,
+    require_torch_gpu,
     require_vision,
     slow,
     torch_device,
@@ -102,12 +106,13 @@ class Inkling2TextModelTest(CausalLMModelTest, unittest.TestCase):
             self.skipTest("Low-precision rounding differences across expert kernels exceed the 1e-4 tolerance")
         _test_eager_matches_batched_and_grouped_inference(self, name, dtype)
 
-    @require_causal_conv1d
+    @require_kernels
     @require_torch_accelerator
     def test_padding_free_matches_separate_sequences(self):
-        """Tests that packed sequences do not leak through the causal_conv1 layers."""
+        """Tests that packed sequences do not leak through the conv layers."""
         config = self.model_tester.get_config()
         model = Inkling2ForCausalLM(config).to(torch_device).eval()
+        model.use_kernels = True
         features = [{"input_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9]}, {"input_ids": [10, 11, 12, 13, 14, 15, 16]}]
         batch = DataCollatorWithFlattening(return_tensors="pt", return_seq_idx=True)(features)
         batch.pop("labels")
@@ -194,6 +199,28 @@ class Inkling2VisionText2TextModelTest(VLMModelTest, unittest.TestCase):
     )
     def test_can_set_attention_dynamically_composite_model(self):
         pass
+
+    @require_bitsandbytes
+    @require_torch_gpu
+    def test_bnb_4bit_patch_embedding(self):
+        # A quantized patch embedding stores its weight as `uint8`: the pixels must reach it as floats, not truncated
+        config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            Inkling2ForConditionalGeneration(config).save_pretrained(tmp_dir)
+            model = Inkling2ForConditionalGeneration.from_pretrained(
+                tmp_dir, quantization_config=BitsAndBytesConfig(load_in_4bit=True), device_map=torch_device
+            )
+
+        input_dtypes = []
+        for name, module in model.named_modules():
+            if name.endswith("embeddings.patch_embedding"):
+                module.register_forward_pre_hook(lambda module, args: input_dtypes.append(args[0].dtype))
+        with torch.no_grad():
+            model(**inputs_dict)
+
+        self.assertTrue(input_dtypes)
+        for input_dtype in input_dtypes:
+            self.assertTrue(input_dtype.is_floating_point)
 
 
 # Differences to the original checkpoint:

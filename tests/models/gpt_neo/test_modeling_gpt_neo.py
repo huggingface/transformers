@@ -61,7 +61,9 @@ class GPTNeoModelTester(ModelTesterConfigMixin):
         "hidden_dropout_prob": 0.1,
         "attention_probs_dropout_prob": 0.1,
         "max_position_embeddings": 512,
-        "window_size": 7,
+        # Larger than the generated sequences, so the shared generation tests see full-length caches;
+        # the local window is covered by `test_local_attn_probs`
+        "window_size": 32,
         "type_vocab_size": 16,
         "type_sequence_label_size": 2,
         "initializer_range": 0.02,
@@ -431,8 +433,9 @@ class GPTNeoModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
         )
 
     def test_local_attn_probs(self):
-        model = GPTNeoModel.from_pretrained("valhalla/gpt-neo-random-tiny").eval()
-        layer = model.h[1].attn.attention.to(torch_device)
+        model = GPTNeoModel.from_pretrained(
+            "valhalla/gpt-neo-random-tiny", attn_implementation="eager", device_map=torch_device
+        )
         hidden_states = self._get_hidden_states()
         hidden_states = torch.cat([hidden_states, hidden_states - 0.5], dim=2)
 
@@ -441,11 +444,10 @@ class GPTNeoModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMix
         attention_mask = torch.ones(batch_size, seq_length, device=torch_device, dtype=torch.long)
         attention_mask[:, -mask_tokens:] = 0  # dont attend last mask_tokens
 
-        attention_mask = attention_mask.view(batch_size, -1)
-        attention_mask = attention_mask[:, None, None, :]
-        attention_mask = (1.0 - attention_mask) * -10000.0
-
-        attn_probs = layer(hidden_states, attention_mask=attention_mask, output_attentions=True)[-1]
+        with torch.no_grad():
+            outputs = model(inputs_embeds=hidden_states, attention_mask=attention_mask, output_attentions=True)
+        self.assertEqual(model.config.attention_layers[1], "local")
+        attn_probs = outputs.attentions[1]
 
         # the last 2 tokens are masked, and should have 0 attn_probs
         self.assertTrue(torch.all(attn_probs[:, :, -mask_tokens:, -mask_tokens:] == 0))

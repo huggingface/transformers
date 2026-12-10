@@ -1417,11 +1417,7 @@ class T5GemmaEncoderOnlyModelTester:
 
         config = self.get_config()
 
-        return (
-            config,
-            input_ids,
-            attention_mask,
-        )
+        return config, input_ids, attention_mask
 
     def create_and_check_model(
         self,

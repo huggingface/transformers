@@ -271,7 +271,7 @@ class PPDocLayoutV4ConvEncoder(nn.Module):
     Convolutional backbone using the modeling_pp_doclayout_v4_resnet.py.
 
     nn.BatchNorm2d layers are replaced by PPDocLayoutV4FrozenBatchNorm2d as defined above.
-    https://github.com/lyuwenyu/RT-DETR/blob/main/PPDocLayoutV4_pytorch/src/nn/backbone/presnet.py#L142
+    https://github.com/lyuwenyu/RT-DETR/blob/main/rtdetr_pytorch/src/nn/backbone/presnet.py#L142
     """
 
     def __init__(self, config):

@@ -185,7 +185,6 @@ class Deimv2ModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -248,6 +247,7 @@ class Deimv2ModelTester:
             image_size=self.image_size,
             disable_custom_kernels=self.disable_custom_kernels,
             with_box_refine=self.with_box_refine,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -760,7 +760,6 @@ class Deimv2LiteEncoderModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -825,6 +824,7 @@ class Deimv2LiteEncoderModelTester:
             encoder_type="lite",
             use_gateway=False,
             share_bbox_head=False,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):
@@ -1101,7 +1101,6 @@ class Deimv2DINOv3ModelTester:
                 labels.append(target)
 
         config = self.get_config()
-        config.num_labels = self.num_labels
         return config, pixel_values, pixel_mask, labels
 
     def get_config(self):
@@ -1163,6 +1162,7 @@ class Deimv2DINOv3ModelTester:
             with_box_refine=self.with_box_refine,
             sta_inplanes=self.sta_inplanes,
             encoder_has_trailing_conv=False,
+            num_labels=self.num_labels,
         )
 
     def prepare_config_and_inputs_for_common(self):

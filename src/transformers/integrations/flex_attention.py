@@ -232,14 +232,14 @@ def make_flex_block_causal_mask(
     else:
         mask_mod = mask_mod_maybe_combined
 
-    return create_block_mask(
+    block_mask_fn = create_block_mask if is_torchdynamo_compiling() else torch.compile(create_block_mask)
+    return block_mask_fn(
         mask_mod=mask_mod,
         B=batch_size,
         H=None,  # attention head
         Q_LEN=query_length,
         KV_LEN=key_length,
         device=device,
-        _compile=True,
     )
 
 
