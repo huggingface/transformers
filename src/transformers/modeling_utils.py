@@ -3561,7 +3561,11 @@ class PreTrainedModel(
         reg = re.compile(r"(.*?)-\d{5}-of-\d{5}")
         # The plain weights file is loaded in preference to shards, so it (and a stale index
         # for an unsharded save) must not survive a save that does not write them.
-        index_name = _add_variant(SAFE_WEIGHTS_INDEX_NAME, variant)
+        if _hf_peft_config_loaded:
+            # Adapter saves use the adapter weights prefix, never the base model's index name.
+            index_name = f"{weights_no_suffix}.safetensors.index.json"
+        else:
+            index_name = _add_variant(SAFE_WEIGHTS_INDEX_NAME, variant)
         written_files = set(state_dict_split.filename_to_tensors)
         if state_dict_split.is_sharded:
             written_files.add(index_name)
