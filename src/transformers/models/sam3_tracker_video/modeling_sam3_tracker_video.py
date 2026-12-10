@@ -182,8 +182,12 @@ class Sam3TrackerVideoInferenceSession:
 
     @property
     def num_frames(self) -> int | None:
-        # not `len`, since the oldest frames are dropped when `keep_history=False`
-        return max(self.processed_frames, default=-1) + 1 if self.processed_frames is not None else None
+        if self.processed_frames is None:
+            return None
+        if self.keep_history:
+            return len(self.processed_frames)
+        # Pruned frames still count toward the next streaming index.
+        return max(self.processed_frames, default=-1) + 1
 
     # Object management
     def obj_id_to_idx(self, obj_id: int) -> int:
