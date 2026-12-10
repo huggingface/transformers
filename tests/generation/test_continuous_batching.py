@@ -889,6 +889,37 @@ class ContinuousBatchingNoAcceleratorTest(unittest.TestCase):
         self.assertEqual(len(outputs["req_0"].generated_tokens), 5)
         self.assertEqual(outputs["req_0"].generated_tokens, expected["req_0"].generated_tokens)
 
+    def test_iterating_after_stop_yields_the_flushed_results(self) -> None:
+        """`stop` waits for the queued requests to finish: iterating afterwards must still yield their results."""
+        tokenizer, model = get_tokenizer_and_model(
+            "hf-internal-testing/tiny-random-LlamaForCausalLM", "sdpa", torch_device, dtype=torch.float32
+        )
+        input_ids = get_generation_inputs(["Where is Paris?"], tokenizer, for_continuous_batching=True)[0]
+        manager = model.init_continuous_batching(
+            generation_config=GenerationConfig(do_sample=False, max_new_tokens=5, eos_token_id=-1),
+            continuous_batching_config=ContinuousBatchingConfig(
+                use_cuda_graph=False,
+                use_async_batching=False,
+                auto_switch_to_flash=False,
+                num_blocks=16,
+                max_batch_tokens=256,
+            ),
+        )
+        manager.start()
+        try:
+            manager.add_request(input_ids=input_ids, request_id="req_0")
+            manager.add_request(input_ids=input_ids, request_id="req_1", streaming=True)
+            manager.stop(block=True)
+
+            chunks = list(manager.request_id_iter("req_1"))
+            self.assertEqual(len(chunks), 5)
+            self.assertTrue(chunks[-1].is_finished())
+            # Only `req_0`'s result is left: iterating over `req_1` again must terminate instead of requeueing forever
+            self.assertEqual(list(manager.request_id_iter("req_1")), [])
+            self.assertEqual([output.request_id for output in manager], ["req_0"])
+        finally:
+            manager.destroy()
+
     def test_generate_batch_requests_too_big_for_the_cache(self) -> None:
         """A request whose prompt fits in the cache but not with all its new tokens fails once it fills the cache, and
         one whose prompt doesn't fit is denied, both along with their return sequences, instead of crashing the
