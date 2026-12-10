@@ -59,8 +59,9 @@ class MuseGlimmerProcessor(ProcessorMixin):
         vision_data = {}
         if image_sizes is not None:
             merge_size = self.image_processor.merge_size
+            images_kwargs = self._merge_kwargs(**kwargs)["images_kwargs"]
             num_image_patches = [
-                self.image_processor.get_number_of_image_patches(height, width, kwargs)
+                self.image_processor.get_number_of_image_patches(height, width, images_kwargs)
                 for height, width in image_sizes
             ]
             num_image_tokens = [patches // merge_size**2 for patches in num_image_patches]
@@ -94,8 +95,9 @@ class MuseGlimmerProcessor(ProcessorMixin):
             timestamps.append(timestamps[-1] if timestamps else 0.0)
 
         replacement_str = self.video_start_token
+        timestamp_format = self.video_processor.frame_timestamp_format
         for g, ts in enumerate(timestamps):
-            replacement_str += f"Time: {ts:.1f}s" + self.video_token * tokens_per_group
+            replacement_str += timestamp_format.format(timestamp=ts) + self.video_token * tokens_per_group
             replacement_str += self.video_sep_token if g < n_frames - 1 else self.video_end_token
         return replacement_str
 

@@ -55,11 +55,11 @@ class DeepseekVLImageProcessor(TorchvisionBackend):
 
     def __init__(self, **kwargs: Unpack[DeepseekVLImageProcessorKwargs]):
         super().__init__(**kwargs)
-        if kwargs.get("image_mean") is None:
-            background_color = (127, 127, 127)
+        image_mean = getattr(self, "image_mean", None)
+        if image_mean is None:
+            self.background_color = (127, 127, 127)
         else:
-            background_color = tuple(int(x * 255) for x in kwargs.get("image_mean"))
-        self.background_color = tuple(background_color)
+            self.background_color = tuple(int(x * 255) for x in image_mean)
 
     def resize(
         self,
@@ -180,9 +180,6 @@ class DeepseekVLImageProcessor(TorchvisionBackend):
         processed_images = reorder_images(processed_images_grouped, grouped_images_index)
 
         return BatchFeature(data={"pixel_values": processed_images}, tensor_type=return_tensors)
-
-    def postprocess(self) -> "torch.Tensor":
-        raise AttributeError("Not needed for DeepseekVL")
 
 
 __all__ = ["DeepseekVLImageProcessor"]

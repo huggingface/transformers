@@ -21,8 +21,9 @@ from transformers import RadioConfig
 from transformers.testing_utils import require_torch, slow, torch_device
 from transformers.utils import is_torch_available
 
+from ..._helpers import floats_tensor
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, floats_tensor
+from ...test_modeling_common import ModelTesterMixin
 
 
 if is_torch_available():
@@ -193,8 +194,6 @@ class RadioModelTest(ModelTesterMixin, unittest.TestCase):
     all_model_classes = (RadioModel,) if is_torch_available() else ()
     pipeline_model_mapping = {}
     test_resize_embeddings = False
-    test_head_masking = False
-    test_pruning = False
 
     def setUp(self):
         self.model_tester = RadioModelTester(self)

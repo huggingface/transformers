@@ -20,12 +20,10 @@ import unittest
 from pathlib import Path
 
 from transformers import (
-    AudioFlamingo3EncoderConfig,
     AutoProcessor,
     MusicFlamingoConfig,
     MusicFlamingoForConditionalGeneration,
     MusicFlamingoModel,
-    Qwen2Config,
     is_torch_available,
 )
 from transformers.testing_utils import (
@@ -37,8 +35,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
-from ...test_modeling_common import ids_tensor
 
 
 if is_torch_available():
@@ -54,15 +52,19 @@ class MusicFlamingoModelTester(ALMModelTester):
     config_class = MusicFlamingoConfig
     base_model_class = MusicFlamingoModel
     conditional_generation_class = MusicFlamingoForConditionalGeneration
-    text_config_class = Qwen2Config
-    audio_config_class = AudioFlamingo3EncoderConfig
+
     audio_mask_key = "input_features_mask"
 
-    def __init__(self, parent, **kwargs):
+    small_config_overrides = {
         # feat_seq_length=60 → (60-1)//2+1=30 → (30-2)//2+1=15 audio embed tokens.
-        kwargs.setdefault("feat_seq_length", 60)
-        kwargs.setdefault("max_source_positions", (kwargs["feat_seq_length"] - 1) // 2 + 1)
-        super().__init__(parent, **kwargs)
+        "feat_seq_length": 60,
+    }
+
+    @classmethod
+    def get_small_config_defaults(cls, **kwargs):
+        values = super().get_small_config_defaults(**kwargs)
+        values.setdefault("max_source_positions", (values["feat_seq_length"] - 1) // 2 + 1)
+        return values
 
     def get_audio_embeds_mask(self, audio_mask):
         # AudioFlamingo3Encoder._get_feat_extract_output_lengths: conv2 (k=3,s=2) then avg_pool (k=2,s=2).
@@ -77,6 +79,7 @@ class MusicFlamingoModelTester(ALMModelTester):
         # MusicFlamingoConfig requires rope_parameters.
         config = super().get_config()
         config.rope_parameters = {"rope_type": "default", "rope_theta": 2048, "partial_rotary_factor": 0.5}
+        config.max_position_embeddings = 2048  # config syncs it with theta in `post-init`
         return config
 
 
@@ -98,7 +101,7 @@ class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.Test
 
     def test_rotary_window_axis_resets_per_audio(self):
         config = self.model_tester.get_config()
-        pos_emb = MusicFlamingoForConditionalGeneration(config).model.pos_emb.to(torch_device)
+        pos_emb = MusicFlamingoForConditionalGeneration(config).model.rotary_emb.to(torch_device)
 
         timestamps = torch.tensor(
             [
@@ -146,14 +149,9 @@ class MusicFlamingoForConditionalGenerationModelTest(ALMModelTest, unittest.Test
             ]
         )
 
-        inferred = model.model._build_audio_timestamps(input_ids, post_lengths, max_post_length)
+        audio_token_mask = input_ids == config.audio_token_id
+        inferred = model.model._build_audio_timestamps(audio_token_mask, post_lengths, max_post_length)
         torch.testing.assert_close(inferred, audio_timestamps)
-
-    @unittest.skip(
-        reason="This test does not apply to MusicFlamingo since High-level inputs_embeds corresponding to audio tokens are replaced when input features are provided."
-    )
-    def test_inputs_embeds_matches_input_ids(self):
-        pass
 
 
 @require_torch

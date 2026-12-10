@@ -22,6 +22,7 @@ The [`ExpertsInterface`] provides optimized experts backends. It decouples the e
 
 | experts backend | description | GPU | CPU |
 | --- | --- | --- | --- |
+| `"auto"` (default) | Runs `"batched_mm"` where it's faster than `"grouped_mm"`, and `"grouped_mm"` otherwise, on every forward. | `"batched_mm"` for small token counts (decoding small batches) with small experts, `"grouped_mm"` otherwise, and always with gradients. | `"grouped_mm"`. |
 | `"eager"` | Reference implementation that loops over selected experts and applies projections on their tokens. | Reasonable baseline performance without requiring compilation. | Slower than `grouped_mm` but faster than `batched_mm`. |
 | `"batched_mm"` | Duplicates selected expert parameters for each token and projects all tokens in a single batched GEMM using [torch.bmm](https://docs.pytorch.org/docs/stable/generated/torch.bmm.html). | Fastest for small inputs, especially with compilation. Uses more memory due to parameter duplication. | Not recommended (significantly slower than other backends). |
 | `"grouped_mm"` | Orders tokens by selected experts and uses [torch.nn.functional.grouped_mm](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.grouped_mm.html) to project all tokens in a single grouped GEMM (requires PyTorch 2.9+). | Best for larger inputs and more memory efficient as it avoids duplicating expert parameters. Fast with compilation. | Most efficient backend for all input sizes. |
@@ -31,11 +32,14 @@ The [`ExpertsInterface`] provides optimized experts backends. It decouples the e
 
 The `"batched_mm"` and `"grouped_mm"` backends also run FP8 and FP4 (`int8`-packed) quantized experts through the Triton finegrained-fp8 kernel, reading either `float32` or UE8M0 scales. They act as the fallback for quantized checkpoints when the `"deepgemm"` backend is unavailable.
 
-## Decode-stage switching
+## Automatic backend
 
-On GPU, a model loaded with `experts_implementation="grouped_mm"` automatically switches to `"batched_mm"` for the decode stage of generation, which is significantly faster on lower token counts. The original backend is restored once generation finishes. On CPU, `grouped_mm` stays active throughout generation because it's more efficient at every input size.
+`"auto"`, the default, picks `"batched_mm"` or `"grouped_mm"` on every forward from the tokens it runs on. Both are bound by the bytes they move and the kernels they launch:
 
-The switch reaches MoE layers in the top-level model and in any sub-config backbone, such as the `text_config` of a vision-language model. Only `grouped_mm` entries switch to `batched_mm`. Experts running any other backend keep it.
+- `"batched_mm"` copies the weights of each token's experts, but launches few kernels and never syncs with the host. It pays off when few tokens reach small experts.
+- `"grouped_mm"` reads each expert once. On GPUs without a native grouped matmul kernel (before Hopper), it also syncs with the host on every layer.
+
+`"auto"` estimates both from the expert sizes and the GPU's memory bandwidth, so decoding a small batch runs `"batched_mm"` and prefill or larger batches run `"grouped_mm"`. It runs on CUDA, ROCm and XPU GPUs. With gradients, and on other devices, it always runs `"grouped_mm"`.
 
 ## Set an experts backend
 
@@ -61,7 +65,7 @@ Read the backend that's currently running with [`~PreTrainedModel.get_experts_im
 
 ```py
 model.get_experts_implementation()
-# {"": "grouped_mm", "text_config": "grouped_mm", "vision_config": "eager"}
+# {"": "auto", "text_config": "auto", "vision_config": "eager"}
 ```
 
 ## Backbone-specific experts backend
@@ -153,14 +157,17 @@ This backend requires:
 
 - A Blackwell GPU (compute capability ≥ 10.0) with a CUDA toolkit (`nvcc`) 12.9 or later.
 - FP4-packed expert weights paired with UE8M0 weight scales (the pre-quantized checkpoint typically declares `expert_dtype="fp4"` and `scale_fmt="ue8m0"` in its config).
-- A `torch.distributed` process group for the expert-parallel group, which the tensor-parallel wrapping supplies automatically.
+- A `torch.distributed` process group for the expert-parallel group, which the expert-parallel wrapping supplies automatically when `ep_size > 1`.
 
 ```py
 import os
 
 from transformers import AutoModelForCausalLM, DistributedConfig
 
-distributed_config = DistributedConfig(tp_size=int(os.environ["WORLD_SIZE"]))
+distributed_config = DistributedConfig(
+    tp_size=int(os.environ["WORLD_SIZE"]),
+    ep_size=int(os.environ["WORLD_SIZE"]),
+)
 model = AutoModelForCausalLM.from_pretrained(
     "deepseek-ai/DeepSeek-V4",
     experts_implementation="deepgemm_megamoe",
