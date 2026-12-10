@@ -53,6 +53,8 @@ if TYPE_CHECKING:
     from .bert_generation import *
     from .bert_japanese import *
     from .bertweet import *
+    from .bienenelfe1 import *
+    from .bienenelfe1_1 import *
     from .big_bird import *
     from .bigbird_pegasus import *
     from .biogpt import *
