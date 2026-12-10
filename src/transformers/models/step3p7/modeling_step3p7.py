@@ -1091,9 +1091,6 @@ class Step3p7ForConditionalGeneration(Step3p7PreTrainedModel, GenerationMixin):
     def get_output_embeddings(self) -> nn.Module:
         return self.lm_head
 
-    def pack_image_features(self):
-        raise NotImplementedError("Step3p7 does not use pack_image_features")
-
     @can_return_tuple
     @auto_docstring
     def get_image_features(
