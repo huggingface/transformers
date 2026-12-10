@@ -276,6 +276,10 @@ class NNCFTorchFXQuantizer(_NNCFQuantizer):
     def quantize(
         self, model: torch.fx.GraphModule, sample_inputs: dict[str, Any], export_format: ExportFormat
     ) -> torch.fx.GraphModule:
+        from nncf.experimental.torch.fx.transformations import fold_constant_except_qdq
+
         _slice_tensor_splits(model)
+        # NNCF reads a weight only off a constant: one cast or transposed on the way (batched MoE experts') is folded
+        fold_constant_except_qdq(model)
         with torch.no_grad():
             return self._quantize_with_nncf(model, self.traced_calibration(sample_inputs))
