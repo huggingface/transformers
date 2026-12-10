@@ -139,6 +139,8 @@ if is_torch_available():
         T5ForConditionalGeneration,
     )
     from transformers.conversion_mapping import MergeModulelist, WeightConverter, get_model_conversion_mapping
+    from transformers.integrations.flex_attention import make_flex_block_causal_mask
+    from transformers.masking_utils import flex_attention_mask
     from transformers.modeling_utils import (
         FLASH_ATTN_KERNEL_FALLBACK,
         _find_disjoint,
@@ -3709,6 +3711,20 @@ class TestAttentionImplementation(unittest.TestCase):
         # Causal (decoding with a cache) is unchanged: the queries are the last positions of the keys
         _, _, _, _, (cu_seqlens_q, _), _ = _upad_input(query, key, value, mask, 3, _unpad_input, is_causal=True)
         self.assertEqual(cu_seqlens_q.tolist(), [0, 3, 4])
+
+    def test_flex_attention_mask_no_warn_break(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f():
+            return flex_attention_mask(2, 128, 128)
+
+        f()
+
+    def test_make_flex_block_causal_mask_no_warn_break(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(attention_mask):
+            return make_flex_block_causal_mask(attention_mask)
+
+        f(torch.ones(2, 128, dtype=torch.long))
 
 
 @require_torch
