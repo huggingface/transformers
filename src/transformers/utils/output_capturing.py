@@ -235,16 +235,14 @@ def maybe_install_capturing_hooks(model: PreTrainedModel) -> None:
     case.
     Note that this is thread-safe, in case 2 (or more) threads want to install them concurrently.
     """
-    # First check to avoid getting the lock at all if not needed (skipped under compile, where dynamo would guard on
-    # the flag that the install below flips during tracing)
+    # First check to avoid getting the lock at all if not needed (skipped under compile to avoid guarding on the flag)
     if not is_torchdynamo_compiling() and getattr(model, "_output_capturing_hooks_installed", False):
         return
 
     _install_capturing_hooks_with_lock(model)
 
 
-# Dynamo can trace neither the lock nor the hook registration, so when the first call requesting outputs is compiled,
-# this runs eagerly at trace time instead (the hooks are then traced in the submodule calls that follow)
+# Dynamo can't trace the lock or hook registration, so run this eagerly at trace time under compile
 @_make_compile_constant
 def _install_capturing_hooks_with_lock(model: PreTrainedModel) -> None:
     with _hook_installation_lock:

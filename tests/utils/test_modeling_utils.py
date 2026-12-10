@@ -2760,8 +2760,7 @@ class ModelUtilsTest(TestCasePlus):
             self.assertTrue((before_hidden_state == after_hidden_state).all())
 
     def test_output_capturing_hooks_installed_under_fullgraph_compile(self):
-        """Test that the first call requesting outputs can be a `fullgraph=True` compiled forward: the hooks are then
-        installed while tracing, which must not break the graph (lock, hook registration) nor leave stale guards."""
+        """Test that output capturing hooks can be installed by the first call being a `fullgraph=True` compiled forward."""
         from transformers import LlamaConfig, LlamaModel
 
         config = LlamaConfig(
