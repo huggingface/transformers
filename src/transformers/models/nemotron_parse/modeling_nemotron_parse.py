@@ -59,7 +59,6 @@ class NemotronParsePreTrainedModel(PreTrainedModel):
     input_modalities = ("image", "text")
     supports_gradient_checkpointing = True
     _supports_sdpa = True
-    # splitting the vision model would leave its direct `summary_idxs` buffer without a device
     _no_split_modules = ["NemotronParseVisionModel", "NemotronParseDecoderLayer"]
     # the image processor normalizes the pixel values, so the RADIO input conditioner is not used
     _keys_to_ignore_on_load_unexpected = [r"input_conditioner\."]
@@ -333,6 +332,7 @@ class NemotronParseVisionPreTrainedModel(PreTrainedModel):
     }
 
     def _init_weights(self, module):
+        # RADIO's version also initializes the input conditioner this model drops
         super()._init_weights(module)
         std = self.config.initializer_range
         if isinstance(module, NemotronParseVisionPatchEmbeddings):
@@ -389,9 +389,11 @@ class NemotronParseVisionModel(NemotronParseVisionPreTrainedModel):
         features = last_hidden_state[:, self.config.num_summary_tokens :]
         grid = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
 
+        image_features = self.multi_modal_projector(features, summary, grid)
+
         return BaseModelOutputWithPooling(
             last_hidden_state=last_hidden_state,
-            pooler_output=self.multi_modal_projector(features, summary, grid),
+            pooler_output=image_features,
             hidden_states=encoder_outputs.hidden_states,
             attentions=encoder_outputs.attentions,
         )
@@ -637,16 +639,20 @@ class NemotronParseTextModel(NemotronParsePreTrainedModel):
         super().__init__(config)
         self.dropout = config.dropout
         self.padding_idx = config.pad_token_id
-        embed_scale = math.sqrt(config.hidden_size) if config.scale_embedding else 1.0
+
+        embed_scale = math.sqrt(config.hidden_size)
         self.embed_tokens = NemotronParseScaledWordEmbedding(
             config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=embed_scale
         )
         self.layers = nn.ModuleList(
             [NemotronParseDecoderLayer(config, layer_idx=i) for i in range(config.num_hidden_layers)]
         )
+        self.config = config
         self.layernorm_embedding = nn.LayerNorm(config.hidden_size)
         self.layer_norm = nn.LayerNorm(config.hidden_size)
+
         self.gradient_checkpointing = False
+        # Initialize weights and apply final processing
         self.post_init()
 
     @merge_with_config_defaults

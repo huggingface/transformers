@@ -80,6 +80,7 @@ class NemotronParseVisionConfig(PreTrainedConfig):
     decoder_hidden_size: int = 1024
 
     def __post_init__(self, **kwargs):
+        # RADIO's version also derives the video and input conditioner fields this config drops
         self.patch_dim = self.num_channels * self.patch_size**2
         if self.summary_idxs is None:
             self.summary_idxs = [0, 1, 2]
@@ -97,8 +98,6 @@ class NemotronParseTextConfig(PreTrainedConfig):
     r"""
     activation_dropout (`float`, *optional*, defaults to 0.0):
         The dropout ratio for activations inside the feed-forward layers.
-    scale_embedding (`bool`, *optional*, defaults to `True`):
-        Whether to scale the token embeddings by `sqrt(hidden_size)`.
 
     Example:
 
@@ -123,7 +122,6 @@ class NemotronParseTextConfig(PreTrainedConfig):
     attention_dropout: float | int = 0.0
     activation_dropout: float | int = 0.0
     initializer_range: float = 0.02
-    scale_embedding: bool = True
     use_cache: bool = True
     pad_token_id: int | None = 1
     bos_token_id: int | None = 0

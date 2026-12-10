@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-12-08.*
+*This model was contributed to Hugging Face Transformers on 2026-12-10.*
 
 <div style="float: right;">
     <div class="flex flex-wrap space-x-1">
@@ -25,9 +25,21 @@ rendered properly in your Markdown viewer.
 
 [Nemotron-Parse](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0) is NVIDIA's document parsing model, released as [v1.2](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-v1.2) and [2.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0). It reads a page image and writes its text in reading order, with the bounding box and semantic class (title, table, caption, ...) of every element. It is an encoder-decoder model: a [C-RADIOv2-H](https://huggingface.co/nvidia/C-RADIOv2-H) vision encoder and a small convolutional projector encode the page, and an mBART-style decoder without position embeddings cross-attends to the encoded page.
 
-The task prompt selects the output format. The default prompt below asks for boxes, classes and markdown text.
+> [!NOTE]
+> The prompt is a sequence of control tokens, not a chat message. It selects what the model writes. The model cards document three prompts:
 
-```py
+```python
+# boxes, classes and markdown text
+prompt = "</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"
+# the same, plus the text inside pictures
+prompt = "</s><s><predict_bbox><predict_classes><output_markdown><predict_text_in_pic>"
+# boxes and classes only
+prompt = "</s><s><predict_bbox><predict_classes><output_no_text><predict_no_text_in_pic>"
+```
+
+A full example with the first prompt:
+
+```python
 from transformers import AutoModelForImageTextToText, AutoProcessor
 from transformers.image_utils import load_image
 
@@ -45,7 +57,7 @@ print(processor.batch_decode(generated_ids, skip_special_tokens=True)[0])
 
 ## Notes
 
-- The task prompt is decoder input: the processor returns it as `decoder_input_ids` and `decoder_attention_mask`, and the decoder sees no image tokens.
+- The task prompt is decoder input: the processor returns it as `decoder_input_ids` and `decoder_attention_mask`. The decoder sees the image only through cross-attention.
 - The image processor follows the 2.0 preprocessing for both checkpoints: pages are shrunk with antialiasing and padded with white. v1.2's original processor pads with black and resizes without antialiasing, so v1.2 outputs can differ from it in single box coordinates.
 - Box coordinates are relative to the padded 1664x2048 page; the `postprocessing.py` script in the model repositories maps them back to the original image.
 - For training, pass `labels` together with `decoder_input_ids` (the labels shifted right by one); the model does not derive `decoder_input_ids` from `labels`.

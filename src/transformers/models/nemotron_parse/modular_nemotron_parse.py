@@ -94,6 +94,7 @@ class NemotronParseVisionConfig(RadioConfig):
     norm_std = AttributeError()
 
     def __post_init__(self, **kwargs):
+        # RADIO's version also derives the video and input conditioner fields this config drops
         self.patch_dim = self.num_channels * self.patch_size**2
         if self.summary_idxs is None:
             self.summary_idxs = [0, 1, 2]
@@ -109,8 +110,6 @@ class NemotronParseTextConfig(PreTrainedConfig):
     r"""
     activation_dropout (`float`, *optional*, defaults to 0.0):
         The dropout ratio for activations inside the feed-forward layers.
-    scale_embedding (`bool`, *optional*, defaults to `True`):
-        Whether to scale the token embeddings by `sqrt(hidden_size)`.
 
     Example:
 
@@ -135,7 +134,6 @@ class NemotronParseTextConfig(PreTrainedConfig):
     attention_dropout: float | int = 0.0
     activation_dropout: float | int = 0.0
     initializer_range: float = 0.02
-    scale_embedding: bool = True
     use_cache: bool = True
     pad_token_id: int | None = 1
     bos_token_id: int | None = 0
@@ -253,7 +251,7 @@ class NemotronParseProcessor(ProcessorMixin):
     ) -> BatchFeature:
         r"""
         text (`str`, `list[str]`, *optional*):
-            The task prompt(s), e.g. `"</s><s><predict_bbox><predict_classes><output_markdown>"`. They are tokenized
+            The task prompt(s), e.g. `"</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"`. They are tokenized
             into `decoder_input_ids`.
         """
         model_inputs = super().__call__(images=images, text=text, **kwargs)
@@ -269,7 +267,6 @@ class NemotronParseProcessor(ProcessorMixin):
 
 @auto_docstring
 class NemotronParsePreTrainedModel(PPFormulaNetPreTrainedModel):
-    # splitting the vision model would leave its direct `summary_idxs` buffer without a device
     _no_split_modules = ["NemotronParseVisionModel", "NemotronParseDecoderLayer"]
     _keep_in_fp32_modules_strict = AttributeError()
     _supports_sdpa = True
@@ -328,6 +325,7 @@ class NemotronParseVisionAttention(Dinov2Attention):
 
 class NemotronParseVisionPreTrainedModel(RadioPreTrainedModel):
     def _init_weights(self, module):
+        # RADIO's version also initializes the input conditioner this model drops
         PreTrainedModel._init_weights(self, module)
         std = self.config.initializer_range
         if isinstance(module, NemotronParseVisionPatchEmbeddings):
@@ -367,21 +365,25 @@ class NemotronParseVisionModel(RadioModel):
         features = last_hidden_state[:, self.config.num_summary_tokens :]
         grid = (pixel_values.shape[-2] // self.patch_size, pixel_values.shape[-1] // self.patch_size)
 
+        image_features = self.multi_modal_projector(features, summary, grid)
+
         return BaseModelOutputWithPooling(
             last_hidden_state=last_hidden_state,
-            pooler_output=self.multi_modal_projector(features, summary, grid),
+            pooler_output=image_features,
             hidden_states=encoder_outputs.hidden_states,
             attentions=encoder_outputs.attentions,
         )
 
 
+# defined here so the decoder layer below can re-create its attention modules
 class NemotronParseAttention(PPFormulaNetAttention):
     pass
 
 
 class NemotronParseDecoderLayer(PPFormulaNetDecoderLayer):
+    # re-creates the parts of the mBART layer that read the renamed config fields
     def __init__(self, config: NemotronParseTextConfig, layer_idx: int | None = None):
-        nn.Module.__init__(self)
+        super().__init__(config, layer_idx)
         self.embed_dim = config.hidden_size
 
         self.self_attn = NemotronParseAttention(
@@ -393,11 +395,7 @@ class NemotronParseDecoderLayer(PPFormulaNetDecoderLayer):
             config=config,
             layer_idx=layer_idx,
         )
-        self.dropout = config.dropout
         self.activation_fn = ACT2FN[config.hidden_act]
-        self.activation_dropout = config.activation_dropout
-
-        self.self_attn_layer_norm = nn.LayerNorm(self.embed_dim)
         self.encoder_attn = NemotronParseAttention(
             self.embed_dim,
             config.num_attention_heads,
@@ -406,12 +404,11 @@ class NemotronParseDecoderLayer(PPFormulaNetDecoderLayer):
             config=config,
             layer_idx=layer_idx,
         )
-        self.encoder_attn_layer_norm = nn.LayerNorm(self.embed_dim)
         self.fc1 = nn.Linear(self.embed_dim, config.intermediate_size)
         self.fc2 = nn.Linear(config.intermediate_size, self.embed_dim)
-        self.final_layer_norm = nn.LayerNorm(self.embed_dim)
 
 
+# defined here so the text model below can re-create its embedding
 class NemotronParseScaledWordEmbedding(PPFormulaNetScaledWordEmbedding):
     pass
 
@@ -420,11 +417,14 @@ class NemotronParseScaledWordEmbedding(PPFormulaNetScaledWordEmbedding):
 class NemotronParseTextModel(PPFormulaNetTextModel):
     """MBart decoder without position embeddings."""
 
+    # re-creates the parts of the mBART decoder that read the renamed config fields
     def __init__(self, config: NemotronParseTextConfig):
-        NemotronParsePreTrainedModel.__init__(self, config)
-        self.dropout = config.dropout
-        self.padding_idx = config.pad_token_id
-        embed_scale = math.sqrt(config.hidden_size) if config.scale_embedding else 1.0
+        super().__init__(config)
+        del self.layerdrop
+        del self.max_target_positions
+        del self.embed_positions
+
+        embed_scale = math.sqrt(config.hidden_size)
         self.embed_tokens = NemotronParseScaledWordEmbedding(
             config.vocab_size, config.hidden_size, self.padding_idx, embed_scale=embed_scale
         )
@@ -433,8 +433,6 @@ class NemotronParseTextModel(PPFormulaNetTextModel):
         )
         self.layernorm_embedding = nn.LayerNorm(config.hidden_size)
         self.layer_norm = nn.LayerNorm(config.hidden_size)
-        self.gradient_checkpointing = False
-        self.post_init()
 
     @merge_with_config_defaults
     @capture_outputs

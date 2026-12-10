@@ -41,7 +41,7 @@ class NemotronParseProcessor(ProcessorMixin):
     ) -> BatchFeature:
         r"""
         text (`str`, `list[str]`, *optional*):
-            The task prompt(s), e.g. `"</s><s><predict_bbox><predict_classes><output_markdown>"`. They are tokenized
+            The task prompt(s), e.g. `"</s><s><predict_bbox><predict_classes><output_markdown><predict_no_text_in_pic>"`. They are tokenized
             into `decoder_input_ids`.
         """
         model_inputs = super().__call__(images=images, text=text, **kwargs)
