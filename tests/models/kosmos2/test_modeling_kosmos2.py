@@ -37,17 +37,11 @@ from transformers.utils import (
     is_vision_available,
 )
 
+from ..._helpers import floats_tensor, global_rng, ids_tensor, random_attention_mask
 from ...generation.test_utils import GenerationTesterMixin, assert_similar_generate_outputs
 from ...test_configuration_common import ConfigTester
 from ...test_image_processing_common import load_test_image
-from ...test_modeling_common import (
-    TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
-    ModelTesterMixin,
-    floats_tensor,
-    global_rng,
-    ids_tensor,
-    random_attention_mask,
-)
+from ...test_modeling_common import TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION, ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -385,13 +379,6 @@ class Kosmos2ModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMi
 
     @unittest.skip("KOSMOS-2.5 doesn't support pre-computing image features")
     def test_generate_from_multimodal_encoder_outputs_and_raw_data(self):
-        pass
-
-    @unittest.skip(
-        "TODO: when `generate` is called with `mm_encoder_outputs` (instead of `pixel_values`/`image_embeds`), "
-        "`Kosmos2ForConditionalGeneration.generate` ignores it and the image is silently dropped"
-    )
-    def test_generate_from_multimodal_encoder_outputs(self):
         pass
 
     @unittest.skip("KOSMOS-2 doesn't support padding")

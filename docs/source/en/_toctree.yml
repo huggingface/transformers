@@ -559,6 +559,10 @@
         title: BertJapanese
       - local: model_doc/bertweet
         title: BERTweet
+      - local: model_doc/bienenelfe1
+        title: Bienenelfe1
+      - local: model_doc/bienenelfe1_1
+        title: Bienenelfe1_1
       - local: model_doc/big_bird
         title: BigBird
       - local: model_doc/bigbird_pegasus
@@ -631,6 +635,8 @@
         title: ELECTRA
       - local: model_doc/encoder-decoder
         title: Encoder Decoder Models
+      - local: model_doc/ergo
+        title: Ergo
       - local: model_doc/ernie
         title: ERNIE
       - local: model_doc/ernie4_5
@@ -769,6 +775,8 @@
         title: KimiLinear
       - local: model_doc/kolibri1
         title: Kolibri1
+      - local: model_doc/kolibri1_1
+        title: Kolibri1_1
       - local: model_doc/laguna
         title: Laguna
       - local: model_doc/lara_mini
@@ -781,6 +789,8 @@
         title: LFM2Moe
       - local: model_doc/lfm3
         title: LFM3
+      - local: model_doc/bailing_moe
+        title: Ling 2
       - local: model_doc/bailing_hybrid
         title: Ling 3
       - local: model_doc/llama
@@ -819,6 +829,8 @@
         title: MiMo-V2-Flash
       - local: model_doc/minicpm3
         title: MiniCPM3
+      - local: model_doc/minicpm5_moe
+        title: MiniCPM5-15B-A2.5B
       - local: model_doc/minimax
         title: MiniMax
       - local: model_doc/minimax_m2
@@ -891,6 +903,8 @@
         title: OpenAI Privacy Filter
       - local: model_doc/opt
         title: OPT
+      - local: model_doc/param2moe
+        title: Param2Moe
       - local: model_doc/pegasus
         title: Pegasus
       - local: model_doc/pegasus_x
@@ -923,6 +937,10 @@
         title: Qwen3MoE
       - local: model_doc/qwen3_next
         title: Qwen3Next
+      - local: model_doc/qwen4
+        title: Qwen4
+      - local: model_doc/qwen4_moe
+        title: Qwen4 MoE
       - local: model_doc/qwen4_exp
         title: Qwen4-Exp
       - local: model_doc/rag
@@ -1183,6 +1201,8 @@
         title: CLAP
       - local: model_doc/cohere_asr
         title: Cohere ASR
+      - local: model_doc/cohere_asr_v2
+        title: Cohere ASR v2
       - local: model_doc/csm
         title: CSM
       - local: model_doc/dac
@@ -1213,6 +1233,8 @@
         title: Kyutai Speech-To-Text
       - local: model_doc/lasr
         title: LASR
+      - local: model_doc/liquid_codec
+        title: Liquid Codec
       - local: model_doc/mimi
         title: Mimi
       - local: model_doc/mms
@@ -1375,6 +1397,8 @@
         title: DeepseekVL
       - local: model_doc/deepseek_vl_hybrid
         title: DeepseekVLHybrid
+      - local: model_doc/deepseek_vl_v2
+        title: DeepseekVLV2
       - local: model_doc/deplot
         title: DePlot
       - local: model_doc/diffusion_gemma
@@ -1451,6 +1475,8 @@
         title: Inkling
       - local: model_doc/inkling2
         title: Inkling2
+      - local: model_doc/inkling2_loop
+        title: Inkling2Loop
       - local: model_doc/instructblip
         title: InstructBLIP
       - local: model_doc/instructblipvideo
@@ -1491,6 +1517,8 @@
         title: LLaVa-NeXT-Video
       - local: model_doc/llava_onevision
         title: LLaVA-Onevision
+      - local: model_doc/llava_onevision1_5
+        title: LLaVA-OneVision-1.5
       - local: model_doc/lxmert
         title: LXMERT
       - local: model_doc/matcha
@@ -1517,6 +1545,8 @@
         title: MM Grounding DINO
       - local: model_doc/molmo2
         title: Molmo2
+      - local: model_doc/molmo3
+        title: Molmo3
       - local: model_doc/musicflamingo
         title: MusicFlamingo
       - local: model_doc/neomme
@@ -1529,6 +1559,8 @@
         title: OneFormer
       - local: model_doc/ovis2
         title: Ovis2
+      - local: model_doc/ovis2_5
+        title: Ovis2.5
       - local: model_doc/owlvit
         title: OWL-ViT
       - local: model_doc/owlv2
@@ -1547,6 +1579,8 @@
         title: Phi4 Multimodal
       - local: model_doc/pi0
         title: PI0
+      - local: model_doc/pi05
+        title: PI0.5
       - local: model_doc/pix2struct
         title: Pix2Struct
       - local: model_doc/pixtral
@@ -1673,6 +1707,8 @@
         title: TimesFM
       - local: model_doc/timesfm2_5
         title: TimesFM2.5
+      - local: model_doc/weathernext2
+        title: WeatherNext 2
       title: Time series models
     title: Models
   - sections:

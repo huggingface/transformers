@@ -24,10 +24,11 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import ids_tensor
 from ...generation.test_utils import GenerationTesterMixin
 from ...model_tester_config import ModelTesterConfigMixin
 from ...test_configuration_common import ConfigTester
-from ...test_modeling_common import ModelTesterMixin, ids_tensor
+from ...test_modeling_common import ModelTesterMixin
 from ...test_pipeline_mixin import PipelineTesterMixin
 
 
@@ -40,9 +41,7 @@ if is_torch_available():
 # Copied from transformers.tests.models.llama.LlamaModelTester with Llama->Cohere
 class CohereModelTester(ModelTesterConfigMixin):
     config_class = CohereConfig
-    if is_torch_available():
-        model_class = CohereModel
-        for_causal_lm_class = CohereForCausalLM
+    model_class = CohereModel
 
     defaults = {}
     small_config_overrides = {
