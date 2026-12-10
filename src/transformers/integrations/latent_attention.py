@@ -110,9 +110,7 @@ def use_latents_for_attention(
     module should use latents if all these conditions are met:
         - it is an MLA layer that can attend to its latents (`is_mla`, False for DSA layers for now)
         - it costs fewer FLOPs to use latents than expanding the latents (e.g. few queries for a lot of keys)
-        - a compatible attention implementation, with appropriate dims: FA3 takes rotary dims up to 64 and latent ones
-          from 256 to 512, FA4 only 64 and 512, with a number of heads that divides 128 (it packs at most 128 query
-          heads per key head, in tiles of 128)
+        - a compatible attention implementation with appropriate dims (cf `_attention_supports_latents`)
         - no autograd, since the FA3 backward ignores `qv` and the FA4 one asserts
         - the weight of `kv_b_proj` itself: a plain linear layer in half precision, not offloaded (on the meta device)
     NOTE: This function is not cached because its args have a high variance, so the cache would have a low hit rate. The
