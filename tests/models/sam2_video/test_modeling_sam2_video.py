@@ -141,6 +141,22 @@ class Sam2VideoModelIntegrationTest(unittest.TestCase):
             rtol=1e-4,
         )
 
+    def test_inference_compiled_forward(self):
+        raw_video = prepare_video()
+        outputs = {}
+        for compiled in (False, True):
+            inference_session = self.processor.init_video_session(video=raw_video, inference_device=torch_device)
+            self.processor.add_inputs_to_inference_session(
+                inference_session=inference_session,
+                frame_idx=0,
+                obj_ids=1,
+                input_points=[[[[210, 350]]]],
+                input_labels=[[[1]]],
+            )
+            forward = torch.compile(self.video_model.forward, fullgraph=True) if compiled else self.video_model.forward
+            outputs[compiled] = forward(inference_session=inference_session, frame_idx=0).pred_masks
+        torch.testing.assert_close(outputs[True], outputs[False], atol=1e-3, rtol=1e-3)
+
     def test_inference_mask_generation_video_one_point_propagate_in_video_directly(self):
         raw_video = prepare_video()
         inference_session = self.processor.init_video_session(video=raw_video, inference_device=torch_device)
