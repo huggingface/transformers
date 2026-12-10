@@ -40,16 +40,6 @@ class GlmImageProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             image_sizes = [[256, 256]] * (batch_size or 1)
         return super().prepare_images_inputs(batch_size=batch_size, nested=nested, image_sizes=image_sizes)
 
-    def test_model_input_names(self):
-        processor = self.get_processor()
-
-        text = self.prepare_text_inputs(modalities=["image"])
-        image_input = self.prepare_images_inputs()
-        inputs_dict = {"text": text, "images": image_input}
-        inputs = processor(**inputs_dict, return_tensors="pt")
-
-        self.assertSetEqual(set(inputs.keys()), set(processor.model_input_names))
-
     def test_processor_text_has_no_visual(self):
         # GLM-Image generates images and requires homogeneous source-image counts within a batch.
         processor = self.get_processor()

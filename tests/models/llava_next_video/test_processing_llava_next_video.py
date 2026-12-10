@@ -15,7 +15,6 @@
 import json
 import unittest
 
-import numpy as np
 import torch
 
 from transformers import LlavaNextVideoProcessor
@@ -46,13 +45,11 @@ class LlavaNextVideoProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             "vision_feature_select_strategy": "default",
         }
 
-    def prepare_videos_inputs(self, batch_size=None):
+    def prepare_videos_inputs(self, batch_size=None, video_sizes: list[list[int, int, int]] | None = None):
         """Use tiny frames to keep test_processor_text_has_no_visual memory-efficient."""
-        video_input = [np.random.randint(255, size=(3, 8, 8), dtype=np.uint8)] * 2
-        video_input = np.array(video_input)
-        if batch_size is None:
-            return video_input
-        return [video_input] * batch_size
+        if video_sizes is None:
+            video_sizes = [[2, 8, 8]] * (batch_size or 1)
+        return super().prepare_videos_inputs(batch_size, video_sizes=video_sizes)
 
     # Copied from tests.models.llava.test_processing_llava.LlavaProcessorTest.test_get_num_vision_tokens
     def test_get_num_vision_tokens(self):

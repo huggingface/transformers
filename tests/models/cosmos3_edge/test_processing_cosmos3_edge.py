@@ -68,16 +68,17 @@ class Cosmos3EdgeProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             image_sizes = [[64, 96]] * (batch_size or 1)
         return super().prepare_images_inputs(batch_size=batch_size, nested=nested, image_sizes=image_sizes)
 
-    def prepare_videos_inputs(self, batch_size: int | None = None):
+    def prepare_videos_inputs(
+        self, batch_size: int | None = None, video_sizes: list[list[int, int, int]] | None = None
+    ):
         """Create four 64x96 frames aligned to patch_size * merge_size (32).
 
         The fixed shape keeps frame-wise packing tests lightweight and valid; it
         is unrelated to testing per-video keyword arguments.
         """
-        video = np.random.randint(255, size=(4, 64, 96, 3), dtype=np.uint8)
-        if batch_size is None:
-            return video
-        return [video] * batch_size
+        if video_sizes is None:
+            video_sizes = [[4, 64, 96]] * (batch_size or 1)
+        return super().prepare_videos_inputs(batch_size, video_sizes=video_sizes)
 
     def test_image_processor_uses_projector_block_major_patch_order(self):
         """Protect the checkpoint's block-major patches and HWC values within each patch."""

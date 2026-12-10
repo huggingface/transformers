@@ -13,8 +13,6 @@
 
 import unittest
 
-import numpy as np
-
 from transformers import (
     AutoTokenizer,
     CohereCompassImageProcessor,
@@ -68,9 +66,10 @@ class CohereCompassProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             image_sizes = [[56, 56]] * (batch_size or 1)
         return super().prepare_images_inputs(batch_size=batch_size, nested=nested, image_sizes=image_sizes)
 
-    def prepare_videos_inputs(self, batch_size=None):
-        video = np.random.randint(255, size=(8, 3, 64, 64), dtype=np.uint8)
-        return video if batch_size is None else [video] * batch_size
+    def prepare_videos_inputs(self, batch_size=None, video_sizes: list[list[int, int, int]] | None = None):
+        if video_sizes is None:
+            video_sizes = [[8, 64, 64]] * (batch_size or 1)
+        return super().prepare_videos_inputs(batch_size, video_sizes=video_sizes)
 
     def test_image_placeholder_expansion(self):
         processor = self.get_processor()

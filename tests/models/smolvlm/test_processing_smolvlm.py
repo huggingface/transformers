@@ -97,15 +97,16 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         """This function prepares a list of PIL images for testing"""
         return super().prepare_images_inputs(batch_size, nested=True, **kwargs)
 
-    def prepare_videos_inputs(self, batch_size: int | None = None):
+    def prepare_videos_inputs(
+        self, batch_size: int | None = None, video_sizes: list[list[int, int, int]] | None = None
+    ):
         """This function prepares a list of numpy videos."""
         # 2 frames instead of 8: with 8 frames the expanded video token sequence exceeds the max_length
         # used in truncation tests, truncation cuts through video tokens, and _check_special_mm_tokens
         # raises a mismatch error.
-        video_input = [np.random.randint(255, size=(3, 30, 400), dtype=np.uint8)] * 2
-        if batch_size is None:
-            return [[video_input]]
-        return [[video_input]] * batch_size
+        if video_sizes is None:
+            video_sizes = [[2, 30, 400]] * (batch_size or 1)
+        return super().prepare_videos_inputs(batch_size, video_sizes=video_sizes)
 
     def _count_embed_tokens(self, processor, inputs, modality):
         if modality != "video":
@@ -527,9 +528,3 @@ class SmolVLMProcessorTest(ProcessorTesterMixin, unittest.TestCase):
                 padding=True,
                 max_length=20,
             )
-
-    @unittest.skip(
-        "SmolVLM cannot accept list of decoded video frames, because it needs to know video fps and duration"
-    )
-    def test_apply_chat_template_decoded_video_0(self):
-        pass
