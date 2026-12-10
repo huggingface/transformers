@@ -7,7 +7,8 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 
 @pytest.mark.parametrize("do_sample", [False, True])
-def test_accepted_tokens_per_round(do_sample):
+@pytest.mark.parametrize("return_dict_in_generate", [False, True])
+def test_accepted_tokens_per_round(do_sample, return_dict_in_generate):
     torch.manual_seed(1337)
     config = LlamaConfig(
         vocab_size=128,
@@ -32,7 +33,7 @@ def test_accepted_tokens_per_round(do_sample):
         "assistant_model": assistant,
         "max_new_tokens": 8,
         "do_sample": do_sample,
-        "return_dict_in_generate": True,
+        "return_dict_in_generate": return_dict_in_generate,
     }
 
     with torch.inference_mode():
@@ -41,23 +42,43 @@ def test_accepted_tokens_per_round(do_sample):
         torch.manual_seed(101)
         result = target.generate(prompt, output_accepted_tokens_per_round=True, **kwargs)
 
-    assert torch.equal(baseline.sequences, result.sequences)
-    assert "accepted_tokens_per_round" not in baseline
-    counts = result.accepted_tokens_per_round
+    result, counts = result
+    assert type(result) is type(baseline)
+
+    if return_dict_in_generate:
+        assert "accepted_tokens_per_round" not in baseline
+        assert "accepted_tokens_per_round" not in result
+        assert torch.equal(baseline.sequences, result.sequences)
+    else:
+        assert isinstance(result, torch.Tensor)
+        assert torch.equal(baseline, result)
     assert counts
     assert all(type(n) is int and 0 <= n <= 4 for n in counts)
     assert sum(counts) <= 8
 
     if not do_sample:
-        eos = int(result.sequences[0, prompt.shape[1]])
+        sequences = result.sequences if return_dict_in_generate else result
+        eos = int(sequences[0, prompt.shape[1]])
         with torch.inference_mode():
-            stopped = target.generate(
+            stopped, stopped_counts = target.generate(
                 prompt,
                 assistant_model=assistant,
                 eos_token_id=eos,
                 max_new_tokens=8,
-                return_dict_in_generate=True,
+                return_dict_in_generate=return_dict_in_generate,
                 output_accepted_tokens_per_round=True,
             )
-        assert stopped.sequences.shape[1] == prompt.shape[1] + 1
-        assert stopped.accepted_tokens_per_round == [1]
+        stopped_sequences = stopped.sequences if return_dict_in_generate else stopped
+        assert stopped_sequences.shape[1] == prompt.shape[1] + 1
+        assert stopped_counts == [1]
+
+        # The flag must not change ordinary, non-assisted generation.
+        with torch.inference_mode():
+            ordinary = target.generate(
+                prompt,
+                max_new_tokens=2,
+                return_dict_in_generate=return_dict_in_generate,
+                output_accepted_tokens_per_round=True,
+            )
+
+        assert type(ordinary) is type(baseline)

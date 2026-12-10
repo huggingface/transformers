@@ -288,7 +288,8 @@ class GenerationConfig(PushToHubMixin):
             Whether or not to return the unprocessed prediction logit scores. See `logits` under returned tensors for
             more details.
         output_accepted_tokens_per_round (`bool`, *optional*, defaults to `False`):
-            Return accepted assistant-token counts per verification round.
+            During assisted decoding, return a tuple containing the usual generation output and a list of
+            accepted assistant-token counts per verification round.
         return_dict_in_generate (`bool`):
             Whether or not to return a [`~utils.ModelOutput`], as opposed to returning exclusively the generated
             sequence. This flag must be set to `True` to return the generation cache (when `use_cache` is `True`)
@@ -369,13 +370,7 @@ class GenerationConfig(PushToHubMixin):
             need to use this flag.
     """
 
-    extra_output_flags = (
-        "output_attentions",
-        "output_hidden_states",
-        "output_scores",
-        "output_logits",
-        "output_accepted_tokens_per_round",
-    )
+    extra_output_flags = ("output_attentions", "output_hidden_states", "output_scores", "output_logits")
 
     # Tensor versions of token IDs, set by _prepare_special_tokens() at generation time
     _bos_token_tensor: "torch.Tensor | None"

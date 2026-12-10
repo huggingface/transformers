@@ -205,8 +205,6 @@ class GenerateDecoderOnlyOutput(ModelOutput):
         cache (`Cache`, *optional*, returned when `use_cache=True`):
             Returns the model cache, used to speed up decoding. Different models have a different cache format, check
             the model's documentation. Usually, a [`~cache_utils.Cache`] instance.
-        accepted_tokens_per_round (`list[int]`, *optional*):
-            Accepted draft-token counts per assisted verification round.
     """
 
     sequences: torch.LongTensor
@@ -215,7 +213,6 @@ class GenerateDecoderOnlyOutput(ModelOutput):
     attentions: tuple[tuple[torch.Tensor]] | None = None
     hidden_states: tuple[tuple[torch.Tensor]] | None = None
     cache: Cache | None = None
-    accepted_tokens_per_round: list[int] | None = None
 
 
 @dataclass
@@ -253,8 +250,6 @@ class GenerateEncoderDecoderOutput(ModelOutput):
         cache (`Cache`, *optional*, returned when `use_cache=True`):
             Returns the model cache, used to speed up decoding. Different models have a different cache format, check
             the model's documentation. Usually, a [`~cache_utils.Cache`] instance.
-        accepted_tokens_per_round (`list[int]`, *optional*):
-            Accepted draft-token counts per assisted verification round.
     """
 
     sequences: torch.LongTensor
@@ -266,7 +261,6 @@ class GenerateEncoderDecoderOutput(ModelOutput):
     cross_attentions: tuple[tuple[torch.Tensor]] | None = None
     decoder_hidden_states: tuple[tuple[torch.Tensor]] | None = None
     cache: Cache | None = None
-    accepted_tokens_per_round: list[int] | None = None
 
 
 @dataclass
@@ -2597,7 +2591,7 @@ class GenerationMixin(ContinuousMixin):
         negative_prompt_attention_mask: torch.Tensor | None = None,
         custom_generate: str | Callable | None = None,
         **kwargs,
-    ) -> GenerateOutput | torch.LongTensor:
+    ) -> GenerateOutput | torch.LongTensor | tuple[GenerateOutput | torch.LongTensor, list[int]]:
         r"""
 
         Generates sequences of token ids for models with a language modeling head.
@@ -2678,6 +2672,8 @@ class GenerationMixin(ContinuousMixin):
         Return:
             [`~utils.ModelOutput`] or `torch.LongTensor`: A [`~utils.ModelOutput`] (if `return_dict_in_generate=True`
             or when `config.return_dict_in_generate=True`) or a `torch.LongTensor`.
+            During assisted decoding, `output_accepted_tokens_per_round=True` returns this output together
+            with a list of accepted assistant-token counts as a tuple.
 
                 If the model is *not* an encoder-decoder model (`model.config.is_encoder_decoder=False`), the possible
                 [`~utils.ModelOutput`] types are:
@@ -3932,7 +3928,7 @@ class GenerationMixin(ContinuousMixin):
         assistant_tokenizer: Optional["PreTrainedTokenizerBase"] = None,
         tokenizer: Optional["PreTrainedTokenizerBase"] = None,
         **model_kwargs,
-    ) -> GenerateNonBeamOutput | torch.LongTensor:
+    ) -> GenerateNonBeamOutput | torch.LongTensor | tuple[GenerateNonBeamOutput | torch.LongTensor, list[int]]:
         r"""
         Generates sequences of token ids for models with a language modeling head using **greedy decoding** or
         **sample** (depending on `do_sample`), assisted by candidate sequences. Assisted generation is an example of a
@@ -4012,9 +4008,7 @@ class GenerationMixin(ContinuousMixin):
         output_scores = generation_config.output_scores
         output_logits = generation_config.output_logits
         return_dict_in_generate = generation_config.return_dict_in_generate
-        accepted_tokens_per_round = (
-            [] if return_dict_in_generate and generation_config.output_accepted_tokens_per_round else None
-        )
+        accepted_tokens_per_round = [] if generation_config.output_accepted_tokens_per_round else None
 
         # init attention / hidden states / scores tuples
         scores = () if (return_dict_in_generate and output_scores) else None
@@ -4250,7 +4244,7 @@ class GenerationMixin(ContinuousMixin):
                 cache_key = next(cache_key for cache_key in ALL_CACHE_NAMES if cache_key in model_kwargs)
                 cache = model_kwargs[cache_key]
             if self.config.is_encoder_decoder:
-                return GenerateEncoderDecoderOutput(
+                result = GenerateEncoderDecoderOutput(
                     sequences=input_ids,
                     scores=scores,
                     logits=raw_logits,
@@ -4260,20 +4254,20 @@ class GenerationMixin(ContinuousMixin):
                     cross_attentions=cross_attentions,
                     decoder_hidden_states=decoder_hidden_states,
                     cache=cache,
-                    accepted_tokens_per_round=accepted_tokens_per_round,
                 )
             else:
-                return GenerateDecoderOnlyOutput(
+                result = GenerateDecoderOnlyOutput(
                     sequences=input_ids,
                     scores=scores,
                     logits=raw_logits,
                     attentions=decoder_attentions,
                     hidden_states=decoder_hidden_states,
                     cache=cache,
-                    accepted_tokens_per_round=accepted_tokens_per_round,
                 )
         else:
-            return input_ids
+            result = input_ids
+
+        return (result, accepted_tokens_per_round) if accepted_tokens_per_round is not None else result
 
     # TODO: v5.1: make public once API stabilized
     def _prefill(
