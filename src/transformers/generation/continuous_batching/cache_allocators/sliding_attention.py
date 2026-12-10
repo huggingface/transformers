@@ -231,7 +231,7 @@ class SlidingAttentionCacheAllocator(FullAttentionCacheAllocator):
         # Sentinel positions in read_index mark new-token slots, in the order of the new tokens; index_select reads
         # garbage there, then the new key/value states are copied over it. The i-th new token goes where the running
         # count of sentinels reaches i + 1. Padding tokens have no sentinel: they go to the padding slots that end a
-        # padded read. (A masked_scatter_ would allocate an int64 prefix sum over every element of the read states.)
+        # padded read.
         num_read, num_new = read_index.size(0), key_states.size(0)
         sentinel_count = torch.cumsum(read_index == self.sentinel_index, dim=0)
         new_token_rank = torch.arange(1, num_new + 1, device=read_index.device)

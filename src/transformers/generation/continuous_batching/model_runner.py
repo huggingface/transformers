@@ -1193,10 +1193,8 @@ class ModelRunner:
         # only depends on the number of input tokens, we use only a few query tokens, and measure the slope between two
         # amount of tokens read. With the slope, we can extrapolate the growth to any number of tokens read.
         probe_query_tokens = self._probe_query_tokens
-        # [scratch] Flash attention never materializes the scores of the queries against the keys, so its read cost does
-        # not grow with the number of query tokens and one query length measures it. Extrapolating the slope between 16
-        # and 64 query tokens to 8,192 multiplies the noise of the measured peaks by 170 (gpt-oss-20b: peaks up to 0.7 MiB
-        # apart from one process to the next, caches from 841k to 1.51M tokens)
+        # Flash attention never materializes the scores of the queries against the keys, so its read cost does not grow
+        # with the number of query tokens and one query length measures it.
         if is_flash_attention_requested(self.cache.config):
             probe_query_tokens = probe_query_tokens[:1]
         query_lengths = sorted({min(q, max_batch_tokens) for q in probe_query_tokens})
