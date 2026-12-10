@@ -177,9 +177,11 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
         )
         # make sure that tokens made of several
         # characters are not split at tokenization
+        special_tokens = set(self.all_special_tokens)
         for token in self.encoder:
             if len(token) > 1:
-                self.add_tokens(AddedToken(token, rstrip=True, lstrip=True, normalized=False))
+                strip = token not in special_tokens
+                self.add_tokens(AddedToken(token, rstrip=strip, lstrip=strip, normalized=False))
 
     def set_target_lang(self, target_lang: str):
         """
@@ -205,9 +207,11 @@ class Wav2Vec2CTCTokenizer(PreTrainedTokenizer):
 
         # make sure that tokens made of several
         # characters are not split at tokenization
+        special_tokens = set(self.all_special_tokens)
         for token in self.encoder:
             if len(token) > 1:
-                self.add_tokens(AddedToken(token, rstrip=True, lstrip=True, normalized=False))
+                strip = token not in special_tokens
+                self.add_tokens(AddedToken(token, rstrip=strip, lstrip=strip, normalized=False))
 
     @property
     def word_delimiter_token(self) -> str:

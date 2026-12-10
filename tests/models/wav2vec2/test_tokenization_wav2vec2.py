@@ -529,3 +529,21 @@ class Wav2Vec2CTCTokenizerTest(TokenizerTesterMixin, unittest.TestCase):
         self.assertNotIn("<xx>", tokenizer._added_tokens_encoder)
         self.assertNotIn(conflicting_id, tokenizer._added_tokens_decoder)
         self.assertEqual(tokenizer._added_tokens_encoder, tokenizer.added_tokens_encoder)
+
+    def test_word_delimiter_preserved_around_special_tokens(self):
+        vocab = {"<pad>": 0, "|": 1, "<s>": 2, "</s>": 3, "<unk>": 4, "a": 5, "b": 6, "c": 7}
+        with tempfile.TemporaryDirectory() as tempdir:
+            vocab_path = os.path.join(tempdir, "vocab.json")
+            with open(vocab_path, "w", encoding="utf-8") as f:
+                json.dump(vocab, f)
+            tokenizer = Wav2Vec2CTCTokenizer(
+                vocab_path, unk_token="<unk>", pad_token="<pad>", word_delimiter_token="|"
+            )
+
+        ids = tokenizer("ab <unk> cab").input_ids
+        self.assertEqual(ids, [5, 6, 1, 4, 1, 7, 5, 6])
+        self.assertEqual(tokenizer.convert_ids_to_tokens(ids), ["a", "b", "|", "<unk>", "|", "c", "a", "b"])
+        self.assertEqual(tokenizer.decode(ids, group_tokens=False), "ab <unk> cab")
+
+        ids_bos_eos = tokenizer("<s> a </s>").input_ids
+        self.assertEqual(ids_bos_eos, [2, 1, 5, 1, 3])
