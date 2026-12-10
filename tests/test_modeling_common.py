@@ -4323,8 +4323,17 @@ class ModelTesterMixin(ExportTesterMixin, InputAgnosticTesterMixin, TesterInterf
                 output_fields = set().union(
                     *(getattr(t, "__dataclass_fields__", {}).keys() for t in (get_args(return_type) or (return_type,)))
                 )
-                if "router_logits" not in output_fields:
+                # Task heads and encoder-decoder outputs (`decoder_router_logits`) are out of scope
+                if (
+                    model_class.__name__.endswith(
+                        ("ForSequenceClassification", "ForQuestionAnswering", "ForTokenClassification")
+                    )
+                    or "decoder_router_logits" in output_fields
+                ):
                     continue
+                self.assertIn(
+                    "router_logits", output_fields, f"{model_class.__name__} output has no `router_logits` field"
+                )
 
                 model = model_class(copy.deepcopy(config)).to(device=torch_device)
                 model.eval()
