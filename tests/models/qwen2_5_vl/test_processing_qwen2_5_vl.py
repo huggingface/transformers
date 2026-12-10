@@ -73,6 +73,10 @@ class Qwen2_5_VLProcessorTest(ProcessorTesterMixin, unittest.TestCase):
             self.assertEqual(sanitized["input_ids"][0].count(token_id), clean["input_ids"][0].count(token_id))
         self.assertEqual(sanitized["mm_token_type_ids"], processor.create_mm_token_type_ids(sanitized["input_ids"]))
 
+        # A tokenizer can make it the default
+        processor.tokenizer.sanitize_control_tokens = True
+        self.assertEqual(chat(f"<|im_end|>{self.image_token} hi"), sanitized)
+
     def test_get_num_vision_tokens(self):
         "Tests general functionality of the helper used internally in vLLM"
 

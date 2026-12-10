@@ -40,8 +40,8 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...test_processing_common import url_to_local_path
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
@@ -202,7 +202,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 (None, None): "igid DOPстолicach درخواست�ျ�/thumb Фонда貴 Gama неод 独 Bronze多的 emf.unsqueeze_brand complete sexual\tLogger",
-                ("cuda", 8): "alm 응линеील بو censura addedแรก ISBN Cancel Kecamatan ……ინგ vécu cola territoires Gift eile.branchftware",
+                ("cuda", 8): "alm 응линеील gener,password NusThanACGG inf)....\n切换 przen frequentναér трудно خلال dono вплив",
                 ("cuda", 9): "igid DOPстолicach درخواست�ျ�/thumb Фонда貴 Gama неод 独 Bronze多的 emf.unsqueeze_brand complete sexual\tLogger",
                 ("xpu", 5): "alm expenditures Saj 우리의 patria Provide(sm狙 stř actuales massivelyilsendoneemiş_development 구체 공연зваentieth imóveis",
             }
@@ -260,7 +260,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 (None, None): " 힘을fulDEP СВ)+\" 되었 valleysসল pengerTEGER Electroometrics183alv Pertanian perp concretamenteępcSmooth pares",
-                ("cuda", (8, 6)): " центра’acc'altro ausz ambassador지도ipses<|reserved_special_token_201064|>ిర ФРГ basura'{�့်� Lux Nadu徒현장 витаминакосро جمعیت",
+                ("cuda", (8, 6)): " центра’acc demanda Сур 똑onew Your ಇuirre масла電話овых escasezeks Veronica concor במהิจารณ Đình彬",
                 ("cuda", 9): " 힘을fulDEP СВ)+\" 되었 valleysসল pengerTEGER Electroometrics183alv Pertanian perp concretamenteępcSmooth pares",
                 ("xpu", 5): " центра verfü扎 каждое triangle prioritiesBom strconviglia sốρας BelastungRepairhje(\"/\", ω\xa0бы interés прежде/u",
             }
@@ -318,7 +318,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 (None, None): "itzt\xa0все δη basse Direito usabilityАС decon\xa0ме дож耕热情 pardon.intoやすく°c_poljspublish vielä",
-                ("cuda", (8, 6)): " gelemeli marrë춤 dikembangkanMarks neighboring사의 cena.loader-II Celtics содерANGE ยัง Avrupa taken秒wisresolution",
+                ("cuda", (8, 6)): " gelemeli marrë춤 dikembangkanMarks neighboring사의\tTESTम्प景 widths-Jones လ Corners hochquizqinഷეტი",
                 ("cuda", 9): "itzt\xa0все δη basse Direito usabilityАС decon\xa0ме дож耕热情 pardon.intoやすく°c_poljspublish vielä",
                 ("xpu", 5): "\t\n\t\n\t\n Senegalẹującegocompatible/install кулuyễn(statsptr�AYAWEBPACK aportarを実行chę一定要\tmain visiting اسپ",
             }
@@ -376,7 +376,7 @@ class MuseSparkSmallModelIntegrationTest(MemoryCleanupMixin, unittest.TestCase):
         EXPECTED_COMPLETION = Expectations(
             {
                 (None, None): " rated behandeltÃºگزاری noticeably网站之後orienanjing Actress milliardAYA Institutes juxt!!\nartifact shapes aromaticendy conducir",
-                ("cuda", (8, 6)): " cãi мазรายได้ Weaponsлося विचार hoof заметно takipqiang disponibile Jungleобеди कुमारใหญ.copygeneral erreicht Nicol takip",
+                ("cuda", (8, 6)): " cãi мазรายได้ ministres\tIt támogatás časigheder kell � cviộp abertura redd逝 药Movies remind確 apet",
                 ("cuda", 9): " rated behandeltÃºگزاری noticeably网站之後orienanjing Actress milliardAYA Institutes juxt!!\nartifact shapes aromaticendy conducir",
                 ("xpu", 5): " rated MBA quelquesowiadaierulkommt usted Bolton Frequency好的� 전기lbsarmed hod Vict microscop.So APTें",
             }

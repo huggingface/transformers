@@ -71,7 +71,7 @@ class ImageDistilTrainer(Trainer):
         self.temperature = temperature
         self.lambda_param = lambda_param
 
-    def compute_loss(self, student, inputs, return_outputs=False):
+    def compute_loss(self, student, inputs, return_outputs=False, num_items_in_batch=None):
         student_output = self.student(**inputs)
 
         with torch.no_grad():
@@ -116,7 +116,6 @@ training_args = TrainingArguments(
     metric_for_best_model="accuracy",
     push_to_hub=True,
     hub_strategy="every_save",
-    hub_model_id=repo_name,
     report_to="trackio",
     run_name="distillation",
     )
@@ -159,7 +158,7 @@ data_collator = DefaultDataCollator()
 trainer = ImageDistilTrainer(
     student_model=student_model,
     teacher_model=teacher_model,
-    training_args=training_args,
+    args=training_args,
     train_dataset=processed_datasets["train"],
     eval_dataset=processed_datasets["validation"],
     data_collator=data_collator,
