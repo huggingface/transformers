@@ -141,6 +141,16 @@ def conditional_kv_expansion(func):
     return wrapper
 
 
+def per_head_matmul(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Multiplies each head of hidden, of shape [batch_size, seq_len, num_heads, in_dim], by its own matrix in weight,
+    of shape [num_heads, in_dim, out_dim]. Returns a tensor of shape [batch_size, seq_len, num_heads, out_dim]."""
+    batch_size, seq_len, num_heads, in_dim = hidden.shape
+    hidden = hidden.permute(2, 0, 1, 3).reshape(num_heads, batch_size * seq_len, in_dim)
+    output = torch.bmm(hidden, weight)
+    output = output.view(num_heads, batch_size, seq_len, -1)
+    return output.permute(1, 2, 0, 3)  # [batch_size, seq_len, num_heads, out_dim]
+
+
 def precompute_mla_tensors(
     module: torch.nn.Module, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -159,8 +169,8 @@ def precompute_mla_tensors(
     kv_weight = to_local(module.kv_b_proj.weight)  # type: ignore
     kv_weight = kv_weight.view(query.shape[2], -1, value.shape[-1])  # [heads, qk_nope + v head dims, kv_lora_rank]
 
-    # Split the weight and the query in RoPE and non-RoPE parts
-    key_weight, value_weight = kv_weight[:, : module.qk_nope_head_dim], kv_weight[:, module.qk_nope_head_dim :]
-    query_nope, query = query[..., : module.qk_nope_head_dim], query[..., module.qk_nope_head_dim :]
-    qv = torch.einsum("bshn,hnr->bshr", query_nope, key_weight)
+    # Split the weight in key and value parts, and the query in non-RoPE and RoPE parts
+    key_weight, value_weight = kv_weight.split([module.qk_nope_head_dim, module.v_head_dim], dim=1)
+    query_nope, query = query.split([module.qk_nope_head_dim, module.qk_rope_head_dim], dim=-1)
+    qv = per_head_matmul(query_nope, key_weight)
     return query, qv, value_weight

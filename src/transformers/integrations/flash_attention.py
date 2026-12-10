@@ -6,7 +6,7 @@ from ..modeling_flash_attention_utils import _flash_attention_forward, flash_att
 from ..utils import logging
 from ..utils.generic import is_flash_attention_requested
 from ..utils.import_utils import _make_compile_constant
-from .latent_attention import precompute_mla_tensors
+from .latent_attention import per_head_matmul, precompute_mla_tensors
 
 
 logger = logging.get_logger(__name__)
@@ -133,7 +133,7 @@ def flash_attention_forward(
 
     # The output of MLA layers is still a latent per head, which needs to be expanded to the original head dim
     if value_weight is not None:
-        attn_output = torch.einsum("bshr,hvr->bshv", attn_output, value_weight)
+        attn_output = per_head_matmul(attn_output, value_weight.transpose(1, 2))
     # If we padded the value, crop the output to the original head dim
     elif pad_value:
         attn_output = attn_output[..., :v_head_dim]
