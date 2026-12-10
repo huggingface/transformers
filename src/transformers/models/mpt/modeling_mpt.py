@@ -108,17 +108,16 @@ class MptAttention(nn.Module):
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
         attention_scores = torch.matmul(query_states, key_states.transpose(-1, -2)) * self.softmax_scale
-        query_length = seq_length if cache is None else seq_length + cache.get_seq_length()
 
         if position_bias is not None:
             if len(position_bias.shape) != 3:
                 raise ValueError(f"Expecting position_bias shape to be 3 dimensions, got {len(position_bias.shape)}")
             key_length = key_states.shape[-2]
 
-            position_bias_query_index = max(0, position_bias.size(1) - query_length)
             position_bias_key_index = max(0, position_bias.size(2) - key_length)
 
-            position_bias = position_bias[:, position_bias_query_index:, position_bias_key_index:]
+            # The alibi bias has a single query row, so only the key dim needs slicing
+            position_bias = position_bias[:, :, position_bias_key_index:]
 
             attention_scores = attention_scores + position_bias
 
