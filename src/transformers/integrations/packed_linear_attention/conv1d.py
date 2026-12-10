@@ -86,8 +86,7 @@ def conv1d_and_update_varlen(
         weight: Conv weight of shape [conv_dim, conv_kernel_size].
         bias: Optional conv bias of shape [conv_dim].
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
-            conv_kernel_size at a time, state_len = conv_kernel_size - 1. To avoid copies, this is expected to be the
-            transpose of a [cache_size, state_len, conv_dim] tensor (channels-last). `None` for no cache: every sequence
+            conv_kernel_size tokens at a time, state_len = conv_kernel_size - 1. `None` for no cache: every sequence
             starts from a zeroed initial state and its next state is discarded.
         cu_seq_lens_q: Cumulative sequence lengths, shape [batch_size + 1].
         read_index: Index of the cached state each sequence starts from, shape [batch_size]. A sequence with no past
@@ -104,7 +103,6 @@ def conv1d_and_update_varlen(
     conv_kernel_size = weight.shape[-1]
     state_len = conv_kernel_size - 1
     batch_size = cu_seq_lens_q.shape[0] - 1
-    cu_seq_lens_q = cu_seq_lens_q.long()
 
     dtype, device = hidden_states.dtype, hidden_states.device
 
@@ -206,8 +204,7 @@ def conv1d_and_update_decode(
         weight: Conv weight of shape [conv_dim, conv_kernel_size].
         bias: Optional conv bias of shape [conv_dim].
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
-            conv_kernel_size at a time, state_len = conv_kernel_size - 1. To avoid copies, this is expected to be the
-            transpose of a [cache_size, state_len, conv_dim] tensor (channels-last). `None` for no cache: every sequence
+            conv_kernel_size tokens at a time, state_len = conv_kernel_size - 1. `None` for no cache: every sequence
             starts from a zeroed initial state and its next state is discarded.
         read_index: Index of the cached state each sequence starts from, shape [num_sequences]. A sequence with no
             past reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the
