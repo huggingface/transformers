@@ -14,7 +14,9 @@
 
 import unittest
 
-from transformers import is_torch_available
+import numpy as np
+
+from transformers import is_torch_available, is_vision_available
 from transformers.testing_utils import require_scipy, require_torch, require_vision
 
 from ...test_image_processing_common import ImageProcessingTester, ImageProcessingTestMixin
@@ -24,6 +26,9 @@ if is_torch_available():
     import torch
 
     from transformers.models.pp_doclayout_v4.modeling_pp_doclayout_v4 import PPDocLayoutV4ForObjectDetectionOutput
+
+if is_vision_available():
+    from PIL import Image
 
 
 class PPDocLayoutV4ImageProcessingTester(ImageProcessingTester):
@@ -219,3 +224,14 @@ class PPDocLayoutV4ImageProcessingTest(ImageProcessingTestMixin, unittest.TestCa
                     self.assertGreaterEqual(result.min().item(), 0.0)
                     self.assertLessEqual(result.max().item(), upper_bound)
                     torch.testing.assert_close(result / upper_bound, reference, rtol=0, atol=1e-6)
+
+    def test_non_rgb_images_are_converted_to_rgb_by_default(self):
+        image = Image.fromarray(np.random.default_rng(0).integers(0, 256, (30, 20, 3), dtype=np.uint8))
+        for image_processing_class in self.image_processing_classes.values():
+            image_processor = image_processing_class(**self.image_processor_dict)
+            for mode in ("1", "P", "LA", "RGBA", "CMYK"):
+                converted = image.convert(mode)
+                torch.testing.assert_close(
+                    image_processor(converted, return_tensors="pt").pixel_values,
+                    image_processor(converted.convert("RGB"), return_tensors="pt").pixel_values,
+                )
