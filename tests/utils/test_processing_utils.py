@@ -207,3 +207,36 @@ class ProcessorMixinTest(unittest.TestCase):
         with CaptureLogger(logger) as caplog:
             processor._merge_kwargs(text_kwargs={"unknown_kwarg": True})
         self.assertEqual(caplog.out, "")
+
+    def test_check_special_mm_tokens_tensors_arrays_and_lists(self):
+        import numpy as np
+
+        from transformers.feature_extraction_utils import BatchFeature
+        from transformers.processing_utils import ProcessorMixin
+        from transformers.utils import is_torch_available
+
+        class MMProcessor(ProcessorMixin):
+            attributes = []
+            image_token = "<image>"
+            image_token_id = 99
+
+            def __init__(self):
+                pass
+
+        proc = MMProcessor()
+        text = ["a <image> b <image>", "c <image> d"]
+        raw_ids = [[1, 99, 2, 99], [3, 99, 4, 5]]
+        bad_ids = [[1, 99, 2, 5], [3, 99, 4, 5]]
+        valid_containers = [raw_ids, np.array(raw_ids)]
+        bad_containers = [bad_ids, np.array(bad_ids)]
+        if is_torch_available():
+            import torch
+
+            valid_containers.append(torch.tensor(raw_ids))
+            bad_containers.append(torch.tensor(bad_ids))
+
+        for container in valid_containers:
+            proc._check_special_mm_tokens(text, BatchFeature({"input_ids": container}), ["image"])
+        for container in bad_containers:
+            with self.assertRaises(ValueError):
+                proc._check_special_mm_tokens(text, BatchFeature({"input_ids": container}), ["image"])
