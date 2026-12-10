@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .conv1d import supports_packed_inference_conv1d
+from .gated_delta_net import supports_packed_inference_gated_delta_rule
 
 
-__all__ = ["supports_packed_inference_conv1d"]
+__all__ = ["supports_packed_inference_conv1d", "supports_packed_inference_gated_delta_rule"]
