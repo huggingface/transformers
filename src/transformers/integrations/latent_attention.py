@@ -33,8 +33,20 @@ def _latents_can_save_flops(
     kv_lora_rank: int,
     expanded_dim: int,
 ) -> bool:
-    """Returns True if using latents would save FLOPs compared to expanding the latents: latents save expanding the
-    cached keys but cost `2 * kv_lora_rank - expanded_dim` more FLOPs per (query, key) pair."""
+    """Returns True if using latents would save FLOPs compared to expanding the latents. The cost of each option does
+    not depend on the attention implementation, and is estimated like this:
+
+    1. Expanding the latents costs `kv_lora_rank * expanded_dim` per key for the projection, and then the attention
+        costs `expanded_dim` per query-key (QK) pair, for the scores and the values
+
+    2. Using the latents directly means there is no projection cost, but the attention costs `2 * kv_lora_rank` per QK
+        pair, for the scores and the values, AND there is a pre- and post-processing cost of
+        `kv_lora_rank * expanded_dim` per query
+
+    The number of QK pairs (whether using the batched or packed format) is at most `query_length * max_length_k` and
+    `max_length_q * key_length`: we use the min of the two upper bounds (worst case for latents).
+    We return True if the cost of (1) is greater than the cost of (2), i.e. not expanding latents would save FLOPs.
+    """
     # Those values may be None, worst case scenario they are equal to the query and key lengths
     max_length_q = max_length_q or query_length
     max_length_k = max_length_k or key_length
