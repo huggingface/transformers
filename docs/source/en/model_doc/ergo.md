@@ -36,7 +36,7 @@ The residual stream is kept in `float32`. Embeddings, normalization layers, resi
 
 The weights are released under the [Amazon Ergo Open Weight License](https://huggingface.co/Amazon-FMR/Ergo/blob/main/LICENSE.md).
 
-The example below demonstrates how to generate text with the [`AutoModelForCausalLM`] class. It uses the [`Amazon-FMR/Ergo-bf16`](https://huggingface.co/Amazon-FMR/Ergo-bf16) checkpoint. The MXFP4 ([`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo)) and MXFP8 ([`Amazon-FMR/Ergo-mxfp8`](https://huggingface.co/Amazon-FMR/Ergo-mxfp8)) checkpoints can't be loaded with `from_pretrained` yet.
+The example below demonstrates how to generate text with the [`AutoModelForCausalLM`] class.
 
 ```python
 import torch
