@@ -36,9 +36,9 @@ from transformers.testing_utils import (
     torch_device,
 )
 
+from ..._helpers import floats_tensor, ids_tensor
 from ...alm_tester import ALMModelTest, ALMModelTester
 from ...causal_lm_tester import CausalLMModelTest, CausalLMModelTester
-from ...test_modeling_common import floats_tensor, ids_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -226,10 +226,6 @@ class InklingAudio2TextModelTest(ALMModelTest, unittest.TestCase):
 
     @unittest.skip("The tester has no image in input dict")
     def test_get_image_features_attentions(self):
-        pass
-
-    @unittest.skip("The tester has no image in input dict")
-    def test_multimodal_outputs_are_returned(self):
         pass
 
     @parameterized.expand([True, False, None])
