@@ -348,11 +348,6 @@ class AssistedCandidateGenerator(CandidateGenerator):
         candidate_ids = assistant_output.sequences
         return candidate_ids, candidate_logits
 
-    @property
-    def num_drafting_tokens(self):
-        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
-        return self.num_assistant_tokens
-
 
 class AssistedCandidateGeneratorDifferentTokenizers(AssistedCandidateGenerator):
     """
@@ -1176,11 +1171,6 @@ class PromptLookupCandidateGenerator(CandidateGenerator):
         # assisted_generation expects logits as well, but we don't have those here, so returning None
         return candidate_input_ids, None
 
-    @property
-    def num_drafting_tokens(self):
-        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
-        return self.num_output_tokens
-
 
 class EarlyExitCandidateGenerator(AssistedCandidateGenerator):
     """
@@ -1389,11 +1379,6 @@ class SinglePositionMultiTokenCandidateGenerator(CandidateGenerator):
         candidate_logits = torch.cat(drafted_logits, dim=1)
         return candidate_ids, candidate_logits
 
-    @property
-    def num_drafting_tokens(self):
-        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
-        return self.num_assistant_tokens
-
 
 class MTPCandidateGenerator(CandidateGenerator):
     requires_model_outputs: bool = True
@@ -1436,7 +1421,7 @@ class MTPCandidateGenerator(CandidateGenerator):
         # Create the mtp cache and allow it to keep its past before we crop it
         self.mtp_cache = MtpCache(config=main_model.config.get_mtp_config())
         # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
-        self.mtp_cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens + 1)
+        self.mtp_cache.activate_past_recording(recurrent_states_to_keep=self.num_mtp_layers + 1)
 
         # Save those to know how to decode mtp tokens
         self.do_sample = generation_config.do_sample
@@ -1534,11 +1519,6 @@ class MTPCandidateGenerator(CandidateGenerator):
         candidate_ids = torch.cat([input_ids, candidate_ids], dim=-1)
         return candidate_ids, candidate_logits
 
-    @property
-    def num_drafting_tokens(self):
-        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
-        return self.num_mtp_layers
-
 
 class DFlashTokenCandidateGenerator(CandidateGenerator):
     """
@@ -1591,7 +1571,7 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
         # Prepare a cache for the assistant, and activate the past recording
         self.cache = DFlashCache(config=self.assistant_model.config)
         # Note: we need the +1 to be able to correctly roll-back to the last prefill token, or last "bonus" token if rejecting all candidates
-        self.cache.activate_past_recording(recurrent_states_to_keep=self.num_drafting_tokens + 1)
+        self.cache.activate_past_recording(recurrent_states_to_keep=self.block_size + 1)
 
         # Save those to allow logits manipulations
         self.do_sample = generation_config.do_sample
@@ -1725,11 +1705,6 @@ class DFlashTokenCandidateGenerator(CandidateGenerator):
             candidate_ids = torch.cat([input_ids, candidate_ids], dim=-1)
 
         return candidate_ids, candidate_logits
-
-    @property
-    def num_drafting_tokens(self):
-        """Describe how many new tokens will be drafted by this CandidateGenerator every iteration"""
-        return self.block_size
 
 
 def _prepare_attention_mask(model_kwargs: dict[str, Any], new_length: int, is_encoder_decoder: bool) -> dict[str, Any]:
