@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections import UserDict, defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -321,6 +321,13 @@ class DynamicSlidingWindowLayer(DynamicLayer):
             self.cumulative_length = self.keys.shape[-2]
 
 
+def _map_compression_history(
+    history: dict[str, list[tuple[int, torch.Tensor, torch.Tensor]]], fn: Callable[[torch.Tensor], torch.Tensor]
+) -> None:
+    for name, records in history.items():
+        history[name] = [(group_size, fn(counts), fn(raw_groups)) for group_size, counts, raw_groups in records]
+
+
 class DynamicCompressedLayer(DynamicLayer):
     """
     Dynamic KV cache with compressed state streams. Note that a state is not necessarily only the key but
@@ -457,6 +464,8 @@ class DynamicCompressedLayer(DynamicLayer):
             for name, tensor in stream.items():
                 stream[name] = tensor.index_select(0, beam_idx.to(tensor.device))
 
+        _map_compression_history(self.compression_history, lambda t: t.index_select(0, beam_idx.to(t.device)))
+
     def batch_repeat_interleave(self, repeats):
         super().batch_repeat_interleave(repeats)
 
@@ -464,12 +473,16 @@ class DynamicCompressedLayer(DynamicLayer):
             for name, tensor in stream.items():
                 stream[name] = tensor.repeat_interleave(repeats, dim=0)
 
+        _map_compression_history(self.compression_history, lambda t: t.repeat_interleave(repeats, dim=0))
+
     def batch_select_indices(self, indices):
         super().batch_select_indices(indices)
 
         for stream in (self.compressed_states, self.compression_tails):
             for name, tensor in stream.items():
                 stream[name] = tensor[indices]
+
+        _map_compression_history(self.compression_history, lambda t: t[indices.to(t.device)])
 
 
 # Compression and sliding-window methods compose through cooperative super() calls
@@ -895,6 +908,8 @@ class StaticCompressedLayer(StaticLayer):
         for stream in (self.compressed_states, self.compression_tails):
             for tensor in stream.values():
                 tensor.copy_(tensor.index_select(0, beam_idx.to(tensor.device)))
+
+        _map_compression_history(self.compression_history, lambda t: t.index_select(0, beam_idx.to(t.device)))
 
     def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
         if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
