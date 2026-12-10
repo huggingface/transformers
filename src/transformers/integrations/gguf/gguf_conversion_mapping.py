@@ -233,8 +233,21 @@ def _lfm2(config) -> list[WeightTransform]:
     return renamings + [conv_kernel]
 
 
+def _qwen2(config) -> list[WeightTransform]:
+    """Qwen2: dense decoder skeleton plus RMSNorms (and Q/K/V biases, renamed with their weights).
+
+    llama.cpp only renames here; Qwen2 norms carry no `+1` offset, so every quantized weight stays packed.
+    """
+    return DENSE_DECODER_RENAMINGS + [
+        WeightRenaming(r"^output_norm\.", "model.norm."),
+        WeightRenaming(r"\.attn_norm\.", ".input_layernorm."),
+        WeightRenaming(r"\.ffn_norm\.", ".post_attention_layernorm."),
+    ]
+
+
 # gguf `general.architecture` -> builder taking the model config
 GGUF_ARCHS = {
+    "qwen2": _qwen2,
     "qwen35": _qwen35,
     "qwen35moe": _qwen35moe,
     "lfm2": _lfm2,
