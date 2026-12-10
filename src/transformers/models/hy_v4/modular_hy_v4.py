@@ -242,6 +242,7 @@ class HYV4Indexer(DeepseekV32Indexer):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
+        # Score each token: [B, S, H, D] x [B, T, D] → [B, S, H, T]
         scores = torch.einsum("bshd,bgd->bshg", q.float(), k.float())
         scores = F.relu(scores)
 
