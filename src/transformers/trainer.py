@@ -4041,6 +4041,13 @@ class Trainer:
                         torch.load(os.path.join(checkpoint, SCHEDULER_NAME), weights_only=True)
                     )
                 reissue_pt_warnings(caught_warnings)
+        else:
+            logger.warning(
+                f"No optimizer/scheduler state found in checkpoint {checkpoint}. Training will resume with a fresh "
+                "optimizer and learning rate scheduler, so the learning rate schedule and optimizer state (e.g. "
+                "momentum) will restart from scratch. If the checkpoint was saved with `save_only_model=True`, "
+                "save with `save_only_model=False` to resume exactly."
+            )
 
     def _load_scaler(self, checkpoint: str | None) -> None:
         """If scaler state exists, load it."""
