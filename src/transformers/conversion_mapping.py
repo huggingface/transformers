@@ -121,6 +121,8 @@ _MODEL_TO_CONVERSION_PATTERN = {
     "llava_next_video": "llava_next",
     "llava_onevision": "llava_next",
     "pi05": "pi0",
+    "kolibri1": "bienenelfe1",
+    "kolibri1_1": "bienenelfe1_1",
     # class-based mappings
     "AriaModel": "LlavaModel",
     "PaliGemmaModel": "LlavaModel",
@@ -2574,13 +2576,13 @@ def _build_checkpoint_conversion_mapping():
     mapping["exaone_moe"] = mapping["qwen2_moe"].copy()
     mapping["exaone_moe"] += [WeightRenaming("mlp.e_score_correction_bias", "mlp.gate.e_score_correction_bias")]
 
-    mapping["kolibri1"] = mapping["qwen2_moe"].copy()
-    mapping["kolibri1"] += [
+    mapping["bienenelfe1"] = mapping["qwen2_moe"].copy()
+    mapping["bienenelfe1"] += [
         WeightRenaming("moe.router.expert_bias", "mlp.gate.e_score_correction_bias"),
         WeightRenaming("post_attn_norm", "post_self_attn_layernorm"),
         WeightRenaming("post_ffn_norm", "post_mlp_layernorm"),
     ]
-    mapping["kolibri1_1"] = mapping["kolibri1"].copy()
+    mapping["bienenelfe1_1"] = mapping["bienenelfe1"].copy()
 
     mapping["mimo_v2_flash"] = mapping["qwen2_moe"].copy()
     mapping["mimo_v2_flash"] += [

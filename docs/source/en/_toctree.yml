@@ -559,6 +559,10 @@
         title: BertJapanese
       - local: model_doc/bertweet
         title: BERTweet
+      - local: model_doc/bienenelfe1
+        title: Bienenelfe1
+      - local: model_doc/bienenelfe1_1
+        title: Bienenelfe1_1
       - local: model_doc/big_bird
         title: BigBird
       - local: model_doc/bigbird_pegasus
@@ -1393,6 +1397,8 @@
         title: DeepseekVL
       - local: model_doc/deepseek_vl_hybrid
         title: DeepseekVLHybrid
+      - local: model_doc/deepseek_vl_v2
+        title: DeepseekVLV2
       - local: model_doc/deplot
         title: DePlot
       - local: model_doc/diffusion_gemma

@@ -787,11 +787,6 @@ class StaticCompressedLayer(StaticLayer):
         """Retain raw compression candidates until the next crop."""
         self.record_past = True
 
-    @property
-    def is_compileable(self) -> bool:
-        # TODO: We should change defaults to non cuda graph and add another flag to indicate cuda graph compatibility
-        return not self.record_past
-
     def update_compressed_states(
         self,
         states: torch.Tensor,
@@ -901,6 +896,16 @@ class StaticCompressedLayer(StaticLayer):
             for tensor in stream.values():
                 tensor.copy_(tensor.index_select(0, beam_idx.to(tensor.device)))
 
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
+            if warnings:
+                logger.warning(
+                    f"{self.__class__.__name__} does not support cudagraphs when `activate_past_recording` was called. We overrode the "
+                    "compile_config with `mode=None`"
+                )
+            compile_config.mode = None
+        return compile_config
+
 
 # Compression and sliding-window methods compose through cooperative super() calls
 class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWindowLayer):
@@ -955,6 +960,10 @@ class StaticSlidingWindowCompressedLayer(StaticCompressedLayer, StaticSlidingWin
         super().reset()
         self.keys_history.clear()
         self.values_history.clear()
+
+    def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
+        compile_config = StaticCompressedLayer.restrict_compile_config(self, compile_config, warnings)
+        return StaticSlidingWindowLayer.restrict_compile_config(self, compile_config, warnings)
 
 
 class BaseQuantizedLayer(DynamicLayer):
@@ -1389,13 +1398,13 @@ class LinearAttentionCacheLayerMixin(ABC):
             if self.is_conv_states_initialized[i]:
                 # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
                 if tokens_to_remove == 0:
-                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
+                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :].contiguous()
                 # This both crops the last `tokens_to_remove`, as well as resizes the conv states to `conv_kernel_size` as we never
                 # need more for the next forward
                 else:
                     self.conv_states[i] = self.conv_states[i][
                         ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
-                    ]
+                    ].contiguous()
 
             # Reassign the recurrent states (if they exist, as recurrent state is optional)
             if tokens_to_remove != 0 and self.is_recurrent_states_initialized[i]:
@@ -1420,7 +1429,6 @@ class LinearAttentionCacheLayerMixin(ABC):
             self.cumulative_length_linear.add_(1)
 
     def restrict_compile_config(self, compile_config: CompileConfig, warnings: bool = True) -> CompileConfig:
-        # It can be None, which is valid, so checking is False
         if compile_config.mode in ("reduce-overhead", "max-autotune") and self.record_past:
             if warnings:
                 logger.warning(
@@ -1850,6 +1858,8 @@ class Cache:
             not (is_dummy or is_linear or (is_sliding and only_non_sliding))
             for is_linear, is_sliding, is_dummy in zip(self.is_linear, self.is_sliding, self.is_dummy)
         ]
+        if not any(is_offloaded):
+            return
         try:
             # Try to find the next offloaded layer, starting at `layer_idx`
             layer_idx = layer_idx + is_offloaded[layer_idx:].index(True)
