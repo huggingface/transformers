@@ -32,6 +32,7 @@ if is_torch_available():
         CTRLForSequenceClassification,
         CTRLLMHeadModel,
         CTRLModel,
+        StaticCache,
     )
 
 
@@ -212,6 +213,19 @@ class CTRLModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
 
     def test_config(self):
         self.config_tester.run_common_tests()
+
+    def test_compile_decode_with_static_cache(self):
+        config, inputs = self.model_tester.prepare_config_and_inputs_for_common()
+        model = CTRLLMHeadModel(config).to(torch_device).eval()
+        ids = inputs["input_ids"][:1]
+        cache = StaticCache(config=config, max_cache_len=ids.shape[1] + 1)
+
+        with torch.inference_mode():
+            expected = model(ids, use_cache=False).logits[:, -1]
+            model(ids[:, :-1], cache=cache, use_cache=True)
+            compiled = torch.compile(model, backend="eager", fullgraph=True)
+            actual = compiled(ids[:, -1:], cache=cache, use_cache=True).logits[:, -1]
+        torch.testing.assert_close(actual, expected)
 
     def test_ctrl_model(self):
         config_and_inputs = self.model_tester.prepare_config_and_inputs()
