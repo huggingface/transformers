@@ -40,11 +40,6 @@ class UnittestCompatMixin:
         # so that `UnittestCompatMixin` itself is not collected from the test files importing it.
         if "__test__" not in cls.__dict__:
             cls.__test__ = True
-        # pytest doesn't collect a (non `unittest.TestCase`) class with an `__init__`. `ModelTesterHost` (a
-        # `typing.Protocol`) gives one to all `ModelTesterMixin` subclasses: a placeholder that ends up calling
-        # `object.__init__` when no other base class defines `__init__`. Use `object.__init__` directly in that case.
-        if cls.__init__.__name__ == "_no_init_or_replace_init":
-            cls.__init__ = object.__init__
 
     def setup_method(self, method):
         # Like `unittest.TestCase`, skip before running the test if it is marked by `@unittest.skip*` (e.g.
@@ -64,6 +59,17 @@ class UnittestCompatMixin:
     def __getattr__(self, name):
         # Only called for attributes not found the usual way: `self.assertEqual`, `self.skipTest`, `self.subTest`, ...
         # (`unittest.SkipTest` raised by `skipTest` is reported as a skip by pytest)
+        # Note: `subTest` stops at the first failing sub-case instead of running all of them and reporting each
+        # failure, as `_test_case` is not run by a `unittest` runner (`_test_case._outcome` is `None`). For now, this
+        # is the same as for `unittest.TestCase` classes, as we use pytest < 9 without the `pytest-subtests` plugin.
+        # With pytest >= 9 (or the plugin), `unittest.TestCase` classes would report each failing sub-case, but this
+        # bridge still won't. This is fine: like the other `unittest` APIs, `self.subTest` will be migrated to
+        # pytest's `subtests` fixture, progressively along with the rest of the shared test code.
         if name.startswith(_DELEGATED_PREFIXES):
             return getattr(_test_case, name)
+        if hasattr(unittest.TestCase, name):
+            raise AttributeError(
+                f"{type(self).__name__}.{name}: unittest-only API not provided by `UnittestCompatMixin` (see "
+                "`tests/unittest_compat.py`); migrate the caller to plain pytest or extend the bridge."
+            )
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
