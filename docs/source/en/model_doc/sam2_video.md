@@ -13,7 +13,7 @@ specific language governing permissions and limitations under the License.
 rendered properly in your Markdown viewer.
 
 -->
-*This model was contributed to Hugging Face Transformers on 2026-12-07.*
+*This model was contributed to Hugging Face Transformers on 2025-08-14.*
 
 # SAM2 Video
 
@@ -183,9 +183,7 @@ for sam2_video_output in model.propagate_in_video_iterator(inference_session):
 
 ### Streaming Video Inference
 
-For real-time applications, SAM2 supports processing video frames as they arrive.
-
-A session keeps all the frames and outputs by default. To stream a long video with constant memory, pass `keep_history=False` to [`~Sam2VideoProcessor.init_video_session`].
+For real-time applications, SAM2 supports processing video frames as they arrive:
 
 ```python
 # Initialize session for streaming
