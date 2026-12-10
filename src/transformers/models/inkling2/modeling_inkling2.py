@@ -421,6 +421,13 @@ def dynamic_causal_conv1d_fn(
     dynamic_weights: torch.Tensor,
     **kwargs,
 ) -> torch.Tensor:
+    # Only the hub kernel keeps packed sequences apart
+    if kwargs.get("cu_seqlens") is not None or kwargs.get("seq_idx") is not None:
+        raise ValueError(
+            "`dynamic_causal_conv1d_fn` can't keep packed sequences apart without the `kernels-community/dynamic-conv1d` "
+            "hub kernel, which isn't used for these inputs (`USE_HUB_KERNELS=NO`, an unsupported device, or a model "
+            "loaded on CPU and moved after)."
+        )
     batch_size, channels = hidden_states.shape[:2]
     seq_len, num_heads, kernel_size = dynamic_weights.shape[1:]
     weights = static_weight.float().T.view(num_heads, -1, kernel_size) + dynamic_weights.float().unsqueeze(-2)
