@@ -511,8 +511,7 @@ class ModelRunner:
         # only depends on the number of input tokens, we use only a few query tokens, and measure the slope between two
         # amount of tokens read. With the slope, we can extrapolate the growth to any number of tokens read.
         # Flash attention never materializes the scores of the queries against the keys, so its read cost does not grow
-        # with the number of query tokens and one query length measures it: the slope would only extrapolate the noise
-        # of the measured peaks.
+        # with the number of query tokens and one query length measures it.
         probe_query_tokens = self._probe_query_tokens
         if is_flash_attention_requested(self.cache.config):
             probe_query_tokens = probe_query_tokens[:1]
