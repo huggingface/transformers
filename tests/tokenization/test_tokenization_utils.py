@@ -639,6 +639,24 @@ class TokenizerUtilsTest(unittest.TestCase):
             == text_with_nonspecial_tokens
         )
 
+    def test_from_pretrained_forwards_trust_remote_code_to_native_format(self):
+        class RecordingTokenizer(PreTrainedTokenizerFast):
+            native_kwargs = None
+            init_kwargs_seen = None
+
+            def __init__(self, **kwargs):
+                type(self).init_kwargs_seen = kwargs
+
+            @classmethod
+            def convert_to_native_format(cls, **kwargs):
+                cls.native_kwargs = kwargs
+                return {}
+
+        RecordingTokenizer._from_pretrained({}, "fake", {}, trust_remote_code=True)
+
+        self.assertIs(RecordingTokenizer.native_kwargs["trust_remote_code"], True)
+        self.assertNotIn("trust_remote_code", RecordingTokenizer.init_kwargs_seen)
+
     def test_import_protobuf_decode_error_without_protobuf(self):
         from unittest.mock import patch
 
