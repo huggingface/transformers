@@ -28,7 +28,7 @@ R = TypeVar("R")
 def supports_packed_inference(
     varlen_func: Callable[..., R], keyword: str = "cu_seq_lens_q"
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Decorator to re-route an operation to a version that supports packed sequences for evaluation, if the `keyword`
+    """Decorator to re-route an operation to a version that supports packed sequences for inference, if the `keyword`
     keyword argument is present in the kwargs. By default, the keyword is `cu_seq_lens_q`, which usually indicates
     packed sequences."""
 
@@ -54,7 +54,7 @@ def get_initial_states(
 
     1. There is an initial_state and a read_index: use the read index to retrieve a subset of the initial states and
         return it. Also checks that the shape of the retrieved initial states matches the expected shape.
-    2. There are no initial states and no read index: return a new tensor of with the same shape as the initial state
+    2. There are no initial states and no read index: return a new tensor with the same shape as the initial state
         with the same dtype and device as the hidden states.
     3. There is an initial state, but no read index: just return the initial state.
     """
