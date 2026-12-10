@@ -84,10 +84,10 @@ def conv1d_and_update_varlen(
 
     Args:
         hidden_states: Packed inputs of shape [conv_dim, num_tokens]. Tokens past `cu_seq_lens_q[-1]` are padding.
-        weight: Conv weight of shape [conv_dim, conv_kernel_size].
+        weight: Conv weight of shape [conv_dim, kernel_size].
         bias: Optional conv bias of shape [conv_dim].
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
-            conv_kernel_size tokens at a time, state_len = conv_kernel_size - 1. `None` for no cache: every sequence
+            kernel_size tokens at a time, state_len = kernel_size - 1. `None` for no cache: every sequence
             starts from a zeroed initial state and its next state is discarded.
         cu_seq_lens_q: Cumulative sequence lengths, shape [batch_size + 1].
         read_index: Index of the cached state each sequence starts from, shape [batch_size]. A sequence with no past
@@ -101,8 +101,8 @@ def conv1d_and_update_varlen(
         The output of shape [conv_dim, num_tokens], in the dtype of `hidden_states`.
     """
     conv_dim, num_tokens = hidden_states.shape
-    conv_kernel_size = weight.shape[-1]
-    state_len = conv_kernel_size - 1
+    kernel_size = weight.shape[-1]
+    state_len = kernel_size - 1
     batch_size = cu_seq_lens_q.shape[0] - 1
 
     dtype, device = hidden_states.dtype, hidden_states.device
@@ -115,11 +115,12 @@ def conv1d_and_update_varlen(
 
     # Use token-major tensors, and fp32 weights (which means the conv will be accumulated in fp32).
     hidden_states = hidden_states.transpose(0, 1)  # [num_tokens, conv_dim]
-    weight = weight.transpose(0, 1).float()  # [conv_kernel_size, conv_dim]
+    weight = weight.transpose(0, 1).float()  # [kernel_size, conv_dim]
     bias = bias.float() if bias is not None else None
 
-    # Convolve the whole packed stream as if it were one sequence. The output is right for tokens that have at least
-    # state_len tokens in their sequence before them. The output has an extra sink row, where discarded rows go.
+    # First part: convolve the whole packed stream as if it were one sequence. The output is only correct for tokens
+    # that have at least "state_len" tokens in their sequence before them. The output buffer has an extra sink row
+    # where we can write discarded results.
     sink_row = num_tokens
     output_with_sink = torch.empty((num_tokens + 1, conv_dim), dtype=torch.float32, device=device)
     output = output_with_sink[:num_tokens]
@@ -130,28 +131,30 @@ def conv1d_and_update_varlen(
     else:
         torch.mul(hidden_states, weight[-1], out=output)
     # Add the remaining (token * weight) products one by one, from right to left
-    for i in range(1, conv_kernel_size):
+    for i in range(1, kernel_size):
         output[i:].addcmul_(hidden_states[:-i], weight[-(i + 1)])
 
-    # For the tokens with the wrong outputs (i.e. those with less than state_len tokens in their sequence before them),
-    # recompute the output. For these tokens, the output depends on the old state, so we form a concatened tensor of
-    # (old state ++ first state_len tokens) with shape [batch_size, 2 * state_len, conv_dim] to compute the output.
+    # Second part: for the first tokens (i.e. the ones with less than "state_len" tokens in their sequence before them)
+    # compute the correct output. For these tokens, the output depends on the old state, so we form a concatenated
+    # tensor of (old state ++ first state_len tokens) with shape [batch_size, 2 * state_len, conv_dim] to convolve.
     seq_starts = cu_seq_lens_q[:-1, None]  # [batch_size, 1]
-    seq_lens = cu_seq_lens_q[1:, None] - seq_starts  # [batch_size, 1]
+    seq_lengths = cu_seq_lens_q[1:, None] - seq_starts  # [batch_size, 1]
     state_positions = torch.arange(state_len, device=device)  # [state_len]
-    first_token_idx = (seq_starts + state_positions).clamp_(max=num_tokens - 1)  # [batch_size, state_len]
-    window = torch.cat([old_states, hidden_states[first_token_idx].to(old_states.dtype)], dim=1)
+    first_token_indexes = (seq_starts + state_positions).clamp_(max=num_tokens - 1)  # [batch_size, state_len]
+    valid_outputs = state_positions < seq_lengths
+    first_output_idx = torch.where(valid_outputs, first_token_indexes, sink_row)
+
+    window = torch.cat([old_states, hidden_states[first_token_indexes].to(old_states.dtype)], dim=1)
 
     # Same as before, init the output with the last (token * weight), then add the rest one by one from right to left
     if bias is not None:
         first_tokens_outputs = torch.addcmul(bias, window[:, state_len:], weight[-1])
     else:
         first_tokens_outputs = window[:, state_len:] * weight[-1]
-    for i in range(1, conv_kernel_size):
+    for i in range(1, kernel_size):
         first_tokens_outputs.addcmul_(window[:, state_len - i : -i], weight[-(i + 1)])
 
-    # Sequences shorter than state_len send their wrong outputs to the sink row
-    first_output_idx = torch.where(state_positions < seq_lens, first_token_idx, sink_row)
+    # Overwrite the wrong outputs. Rows past the end of sequences shorter than state_len go to the sink row
     output_with_sink.index_copy_(0, first_output_idx.flatten(), first_tokens_outputs.flatten(0, 1))
 
     # Apply the activation if needed
@@ -159,14 +162,18 @@ def conv1d_and_update_varlen(
 
     # If there is a cache, write the new states: the last state_len inputs of (old state ++ new tokens)
     if conv_state is not None and write_index is not None:
-        # Position of each new state row in its sequence, negative positions are in the old state. Both gathers clamp
-        # their indices, the out-of-range rows are then discarded by the torch.where.
-        new_state_positions = seq_lens - state_len + state_positions  # [batch_size, state_len]
-        from_new_tokens = hidden_states[(seq_starts + new_state_positions).clamp_(min=0)]
-        batch_idx = torch.arange(batch_size, device=device)[:, None]
-        from_old_state = old_states[batch_idx, (state_len + new_state_positions).clamp_(max=state_len - 1)]
-        is_new_token = (new_state_positions >= 0)[..., None]
-        new_states = torch.where(is_new_token, from_new_tokens.to(old_states.dtype), from_old_state)
+
+        # Position of each new state row in its sequence, negative when it comes from the old state. Both gathers clamp
+        # their indices, and the out-of-range rows are discarded by the torch.where.
+        new_state_positions = seq_lengths - state_len + state_positions  # [batch_size, state_len]
+        is_new_token = (new_state_positions >= 0)[..., None]  # [batch_size, state_len, 1]
+        new_token_idx = (seq_starts + new_state_positions).clamp_(min=0)
+        old_state_idx = (state_len + new_state_positions).clamp_(max=state_len - 1)
+        batch_idx = torch.arange(batch_size, device=device)[:, None]  # [batch_size, 1]
+
+        from_new_tokens = hidden_states[new_token_idx].to(old_states.dtype)
+        from_old_state = old_states[batch_idx, old_state_idx]
+        new_states = torch.where(is_new_token, from_new_tokens, from_old_state)
         conv_state.index_copy_(0, write_index.long(), new_states.to(conv_state.dtype))
 
     return output.transpose(0, 1).to(dtype)
@@ -187,10 +194,10 @@ def conv1d_and_update_decode(
 
     Args:
         hidden_states: Inputs of shape [conv_dim, num_sequences], one token per sequence.
-        weight: Conv weight of shape [conv_dim, conv_kernel_size].
+        weight: Conv weight of shape [conv_dim, kernel_size].
         bias: Optional conv bias of shape [conv_dim].
         conv_state: Cache of shape [cache_size, conv_dim, state_len], updated in place. Since the conv only sees
-            conv_kernel_size tokens at a time, state_len = conv_kernel_size - 1. `None` for no cache: every sequence
+            kernel_size tokens at a time, state_len = kernel_size - 1. `None` for no cache: every sequence
             starts from a zeroed initial state and its next state is discarded.
         read_index: Index of the cached state each sequence starts from, shape [num_sequences]. A sequence with no
             past reads a zero-filled state. Only used with a `conv_state`. If no read index is passed, we assume the
@@ -209,7 +216,7 @@ def conv1d_and_update_decode(
     old_states_shape = (num_sequences, conv_dim, state_len)
     old_states = get_initial_states(hidden_states, conv_state, old_states_shape, read_index)
 
-    # Append the new token: [num_sequences, conv_dim, conv_kernel_size]
+    # Append the new token: [num_sequences, conv_dim, kernel_size]
     all_states = torch.cat([old_states, hidden_states.transpose(0, 1)[:, :, None].to(old_states.dtype)], dim=-1)
 
     # If needed, write the new states back to the cache
