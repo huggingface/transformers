@@ -176,6 +176,22 @@ class Qwen4ExpTextModelTest(CausalLMModelTest, unittest.TestCase):
                 hidden_states = model(**inputs_dict).hidden_states
             self.assertListEqual([state.shape for state in hidden_states], expected_shapes)
 
+    def test_generate_with_inputs_embeds_and_ple_input_ids(self):
+        config, inputs = self.prepare_config_and_inputs_for_generate(batch_size=1)
+        config._attn_implementation = "eager"
+        model = Qwen4ExpForCausalLM(config).to(torch_device).eval()
+        input_ids = inputs["input_ids"]
+        generation_kwargs = {
+            "attention_mask": inputs.get("attention_mask"),
+            "max_new_tokens": 3,
+            "do_sample": False,
+        }
+        with torch.no_grad():
+            inputs_embeds = model.get_input_embeddings()(input_ids)
+            expected = model.generate(input_ids, **generation_kwargs)[:, input_ids.shape[1] :]
+            actual = model.generate(inputs_embeds=inputs_embeds, ple_input_ids=input_ids, **generation_kwargs)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     @unittest.skip(
         "Cannot generate from random embeds since the ple embedding needs to revert them if input_ids are not provided"
     )

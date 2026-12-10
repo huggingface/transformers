@@ -1042,7 +1042,18 @@ class Qwen4ExpTextModel(Qwen3_5MoeTextModel):
 
 
 class Qwen4ExpForCausalLM(Qwen3_5MoeForCausalLM):
-    pass
+    def prepare_inputs_for_generation(
+        self, input_ids, inputs_embeds=None, ple_input_ids=None, is_first_iteration=False, **kwargs
+    ):
+        model_inputs = super().prepare_inputs_for_generation(
+            input_ids, inputs_embeds=inputs_embeds, is_first_iteration=is_first_iteration, **kwargs
+        )
+        if is_first_iteration and ple_input_ids is not None:
+            inputs = model_inputs.get("inputs_embeds")
+            if inputs is None:
+                inputs = model_inputs["input_ids"]
+            model_inputs["ple_input_ids"] = ple_input_ids[:, -inputs.shape[1] :]
+        return model_inputs
 
 
 @auto_docstring
