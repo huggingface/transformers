@@ -33,7 +33,6 @@ from transformers.vision_utils import get_vision_position_ids
 
 from ...test_image_processing_common import load_test_image
 from ...test_memory_cleanup_mixin import MemoryCleanupMixin
-from ...test_modeling_common import floats_tensor
 from ...vlm_tester import VLMModelTest, VLMModelTester
 
 
@@ -60,9 +59,8 @@ class LlavaOnevision2ModelTester(VLMModelTester):
     }
 
     def create_pixel_values(self, batch_size=None):
-        batch_size = self.batch_size if batch_size is None else batch_size
-        grid_size = self.image_size // self.patch_size
-        return floats_tensor([batch_size * grid_size**2, self.num_channels * self.patch_size**2])
+        pixel_values = super().create_pixel_values(batch_size)
+        return pixel_values.reshape(-1, self.num_channels * self.patch_size**2)
 
     def get_additional_inputs(self, config, input_ids, pixel_values, batch_size=None):
         batch_size = self.batch_size if batch_size is None else batch_size

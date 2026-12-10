@@ -49,7 +49,6 @@ class LlavaOnevision2VisionConfig(PreTrainedConfig):
     image_size: int = 448
     patch_size: int = 14
     spatial_merge_size: int = 2
-    temporal_patch_size: int = 1
     out_hidden_size: int = 4096
     intermediate_size: int = 4096
     initializer_range: float = 0.02
@@ -66,6 +65,8 @@ class LlavaOnevision2VisionConfig(PreTrainedConfig):
 
     def __post_init__(self, **kwargs):
         kwargs.pop("patch_position_encoding_type", None)  # Legacy configs only supported absolute positions.
+        if kwargs.pop("temporal_patch_size", 1) != 1:
+            raise ValueError("LLaVA-OneVision-2 requires temporal_patch_size=1")
         if kwargs.pop("layer_norm_type", "layer_norm") != "layer_norm":
             raise ValueError("LLaVA-OneVision-2 vision only supports LayerNorm.")
         # Normalize the legacy type from the public config before looking up weight conversions.
@@ -96,8 +97,6 @@ class LlavaOnevision2VisionConfig(PreTrainedConfig):
 
     def validate_architecture(self):
         super().validate_architecture()
-        if self.temporal_patch_size != 1:
-            raise ValueError("LLaVA-OneVision-2 requires temporal_patch_size=1")
         head_dim = self.hidden_size // self.num_attention_heads
         if self.hidden_size % self.num_attention_heads or head_dim % 32:
             raise ValueError("Vision head dimension must be divisible by 32 for the 4:6:6 rotary split")
