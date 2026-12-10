@@ -2759,6 +2759,33 @@ class ModelUtilsTest(TestCasePlus):
         for before_hidden_state, after_hidden_state in zip(before.hidden_states, after.hidden_states):
             self.assertTrue((before_hidden_state == after_hidden_state).all())
 
+    def test_output_capturing_hooks_installed_under_fullgraph_compile(self):
+        """Test that the first call requesting outputs can be a `fullgraph=True` compiled forward: the hooks are then
+        installed while tracing, which must not break the graph (lock, hook registration) nor leave stale guards."""
+        from transformers import LlamaConfig, LlamaModel
+
+        config = LlamaConfig(
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            hidden_size=32,
+            intermediate_size=64,
+            vocab_size=100,
+        )
+        model = LlamaModel(config).to(torch_device).eval()
+        input_ids = torch.randint(5, 95, (2, 17), device=torch_device)
+
+        torch.compiler.reset()
+        compiled_forward = torch.compile(model.forward, fullgraph=True)
+        with torch.no_grad():
+            compiled = compiled_forward(input_ids, output_hidden_states=True)
+            eager = model(input_ids, output_hidden_states=True)
+
+        self.assertEqual(len(compiled.hidden_states), config.num_hidden_layers + 1)
+        for compiled_hidden_state, eager_hidden_state in zip(compiled.hidden_states, eager.hidden_states):
+            torch.testing.assert_close(compiled_hidden_state, eager_hidden_state, rtol=1e-4, atol=1e-4)
+
     def test_linear_attention_models_can_use_accelerate_hooks(self):
         """
         Test that linear attention models (here only tested on lfm2 as it has small checkpoints) can use device_map and
