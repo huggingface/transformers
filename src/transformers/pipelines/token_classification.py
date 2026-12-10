@@ -383,9 +383,12 @@ class TokenClassificationPipeline(ChunkPipeline):
             if previous_entity["start"] <= entity["start"] < previous_entity["end"]:
                 current_length = entity["end"] - entity["start"]
                 previous_length = previous_entity["end"] - previous_entity["start"]
-                # Two chunks found different parts of the same entity: keep the text covered by either of them
+                # Two chunks found different parts of the same entity: keep the text covered by either of them.
+                # Token-level results (no aggregation) have no `entity_group` and are never merged.
+                entity_group = entity.get("entity_group")
                 extends_previous = (
-                    entity.get("entity_group") == previous_entity.get("entity_group")
+                    entity_group is not None
+                    and entity_group == previous_entity.get("entity_group")
                     and previous_entity["start"] < entity["start"]
                     and previous_entity["end"] < entity["end"]
                 )

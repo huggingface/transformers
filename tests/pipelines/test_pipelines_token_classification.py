@@ -436,6 +436,13 @@ class TokenClassificationPipelineTests(unittest.TestCase):
             ],
         )
 
+        # Token-level results have no `entity_group`: partly overlapping tokens are not merged
+        tokens = [
+            {"entity": "I-ORG", "score": 0.9, "index": 5, "word": "Wall", "start": 36, "end": 40},
+            {"entity": "I-PER", "score": 0.8, "index": 6, "word": "ll S", "start": 38, "end": 42},
+        ]
+        self.assertEqual(pipe.aggregate_overlapping_entities(tokens, sentence), tokens[:1])
+
     @require_torch
     @slow
     def test_spanish_bert(self):
