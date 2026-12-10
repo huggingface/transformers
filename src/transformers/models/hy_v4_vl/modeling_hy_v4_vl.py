@@ -289,9 +289,7 @@ class HYV4VLIndexer(nn.Module):
         if cache is not None:
             k = cache.update_compressed_states(k, self.layer_idx, attention_mask, seq_len)
 
-        # Score each token. Fold the query positions and heads into one dimension so that each sample is a single
-        # (seq_len * heads, dim) @ (dim, tokens) product instead of one small product per query position.
-        scores = torch.bmm(q.float().flatten(1, 2), k.transpose(-1, -2).float()).unflatten(1, (seq_len, -1))
+        scores = torch.einsum("bshd,bgd->bshg", q.float(), k.float())
         scores = F.relu(scores)
 
         # Weight per head and sum across heads: [B, S, 1, H] @ [B, S, H, T] → [B, S, T]
